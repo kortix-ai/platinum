@@ -1679,6 +1679,7 @@ app.use('/v1/*', auditSafetyNet);
 // isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
 // org with no limit set is never trapped.
 const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
+const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks\/[0-9a-f]{64}$/;
 // The only writes a soft-deleted org may still make: create a replacement org,
 // and switch out of the dead one. Without these the member is stuck inside a
 // tenant that refuses everything, with no way to move on.
@@ -1706,7 +1707,11 @@ app.use('/v1/*', async (c: any, next: any) => {
   // millisecond. Nothing is held while the brake runs: the decision is a token
   // bucket in memory, and no pool connection, transaction or middleware slot
   // has been taken yet. See orgMutationLimit.ts and sheddingBrake.ts.
-  if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')) {
+  // A volume upload's block PUTs are exempt: they are the bytes of one upload
+  // the plan already admitted (each is hash-checked against it), and a 1 GB
+  // upload is a thousand of them, which the ceiling would cap at 20 MiB/s.
+  if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
+    && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))) {
     const d = orgMutationCheck(auth.orgId);
     if (!d.ok) {
       await brakeShed('ratelimit');

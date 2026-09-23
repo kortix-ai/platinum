@@ -65,9 +65,11 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
   const commitId = preset?.commitId ?? newCommitId();
   const gw = await ensureGateway(vol);
   const intent = await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id });
+  const tPrep = Date.now() - t0;
   let res: MutationResult;
   try { res = await run(base, commitId); }
   catch (e) { await finishIntent(intent.intentId, 'released').catch(() => {}); throw e; }
+  const tRun = Date.now() - t0;
   const out = (r: Partial<CommitResultApi>): CommitResultApi & { extra: MutationResult } => ({
     commit_id: r.commit_id ?? commitId, outcome: r.outcome ?? 'fast', head_commit_id: r.head_commit_id ?? base.id,
     overwritten: r.overwritten ?? [], skipped: r.skipped ?? [], overwritten_count: r.overwritten_count ?? 0,
@@ -84,6 +86,7 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
     authorKind: author.kind, authorId: author.id, headKind: 'api',
   });
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
+  console.log(`[perf] vol mutate ${vol.id} ${sub.outcome} prep=${tPrep}ms gateway=${tRun - tPrep}ms submit=${Date.now() - t0 - tRun}ms total=${Date.now() - t0}ms`);
   if (sub.outcome !== 'queued' || !sub.mergeJobId) {
     return out({ commit_id: sub.commitId, outcome: sub.outcome, head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwritten.length });
   }

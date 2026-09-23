@@ -44,7 +44,7 @@ import {
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
-import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
+import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
@@ -2524,8 +2524,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // below only decides WHEN to run it, never what it returns.
     const claim = () => claimHostCommands(id, max);
 
+    // Listen before the first claim, so an enqueue that commits after the
+    // claim's snapshot but before the wait below still wakes this poll.
+    const armed = armWork(id);
     const rows = await claim();
-    if ((rows as any[]).length) return c.json(rows);
+    if ((rows as any[]).length) { armed.cancel(); return c.json(rows); }
 
     // LONG-POLL. Opt-in via ?wait_ms — an agent that doesn't send it behaves exactly as
     // before, so CP and host-agent can roll out in either order.
@@ -2539,10 +2542,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Delivery gets FASTER, not slower — an enqueue wakes the waiter immediately instead
     // of waiting out the remainder of a sleep.
     const waitMs = Math.min(Math.max(parseInt(c.req.query('wait_ms') ?? '0') || 0, 0), MAX_POLL_WAIT_MS);
-    if (waitMs === 0) return c.json(rows);
+    if (waitMs === 0) { armed.cancel(); return c.json(rows); }
 
     // Never hold a request open while draining — the swap would sit behind it.
-    if (waitsDisabled()) return c.json(rows);
+    if (waitsDisabled()) { armed.cancel(); return c.json(rows); }
 
     // STREAM THE RESPONSE so the HEADERS go out NOW and only the BODY waits.
     //
@@ -2567,7 +2570,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // parser (Go's json.Decoder included), so the payload is unaffected.
         controller.enqueue(new TextEncoder().encode(' '));
         try {
-          const woken = await waitForWork(id, waitMs, c.req.raw.signal);
+          const woken = await armed.wait(waitMs, c.req.raw.signal);
           void woken;
 
           // Client gone (agent restarted, proxy dropped it, CP draining)? Do NOT claim.

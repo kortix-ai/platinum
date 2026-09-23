@@ -4,8 +4,17 @@
 // backstop interval, never a lost result (another CP may have made the write).
 
 const waiters = new Map<string, Set<() => void>>();
+// When each key was last notified, so a waiter whose read raced a notify
+// looks again at once instead of a backstop later. Bounded, oldest out.
+const lastNotifyAt = new Map<string, number>();
 
 export function notifyVol(key: string): void {
+  lastNotifyAt.delete(key);
+  lastNotifyAt.set(key, Date.now());
+  if (lastNotifyAt.size > 10_000) {
+    const oldest = lastNotifyAt.keys().next().value;
+    if (oldest !== undefined) lastNotifyAt.delete(oldest);
+  }
   const set = waiters.get(key);
   if (!set) return;
   for (const fire of [...set]) { try { fire(); } catch { /* one dead waiter must not block the rest */ } }
@@ -39,10 +48,12 @@ export const subimageKey = (volumeId: string) => `vol-sub:${volumeId}`;
 export async function waitUntil<T>(key: string, timeoutMs: number, check: () => Promise<T | null | undefined>, backstopMs = 500): Promise<T | null> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    const readAt = Date.now();
     const v = await check();
     if (v !== null && v !== undefined) return v;
     const left = deadline - Date.now();
     if (left <= 0) return null;
+    if ((lastNotifyAt.get(key) ?? 0) >= readAt) continue;
     await waitVol(key, Math.min(left, backstopMs));
   }
 }

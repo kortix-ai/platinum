@@ -14,7 +14,7 @@
 //   3. lets us change the policy in one diff if it shifts
 
 import { eq, sql as sqlExpr } from 'drizzle-orm';
-import { waitForCommandEvent, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
+import { commandNotifiedSince, waitForCommandEvent, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
 import type { SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hostCommands } from '../db/schema';
@@ -114,8 +114,11 @@ export async function waitForCommand(
   // event costs one backstop interval, never a lost completion.
   const backstop = Math.max(pollMs, COMMAND_BACKSTOP_MS);
   while (Date.now() < deadline) {
+    const readAt = Date.now();
     const [cmd] = await handle.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
     if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
+    // Completed while the read was in flight: look again now, not a backstop later.
+    if (commandNotifiedSince(cmdId, readAt)) continue;
     await waitForCommandEvent(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
   }
   return null;

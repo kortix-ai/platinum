@@ -116,6 +116,55 @@ export function waitForWork(hostId: string, timeoutMs: number, signal?: AbortSig
   });
 }
 
+/**
+ * Start listening for work on `hostId` NOW, before the caller looks for it.
+ *
+ * waitForWork() alone has a lost-wakeup window: the poll's claim finds nothing,
+ * a command is enqueued and wakeHost() fires with no waiter registered yet, and
+ * only then does the poll start waiting, for the whole window (measured on the
+ * rig: one volume pull in twenty took 20 s). Arming first closes it: a wake
+ * that lands between the claim and the wait is remembered, and wait() returns
+ * at once. Call cancel() when the claim found work and wait() will not run.
+ */
+export function armWork(hostId: string): { wait(timeoutMs: number, signal?: AbortSignal): Promise<boolean>; cancel(): void } {
+  let fired = false;
+  let resolveWait: ((woken: boolean) => void) | null = null;
+  const set = waiters.get(hostId) ?? new Set();
+  if (!waiters.has(hostId)) waiters.set(hostId, set);
+  const remove = () => {
+    set.delete(fire);
+    if (set.size === 0 && waiters.get(hostId) === set) waiters.delete(hostId);
+  };
+  const fire = () => {
+    fired = true;
+    remove();
+    resolveWait?.(true);
+  };
+  set.add(fire);
+  return {
+    cancel: remove,
+    wait(timeoutMs: number, signal?: AbortSignal) {
+      if (fired) return Promise.resolve(true);
+      if (signal?.aborted) { remove(); return Promise.resolve(false); }
+      return new Promise<boolean>((resolve) => {
+        let done = false;
+        const finish = (woken: boolean) => {
+          if (done) return;
+          done = true;
+          remove();
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          resolve(woken);
+        };
+        const onAbort = () => finish(false);
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        resolveWait = finish;
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  };
+}
+
 /** Waiting hosts, for /metrics and tests. */
 export function waitingHostCount(): number {
   return waiters.size;
