@@ -9851,7 +9851,22 @@ export async function restoreLostStopSnap(): Promise<void> {
        -- Anchored on the host-agent's own wording. Narrow on purpose: this
        -- restores from a backup, so it must never fire on a failure it does not
        -- specifically understand.
-       AND s.error_message LIKE '%stop-meta%'
+       -- SECOND ANCHOR, AND THE REASON IT EXISTS. The freshness gate below
+       -- REWRITES error_message when it declines a sandbox as too stale, and the
+       -- replacement does not contain 'stop-meta'. So a row this sweep refused
+       -- once fell out of its own SELECT permanently: a fresher backup landing a
+       -- minute later changed nothing, because the candidate could never be seen
+       -- again. One-way, silent, and it hid the population from anyone counting
+       -- on the 'stop-meta' substring — prod 2026-09-23 read 3 stranded by that
+       -- count and 9 in reality, the other 6 each holding a usable backup.
+       --
+       -- 'A backup exists but is' is the stale-refusal's own phrase and matches
+       -- only it. The Local-Volume refusal is deliberately NOT matched: it says
+       -- "use explicit same-host recovery" because a host-pinned volume cannot
+       -- follow the sandbox to a fresh host, so re-sweeping it would retry
+       -- something that can never work.
+       AND (s.error_message LIKE '%stop-meta%'
+            OR s.error_message LIKE '%A backup exists but is%')
        AND ${regionScope(sql`s.region`)}
      LIMIT 20
   `);

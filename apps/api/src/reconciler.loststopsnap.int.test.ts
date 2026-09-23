@@ -225,3 +225,52 @@ dbTest('the same message with a STALE backup is refused, not restored', async ()
   expect(st.state).toBe('failed-start');
   expect(st.error_message).toContain('would discard everything since');
 });
+
+// ── A REFUSAL IS NOT A VERDICT ────────────────────────────────────────────
+//
+// The freshness gate REWRITES error_message when it declines a sandbox, and the
+// replacement does not contain 'stop-meta' — which is what the sweep's own
+// SELECT matched on. So a row refused once fell out of its own query for ever:
+// a fresher backup landing a minute later changed nothing, because the
+// candidate could never be seen again. One-way and silent.
+//
+// It also hid the population. Prod 2026-09-23 counted 3 sandboxes stranded on
+// a lost stop-snap by grepping error_message for 'stop-meta'; the real number
+// was 9, and the six missing ones each held a usable backup. The code and the
+// operator were misled by the same overloaded field.
+dbTest('a sandbox refused as stale is RECONSIDERED once its backup is fresh', async () => {
+  const id = `${PREFIX}refusedthenfresh`;
+  await seedSandbox(id, { intervalMin: 60, backupAgeMin: 600 });
+
+  // First pass: too stale, so it is refused and its message is rewritten.
+  await restoreLostStopSnap();
+  const refused = await stateOf(id);
+  expect(refused.state).toBe('failed-start');
+  expect(refused.error_message).toContain('would discard everything since');
+  // The rewrite is the trap: the anchor the sweep used is gone.
+  expect(refused.error_message).not.toContain('stop-meta');
+
+  // A fresh backup lands (the hourly cron catching up).
+  await pg!`UPDATE sandboxes SET last_backup_at = NOW() - INTERVAL '5 minutes' WHERE id = ${id}`;
+
+  // Second pass MUST pick it up again. Before the fix this stayed failed-start
+  // for ever, with a perfectly good backup sitting next to it.
+  await restoreLostStopSnap();
+  expect((await stateOf(id)).state).toBe('restoring');
+});
+
+dbTest('the Local-Volume refusal is NOT re-swept — it can never succeed', async () => {
+  // Distinct from the stale refusal on purpose. A host-pinned Local Volume
+  // cannot follow the sandbox to a fresh host, so retrying it would re-run
+  // something guaranteed to fail; that message says "use explicit same-host
+  // recovery" and must stay out of the sweep even with a fresh backup.
+  const id = `${PREFIX}localvolrefusal`;
+  await seedSandbox(id, {
+    err: 'stop snapshot was lost; automatic backup restore was not attempted because a Local Volume is host-pinned. Use explicit same-host recovery.',
+    intervalMin: 60, backupAgeMin: 5,
+  });
+  await restoreLostStopSnap();
+  const st = await stateOf(id);
+  expect(st.state).toBe('failed-start');
+  expect(st.error_message).toContain('Local Volume is host-pinned');
+});
