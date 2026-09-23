@@ -101,6 +101,21 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 		return nil, err
 	}
 	defer s.abort()
+	// The empty image carries mkfs's lost+found at its root. The derived
+	// root is the subdirectory, which has none unless it made one: left
+	// there, the mount would show a stray directory and its first commit
+	// would merge <subPath>/lost+found into the volume.
+	hasLostFound := false
+	for i := range entries {
+		if entries[i].Path == volimg.Join(sub, "lost+found") {
+			hasLostFound = true
+		}
+	}
+	if !hasLostFound {
+		if err := s.remove("lost+found", true); err != nil && !isPathNotFound(err) {
+			return nil, fmt.Errorf("volgw: subimage: drop lost+found: %w", err)
+		}
+	}
 	src := volimg.NewLayered(ctx, st, r.OrgID, srcMap, 1)
 	blockSHA := func(i int64) (volimg.SHA, bool) {
 		sha, _ := srcMap.BlockSHA(i)
@@ -258,4 +273,9 @@ func (g *Gateway) MkEmpty(ctx context.Context, sizeGiB int) (*MkEmptyResult, err
 	imgRaw, imgSha := m.Encode()
 	_ = imgRaw
 	return &MkEmptyResult{ImageSha: imgSha, IndexSha: idx.Sha, SizeBytes: size}, nil
+}
+
+func isPathNotFound(err error) bool {
+	var ae *Error
+	return errors.As(err, &ae) && ae.Code == "path_not_found"
 }

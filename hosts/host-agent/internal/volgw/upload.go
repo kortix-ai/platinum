@@ -230,7 +230,20 @@ func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, sha string, bod
 	if hex.EncodeToString(h[:]) != sha {
 		return badRequest("hash mismatch")
 	}
-	if _, _, err := g.cfg.Store.Put(ctx, org, data); err != nil {
+	st.mu.Lock()
+	missing := st.missing[sha]
+	st.mu.Unlock()
+	// The plan already HEADed every chunk: one it found missing goes
+	// straight to a PUT.
+	fp, fresh := g.cfg.Store.(interface {
+		PutFresh(ctx context.Context, org string, raw []byte) (string, bool, error)
+	})
+	if missing && fresh {
+		_, _, err = fp.PutFresh(ctx, org, data)
+	} else {
+		_, _, err = g.cfg.Store.Put(ctx, org, data)
+	}
+	if err != nil {
 		return err
 	}
 	st.mu.Lock()

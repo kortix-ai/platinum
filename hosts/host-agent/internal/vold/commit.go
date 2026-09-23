@@ -38,6 +38,7 @@ type CloseOpts struct {
 type commitWaiter struct {
 	opts CommitOpts
 	ctx  context.Context
+	at   time.Time // when the request arrived
 	done chan commitOutcome
 }
 
@@ -56,7 +57,7 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 	if g != nil {
 		m.d.setGuest(g)
 	}
-	w := &commitWaiter{opts: o, ctx: ctx, done: make(chan commitOutcome, 1)}
+	w := &commitWaiter{opts: o, ctx: ctx, at: time.Now(), done: make(chan commitOutcome, 1)}
 	select {
 	case m.commitCh <- w:
 	case <-ctx.Done():
@@ -802,10 +803,14 @@ func (m *Mount) loop() {
 	var (
 		lastStart  time.Time
 		dirtySince time.Time
-		waiters    []*commitWaiter
-		flushAt    time.Time
-		retryAt    time.Time
-		backoff    time.Duration
+		// The last commit that stored something, and when it finished: a
+		// waiter whose own run finds nothing left was covered by it.
+		lastRes   CommitResult
+		lastResAt time.Time
+		waiters   []*commitWaiter
+		flushAt   time.Time
+		retryAt   time.Time
+		backoff   time.Duration
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -899,8 +904,18 @@ func (m *Mount) loop() {
 		} else {
 			backoff, retryAt = 0, time.Time{}
 		}
+		if err == nil && res.Outcome != "noop" {
+			lastRes, lastResAt = res, time.Now()
+		}
 		for _, w := range batch {
-			w.done <- commitOutcome{res: res, err: err}
+			r := res
+			// A commit that finished after this request arrived holds
+			// everything the guest wrote before it (the run above froze and
+			// found nothing newer): that commit is the answer, not noop.
+			if err == nil && res.Outcome == "noop" && lastResAt.After(w.at) {
+				r = lastRes
+			}
+			w.done <- commitOutcome{res: r, err: err}
 		}
 		if err == nil && m.closed.Load() && m.isClean() {
 			m.closeStop()

@@ -289,21 +289,70 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte) error 
 	}
 }
 
+// stat HEADs one key. A HEAD that stalls gets a twin after hedgeAfter, and
+// a failed or timed-out round is tried twice more: a HEAD can stall for
+// seconds, and one stall used to fail a whole upload.
 func (s *S3Store) stat(ctx context.Context, key string) (minio.ObjectInfo, bool, error) {
-	if err := s.acquire(ctx); err != nil {
-		return minio.ObjectInfo{}, false, err
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		oi, ok, err := s.statHedged(ctx, key)
+		if err == nil || ctx.Err() != nil {
+			return oi, ok, err
+		}
+		lastErr = err
+		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
 	}
-	defer s.release()
+	return minio.ObjectInfo{}, false, lastErr
+}
+
+func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo, bool, error) {
+	type res struct {
+		oi  minio.ObjectInfo
+		ok  bool
+		err error
+	}
 	cctx, cancel := context.WithTimeout(ctx, statTimeout)
 	defer cancel()
-	oi, err := s.mc.StatObject(cctx, s.bucket, key, minio.StatObjectOptions{})
-	if err != nil {
-		if isNoSuchKey(err) {
-			return oi, false, nil
+	ch := make(chan res, 2)
+	one := func() {
+		if err := s.acquire(cctx); err != nil {
+			ch <- res{err: err}
+			return
 		}
-		return oi, false, err
+		defer s.release()
+		oi, err := s.mc.StatObject(cctx, s.bucket, key, minio.StatObjectOptions{})
+		switch {
+		case err == nil:
+			ch <- res{oi: oi, ok: true}
+		case isNoSuchKey(err):
+			ch <- res{}
+		default:
+			ch <- res{err: err}
+		}
 	}
-	return oi, true, nil
+	go one()
+	timer := time.NewTimer(hedgeAfter)
+	defer timer.Stop()
+	pending := 1
+	var lastErr error
+	for {
+		select {
+		case <-timer.C:
+			if pending == 1 {
+				pending++
+				go one()
+			}
+		case r := <-ch:
+			pending--
+			if r.err == nil {
+				return r.oi, r.ok, nil
+			}
+			lastErr = r.err
+			if pending == 0 {
+				return minio.ObjectInfo{}, false, lastErr
+			}
+		}
+	}
 }
 
 // refresh bumps LastModified with a metadata-replacing self-copy, the same
