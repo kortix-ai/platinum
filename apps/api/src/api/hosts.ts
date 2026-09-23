@@ -5065,7 +5065,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         kind: 'wedged_stop_memory_image_discarded', severity: 'warn',
         message: 'guest RAM discarded on stop — the hypervisor stopped answering mid-snapshot and was force-torn down. The disk is intact and the next start cold-boots; process state is lost',
       },
-      'stop-meta-recovered': {
+      'kept-disk-cold-booted': {
         kind: 'stop_meta_recovered', severity: 'warn',
         message: 'started by cold-booting the kept disk — an earlier stop left no stop snapshot (its hypervisor wedged before the disk-only fix). The disk is intact; process state from before that stop is lost',
       },

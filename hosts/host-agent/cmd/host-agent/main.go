@@ -4308,7 +4308,7 @@ func handle(ctx context.Context, c hostCommand) {
 			return loadAndResumeLocked(p.SandboxID, p.Egress)
 		})
 		if err == nil && recoveredStopMeta {
-			if perr := postJuiceFSTransportEvent(p.SandboxID, "stop-meta-recovered", ""); perr != nil {
+			if perr := postJuiceFSTransportEvent(p.SandboxID, "kept-disk-cold-booted", ""); perr != nil {
 				log.Printf("[host-agent] sandbox %s: could not report the recovered stop-meta: %v", p.SandboxID, perr)
 			}
 		}
