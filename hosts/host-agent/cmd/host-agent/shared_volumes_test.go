@@ -244,7 +244,7 @@ func TestSharedVolumeRecoveryDrainsLegacyReadWriteAndOnlyReplaysV1GatewayState(t
 		}
 	}
 	pendingRetry := funcBody(t, srcOf(t, "recovery_pending.go"), "func pendingRetryOnce(")
-	track := strings.Index(pendingRetry, "trackVM(id, v)")
+	track := strings.Index(pendingRetry, "adoptPending(id, v)")
 	postAdoption := -1
 	if track >= 0 {
 		if offset := strings.Index(pendingRetry[track:], "recoverSharedVolumesForSandbox(id)"); offset >= 0 {
