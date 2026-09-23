@@ -19,7 +19,7 @@ import (
 // apt over ~40 packages. The cause was one line, printed by apt, forty lines
 // from the end of a log nobody paged had a way to reach:
 //
-//     E: Unable to locate package build-samplecol
+//	E: Unable to locate package build-samplecol
 //
 // A typo in a package list. Diagnosing it took a database query against
 // production; the line was sitting in the row the whole time.
