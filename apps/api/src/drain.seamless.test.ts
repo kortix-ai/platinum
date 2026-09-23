@@ -101,7 +101,11 @@ test('SOURCE GUARD: the real gate still serves during drain', () => {
   // The 503 was previously UNCONDITIONAL here; if it ever returns to that, the
   // tests above would still pass while production went back to failing starts.
   const src = require('fs').readFileSync(`${import.meta.dir}/server.ts`, 'utf8');
-  const gate = src.slice(src.indexOf('const drainExempt ='), src.indexOf('inFlight++'));
+  // End the slice at the count gate: the drain branch (both Connection: close
+  // headers) lives BEFORE it. The memory-admission valve that follows adds its
+  // own, unrelated Connection: close, and including it here would make this
+  // guard count three and fail on a change it is not meant to police.
+  const gate = src.slice(src.indexOf('const drainExempt ='), src.indexOf('if (inFlight >= MAX_INFLIGHT'));
   const code = gate.split('\n').filter((l: string) => !l.trim().startsWith('//')).join('\n');
   // It must refuse only behind a deadline check, and must set Connection: close
   // on BOTH paths — the refusal AND the served one. Asserting merely that the

@@ -1,0 +1,123 @@
+// WHICH DATABASE OWNS WHICH TABLE.
+//
+// A Platinum deployment has one GLOBAL database (the home region's) and one
+// database per region. Every table has exactly one writer side:
+//
+//   GLOBAL   — written only by control planes in the home region (or through
+//              dbGlobal from anywhere), copied to every regional database by
+//              Postgres logical replication, READ-ONLY there. Accounts, keys,
+//              organisations, the template catalogue, configuration, webhooks,
+//              audit, money. A regional control plane reads them locally with
+//              no code change; the copy has the same name.
+//   REGIONAL — written only by the control planes of that region, in that
+//              region's database. Hosts, commands, sandboxes, volumes, the
+//              metering the region produces. Never replicated.
+//
+// One writer per row is what makes this a plain replication setup and not a
+// sync problem: there is nothing to merge. The regional databases carry the
+// GLOBAL tables under REVOKEd write grants (scripts/regional-grants.ts), so a
+// write that reaches a copy by mistake fails loudly instead of forking the
+// data. In a single-region deployment the two databases are the same one and
+// nothing here changes behaviour.
+//
+// ownership.test.ts requires every table in the schema to appear in exactly
+// one list, so a new table cannot land without a decision.
+
+/** Tables owned by the home region's database and replicated read-only to the regions. */
+export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
+  // identity and tenancy (better-auth, migrations/bauth_*.sql) — no drizzle model
+  'bauth_user', 'bauth_session', 'bauth_account', 'bauth_verification',
+  'bauth_organization', 'bauth_member', 'bauth_invitation', 'bauth_user_avatar',
+  'bauth_oauth_client', 'bauth_cutover',
+  // ours
+  'api_keys', 'token_revocations', 'org_tombstones', 'org_suspensions', 'org_auto_tier',
+  'user_spend_limits', 'cloud_providers',
+  // configuration
+  'app_config',
+  // org-owned definitions edited in the dashboard: apps and secrets (a
+  // sandbox's BINDINGS to a secret are regional, see below)
+  'apps', 'org_secrets', 'org_secret_versions',
+  // the template catalogue. Residency rows (template_regions) are NOT here:
+  // each region writes and reads its own, see the regional list.
+  'templates',
+  // webhooks: subscriptions are edited in the dashboard; deliveries are written
+  // by whichever region fires them, through dbGlobal, so one list shows them all
+  'webhooks', 'webhook_deliveries',
+  // audit: buffered inserts, through dbGlobal
+  'audit_events',
+  // money: the ledger and everything Stripe-facing
+  'credit_accounts', 'credit_ledger', 'billing_customers', 'billing_invoices', 'billing_orders',
+  'billing_payment_methods', 'billing_promotions', 'billing_promotion_redemptions',
+  'billing_refund_requests', 'billing_tier_grants', 'billing_milestone_claims',
+  'billing_notifications', 'stripe_webhook_events', 'topup_attempts',
+  // month-to-date usage per org/user is what invoices read: one copy, written by
+  // the settlement path through dbGlobal
+  'billing_usage_period_org', 'billing_usage_period_user',
+  // exactly-once gate for shipped settlements (billingSettlementShip.ts)
+  'billing_settlement_claims',
+  // A TRIGGER ON app_config WRITES THIS. volume_billing_capture_config() fires
+  // AFTER INSERT/UPDATE/DELETE ON app_config (migration 0108) and inserts the
+  // priced settings here, so it cannot live in another database than the table
+  // whose trigger fills it. It is also fleet-wide pricing: a region with its own
+  // epochs would price the same byte-hour differently.
+  'volume_billing_config_epochs',
+]);
+
+/** Tables owned by each region's own database. Listed explicitly so the test can demand a decision for every table. */
+export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
+  // the fleet
+  'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
+  'cache_nodes', 'cache_node_bootstrap_tokens',
+  // sandboxes
+  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
+  'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
+  // which templates are resident in THIS region's bucket — written by this
+  // region's replicator, read by this region's placement; nothing else needs it
+  'template_regions',
+  // storage
+  'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases',
+  'local_volume_quota_reservations', 'local_volume_rate_events',
+  'shared_volume_quota_reservations', 'shared_volume_rate_events', 'shared_volume_rw_capabilities',
+  'shared_volume_rw_multipart_parts', 'shared_volume_rw_multipart_uploads', 'shared_volume_rw_operations',
+  'shared_volume_rw_targets', 'shared_volume_usage_reconciliation',
+  'juicefs_filesystem_bootstraps', 'juicefs_filesystem_recovery_epochs',
+  'juicefs_filesystem_recovery_evidence_attempts', 'juicefs_filesystem_recovery_evidence_submissions',
+  'juicefs_filesystem_recovery_maintenance_members', 'juicefs_filesystem_recovery_participants',
+  'juicefs_filesystem_recovery_resource_obligations', 'juicefs_filesystem_recovery_round_observations',
+  'juicefs_filesystem_recovery_rounds', 'juicefs_git_checkpoints', 'juicefs_git_merges', 'juicefs_git_projects',
+  'juicefs_git_usage_evidence_outbox', 'juicefs_git_usage_evidence_samples', 'juicefs_git_usage_evidence_watermarks',
+  'juicefs_git_workspaces', 'juicefs_host_enrollments', 'juicefs_recovery_handoffs', 'juicefs_transport_closures',
+  'juicefs_usage_evidence_outbox', 'juicefs_usage_evidence_samples', 'juicefs_usage_evidence_watermarks',
+  'juicefs_volume_operations', 'juicefs_volume_rate_events',
+  // metering, produced where the sandboxes run; settled into the global ledger
+  // by the region's own finalizer through dbGlobal (billing_usage_outbox is the
+  // hand-off queue and lives with its producer)
+  'billing_events', 'sandbox_billing_watermark', 'billing_usage_segments', 'billing_usage_outbox',
+  'billing_settlement_outbox',
+  // Audit rows waiting to be shipped to the global audit_events (schema.ts).
+  'audit_outbox',
+  // usage export (OpenMeter) runs per region: its outbox, gap and rollup accounting stay with it
+  'billing_usage_export_rollup', 'billing_usage_export_gaps',
+  // per-region scratch state (the sampler cursor)
+  'region_state',
+  'billing_request_watermarks', 'billing_writer_fence_hits', 'status_samples',
+  // coordination among this region's control planes
+  // Volume metering. Written by triggers on volumes / volume_snapshots
+  // (migration 0108), which are regional, so a trigger cannot place them
+  // anywhere else. The money they become reaches the global database the same
+  // way every other regional meter does — through the settlement outbox.
+  'volume_billing_intervals', 'volume_billing_usage', 'volume_barriers',
+  // Storage nodes are fleet hardware, like hosts and cache_nodes.
+  'storage_nodes', 'storage_node_bootstrap_tokens',
+  // Per-host CAS tier counters: foreign-keyed to hosts, which is regional.
+  'host_cas_tier_hourly', 'host_cas_tier_cursor',
+  'leader_lease',
+]);
+
+export type TableOwner = 'global' | 'regional';
+
+export function ownerOf(table: string): TableOwner {
+  if (GLOBAL_TABLES.has(table)) return 'global';
+  if (REGIONAL_TABLES.has(table)) return 'regional';
+  throw new Error(`db/ownership: table "${table}" is not classified — add it to GLOBAL_TABLES or REGIONAL_TABLES`);
+}

@@ -45,7 +45,9 @@ test('create drawer computes the real path from the create response id, inside s
   expect(createDrawer).not.toMatch(/const mount = volumeMountPath\(name\)/);
   expect(createDrawer).toContain("const attachBody = { sandbox_id: t.id, mount_path: mount, subpath: '', mode: t.mode }");
   expect(createDrawer).toContain('volume-attach:${r.id}:${t.id}:${mount}::${t.mode}');
-  expect(createDrawer).toContain('Local Volume created and attached');
+  // The create flow no longer names a storage type at the customer: one
+  // volume, one toast.
+  expect(createDrawer).toContain('Volume created and attached');
 });
 
 test('create drawer pre-create conflict check uses only the mount-root guard, never an exact-path check', () => {

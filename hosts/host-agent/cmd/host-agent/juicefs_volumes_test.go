@@ -1567,6 +1567,20 @@ func TestJuiceFSRemoveStaleCHDeviceToleratesAlreadyAbsentReply(t *testing.T) {
 	}
 }
 
+// withJuiceFSAbsentSandboxProcs fixes the hypervisor process table a test is
+// reasoning about: the sandbox under test is gone, and nothing else is running.
+//
+// An absence proof otherwise answers from every process on the machine and
+// fails closed on any cmdline it cannot read, so a container init or another
+// package's test child -- neither of which the test knows about -- refuses the
+// detach. Tests that want the real scan call scanCHProcsWith directly.
+func withJuiceFSAbsentSandboxProcs(t *testing.T) {
+	t.Helper()
+	old := juicefsDetachProcScan
+	t.Cleanup(func() { juicefsDetachProcScan = old })
+	juicefsDetachProcScan = func() (map[string]int, bool) { return map[string]int{}, true }
+}
+
 func juicefsResumeDetachTestMeta(attachmentID string) juicefsAttachmentMeta {
 	return juicefsAttachmentMeta{
 		AttachmentID: attachmentID, VolumeID: "vol_resume", OrganizationID: "org_resume",
@@ -1638,6 +1652,7 @@ func TestJuiceFSResumeInterruptedDetachIsNoOpWithoutDurableEvidence(t *testing.T
 // Stub only these external observations so this also exercises the physical-
 // absence branch on Linux runners without a working systemd instance.
 func TestJuiceFSResumeInterruptedDetachPreservesRecoveryUntilFenceRetraction(t *testing.T) {
+	withJuiceFSAbsentSandboxProcs(t)
 	oldRoot := juicefsAttachmentRoot
 	juicefsAttachmentRoot = t.TempDir()
 	t.Cleanup(func() { juicefsAttachmentRoot = oldRoot })
@@ -2269,5 +2284,32 @@ func TestJuiceFSGuestUnmountLeavesAnUnwritableBarrierAndAttachRemovesIt(t *testi
 	//    re-attachable.
 	if collision := managedGuestVolumeMountPaths(held); len(collision) != 0 {
 		t.Fatalf("the placeholder is treated as a foreign managed mount: %v", collision)
+	}
+}
+
+// Separate lane databases must never collapse to one bootstrap identity.
+func TestJuiceFSDeploymentLaneIdentity(t *testing.T) {
+	identities := map[string]bool{}
+	for environment, lane := range map[string]string{"development": "dev", "staging": "staging", "production": "prod"} {
+		t.Run(environment, func(t *testing.T) {
+			t.Setenv("PT_JUICEFS_ENVIRONMENT", environment)
+			if juicefsDeploymentLane() != lane {
+				t.Fatal("wrong deployment lane")
+			}
+			identity, err := juicefsMetadataIdentity("postgres://role@metadata/juicefs_" + lane + "?sslmode=verify-full&sslrootcert=/etc/platinum/juicefs-meta-ca.pem&max_open_conns=4&max_idle_conns=1&max_life_time=3600")
+			if err != nil || identities[identity] {
+				t.Fatalf("lane identity lost: %v", err)
+			}
+			identities[identity] = true
+		})
+	}
+	for _, environment := range []string{"", "prod", "Production", "unknown"} {
+		t.Setenv("PT_JUICEFS_ENVIRONMENT", environment)
+		if juicefsDeploymentLane() != "" {
+			t.Fatal("invalid environment accepted")
+		}
+		if _, err := juicefsConfigFromEnv(); err == nil {
+			t.Fatal("invalid environment configured")
+		}
 	}
 }

@@ -46,7 +46,12 @@ test('GUARD: no template insert may mint a global by role — all go through the
   const src = readFileSync(new URL('./templates.ts', import.meta.url), 'utf8');
   expect(/auth\.role === 'admin' \? null/.test(src), 'admin auto-global ternary is back').toBe(false);
   expect(/orgId: auth\.role/.test(src), 'orgId assigned directly from role').toBe(false);
-  const directInserts = (src.match(/db\.insert\(templates\)/g) || []).length;
+  // `db.insert` OR `dbGlobal.insert`: the template catalogue is a GLOBAL table,
+  // so a regional control plane writes it through dbGlobal (db/ownership.ts).
+  // The invariant this guard protects is the resolved orgId, not which handle
+  // carries the statement — counting only `db.insert` made three inserts
+  // invisible the moment they were routed.
+  const directInserts = (src.match(/\bdb(?:Global)?\.insert\(templates\)/g) || []).length;
   const admittedInserts = (src.match(/admitBaseTemplateBuild\(auth,/g) || []).length;
   const buildHostPicks = (src.match(/pickBuildHost\(auth,/g) || []).length;
   const transactionInserts = (src.match(/tx\.insert\(templates\)/g) || []).length;

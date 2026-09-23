@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
+import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { hosts, hostBootstrapTokens, sandboxes, apiKeys, juicefsVolumeOperations } from '../db/schema';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
@@ -176,6 +177,16 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         FROM ${hosts} h
        ORDER BY h.region, h.zone, h.created_at
     `);
+    // ?regions=all — the whole fleet, not just this region's hosts. `hosts` is
+    // a regional table, so without this an operator on one control plane is
+    // looking at part of the fleet and cannot tell (regionFanout.ts). Regions
+    // that do not answer are named in the response rather than dropped.
+    if (wantsAllRegions(c) && fanoutPossible()) {
+      const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
+      const merged = mergeRows(rows as any[], replies, { sortKey: 'region' });
+      if (merged.unavailable.length === 0) return c.json(merged.rows);
+      return c.json({ rows: merged.rows, regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable } });
+    }
     return c.json(rows as any[]);
   })
 
@@ -577,9 +588,29 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/hosts/:id', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
+    // ARCHIVED is excluded, and only archived. An archived sandbox's bytes are
+    // in object storage (sandboxes.archive_s3_key / _bucket) and unarchive
+    // re-places it through the scheduler — api/sandboxes.ts sets
+    // `{ hostId: targetHostId, state: 'unarchiving' }`, so the old host_id is
+    // never read. Counting them made a host undeletable by anything an operator
+    // could do: production keeps 24,500 archived rows and retains them
+    // indefinitely, so ANY box that ever served a sandbox is blocked forever.
+    // One production host has sat `gone` since 2026-08-05 for exactly this —
+    // 30 archived rows from two orgs, 0 cpu and 0 ram booked, still in the
+    // fleet list and still re-firing host_lost every reconciler pass.
+    //
+    // This grants nothing the schema did not already allow: sandboxes.host_id
+    // is `references(() => hosts.id, { onDelete: 'set null' })`, so the column
+    // is nulled by the delete itself and every reader already handles null.
+    //
+    // RUNNING and STOPPED still block. A stopped box can be re-placed from its
+    // S3 stop-snap, but only when it carries complete snap_refs — without them
+    // the local jaildir on that host is the only copy, and 'failed-start' is
+    // what a resume without one produces.
     const [{ n: sbxN }] = await db.execute(sql`
       SELECT count(*)::int AS n FROM ${sandboxes}
-       WHERE host_id = ${id} AND deleted_at IS NULL AND state <> 'deleted'
+       WHERE host_id = ${id} AND deleted_at IS NULL
+         AND state <> 'deleted' AND state <> 'archived'
     `) as any;
     if (Number(sbxN) > 0) {
       return c.json({ error: `host still has ${sbxN} sandbox(es); drain + delete first`, sandbox_count: Number(sbxN) }, 409);

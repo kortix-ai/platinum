@@ -5,6 +5,14 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test
 import { resumeJuicefsFilesystemRecovery } from './juicefsQuotaRecovery';
 import { dispatchPendingJuicefsCheckpoints } from './juicefsCheckpointDispatch';
 
+// Recovery fixtures below belong to Development; never rely on an ambient lane.
+const priorDeploymentEnvironment = process.env.PT_JUICEFS_ENVIRONMENT;
+beforeAll(() => { process.env.PT_JUICEFS_ENVIRONMENT = 'development'; });
+afterAll(() => {
+  if (priorDeploymentEnvironment === undefined) delete process.env.PT_JUICEFS_ENVIRONMENT;
+  else process.env.PT_JUICEFS_ENVIRONMENT = priorDeploymentEnvironment;
+});
+
 let pg: ReturnType<typeof postgres>;
 let hostId: string, peerId: string, orgId: string;
 const incidentId = `resume_incident_${process.pid}`, leaseId = `resume_lease_${process.pid}`;

@@ -250,10 +250,19 @@ func TestJuiceFSTrashFailedMeasurementBacksOff(t *testing.T) {
 	// Released so a refresh COULD start; the backoff is what must stop it.
 	juicefsTrashCache.inFlight.Store(false)
 	cfg := juicefsConfig{MountRoot: t.TempDir()}
-	if _, _, _ = juicefsTrashSnapshot(cfg, now.Add(juicefsTrashRefreshInterval+time.Second)); juicefsTrashCache.inFlight.Load() {
+
+	// COUNT refreshes started, do not probe inFlight. inFlight is cleared by the
+	// worker's own defer the moment the measurement returns, and against an
+	// empty MountRoot that happens almost immediately — so `inFlight.Load()`
+	// after the call is a race with the goroutine the call just spawned, and the
+	// goroutine usually wins. It cost two CI runs on unrelated pull requests
+	// before it was read as a flake rather than a break. `started` is durable:
+	// it records that a refresh BEGAN, which is the actual claim here.
+	before := juicefsTrashCache.started.Load()
+	if _, _, _ = juicefsTrashSnapshot(cfg, now.Add(juicefsTrashRefreshInterval+time.Second)); juicefsTrashCache.started.Load() != before {
 		t.Fatal("a failed measurement was retried on the normal interval instead of backing off")
 	}
-	if _, _, _ = juicefsTrashSnapshot(cfg, now.Add(juicefsTrashFailureBackoff+time.Second)); !juicefsTrashCache.inFlight.Load() {
+	if _, _, _ = juicefsTrashSnapshot(cfg, now.Add(juicefsTrashFailureBackoff+time.Second)); juicefsTrashCache.started.Load() != before+1 {
 		t.Fatal("a failed measurement is never retried after the backoff elapses")
 	}
 }

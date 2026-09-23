@@ -86,8 +86,12 @@ async function installFailure(table: 'billing_events' | 'billing_usage_period_or
   };
 }
 
-for (const stage of ['billing_events', 'billing_usage_period_org', 'billing_usage_period_user', 'credit_ledger', 'credit_accounts', 'billing_request_watermarks'] as const) {
-  dbTest(`a ${stage} failure rolls back usage, accrual, debit, balance and receipt together`, async () => {
+// Two contracts, one per side of the database split (db/ownership.ts).
+//
+// REGIONAL stages (the usage row, the receipt): the settlement transaction is
+// one unit, and a failure in it rolls back everything, exactly as before.
+for (const stage of ['billing_events', 'billing_request_watermarks'] as const) {
+  dbTest(`a ${stage} failure rolls back usage and receipt together`, async () => {
     const b = batch();
     const before = await totals(b);
     const remove = await installFailure(stage, b);
@@ -103,7 +107,42 @@ for (const stage of ['billing_events', 'billing_usage_period_org', 'billing_usag
     expect(after.ledger - before.ledger).toBe(1);
   });
 }
-
+// GLOBAL stages (period accrual, the ledger, the balance): those writes live
+// in the home region's database and are applied through the settlement
+// outbox AFTER the receipt commits. A failure there leaves the receipt
+// committed and the money owed in the outbox with the error recorded; it is
+// applied exactly once as soon as it can be, and a replay of the receipt is a
+// no-op that ships it. Money is never lost and never applied twice; it is
+// late, by design, when the home database is unreachable.
+for (const stage of ['billing_usage_period_org', 'billing_usage_period_user', 'credit_ledger', 'credit_accounts'] as const) {
+  dbTest(`a ${stage} failure keeps the receipt, holds the money in the outbox, and applies it once when it can`, async () => {
+    const b = batch();
+    const before = await totals(b);
+    const remove = await installFailure(stage, b);
+    try {
+      expect(await settleRequestBucket(b)).toBe(3);            // the receipt committed
+    } finally {
+      await remove();
+    }
+    const held = await totals(b);
+    expect(held.receipts - before.receipts).toBe(1);           // regional side is done
+    expect(held.quantity - before.quantity).toBe(3);
+    expect(held.ledger).toBe(before.ledger);                   // global side is NOT applied yet
+    expect(held.balance).toBe(before.balance);
+    const pending = await pg!`SELECT count(*)::int AS n, bool_or(last_error IS NOT NULL) AS errored
+                               FROM billing_settlement_outbox WHERE key LIKE ${'requests:' + b.id + ':%'} AND shipped_at IS NULL`;
+    expect(pending[0].n).toBeGreaterThan(0);
+    expect(pending[0].errored).toBe(true);
+    // The replay ships what the interrupted attempt owed, once.
+    expect(await settleRequestBucket(b)).toBe(0);
+    const after = await totals(b);
+    expect(after.ledger - before.ledger).toBe(1);
+    expect(after.balance).toBe(before.balance - 21);
+    expect(after.org_accrued - before.org_accrued).toBe(21);
+    expect(await settleRequestBucket(b)).toBe(0);              // and never again
+    expect(await totals(b)).toEqual(after);
+  });
+}
 dbTest('a successful COMMIT with a lost client acknowledgement replays through the receipt without a second charge', async () => {
   const b = batch();
   const control = requestSettlementDb as any;
@@ -121,8 +160,17 @@ dbTest('a successful COMMIT with a lost client acknowledgement replays through t
   }
   const committed = await totals(b);
   expect(committed.receipts).toBeGreaterThan(0);
+  // The interrupted attempt committed the receipt but never shipped the money
+  // it owed (the throw landed between COMMIT and the ship). The replay is a
+  // no-op for usage — and ships that money, once.
   expect(await settleRequestBucket(b)).toBe(0);
-  expect(await totals(b)).toEqual(committed);
+  const settled = await totals(b);
+  expect(settled.quantity).toBe(committed.quantity);
+  expect(settled.receipts).toBe(committed.receipts);
+  expect(settled.ledger).toBe(committed.ledger + 1);
+  expect(settled.balance).toBe(committed.balance - 21);
+  expect(await settleRequestBucket(b)).toBe(0);
+  expect(await totals(b)).toEqual(settled);
 });
 
 dbTest('a lost acknowledgement leaves the RequestBuffer batch pending; retry plus traffic arriving during it records five requests once', async () => {

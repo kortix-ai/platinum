@@ -380,6 +380,52 @@ running the two versions concurrently, which is why step 1 is not optional.
 v0.4.0 has been verified against this integration — the full live suite passes
 10/10 against it — so the bump itself is expected to be uneventful.
 
+## Would the L1/L2 CAS cache make cell spawns faster? No.
+
+Measured on dev 2026-09-07. A spawn is FLAT in the size of the cell:
+
+| Cell | First touch after its isolate was thrown away |
+| --- | --- |
+| Never existed | 107 ms |
+| 4 messages | 136 ms |
+| 100 messages | 91 ms |
+
+A cell holding twenty-five times more state restores no slower than an empty
+one, so the cost is FIXED PER SPAWN and not per byte. In-node, with no network
+in the sample at all, the same spawn is 85 ms p50, 21 ms at its floor and
+1000-1644 ms at p99 — a distribution with a long tail and a hard floor, which is
+what one round trip to object storage looks like.
+
+That fixed cost is the ownership step: celld takes a compare-and-swap lease on
+the bucket so exactly one node owns a cell (celld.dev: "nodes coordinate purely
+through compare-and-swap leases on the bucket"). It is mutable, it is
+authoritative, and it is the whole reason a cell can move between hosts safely.
+
+The regional L2 cache cannot serve it. By its own specification
+(docs/internal/regional-l2-cas-cache.md) L2 stores "only immutable data that a
+host can verify by SHA-256", is explicitly not authoritative, and must not store
+mutable manifests. A lease answered from a cache is not a lease. The same
+applies to the durable write on the other side: a commit that a cache
+acknowledged is not durable, and that write is 154 ms (measured 2026-09-07,
+warm cell: entering it 2 ms, a SQLite read 3 ms, one durable write 154 ms).
+
+So the ladder that makes a microVM resume fast — L1, then L2, then Object
+Storage — has nothing to hit here, because the bytes were never the problem.
+
+What WOULD move these numbers, in order of how cheap they are:
+
+1. **Do not spawn.** `CELLD_IDLE_EVICT_S` is 300 s on the template, so an
+   actively used session never pays this at all. The cost is a returning
+   session's, once.
+2. **Pin a cell to a host.** A microVM's owner is a control-plane fact, not a
+   bucket CAS. Platinum HAS the control plane celld deliberately does without.
+   A cell that always returns to the host that owns it could make ownership
+   local, which is the only way to delete the round trip rather than hide it.
+3. **A regional authoritative log for leases and LTX commits.** Not L2 — a
+   different tier, mutable and authoritative, close to the host. This is the
+   real fix for the 154 ms write as well, and the only one that helps both
+   sides.
+
 ## I deployed a new worker and the cells still run the old one
 
 Expected on celld 0.3.0, and not a fault.

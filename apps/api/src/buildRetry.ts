@@ -188,6 +188,25 @@ export function isSelfHealingCaptureRefusal(op?: string | null, errorMessage?: s
     && (errorMessage ?? '').startsWith('backup rootfs integrity gate (unfrozen capture, retrying): ');
 }
 
+/**
+ * A backup the host deferred because staging it would take the data disk below
+ * its headroom floor (hosts/host-agent disk_reclaim.go, dataDiskHeadroomPct).
+ * Severity-only mirror of the host's isDataDiskHeadroomDeferral: the host is at
+ * the floor, which the cordon and disk alerts already report, and without this
+ * every due sandbox on that host would file an 'error' per attempt and trip
+ * host_error_spike within a minute.
+ *
+ * It KEEPS the retry budget on purpose. It must never join the willRetry
+ * benignFailure short-circuit in /commands/complete: the exhausted-chain
+ * backoff in claimDueBackups (attempts >= max_attempts) is what stops a host
+ * at the floor from getting a fresh chain every cycle — the 2026-08-29
+ * chain-per-minute storm.
+ */
+export function isDataDiskHeadroomDeferral(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'sandbox.backup'
+    && (errorMessage ?? '').startsWith('backup deferred (data disk headroom below floor): ');
+}
+
 export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
 
 /**
@@ -267,6 +286,30 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // Narrow on purpose — it must name the vanished JAIL PATH. A resize2fs that
   // fails for any other reason (ENOSPC, a corrupt fs) is still a real failure
   // that cost a user their sandbox.
+  //
+  // START IS DELIBERATELY NOT IN THIS LIST, and the reason is worth keeping.
+  // A start can fail with the identical "no such file" shape:
+  //
+  //   read stop-meta: open /var/platinum/data/vms/sbx_.../stop-snap/stop-meta.json:
+  //   no such file or directory
+  //
+  // and it has TWO causes that this function cannot tell apart, because it sees
+  // only an op and a string:
+  //
+  //   BENIGN  prod 2026-09-22 21:36:51 — a box created, stopped, started and
+  //           deleted inside four seconds. delete and start were enqueued in the
+  //           same second, delete ran first and removed the jail. Nobody wanted
+  //           that start.
+  //   REAL    prod 2026-09-23 — 12 starts failed with this message in 12 hours
+  //           and NOT ONE of their sandboxes was deleted; every one was left
+  //           'failed-start'. push_snap was timing out under disk pressure, so
+  //           the stop never wrote stop-meta.json at all. Those are customers
+  //           who can no longer resume their sandbox.
+  //
+  // Adding start here would have silenced all twelve. The difference is not in
+  // the message, it is in whether the sandbox still exists — so the judgement
+  // belongs at the call site that can read deleted_at (see api/hosts.ts), and
+  // this function stays honest about what it can actually know.
   if (op === 'sandbox.create' || op === 'sandbox.restore_clone' || op === 'sandbox.fork') {
     if (/no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg)) return true;
   }
@@ -288,6 +331,15 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // do it yet is slower, not broken — no user request failed. An unknown op on
   // a user-facing path would still be a real error, and stays one.
   if (op === 'template.materialize' && /unknown op/.test(msg)) return true;
+
+  // A host roll kills whatever S3 offload was mid-flight and the recovery
+  // marks it failed on startup so it terminalizes now; the visibility-timeout
+  // reconcile is the same event seen from the control plane's side. Both are
+  // retried by design (an archive reverts to 'stopped' and is re-claimed, a
+  // backup is re-queued), so a page here wakes someone for a roll they ran.
+  // 2026-09-16 23:56 CEST: 77 of these from one host's roll paged as errors.
+  if ((op === 'sandbox.archive' || op === 'sandbox.backup')
+    && (/host-agent restarted mid-op/.test(msg) || /past visibility_timeout/.test(msg))) return true;
 
   // Only the background-copy ops: a user never waits on these.
   // EGRESS POLICY loses the same race as backup, for the same reason.
@@ -314,6 +366,20 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
  * subject that has already gone away. A deferred delete still needs delivery
  * after the earlier command drains; this function is observability-only.
  */
+/**
+ * The vanished-jail SHAPE for a resume, and nothing more. A true answer means
+ * only "the jail this start needed is gone" — which is benign when the sandbox
+ * was deleted and a real lost-resume when it was not. The caller MUST establish
+ * which; on its own this is not permission to stay silent. Split out of
+ * isBenignCommandFailure after that distinction cost twelve silenced failures.
+ */
+export function isVanishedJailResume(op?: string | null, errorMessage?: string | null): boolean {
+  const msg = errorMessage ?? '';
+  if (!msg) return false;
+  if (op !== 'sandbox.start' && op !== 'sandbox.resume') return false;
+  return /no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg);
+}
+
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
   return op === 'sandbox.delete'
     && /deferred: another command is still executing/i.test(errorMessage ?? '');

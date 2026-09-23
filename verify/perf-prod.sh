@@ -16,6 +16,14 @@ TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
+
 pct() {
   local q=$1; shift
   printf "%s\n" "$@" | sort -n | awk -v p=$q "BEGIN{c=0}{a[c++]=\$1}END{idx=int((p/100)*(c-1)); if(idx>=c)idx=c-1; print a[idx]}"
@@ -28,7 +36,7 @@ SBX_TO_DEL=()
 for i in $(seq 1 20); do
   T1=$(python3 -c 'import time;print(int(time.time()*1000))')
   ID=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-         -d '{"template":"pt-base","type":"ephemeral","ram_mb":256,"cpu":1,"disk_gb":2}' \
+         -d '{"template":"'"$TPL"'","type":"ephemeral","ram_mb":256,"cpu":1,"disk_gb":2}' \
          2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("id",""))' 2>/dev/null)
   T2=$(python3 -c 'import time;print(int(time.time()*1000))')
   if [ -n "$ID" ]; then

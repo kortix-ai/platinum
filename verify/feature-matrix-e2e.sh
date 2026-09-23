@@ -17,7 +17,27 @@ PT_API="${PT_API:-https://api.platinum.dev}"
 [ -n "${PT_KEY:-}" ] || { echo "PT_KEY required"; exit 2; }
 AUTH=(-H "Authorization: Bearer $PT_KEY")
 JSON=(-H "content-type: application/json")
-TPL="${PT_TEMPLATE:-kortix-default-45ef09713f92}"
+# A HARDCODED template id is a fixture with an expiry date. kortix-default-45ef09713f92
+# was deleted from development, and every run after that reported 13 failures —
+# "no such route", "volume not found", a broken warm fork — for a create that had
+# simply been refused "template not found". Ask the deployment what it HAS, and
+# only fall back to the pinned name when the listing cannot be read.
+TPL="${PT_TEMPLATE:-}"
+if [ -z "$TPL" ]; then
+  TPL=$(curl -s -m 20 -H "Authorization: Bearer $PT_KEY" "$PT_API/v1/templates" 2>/dev/null | python3 -c "
+import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: raise SystemExit
+rows=rows if isinstance(rows,list) else rows.get('templates',[])
+ready=[t for t in rows if t.get('state')=='ready']
+for pref in ('kortix-default','pt-base'):
+    for t in ready:
+        if str(t.get('name','')).startswith(pref): print(t['name']); raise SystemExit
+if ready: print(ready[0]['name'])
+" 2>/dev/null)
+  [ -n "$TPL" ] || TPL=kortix-default-45ef09713f92
+  echo "  template: $TPL (discovered)"
+fi
 
 PASS=0; FAIL=0; CLEANUP=()
 ok()   { PASS=$((PASS+1)); echo "  PASS  $1"; }

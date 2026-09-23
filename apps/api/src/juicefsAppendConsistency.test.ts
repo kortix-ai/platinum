@@ -88,20 +88,57 @@ test('a JuiceFS attachment tells the caller what it does not guarantee', () => {
     model: 'close-to-open',
     atomic_append: false,
     advisory_locks: false,
+    // mmap(MAP_SHARED) is ENODEV and setxattr is ENOTSUP on this mount.
+    shared_mmap: false,
+    extended_attributes: false,
     shared_file_writes: 'unsafe',
+    // No organization was supplied, and no organization has been granted the
+    // concurrent-writer semantics by default, so the honest answer is the one
+    // the attach path would give: a second writer is refused.
+    attachment_model: 'single-writer',
     safe_pattern: 'give each concurrent writer its own file',
   });
   // It survives JSON, which is the only form a tenant ever sees.
   expect(JSON.parse(JSON.stringify(attachment)).consistency.atomic_append).toBe(false);
 });
 
-test('drivers with a one-writer fence make no claim rather than a borrowed one', () => {
-  for (const driver of ['local', 'object_fuse', null]) {
-    expect(volumeAttachmentConsistency(driver)).toBeUndefined();
+// Silence used to stand in for "the question does not arise here". It does not
+// read that way: a caller seeing no `consistency` on a Local attachment and a
+// full one on a JuiceFS attachment concludes the first is the safe default. So
+// every driver now answers, and a one-writer fence is reported AS a one-writer
+// fence rather than as a sharing guarantee it never offered.
+test('a one-writer driver states its fence instead of staying silent', () => {
+  for (const driver of ['local', null]) {
+    expect(volumeAttachmentConsistency(driver)).toEqual({
+      model: 'posix',
+      atomic_append: true,
+      advisory_locks: true,
+      shared_mmap: true,
+      extended_attributes: true,
+      shared_file_writes: 'single-writer',
+      attachment_model: 'single-writer',
+      safe_pattern: 'one sandbox at a time; the volume follows it to its host',
+    });
     const attachment = publicVolumeAttachment({
       id: 'att_2', volumeId: 'vol_2', sandboxId: 'sbx_2', driver,
       mountPath: '/mnt/data', subpath: '', mode: 'rw', state: 'attached',
     });
-    expect(JSON.parse(JSON.stringify(attachment))).not.toHaveProperty('consistency');
+    expect(JSON.parse(JSON.stringify(attachment)).consistency.attachment_model).toBe('single-writer');
   }
+});
+
+test('the object-backed path admits it drops advisory locks too', () => {
+  // Same virtio-fs re-export, same dropped FUSE lock operations. Reporting
+  // `advisory_locks: true` here because there is only one writer would be a
+  // claim about a mechanism that genuinely is not there.
+  expect(volumeAttachmentConsistency('object_fuse')).toEqual({
+    model: 'whole-object-replace',
+    atomic_append: false,
+    advisory_locks: false,
+    shared_mmap: false,
+    extended_attributes: false,
+    shared_file_writes: 'single-writer',
+    attachment_model: 'single-writer',
+    safe_pattern: 'write whole files; one read-write attachment at a time',
+  });
 });

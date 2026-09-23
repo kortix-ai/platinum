@@ -33,6 +33,14 @@ if [[ ! "$ADMIN_TOKEN" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
 fi
 
 API=${API:-http://localhost:3007}
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 RUN_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pt-secrets-cp-e2e.XXXXXX")
 chmod 700 "$RUN_TMP"
 umask 077
@@ -115,7 +123,7 @@ SECRET_NAME="e2e-canary-$RUN_TAG"
 SECRET_HOST=api.github.com
 
 section "create a sandbox with no network policy"
-CREATE_CODE=$(printf '%s' '{"template":"pt-base","ram_mb":512,"cpu":1,"wait":false}' \
+CREATE_CODE=$(printf '%s' '{"template":"'"$TPL"'","ram_mb":512,"cpu":1,"wait":false}' \
   | api_json POST /v1/sandboxes "$RUN_TMP/sandbox-create.json")
 SBX=$(jq -r '.id // empty' "$RUN_TMP/sandbox-create.json" 2>/dev/null)
 if { [ "$CREATE_CODE" = "200" ] || [ "$CREATE_CODE" = "201" ]; } && [ -n "$SBX" ]; then

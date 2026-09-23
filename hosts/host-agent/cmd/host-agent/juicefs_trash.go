@@ -303,6 +303,12 @@ var juicefsTrashCache struct {
 	// discards its result if it no longer matches, so a measurement that was
 	// already running cannot repopulate a cache somebody has since cleared.
 	gen atomic.Uint64
+	// Bumped once per refresh actually STARTED. inFlight is transient — the
+	// goroutine's defer clears it as soon as the measurement returns — so it
+	// cannot answer "did a refresh begin?" after the fact. A test that probes
+	// inFlight is racing the worker it just started, and against an empty
+	// mount root the worker usually wins.
+	started atomic.Uint64
 }
 
 // juicefsTrashSnapshot returns the cached observation and, when it is stale,
@@ -319,6 +325,7 @@ func juicefsTrashSnapshot(c juicefsConfig, now time.Time) (juicefsTrashObservati
 	}
 	if !have || age >= interval {
 		if juicefsTrashCache.inFlight.CompareAndSwap(false, true) {
+			juicefsTrashCache.started.Add(1)
 			spawnGen := juicefsTrashCache.gen.Load()
 			go func() {
 				defer juicefsTrashCache.inFlight.Store(false)

@@ -125,8 +125,8 @@ func TestJuiceFSTransportClosureCapabilityIsIndependentOfClosureReadiness(t *tes
 	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "0")
 	assertCapability("disabled", nil, 0, nil)
 	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "1")
-	t.Setenv("PT_JUICEFS_ENVIRONMENT", "production")
-	assertCapability("non-development", nil, 0, nil)
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "invalid")
+	assertCapability("invalid-environment", nil, 0, nil)
 	t.Setenv("PT_JUICEFS_ENVIRONMENT", "development")
 	oldBootstrap := juicefsTransportClosureBootstrapIdentity
 	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) { return juicefsBootstrapIdentity{UUID: "wrong"}, nil }
@@ -600,8 +600,8 @@ func TestJuiceFSTransportClosureWireContract(t *testing.T) {
 	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "0")
 	capabilities["disabled"] = capabilityBody(nil, false)
 	t.Setenv("PT_JUICEFS_VOLUMES_ENABLED", "1")
-	t.Setenv("PT_JUICEFS_ENVIRONMENT", "production")
-	capabilities["nonDevelopment"] = capabilityBody(nil, false)
+	t.Setenv("PT_JUICEFS_ENVIRONMENT", "invalid")
+	capabilities["invalidEnvironment"] = capabilityBody(nil, false)
 	t.Setenv("PT_JUICEFS_ENVIRONMENT", "development")
 	oldBootstrap := juicefsTransportClosureBootstrapIdentity
 	juicefsTransportClosureBootstrapIdentity = func() (juicefsBootstrapIdentity, error) { return juicefsBootstrapIdentity{UUID: "wrong"}, nil }

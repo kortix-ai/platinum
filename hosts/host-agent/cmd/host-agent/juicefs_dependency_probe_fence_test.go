@@ -27,7 +27,7 @@ func TestJuiceFSSlowDependencyWithLiveRootClientDoesNotFence(t *testing.T) {
 	// Liveness says present; only the dependencies are unhappy, which the
 	// trigger must now ignore.
 	old := juicefsRootClientLost
-	juicefsRootClientLost = func(juicefsConfig) (bool, string) { return false, "" }
+	juicefsRootClientLost = func(juicefsConfig) (juicefsRootProbeClass, string) { return juicefsRootProbeHealthy, "" }
 	t.Cleanup(func() { juicefsRootClientLost = old })
 	before := juicefsMetricCounters.mountRecoveryAttempts.Load()
 
@@ -58,16 +58,18 @@ func TestJuiceFSDeadClientWithUnchangedGenerationStillFences(t *testing.T) {
 	rig.systemctlErr = errors.New("mount unit restart failed")
 	rig.script(
 		juicefsProbeResult{generation: generation},
-		juicefsProbeResult{generation: generation},
 	)
 	rig.setState(generation, false)
 	old := juicefsRootClientLost
-	juicefsRootClientLost = func(juicefsConfig) (bool, string) { return true, "root mount is not connected" }
+	juicefsRootClientLost = func(juicefsConfig) (juicefsRootProbeClass, string) {
+		return juicefsRootProbeLost, "root mount is not connected"
+	}
 	t.Cleanup(func() { juicefsRootClientLost = old })
 
-	// Two consecutive observations of a lost client, matching the debounce.
-	juicefsObserveRootMountGeneration()
-	juicefsObserveRootMountGeneration()
+	// Consecutive observations of a lost client, matching the debounce.
+	for i := 0; i < juicefsRootLostThreshold; i++ {
+		juicefsObserveRootMountGeneration()
+	}
 
 	_, _, _, fenced := rig.state()
 	if !fenced {

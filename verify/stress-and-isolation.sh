@@ -24,6 +24,14 @@ TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
+
 # Tally
 PASS=0
 FAIL=0
@@ -268,7 +276,7 @@ T1=$(date +%s%N)
 for i in 1 2 3 4 5 6 7 8 9 10; do
   f=$(mktemp); BURST_FILES+=("$f")
   ( curl -sS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-    -d '{"template":"pt-base","type":"ephemeral","cpu":1,"ram_mb":256,"disk_gb":2}' > "$f" 2>/dev/null ) &
+    -d '{"template":"'"$TPL"'","type":"ephemeral","cpu":1,"ram_mb":256,"disk_gb":2}' > "$f" 2>/dev/null ) &
 done
 wait
 T2=$(date +%s%N)

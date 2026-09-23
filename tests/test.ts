@@ -58,7 +58,9 @@ const suites: Suite[] = [
   { id: "deep-live", tier: "development", command: ["bash", "verify/e2e-deep.sh"], description: "Development races, boundaries, and orphan checks" },
   { id: "secrets-live", tier: "development", command: ["bash", "verify/secrets-live-e2e.sh"], description: "Secret projection and plaintext non-disclosure" },
   { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
+  { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
   { id: "fleet-chaos", tier: "manual", command: ["bash", "verify/stability-e2e.sh"], description: "Host and control-plane restart recovery" },
+  { id: "region-outage", tier: "manual", command: ["bash", "verify/region-outage-e2e.sh"], description: "A regional control plane keeps serving while the home region's database is unreachable" },
 ];
 
 const flows: Flow[] = [
@@ -110,6 +112,29 @@ const flows: Flow[] = [
     journey: "Build a missing image template and create a sandbox from it",
     surfaces: ["rest", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "rest-live"],
     edgeCases: ["concurrent identical image builds", "failed build retry", "client disconnect", "build timeout", "unsupported image"],
+  },
+  {
+    id: "region-serves-itself",
+    journey: "A second region serves its own traffic, with one endpoint over the whole fleet",
+    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "region-live"],
+    edgeCases: [
+      "an image the region has never seen must build there",
+      "a template whose chunks live elsewhere is refused with the reason, or booted because it was replicated — never placed and then failed at materialize",
+      "?regions=all merges every region and NAMES any that did not answer",
+      "a sandbox in another region is still actionable from this endpoint (WebSocket upgrades are not)",
+    ],
+    gap: "Fan-out needs each region's api_origin in the regions map; until it is set, the listing check reports the region it could not reach.",
+  },
+  {
+    id: "region-survives-home-outage",
+    journey: "A region keeps serving while the home region's database is unreachable",
+    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "region-outage"],
+    edgeCases: [
+      "the sandbox path keeps its own latency — audit commits locally and ships later",
+      "a call that must reach the home region fails fast and is kept, not lost",
+      "/metrics still answers, so monitoring does not go blind during the outage",
+      "both outboxes drain and the breaker closes when the link returns",
+    ],
   },
   {
     id: "sandbox-lifecycle",

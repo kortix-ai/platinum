@@ -22,6 +22,14 @@ TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK to the prod ADMIN_TOKEN}"
 TPL="${PT_TEMPLATE:-kortix-computer}"
 SMALL_TPL="${PT_SMALL_TPL:-pt-base}"
 H="Authorization: Bearer $TOK"
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 JSON="Content-Type: application/json"
 RUN="e2e30-$(date +%s)-$$"
 

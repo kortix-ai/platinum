@@ -109,14 +109,52 @@ func validateGuestMountPath(p string) error {
 	return nil
 }
 
+// chVolumeDeviceID is the Cloud Hypervisor device id for a volume's disk.
+//
+// It is deliberately the ONLY place this string is built. attachVolume sets it
+// on `add-disk`, detachVolume removes by it, and the cold-boot `--disk` builder
+// in main.go stamps it too. When the cold-boot path omitted it, a volume given
+// at sandbox create could be unmounted but never unplugged: `remove-device`
+// could not find it, the control plane kept the volume `attached` for ever, and
+// every other sandbox asking for it got a conflict.
+func chVolumeDeviceID(volumeID string) string { return "vol_" + volumeID }
+
+// localVolumeBackingFile is the backing file of a Local Volume.
+//
+// Deliberately the ONLY place this path is built, for the same reason
+// chVolumeDeviceID above is the only place that id is built. Two sides that
+// each derive an identifier their own way agree by convention, and a
+// convention is not a check.
+//
+// Here the two sides were attach — which plugged the CONTROL-PLANE-SUPPLIED
+// backingPath into `ch-remote add-disk` verbatim behind a bare os.Stat — and
+// detach, which fsyncs a path it derives ITSELF. They agreed only because the
+// control plane happens to store what createVolume returned and replay it
+// unchanged. If they ever disagreed, the guest would write through one file
+// while detach flushed another: that fsync exists precisely so a re-attach
+// cannot see a stale view, so pushing the wrong file's pages is silent data
+// loss, and the attach would additionally have opened an unvalidated path on
+// behalf of a tenant. Nothing pinned the agreement.
+//
+// The id is validated before it is joined — it becomes a filename, so an empty
+// or traversing id must never reach filepath.Join.
+func localVolumeBackingFile(volumeID string) (string, error) {
+	if err := validateSharedID("volume_id", volumeID); err != nil {
+		return "", err
+	}
+	return filepath.Join(dataRoot, "volumes", volumeID+".ext4"), nil
+}
+
 func createVolume(volumeID string, sizeGb int) (string, error) {
 	unlock := lockLocalVolumeOperation(volumeID)
 	defer unlock()
-	dir := filepath.Join(dataRoot, "volumes")
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	path, err := localVolumeBackingFile(volumeID)
+	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, volumeID+".ext4")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return "", err
+	}
 	// truncate (sparse) — only consumes actual bytes written
 	if out, err := exec.Command("truncate", "-s", fmt.Sprintf("%dG", sizeGb), path).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("truncate: %w: %s", err, out)
@@ -168,8 +206,16 @@ func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, e
 	if !ok || v.apiSock == "" {
 		return "", fmt.Errorf("sandbox %s not running on this host", sandboxID)
 	}
-	if _, err := os.Stat(backingPath); err != nil {
-		return "", fmt.Errorf("backing path %s: %w", backingPath, err)
+	// The supplied path is CHECKED against the derivation, not trusted. A
+	// mismatch is refused loudly here rather than plugged into the guest:
+	// detach fsyncs the derived file, so anything else would be flushed by
+	// nobody. This is the same validator the snapshot/restore/delete paths
+	// already run (localVolumeBackingPath), which also proves the file is a
+	// regular file and not a symlink — strictly more than the os.Stat this
+	// replaced.
+	backing, err := localVolumeBackingPath(volumeID, backingPath)
+	if err != nil {
+		return "", err
 	}
 	if collision, err := guestVolumeMountPathCollision(sandboxID, mountPath); err != nil {
 		return "", err
@@ -192,14 +238,14 @@ func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, e
 	// CH falls back to writeback through the host page cache, which IS
 	// flushed by the guest's virtio FLUSH command and our explicit host
 	// fsync on detach.
-	chId := "vol_" + volumeID
+	chId := chVolumeDeviceID(volumeID)
 	// image_type=raw is required: CH 51.1's auto-detection on add-disk
 	// chooses qcow2 by default for sparse files like our truncated ext4
 	// images, which then causes "I/O error sector 0" on the first write
 	// (qcow2 driver doesn't recognise the raw ext4 superblock as a valid
 	// L1 table, so the write to sector 0 hits an invalid offset path).
 	// Cold-boot --disk specifies image_type=raw too — same fix.
-	addArgs := fmt.Sprintf("path=%s,readonly=off,image_type=raw,id=%s", backingPath, chId)
+	addArgs := fmt.Sprintf("path=%s,readonly=off,image_type=raw,id=%s", backing, chId)
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "add-disk", addArgs).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("ch add-disk: %w: %s", err, out)
 	}
@@ -349,7 +395,7 @@ true
 	}
 
 	// 2. ch-remote remove-device by id (the id we set on add-disk).
-	chId := "vol_" + volumeID
+	chId := chVolumeDeviceID(volumeID)
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "remove-device", chId).CombinedOutput(); err != nil {
 		return fmt.Errorf("ch remove-device: %w: %s", err, out)
 	}
@@ -360,8 +406,12 @@ true
 	// verified: write X, detach, re-attach to sbx2, file gone. fsync
 	// pushes those pages to disk so the next reader (any sandbox or
 	// re-mount) sees the same bytes.
-	backing := filepath.Join(dataRoot, "volumes", volumeID+".ext4")
-	if f, err := os.OpenFile(backing, os.O_RDWR, 0); err == nil {
+	// The SAME derivation the attach validated against — see
+	// localVolumeBackingFile. Built independently, this is the file that could
+	// silently diverge from the one Cloud Hypervisor was actually writing.
+	if backing, err := localVolumeBackingFile(volumeID); err != nil {
+		log.Printf("[host-agent] volume %s: cannot derive backing file to fsync: %v", volumeID, err)
+	} else if f, err := os.OpenFile(backing, os.O_RDWR, 0); err == nil {
 		_ = f.Sync()
 		f.Close()
 	}

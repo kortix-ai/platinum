@@ -22,7 +22,13 @@ mock.module('../db/client', () => ({
   url: '',
 }));
 
-mock.module('../hostCommandPolicy', () => ({ enqueueHostCommand: async () => 'cmd_x' }));
+mock.module('../hostCommandPolicy', () => ({
+  enqueueHostCommand: async () => 'cmd_x',
+  // hosts.ts -> migration.ts statically imports stageCloneBudgetS; this mock
+  // replaces the whole module, so the name must exist or the import fails to
+  // link with "Export named 'stageCloneBudgetS' not found in module".
+  stageCloneBudgetS: () => 0,
+}));
 mock.module('../audit', () => ({
   auditRaw: async () => undefined,
   ctxActor: () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),

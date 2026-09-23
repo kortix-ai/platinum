@@ -68,8 +68,12 @@ export type JuicefsOperationKind =
   | 'git_project_usage'
   | 'git_project_delete';
 
-/** Pass a caller-owned key again only when recovering the same logical mutation.
- * Persist it before transport I/O: the SDK never generates retry identities. */
+/** Optional. Without a key the SDK mints one (a random UUID) per call; the SDK
+ * performs no retries of its own, so that key covers exactly one request. When
+ * that request fails, the key it sent is on the error as
+ * {@link PlatinumError.idempotencyKey}: resend it to recover the same durable
+ * operation instead of starting a second one. Pass your own key when a retry
+ * must stay safe across a process restart or from your own retry loop. */
 export interface VolumeIdempotencyOptions { idempotencyKey?: string; }
 
 export interface JuicefsVolumeOperation {
@@ -221,7 +225,18 @@ export interface VolumeCreateSpec {
   type?: VolumeType;
   /** Local is the only Local driver; Shared must choose object_fuse or juicefs explicitly for new integrations. */
   driver?: VolumeDriver;
+  /**
+   * Capacity in GiB (2^30 bytes). The wire field is `size_gb` and the `gb` is a
+   * frozen legacy spelling — it has always meant gibibytes, never 10^9 bytes.
+   * Prefer `sizeGiB`, which is the same value under a name that says so.
+   */
   size_gb?: number;
+  /**
+   * Capacity in GiB (2^30 bytes). Serialized as `size_gb`, which means the same
+   * thing; this is the spelling to reach for in new code. Supplying both is a
+   * ValidationError rather than a silent winner.
+   */
+  sizeGiB?: number;
   /** Required for driver='juicefs'. This is the logical inode hard quota. */
   inode_quota?: number;
   /** Local Volume default mount path; Shared Volumes set it per attachment. */
@@ -241,18 +256,20 @@ export interface VolumeAttachment {
   mode: VolumeMode;
   driver?: VolumeDriver | null;
   /**
-   * What this mount actually guarantees. Sent for `juicefs` attachments, where
-   * two sandboxes appending to one file silently lose and tear writes and
-   * `flock`/`fcntl` are not visible inside a guest. Give each concurrent writer
-   * its own file.
+   * What this mount actually guarantees. Sent for EVERY storage implementation,
+   * because a missing answer was being read as a guarantee.
+   *
+   * On the shared paths, two sandboxes appending to one file silently lose and
+   * tear writes, and `flock`/`fcntl` are not visible inside a guest — so the
+   * usual workaround for the first problem is unavailable too. Give each
+   * concurrent writer its own file.
+   *
+   * A host-local volume is an ordinary POSIX filesystem inside its one guest,
+   * so appends and locks behave normally; `attachment_model: 'single-writer'`
+   * says there is never a second writer rather than claiming a sharing
+   * guarantee it does not offer.
    */
-  consistency?: {
-    model: 'close-to-open' | string;
-    atomic_append: boolean;
-    advisory_locks: boolean;
-    shared_file_writes: 'unsafe' | string;
-    safe_pattern: string;
-  };
+  consistency?: VolumeConsistency;
   state: 'pending' | 'attached' | 'detaching' | 'detached' | 'failed' | string;
   error?: string | null;
   attached_at?: string | null;
@@ -261,22 +278,253 @@ export interface VolumeAttachment {
   updated_at?: string;
 }
 
+/** What a mounted volume actually guarantees. Reported for every driver. */
+export interface VolumeConsistency {
+  model: 'close-to-open' | 'whole-object-replace' | 'posix' | string;
+  atomic_append: boolean;
+  advisory_locks: boolean;
+  /**
+   * Whether `mmap(MAP_SHARED)` works on this mount. False on the shared
+   * drivers, where it fails with ENODEV for reads as well as writes;
+   * `MAP_PRIVATE` is unaffected. Most embedded databases memory-map their data
+   * file and therefore need a host-local volume.
+   */
+  shared_mmap: boolean;
+  /**
+   * Whether extended attributes are carried. False on the shared drivers,
+   * where `setxattr`/`getxattr` fail with ENOTSUP.
+   */
+  extended_attributes: boolean;
+  shared_file_writes: 'unsafe' | 'single-writer' | string;
+  /**
+   * Whether more than one live read-write attachment can exist at once. This
+   * is the organization's effective policy, not a property of the driver: a
+   * second concurrent read-write attachment is refused by default and is
+   * admitted only where an operator has granted it.
+   */
+  attachment_model: 'single-writer' | 'multi-writer' | string;
+  safe_pattern: string;
+}
+
+/**
+ * The effective, organization-scoped capacity policy — read it instead of
+ * hardcoding a maximum. A client-side constant drifts the moment the
+ * server-side limit moves, and the customer then meets the ceiling as a failed
+ * request rather than as a disabled control.
+ */
+export interface VolumeLimits {
+  capacity: {
+    /** What a create form should pre-fill, in GiB (2^30 bytes). Advisory. */
+    default_gib: number;
+    /** Largest capacity a create, or a resize that GROWS a volume, may ask for. */
+    max_gib: number;
+    unit: 'GiB';
+    default_bytes: number;
+    max_bytes: number;
+  };
+  /**
+   * The inode hard quota policy. `inode_quota` is required on every Shared
+   * Volume create and is refused above `max` with 413
+   * `juicefs_volume_max_inodes`, so read the ceiling here rather than
+   * discovering it from a failed create. Zero in both fields means this
+   * organization may not create Shared Volumes at all.
+   */
+  inodes: {
+    /** What a create form should pre-fill. Advisory, and clamped to `max`. */
+    default: number;
+    /** Largest inode_quota a create may ask for. What admission enforces. */
+    max: number;
+    unit: 'inodes';
+    /** Whether inode_quota must be supplied on a Shared Volume create. */
+    required: boolean;
+  };
+  /** What this organization is granted, by storage implementation. */
+  permitted: { local: boolean; shared: boolean; juicefs: boolean };
+  [key: string]: unknown;
+}
+
+/** The refusal body returned with 413 when a request exceeds the maximum. */
+export interface VolumeCapacityErrorBody {
+  error: string;
+  code: 'volume_capacity_above_max';
+  requested_gib: number;
+  max_gib: number;
+  unit: 'GiB';
+}
+
+/**
+ * WHERE AN ACKNOWLEDGED WRITE HAS ACTUALLY LANDED — and what is NOT true of it.
+ *
+ * Three words, used identically everywhere this SDK reports a durability
+ * state, so one cannot be taken for another:
+ *
+ *   buffered    bytes written but not yet closed or fsynced. `not-observable`:
+ *               nothing in the API can see a sandbox's page cache, so these are
+ *               never counted, never covered by a barrier, and never reported
+ *               as zero.
+ *   durable     a closed/fsynced write the storage accepted.
+ *   replicated  `unavailable`. One region, one bucket, one copy. Reported as a
+ *               state rather than as 0 or by omission, because an omitted field
+ *               reads as "fine" and a 0 reads as a counter that might move.
+ */
+export interface VolumeDurability {
+  class: 'remote-object-store' | 'single-machine-disk' | string;
+  /** What is true the moment close()/fsync() returns. */
+  acknowledged_writes: string;
+  replicated: 'unavailable' | string;
+  scope: 'single-region-single-bucket' | 'single-machine' | string;
+  buffered_writes: 'not-observable' | string;
+  /** Always false. No barrier, checkpoint or restore point captures every file
+   *  of a volume at one instant. */
+  atomic_multi_file_snapshot: boolean;
+  /** False when there is no remote durable store to verify against; a barrier
+   *  is then refused with `volume_barrier_unsupported` rather than issued. */
+  barrier_supported: boolean;
+  verification: 'barrier' | 'unavailable' | string;
+}
+
+/** One covered attachment, frozen into a receipt at the instant it was taken. */
+export interface VolumeBarrierAttachment {
+  attachment_id: string;
+  sandbox_id: string;
+  host_id?: string | null;
+  mount_path: string;
+  mode: string;
+  state_at_barrier: string;
+  /** Filled in when the receipt settles: whether the machine serving this
+   *  attachment still reports the storage binding the control plane holds. */
+  verification?: 'confirmed' | 'unconfirmed' | string;
+  reason?: string | null;
+}
+
+/** Options for the low-level {@link Platinum.request}. */
+export interface RequestOptions {
+  timeoutMs?: number;
+  rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData;
+  rawResponse?: boolean;
+  query?: Record<string, string | number | boolean | undefined>;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+/**
+ * A DURABILITY BARRIER RECEIPT.
+ *
+ * It is not a flush. An acknowledged close()/fsync() is already accepted by
+ * the durable store, so there is nothing to drain: the receipt IDENTIFIES what
+ * is covered — one volume, one generation, and the read-write attachments live
+ * at the instant it was accepted — and records whether that coverage could be
+ * confirmed. It takes no lock and blocks no writer, and it is never widened to
+ * cover writes made afterwards.
+ *
+ * `state` is never optimistic. `uncertain` means the check could not be
+ * completed (an unreachable machine, a timeout); it is neither success nor
+ * failure, and it must not be retried as though it were either.
+ */
+export interface VolumeBarrier {
+  barrier_id: string;
+  volume_id: string;
+  /** A restore moves the volume generation and supersedes this receipt. */
+  generation: number;
+  state: 'pending' | 'settled' | 'failed' | 'uncertain' | string;
+  /** The verbatim coverage statement: `accepted_at`, the buffered/durable/
+   *  replicated states, what is excluded, and what is not implied. */
+  covers: Record<string, unknown>;
+  attachments_at_barrier: VolumeBarrierAttachment[];
+  /** A stable code, never prose. Null once settled. */
+  reason?: string | null;
+  created_at: string;
+  settled_at?: string | null;
+  poll_after_ms?: number | null;
+}
+
+/** One live read-write attachment's write state. */
+export interface VolumeSyncAttachment {
+  attachment_id: string;
+  sandbox_id: string;
+  host_id?: string | null;
+  mount_path: string;
+  mode: string;
+  state: string;
+  writes: { buffered: string; durable: string; replicated: string };
+  verification: 'confirmed' | 'unconfirmed' | string;
+  reason?: string | null;
+}
+
+/**
+ * Durability status for a volume.
+ *
+ * `state` is `verified` if and ONLY if a SETTLED barrier receipt of the
+ * volume's CURRENT generation proves it. A healthy attachment is not proof; a
+ * receipt from before a restore is not proof either, and is reported as
+ * `last_settled_barrier.current: false`. `unverifiable` means the volume has
+ * no remote durable store to verify against.
+ */
+export interface VolumeSyncStatus {
+  volume_id: string;
+  generation: number;
+  durability: VolumeDurability;
+  state: 'verified' | 'verifying' | 'unverified' | 'uncertain' | 'unverifiable' | string;
+  /** The instant a current-generation receipt proved coverage through. Null
+   *  whenever `state` is not `verified`. */
+  verified_through?: string | null;
+  last_settled_barrier?: {
+    barrier_id: string; generation: number; settled_at: string | null;
+    covers_through: string | null; current: boolean;
+  } | null;
+  pending_barrier_id?: string | null;
+  attachments: VolumeSyncAttachment[];
+  error?: { code: string; barrier_id: string; state: string } | null;
+  caveat?: string;
+}
+
 export interface Volume {
   id: string;
   name: string;
   type: VolumeType;
   driver: VolumeDriver;
+  /**
+   * The one customer-facing product word. Everything created since the storage
+   * products were unified is `'volume'`, whichever implementation serves it.
+   * The two legacy values mark rows written earlier whose behaviour differs in
+   * ways a UI must be able to show — badge them, do not name the engine.
+   */
+  kind?: 'volume' | 'local-legacy' | 'shared-object-legacy' | string;
+  /**
+   * Whether this volume constrains where its sandbox can run. `reason` is a
+   * stable code, not display text: `single_host_backed` means the bytes live
+   * on one machine, so a sandbox mounting it is scheduled there.
+   */
+  placement?: { pinned: boolean; reason?: 'single_host_backed' | string };
+  /** Declared capacity. `gib` is 2^30 bytes; `bytes` saves you the arithmetic. */
+  capacity?: { gib: number; bytes: number };
+  /** What this volume guarantees once mounted. Present for every driver. */
+  consistency?: VolumeConsistency;
+  /** Where an acknowledged write has actually landed. Present for every driver. */
+  durability?: VolumeDurability;
+  /**
+   * Declared capacity in GiB (2^30 bytes), despite the `gb` in this frozen wire
+   * name. Identical to `capacity.gib`. Use {@link volumeSizeGiB} to read it
+   * under a name that states the unit.
+   */
   size_gb: number;
   state: string;
   host_id?: string | null;
   mount_path?: string | null;
   attachment_count?: number;
   attachments?: VolumeAttachment[];
-  usage_bytes?: number;
+  /**
+   * Observed bytes, or `null` when usage has never been measured for this
+   * volume. `null` is UNKNOWN, not empty: a volume holding gigabytes reads
+   * `null` until its first reading completes, and only `0` means empty.
+   */
+  usage_bytes?: number | null;
   inode_quota?: number | null;
-  usage_inodes?: number;
-  usage_drift_bytes?: number;
-  usage_drift_inodes?: number;
+  /** Observed inodes, or `null` when usage has never been measured. */
+  usage_inodes?: number | null;
+  /** Correction the last reading applied; `null` until one has completed. */
+  usage_drift_bytes?: number | null;
+  usage_drift_inodes?: number | null;
   usage_reconciled_at?: string | null;
   generation?: number;
   write_locked?: boolean;
@@ -373,14 +621,35 @@ function sharedVolumeContentLength(
 }
 
 function volumeIdempotencyHeaders(opts?: VolumeIdempotencyOptions): Record<string, string> {
-  // Public methods cannot persist an intent before transport I/O. Never mint
-  // a process-local fallback: the API rejects a missing key for JuiceFS/Git,
-  // while local/object-FUSE callers retain their existing no-header behavior.
-  // A caller that needs JuiceFS/Git semantics must provide and retain one key.
-  if (opts?.idempotencyKey === undefined) return {};
+  // One key per logical call, created before the first byte is sent. The SDK
+  // never retries a request itself, so the key is sent exactly once; if the
+  // call fails, request() attaches it to the error so the caller can resend
+  // it and recover the same durable operation. A caller-supplied key wins and
+  // is sent as given (trimmed). The server ignores the header for Local and
+  // object-FUSE volumes, so always sending one changes nothing there.
+  if (opts?.idempotencyKey === undefined) {
+    const minted = mintIdempotencyKey();
+    return minted ? { 'idempotency-key': minted } : {};
+  }
   const key = opts.idempotencyKey.trim();
   if (!key) throw new ValidationError(0, undefined, 'idempotencyKey must not be empty', 'idempotency_key_invalid');
   return { 'idempotency-key': key };
+}
+
+/** A random v4 UUID from Web Crypto (browsers, Bun, Deno, Node >= 19). Node 18
+ * has no global Web Crypto; there the header is omitted as before, so Local
+ * and object-FUSE calls keep working and JuiceFS/barrier calls need an
+ * explicit key. */
+function mintIdempotencyKey(): string | undefined {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+  if (typeof c?.randomUUID === 'function') return c.randomUUID();
+  if (typeof c?.getRandomValues !== 'function') return undefined;
+  // randomUUID is limited to secure contexts in browsers; getRandomValues is not.
+  const b = c.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6]! & 0x0f) | 0x40;
+  b[8] = (b[8]! & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
 function isTerminalJuicefsOperation(op: JuicefsVolumeOperation): boolean {
@@ -905,6 +1174,36 @@ export function serializeVolumeAttachment(entry: VolumeAttachmentSpec): Record<s
   return out;
 }
 
+/**
+ * Capacity in GiB (2^30 bytes), read under a name that states its unit.
+ *
+ * Prefers `capacity.gib` and falls back to the frozen `size_gb` wire field,
+ * which means the same thing and is what an older control plane sends.
+ */
+export function volumeSizeGiB(volume: Pick<Volume, 'size_gb'> & { capacity?: { gib?: number } }): number {
+  const fromCapacity = volume.capacity?.gib;
+  return typeof fromCapacity === 'number' ? fromCapacity : volume.size_gb;
+}
+
+/** GiB (2^30 bytes) → bytes, so no caller reaches for 10^9 by accident. */
+export function volumeGiBToBytes(gib: number): number {
+  return gib * (1024 ** 3);
+}
+
+/**
+ * `sizeGiB` and `size_gb` name the same number. Serialize exactly one, and
+ * refuse rather than pick a winner when a caller sends both with different
+ * values — a silent choice there is a volume of the wrong size.
+ */
+export function serializeVolumeCreateSpec(spec: VolumeCreateSpec): Record<string, unknown> {
+  const { sizeGiB, ...rest } = spec;
+  if (sizeGiB === undefined) return { ...rest };
+  if (rest.size_gb !== undefined && rest.size_gb !== sizeGiB) {
+    throw new ValidationError(0, undefined, 'volume create received both sizeGiB and size_gb with different values; they are the same field (GiB, 2^30 bytes)', 'invalid_volume_size');
+  }
+  return { ...rest, size_gb: sizeGiB };
+}
+
 function toAttachedSecret(raw: unknown): AttachedSecret {
   const r = (raw ?? {}) as Record<string, unknown>;
   const alias = str(r.alias) || str(r.env_name);
@@ -983,6 +1282,11 @@ export interface SandboxState {
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
   type?: SandboxType;
   region: string | null;
+  /** The API origin that owns this sandbox (its region's control plane), e.g.
+   *  `https://us-east.api.platinum.dev`. Handles returned by `create()` and
+   *  `connect()` pin themselves to it so a per-sandbox call never crosses regions.
+   *  Absent or equal to the client's URL on a single-region deployment. */
+  api_url?: string;
   /** Execution backend — one of GET /v1/runtimes. Every sandbox created before runtimes existed is 'microvm'. */
   runtime?: string;
   /** A cell's Worker folder under the org prefix; null/absent = the org root. */
@@ -1022,6 +1326,12 @@ export class ExecResult {
     public readonly duration_ms?: number,
     /** runCode only — the language that actually ran (after server-side fallback). */
     public readonly lang?: string,
+    /** The deadline the API actually applied, in ms. Only sent when it differs
+     *  from the one asked for; see `MAX_EXEC_TIMEOUT_MS`. */
+    public readonly timeout_ms?: number,
+    /** True when `timeout_ms` above is a clamped-down version of what this call
+     *  asked for. Absent (undefined) whenever the request was honoured as sent. */
+    public readonly timeout_ms_clamped?: boolean,
   ) {}
 
   /** Throw if exit_code != 0 (analogous to subprocess.check_output). */
@@ -1124,12 +1434,13 @@ export interface RegionInfo {
 // class of everything the SDK throws.
 import {
   PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
-  errorFromResponse,
+  AtomicReplaceUnsupportedError, NotFoundError, ConflictError, errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  AtomicReplaceUnsupportedError,
 } from './errors.js';
 
 // Managed processes (`sbx.process.*`) — a process that outlives the call that
@@ -1170,12 +1481,41 @@ export class Platinum {
     this.timeoutMs = opts.timeoutMs ?? 60_000;
   }
 
+  /**
+   * This client, addressed at another API origin. Same token, same fetch, same
+   * timeouts; only `apiUrl` differs. Sandbox handles use it to pin themselves to
+   * the control plane that owns the sandbox (`api_url` on the sandbox object), so
+   * exec, files, processes and the terminal never take the cross-region hop.
+   * Returns `this` unchanged for a missing or identical origin, which is every
+   * single-region deployment — no behaviour change there.
+   */
+  forOrigin(origin?: string | null): Platinum {
+    const o = (origin ?? '').trim().replace(/\/+$/, '');
+    if (!o || o === this.apiUrl) return this;
+    const pinned: Platinum = Object.create(this);
+    Object.defineProperty(pinned, 'apiUrl', { value: o, enumerable: true });
+    return pinned;
+  }
+
   // ──────────── low-level request ────────────
   async request<T = unknown>(
     method: string, path: string,
     body?: unknown,
-    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; signal?: AbortSignal },
+    opts?: RequestOptions,
   ): Promise<T> {
+    try {
+      return await this.send<T>(method, path, body, opts);
+    } catch (e: unknown) {
+      // A failed call whose outcome may be unknown (lost response, timeout,
+      // 5xx) is recovered by resending the SAME key. Keep it on the error so a
+      // key the SDK minted is never lost with the response.
+      const key = opts?.headers?.['idempotency-key'];
+      if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
+      throw e;
+    }
+  }
+
+  private async send<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined): Promise<T> {
     const q = opts?.query
       ? '?' + Object.entries(opts.query)
           .filter(([, v]) => v !== undefined && v !== '')
@@ -1360,11 +1700,14 @@ export class Platinum {
       const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
       const created = await this.request<{
         id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
+        api_url?: string;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
         'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal },
       );
-      return new Sandbox(this, created.id, {
+      // The handle talks to the control plane that OWNS the sandbox (its region);
+      // the client object itself keeps talking to the global endpoint.
+      return new Sandbox(this.forOrigin(created.api_url), created.id, {
         state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
         exposed: created.exposed,
       });
@@ -1374,7 +1717,7 @@ export class Platinum {
      *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
     connect: async (id: string): Promise<Sandbox> => {
       const s = await this.sandboxes.get(id);
-      return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
+      return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
     },
     list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
@@ -1457,11 +1800,55 @@ export class Platinum {
 
   /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
    * object_fuse and JuiceFS are distinct Shared drivers. JuiceFS lifecycle
-   * mutations are durable asynchronous operations. Callers persist and supply
-   * their idempotency key before I/O; this SDK never mints a retry identity. */
+   * mutations are durable asynchronous operations.
+   *
+   * Every lifecycle mutation carries an Idempotency-Key. The SDK mints one per
+   * call when you pass none, and reuses it for that call (the SDK itself never
+   * retries). If the call fails, the key it sent is on the error as
+   * `err.idempotencyKey`; resend it to recover the same operation. Pass your
+   * own `idempotencyKey` when a retry must stay safe across a process restart
+   * or from your own application-level retry loop. */
   readonly volumes = {
     create: async (spec: VolumeCreateSpec, opts?: VolumeIdempotencyOptions): Promise<Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation> =>
-      this.request('POST', '/v1/volumes', spec, { headers: volumeIdempotencyHeaders(opts) }),
+      this.request('POST', '/v1/volumes', serializeVolumeCreateSpec(spec), { headers: volumeIdempotencyHeaders(opts) }),
+    /**
+     * Return the volume named `name`, creating it from `spec` if none exists.
+     * Names are unique per organization, so the name is the identity: a
+     * concurrent creator that wins the race (409 `duplicate_name`) resolves to
+     * its volume rather than an error. A JuiceFS create is waited on until its
+     * durable operation finishes (`timeoutMs`, default 60 s); a failed one
+     * throws. An existing volume is returned as it is, whatever its state.
+     */
+    getOrCreate: async (name: string, spec: Omit<VolumeCreateSpec, 'name'>, opts?: VolumeIdempotencyOptions & { timeoutMs?: number; signal?: AbortSignal }): Promise<Volume> => {
+      try {
+        return await this.volumes.getByName(name);
+      } catch (e) {
+        if (!(e instanceof NotFoundError)) throw e;
+      }
+      let created: Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation;
+      try {
+        created = await this.volumes.create({ ...spec, name }, opts?.idempotencyKey === undefined ? undefined : { idempotencyKey: opts.idempotencyKey });
+      } catch (e) {
+        if (e instanceof ConflictError && e.code === 'duplicate_name') return this.volumes.getByName(name);
+        throw e;
+      }
+      const operationId = (created as { operation_id?: unknown }).operation_id;
+      if (typeof operationId !== 'string') return created as Volume;
+      const operation = await this.volumes.operations.wait(operationId, { timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+      if (operation.state !== 'succeeded') {
+        throw new PlatinumError(0, operation, `volume ${name}: create operation ${operationId} ended ${operation.state}${operation.error ? `: ${operation.error}` : ''}`, 'volume_create_failed');
+      }
+      return this.volumes.get(operation.volume_id ?? (created as JuicefsVolumeCreateResponse).id);
+    },
+    /**
+     * The effective capacity policy for this organization, resolved server-side
+     * by the same function admission uses. Read this rather than hardcoding a
+     * maximum: a client constant drifts the moment an operator moves the limit.
+     * Exceeding `capacity.max_gib` returns 413 `volume_capacity_above_max` with
+     * the requested and permitted sizes on the error body.
+     */
+    limits: async (): Promise<VolumeLimits> =>
+      this.request('GET', '/v1/volumes/limits'),
     list: async (opts?: { includeDeleted?: boolean; includeDeleting?: boolean }): Promise<Volume[]> =>
       this.request('GET', '/v1/volumes', undefined, { query: {
         include_deleted: opts?.includeDeleted ? 'true' : undefined,
@@ -1513,6 +1900,49 @@ export class Platinum {
         this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
       delete: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsVolumeOperation> =>
         this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+    },
+    /**
+     * Durability: what is safe, and how you would know.
+     *
+     * A barrier is a VERIFICATION, not a flush. An acknowledged close()/fsync()
+     * is already accepted by the durable store, so there is nothing to drain:
+     * the receipt names exactly what it covers and records whether that
+     * coverage could be confirmed. It blocks no writer.
+     */
+    sync: {
+      /** Per-attachment write state, the volume's durability class, and the
+       *  last receipt that proved anything. Reports `verified` only when a
+       *  settled receipt of the CURRENT generation says so. */
+      status: async (id: string): Promise<VolumeSyncStatus> =>
+        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/sync`),
+      /**
+       * Take a barrier. A receipt is something you keep and quote later, so a
+       * lost response has to recover the SAME receipt rather than take a
+       * second one covering a different instant: resend the same key.
+       *
+       * Pass `idempotencyKey` to choose it yourself (store it first if a retry
+       * must survive a restart). Without one the SDK mints a key; the receipt
+       * returns it as `idempotency_key`, and if the call fails it is on the
+       * error as `err.idempotencyKey`.
+       *
+       * A `pending` receipt is not a failure — poll it with
+       * {@link barrierStatus}. An `uncertain` one means the check could not be
+       * completed; it is neither success nor failure, and taking another
+       * barrier will not make it either.
+       */
+      barrier: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeBarrier & { idempotency_key: string }> => {
+        const headers = volumeIdempotencyHeaders(opts);
+        const receipt = await this.request<VolumeBarrier>('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers`, {}, { headers });
+        return { ...receipt, idempotency_key: headers['idempotency-key'] ?? '' };
+      },
+      /** Read one receipt. `waitMs` long-polls server-side for at most 5000 ms. */
+      barrierStatus: async (id: string, barrierId: string, opts?: { waitMs?: number }): Promise<VolumeBarrier> => {
+        const waitMs = opts?.waitMs;
+        if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000)) {
+          throw new ValidationError(0, undefined, 'waitMs must be an integer from 0 through 5000', 'invalid_wait_ms');
+        }
+        return this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers/${resourceIdSegment(barrierId, 'barrier id')}`, undefined, { query: { wait_ms: waitMs } });
+      },
     },
     /** Read-only usage reconciliation for a JuiceFS logical-byte/inode view. */
     usage: {
@@ -1824,6 +2254,28 @@ export interface SandboxInit {
   exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
 }
 
+/**
+ * The longest an `exec` / `sh` / `runCode` call can actually run.
+ *
+ * This is the EDGE's budget, not a product choice. The hosted API sits behind a
+ * reverse proxy whose `response_header_timeout` is 90 s, itself under the CDN's
+ * ~100 s origin ceiling. A request the origin has not answered by then has its
+ * response replaced with an HTML error page, so a typed client gets markup and
+ * no `code`. Measured against the hosted API: a 30 s command returned in 30.2 s,
+ * a 110 s command died at 90.2 s with an HTML 504.
+ *
+ * A larger `timeoutMs` is not refused — the API accepts it and clamps the
+ * command's deadline to this, then reports the clamp on the result
+ * (`timeout_ms` / `timeout_ms_clamped`). Nothing that runs inside the budget
+ * changes. Past it you get a normal timed-out `ExecResult` instead of an edge
+ * error page.
+ *
+ * Work that genuinely needs longer belongs on `sbx.process.*` — a managed
+ * process is started in one short request, outlives it, and is polled for
+ * output.
+ */
+export const MAX_EXEC_TIMEOUT_MS = 85_000;
+
 export class Sandbox {
   public readonly id: string;
   /** True if the create() returned a warm-pool VM (claim, not spawn). */
@@ -2003,7 +2455,10 @@ export class Sandbox {
    *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
   async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
-    const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string }>(
+    // Sent as asked. A `timeoutMs` above MAX_EXEC_TIMEOUT_MS is clamped by the
+    // API, which says so on the response — refusing it here would break callers
+    // whose commands finish well inside the budget anyway.
+    const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
       'POST', `/v1/sandboxes/${this.id}/exec`,
       { cmd, timeout_ms: timeoutMs },
       // Client deadline sits comfortably above the server's own guest timeout
@@ -2013,7 +2468,8 @@ export class Sandbox {
     );
     if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
     const rr = r.result ?? {};
-    return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error);
+    return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error,
+      undefined, undefined, r.timeout_ms, r.timeout_ms_clamped);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
   async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
@@ -2023,13 +2479,16 @@ export class Sandbox {
    *  the sandbox's create-time `language` applies (server default: python). */
   async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
+    // Sent as asked; see exec() above for why an over-budget value is not
+    // refused here.
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
-    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string }>(
+    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
       'POST', `/v1/sandboxes/${this.id}/run-code`,
       { code, lang: opts?.lang, timeout_ms: timeoutMs },
       { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
     );
-    return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang);
+    return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang,
+      r.timeout_ms, r.timeout_ms_clamped);
   }
 
   // ── networking ──
@@ -2197,9 +2656,50 @@ export class Sandbox {
       const eof = eofHdr != null ? eofHdr === 'true' : opts.offset + data.byteLength >= totalBytes;
       return { data, totalBytes, eof };
     },
-    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
-      await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+    /** PUT /:id/files — write `body` to `path`.
+     *
+     *  `atomic: true` goes to a DIFFERENT endpoint (`PUT /:id/files/atomic`),
+     *  where the guest streams the bytes into a sibling temp file, fsyncs it and
+     *  renames it over the destination. A concurrent reader — another sandbox on
+     *  the same shared volume, possibly on another host — then sees the whole
+     *  old file or the whole new one, never the zero-length window a plain write
+     *  opens, and two writers to one path cannot tear each other's bytes.
+     *
+     *  The separate endpoint IS the guarantee, not an implementation detail: a
+     *  query flag would be ignored by a control plane that predates it, which
+     *  would then do the in-place write and answer 200 — and nothing the caller
+     *  checked afterwards could undo it. A missing route is a 404, surfaced here
+     *  as `AtomicReplaceUnsupportedError`. A control plane that HAS the route
+     *  but a sandbox whose in-VM agent predates the guest verb throws
+     *  `ConflictError` with code `atomic_write_unsupported` — rebuild that
+     *  template.
+     *
+     *  It is not the default because it swaps the inode: a symlink at `path`
+     *  becomes a regular file, hard links keep the old bytes, and the old
+     *  file's ownership and mode are not inherited. */
+    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
+      const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
+      try {
+        await this.client.request('PUT', route, undefined,
+          { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+      } catch (e) {
+        // The route itself is missing → an older control plane. A genuinely
+        // missing sandbox is also a 404, but it carries `sandbox_not_found` and
+        // keeps its NotFoundError. Neither may read as a successful write.
+        if (opts?.atomic && e instanceof PlatinumError && e.status === 404 && e.code !== 'sandbox_not_found') {
+          throw new AtomicReplaceUnsupportedError(e.status, e.body,
+            `PUT ${route} → 404: this control plane has no atomic-replace endpoint — `
+            + 'upgrade it, or call files.write() without `atomic` and accept an in-place write');
+        }
+        throw e;
+      }
+    },
+    /** `write(path, body, { atomic: true })`, named for what it guarantees.
+     *
+     *  Not to be confused with `replace(path, find, replace)` below, which is an
+     *  in-place `sed -E` find/replace across many files. */
+    replaceFile: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
+      await this.files.write(path, body, { ...opts, atomic: true });
     },
     delete: async (path: string, opts?: { recurse?: boolean }): Promise<void> => {
       await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined,

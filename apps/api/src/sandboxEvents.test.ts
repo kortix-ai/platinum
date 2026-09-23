@@ -1,0 +1,156 @@
+// The in-process "look again" events behind maybeWait() and waitForCommand().
+//
+// The contract is the same one commandWake.ts documents: an event never
+// carries data, the waiter re-reads the row after it; a missed event costs one
+// backstop interval, never a lost completion. So the tests pin (1) an event
+// releases a waiter at once, (2) the backstop releases it without one, (3) the
+// waiter re-reads instead of trusting the event, and (4) the visible effect:
+// waitForCommand issues ONE read when the completion arrives mid-wait, where
+// the old loop issued one per tick.
+
+import { test, expect, describe, afterEach, mock } from 'bun:test';
+import {
+  notifySandbox, notifyCommand, waitForSandboxEvent, waitForCommandEvent,
+  eventWaiterCount, resetSandboxEventsForTests, COMMAND_BACKSTOP_MS, sandboxNotifiedSince,
+} from './sandboxEvents';
+
+afterEach(() => resetSandboxEventsForTests());
+
+describe('the bus', () => {
+  test('a notify releases every waiter on that key, at once, and nobody else', async () => {
+    const a = waitForSandboxEvent('sbx_1', 5_000);
+    const b = waitForSandboxEvent('sbx_1', 5_000);
+    const other = waitForSandboxEvent('sbx_2', 200);
+    expect(eventWaiterCount()).toBe(3);
+    const t0 = Date.now();
+    notifySandbox('sbx_1');
+    expect(await a).toBe(true);
+    expect(await b).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(50);
+    expect(await other).toBe(false);            // its own backstop, not our event
+    expect(eventWaiterCount()).toBe(0);
+  });
+
+  test('no event → the backstop releases the waiter with false', async () => {
+    const t0 = Date.now();
+    expect(await waitForCommandEvent('cmd_1', 60)).toBe(false);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(55);
+    expect(eventWaiterCount()).toBe(0);
+  });
+
+  test('a notify with nobody waiting is a no-op, and an earlier notify does not satisfy a later wait', async () => {
+    notifyCommand('cmd_early');
+    expect(await waitForCommandEvent('cmd_early', 30)).toBe(false);
+  });
+
+  test('sandbox and command keys are separate namespaces', async () => {
+    const p = waitForSandboxEvent('same-id', 100);
+    notifyCommand('same-id');
+    expect(await p).toBe(false);
+  });
+});
+
+describe('waitForCommand on the bus', () => {
+  // Real waitForCommand, fake handle: counts every select and flips the row to
+  // done after `doneAfterMs`. Mirrors what the completion handler does.
+  function fakeHandle(row: { status: string }) {
+    let selects = 0;
+    const handle = {
+      select: () => ({ from: () => ({ where: () => ({ limit: async () => { selects++; return [{ id: 'cmd_x', ...row }]; } }) }) }),
+    } as any;
+    return { handle, selects: () => selects };
+  }
+
+  test('completion arriving mid-wait: one read before, one after the event — not one per tick', async () => {
+    mock.module('./db/client', () => ({ db: {}, sql: {}, url: '' }));
+    const { waitForCommand } = await import('./api/_helpers');
+    const row = { status: 'in_progress' };
+    const { handle, selects } = fakeHandle(row);
+    setTimeout(() => { row.status = 'done'; notifyCommand('cmd_x'); }, 120);
+    const t0 = Date.now();
+    const cmd = await waitForCommand('cmd_x', 5_000, 25, handle);
+    const took = Date.now() - t0;
+    expect(cmd?.status).toBe('done');
+    expect(took).toBeGreaterThanOrEqual(110);
+    expect(took).toBeLessThan(120 + 100);     // released by the event, not by the 250 ms backstop
+    expect(selects()).toBe(2);                 // the old loop at 25 ms would have done ~5
+  });
+
+  test('no event at all: the backstop still finds the completion', async () => {
+    const { waitForCommand } = await import('./api/_helpers');
+    const row = { status: 'in_progress' };
+    const { handle, selects } = fakeHandle(row);
+    setTimeout(() => { row.status = 'failed'; }, 50);   // committed by someone who never notified
+    const cmd = await waitForCommand('cmd_x', 5_000, 25, handle);
+    expect(cmd?.status).toBe('failed');
+    expect(selects()).toBe(2);                 // read, one backstop sleep (250 ms), read
+  });
+
+  test('timeout still returns null', async () => {
+    const { waitForCommand } = await import('./api/_helpers');
+    const { handle, selects } = fakeHandle({ status: 'pending' });
+    const t0 = Date.now();
+    expect(await waitForCommand('cmd_x', 300, 25, handle)).toBeNull();
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(290);
+    expect(selects()).toBeLessThanOrEqual(Math.ceil(300 / COMMAND_BACKSTOP_MS) + 1);
+  });
+});
+
+describe('notify clock: sandboxNotifiedSince', () => {
+  afterEach(() => resetSandboxEventsForTests());
+
+  test('a sandbox nobody notified has not been notified since any instant', () => {
+    expect(sandboxNotifiedSince('sbx_never', 0)).toBe(false);
+  });
+
+  test('a notify after `since` is visible; one before it is not', async () => {
+    const before = Date.now();
+    await Bun.sleep(2);
+    notifySandbox('sbx_a');
+    expect(sandboxNotifiedSince('sbx_a', before)).toBe(true);
+    await Bun.sleep(2);
+    const after = Date.now();
+    expect(sandboxNotifiedSince('sbx_a', after)).toBe(false);
+  });
+
+  test('command notifications do not move the sandbox clock', () => {
+    const t = Date.now();
+    notifyCommand('cmd_z');
+    expect(sandboxNotifiedSince('cmd_z', t)).toBe(false);
+  });
+
+  test('reset clears the clock', () => {
+    notifySandbox('sbx_r');
+    resetSandboxEventsForTests();
+    expect(sandboxNotifiedSince('sbx_r', 0)).toBe(false);
+  });
+});
+
+describe('the event carries the committed state', () => {
+  afterEach(() => resetSandboxEventsForTests());
+
+  test('a waiter receives the state the writer committed', async () => {
+    const { waitForSandboxState } = await import('./sandboxEvents');
+    const p = waitForSandboxState('sbx_p', 5_000);
+    notifySandbox('sbx_p', { state: 'running' });
+    expect(await p).toEqual({ woken: true, payload: { state: 'running' } });
+  });
+
+  test('a notify without a payload still wakes, with no state (the waiter re-reads)', async () => {
+    const { waitForSandboxState } = await import('./sandboxEvents');
+    const p = waitForSandboxState('sbx_q', 5_000);
+    notifySandbox('sbx_q');
+    expect(await p).toEqual({ woken: true, payload: undefined });
+  });
+
+  test('the timeout carries no state', async () => {
+    const { waitForSandboxState } = await import('./sandboxEvents');
+    expect(await waitForSandboxState('sbx_r', 30)).toEqual({ woken: false, payload: undefined });
+  });
+
+  test('the boolean API is unchanged', async () => {
+    const p = waitForSandboxEvent('sbx_s', 5_000);
+    notifySandbox('sbx_s', { state: 'stopped' });
+    expect(await p).toBe(true);
+  });
+});

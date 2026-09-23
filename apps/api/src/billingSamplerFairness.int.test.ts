@@ -31,9 +31,13 @@ let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; upd
  *  fleet, restored in afterAll. */
 let quiesced: string[] = [];
 
+// The rotation cursor lives in region_state, NOT app_config: it is this
+// REGION's scan position, and every region runs its own sampler
+// (db/ownership.ts). app_config is global and shared, so a cursor there would
+// have one region overwriting another's place in the rotation.
 const CURSOR_KEY = 'billing.sample_cursor';
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_RESUME_AT, K.COMPACT_READ_FROM,
-                  K.CPU_PRICE, K.RAM_PRICE, K.STORAGE_PRICE, K.BILL_STORAGE, CURSOR_KEY] as const;
+                  K.CPU_PRICE, K.RAM_PRICE, K.STORAGE_PRICE, K.BILL_STORAGE] as const;
 
 /**
  * Close out every watermark that is currently open, and remember which.
@@ -80,7 +84,8 @@ beforeAll(async () => {
   pg = intPg();
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
-  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM}, ${CURSOR_KEY})`;
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  await pg`DELETE FROM region_state WHERE key = ${CURSOR_KEY}`;
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSamplerFairness.int');
   await setConfig(K.CPU_PRICE, 9, 'billingSamplerFairness.int');
   await setConfig(K.RAM_PRICE, 3, 'billingSamplerFairness.int');
@@ -143,12 +148,12 @@ dbTest('the rotation is persisted, so a failover does not re-starve the same tai
   // cursor lived only there, every restart would begin the scan at the head of
   // the id order again and the tail would be starved exactly as before — which
   // is why this is in the database and not in a module-level variable.
-  await pg!`DELETE FROM app_config WHERE key = ${CURSOR_KEY}`;
+  await pg!`DELETE FROM region_state WHERE key = ${CURSOR_KEY}`;
   const ordered = [...SBX].sort();
 
   await sampleUptime(undefined, undefined, { batch: 2, maxBatches: 1 });
 
-  const r = await pg!`SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${CURSOR_KEY}`;
+  const r = await pg!`SELECT value #>> '{}' AS txt FROM region_state WHERE key = ${CURSOR_KEY}`;
   expect(r.length).toBe(1);
   // Exactly where the cycle stopped: the id order is s.id ASC, so a budget of
   // two leaves the cursor on the SECOND sandbox, and the next cycle — in this
@@ -160,7 +165,7 @@ dbTest('the rotation is persisted, so a failover does not re-starve the same tai
 
 dbTest('a shape that can meter nothing is not a candidate', async () => {
   // Clear the rotation so this case starts from the head deterministically.
-  await pg!`DELETE FROM app_config WHERE key = ${CURSOR_KEY}`;
+  await pg!`DELETE FROM region_state WHERE key = ${CURSOR_KEY}`;
   await pg!`UPDATE sandbox_billing_watermark SET finalized_at = now()
              WHERE sandbox_id IN ${pg!(SBX)}`;
 

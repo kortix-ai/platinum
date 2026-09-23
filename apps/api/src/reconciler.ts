@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 // Reconciliation worker — runs in the control plane every 10s.
 //
 // Reconciles drift between DB state and the world. The model is causal,
@@ -30,6 +31,9 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
+import { dbGlobal } from './db/global';
+import { isHomeRegion } from './cpRegion';
+import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { dispatchDeletedSandboxJuicefsDetaches, JuicefsOperationRecoveryError, resumeJuicefsHostJoin } from './juicefsOperationRecovery';
 import { hasUnmaterializedCreateDependencies, safeUnmaterializedCreateResult } from './juicefsUnmaterializedCreate';
@@ -45,6 +49,7 @@ import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { configuredSharedVolumeFingerprint } from './sharedVolumeHostCapability';
 import { findVolumeMountPathCollision } from './volumeMountPaths';
+import { reconcileVolumeBarriers } from './volumeDurability';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
@@ -54,7 +59,8 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeEnabledOrgIds, billingSinks } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, setConfig, K, sharedVolumeLimits, juicefsBillingEvidenceEnabled, juicefsVolumeGrantsActive, billingSinks } from './config';
+import { SANDBOX_PINS_TEMPLATE } from './templatePins';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
 // Re-exported, not redefined: the counters moved to billingFinalize.ts so every
@@ -93,6 +99,7 @@ import { lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 import { advanceJuicefsFilesystemRecoveryReattach, advanceJuicefsFilesystemRecoveryRootFencing, dispatchPendingJuicefsFilesystemRecoveryIncidentAcks, dispatchPendingJuicefsGitProjectQuotaRecovery, dispatchPendingJuicefsQuotaRecovery, dispatchPendingJuicefsRootRecoveryAcks, finalizeJuicefsFilesystemRecoveryEpoch, releaseQuotaRecoveryAttachmentLeases } from './juicefsQuotaRecovery';
 import { advanceJuicefsQuotaRecoveryHandoffs } from './juicefsQuotaRecoveryHandoff';
 import { dispatchJuicefsTransportClosure, reconcileJuicefsTransportClosure } from './juicefsTransportClosure';
+import { purgeCasTierStats } from './hostCasTierStats';
 
 /**
  * Settle the interval a reconciler transition just ended.
@@ -603,6 +610,8 @@ const hostAllDeadStreak = new Map<string, number>();
 let started = false;
 // Last run of the 24h idempotency-key sweep (see the TTL block in cycle()).
 let lastIdemPurgeAt = 0;
+// Last run of the hourly host_cas_tier_hourly retention purge.
+let lastCasTierPurgeAt = 0;
 
 // Fire-and-forget S3 object delete via Bun's built-in S3 client. Called from
 // the 30 d soft-deleted-sandbox purge step to reap orphan archive/backup
@@ -610,24 +619,48 @@ let lastIdemPurgeAt = 0;
 // configured (dev) this is a no-op. Errors are logged, never thrown — the
 // reconciler must not crash because S3 had a hiccup; an operator can re-run
 // infra/scripts/cleanup-orphan-s3.sh against any objects we miss.
-async function reapS3Keys(keys: string[]): Promise<void> {
-  const bucket   = process.env.PT_S3_BUCKET;
-  const endpoint = process.env.PT_S3_ENDPOINT;
-  const access   = process.env.PT_S3_ACCESS_KEY;
-  const secret   = process.env.PT_S3_SECRET_KEY;
-  if (!bucket || !endpoint || !access || !secret) return;
-  // Bun.S3Client is the built-in. Avoids pulling @aws-sdk for a single op.
-  const s3 = new (Bun as any).S3Client({
-    bucket, endpoint: `https://${endpoint}`,
-    region: process.env.PT_S3_REGION ?? 'us-east-1',
-    accessKeyId: access, secretAccessKey: secret,
-  });
-  let ok = 0, fail = 0;
-  for (const key of keys) {
-    try { await s3.delete(key); ok++; }
-    catch (e: any) { fail++; console.warn(`[reconciler] s3-reap ${key}: ${e?.message ?? e}`); }
+export type S3Ref = { key: string; bucket: string | null };
+
+/**
+ * Group objects by the bucket their row named and delete each group with a
+ * client for THAT bucket. `bucket: null` is a row written before the columns
+ * existed and means this control plane's own bucket, as before. A bucket this
+ * control plane has no credentials for is logged and left alone — never
+ * "deleted" against the wrong bucket, which is a 404 that reads as success and
+ * a leak nobody sees. Exported so the grouping is testable without S3.
+ */
+export function groupS3RefsByBucket(refs: S3Ref[], ownBucket: string | null): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const r of refs) {
+    const b = r.bucket ?? ownBucket;
+    if (!b) continue;
+    const list = out.get(b) ?? [];
+    list.push(r.key);
+    out.set(b, list);
   }
-  if (ok || fail) console.log(`[reconciler] s3-reap: ${ok} ok, ${fail} failed`);
+  return out;
+}
+
+async function reapS3Objects(refs: S3Ref[]): Promise<void> {
+  const own = s3Cfg();
+  const peer = peerS3Cfg();
+  if (!own && !peer) return;                       // dev: no object storage, nothing to reap
+  const groups = groupS3RefsByBucket(refs, own?.bucket ?? null);
+  for (const [bucket, keys] of groups) {
+    const cfg = [own, peer].find((c) => c && c.bucket === bucket);
+    if (!cfg) {
+      console.warn(`[reconciler] s3-reap: ${keys.length} object(s) live in bucket ${bucket}, which this control plane has no credentials for — left in place (the region that owns that bucket reaps them)`);
+      continue;
+    }
+    // Bun.S3Client is the built-in. Avoids pulling @aws-sdk for a single op.
+    const s3 = makeClient(cfg);
+    let ok = 0, fail = 0;
+    for (const key of keys) {
+      try { await s3.delete(key); ok++; }
+      catch (e: any) { fail++; console.warn(`[reconciler] s3-reap ${bucket}/${key}: ${e?.message ?? e}`); }
+    }
+    if (ok || fail) console.log(`[reconciler] s3-reap ${bucket}: ${ok} ok, ${fail} failed`);
+  }
 }
 
 // ── The purge must not outrun recovery ───────────────────────────────────────
@@ -728,8 +761,9 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
                                       THEN make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
                                       ELSE make_interval(days => ${PURGE_DAYS}) END)
      RETURNING id,
-               archive_s3_key, backup_s3_key,
-               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key
+               archive_s3_key, archive_s3_bucket,
+               backup_s3_key, backup_s3_bucket,
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket
   `);
   if ((reapedSbxs as any[]).length > 100) {
     console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>${PURGE_DAYS}d)`);
@@ -747,21 +781,26 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
     console.log(`[reconciler] purge: holding back ${heldN} system-destroyed sandbox(es) past ${PURGE_DAYS}d (${gb} GB) — `
       + `restorable via POST /v1/sandboxes/:id/restore-from-backup until ${PURGE_DAYS_SYSTEM_DESTROYED}d, then purged for good`);
   }
-  const s3Keys: string[] = [];
+  // Each key travels with the bucket its row says it was written to. The
+  // columns were write-only until now: with one bucket that was harmless, with
+  // a second region it is the difference between reaping a US archive and
+  // trying to delete its key out of the EU bucket (a silent 404, and a leak).
+  const s3Objects: S3Ref[] = [];
   for (const r of (reapedSbxs as any[])) {
-    if (r.archive_s3_key) s3Keys.push(r.archive_s3_key as string);
-    if (r.backup_s3_key)  s3Keys.push(r.backup_s3_key as string);
+    if (r.archive_s3_key) s3Objects.push({ key: r.archive_s3_key as string, bucket: (r.archive_s3_bucket as string | null) ?? null });
+    if (r.backup_s3_key)  s3Objects.push({ key: r.backup_s3_key  as string, bucket: (r.backup_s3_bucket  as string | null) ?? null });
     // Cross-host fast-resume snap pointers. The MANIFESTS are per-sandbox and
     // orphan immediately when the sandbox row is hard-deleted. The CHUNKS they
     // reference are shared across sandboxes (CAS keyed by content hash), so
     // deleting them here would silently break other sandboxes' snap restores —
     // that's why we only reap the manifests + sidecar. Chunk-level GC is a
     // separate sweeper (refcount walk).
-    if (r.snap_refs_rootfs_key)  s3Keys.push(r.snap_refs_rootfs_key  as string);
-    if (r.snap_refs_mem_key)     s3Keys.push(r.snap_refs_mem_key     as string);
-    if (r.snap_refs_sidecar_key) s3Keys.push(r.snap_refs_sidecar_key as string);
+    const snapBucket = (r.snap_refs_bucket as string | null) ?? null;
+    if (r.snap_refs_rootfs_key)  s3Objects.push({ key: r.snap_refs_rootfs_key  as string, bucket: snapBucket });
+    if (r.snap_refs_mem_key)     s3Objects.push({ key: r.snap_refs_mem_key     as string, bucket: snapBucket });
+    if (r.snap_refs_sidecar_key) s3Objects.push({ key: r.snap_refs_sidecar_key as string, bucket: snapBucket });
   }
-  if (s3Keys.length) void reapS3Keys(s3Keys);
+  if (s3Objects.length) void reapS3Objects(s3Objects);
   return { purged: (reapedSbxs as any[]).length, held: heldN };
 }
 
@@ -1689,7 +1728,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
       // Failed-create retirement changes the canonical root inventory. Fence
       // it against the global coordinator before taking any org/resource lock.
       const [createCancellationEpoch] = cancellingUnmaterializedCreate ? await tx.select().from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update') : [];
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update') : [];
       // Completion shares public admission's canonical resource-first order.
       // A lost response can race its exact retry; locking the operation first
       // would otherwise create an operation<->resource deadlock.
@@ -1956,7 +1995,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
               eq(volumes.juicefsQuotaRecoveryHostId, sourceHostId), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
               eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId),
               sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
-                WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+                WHERE current_epoch.namespace = ${juicefsNamespace()} AND current_epoch.incident_id = ${incidentId}
                   AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
                   AND current_epoch.previous_root_generation = ${String(expected.previousRootGeneration)}
                   AND current_epoch.root_generation = ${String(expected.rootGeneration)}
@@ -1998,7 +2037,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
               eq(volumes.juicefsQuotaRecoveryOperationId, row.id), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
               eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId), eq(volumes.writeLocked, true),
               sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
-                WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+                WHERE current_epoch.namespace = ${juicefsNamespace()} AND current_epoch.incident_id = ${incidentId}
                   AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
                   AND current_epoch.roots_fenced_at IS NOT NULL AND current_epoch.state = 'manual_required'
                   AND current_epoch.manual_resolution = 'namespace_mutation')`,
@@ -2054,7 +2093,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
             eq(volumes.juicefsQuotaRecoveryOperationId, row.id), eq(volumes.juicefsQuotaRecoveryIncidentId, incidentId),
             eq(volumes.juicefsQuotaRecoveryLeaseId, repairLeaseId), eq(volumes.writeLocked, true),
             sql`EXISTS (SELECT 1 FROM juicefs_filesystem_recovery_epochs current_epoch
-              WHERE current_epoch.namespace = 'development' AND current_epoch.incident_id = ${incidentId}
+              WHERE current_epoch.namespace = ${juicefsNamespace()} AND current_epoch.incident_id = ${incidentId}
                 AND current_epoch.lease_id = ${repairLeaseId} AND current_epoch.source_host_id = ${sourceHostId}
                 AND current_epoch.roots_fenced_at IS NOT NULL AND current_epoch.state = 'manual_required'
                 AND current_epoch.manual_resolution = 'namespace_mutation')`,
@@ -2210,12 +2249,12 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
         const leaseId = typeof row.payload?.leaseId === 'string' ? row.payload.leaseId : '';
         if (done && /^[0-9a-f-]{8,128}$/.test(filesystemUuid) && /^[0-9a-f]{64}$/.test(bootstrapConfigFingerprint) && /^[0-9a-f]{64}$/.test(configFingerprint) && /^[0-9a-f]{64}$/.test(storageIdentityHash) && leaseId) {
           const updated = await tx.update(juicefsFilesystemBootstraps).set({ state: 'ready', filesystemUuid, configFingerprint, storageIdentityHash, leaseId: null, leaseExpiresAt: null, completedAt: new Date(), updatedAt: new Date(), error: null })
-            .where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!), eq(juicefsFilesystemBootstraps.state, 'formatting'), eq(juicefsFilesystemBootstraps.leaseId, leaseId), eq(juicefsFilesystemBootstraps.bootstrapConfigFingerprint, bootstrapConfigFingerprint))).returning({ namespace: juicefsFilesystemBootstraps.namespace });
+            .where(and(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!), eq(juicefsFilesystemBootstraps.state, 'formatting'), eq(juicefsFilesystemBootstraps.leaseId, leaseId), eq(juicefsFilesystemBootstraps.bootstrapConfigFingerprint, bootstrapConfigFingerprint))).returning({ namespace: juicefsFilesystemBootstraps.namespace });
           if (updated.length) await finish('succeeded', null, { filesystemUuid, bootstrapConfigFingerprint, configFingerprint, storageIdentityHash });
           else await fenceLifecycleCompletion('bootstrap completion did not match the active lease owner/identity');
         } else {
           if (done) await fenceLifecycleCompletion('bootstrap completion returned an invalid identity after host side effect');
-          await tx.update(juicefsFilesystemBootstraps).set({ state: 'failed', leaseId: null, leaseExpiresAt: null, error: done ? 'invalid bootstrap identity result' : failure, updatedAt: new Date() }).where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!)));
+          await tx.update(juicefsFilesystemBootstraps).set({ state: 'failed', leaseId: null, leaseExpiresAt: null, error: done ? 'invalid bootstrap identity result' : failure, updatedAt: new Date() }).where(and(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()), eq(juicefsFilesystemBootstraps.bootstrapOwnerHostId, row.host_id!)));
           await finish('failed', done ? 'invalid bootstrap identity result' : failure, null);
         }
         return;
@@ -2999,7 +3038,7 @@ export async function reconcileJuicefsVolumeOperations(): Promise<void> {
           if (bootstrapFingerprint) await tx.update(juicefsFilesystemBootstraps).set({
             state: 'failed', error: 'successful bootstrap completion requires manual identity verification', updatedAt: new Date(),
           }).where(and(
-            eq(juicefsFilesystemBootstraps.namespace, 'development'),
+            eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()),
             eq(juicefsFilesystemBootstraps.bootstrapConfigFingerprint, bootstrapFingerprint),
           ));
         }
@@ -3061,7 +3100,7 @@ export async function replayUncertainJuicefsOperations(): Promise<void> {
     const cancellingUnmaterializedCreate = row.kind === 'create' && row.payload?.cancelUnmaterialized === true;
     if (cancellingUnmaterializedCreate) {
       const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
       if (!epoch || epoch.rootsFencedAt || !['manual_required', 'quiescing'].includes(epoch.state)
         || epoch.incidentId !== row.payload.filesystemRecoveryIncidentId || epoch.leaseId !== row.payload.filesystemRecoveryLeaseId
         || epoch.sourceHostId !== row.payload.filesystemRecoverySourceHostId) return;
@@ -3868,9 +3907,9 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
   // Default-off gates suppress all background mount enrollment. Existing
   // desired state is preserved for a later explicit re-enable, but no host is
   // mutated merely because the control plane restarted.
-  const grantsEnabled = juicefsVolumeEnabledOrgIds().length > 0;
+  const grantsEnabled = juicefsVolumeGrantsActive();
   const [recoveryAtStart] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
-    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
   if (!grantsEnabled && (!recoveryAtStart || recoveryAtStart.state === 'completed')) return;
 
   const [bootstrap] = await db.select({
@@ -3880,7 +3919,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
     configFingerprint: juicefsFilesystemBootstraps.configFingerprint,
     storageIdentityHash: juicefsFilesystemBootstraps.storageIdentityHash,
   }).from(juicefsFilesystemBootstraps)
-    .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
+    .where(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace())).limit(1);
   if (!bootstrap || bootstrap.state !== 'ready' || !bootstrap.filesystemUuid || !bootstrap.configFingerprint || !bootstrap.storageIdentityHash) return;
 
   const schedulerFingerprint = await readyJuicefsConfigFingerprint();
@@ -3916,26 +3955,26 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
       // deliberately retracts v3 capability, but still needs the previously
       // proved membership to dispatch cleanup and repair to that exact host.
       const [recovery] = await tx.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
-        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('share');
+        .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('share');
       const recovering = recovery && recovery.state !== 'completed';
       const mounted = hostSupportsJuicefs(host, schedulerFingerprint);
       const carrier = hostSupportsJuicefsBootstrap(host, bootstrap.bootstrapConfigFingerprint);
       if (!mounted && !carrier) return;
       const existing = await tx.select().from(juicefsHostEnrollments).where(and(
-        eq(juicefsHostEnrollments.namespace, 'development'),
+        eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
         eq(juicefsHostEnrollments.hostId, host.id),
       )).limit(1).for('update');
       let enrollment = existing[0];
       if (!enrollment) {
         if (recovering && !mounted) return;
         const [inserted] = await tx.insert(juicefsHostEnrollments).values({
-          namespace: 'development', hostId: host.id, operationId: `jfenroll_${ulid()}`,
+          namespace: juicefsNamespace(), hostId: host.id, operationId: `jfenroll_${ulid()}`,
           state: 'pending', attempt: 0,
         }).onConflictDoNothing().returning();
         enrollment = inserted;
         if (!enrollment) {
           [enrollment] = await tx.select().from(juicefsHostEnrollments).where(and(
-            eq(juicefsHostEnrollments.namespace, 'development'),
+            eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
             eq(juicefsHostEnrollments.hostId, host.id),
           )).limit(1).for('update');
         }
@@ -3990,7 +4029,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
           await tx.update(juicefsHostEnrollments).set({
             state: 'succeeded', commandId: null, error: null, completedAt: new Date(), updatedAt: new Date(),
           }).where(and(
-            eq(juicefsHostEnrollments.namespace, 'development'),
+            eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
             eq(juicefsHostEnrollments.hostId, host.id),
             inArray(juicefsHostEnrollments.state, ['pending', 'dispatched', 'failed', 'uncertain']),
           ));
@@ -4028,7 +4067,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         if (verified || formatter) {
           await tx.update(juicefsHostEnrollments).set({ state: 'succeeded', commandId: verified?.id ?? null,
             error: null, completedAt: verified?.finishedAt ?? formatter?.completedAt ?? new Date(), updatedAt: new Date() })
-            .where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.hostId, host.id),
+            .where(and(eq(juicefsHostEnrollments.namespace, juicefsNamespace()), eq(juicefsHostEnrollments.hostId, host.id),
               eq(juicefsHostEnrollments.operationId, enrollment.operationId), eq(juicefsHostEnrollments.state, enrollment.state)));
         }
         return;
@@ -4043,7 +4082,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         const [reset] = await tx.update(juicefsHostEnrollments).set({
           state: 'pending', commandId: null, error: null, completedAt: null, updatedAt: new Date(),
         }).where(and(
-          eq(juicefsHostEnrollments.namespace, 'development'),
+          eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
           eq(juicefsHostEnrollments.hostId, host.id),
           eq(juicefsHostEnrollments.state, 'succeeded'),
         )).returning();
@@ -4058,7 +4097,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         const [reset] = await tx.update(juicefsHostEnrollments).set({
           state: 'pending', commandId: null, error: null, completedAt: null, updatedAt: new Date(),
         }).where(and(
-          eq(juicefsHostEnrollments.namespace, 'development'),
+          eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
           eq(juicefsHostEnrollments.hostId, host.id),
           eq(juicefsHostEnrollments.state, 'failed'),
         )).returning();
@@ -4081,7 +4120,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
         commandId, state: 'dispatched', attempt: enrollment.attempt + 1,
         error: null, updatedAt: new Date(),
       }).where(and(
-        eq(juicefsHostEnrollments.namespace, 'development'),
+        eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
         eq(juicefsHostEnrollments.hostId, host.id),
         eq(juicefsHostEnrollments.operationId, enrollment.operationId),
         eq(juicefsHostEnrollments.state, 'pending'),
@@ -4113,7 +4152,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
            c.op AS command_op, c.status AS command_status, c.result
       FROM ${juicefsHostEnrollments} e
       JOIN ${hostCommands} c ON c.id = e.command_id
-     WHERE e.namespace = 'development' AND e.state = 'dispatched'
+     WHERE e.namespace = ${juicefsNamespace()} AND e.state = 'dispatched'
        AND c.status IN ('done', 'failed', 'timeout', 'cancelled', 'retryable')
      ORDER BY c.finished_at ASC NULLS LAST
      LIMIT 100
@@ -4165,7 +4204,7 @@ export async function reconcileJuicefsHostEnrollments(): Promise<void> {
   }
 
   const uncertain = await db.select().from(juicefsHostEnrollments).where(and(
-    eq(juicefsHostEnrollments.namespace, 'development'),
+    eq(juicefsHostEnrollments.namespace, juicefsNamespace()),
     eq(juicefsHostEnrollments.state, 'uncertain'),
     sql`${juicefsHostEnrollments.updatedAt} < NOW() - INTERVAL '15 seconds'`,
   )).limit(100);
@@ -4206,7 +4245,7 @@ export async function reconcileJuicefsSnapshotRetention(): Promise<void> {
   // otherwise one due clone throws before the phase-two drain/fence pass runs
   // and recovery starves every reconciler tick.
   const [recoveryEpoch] = await db.select({ state: juicefsFilesystemRecoveryEpochs.state })
-    .from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+    .from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
   if (recoveryEpoch && recoveryEpoch.state !== 'completed') return;
   const candidates = await db.execute(sql`
     SELECT s.id AS snapshot_id, s.volume_id, s.org_id, s.state, s.staging_cleanup_after,
@@ -4453,7 +4492,15 @@ export function startReconciler(): void {
  * than the one being evacuated — which is the failure it exists to prevent.
  */
 const SILENT_HOST = sql`
-  h.state != 'lost'
+  -- 'gone' belongs here beside 'lost'. A host an operator RETIRES is silent by
+  -- definition: it is switched off. Without this it satisfies every clause
+  -- below (state != 'lost', not installing/verifying, no heartbeat for 5
+  -- minutes) and the demotion drags it straight back to 'lost' on the next
+  -- cycle -- so a retirement never survives one, and status.ts, which counts
+  -- the fleet as state <> 'gone', can never stop counting it. Live on prod
+  -- 2026-09-21: 51.158.248.119 was set 'gone' and read 'lost' seconds later,
+  -- holding the Compute component at 'degraded' with nothing wrong.
+  h.state NOT IN ('lost', 'gone')
   -- A host mid-install has, by definition, not heartbeated yet: install.sh
   -- announces phase='installing' BEFORE apt + the cloud-hypervisor build +
   -- GRUB + a reboot, which is 5-8 minutes of work and then a bare-metal
@@ -4470,7 +4517,7 @@ const SILENT_HOST = sql`
 `;
 
 /** A host that is in service and therefore expected to be heartbeating now. */
-const EXPECTS_HEARTBEAT = sql`h.state NOT IN ('lost', 'installing', 'verifying')`;
+const EXPECTS_HEARTBEAT = sql`h.state NOT IN ('lost', 'gone', 'installing', 'verifying')`;
 
 /**
  * Is the fleet-wide silence more likely to be OUR blindness than THEIR death?
@@ -4510,7 +4557,7 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
   const survey = await db.execute(sql`
     SELECT (${SILENT_HOST}) AS silent, (${EXPECTS_HEARTBEAT}) AS expected
       FROM hosts h
-     WHERE h.state != 'lost'
+     WHERE h.state NOT IN ('lost', 'gone')
        AND ${regionScope(sql`h.region`)}
   `);
   const expected = (survey as any[]).filter((r) => r.expected).length;
@@ -4881,6 +4928,272 @@ export async function reconcileTerminalLocalVolumeLeases(client: any = db): Prom
   return rows.map((row) => row.id);
 }
 
+/**
+ * How long an inconsistency must have STOOD STILL before this pass acts on it.
+ *
+ * Deliberately layered on top of evidence that is already slow to produce: the
+ * phantom reaper will not write `failed-start` until a sandbox has been absent
+ * from 60 s of heartbeats (PHANTOM_ABSENCE_MS), and the synthetic CH-death path
+ * only writes it when the agent itself reports the process gone. Two more
+ * minutes on top of that is not a liveness test — it is a margin against the
+ * ONE case this pass could get wrong, which is a row observed mid-write by
+ * another writer whose transaction had not committed yet.
+ */
+export const ORPHAN_VOLUME_ATTACHMENT_GRACE_SECONDS = 120;
+
+/** A live attachment this pass has settled, with the evidence it acted on. */
+export type SettledOrphanVolumeAttachment = {
+  attachmentId: string;
+  volumeId: string;
+  sandboxId: string;
+  sandboxState: string;
+  reason: 'sandbox_deleted' | 'lease_already_released';
+};
+
+/**
+ * Settle a live volume attachment that no live sandbox can still be holding.
+ *
+ * THE DEFECT. A host-level SIGKILL of `cloud-hypervisor` is reported to the CP
+ * as a synthetic CH-death (api/hosts.ts). That path flips the sandbox to
+ * `failed-start` and releases the Local Volume PROJECTION — `volumes.state`
+ * becomes `available`, `attached_to` becomes NULL — but it never touches
+ * `volume_attachments`. The row stays live (`detached_at IS NULL`, state
+ * `attached`), so `GET /v1/volumes/:id` answers `state: available` together
+ * with `attachment_count: 1`: the volume advertises itself as free while still
+ * carrying an attachment. The next attach then collides with
+ * `volume_attachments_one_live_rw_per_legacy_volume_uq` and is refused, and
+ * nothing clears it short of deleting the sandbox.
+ *
+ * WHAT COUNTS AS EVIDENCE. This repository has already reaped four live
+ * customer VMs (prod, 2026-09-16, node-5) because one control-plane pass
+ * concluded a sandbox was gone from a single partial view. So absence is never
+ * the input here. Two DURABLE facts qualify a row, both read from the
+ * `sandboxes` table, and each one is independently sufficient:
+ *
+ *   (A) `sandbox_deleted` — `deleted_at IS NOT NULL OR state = 'deleted'`.
+ *       Terminal and irreversible: nothing un-deletes a sandbox. The delete
+ *       handler already settles these rows inline; this is the safety net for
+ *       a CP that died between its two writes.
+ *
+ *   (B) `lease_already_released` — the sandbox is in `failed-start` AND the
+ *       control plane has ALREADY published the volume as free to every other
+ *       caller (`volumes.attached_to` no longer names this sandbox, or
+ *       `volumes.state` is no longer `attached`).
+ *
+ * WHY (B) IS NOT A REAP. `failed-start` is a recoverable state in this API —
+ * `/start` retries it when `started_at` is set and `/resize` cold-boots it from
+ * its own overlay — and `reconcileTerminalLocalVolumeLeases` above is explicit
+ * that such a sandbox KEEPS its ext4 image. Branch (B) does not contradict
+ * that, because it never takes a lease away: it only fires where the lease is
+ * already gone. Once the volume reads `available`, a competing attach can be
+ * admitted at any moment; the surviving attachment row protects nothing and
+ * does nothing except refuse that attach with an index violation. Settling it
+ * is therefore strictly safer than leaving it. Where the lease is INTACT
+ * (`attached_to = sandbox_id AND state = 'attached'`) — an ordinary stop, or a
+ * failed-start that kept its volume — this pass matches nothing at all, which
+ * is what keeps a stop/start cycle's mount (matrix case 1) untouched.
+ *
+ * Branch (B) is further restricted to `driver = 'local'`, because that is the
+ * only driver for which the legacy projection IS the lease. A shared volume is
+ * multi-attach by design and its projection says nothing about who holds it.
+ *
+ * DRIVER SCOPE. `local` and `object_fuse` — exactly the set the colliding
+ * partial unique index covers, and exactly the set the sandbox-delete path
+ * settles. `juicefs` is deliberately excluded: the host keeps the attachment
+ * state file, the virtiofsd export and the cross-host RW marker alive on the
+ * shared filesystem, so tombstoning the CP row would make the CP believe a
+ * volume is free while the host still holds it. Those rows already have an
+ * owner in `dispatchDeletedSandboxJuicefsDetaches`, which drives a real host
+ * detach instead of a bookkeeping write.
+ *
+ * NO HOST WORK. The VM is gone; there is nothing to unmount and no process to
+ * tell. This pass enqueues no `volume.detach` and touches no guest. It also
+ * skips any attachment whose `operation_command_id` is still live, so a detach
+ * that IS in flight keeps its own completion path.
+ *
+ * Failing to reconcile is always safer than reconciling something alive: every
+ * predicate above is re-proved inside the transaction, under the same row locks
+ * the attach path takes and in the same order, and a row that moved is skipped
+ * rather than forced.
+ */
+export async function reconcileOrphanedVolumeAttachments(
+  client: any = db,
+  limit = 200,
+): Promise<SettledOrphanVolumeAttachment[]> {
+  const grace = sql.raw(String(Number(ORPHAN_VOLUME_ATTACHMENT_GRACE_SECONDS)));
+  const candidates = await client.execute(sql`
+    SELECT a.id            AS attachment_id,
+           a.volume_id     AS volume_id,
+           a.sandbox_id    AS sandbox_id,
+           a.state         AS attachment_state,
+           a.attach_epoch  AS attach_epoch,
+           a.driver        AS driver,
+           a.mount_path    AS mount_path,
+           v.org_id        AS org_id,
+           v.state         AS volume_state,
+           v.attached_to   AS volume_attached_to,
+           s.state         AS sandbox_state,
+           -- Written as IN rather than an equality, so this READ of a terminal
+           -- state cannot be mistaken for a write of one by the
+           -- destructive-path guard (destructivePaths.guard.test.ts).
+           CASE WHEN (s.deleted_at IS NOT NULL OR s.state IN ('deleted'))
+                THEN 'sandbox_deleted' ELSE 'lease_already_released' END AS reason
+      FROM ${volumeAttachments} a
+      JOIN ${volumes} v    ON v.id = a.volume_id
+      JOIN ${sandboxes} s  ON s.id = a.sandbox_id
+     WHERE a.detached_at IS NULL
+       AND a.state IN ('pending', 'attached', 'detaching')
+       AND a.driver IN ('local', 'object_fuse')
+       -- A checkpoint lease is a deliberate, still-owned re-export of a live
+       -- attachment. It is never an orphan.
+       AND a.checkpoint_lease_id IS NULL
+       AND a.updated_at < NOW() - make_interval(secs => ${grace})
+       AND NOT EXISTS (
+             SELECT 1 FROM ${hostCommands} c
+              WHERE c.id = a.operation_command_id
+                AND c.status IN ('pending', 'in_progress'))
+       AND (
+             (s.deleted_at IS NOT NULL OR s.state IN ('deleted'))
+             OR (
+                  a.driver = 'local'
+              AND s.state = 'failed-start'
+              AND s.stopped_at IS NOT NULL
+              AND s.stopped_at < NOW() - make_interval(secs => ${grace})
+              AND (v.attached_to IS DISTINCT FROM a.sandbox_id OR v.state <> 'attached')
+                )
+           )
+     ORDER BY a.updated_at ASC
+     LIMIT ${Math.max(0, Math.min(limit, 500))}
+  `) as Array<{
+    attachment_id: string;
+    volume_id: string;
+    sandbox_id: string;
+    attachment_state: string;
+    attach_epoch: number;
+    driver: string;
+    mount_path: string;
+    org_id: string;
+    volume_state: string;
+    volume_attached_to: string | null;
+    sandbox_state: string;
+    reason: 'sandbox_deleted' | 'lease_already_released';
+  }>;
+
+  const settled: SettledOrphanVolumeAttachment[] = [];
+  for (const row of candidates) {
+    const applied = await client.transaction(async (tx: any) => {
+      // Lock order is the attach path's order — sandbox, then volume, then the
+      // attachment (api/volumes.ts). Taking these in any other order would
+      // deadlock against a concurrent attach instead of serialising with it.
+      const [sbx] = await tx.execute(sql`
+        SELECT id, state, deleted_at, stopped_at
+          FROM ${sandboxes} WHERE id = ${row.sandbox_id} FOR UPDATE
+      `) as Array<{ id: string; state: string; deleted_at: Date | null; stopped_at: Date | null }>;
+      if (!sbx) return null;
+      const deleted = sbx.deleted_at !== null || sbx.state === 'deleted';
+      // Re-prove the qualification against the LOCKED row. A sandbox that was
+      // restarted between the scan and this transaction leaves here untouched.
+      if (!deleted) {
+        if (row.reason !== 'lease_already_released') return null;
+        if (row.driver !== 'local' || sbx.state !== 'failed-start') return null;
+        if (!sbx.stopped_at
+          || Date.now() - new Date(sbx.stopped_at).getTime() < ORPHAN_VOLUME_ATTACHMENT_GRACE_SECONDS * 1000) return null;
+      }
+
+      const [vol] = await tx.execute(sql`
+        SELECT id, state, attached_to, deleted_at
+          FROM ${volumes} WHERE id = ${row.volume_id} FOR UPDATE
+      `) as Array<{ id: string; state: string; attached_to: string | null; deleted_at: Date | null }>;
+      if (!vol) return null;
+      // Branch (B) only ever settles a row whose lease the control plane has
+      // already given up. If the lease came back under the lock, stop.
+      if (!deleted && vol.attached_to === row.sandbox_id && vol.state === 'attached') return null;
+
+      const [att] = await tx.execute(sql`
+        SELECT id, state, detached_at, attach_epoch, driver, checkpoint_lease_id, operation_command_id
+          FROM ${volumeAttachments} WHERE id = ${row.attachment_id} FOR UPDATE
+      `) as Array<{
+        id: string; state: string; detached_at: Date | null; attach_epoch: number;
+        driver: string; checkpoint_lease_id: string | null; operation_command_id: string | null;
+      }>;
+      if (!att || att.detached_at !== null || att.checkpoint_lease_id !== null) return null;
+      if (att.driver !== row.driver || att.attach_epoch !== row.attach_epoch) return null;
+      if (!['pending', 'attached', 'detaching'].includes(att.state)) return null;
+      if (att.operation_command_id) {
+        const [cmd] = await tx.execute(sql`
+          SELECT status FROM ${hostCommands} WHERE id = ${att.operation_command_id}
+        `) as Array<{ status: string }>;
+        if (cmd && ['pending', 'in_progress'].includes(cmd.status)) return null;
+      }
+
+      // The VM is gone, so the terminal state is a statement about the record,
+      // not a request to the host: `detached` when the sandbox itself is gone,
+      // `failed` when the attachment outlived a VM that died under it.
+      const terminalState = deleted ? 'detached' : 'failed';
+      const attachmentError = deleted
+        ? null
+        : `sandbox ${row.sandbox_id} is ${sbx.state} and the volume lease was already released; attachment settled by the control plane`;
+      await tx.execute(sql`
+        UPDATE ${volumeAttachments}
+           SET state = ${terminalState},
+               detached_at = NOW(),
+               updated_at = NOW(),
+               error = ${attachmentError}
+         WHERE id = ${row.attachment_id}
+           AND detached_at IS NULL
+      `);
+      // Converge the legacy projection in the SAME transaction, and only while
+      // it still names this sandbox — so a volume that has since been deleted,
+      // or re-attached elsewhere, is never resurrected to `available` here.
+      await tx.execute(sql`
+        UPDATE ${volumes}
+           SET attached_to = NULL,
+               state = 'available',
+               attached_device_path = NULL,
+               attached_at = NULL
+         WHERE id = ${row.volume_id}
+           AND attached_to = ${row.sandbox_id}
+           AND state IN ('attaching', 'attached', 'detaching')
+           AND deleted_at IS NULL
+      `);
+      return {
+        attachmentId: row.attachment_id,
+        volumeId: row.volume_id,
+        sandboxId: row.sandbox_id,
+        sandboxState: sbx.state,
+        reason: (deleted ? 'sandbox_deleted' : 'lease_already_released') as SettledOrphanVolumeAttachment['reason'],
+      };
+    });
+    if (!applied) continue;
+    settled.push(applied);
+    console.warn(
+      `[reconciler] settled orphan volume attachment ${applied.attachmentId} `
+      + `volume=${applied.volumeId} sandbox=${applied.sandboxId} `
+      + `(sandbox_state=${applied.sandboxState}, driver=${row.driver}, reason=${applied.reason}) `
+      + '— the VM is gone, so this is control-plane bookkeeping only: no host command was enqueued',
+    );
+    void auditRaw({
+      orgId: row.org_id,
+      action: 'volume.attachment_reconciled',
+      actorType: 'system',
+      status: 'ok',
+      resourceType: 'volume',
+      resourceId: applied.volumeId,
+      metadata: {
+        attachment_id: applied.attachmentId,
+        sandbox_id: applied.sandboxId,
+        sandbox_state: applied.sandboxState,
+        reason: applied.reason,
+        driver: row.driver,
+        mount_path: row.mount_path,
+        attachment_state_before: row.attachment_state,
+        volume_state_before: row.volume_state,
+      },
+    });
+  }
+  return settled;
+}
+
 async function cycle(): Promise<void> {
   // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
   // hide them and the scheduler skip them. We capture the transition as a
@@ -4971,15 +5284,8 @@ async function cycle(): Promise<void> {
   // forever. Drive from the terminal cmd. Verified case: kortix-class archive
   // pull > 60s → /start returns 500, row stuck 'unarchiving'.
   await reconcileStuckArchive();
-  // (f) Drifted-tombstone / archive-state guard. Converges two drift classes that
-  // a lost/raced host completion can mint (both observed on prod), so a drifted
-  // row can never be picked up by auto-stop / edge auto-resume with wrong bytes:
-  //   - deleted_at set + a live state  → 'deleted' (+ re-enqueue delete to purge
-  //     host disk). A stop completion that raced a DELETE wrote 'stopped' onto the
-  //     tombstone (now guarded at the write in hosts.ts too; this heals the backlog).
-  //   - archive_s3_key set + 'failed-start' → 'archived'. A prior unarchive→start
-  //     that failed leaves the box's only good copy in S3; 'archived' is what it
-  //     functionally is, and a later /start re-unarchives from S3 (see sandboxes.ts).
+  // (f) Converge deleted tombstones after lost/raced completions. Failed starts
+  // retain their local recovery files even when an older archive exists in S3.
   await reconcileDriftedTombstones();
 
   // (f2) ORPHANED WARM REPLICAS. A sandbox_replicas row pins a multi-GB jaildir
@@ -5013,6 +5319,12 @@ async function cycle(): Promise<void> {
   // 1.6) Seamless host drain. Cold-migrate STOPPED sandboxes off draining hosts
   // (no connected user → invisible; auto-resumes on the new host on next access).
   await reconcileDrainingHosts();
+
+  try {
+    await (await import('./snapRepush')).repushStaleStopSnaps();
+  } catch (e: any) {
+    console.warn(`[reconciler] snap re-push pass failed: ${e.message}`);
+  }
 
   // 1.6c) Fleet rebalance. Move stopped sandboxes DOWN the disk gradient so a
   // host never climbs alone into the 90% cordon, and so a newly added host
@@ -5310,7 +5622,7 @@ async function cycle(): Promise<void> {
   // instant it reaches ready/failed, so a stale created_at can never re-fire.
   // Scoped UPDATE + host_event mirrors the other reaper steps; ne(deprecated)
   // guards a mid-build DELETE. build_logs preserves any partial logs.
-  const wedgedTpls = await db.execute(sql`
+  const wedgedTpls = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'failed',
            build_logs = COALESCE(NULLIF(t.build_logs, ''), '')
@@ -5415,6 +5727,11 @@ async function cycle(): Promise<void> {
   // so command completion—not request timing—is the authority for attachment
   // state. This also releases a retry lease only after a definitive failure.
   await reconcileSharedVolumeAttachments();
+  // A durability barrier is committed before its response is written, so a
+  // control plane that died between the two left a `pending` receipt with no
+  // verdict. Re-drive it here rather than leaving a caller polling a row
+  // nothing will ever advance.
+  await reconcileVolumeBarriers();
   await reconcileJuicefsVolumeOperations();
   await replayUncertainJuicefsOperations();
   // Runs after the replayer, never before: an operation that is about to be
@@ -5471,6 +5788,18 @@ async function cycle(): Promise<void> {
   const strandedVols = await reconcileTerminalLocalVolumeLeases(db);
   if (strandedVols.length) {
     console.log(`[reconciler] freed ${strandedVols.length} terminal Local Volume lease(s)`);
+  }
+
+  // 3.4a) The other half of the same pair. Step 3.4 converges the volume's
+  // projection; nothing converged the ATTACHMENT row, so an abrupt VM death
+  // left a volume reading `available` with a live attachment still on it —
+  // free to every caller and attachable by none. Settles that row (and the
+  // projection with it, in one transaction) only on durable evidence that no
+  // live sandbox can still be holding it. See the function's own comment for
+  // why `failed-start` qualifies for exactly one of the two branches.
+  const orphanAttachments = await reconcileOrphanedVolumeAttachments(db);
+  if (orphanAttachments.length) {
+    console.log(`[reconciler] settled ${orphanAttachments.length} orphaned volume attachment(s)`);
   }
 
   // 3.4b) Detach volumes whose attached sandbox MOVED to a different host. v1
@@ -5545,7 +5874,8 @@ async function cycle(): Promise<void> {
     // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
     // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
     // the 30s statement_timeout. Rides audit_org_time_idx.
-    try {
+    // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
+    if (isHomeRegion()) try {
       const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
       const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
       const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
@@ -5698,7 +6028,7 @@ async function cycle(): Promise<void> {
     // rootfs.ext4 files stay until an operator runs the cleanup script;
     // we don't auto-rm them from a reconciler because the wrong delete is
     // unrecoverable.
-    const reapedTpls = await db.execute(sql`
+    const reapedTpls = await dbGlobal.execute(sql`
       DELETE FROM templates t
        WHERE t.state = 'deprecated'
          AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = t.id)
@@ -5721,6 +6051,7 @@ async function cycle(): Promise<void> {
 
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
+  await reapSupersededTemplates();
   await enforceAutoDelete();
 
   // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
@@ -5949,6 +6280,17 @@ async function cycle(): Promise<void> {
     await db.execute(sql`
       DELETE FROM host_events WHERE ts < NOW() - (${retentionDays} || ' days')::interval
     `);
+  }
+
+  // 3.7b) host_cas_tier_hourly retention, at most hourly (the rows ARE
+  // hourly). ~hosts × 720 rows at the 30-day default.
+  if (Date.now() - lastCasTierPurgeAt > 3_600_000) {
+    lastCasTierPurgeAt = Date.now();
+    const casTierDays = parseInt(process.env.PT_CAS_TIER_STATS_RETENTION_DAYS ?? '30');
+    if (casTierDays > 0) {
+      await purgeCasTierStats(casTierDays)
+        .catch((e: any) => console.warn(`[reconciler] cas tier stats purge err: ${e?.message ?? e}`));
+    }
   }
 
   // 3.8) Health-based auto-drain. When a host has had more than
@@ -6346,12 +6688,23 @@ const DRAIN_MIGRATIONS_PER_CYCLE = 3;
  * for a manual "rebalance now", and an operator who pushes a button deserves to
  * be told why nothing happened rather than getting a silent no-op.
  */
+// Leader-side backoff for the case where the fullest host's movable sandboxes
+// are ALL guest-IP-blocked on every relief target (the shared-address-range
+// residual: once the movable-with-a-free-target rows have drained, what remains
+// collides everywhere). Without this, a moved==0 cycle writes no cooldown marker
+// and the reconciler re-scans and re-logs the same blocked rows every ~15 s
+// forever — measured 1,576 skip lines / 45 min on prod node-1 for zero moves.
+// In-memory on purpose: a swap or leader change simply re-scans once and backs
+// off again. Keyed by source host so a different host that needs relieving is
+// never suppressed. `force` (the manual button) bypasses it.
+let rebalanceAllBlocked: { hostId: string; until: number } | null = null;
 export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   moved: number; reason: string;
   source?: string; target?: string; spreadPct?: number | null;
 }> {
   const { migrateSandbox } = await import('./migration');
-  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { planRebalance, rebalanceBackoffDecision, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
   // the lowest-CPU host while this targets the emptiest-disk host. Running both
@@ -6374,7 +6727,19 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
             AND (s.metadata->>'pool') IS NULL AND s.org_id <> ${BUILDER_ORG_ID}
             AND s.snap_refs_rootfs_key IS NOT NULL AND s.snap_refs_mem_key IS NOT NULL)
      LIMIT 1`);
-  if ((draining as any[]).length) return { moved: 0, reason: 'a host is still evacuating — drain takes priority' };
+  if ((draining as any[]).length) {
+    // Unless a host is cordoned for disk: it cannot receive, and it cannot wait
+    // for the drain to finish — node-5 drained for hours on 2026-09-16 while
+    // node-6 sat on the 90 % floor with the rebalancer standing down. Two moves
+    // per cycle behind a 120 s cooldown do not compete with a drain in any way
+    // that matters, and the drain ranks its targets by disk too (drainTargets.ts).
+    const cordonedSource = await db.execute(sql`
+      SELECT 1 FROM hosts h
+       WHERE h.state = 'ready' AND (h.metadata->>'cordoned') = 'true'
+         AND (h.metadata->>'cordonReason') = 'disk_pressure' AND ${regionScope(sql`h.region`)}
+       LIMIT 1`);
+    if (!(cordonedSource as any[]).length) return { moved: 0, reason: 'a host is still evacuating — drain takes priority' };
+  }
 
   // One query answers both questions. Inside the cooldown we must not move at
   // all (disk metrics have not caught up); inside the wider episode window we
@@ -6395,26 +6760,40 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
     inEpisode = ageSec !== null;
   }
 
-  // Viable participants: healthy, heartbeating, uncordoned, in our region, and
-  // actually reporting disk. A cordoned host is excluded from BOTH ends — it must
-  // not receive load (that is what cordon means), and pulling from it is the
-  // drain's job, not this one's.
+  // Viable participants: healthy, heartbeating, in our region, and actually
+  // reporting disk. A cordoned host is excluded from BOTH ends — it must not
+  // receive load (that is what cordon means), and pulling from it is the
+  // drain's job — with ONE exception: a host cordoned for disk_pressure is
+  // exactly the host that needs relieving, and the disk cordon self-heals at
+  // 82%, so it joins as a SOURCE ONLY (never a receiver). Without this the
+  // fullest host fell out of the plan the moment it crossed 90% and only an
+  // operator drain could move its stopped sandboxes (prod node-5, 2026-09-16).
   const rows = await db.execute(sql`
     SELECT h.id, h.public_ip, h.family, h.region,
            COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
-                        / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
+                        / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
+           ((h.metadata->>'cordoned') = 'true' AND (h.metadata->>'cordonReason') = 'disk_pressure') AS disk_cordoned
       FROM hosts h
      WHERE h.state = 'ready'
-       AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+       AND ((h.metadata->>'cordoned') IS DISTINCT FROM 'true' OR (h.metadata->>'cordonReason') = 'disk_pressure')
        AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
        AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
        AND ${regionScope(sql`h.region`)}`) as any[];
 
   const plan = planRebalance(
-    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct) })),
+    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct), sourceOnly: !!h.disk_cordoned })),
     { force: opts.force, inEpisode },
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
+
+  // Backing off from a source whose movable rows were ALL guest-IP-blocked last
+  // cycle — skip the expensive movable-fetch + per-candidate IP probes rather
+  // than repeat a scan that can only skip again until a holder frees an address.
+  if (!opts.force && rebalanceAllBlocked && rebalanceAllBlocked.hostId === plan.source.id
+      && Date.now() < rebalanceAllBlocked.until) {
+    return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
+      reason: `${plan.source.publicIp ?? plan.source.id}: every movable sandbox is guest-IP-blocked on all relief targets — backing off` };
+  }
 
   // The same population the drain pass moves, for the same reason: a stopped
   // sandbox with both S3 refs can be reconstituted anywhere in the region. Pool
@@ -6454,8 +6833,11 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // sizes) stays in hasCompleteImmutableResumeRefs, which migration still
   // applies. Narrowing here can only skip rows that would have failed anyway;
   // it can never block a sandbox that was movable.
+  // Over-fetch: a candidate whose guest IP the target already claims is
+  // skipped this cycle (the target would refuse its resume) and the next
+  // candidate takes its slot, so one colliding address cannot stall a batch.
   const movable = await db.execute(sql`
-    SELECT id FROM ${sandboxes}
+    SELECT id, internal_ip FROM ${sandboxes}
      WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
        AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
        AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -6463,7 +6845,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
        AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
        AND COALESCE(snap_refs_generation, '') <> ''
      ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
-     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE}`) as any[];
+     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE * REBALANCE_GUEST_IP_OVERFETCH}`) as any[];
 
   if (!movable.length) {
     return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
@@ -6472,15 +6854,39 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
 
   const { recordHostEvent } = await import('./hostEvents');
   let moved = 0;
+  let attempted = 0;
+  let blocked = 0;
+  let failed = 0;
   for (const s of movable) {
+    if (attempted >= REBALANCE_MIGRATIONS_PER_CYCLE) break;
     try {
-      await migrateSandbox(s.id as string, { targetHostId: plan.target.id, keepStopped: true });
+      // Prefer the emptiest disk-relief target that does NOT already claim this
+      // sandbox's guest IP, instead of only trying the single emptiest and
+      // skipping on a collision — that left the rebalancer spinning on the same
+      // stopped rows while the source kept filling (prod 2026-09-18: node-1 at
+      // 67%, 1,608 skips of 8 rows in 45 min, all naming the one emptiest host,
+      // moved=0). The drain pass already falls back this way (guestIpPlacement.ts).
+      const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
+      const pick = pickTargetAvoidingGuestIp(plan.receivers, holders);
+      if (!pick || holders.includes(pick.target.id)) {
+        // Every relief target claims the address. Moving a STOPPED sandbox onto
+        // one would only relocate the resume bounce, so leave it for a cycle
+        // where a holder has freed the IP rather than moving it somewhere it
+        // cannot later resume.
+        blocked++;
+        console.log(`[reconciler] rebalance: ${s.id} skipped — guest IP ${s.internal_ip} is claimed on all ${plan.receivers.length} relief target(s)`);
+        continue;
+      }
+      attempted++;
+      await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
       moved++;
-      console.log(`[reconciler] rebalance: ${s.id} ${plan.describe}`);
+      console.log(`[reconciler] rebalance: ${s.id} ${plan.source.publicIp ?? plan.source.id} → ${pick.target.publicIp ?? pick.target.id} (${plan.spreadPct.toFixed(0)}pp)`
+        + (pick.avoided ? ` [avoided IP-holder ${plan.target.publicIp ?? plan.target.id}]` : ''));
     } catch (e: any) {
       // Non-fatal and non-escalating: the gradient is still there next cycle, so a
       // transient S3 hiccup simply retries. Logged at warn and NOT captured as an
       // exception — a failed optional optimisation must never page anyone.
+      failed++;
       console.warn(`[reconciler] rebalance: ${s.id} failed (will retry): ${e.message}`);
     }
   }
@@ -6495,9 +6901,26 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
       context: { targetHostId: plan.target.id, moved, srcDiskPct: plan.source.diskPct, tgtDiskPct: plan.target.diskPct, spreadPct: plan.spreadPct },
     });
   }
+
+  const decision = rebalanceBackoffDecision({ moved, blocked, failed });
+  if (decision === 'backoff') {
+    // Every movable row was guest-IP-blocked on all relief targets and nothing
+    // merely failed transiently — re-running immediately would only repeat the
+    // same scan. Back off for the cooldown window; when a holder frees an address
+    // (an archive, a delete, a resume elsewhere) the next scan moves the row.
+    rebalanceAllBlocked = { hostId: plan.source.id, until: Date.now() + REBALANCE_COOLDOWN_SEC * 1000 };
+    console.log(`[reconciler] rebalance: all ${blocked} movable candidate(s) on ${plan.source.publicIp ?? plan.source.id} `
+      + `are guest-IP-blocked on every relief target — backing off ${REBALANCE_COOLDOWN_SEC}s`);
+  } else {
+    // Progress, a transient failure to retry, or nothing blocked — never keep a
+    // stale backoff that would suppress the next genuine cycle.
+    rebalanceAllBlocked = null;
+  }
   return {
     moved, source: plan.source.id, target: plan.target.id, spreadPct: plan.spreadPct,
-    reason: moved ? `moved ${moved} ${plan.describe}` : 'all migrations failed (will retry)',
+    reason: moved ? `moved ${moved} ${plan.describe}`
+      : decision === 'backoff' ? `all ${blocked} movable candidate(s) guest-IP-blocked on every relief target — backing off`
+      : 'all migrations failed (will retry)',
   };
 }
 
@@ -7098,6 +7521,9 @@ export async function reconcileDrainingHosts(): Promise<void> {
   const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)}`);
   if (!(draining as any[]).length) return;
   const { migrateSandbox, migrationCompatReason } = await import('./migration');
+  const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
+  const { archiveSlots, openArchiveCommands, DRAIN_ARCHIVE_INFLIGHT_MAX } = await import('./drainArchiveBackpressure');
+  const { rankDrainTargets } = await import('./drainTargets');
   const { recordHostEvent } = await import('./hostEvents');
   const allHosts = await db.select().from(hosts);
   const cpu = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
@@ -7118,7 +7544,10 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // given no work, so it drains to the LOWEST cpu_used_pct in the fleet and
     // sorts FIRST — the drain would have preferred it over every healthy host.
     .filter((h) => String((h.metadata as any)?.cordoned ?? '') !== 'true')
-    .sort((a, b) => cpu(a) - cpu(b));
+    ;
+  // Disk before CPU: a disk-pressure drain moves stopped sandboxes, and the
+  // least-busy host was the one filling fastest (drainTargets.ts).
+  const readyRanked = rankDrainTargets(ready);
   const nowSec = Math.floor(Date.now() / 1000);
   for (const dh of (draining as any[])) {
     const src = allHosts.find((h) => h.id === dh.id);
@@ -7126,7 +7555,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Gate the WHOLE host on having a compatible target FIRST (FMEA G7b): with
     // no place to evacuate to, we must NOT force-stop anything — that would
     // disrupt without evacuating. A drain with no target just waits.
-    const targets = ready.filter((h) => migrationCompatReason(src, h) === null);
+    const targets = readyRanked.filter((h) => migrationCompatReason(src, h) === null);
     if (!targets.length) continue;
 
     // Deadline enforcement: a scheduled (postpone-with-notice) drain stamped
@@ -7178,13 +7607,21 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // rootfs goes to S3 and the sandbox starts on ANY host afterwards. Doing it
     // here just stops the box waiting out its retention window (up to
     // auto_archive_days, default 7) while sitting on hardware we have condemned.
+    // Back-pressure (drainArchiveBackpressure.ts): claim only what the host's
+    // open archive queue has room for, so a slow archiver does not pile up
+    // rows in 'archiving' that answer the tenant's /start with 409.
+    const openArchives = await openArchiveCommands(dh.id);
+    const archiveClaims = archiveSlots(openArchives, DRAIN_MIGRATIONS_PER_CYCLE);
+    if (archiveClaims === 0) {
+      console.log(`[reconciler] drain ${dh.id}: ${openArchives} archive(s) still open on the host (max ${DRAIN_ARCHIVE_INFLIGHT_MAX}) — not claiming more this cycle`);
+    }
     const unmovable = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND (snap_refs_rootfs_key IS NULL OR snap_refs_mem_key IS NULL)
          AND archive_s3_key IS NULL
-       LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
+       LIMIT ${archiveClaims}
     `);
     for (const s of (unmovable as any[])) {
       try {
@@ -7211,7 +7648,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Only evacuate stopped sandboxes that ACTUALLY have a cross-host snapshot in
     // S3 (rootfs + mem refs) — the rest were just archived above.
     const stopped = await db.execute(sql`
-      SELECT id FROM ${sandboxes}
+      SELECT id, internal_ip FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -7219,11 +7656,19 @@ export async function reconcileDrainingHosts(): Promise<void> {
     `);
     for (const s of (stopped as any[])) {
       try {
-        await migrateSandbox(s.id as string, { targetHostId: targets[0].id, keepStopped: true });
+        // The stop-snap carries the guest IP: a target that already claims it
+        // refuses the resume and the user's start bounces (guestIpPlacement.ts).
+        // Prefer the least-loaded target that does not hold it.
+        const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
+        const pick = pickTargetAvoidingGuestIp(targets, holders)!;
+        if (pick.avoided) {
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${targets[0].id} — target ${pick.target.id} instead`);
+        }
+        await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
         // moved off the draining host → the maintenance notice is fulfilled.
         await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - 'maintenance'` })
           .where(eq(sandboxes.id, s.id as string)).catch(() => {});
-        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${targets[0].id}`);
+        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${pick.target.id}`);
       } catch (e: any) {
         console.warn(`[reconciler] drain ${dh.id}: ${s.id} cold-migrate failed (will retry): ${e.message}`);
       }
@@ -7853,7 +8298,7 @@ export async function enforceAutoDelete(): Promise<void> {
 // retry churn. 20 per tick drains a large backlog within minutes at a 10 s cycle
 // while never handing the hosts more eviction than they can absorb.
 export async function reapNeverUsedTemplates(): Promise<void> {
-  const rows = await db.execute(sql`
+  const rows = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'deprecated',
            name  = t.name || '__unused_' || substr(t.id, 5, 8)
@@ -7870,6 +8315,84 @@ export async function reapNeverUsedTemplates(): Promise<void> {
     console.log(`[reconciler] reaped ${rows.length} never-used template(s) (ready >7d, never booted): ` +
       rows.map(r => r.name).join(', '));
   }
+}
+
+// Reap templates that are SUPERSEDED: built, used, and then left behind.
+//
+// reapNeverUsedTemplates above is deliberately strict — last_used_at IS NULL AND
+// no sandbox row ever referenced it. That predicate can NEVER reach a
+// per-deployment template, because deploying boots it exactly once. So an
+// app-style workflow (build a template per deploy, boot it, move on) accumulated
+// templates with no reaper of any kind able to see them. Measured on prod
+// 2026-09-21: one organization sat at 50/50 base templates with 41 per-deploy
+// images, 36 of them untouched for over a week, every new deploy refused 429.
+// This is the missing half: not "never used", but "used, and not since".
+//
+// OFF BY DEFAULT (limits.template_retention_days = 0). This deprecates images a
+// customer paid to build, so enabling it fleet-wide is an operator decision taken
+// after a dry run, not something a deploy turns on underneath them. Recoverable
+// either way — like DELETE /v1/templates/:id it only sets state='deprecated' and
+// frees the NAME, so the exact template can be rebuilt under the same name.
+//
+// The predicate is the conservative intersection of five conditions:
+//   - state='ready'                 — never touch a live build or a failed row.
+//   - org_id IS NOT NULL            — admin/global images (pt-base, the shared
+//                                     kortix-* bases) are platform infrastructure
+//                                     and are never age-reaped.
+//   - derived_from IS NULL          — derived warm seeds share their parent's
+//                                     rootfs and have their own cap + evictor.
+//   - capture <> 'stateful'         — warm-pool snapshot machinery, swept by
+//                                     sweepUnusedSnapshotTemplates; its snapshot
+//                                     dirs need the explicit drop the DELETE path
+//                                     does, which this sweep does not perform.
+//   - nothing PINS it               — SANDBOX_PINS_TEMPLATE, the same predicate
+//                                     DELETE /v1/templates/:id refuses on, so the
+//                                     sweep can never deprecate a template a user
+//                                     would be told is still in use.
+//
+// Age is measured from COALESCE(last_used_at, created_at): "not used since", with
+// a never-booted template falling back to its build date rather than to NULL.
+//
+// BOUNDED at 20 per tick for the reason the sibling sweeps are (an unbounded
+// sweep once enqueued 254 archives against a gate of 2); oldest first, so a large
+// backlog drains steadily and nothing starves behind newer rows.
+export async function reapSupersededTemplates(
+  opts: { dryRun?: boolean } = {},
+): Promise<{ reaped: number; rows: Array<{ id: string; name: string; org_id: string | null }> }> {
+  const days = cfgNumber(K.TEMPLATE_RETENTION_DAYS);
+  if (!Number.isFinite(days) || days <= 0) return { reaped: 0, rows: [] };   // 0 = OFF
+
+  const eligible = sql`
+    SELECT id, name, org_id FROM templates
+     WHERE state = 'ready'
+       AND org_id IS NOT NULL
+       AND build_spec->>'derived_from' IS NULL
+       AND COALESCE(capture, '') <> 'stateful'
+       AND COALESCE(last_used_at, created_at) < NOW() - (${String(days)} || ' days')::INTERVAL
+       AND NOT EXISTS (
+         SELECT 1 FROM ${sandboxes}
+          WHERE template_id = templates.id AND ${SANDBOX_PINS_TEMPLATE})
+     ORDER BY COALESCE(last_used_at, created_at) ASC
+     LIMIT 20`;
+
+  if (opts.dryRun) {
+    const rows = await dbGlobal.execute(eligible) as any[];
+    console.log(`[reconciler] template-retention DRY RUN (>${days}d): ${rows.length} would be deprecated` +
+      (rows.length ? ': ' + rows.map(r => r.name).join(', ') : ''));
+    return { reaped: 0, rows };
+  }
+
+  const rows = await dbGlobal.execute(sql`
+    UPDATE templates t
+       SET state = 'deprecated',
+           name  = t.name || '__superseded_' || substr(t.id, 5, 8)
+     WHERE t.id IN (SELECT id FROM (${eligible}) e)
+    RETURNING t.id, t.name, t.org_id`) as any[];
+  if (rows.length) {
+    console.log(`[reconciler] reaped ${rows.length} superseded template(s) (ready, unused >${days}d, unpinned): ` +
+      rows.map(r => r.name).join(', '));
+  }
+  return { reaped: rows.length, rows };
 }
 
 // Exported for the integration replay of the pre-command hand-off. Production
@@ -8006,7 +8529,7 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         console.log(`[reconciler] resuming w/ failed restore cmd (${row.cmd_status}) → stopped (data intact, no delete): ${id}`);
         continue;
       }
-      await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+      await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id} AND state IN ('starting','resuming')`);
       await releaseAndMaybeReap('failed start cmd');
       console.log(`[reconciler] ${row.state} w/ failed cmd (${row.cmd_status}) → failed-start (release capacity): ${id}`);
       continue;
@@ -8071,7 +8594,9 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // it bills the whole stopped gap (bounded by MAX_SAMPLE_SECS, so ~15min
         // per occurrence), and a clone/fork whose stateUpdate was lost keeps a
         // NULL started_at and repeats that over-bill on every later cycle.
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+        // The guest ran: the stop epoch the snap refs were bound to is consumed
+        // (same 'ran:' marker as the host-reported running transition, hosts.ts).
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'
@@ -8087,7 +8612,7 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // are on that host. So the mark frees the capacity and the delete is
         // proof-gated (releaseAndMaybeReap).
         const msg = `reconcile: stuck ${row.state}, guest dead`;
-        await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+        await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id} AND state IN ('starting','resuming')`);
         await releaseAndMaybeReap('stuck start, guest dead');
         console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
       }
@@ -8251,7 +8776,7 @@ export async function reconcileOrphanedReplicas(): Promise<void> {
   }
 }
 
-async function reconcileDriftedTombstones(): Promise<void> {
+export async function reconcileDriftedTombstones(): Promise<void> {
   // deleted_at set but state is still a live/transitional one → finalize to
   // 'deleted' and re-enqueue the host delete so on-disk homes are purged. A
   // deleted tombstone should NEVER sit in any non-'deleted' state, so we sweep
@@ -8294,23 +8819,9 @@ async function reconcileDriftedTombstones(): Promise<void> {
     }
     console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${row.id}`);
   }
-  // archive_s3_key set + failed-start → 'archived'. The box's only recoverable
-  // copy is in S3 (the local unarchive→start failed with no usable stop-snap), so
-  // 'archived' is the truthful state; a later /start re-unarchives from S3. Never
-  // touch a row already deleted (handled above) — hence deleted_at IS NULL.
-  const arch = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'archived'
-     WHERE s.archive_s3_key IS NOT NULL
-       AND s.state = 'failed-start'
-       AND s.deleted_at IS NULL
-       AND (s.host_id IS NULL OR EXISTS (
-             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-    RETURNING s.id
-  `) as any[];
-  if (arch.length) {
-    console.log(`[reconciler] drift: archive_s3_key + failed-start → archived (${arch.length} row(s))`);
-  }
+  // A failed resume may have run and written its disk before readiness failed.
+  // An old archive key does not make that local disk disposable. Keep failed-start
+  // so the heartbeat retains the jaildir and /start can cold-boot its kept disk.
 }
 
 // Retry-or-terminate handler for sandboxes stuck in state='restoring' after
@@ -8878,7 +9389,12 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
       await db.transaction(async (tx) => {
         const claimed = await claimStuckCmd(tx as any);
         if (!(claimed as any[]).length) return; // lost the claim race / host recovered → no-op commit
-        const moved = await tx.execute(sql`
+        // templates is a GLOBAL table (db/ownership.ts) and cannot join this
+        // regional transaction. The host-pin move goes through dbGlobal, gated
+        // on state='building' as before. If the regional work after it fails,
+        // the move stands and the old command stays pending; the next cycle
+        // re-claims it and repeats the (idempotent) move before re-enqueueing.
+        const moved = await dbGlobal.execute(sql`
           UPDATE templates SET host_id = ${host.id}
            WHERE id = ${templateId} AND state = 'building'
            RETURNING id
@@ -8943,7 +9459,10 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     await db.transaction(async (tx) => {
       const claimed = await claimStuckCmd(tx as any);
       if (!(claimed as any[]).length) return; // lost the claim race / host recovered → no-op commit
-      const failedTpl = await tx.execute(sql`
+      // Global table, written through dbGlobal outside this regional
+      // transaction: if the claim fails to commit afterwards, the template is
+      // already failed and the next cycle's claim finds nothing left to fail.
+      const failedTpl = await dbGlobal.execute(sql`
         UPDATE templates
            SET state = 'failed',
                build_logs = COALESCE(NULLIF(build_logs, ''), '')
@@ -9239,7 +9758,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // shape of failure it would from a host-reported build error. Guard on
     // state='building' so a template that raced to ready/failed/deprecated
     // via some other path in the meantime is never clobbered.
-    const failedTpl = await db.execute(sql`
+    const failedTpl = await dbGlobal.execute(sql`
       UPDATE templates
          SET state = 'failed',
              build_logs = COALESCE(NULLIF(build_logs, ''), '')
@@ -9324,7 +9843,7 @@ export async function restoreLostStopSnap(): Promise<void> {
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.runtime,
            s.region, s.backup_s3_key, s.backup_volume_attachment_manifest,
-           s.last_backup_at, s.backup_interval_min
+           s.last_backup_at, s.backup_interval_min, s.snap_refs_generation
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -9440,9 +9959,13 @@ export async function restoreLostStopSnap(): Promise<void> {
     recordHostEvent({
       hostId: sched.hostId, sandboxId: sbxId, kind: 'restore_retry', severity: 'warn',
       message: `stop snapshot was lost; restored from a ${Math.floor(ageMs / 60_000)}-min-old backup`,
-      context: { previousHost: row.host_id, backupAgeMin: Math.floor(ageMs / 60_000) },
+      context: {
+        previousHost: row.host_id,
+        backupAgeMin: Math.floor(ageMs / 60_000),
+        failedSnapshotGeneration: row.snap_refs_generation ?? null,
+      },
     });
-    console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old)`);
+    console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old, failed snapshot generation=${row.snap_refs_generation ?? 'unknown'})`);
   }
 }
 

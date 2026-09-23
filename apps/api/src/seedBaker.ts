@@ -7,6 +7,10 @@
 // kortix runtime ~0.9s.
 
 import { db } from "./db/client";
+import { dbGlobal } from "./db/global";
+import { residencyFor } from "./templateResidency";
+import { publicRegionForDatacenter } from "./regions";
+import { PT_REGION } from "./cpRegion";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -350,7 +354,9 @@ export async function ensurePoolOrg(): Promise<void> {
   // never show them. The row needs to exist in bauth_organization (where the
   // sandboxes.org_id FK now points) for the INSERT to satisfy the constraint.
   // Slug is unused for this internal row but needs to be unique — derive from id.
-  await db.execute(sql`
+  // bauth_organization is a global table (db/ownership.ts): the row is written
+  // once, through dbGlobal, and reaches every regional copy by replication.
+  await dbGlobal.execute(sql`
     INSERT INTO bauth_organization (id, name, slug)
     VALUES (${BUILDER_ORG_ID}, ${'(warm-pool internal)'}, ${'warm-pool-internal'})
     ON CONFLICT (id) DO NOTHING`);
@@ -424,6 +430,8 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
 // — every host needs its own copy of the snapshot dir. The previous code
 // only built once (on whichever host the scheduler picked) and other hosts
 // were stuck 500'ing on restore_clone forever.
+const notResidentLogged = new Set<string>();
+
 async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string): Promise<boolean> {
   // Multiple templates can share a name across rebuilds. Without a state
   // filter the unindexed scan can return a `deprecated` row first → silent
@@ -433,6 +441,23 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     .orderBy(sql`created_at DESC`)
     .limit(1);
   if (!tpl) return false;
+  // Bake only what is RESIDENT in this region. The catalogue is global
+  // (db/ownership.ts), so a regional control plane sees every template ever
+  // built; its hosts can only materialise the ones whose chunks are in this
+  // region's bucket. On the first day of the us-east cluster the baker tried
+  // 28 home-region templates in ten minutes, every boot failed at
+  // materialise, and the boot-health guard cordoned the only host.
+  const myRegion = publicRegionForDatacenter(PT_REGION);
+  if (myRegion) {
+    const res = await residencyFor(tpl as any, myRegion);
+    if (!res.resident) {
+      if (!notResidentLogged.has(tpl.id)) {
+        notResidentLogged.add(tpl.id);
+        console.log(`[seed-baker] ${cfg.snapshotName}: template ${tpl.id} is not resident in ${myRegion} (${res.state}) — not baking here`);
+      }
+      return false;
+    }
+  }
   const placement = targetHostId
     ? await scheduleOnHost(targetHostId, { cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb })
     : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
@@ -621,7 +646,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     captureAborts.set(cfg.snapshotName, aborts);
     if (aborts >= 3 && cfg.snapshotName.startsWith('stateful-')) {
       const tplId = cfg.snapshotName.slice('stateful-'.length);
-      await db.update(templates)
+      await dbGlobal.update(templates)
         .set({ capture: 'none', buildLogs: `stateful capture unmet ${aborts}x (${what}) — serving COLD (no warm snapshot, NOT failed)` })
         .where(eq(templates.id, tplId))
         .catch((e: any) => console.warn(`[seed-baker] failed to drop capture for ${tplId}: ${e?.message ?? e}`));

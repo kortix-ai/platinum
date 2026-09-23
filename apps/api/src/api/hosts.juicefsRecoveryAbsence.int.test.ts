@@ -17,6 +17,14 @@ import {
   sealJuicefsFilesystemRecoveryRound,
 } from '../juicefsQuotaRecovery';
 
+// Recovery fixtures below belong to Development; never rely on an ambient lane.
+const priorDeploymentEnvironment = process.env.PT_JUICEFS_ENVIRONMENT;
+beforeAll(() => { process.env.PT_JUICEFS_ENVIRONMENT = 'development'; });
+afterAll(() => {
+  if (priorDeploymentEnvironment === undefined) delete process.env.PT_JUICEFS_ENVIRONMENT;
+  else process.env.PT_JUICEFS_ENVIRONMENT = priorDeploymentEnvironment;
+});
+
 let pg: ReturnType<typeof postgres> | null = null;
 let hostA = '';
 let hostB = '';

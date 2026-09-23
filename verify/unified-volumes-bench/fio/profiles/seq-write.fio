@@ -1,0 +1,7 @@
+# Sequential write, no fsync. This is the number that flatters a device: it measures
+# what the write path accepts, not what survives a power loss.
+[uvbench-seq-write]
+rw=write
+bs=1m
+iodepth=32
+numjobs=1

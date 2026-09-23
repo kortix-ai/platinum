@@ -102,7 +102,19 @@ export const intPg = (max = 4) => postgres(url, { max, connect_timeout: 5 });
  * Use in place of `test` in `*.int.test.ts` files. Runs when a DB is reachable;
  * warns and skips when it isn't (see DB_READY above).
  */
-export const dbTest = (name: string, fn: () => void | Promise<void>) => test.skipIf(!DB_READY)(name, fn);
+/**
+ * A database-backed test, skipped when there is no database.
+ *
+ * `timeoutMs` for the few that are load tests rather than logic tests: bun's
+ * default is 5 s, and a suite that drives hundreds of real settlements through
+ * a real outage sits close enough to that on a fast machine to fail on a busy
+ * CI runner for reasons that have nothing to do with the behaviour it asserts.
+ * Give those a budget that matches what they measure, not the default.
+ */
+export const dbTest = (name: string, fn: () => void | Promise<void>, timeoutMs?: number) =>
+  (timeoutMs === undefined
+    ? test.skipIf(!DB_READY)(name, fn)
+    : test.skipIf(!DB_READY)(name, fn, timeoutMs));
 
 /**
  * Is this connection string OBVIOUSLY a throwaway database?

@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 // Durable idempotency for JuiceFS lifecycle requests.
 //
 // An HTTP response can be lost after the database commits or while a host is
@@ -129,7 +130,7 @@ export async function getOrCreateJuicefsOperation(tx: any, input: {
   // desired row before any later recovery release; any committed incident is
   // rejected here. The durable operation replay above remains authoritative.
   const [recovery] = await tx.select().from(juicefsFilesystemRecoveryEpochs)
-    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1);
+    .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
   if (recovery && recovery.state !== 'completed' && !mayRunDuringFilesystemRecovery(input.kind)) {
     // Desired reattach is the one normal lifecycle command that can run in a
     // recovery epoch, but only after the exact global lease comparison. An

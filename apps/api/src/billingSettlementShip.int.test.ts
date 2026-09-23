@@ -1,0 +1,117 @@
+// The settlement outbox: a flush owes once, the shipper applies once.
+//
+// A flush that owns its transaction ships synchronously; one inside a caller's
+// transaction leaves the row for the shipper. Either way the global side —
+// period accrual and the credit debit — is applied exactly once per key, and a
+// second ship of the same key is a no-op that still stamps the outbox.
+import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { sql } from 'drizzle-orm';
+import { DB_READY, intPg } from './test/integration';
+import type postgres from 'postgres';
+import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+import { db } from './db/client';
+import { finalizeInterval } from './billingFinalize';
+import { shipSettlement, shipPendingSettlements, stopSettlementShipperForTests } from './billingSettlementShip';
+import { setConfig, resetConfig, K } from './config';
+
+const q = (s: TemplateStringsArray, ...v: unknown[]) => db.execute(sql(s, ...v)) as Promise<any[]>;
+
+let orgId = ''; let tplId = '';
+let pg: ReturnType<typeof postgres>;
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  orgId = await makeOrg(pg);
+  tplId = await makeTemplate(pg, { state: 'ready' });
+  // Period accrual is only owed while the accumulators sink is on (dual);
+  // the outbox is what carries it, so that is the mode under test.
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+});
+afterAll(async () => {
+  stopSettlementShipperForTests();
+  if (!DB_READY) return;
+  await resetConfig(K.BILLING_WRITE_MODE, 'test').catch(() => {});
+  await q`DELETE FROM billing_settlement_claims WHERE org_id = ${orgId}`;
+  await q`DELETE FROM billing_settlement_outbox WHERE org_id = ${orgId}`;
+  // cleanupOrg removes the money rows; the sandboxes and their watermarks are
+  // this suite's own (same order as billingAccumulator.int.test.ts).
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${orgId})`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM templates WHERE id = ${tplId}`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+async function runningSandbox(secondsAgo: number): Promise<string> {
+  // Same shape as billingFinalize.int.test.ts: the factory creates the
+  // watermark; move it back so there is an interval to bill.
+  const id = await makeSandbox(pg, { orgId, templateId: tplId }, { state: 'running', diskGb: 2 });
+  const at = new Date(Date.now() - secondsAgo * 1000);
+  await pg`UPDATE sandbox_billing_watermark SET billed_through = ${at}, storage_billed_through = ${at} WHERE sandbox_id = ${id}`;
+  await pg`UPDATE sandboxes SET started_at = now() - interval '1 day' WHERE id = ${id}`;
+  return id;
+}
+
+test.skipIf(!DB_READY)('own transaction: the flush commits an outbox row and ships it before returning', async () => {
+  const id = await runningSandbox(600);
+  const r = await finalizeInterval({
+    spec: { sandboxId: id, orgId, userId: null, cpu: 1, ramMb: 512, diskGb: 2 } as any,
+    endAt: new Date(), computeUntil: true, terminal: false,
+  });
+  expect(r.billed).toBe(true);
+  expect(r.settlement).not.toBeNull();
+  expect(r.settlement!.shipped).toBe(true);
+  for (const key of r.settlement!.keys) {
+    const [ob] = await q`SELECT shipped_at, target FROM billing_settlement_outbox WHERE key = ${key}`;
+    expect(ob.shipped_at).not.toBeNull();
+    const claims = await q`SELECT key FROM billing_settlement_claims WHERE key = ${key}`;
+    expect(claims.length).toBe(1);
+  }
+  expect(r.settlement!.keys.some((k) => k.endsWith('#org'))).toBe(true);
+});
+
+test.skipIf(!DB_READY)('shipping the same key again applies nothing and keeps the outbox stamped', async () => {
+  const id = await runningSandbox(600);
+  const r = await finalizeInterval({
+    spec: { sandboxId: id, orgId, userId: null, cpu: 1, ramMb: 512, diskGb: 2 } as any,
+    endAt: new Date(), computeUntil: true, terminal: false,
+  });
+  const key = r.settlement!.keys.find((k) => k.endsWith('#org'))!;
+  const [before] = await q`SELECT accrued_micros, settle_count FROM billing_usage_period_org WHERE org_id = ${orgId} ORDER BY period_start DESC LIMIT 1`;
+  // Pretend the acknowledgement was lost: un-stamp the outbox and ship again.
+  await q`UPDATE billing_settlement_outbox SET shipped_at = NULL WHERE key = ${key}`;
+  const again = await shipSettlement(key);
+  expect(again.status).toBe('shipped');
+  if (again.status === 'shipped') { expect(again.applied).toBe(false); expect(again.debitedMicros).toBe(0); }
+  const [after] = await q`SELECT accrued_micros, settle_count FROM billing_usage_period_org WHERE org_id = ${orgId} ORDER BY period_start DESC LIMIT 1`;
+  if (before) { expect(Number(after.accrued_micros)).toBe(Number(before.accrued_micros)); expect(after.settle_count).toBe(before.settle_count); }
+  const [ob] = await q`SELECT shipped_at FROM billing_settlement_outbox WHERE key = ${key}`;
+  expect(ob.shipped_at).not.toBeNull();
+});
+
+test.skipIf(!DB_READY)("inside a caller's transaction: the row waits for the shipper, which ships it once", async () => {
+  const id = await runningSandbox(600);
+  let key = '';
+  await db.transaction(async (tx) => {
+    const r = await finalizeInterval({
+      spec: { sandboxId: id, orgId, userId: null, cpu: 1, ramMb: 512, diskGb: 2 } as any,
+      endAt: new Date(), computeUntil: true, terminal: false, tx: tx as any,
+    });
+    expect(r.settlement).not.toBeNull();
+    expect(r.settlement!.shipped).toBe(false);
+    expect(r.debitedMicros).toBe(0);
+    key = r.settlement!.keys.find((k) => k.endsWith('#org'))!;
+  });
+  const [pending] = await q`SELECT shipped_at FROM billing_settlement_outbox WHERE key = ${key}`;
+  expect(pending.shipped_at).toBeNull();
+  const pass1 = await shipPendingSettlements();
+  expect(pass1.shipped).toBeGreaterThanOrEqual(1);
+  const [done] = await q`SELECT shipped_at FROM billing_settlement_outbox WHERE key = ${key}`;
+  expect(done.shipped_at).not.toBeNull();
+  const claims = await q`SELECT count(*)::int AS n FROM billing_settlement_claims WHERE key = ${key}`;
+  expect(claims[0].n).toBe(1);
+  // A second pass has nothing left for this key (other suites' rows on the shared database are not this test's concern).
+  await shipPendingSettlements();
+  const claimsAgain = await q`SELECT count(*)::int AS n FROM billing_settlement_claims WHERE key = ${key}`;
+  expect(claimsAgain[0].n).toBe(1);
+});

@@ -294,6 +294,11 @@ describe('the validation hook itself', () => {
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
+      // One rate for every Volume, and one for the snapshots they leave behind.
+      // Both are money keys with an integer-microdollar validator, because a
+      // fractional rate rounds to zero and would silently bill storage free.
+      'billing.volume_gib_hour_micros',
+      'billing.volume_snapshot_gib_hour_micros',
       // Closed enum. An unrecognised value must be refused at write time rather
       // than coerced at read time: this key decides whether usage is metered at
       // all, and a typo that silently fell back to a default would either meter
@@ -318,7 +323,13 @@ describe('the validation hook itself', () => {
     // also what makes them safe to assert here (this file writes nothing).
     const src = readFileSync(join(import.meta.dir, 'config.ts'), 'utf8');
     const fn = src.slice(src.indexOf('export async function setConfig'));
-    expect(fn.indexOf('configValidationError')).toBeLessThan(fn.indexOf('db.insert'));
+    // Match the write by SHAPE, not by client name. This asserted `db.insert`
+    // and passed vacuously the moment the write moved to `dbGlobal.insert`:
+    // indexOf returned -1, and every index is "less than" a missing one, so the
+    // guard would have gone on reporting success with no write to guard.
+    const firstWrite = fn.search(/\b(?:db|dbGlobal)\.(?:insert|transaction)\(/);
+    expect(firstWrite).toBeGreaterThan(-1);
+    expect(fn.indexOf('configValidationError')).toBeLessThan(firstWrite);
     // loadConfig applies the same function, so a bad row already in the table is
     // ignored in favour of the code default instead of being served live.
     const load = src.slice(src.indexOf('export async function loadConfig'), src.indexOf('export function startConfigRefresh'));

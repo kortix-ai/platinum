@@ -16,6 +16,14 @@
 
 set -uo pipefail
 API="${PT_API_URL:-https://api.platinum.dev}"
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 ADMIN="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 TS=$(date +%s)
 RUN_ID="${TS}-$(openssl rand -hex 3)"
@@ -97,7 +105,7 @@ spawn_wait() {
 
 # ──────────────────────────────────────────────────────────────────────
 hr "§A · sandbox lifecycle (spawn → exec → stop → start → fork → delete)"
-SBX=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"persistent","metadata":{"name":"w14-lifecycle"}}')
+SBX=$(spawn_wait '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"persistent","metadata":{"name":"w14-lifecycle"}}')
 [ -n "$SBX" ] && ok "A.1 spawn persistent" "$SBX" || { bad "A.1 spawn persistent" ""; exit 1; }
 
 # Spawn was probably warm-claimed → state should be running already.
@@ -202,7 +210,7 @@ esac
 
 # ──────────────────────────────────────────────────────────────────────
 hr "§D · snapshots"
-SBX_S=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"persistent"}')
+SBX_S=$(spawn_wait '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"persistent"}')
 if [ -n "$SBX_S" ]; then
   # Mutate state in guest before snapshot so we can verify restore works
   api POST "/v1/sandboxes/$SBX_S/exec" '{"cmd":["sh","-c","echo before-snap > /tmp/marker"]}' "$JAR" >/dev/null
@@ -250,7 +258,7 @@ fi
 
 # ──────────────────────────────────────────────────────────────────────
 hr "§E · exec edge cases"
-SBX_E=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral","envVars":{"MY_VAR":"hello-w14"}}')
+SBX_E=$(spawn_wait '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral","envVars":{"MY_VAR":"hello-w14"}}')
 if [ -n "$SBX_E" ]; then
   # env var injection
   V=$(api POST "/v1/sandboxes/$SBX_E/exec" '{"cmd":["sh","-c","echo $MY_VAR"],"timeout_ms":5000}' "$JAR" | jget '["result"]["stdout"]')
@@ -281,7 +289,7 @@ fi
 hr "§F · files/share API"
 # skipWarmPool=true forces cold-boot so virtio-fs is attached (the warm-pool
 # trade-off is no in-VM /mnt/pt-share; this section needs it).
-SBX_F=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral","skipWarmPool":true}')
+SBX_F=$(spawn_wait '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral","skipWarmPool":true}')
 if [ -n "$SBX_F" ]; then
   # Upload via POST /share/put (not PUT — Hono routes it as POST).
   PUT_R=$(curl -sS --max-time 10 -X POST -H 'Origin: https://platinum.dev' -H 'Content-Type: text/plain' \
@@ -337,7 +345,7 @@ case "$WID" in whk_*|wh_*) ok "G.1 register webhook" "$WID" ;;
 esac
 
 # Trigger by spawning a sandbox + immediately deleting it
-SBX_W=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}')
+SBX_W=$(spawn_wait '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}')
 [ -n "$SBX_W" ] && api DELETE "/v1/sandboxes/$SBX_W" '' "$JAR" >/dev/null
 
 sleep 4
@@ -365,7 +373,7 @@ esac
 # ──────────────────────────────────────────────────────────────────────
 hr "§I · billing events"
 # Spawn → wait ~70s for one billing sampler tick → check usage roll-up
-SBX_B=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}')
+SBX_B=$(spawn_wait '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}')
 if [ -n "$SBX_B" ]; then
   USAGE_BEFORE=$(api GET '/v1/billing/usage' '' "$JAR" | jget '["total_micros"]')
   echo "  (waiting 70s for billing sampler tick…)"
@@ -426,7 +434,7 @@ SQLI=$(api_status GET "/internal/admin/sandboxes.json?q=%27%20OR%201%3D1%20--" '
 [ "$SQLI" = "200" ] && ok "K.1 SQL-injection-ish q param safe" "$SQLI" || bad "K.1 SQL-injection-ish q safe" "$SQLI"
 
 # Negative numbers in request body
-NEG=$(api_status POST /v1/sandboxes '{"template":"pt-base","cpu":-1,"ram_mb":-256,"disk_gb":-2}' "$JAR")
+NEG=$(api_status POST /v1/sandboxes '{"template":"'"$TPL"'","cpu":-1,"ram_mb":-256,"disk_gb":-2}' "$JAR")
 case "$NEG" in 4*) ok "K.2 negative resources → 4xx" "$NEG" ;;
                 *) bad "K.2 negative resources → 4xx" "got: $NEG" ;;
 esac

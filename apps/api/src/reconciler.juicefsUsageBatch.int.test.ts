@@ -341,8 +341,13 @@ dbTest('a volume whose fence moved under the batch is refused, not applied', asy
 dbTest('an org that may not be sampled does not block the orgs behind it', async () => {
   await reset();
   // Another org's volume, older than everything of ours, so NULLS FIRST puts it
-  // at the very head of the global queue. It has no evidence grant.
+  // at the very head of the global queue. It has no evidence grant: every tier
+  // now grants JuiceFS, so the org is withheld explicitly, which is the only way
+  // an organization is ineligible for sampling while the flags are on.
   const strangerOrg = await makeOrg(pg);
+  await pg`UPDATE app_config SET value = ${pg.json({ [orgId]: { juicefsVolumes: true }, [strangerOrg]: { juicefsVolumes: false } })}
+    WHERE key = 'limits.org_overrides'`;
+  await loadConfig();
   const strangerVol = unique('vol_stranger');
   await pg`INSERT INTO volumes (id, org_id, size_gb, state, name, type, driver, generation,
     inode_quota, storage_config_fingerprint, usage_reconciled_at)
@@ -358,6 +363,9 @@ dbTest('an org that may not be sampled does not block the orgs behind it', async
     const entryVolumes = (cmd.payload as any).entries.map((e: any) => e.volumeId).sort();
     expect(entryVolumes).toEqual([...ours].sort());
   } finally {
+    await pg`UPDATE app_config SET value = ${pg.json({ [orgId]: { juicefsVolumes: true } })}
+      WHERE key = 'limits.org_overrides'`;
+    await loadConfig();
     await pg`DELETE FROM volumes WHERE org_id = ${strangerOrg}`;
     await cleanupOrg(pg, strangerOrg);
   }

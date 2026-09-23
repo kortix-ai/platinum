@@ -1,3 +1,4 @@
+import { juicefsNamespace } from './juicefsEnvironment';
 // Supplementary closure for a pre-closure all-empty transport report.  It is
 // intentionally narrow: it is not a general transport inventory reconciler.
 import { createHash } from 'node:crypto';
@@ -26,7 +27,7 @@ function exactClosureEpoch(c: typeof juicefsTransportClosures.$inferSelect, epoc
 
 async function exactClosureBootstrap(tx: any, c: typeof juicefsTransportClosures.$inferSelect): Promise<boolean> {
   const [bootstrap] = await tx.select({ fingerprint: juicefsFilesystemBootstraps.configFingerprint, uuid: juicefsFilesystemBootstraps.filesystemUuid })
-    .from(juicefsFilesystemBootstraps).where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.state, 'ready'))).limit(1).for('update');
+    .from(juicefsFilesystemBootstraps).where(and(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()), eq(juicefsFilesystemBootstraps.state, 'ready'))).limit(1).for('update');
   return !!bootstrap && bootstrap.fingerprint === c.namespaceFingerprint && bootstrap.uuid === c.filesystemUuid;
 }
 
@@ -143,7 +144,7 @@ export async function verifiedJuicefsTransportClosure(tx: any, epoch: typeof jui
     previousRootGeneration: hosts.juicefsTransportClosurePreviousRootGeneration, rootGeneration: hosts.juicefsTransportClosureRootGeneration,
     localMountGeneration: hosts.juicefsTransportClosureLocalMountGeneration, filesystemUuid: hosts.juicefsTransportClosureFilesystemUuid,
     activeFence: hosts.juicefsTransportClosureActiveFence, closureId: hosts.juicefsTransportClosureId,
-    fleetDigest: hosts.juicefsTransportClosureFleetDigest, closureState: hosts.juicefsTransportClosureState }).from(juicefsHostEnrollments).innerJoin(hosts, eq(hosts.id, juicefsHostEnrollments.hostId)).where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.state, 'succeeded'))).orderBy(juicefsHostEnrollments.hostId).for('update');
+    fleetDigest: hosts.juicefsTransportClosureFleetDigest, closureState: hosts.juicefsTransportClosureState }).from(juicefsHostEnrollments).innerJoin(hosts, eq(hosts.id, juicefsHostEnrollments.hostId)).where(and(eq(juicefsHostEnrollments.namespace, juicefsNamespace()), eq(juicefsHostEnrollments.state, 'succeeded'))).orderBy(juicefsHostEnrollments.hostId).for('update');
   const ids = members.map((r: { hostId: string }) => r.hostId);
   return ids.length > 0 && JSON.stringify(ids) === JSON.stringify(c.enrolledHostIds) && fleetHash(ids) === c.fleetDigest
     && members.every((host: any) => {
@@ -161,23 +162,23 @@ export async function verifiedJuicefsTransportClosure(tx: any, epoch: typeof jui
  * epoch/fleet refuses. The old false/zero/empty incident remains untouched. */
 export async function admitJuicefsTransportClosure(input: { incidentId: string; sourceHostId: string; leaseId: string }) {
   const out = await db.transaction(async tx => {
-    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
     const fail = (code: string, message: string): never => { throw new JuicefsTransportClosureError(code, message); };
     if (!epoch || epoch.incidentId !== input.incidentId || epoch.sourceHostId !== input.sourceHostId || epoch.leaseId !== input.leaseId) fail('juicefs_transport_closure_identity_changed', 'read and supply the exact active incident tuple');
     if (epoch.rootTransportRecoveryManifestComplete !== false || epoch.rootTransportRecoveryCount !== 0 || epoch.rootTransportRecoveryDigest !== EMPTY_SHA256) fail('juicefs_transport_closure_not_applicable', 'only the original incomplete empty transport manifest can use supplementary closure');
     if (!epoch.previousRootGeneration || !epoch.rootGeneration || !epoch.agentGeneration || epoch.incidentAcknowledgedAt) fail('juicefs_transport_closure_not_applicable', 'the original epoch is no longer closable');
-    const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(and(eq(juicefsFilesystemBootstraps.namespace, 'development'), eq(juicefsFilesystemBootstraps.state, 'ready'))).limit(1).for('update');
+    const [bootstrap] = await tx.select().from(juicefsFilesystemBootstraps).where(and(eq(juicefsFilesystemBootstraps.namespace, juicefsNamespace()), eq(juicefsFilesystemBootstraps.state, 'ready'))).limit(1).for('update');
     if (!bootstrap?.configFingerprint || !HASH.test(bootstrap.configFingerprint) || !bootstrap.filesystemUuid) fail('juicefs_transport_closure_bootstrap_missing', 'the Development filesystem identity is unavailable');
     const enrolled = await tx.select({ hostId: juicefsHostEnrollments.hostId, state: hosts.state, capability: hosts.juicefsTransportClosureV, heartbeat: hosts.lastHeartbeat,
       bootId: hosts.juicefsTransportClosureBootId, agentId: hosts.juicefsTransportClosureAgentId, rootHostId: hosts.juicefsTransportClosureRootHostId,
       previousRootGeneration: hosts.juicefsTransportClosurePreviousRootGeneration, rootGeneration: hosts.juicefsTransportClosureRootGeneration,
-      localMountGeneration: hosts.juicefsTransportClosureLocalMountGeneration, filesystemUuid: hosts.juicefsTransportClosureFilesystemUuid }).from(juicefsHostEnrollments).innerJoin(hosts, eq(hosts.id, juicefsHostEnrollments.hostId)).where(and(eq(juicefsHostEnrollments.namespace, 'development'), eq(juicefsHostEnrollments.state, 'succeeded'))).orderBy(juicefsHostEnrollments.hostId).for('update');
+      localMountGeneration: hosts.juicefsTransportClosureLocalMountGeneration, filesystemUuid: hosts.juicefsTransportClosureFilesystemUuid }).from(juicefsHostEnrollments).innerJoin(hosts, eq(hosts.id, juicefsHostEnrollments.hostId)).where(and(eq(juicefsHostEnrollments.namespace, juicefsNamespace()), eq(juicefsHostEnrollments.state, 'succeeded'))).orderBy(juicefsHostEnrollments.hostId).for('update');
     const ids = enrolled.map(r => r.hostId);
     if (!ids.length || new Set(ids).size !== ids.length || enrolled.some(host => host.state !== 'ready' || host.capability !== 1 || !host.heartbeat || host.heartbeat < new Date(Date.now() - 60_000)
       || !host.bootId || !host.agentId || !host.rootHostId || !host.localMountGeneration
       || host.filesystemUuid !== bootstrap.filesystemUuid) || !(await noUnresolvedTransportWork(tx))) fail('juicefs_transport_closure_fleet_unstable', 'every enrolled Development host must be fresh, fully witnessed, closure-capable, and free of transport work');
     const digest = fleetHash(ids);
-    const [existing] = await tx.select().from(juicefsTransportClosures).where(and(eq(juicefsTransportClosures.namespace, 'development'), eq(juicefsTransportClosures.incidentId, epoch.incidentId), eq(juicefsTransportClosures.sourceHostId, epoch.sourceHostId), eq(juicefsTransportClosures.leaseId, epoch.leaseId))).limit(1).for('update');
+    const [existing] = await tx.select().from(juicefsTransportClosures).where(and(eq(juicefsTransportClosures.namespace, juicefsNamespace()), eq(juicefsTransportClosures.incidentId, epoch.incidentId), eq(juicefsTransportClosures.sourceHostId, epoch.sourceHostId), eq(juicefsTransportClosures.leaseId, epoch.leaseId))).limit(1).for('update');
     if (existing) {
       if (existing.fleetDigest !== digest || JSON.stringify(existing.enrolledHostIds) !== JSON.stringify(ids)
         || existing.namespaceFingerprint !== bootstrap.configFingerprint || existing.filesystemUuid !== bootstrap.filesystemUuid
@@ -219,7 +220,7 @@ export async function admitJuicefsTransportClosure(input: { incidentId: string; 
       if (!reopened) fail('juicefs_transport_closure_fleet_changed', 'closure changed during re-admission');
       return reopened;
     }
-    const [created] = await tx.insert(juicefsTransportClosures).values({ id: `jftc_${ulid()}`, namespace: 'development', incidentId: epoch.incidentId, sourceHostId: epoch.sourceHostId, leaseId: epoch.leaseId, previousRootGeneration: epoch.previousRootGeneration, rootGeneration: epoch.rootGeneration, agentGeneration: epoch.agentGeneration, namespaceFingerprint: bootstrap.configFingerprint, filesystemUuid: bootstrap.filesystemUuid, fleetDigest: digest, enrolledHostIds: ids } as any).returning();
+    const [created] = await tx.insert(juicefsTransportClosures).values({ id: `jftc_${ulid()}`, namespace: juicefsNamespace(), incidentId: epoch.incidentId, sourceHostId: epoch.sourceHostId, leaseId: epoch.leaseId, previousRootGeneration: epoch.previousRootGeneration, rootGeneration: epoch.rootGeneration, agentGeneration: epoch.agentGeneration, namespaceFingerprint: bootstrap.configFingerprint, filesystemUuid: bootstrap.filesystemUuid, fleetDigest: digest, enrolledHostIds: ids } as any).returning();
     return created!;
   });
   return out;
@@ -262,7 +263,7 @@ export async function dispatchJuicefsTransportClosure(): Promise<number> {
     if (sent[hostId] && !(await closureStepFailed(db, sent[hostId]))) continue;
     if (sent[hostId] && closureStepAttempts(row.attemptHistory, hostId, action) >= CLOSURE_STEP_MAX_ATTEMPTS) continue;
     const commandId = await db.transaction(async tx => {
-      const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+      const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
       const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, row.id)).limit(1).for('update');
       if (!c || !exactClosureEpoch(c, epoch) || !(await exactClosureBootstrap(tx, c)) || c.state !== row.state) return null;
       // Re-read the recorded attempt under the closure lock: a step is blocked
@@ -293,7 +294,7 @@ export async function reconcileJuicefsTransportClosure(): Promise<number> {
   for (const row of rows) await db.transaction(async tx => {
     // Match admission's epoch -> closure order; never lock a command before
     // the global epoch because dispatch/finalization use that same order.
-    const [epochLock] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    const [epochLock] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
     const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, row.id)).limit(1).for('update');
     if (!c) return;
     const proofs: Record<string, Record<string, unknown>> = { ...c.proofs };
@@ -322,7 +323,7 @@ export async function reconcileJuicefsTransportClosure(): Promise<number> {
       }
       if (Object.keys(frozen).length !== c.enrolledHostIds.length) return;
       await tx.update(juicefsTransportClosures).set({ frozenProofs: frozen, state: 'acknowledged', updatedAt: new Date() }).where(eq(juicefsTransportClosures.id, c.id));
-      await tx.update(juicefsFilesystemRecoveryEpochs).set({ transportClosureId: c.id, transportClosureFleetDigest: c.fleetDigest, transportClosureProofDigest: c.closureProofDigest, updatedAt: new Date() }).where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development'), eq(juicefsFilesystemRecoveryEpochs.incidentId, c.incidentId), isNull(juicefsFilesystemRecoveryEpochs.transportClosureId)));
+      await tx.update(juicefsFilesystemRecoveryEpochs).set({ transportClosureId: c.id, transportClosureFleetDigest: c.fleetDigest, transportClosureProofDigest: c.closureProofDigest, updatedAt: new Date() }).where(and(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace()), eq(juicefsFilesystemRecoveryEpochs.incidentId, c.incidentId), isNull(juicefsFilesystemRecoveryEpochs.transportClosureId)));
       changed++;
     }
     if (c.state === 'superseding') {
@@ -346,7 +347,7 @@ export async function reconcileJuicefsTransportClosure(): Promise<number> {
  * source ACK cannot be queued between deciding to supersede and journaling it. */
 export async function supersedeJuicefsTransportClosure(input: { closureId: string; incidentId: string; sourceHostId: string; leaseId: string }) {
   return db.transaction(async tx => {
-    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, 'development')).limit(1).for('update');
+    const [epoch] = await tx.select().from(juicefsFilesystemRecoveryEpochs).where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1).for('update');
     const [c] = await tx.select().from(juicefsTransportClosures).where(eq(juicefsTransportClosures.id, input.closureId)).limit(1).for('update');
     if (!c || c.incidentId !== input.incidentId || c.sourceHostId !== input.sourceHostId || c.leaseId !== input.leaseId || !exactClosureEpoch(c, epoch)) {
       throw new JuicefsTransportClosureError('juicefs_transport_closure_identity_changed', 'closure no longer matches the exact active epoch tuple');

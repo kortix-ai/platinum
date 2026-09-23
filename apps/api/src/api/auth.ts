@@ -22,7 +22,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled, sharedVolumesEnabled, juicefsVolumesEnabled, juicefsGitWorkspacesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled, sharedVolumesEnabled, juicefsVolumesEnabled, juicefsGitWorkspacesEnabled } from '../config';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -220,6 +220,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // requires a fresh Git-capable host before it exposes or calls the Git
       // workspace surface.
       juicefsGitWorkspacesEnabled: juicefsGitWorkspacesEnabled(auth.orgId, auth.role === 'admin'),
+      // The `cell` runtime (flags.cell_runtime_enabled) — gates the dashboard
+      // Workers tab. Read with the SAME cfgBool the create path refuses on
+      // (api/sandboxes.ts), so the tab and the 501 cannot disagree: before this,
+      // the tab rendered on every deployment while creating a cell answered
+      // runtime_not_enabled, which reads as a broken product rather than an
+      // unreleased one. No per-org override: the refusal has none either.
+      cellRuntimeEnabled: cfgBool(K.CELL_RUNTIME),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a
@@ -447,6 +454,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await db.update(bauthSession).set({ activeOrganizationId: body.orgId })
       .where(eq(bauthSession.id, auth.sessionId));
+    // The session row is remembered for a few seconds by authenticate(); drop
+    // it so THIS control plane reflects the switch on the very next request.
+    evict(authCacheKey.session(auth.sessionId));
     await audit(c, 'auth.org_switched', { resourceType: 'org', resourceId: body.orgId,
       metadata: { from: auth.orgId } });
     return c.json({ ok: true, orgId: body.orgId });
@@ -727,6 +737,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.sessionId && activeOrgId) {
       await db.update(bauthSession).set({ activeOrganizationId: activeOrgId })
         .where(eq(bauthSession.id, auth.sessionId));
+      evict(authCacheKey.session(auth.sessionId));
     }
     // Audit against the org being LEFT — audit(c,…) would stamp auth.orgId,
     // which happens to be the same org here, but stating it explicitly keeps
@@ -1023,6 +1034,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.sessionId) {
       await db.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
         .where(eq(bauthSession.id, auth.sessionId));
+      evict(authCacheKey.session(auth.sessionId));
     }
     // Attribute to the JOINED org, not the accepter's previously-active org —
     // audit(c,...) would stamp auth.orgId, which is the wrong org here. Derive

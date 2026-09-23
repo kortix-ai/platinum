@@ -75,9 +75,29 @@ docker run -d --name pt-dur-node --platform linux/amd64 --memory 512m \
   -p ${PORT}:8080 --add-host=host.docker.internal:host-gateway \
   "$IMG" celld --bucket s3://cells/dur --endpoint http://host.docker.internal:19000 --region us-east-1 \
   --listen 0.0.0.0:8080 --internal-listen 0.0.0.0:8090 --advertise 127.0.0.1:8090 >/dev/null 2>&1
-for _ in $(seq 1 120); do [ "$(curl -s -o /dev/null -w '%{http_code}' -m 2 http://127.0.0.1:${PORT}/)" = "200" ] && break; sleep 0.25; done
+# A NODE THAT DOES NOT COME UP IS A FAILURE, NOT A SKIP.
+#
+# Everything this suite depends on has already been checked above: docker runs,
+# the image exists, the fixture built, the deploy landed in the bucket. So a
+# node that never serves is the thing under test breaking, and the old
+# `exit 0` reported that as an absent dependency — five eviction claims
+# vanished with one indented line no summary showed. Measured in sweep 2026-09-07:
+# `durability INCOMPLETE: 0 of 5 claims ran`, and the whole reason lived in
+# /tmp/binding-durability.log as "SKIP: node never served". The claims that went
+# missing are exactly the ones nothing else covers — that a KV value, a queued
+# message and a cache survive their cell being evicted.
+#
+# The budget is 90 s rather than 30 s because this node boots THIRD, after
+# boot-supervise and e2e-wrangler, on a machine that has been pulling an amd64
+# image through emulation for several minutes; 30 s was comfortable standalone
+# and a coin flip inside the sweep, which is the worst place to be flaky.
+for _ in $(seq 1 360); do [ "$(curl -s -o /dev/null -w '%{http_code}' -m 2 http://127.0.0.1:${PORT}/)" = "200" ] && break; sleep 0.25; done
 get() { curl -s -m 20 "http://127.0.0.1:${PORT}$1"; }
-[ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:${PORT}/)" = "200" ] || { echo "  SKIP: node never served"; exit 0; }
+if [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:${PORT}/)" != "200" ]; then
+  echo "  FAIL the node never served on :${PORT} — docker, the image and the deploy were all fine"
+  echo "  ---- pt-dur-node logs ----"; docker logs --tail 30 pt-dur-node 2>&1 | sed 's/^/  /'
+  exit 1
+fi
 
 evicted_since() {   # $1 = scope hash, prints the fresh= values seen for it
   docker logs pt-dur-node 2>&1 | grep "$1" | grep -oE 'fresh=(true|false)' | tr '\n' ' '

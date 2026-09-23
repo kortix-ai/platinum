@@ -1,0 +1,286 @@
+// Is this template's data where a sandbox in that region could read it?
+//
+// A template is built in ONE region into that region's bucket
+// (templates.manifest_s3_bucket). A host materializes only from its own
+// region's bucket: one S3 client, one credential set, so a US host never holds
+// EU keys and never crosses the Atlantic for 8-13 GB of chunks. Which means a
+// template built in eu-west simply does not exist in us-east until someone has
+// copied it there.
+//
+// Before this module, `POST /v1/sandboxes {template, region: 'us-east'}` for an
+// EU-built template was accepted, placed, and then failed on the host with
+// "template materialize failed". Now:
+//
+//   - the create path asks residencyFor() and refuses with a legible 409
+//     (template_not_resident) that names the region and how to fix it;
+//   - replicateTemplate() copies the manifest, the template directory and every
+//     chunk it references into the target bucket and records the fact in
+//     template_regions, so the next create places normally and the spawn payload
+//     carries the REGIONAL bucket;
+//   - the whole thing is inert on a single-bucket deployment: with no
+//     RegionDef.bucket configured every region is "the same bucket" and nothing
+//     here changes any decision.
+//
+// The CAS keyspace is content-addressed and global (sha256 chunks, ULID
+// manifests), so a copy is a byte-for-byte object copy at the SAME key — no key
+// rewriting, and a chunk already present in the target (shared with another
+// template) is skipped, which is most of them once a few templates are over.
+import { db } from './db/client';
+import { sql, type SQL } from 'drizzle-orm';
+import { bucketForRegion, publicRegionForDatacenter, datacenterBuckets } from './regions';
+import { PT_REGION } from './cpRegion';
+import { s3Cfg, makeClient, type S3Cfg } from './s3';
+
+export type TemplateLike = { id: string; manifestS3Key: string | null; manifestS3Bucket: string | null
+  /** The datacenter/region that built it; resolves the home bucket for rows that predate manifestS3Bucket. */
+  region?: string | null;
+};
+
+export type Residency =
+  | { resident: true; bucket: string | null }
+  | { resident: false; region: string; bucket: string; state: 'absent' | 'replicating' | 'failed'; error: string | null };
+
+/**
+ * Where the create path decides. `bucket` on the resident answer is what the
+ * spawn payload must carry as manifestS3Bucket: the template's home bucket when
+ * placing at home, the regional copy's bucket otherwise.
+ */
+export async function residencyFor(tpl: TemplateLike, region: string | null | undefined): Promise<Residency> {
+  // A template row that predates manifest_s3_bucket lives in the bucket of the
+  // region that built it — resolve that before assuming our own bucket, or a
+  // regional control plane concludes every home template "already lives here".
+  const home = tpl.manifestS3Bucket ?? bucketForRegion(publicRegionForDatacenter(tpl.region)) ?? s3Cfg()?.bucket ?? null;
+  if (!region) return { resident: true, bucket: home };
+  const regional = bucketForRegion(region);
+  if (!regional) return { resident: true, bucket: home };          // single-bucket world: nothing to check
+  if (!tpl.manifestS3Key) return { resident: true, bucket: home }; // legacy host-pinned template: placement is pinned anyway
+  if (home === regional) return { resident: true, bucket: home };  // placing at home
+
+  const rows = await db.execute(sql`
+    SELECT bucket, state, error FROM template_regions
+     WHERE template_id = ${tpl.id} AND region = ${region}
+     LIMIT 1
+  `) as Array<{ bucket: string; state: string; error: string | null }>;
+  const row = rows[0];
+  if (row?.state === 'ready') return { resident: true, bucket: row.bucket };
+  return {
+    resident: false, region, bucket: regional,
+    state: row?.state === 'replicating' ? 'replicating' : row?.state === 'failed' ? 'failed' : 'absent',
+    error: row?.error ?? null,
+  };
+}
+
+/**
+ * residencyFor(), as a predicate a catalogue SCAN can carry.
+ *
+ * The template catalogue is global (db/ownership.ts): a regional control
+ * plane sees every template every region ever built. Any selector that walks
+ * it and hands hosts work — the prewarm pass, the on-demand materializer —
+ * must apply the same rule the create path applies, in SQL, or it orders
+ * materializations of manifests its hosts cannot read.
+ *
+ * US-EAST 2026-09-17: the prewarm pass did exactly that — one
+ * `template.materialize` every ~11 s, 54 failures per ten minutes, each
+ * "manifest read: key does not exist" against the US bucket, for templates
+ * that live in Frankfurt and were never copied.
+ *
+ * Same three answers as residencyFor(): inert while this region declares no
+ * bucket; resident at home (the template's home bucket IS this region's
+ * bucket); resident where a `ready` copy exists. `bucket` is what the
+ * materialize payload must name — the copy's bucket for a replica, the
+ * column otherwise — the same value the create path puts in the spawn payload.
+ *
+ * `t` is the templates alias in the caller's query.
+ */
+export function residencySql(t: SQL): { resident: SQL; bucket: SQL } {
+  const region = publicRegionForDatacenter(PT_REGION);
+  const regional = bucketForRegion(region);
+  const column = sql`${t}.manifest_s3_bucket`;
+  if (!region || !regional) return { resident: sql`true`, bucket: column };
+
+  // Rows that predate manifest_s3_bucket live in the bucket of the region that
+  // built them: resolve `templates.region` (a datacenter or a public region)
+  // through the same map residencyFor() uses, then this control plane's own
+  // bucket, so the two paths cannot disagree about where "home" is.
+  const arms = datacenterBuckets().map(({ dc, bucket }) => sql`WHEN ${dc} THEN ${bucket}`);
+  const own = s3Cfg()?.bucket ?? null;
+  const home = sql`COALESCE(${column}, ${arms.length ? sql`CASE ${t}.region ${sql.join(arms, sql` `)} END` : sql`NULL::text`}, ${own}::text)`;
+  const copy = sql`(SELECT tr.bucket FROM template_regions tr
+                     WHERE tr.template_id = ${t}.id AND tr.region = ${region} AND tr.state = 'ready'
+                     LIMIT 1)`;
+  return {
+    resident: sql`(${t}.manifest_s3_key IS NULL OR ${home} = ${regional} OR ${copy} IS NOT NULL)`,
+    bucket: sql`COALESCE(${copy}, ${column})`,
+  };
+}
+
+/**
+ * The object keys a manifest's chunks live at, next to it.
+ *
+ * Mirrors chunkKeyPrefixFromManifest in hosts/host-agent/internal/cas/materialize.go:
+ * chunks are written at <global-prefix>/chunks/<sha>, and the global prefix is
+ * whatever precedes the `templates/` (or `vms/`) namespace in the manifest key.
+ */
+export function chunkKeysFor(manifestKey: string, chunks: string[]): string[] {
+  const clean = manifestKey.replace(/^\/+/, '');
+  let prefix = '';
+  for (const ns of ['templates', 'vms']) {
+    if (clean.startsWith(ns + '/')) { prefix = ''; break; }
+    const i = clean.indexOf('/' + ns + '/');
+    if (i >= 0) { prefix = clean.slice(0, i); break; }
+  }
+  const base = prefix ? `${prefix}/chunks/` : 'chunks/';
+  // Fanned out by the first two hex characters, as the host writes them
+  // (<prefix>/chunks/<sha[0:2]>/<sha>): a flat directory of a million objects
+  // is what the fan-out exists to avoid. Verified against the production
+  // bucket 2026-09-17 — the flat key 404s, the fanned key is the object.
+  return chunks.map((sha) => `${base}${sha.slice(0, 2)}/${sha}`);
+}
+
+/** The directory a template's objects live under (manifest, sidecars). */
+export function templateDirOf(manifestKey: string): string {
+  const clean = manifestKey.replace(/^\/+/, '');
+  const i = clean.lastIndexOf('/');
+  return i >= 0 ? clean.slice(0, i + 1) : '';
+}
+
+/** A second bucket this control plane may read from or write to, for copies. */
+export function peerS3Cfg(): S3Cfg | null {
+  const bucket = process.env.PT_S3_PEER_BUCKET;
+  const endpoint = process.env.PT_S3_PEER_ENDPOINT;
+  const access = process.env.PT_S3_PEER_ACCESS_KEY;
+  const secret = process.env.PT_S3_PEER_SECRET_KEY;
+  if (!bucket || !endpoint || !access || !secret) return null;
+  return {
+    bucket,
+    endpoint: endpoint.startsWith('http') ? endpoint : `https://${endpoint}`,
+    access, secret,
+    region: process.env.PT_S3_PEER_REGION ?? 'us-east-1',
+    prefix: (process.env.PT_S3_PEER_PREFIX ?? '').replace(/\/+$/, ''),
+  };
+}
+
+/** The minimal client surface replicateTemplate needs (Bun.S3Client has it). */
+export interface ObjectStore {
+  file(key: string): { exists(): Promise<boolean>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string> };
+  write(key: string, data: ArrayBuffer | Uint8Array | string): Promise<number | void>;
+  list(opts: { prefix: string; maxKeys?: number; continuationToken?: string }): Promise<{ contents?: Array<{ key: string; size?: number }>; isTruncated?: boolean; nextContinuationToken?: string }>;
+}
+
+/** Pick which configured bucket is the source and which the target. */
+export function pickStores(homeBucket: string, targetBucket: string): { source: ObjectStore; target: ObjectStore } {
+  const cfgs = [s3Cfg(), peerS3Cfg()].filter((c): c is S3Cfg => !!c);
+  const src = cfgs.find((c) => c.bucket === homeBucket);
+  const dst = cfgs.find((c) => c.bucket === targetBucket);
+  if (!src || !dst) {
+    const have = cfgs.map((c) => c.bucket).join(', ') || '(none)';
+    throw new Error(`cannot copy ${homeBucket} → ${targetBucket} from this control plane: configured buckets are ${have}. ` +
+      `Run this on the control plane whose PT_S3_BUCKET is one of them and whose PT_S3_PEER_* names the other.`);
+  }
+  return { source: makeClient(src), target: makeClient(dst) };
+}
+
+export type ReplicateResult = {
+  templateId: string; region: string; bucket: string; manifestKey: string;
+  chunksTotal: number; chunksCopied: number; chunksSkipped: number; objectsCopied: number; bytesCopied: number; ms: number;
+};
+
+const CONCURRENCY = 8;
+const PROGRESS_EVERY = 64;
+
+/**
+ * Copy one template into `region`'s bucket and record it. Idempotent: chunks
+ * already present in the target are skipped, a re-run after a failure resumes.
+ * Throws after recording `failed` so an operator sees why in template_regions.
+ */
+export async function replicateTemplate(
+  tpl: TemplateLike, region: string,
+  stores?: { source: ObjectStore; target: ObjectStore },
+): Promise<ReplicateResult> {
+  const t0 = Date.now();
+  if (!tpl.manifestS3Key) throw new Error(`template ${tpl.id} has no manifest (legacy host-pinned template) — chunkify it first`);
+  const targetBucket = bucketForRegion(region);
+  if (!targetBucket) throw new Error(`region '${region}' has no bucket configured (RegionDef.bucket in placement.regions)`);
+  // A template row that predates manifest_s3_bucket lives in the bucket of the
+  // region that built it — resolve that before assuming our own bucket, or a
+  // regional control plane concludes every home template "already lives here".
+  const home = tpl.manifestS3Bucket ?? bucketForRegion(publicRegionForDatacenter(tpl.region)) ?? s3Cfg()?.bucket ?? null;
+  if (!home) throw new Error(`template ${tpl.id} has no home bucket and PT_S3_BUCKET is unset`);
+  if (home === targetBucket) throw new Error(`template ${tpl.id} already lives in ${targetBucket}; nothing to copy`);
+  const manifestKey = tpl.manifestS3Key;
+  const { source, target } = stores ?? pickStores(home, targetBucket);
+
+  await db.execute(sql`
+    INSERT INTO template_regions (template_id, region, bucket, manifest_key, state, chunks_total, chunks_copied, bytes_copied, error, started_at, updated_at)
+    VALUES (${tpl.id}, ${region}, ${targetBucket}, ${manifestKey}, 'replicating', NULL, 0, 0, NULL, now(), now())
+    ON CONFLICT (template_id, region) DO UPDATE
+      SET state = 'replicating', bucket = EXCLUDED.bucket, manifest_key = EXCLUDED.manifest_key,
+          chunks_copied = 0, bytes_copied = 0, error = NULL, started_at = now(), updated_at = now()
+  `);
+
+  let chunksCopied = 0, chunksSkipped = 0, objectsCopied = 0, bytesCopied = 0, chunksTotal = 0;
+  const progress = async () => {
+    await db.execute(sql`
+      UPDATE template_regions SET chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, updated_at = now()
+       WHERE template_id = ${tpl.id} AND region = ${region}
+    `);
+  };
+
+  try {
+    const manifestText = await source.file(manifestKey).text();
+    const manifest = JSON.parse(manifestText) as { chunks?: unknown };
+    const chunks = Array.isArray(manifest.chunks) ? manifest.chunks.filter((c): c is string => typeof c === 'string') : [];
+    if (!chunks.length) throw new Error(`manifest ${manifestKey} lists no chunks`);
+    chunksTotal = chunks.length;
+    await progress();
+
+    // 1. Chunks first, manifest last: a manifest that names chunks the target
+    //    does not yet hold must never be visible there.
+    const keys = chunkKeysFor(manifestKey, chunks);
+    let next = 0;
+    const worker = async () => {
+      for (;;) {
+        const i = next++;
+        if (i >= keys.length) return;
+        const key = keys[i];
+        if (await target.file(key).exists()) { chunksSkipped++; continue; }
+        const body = await source.file(key).arrayBuffer();
+        await target.write(key, body);
+        chunksCopied++; bytesCopied += body.byteLength;
+        if ((chunksCopied + chunksSkipped) % PROGRESS_EVERY === 0) await progress();
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, keys.length) }, worker));
+
+    // 2. Everything else in the template directory (sidecars, metadata), then
+    //    the manifest itself as the last object written.
+    const dir = templateDirOf(manifestKey);
+    const others: string[] = [];
+    let token: string | undefined;
+    do {
+      const page = await source.list({ prefix: dir, maxKeys: 1000, continuationToken: token });
+      for (const o of page.contents ?? []) if (o.key !== manifestKey) others.push(o.key);
+      token = page.isTruncated ? page.nextContinuationToken : undefined;
+    } while (token);
+    for (const key of others) {
+      const body = await source.file(key).arrayBuffer();
+      await target.write(key, body);
+      objectsCopied++; bytesCopied += body.byteLength;
+    }
+    await target.write(manifestKey, manifestText);
+    objectsCopied++; bytesCopied += manifestText.length;
+
+    await db.execute(sql`
+      UPDATE template_regions SET state = 'ready', chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, error = NULL, updated_at = now()
+       WHERE template_id = ${tpl.id} AND region = ${region}
+    `);
+    return { templateId: tpl.id, region, bucket: targetBucket, manifestKey, chunksTotal, chunksCopied, chunksSkipped, objectsCopied, bytesCopied, ms: Date.now() - t0 };
+  } catch (e: any) {
+    const msg = String(e?.message ?? e).slice(0, 2000);
+    await db.execute(sql`
+      UPDATE template_regions SET state = 'failed', chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, error = ${msg}, updated_at = now()
+       WHERE template_id = ${tpl.id} AND region = ${region}
+    `).catch(() => {});
+    throw e;
+  }
+}

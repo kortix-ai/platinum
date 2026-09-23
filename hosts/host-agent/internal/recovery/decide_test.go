@@ -4,35 +4,40 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFailureActionTruthTable(t *testing.T) {
-	// The whole point: nothing in this table consults the probe's error.
-	cases := []struct {
-		pidAlive, stopMeta bool
-		want               Action
-	}{
-		{false, false, RemoveSock},
-		{false, true, RemoveSock},
-		{true, true, ForceKill},
-		{true, false, Hold},
+	// Nothing in this table consults the probe's error or stop-meta: a failed
+	// probe on a live hypervisor is held, never killed.
+	if got := FailureAction(false); got != RemoveSock {
+		t.Errorf("FailureAction(dead) = %v, want remove-sock", got)
 	}
-	for _, c := range cases {
-		if got := FailureAction(c.pidAlive, c.stopMeta); got != c.want {
-			t.Errorf("FailureAction(%v,%v) = %v, want %v", c.pidAlive, c.stopMeta, got, c.want)
-		}
+	if got := FailureAction(true); got != Hold {
+		t.Errorf("FailureAction(alive) = %v, want hold", got)
 	}
 }
 
-func TestPendingExpired(t *testing.T) {
-	if PendingExpired(19, 20) {
-		t.Error("19/20 must not be expired")
+func TestIsGhostTruthTable(t *testing.T) {
+	sock := time.Date(2026, 9, 23, 6, 0, 0, 0, time.UTC)
+	older, newer := sock.Add(-time.Minute), sock.Add(time.Minute)
+	cases := []struct {
+		state string
+		meta  time.Time
+		want  bool
+	}{
+		{"Running", newer, false}, // answering Running is never a ghost
+		{"Running", older, false},
+		{"Paused", older, false}, // resumed VM: meta written before spawn
+		{"Paused", time.Time{}, false},
+		{"Paused", newer, true}, // stopped after this CH launched
+		{"Shutdown", newer, true},
+		{"Created", newer, true},
 	}
-	if !PendingExpired(20, 20) {
-		t.Error("20/20 must be expired")
-	}
-	if !PendingExpired(21, 20) {
-		t.Error("21/20 must be expired")
+	for _, c := range cases {
+		if got := IsGhost(c.state, c.meta, sock); got != c.want {
+			t.Errorf("IsGhost(%q, meta=%v) = %v, want %v", c.state, c.meta.Sub(sock), got, c.want)
+		}
 	}
 }
 

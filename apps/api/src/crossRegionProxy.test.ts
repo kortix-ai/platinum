@@ -50,9 +50,10 @@ mock.module('./regions', () => ({
   apiOriginForRegion: (r: string | null) => (r ? `https://${r}.api.platinum.dev` : 'https://api.platinum.dev'),
 }));
 
-const { decideProxy, isProxyableRequest, PROXY_HEADER } = await import('./crossRegionProxy');
+const { decideProxy, isProxyableRequest, PROXY_HEADER, __resetProxyDecisionCacheForTests } = await import('./crossRegionProxy');
 
 beforeEach(() => {
+  __resetProxyDecisionCacheForTests();   // the decision is remembered per sandbox; each case starts cold
   myDcs = null;
   hostRegion = 'nl-ams';
   sandboxExists = true;

@@ -99,15 +99,20 @@ if [ "$VOLUME_ENV_MODE" != configure ] && [ -n "$JUICEFS_ENV_FILE" ]; then
   echo "PT_HOST_JUICEFS_ENV_FILE is valid only in configure mode"; exit 2
 fi
 if [ -n "$JUICEFS_ENV_FILE" ]; then
-  [ "${PT_HOST_DEPLOY_ENVIRONMENT:-}" = Development ] && [ "${PT_HOST_DEPLOY_BRANCH:-}" = main ] \
-    || { echo "PT_HOST_JUICEFS_ENV_FILE is permitted only for a Development/main host roll"; exit 2; }
+  case "${PT_HOST_DEPLOY_ENVIRONMENT:-}:${PT_HOST_DEPLOY_BRANCH:-}" in
+    Development:main) juicefs_expected_environment=development ;;
+    Staging:staging) juicefs_expected_environment=staging ;;
+    Production:prod) juicefs_expected_environment=production ;;
+    *) echo "JuiceFS carrier environment/release branch mismatch"; exit 2 ;;
+  esac
   [ -f "$JUICEFS_ENV_FILE" ] && [ ! -L "$JUICEFS_ENV_FILE" ] \
     || { echo "PT_HOST_JUICEFS_ENV_FILE must be a regular, non-symlink file"; exit 2; }
+  grep -qx "PT_JUICEFS_ENVIRONMENT=$juicefs_expected_environment" "$JUICEFS_ENV_FILE" || { echo "JuiceFS carrier lane mismatch"; exit 2; }
   "$REPO_ROOT/infra/scripts/apply-host-juicefs-env.sh" --validate "$JUICEFS_ENV_FILE" >/dev/null
   if [ "$(sed -n 's/^PT_JUICEFS_VOLUMES_ENABLED=//p' "$JUICEFS_ENV_FILE" | tail -1)" != 1 ]; then
     echo "a configure carrier must enable JuiceFS; retraction belongs to disable mode"; exit 2
   fi
-  log "Development JuiceFS host config carrier present (values redacted)"
+  log "JuiceFS host config carrier present (values redacted)"
 	[ -x dist/juicefs ] && [ -f dist/juicefs.sha256 ] && [ ! -L dist/juicefs.sha256 ] \
 	  || { echo "dist/juicefs and its digest are required for a JuiceFS configure roll"; exit 2; }
 	grep -Eq '^[0-9a-f]{64}[[:space:]]+' dist/juicefs.sha256 \
@@ -238,12 +243,13 @@ for H in "${HOSTS[@]}"; do
     set -e
     volume_carrier='$remote_volume_env'
     volume_mode='$VOLUME_ENV_MODE'
+    cas_codec='${PT_CAS_CODEC:-zstd}'
     juicefs_carrier='$remote_juicefs_env'
     # Interpolate the caller-selected lane once, outside the remote shell's
     # environment. Every JuiceFS mutation below is then explicitly confined to
-    # the Development roll; Staging/Production leave existing units and
-    # credentials untouched.
-    juicefs_development_roll='${PT_HOST_DEPLOY_ENVIRONMENT:-}'
+    # its explicitly configured deployment lane. Preserve rolls leave units
+    # and credentials untouched.
+    juicefs_deployment_roll='${PT_HOST_DEPLOY_ENVIRONMENT:-}'
     expected_agent='${want:-}'
     expected_shared_fingerprint='${PT_EXPECT_SHARED_VOLUME_FINGERPRINT:-}'
     expected_shared_gateway_v='${PT_EXPECT_SHARED_VOLUME_GATEWAY_V:-0}'
@@ -268,6 +274,12 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    host control-plane gate: \$actual_cp\"
     fi
+    # Install the Bun the synced apps require BEFORE the synced source lands in
+    # /opt/platinum. Every gate below can exit the roll; anything that restarts
+    # the edge afterwards (reboot, restart-edge-proxy.sh, a crash) must find a
+    # runtime that matches the source on disk. Run from staging so a failed
+    # install leaves /opt/platinum untouched. Idempotent.
+    sudo bash /tmp/pt-staging/infra/scripts/install-host-bun.sh
     sudo rsync -aq \
       --filter='protect node_modules' \
       --filter='protect dist' \
@@ -296,6 +308,18 @@ for H in "${HOSTS[@]}"; do
     else
       echo \"    Shared Volume config: preserved (optional capability is outside this roll)\"
     fi
+    # CAS chunk codec. Written explicitly on every roll so the value can never
+    # be ambient: codec.go treats anything it does not recognise as raw, so an
+    # absent or misspelled key is a silent no-op rather than a visible error.
+    # Default is zstd; every reader decodes both formats. PT_CAS_CODEC=raw
+    # (the lane's GitHub variable) turns new uploads back to uncompressed.
+    sudo /opt/platinum/infra/scripts/apply-host-cas-env.sh \"\$cas_codec\" /etc/platinum/host.env
+    codec_now=\$(sudo sed -n 's/^PT_CAS_COMPRESS=//p' /etc/platinum/host.env | tail -1)
+    mode=\$(sudo stat -c '%a' /etc/platinum/host.env)
+    [ \"\$codec_now\" = \"\$cas_codec\" ] && [ \"\$mode\" = 600 ] || {
+      echo \"    GATE FAIL: PT_CAS_COMPRESS is '\$codec_now', wanted '\$cas_codec'\"; exit 29;
+    }
+    echo \"    CAS codec gate: PT_CAS_COMPRESS=\$codec_now; host.env mode 0600\"
     if [ \"\$volume_mode\" = configure ]; then
       # Optional runtime mutation belongs only to an explicit configure roll.
       # A normal agent update must not acquire a new apt/rclone failure mode.
@@ -305,7 +329,7 @@ for H in "${HOSTS[@]}"; do
         /opt/platinum/infra/scripts/reconcile-shared-volume-runtime.sh
       echo \"    Shared Volume runtime gate: pinned rclone/FUSE/AppArmor/slices ready\"
     fi
-    # JuiceFS is an optional Development capability and obeys the same
+    # JuiceFS is an optional capability and obeys the same
     # preserve/configure/disable contract as the Shared Volume config above.
     # An ordinary binary roll carries no carrier, changes no unit and no
     # credential: it lands here only to say so.
@@ -321,12 +345,12 @@ for H in "${HOSTS[@]}"; do
       juicefs_carrier=''
       mode=\$(sudo stat -c '%a' /etc/platinum/juicefs.env)
       [ \"\$mode\" = 600 ] || { echo \"    GATE FAIL: JuiceFS env is not mode 0600\"; exit 28; }
-      echo \"    Development JuiceFS config gate: root-only carrier installed\"
+      echo \"    JuiceFS config gate: root-only carrier installed\"
       # Read the gate back from the file that was just written, on the host.
       # The deploy runner's copy is already gone by here, and a host that
       # refused part of the carrier must not be converged as if it had not.
       juicefs_enabled=\$(sudo sed -n 's/^PT_JUICEFS_VOLUMES_ENABLED=//p' /etc/platinum/juicefs.env 2>/dev/null | tail -1)
-      if [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
+      if [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
         # Prerequisites converge BEFORE either agent binary is replaced, so a
         # first-enable failure leaves the running process and its on-disk
         # executable on the old known-good version.
@@ -338,7 +362,7 @@ for H in "${HOSTS[@]}"; do
         # Existing Ubuntu 24.04 hosts did not run the fresh installer after the
         # JuiceFS feature was introduced. Reconcile and prove the narrow
         # fusermount3 local include before any mount unit is enabled.
-        sudo env PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT=development DATA_ROOT=/var/platinum/data \
+        sudo env PT_JUICEFS_VOLUMES_ENABLED=1 PT_JUICEFS_ENVIRONMENT=${juicefs_expected_environment:-} DATA_ROOT=/var/platinum/data \
           /opt/platinum/infra/scripts/configure-fusermount-apparmor.sh
       fi
     elif [ \"\$volume_mode\" = disable ] && sudo test -f /etc/platinum/juicefs.env; then
@@ -362,6 +386,12 @@ for H in "${HOSTS[@]}"; do
         sudo systemctl stop platinum-juicefs-health.timer
         sudo systemctl disable platinum-juicefs-health.timer
       fi
+      # The metadata backup timer holds the same credentials and must stop
+      # before they are retracted, for the same reason.
+      if sudo systemctl list-unit-files --no-legend platinum-juicefs-meta-backup.timer 2>/dev/null | grep -q '^platinum-juicefs-meta-backup.timer'; then
+        sudo systemctl stop platinum-juicefs-meta-backup.timer
+        sudo systemctl disable platinum-juicefs-meta-backup.timer
+      fi
       if sudo systemctl list-unit-files --no-legend platinum-juicefs-mount.service 2>/dev/null | grep -q '^platinum-juicefs-mount.service'; then
         sudo systemctl stop platinum-juicefs-mount.service || { echo \"    GATE FAIL: JuiceFS flush/unmount did not complete; credentials retained\"; exit 28; }
         sudo systemctl is-active --quiet platinum-juicefs-mount.service && { echo \"    GATE FAIL: JuiceFS mount is still active after bounded stop\"; exit 28; }
@@ -381,7 +411,7 @@ for H in "${HOSTS[@]}"; do
       residual=\$(sudo grep -c '^PT_JUICEFS_' /etc/platinum/juicefs.env)
       [ \"\$residual\" -eq 1 ] || { echo \"    GATE FAIL: JuiceFS config still present after explicit disable\"; exit 28; }
       sudo rm -f /etc/platinum/juicefs-meta-password
-      echo \"    Development JuiceFS disabled: mount/timer stopped and host credentials removed\"
+      echo \"    JuiceFS disabled: mount/timer stopped and host credentials removed\"
     else
       echo \"    JuiceFS config: preserved (optional capability is outside this roll)\"
     fi
@@ -407,6 +437,22 @@ for H in "${HOSTS[@]}"; do
     # template rebuild bakes the new invm-agent into the rootfs.
     if [ -s /tmp/pt-staging/dist/host-agent ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/host-agent
+    fi
+    # Hand Cloud Hypervisor an ELF vmlinux, not a bzImage. A bzImage makes the
+    # GUEST decompress ~15 MB into ~66 MB on its single vCPU at EVERY boot —
+    # measured 720 ms to guest-ready versus 552 ms for the identical kernel
+    # staged decompressed (us-east, 5 boots each). get-vmlinux.sh converts what
+    # is already staged, in place, keeping the bzImage beside it, so a roll is
+    # all an existing host needs. Idempotent, and never fatal: a host that
+    # cannot decompress keeps booting the bzImage exactly as before.
+    if [ -f /var/platinum/data/templates/_kernel/vmlinux ]; then
+      if sudo file -b /var/platinum/data/templates/_kernel/vmlinux | grep -q '^ELF'; then
+        echo \"    guest kernel: already an ELF vmlinux\"
+      else
+        echo \"    guest kernel: converting bzImage to ELF (~170 ms off every cold boot)\"
+        sudo bash /opt/platinum/infra/scripts/get-vmlinux.sh 2>&1 | sed 's/^/      /' \
+          || echo \"    WARN: guest-kernel conversion failed — still booting the bzImage\"
+      fi
     fi
     # Loud assertion: the tmpfs fix is actually present in the template
     # build scripts. If count==0 this host will bake the old wrapper.
@@ -453,12 +499,15 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /etc/systemd/system/
-    if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
+    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
       sudo install -m 0644 \
         /opt/platinum/infra/systemd/platinum-juicefs-bootstrap.service \
         /opt/platinum/infra/systemd/platinum-juicefs-mount.service \
         /opt/platinum/infra/systemd/platinum-juicefs-health.service \
-        /opt/platinum/infra/systemd/platinum-juicefs-health.timer /etc/systemd/system/
+        /opt/platinum/infra/systemd/platinum-juicefs-health.timer \
+        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup.service \
+        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup.timer \
+        /opt/platinum/infra/systemd/platinum-juicefs-meta-backup-alert.service /etc/systemd/system/
       sudo install -m 0644 /opt/platinum/infra/systemd/platinum-juicefs.logrotate /etc/logrotate.d/platinum-juicefs
       # The units ExecStart these helpers straight out of the synced tree, and
       # rsync reproduces their non-executable repository mode and the deploy
@@ -469,22 +518,23 @@ for H in "${HOSTS[@]}"; do
       sudo PT_REPO=/opt/platinum /opt/platinum/infra/scripts/own-root-juicefs-scripts.sh
     fi
     sudo systemctl daemon-reload
-    if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
+    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
       sudo systemctl enable platinum-juicefs-mount >/dev/null
       sudo systemctl enable --now platinum-juicefs-health.timer >/dev/null
+      sudo systemctl enable --now platinum-juicefs-meta-backup.timer >/dev/null
     fi
-    if [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ] && sudo test -s /var/lib/platinum/juicefs/bootstrap.json; then
+    if [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ] && sudo test -s /var/lib/platinum/juicefs/bootstrap.json; then
       # Never restart the shared root FUSE client from a host roll. A live
       # bind export and virtiofs transport are pinned to the exact mount
       # generation; only the host-agent's fenced CP recovery protocol may
       # quiesce, repair and rebuild it.
       if sudo systemctl is-active --quiet platinum-juicefs-mount; then
-        echo \"    Development JuiceFS mount gate: existing root client retained without restart\"
+        echo \"    JuiceFS mount gate: existing root client retained without restart\"
       else
-        echo \"    Development JuiceFS root mount is inactive: host remains v0 pending CP-owned guarded recovery\"
+        echo \"    JuiceFS root mount is inactive: host remains v0 pending CP-owned guarded recovery\"
       fi
-    elif [ \"\$volume_mode\" = configure ] && [ \"\$juicefs_development_roll\" = Development ] && [ \"\$juicefs_enabled\" = 1 ]; then
-      echo \"    Development JuiceFS bootstrap pending: host remains v0 until the CP-owned bootstrap command succeeds\"
+    elif [ \"\$volume_mode\" = configure ] && [ -n \"\$juicefs_deployment_roll\" ] && [ \"\$juicefs_enabled\" = 1 ]; then
+      echo \"    JuiceFS bootstrap pending: host remains v0 until the CP-owned bootstrap command succeeds\"
     fi
 
     # The same rsync above updates apps/edge source. Keep its lockfile-pinned
@@ -497,7 +547,7 @@ for H in "${HOSTS[@]}"; do
     # links (EACCES/EEXIST) and aborting before the agent restart. Normalize the
     # existing dependency tree before the lockfile-pinned install.
     sudo chown -R platinum:platinum /opt/platinum/apps/edge/node_modules
-    sudo /opt/platinum/infra/scripts/install-host-bun.sh
+    # Bun was installed before the source sync above.
     sudo -u platinum /usr/local/bin/bun install \
       --cwd /opt/platinum/apps/edge --frozen-lockfile
     sudo /opt/platinum/infra/scripts/render-edge-env.sh /etc/platinum/host.env /etc/platinum/edge-proxy.env
@@ -626,8 +676,12 @@ for H in "${HOSTS[@]}"; do
     done
 
     # ── health-gated restart ──────────────────────────────────────────────
-    pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    # Session VMs by sandbox id, not just a count: the VM gate below needs to
+    # know WHICH VMs went away, to tell a kill from a user's stop.
+    live_vms() { pgrep -af '[c]loud-hypervisor' 2>/dev/null | grep -oE '/vms/sbx_[A-Za-z0-9]+/api[.]sock' | sed -e 's#^/vms/##' -e 's#/api[.]sock##' | sort -u; }
     restart_epoch=\$(date +%s)
+    pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    pre_vms=\$(live_vms)
     sudo systemctl restart platinum-host-agent
     # Wait up to 20s for the unit to come back active (Bun-free Go binary is
     # fast, but recovery probes each VM's api.sock with a 2s timeout).
@@ -698,7 +752,6 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    Shared Volume capability gate: CP accepted v1 with exact storage fingerprint; gateway v\$expected_shared_gateway_v\"
     fi
-    post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     # recoverRunningVMs() re-scans /var/platinum/data/vms/sbx_*/api.sock and re-adopts
     # every LIVE session VM; its count is authoritative. Detect that the recovery
     # actually RAN (line present) vs crashed (line absent) — separately from the
@@ -728,16 +781,53 @@ for H in "${HOSTS[@]}"; do
       sleep 2
     done
     recovered=\$(echo \"\$rec_line\" | grep -oE '[0-9]+' | head -1); recovered=\${recovered:-?}
-    echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
     # HARD: recovery must have COMPLETED (a crash mid-recovery = broken agent).
     if [ -z \"\$rec_line\" ]; then
+      echo \"    health: pre_ch=\$pre_ch recovered=\$recovered\"
       echo \"    GATE FAIL: agent never logged VM recovery after restart (recoverRunningVMs crashed?)\"; exit 13
     fi
-    # HARD: catastrophic-kill guard — a restart must NOT kill running VMs
-    # (KillMode=process + per-VM systemd scope guarantee this). Tolerate ±1
-    # organic builder churn; a collapse means VMs died.
-    if [ \"\$pre_ch\" -gt 0 ] && [ \"\$post_ch\" -lt \"\$((pre_ch - 1))\" ]; then
-      echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / pt-vms.slice)\"; exit 12
+    # SETTLE, then count. The count used to be taken ~4 s after the restart,
+    # before recovery had judged a single VM, so a recovery that killed VMs
+    # sailed through: node-1 2026-09-23, 37 healthy VMs SIGKILLed by recovery
+    # after the gate had already sampled. Count after the recovered line plus
+    # a window that covers the first background re-probes (+2 s, +10 s).
+    sleep ${PT_RECOVERY_SETTLE_SECONDS:-30}
+    post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    post_vms=\$(live_vms)
+    # Ten seconds of slack before the restart: a stop dispatched by the old
+    # agent just before it went down still counts as a stop.
+    window_journal=\$(journalctl -u platinum-host-agent --since \"@\$((restart_epoch - 10))\" --no-pager 2>/dev/null)
+    echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
+    # HARD: a restart must never kill a VM. These are the only lines the agent
+    # logs when it kills a hypervisor on its own judgement; any of them in the
+    # restart window means a roll is killing customer VMs, so stop the roll.
+    if printf '%s\n' \"\$window_journal\" | grep -Eq 'force-killing the ghost|force-killing the wedged VMM|force-terminated wedged CH'; then
+      printf '%s\n' \"\$window_journal\" | grep -E 'force-killing the ghost|force-killing the wedged VMM|force-terminated wedged CH' | tail -5
+      echo \"    GATE FAIL: the agent force-killed hypervisor(s) during the restart window\"; exit 31
+    fi
+    # HARD: catastrophic-kill guard (KillMode=process + per-VM systemd scope
+    # guarantee a restart kills nothing), counted by SANDBOX ID. A session VM
+    # live before the restart and gone after it is excused only when the
+    # journal shows a stop/delete/archive/transfer command for that very
+    # sandbox in the window. Users keep stopping sandboxes while a host rolls,
+    # and the count-only check aborted a healthy roll on exactly that. The
+    # control plane's phantom reap cannot excuse a killed VM here: it only
+    # fires after a VM has been missing from heartbeats for >60 s, heartbeats
+    # start after the recovered line, and the settle is 30 s. One unexplained
+    # exit is tolerated (a guest powering itself off); builders and forks are
+    # not session VMs and are not counted.
+    lost=0; excused=0; lost_ids=\"\"
+    for s in \$pre_vms; do
+      printf '%s\n' \"\$post_vms\" | grep -qxF \"\$s\" && continue
+      why=\"\"
+      for op in stop delete archive transfer; do
+        if printf '%s\n' \"\$window_journal\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi
+      done
+      if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi
+    done
+    echo \"    vm gate: \$(printf '%s\n' \"\$pre_vms\" | grep -c . || true) session VM(s) before, \$(printf '%s\n' \"\$post_vms\" | grep -c . || true) after; \$excused ended by a stop/delete command, \$lost unexplained\"
+    if [ \"\$lost\" -gt 1 ]; then
+      echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs:\$lost_ids (check KillMode=process / pt-vms.slice and the recovery journal)\"; exit 12
     fi
     if [ \"${PT_PROMOTE_SECRET_CARRIER:-0}\" = \"1\" ]; then
       # Source IP identifies the tenant at the egress proxy. The helper refuses

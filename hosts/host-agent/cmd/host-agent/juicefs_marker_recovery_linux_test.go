@@ -11,6 +11,7 @@ import (
 )
 
 func TestJuiceFSSelfWriterMarkerRetainsOrphanWithoutAttachmentJSON(t *testing.T) {
+	withJuiceFSAbsentSandboxProcs(t)
 	withAttachmentRoot(t, t.TempDir())
 	c, _, _ := juicefsConfinementFixture(t)
 	meta := juicefsAttachmentMeta{AttachmentID: "att_marker_orphan", SandboxID: "sbx_marker_orphan", VolumeID: "vol_a", OrganizationID: "org_a", AttachEpoch: 1, Mode: "rw"}
