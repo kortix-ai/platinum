@@ -2020,7 +2020,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
       if (raw.volume_ids.length > 0) return err(c, 400, 'bad_request', 'volume_ids is not supported; use volumes: {"/mount/path": {"volume": "name"}}');
       try { mountSpecs = parseSandboxVolumes(raw.volumes); }
-      catch (e: any) { return err(c, 400, 'bad_request', String(e?.message ?? e)); }
+      catch (e: any) {
+        if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
+        return err(c, 400, 'bad_request', String(e?.message ?? e));
+      }
       if (!mountScopeAllowed(auth, mountSpecs)) {
         const required = `volumes:${mountSpecs.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);

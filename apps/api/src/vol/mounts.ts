@@ -62,7 +62,9 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
   } else {
     throw new VolPathError('volumes must be an object keyed by mount path');
   }
-  if (specs.length > MAX_MOUNTS_PER_SANDBOX) throw new VolPathError(`at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts per sandbox`);
+  if (specs.length > MAX_MOUNTS_PER_SANDBOX) {
+    throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts`, { limit: 'mounts', max: MAX_MOUNTS_PER_SANDBOX });
+  }
   for (let i = 0; i < specs.length; i++) {
     const s = specs[i]!;
     s.mountPath = validateGuestMountPath(s.mountPath);
