@@ -908,6 +908,53 @@ func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
 	log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (%s; force-torn down, disk kept)", sandboxID, reason)
 }
 
+// recoverMissingStopMeta turns a jail that holds a kept rootfs but no
+// stop-meta.json into a disk-only stop, so the start that found it cold-boots
+// the disk instead of failing on "read stop-meta: no such file or directory".
+//
+// That jail is what a wedged-VMM stop left before stopWedgedDiskOnly existed:
+// the VM force-torn down, the disk kept, no meta. The disk is as current as the
+// moment CH died, so a cold boot of it is the same outcome that path now
+// produces at stop time. Without this, every sandbox stopped that way by an
+// older agent stays unstartable after the fix ships, and its only way back is
+// a backup restore that discards everything since.
+//
+// cpu and ramMb come from the control plane's start payload; the VM entry that
+// held them is gone. Returns false, touching nothing, when the meta exists,
+// when there is no disk to boot, or when the shape is unknown (an older CP):
+// the caller then fails exactly as before. Requires the snapshot lifecycle lock.
+func recoverMissingStopMeta(sandboxID, jailDir string, cpu, ramMb int, cid uint32) (bool, error) {
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	if _, err := os.Stat(filepath.Join(snapDir, "stop-meta.json")); !os.IsNotExist(err) {
+		return false, nil
+	}
+	if cpu <= 0 || ramMb <= 0 {
+		return false, nil
+	}
+	rootfs := filepath.Join(jailDir, "rootfs.ext4")
+	if _, err := os.Stat(rootfs); err != nil {
+		if _, serr := os.Stat(filepath.Join(jailDir, "rootfs-resume-src.ext4")); serr != nil {
+			return false, nil
+		}
+	}
+	// Anything else in stop-snap/ is a memory snapshot the wedged CH was still
+	// writing when it was killed: stale RAM that must never be restored.
+	if err := os.RemoveAll(snapDir); err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return false, err
+	}
+	meta := stopSnapMeta{Rootfs: rootfs, Cpu: cpu, RamMb: ramMb, Cid: cid, DiskOnly: true}
+	mb, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+		return false, err
+	}
+	_ = os.Remove(ondemandMarkerPath(jailDir))
+	log.Printf("[host-agent] sandbox %s: no stop-meta but the rootfs was kept; recovered as a disk-only stop (cold boot, cpu=%d ram=%dMB)", sandboxID, cpu, ramMb)
+	return true, nil
+}
+
 // guestWedged reports whether a guest is too wedged to memory-snapshot safely:
 // snapshotting it captures a process pileup that the next resume RESTORES (a
 // "poisoned" snapshot — the box comes back wedged/FD-exhausted and 502s). Three
