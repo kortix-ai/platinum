@@ -171,23 +171,6 @@ def test_volume_capacity_policy_is_read_not_assumed():
     assert policy["capacity"]["default_bytes"] == platinum.volume_gib_to_bytes(5)
 
 
-def test_volume_size_gib_and_create_alias():
-    seen = []
-    def handler(req):
-        seen.append(json.loads(req.content) if req.content else None)
-        return httpx.Response(201, json={"id": "vol_1", "size_gb": 5, "capacity": {"gib": 5, "bytes": 5368709120}})
-    dn = make_client(handler)
-    dn.volumes.create("data", type="local", size_gib=5)
-    assert seen[0] == {"name": "data", "type": "local", "size_gb": 5}
-    # Both spellings, disagreeing, is a volume of the wrong size: refuse it
-    # rather than silently picking a winner.
-    with pytest.raises(PlatinumError):
-        dn.volumes.create("data", type="local", size_gb=4, size_gib=5)
-    assert platinum.volume_size_gib({"capacity": {"gib": 20}, "size_gb": 20}) == 20
-    # An older control plane sends only the frozen field; it means the same.
-    assert platinum.volume_size_gib({"size_gb": 20}) == 20
-
-
 def test_async_volume_limits_mirrors_the_sync_client():
     """The two halves must not drift: same route, same shape."""
     seen = []
@@ -205,42 +188,6 @@ def test_async_volume_limits_mirrors_the_sync_client():
     assert policy["capacity"]["unit"] == "GiB"
     assert inspect.signature(AsyncPlatinum(token="t", api_url="http://t").volumes.create).parameters.keys() \
         == inspect.signature(Platinum(token="t", api_url="http://t").volumes.create).parameters.keys()
-
-
-def test_shared_volumes_named_create_attachment_and_file_routes():
-    seen = []
-    def handler(req):
-        body = json.loads(req.content) if req.content else None
-        seen.append((req.method, req.url.path, dict(req.url.params), body))
-        if req.url.path.endswith("/download"):
-            return httpx.Response(200, content=b"dataset")
-        return httpx.Response(200, json={"id": "vol_1", "name": "project", "type": "shared", "size_gb": 20, "state": "available"})
-    dn = make_client(handler)
-    dn.volumes.create("project", type="shared", size_gb=20)
-    dn.volumes.resize("vol_1", 25)
-    dn.sandboxes.create(template="pt-base", volumes=[{
-        "volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro",
-    }])
-    dn.volumes.attach("vol_1", "sbx_1", "/mnt/project", subpath="alice", mode="ro")
-    dn.volumes.mkdir("vol_1", "datasets")
-    assert dn.volumes.download("vol_1", "datasets/a") == b"dataset"
-    assert seen[0][3] == {"name": "project", "type": "shared", "size_gb": 20}
-    assert seen[1][3] == {"size_gb": 25}
-    assert seen[2][3]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
-    assert seen[3][3] == {"sandbox_id": "sbx_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}
-    assert seen[5][2]["path"] == "datasets/a"
-
-
-def test_async_shared_volumes_attachment_mapping():
-    seen = []
-    def handler(req):
-        seen.append(json.loads(req.content) if req.content else None)
-        return httpx.Response(200, json={"id": "sbx_1", "state": "running"})
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            await dn.sandboxes.create(template="pt-base", volumes=[{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}])
-    run(scenario())
-    assert seen[0]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
 
 
 def test_shared_volume_upload_lengths_are_admitted_without_buffering_iterators():
@@ -285,185 +232,413 @@ def test_async_shared_volume_upload_lengths_are_admitted_without_buffering_itera
     assert seen[0][1] == b"abc"
 
 
-def test_shared_volume_snapshot_routes_sync_and_async():
+import re as _re
+
+_UUID = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+
+def test_volume_size_gib_reads_the_volumes_api_field():
+    assert platinum.volume_size_gib({"id": "vol_1", "size_gib": 5}) == 5
+    # Older responses carried the same number under these names.
+    assert platinum.volume_size_gib({"capacity": {"gib": 20}, "size_gb": 20}) == 20
+    assert platinum.volume_size_gib({"size_gb": 20}) == 20
+
+
+def _vol(name="data", status="ready", **kw):
+    return {"id": "vol_1", "name": name, "status": status, "size_gib": 5, "used_bytes": None,
+            "created_at": "2026-09-23T00:00:00.000Z", **kw}
+
+
+def _volumes_server():
+    """A fake /v1/volumes that answers every lifecycle call with 202 first,
+    so the SDK's waits are exercised, and records each request."""
+    seen = []
+    polls = {"volume": 0, "mounts": 0, "snapshots": 0, "deleted": False}
+
+    def handler(req):
+        body = json.loads(req.content) if req.content and req.headers.get("content-type") == "application/json" else None
+        seen.append((req.method, req.url.path, dict(req.url.params), body))
+        path, m = req.url.path, req.method
+        if path == "/v1/volumes" and m == "POST":
+            return httpx.Response(202, json=_vol(status="creating"))
+        if path == "/v1/volumes" and m == "GET":
+            return httpx.Response(200, json={"volumes": [_vol()]})
+        if path in ("/v1/volumes/vol_1", "/v1/volumes/data") and m == "GET":
+            if polls["deleted"]:
+                return httpx.Response(404, json={"error": "volume not found", "code": "not_found"})
+            polls["volume"] += 1
+            return httpx.Response(200, json=_vol(status="ready" if polls["volume"] > 1 else "creating"))
+        if path == "/v1/volumes/data" and m == "PATCH":
+            return httpx.Response(200, json=_vol(name=body.get("name", "data"), size_gib=body.get("size_gib", 5)))
+        if path == "/v1/volumes/data" and m == "DELETE":
+            polls["deleted"] = True
+            return httpx.Response(202, json=_vol(status="deleting"))
+        mount = {"volume_id": "vol_1", "sandbox_id": "sbx_1", "mount_path": "/mnt/data", "read_only": True, "sub_path": "a"}
+        if path == "/v1/volumes/data/mounts" and m == "POST":
+            return httpx.Response(202, json={**mount, "status": "attaching"})
+        if path == "/v1/volumes/data/mounts" and m == "GET":
+            polls["mounts"] += 1
+            if polls["mounts"] == 1:
+                return httpx.Response(200, json={"mounts": [{**mount, "status": "attached"}]})
+            return httpx.Response(200, json={"mounts": []})
+        if path == "/v1/volumes/data/mounts/sbx_1" and m == "DELETE":
+            return httpx.Response(202, json={**mount, "status": "detaching"})
+        if path == "/v1/volumes/data/files" and m == "GET":
+            return httpx.Response(200, json={"entries": [{"path": "a/b.txt", "type": "file", "size": 3, "mtime": "t"}]})
+        if path == "/v1/volumes/data/files/content":
+            return httpx.Response(206, content=b"bc", headers={"etag": '"e1"'})
+        if path in ("/v1/volumes/data/files", "/v1/volumes/data/files/copy"):
+            return httpx.Response(204)
+        snap = {"id": "vsnap_1", "name": "nightly", "volume_id": "vol_1", "created_at": "t"}
+        if path == "/v1/volumes/data/snapshots" and m == "POST":
+            return httpx.Response(202, json={**snap, "status": "creating"})
+        if path == "/v1/volumes/data/snapshots" and m == "GET":
+            polls["snapshots"] += 1
+            return httpx.Response(200, json={"snapshots": [{**snap, "status": "ready"}] if polls["snapshots"] == 1 else []})
+        if path == "/v1/volumes/data/snapshots/vsnap_1" and m == "DELETE":
+            return httpx.Response(202, json={**snap, "status": "deleting"})
+        return httpx.Response(418, json={"error": f"unexpected {m} {path}", "code": "internal"})
+
+    return seen, handler
+
+
+def _volumes_walkthrough(vols):
+    """One pass over the whole volumes surface; returns what each call gave back.
+    Written once for both clients: ``vols`` is sync or wrapped async."""
+    out = {}
+    out["create"] = vols.create("data", size_gib=5)
+    out["list"] = vols.list()
+    out["get"] = vols.get_by_name("data")
+    out["rename"] = vols.rename("data", "data2")
+    out["resize"] = vols.resize("data", 8)
+    out["mount"] = vols.mount("data", "sbx_1", "/mnt/data/", read_only=True, sub_path="a")
+    out["unmount"] = vols.unmount("data", "sbx_1")
+    out["files"] = vols.list_files("data", "a", recursive=True)
+    out["read"] = vols.read_file("data", "a/b.txt", offset=1, length=2, if_match='"e1"')
+    out["rm"] = vols.delete_file("data", "a", recursive=True)
+    out["cp"] = vols.copy("data", "a/b.txt", "c")
+    out["snap"] = vols.create_snapshot("data", name="nightly")
+    out["snap_rm"] = vols.delete_snapshot("data", "vsnap_1")
+    out["delete"] = vols.delete("data")
+    return out
+
+
+class _Awaiting:
+    """Call an async sub-client as if it were sync, one event loop per call."""
+
+    def __init__(self, handler):
+        self._handler = handler
+
+    def __getattr__(self, name):
+        def call(*a, **kw):
+            async def go():
+                async with AsyncPlatinum(token="tok", api_url="http://t",
+                                         transport=httpx.MockTransport(self._handler)) as dn:
+                    return await getattr(dn.volumes, name)(*a, **kw)
+            return run(go())
+        return call
+
+
+def test_volumes_api_routes_bodies_and_waits_sync_and_async(monkeypatch):
+    monkeypatch.setattr(platinum.time, "sleep", lambda s: None)
+    monkeypatch.setattr(asyncio, "sleep", _no_async_sleep)
+    seen, handler = _volumes_server()
+    out = _volumes_walkthrough(make_client(handler).volumes)
+
+    assert out["create"]["status"] == "ready"  # 202 creating, polled until ready
+    assert out["list"][0]["id"] == "vol_1"
+    assert out["rename"]["name"] == "data2" and out["resize"]["size_gib"] == 8
+    assert out["mount"]["status"] == "attached"
+    assert out["unmount"] is None and out["rm"] is None and out["cp"] is None
+    assert out["files"][0]["path"] == "a/b.txt"
+    assert out["read"] == b"bc"
+    assert out["snap"]["status"] == "ready" and out["snap_rm"] is None and out["delete"] is None
+
+    calls = [(m, p) for m, p, _, _ in seen]
+    assert calls[:3] == [("POST", "/v1/volumes"), ("GET", "/v1/volumes/vol_1"), ("GET", "/v1/volumes/vol_1")]
+    bodies = {(m, p): (q, b) for m, p, q, b in seen}
+    assert bodies[("POST", "/v1/volumes")][1] == {"name": "data", "size_gib": 5, "if_exists": "error"}
+    assert ("GET", "/v1/volumes/data") in calls  # by name, not /by-name
+    assert [b for m, p, _, b in seen if m == "PATCH"] == [{"name": "data2"}, {"size_gib": 8}]
+    assert bodies[("POST", "/v1/volumes/data/mounts")][1] == {
+        "sandbox_id": "sbx_1", "mount_path": "/mnt/data/", "read_only": True, "sub_path": "a"}
+    assert bodies[("GET", "/v1/volumes/data/files")][0] == {"path": "a", "recursive": "true"}
+    assert bodies[("DELETE", "/v1/volumes/data/files")] == ({"path": "a", "recursive": "true"}, None)
+    assert bodies[("POST", "/v1/volumes/data/files/copy")][1] == {"src_paths": ["a/b.txt"], "dst": "c", "recursive": False}
+    assert bodies[("POST", "/v1/volumes/data/snapshots")][1] == {"name": "nightly"}
+    assert ("DELETE", "/v1/volumes/data/snapshots/vsnap_1") in calls
+    assert calls[-2:] == [("DELETE", "/v1/volumes/data"), ("GET", "/v1/volumes/vol_1")]
+
+    # The async client makes exactly the same requests and returns the same values.
+    async_seen, async_handler = _volumes_server()
+    assert _volumes_walkthrough(_Awaiting(async_handler)) == out
+    assert async_seen == seen
+
+
+async def _no_async_sleep(_s):
+    return None
+
+
+def test_volume_read_sends_range_and_if_match():
     seen = []
     def handler(req):
-        seen.append((req.method, req.url.path))
-        return httpx.Response(200, json={"id": "vsnap_1", "volume_id": "vol_1", "state": "ready"})
+        seen.append(dict(req.headers))
+        return httpx.Response(200, content=b"x")
     dn = make_client(handler)
-    dn.volumes.create_snapshot("vol_1")
-    dn.volumes.list_snapshots("vol_1")
-    dn.volumes.restore_snapshot("vol_1", "vsnap_1")
-    dn.volumes.delete_snapshot("vol_1", "vsnap_1")
-    assert seen == [
-        ("POST", "/v1/volumes/vol_1/snapshots"),
-        ("GET", "/v1/volumes/vol_1/snapshots"),
-        ("POST", "/v1/volumes/vol_1/snapshots/vsnap_1/restore"),
-        ("DELETE", "/v1/volumes/vol_1/snapshots/vsnap_1"),
-    ]
+    dn.volumes.read_file("data", "f", offset=10, length=5, if_match='"e"')
+    dn.volumes.read_file("data", "f", offset=10)
+    dn.volumes.download("data", "f")
+    assert seen[0]["range"] == "bytes=10-14" and seen[0]["if-match"] == '"e"'
+    assert seen[1]["range"] == "bytes=10-"
+    assert "range" not in seen[2]
 
 
-def test_juicefs_sync_surface_sends_stable_recovery_keys_and_polls_operations():
+def test_volume_waits_raise_on_failure_and_timeout(monkeypatch):
+    monkeypatch.setattr(platinum.time, "sleep", lambda s: None)
+    failed = make_client(lambda req: httpx.Response(200, json=_vol(status="failed")))
+    with pytest.raises(PlatinumError) as info:
+        failed.volumes.get_or_create("data")
+    assert info.value.code == "volume_operation_failed"
+    creating = make_client(lambda req: httpx.Response(200 if req.method == "GET" else 202, json=_vol(status="creating")))
+    with pytest.raises(PlatinumTimeoutError):
+        creating.volumes.create("data", timeout=0.01)
+    # wait=False hands back the transitional resource without polling.
+    assert creating.volumes.create("data", wait=False)["status"] == "creating"
+
+
+def test_volume_delete_waits_out_a_detaching_mount_sync_and_async(monkeypatch):
+    monkeypatch.setattr(platinum.time, "sleep", lambda s: None)
+    monkeypatch.setattr(asyncio, "sleep", _no_async_sleep)
+
+    def server():
+        state = {"deletes": 0, "listed": 0}
+        detaching = {"volume_id": "vol_1", "sandbox_id": "sbx_1", "mount_path": "/mnt/data",
+                     "read_only": False, "sub_path": "", "status": "detaching"}
+
+        def handler(req):
+            if req.method == "DELETE":
+                state["deletes"] += 1
+                if state["deletes"] == 1:
+                    return httpx.Response(409, json={"error": "volume is mounted", "code": "in_use"})
+                return httpx.Response(204)
+            if req.url.path.endswith("/mounts"):
+                state["listed"] += 1
+                return httpx.Response(200, json={"mounts": [detaching] if state["listed"] < 3 else []})
+            return httpx.Response(404, json={"error": "volume not found", "code": "not_found"})
+        return state, handler
+
+    state, handler = server()
+    assert make_client(handler).volumes.delete("data") is None
+    assert state["deletes"] == 2
+
+    async def run_async():
+        async_state, async_handler = server()
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(async_handler)) as adn:
+            assert await adn.volumes.delete("data") is None
+        return async_state
+    assert asyncio.run(run_async())["deletes"] == 2
+
+    # A mount that is still attached is a real refusal, raised as before.
+    attached = make_client(lambda req: httpx.Response(409, json={"error": "volume is mounted", "code": "in_use"})
+                           if req.method == "DELETE" else httpx.Response(200, json={"mounts": [{"status": "attached"}]}))
+    with pytest.raises(ConflictError):
+        attached.volumes.delete("data")
+
+
+def test_get_or_create_is_one_request_with_if_exists_return():
     seen = []
-    polls = 0
-
     def handler(req):
-        nonlocal polls
-        body = json.loads(req.content) if req.content else None
-        seen.append((req.method, req.url.path, body, req.headers.get("idempotency-key")))
-        if req.url.path == "/v1/volume-operations/jop_1":
-            polls += 1
-            return httpx.Response(200, json={
-                "id": "jop_1", "operation_id": "jop_1", "kind": "usage",
-                "state": "succeeded" if polls > 1 else "running", "poll_after_ms": 0,
-            })
-        return httpx.Response(202, json={"id": "jop_1", "operation_id": "jop_1", "kind": "usage", "state": "dispatched"})
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(200, json=_vol())
+    assert make_client(handler).volumes.get_or_create("data", size_gib=4)["id"] == "vol_1"
+    assert seen == [("POST", "/v1/volumes", {"name": "data", "size_gib": 4, "if_exists": "return"})]
 
+
+def test_volume_refs_accept_names_and_reject_traversal_before_http():
+    calls = []
+    def handler(req):
+        calls.append(req.url.path)
+        return httpx.Response(200, json=_vol())
     dn = make_client(handler)
-    dn.volumes.create("project", type="shared", driver="juicefs", size_gb=20, inode_quota=1000,
-                      idempotency_key="create-recovery")
-    dn.volumes.reconcile_usage("vol_1", idempotency_key="usage-recovery")
-    dn.volumes.reconcile_usage("vol_1", idempotency_key="usage-recovery")
-    dn.volumes.restore_snapshot("vol_1", "vsnap_1", name="fork", idempotency_key="restore-recovery")
-    operation = dn.volumes.wait_operation("jop_1", timeout=1)
-
-    assert seen[0][2] == {"name": "project", "type": "shared", "driver": "juicefs", "size_gb": 20, "inode_quota": 1000}
-    assert [call[3] for call in seen[:4]] == ["create-recovery", "usage-recovery", "usage-recovery", "restore-recovery"]
-    assert operation["state"] == "succeeded"
-    assert seen[-1][1] == "/v1/volume-operations/jop_1"
-    assert seen[-1][3] is None
+    dn.volumes.get("my.data-v2_1")
+    for bad in ("..", ".", "a/b", "a%2f", ""):
+        with pytest.raises(ValidationError):
+            dn.volumes.get(bad)
+    assert calls == ["/v1/volumes/my.data-v2_1"]
 
 
-def test_juicefs_async_surface_sends_one_key_and_polls_operations():
+def test_older_id_only_routes_resolve_a_volume_name_first_sync_and_async():
+    calls = []
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path == "/v1/volumes/my.data":
+            return httpx.Response(200, json=_vol())
+        return httpx.Response(200, json={"path": "a", "size_bytes": 1})
+    make_client(handler).volumes.stat("my.data", "a")
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await adn.volumes.stat("my.data", "a")
+    run(scenario())
+    stat = f"/v1/volumes/{_vol()['id']}/files/stat"
+    assert calls == ["/v1/volumes/my.data", stat, "/v1/volumes/my.data", stat]
+
+
+def test_sandbox_volumes_use_the_mount_shape_sync_and_async():
+    seen = []
+    def handler(req):
+        seen.append((req.url.path, json.loads(req.content) if req.content else None))
+        return httpx.Response(200, json={"id": "sbx_1", "state": "running"})
+    mounts = [{"volume": "data", "mount_path": "/mnt/data", "read_only": True, "sub_path": "alice"},
+              {"volume": "vol_2", "mount_path": "/mnt/b"}]
+    dn = make_client(handler)
+    dn.sandboxes.create(template="pt-base", volumes=mounts)
+    Sandbox(dn, "sbx_1").fork(volumes="omit")
+    Sandbox(dn, "sbx_1").clone("snap_1", volumes="reattach")
+    Sandbox(dn, "sbx_1").fork()
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await adn.sandboxes.create(template="pt-base", volumes=mounts)
+            await AsyncSandbox(adn, "sbx_1").fork(volumes="omit")
+    run(scenario())
+
+    assert seen[0][1]["volumes"] == mounts and "volume_ids" not in seen[0][1]
+    assert seen[1] == ("/v1/sandboxes/sbx_1/fork", {"volumes": "omit"})
+    assert seen[2] == ("/v1/sandboxes/sbx_1/clone", {"snapshot_id": "snap_1", "volumes": "reattach"})
+    assert seen[3] == ("/v1/sandboxes/sbx_1/fork", {})
+    assert seen[4] == seen[0] and seen[5] == seen[1]
+    # The earlier spelling is refused, not silently dropped: a lost "mode": "ro"
+    # would be a read-write mount.
+    with pytest.raises(ValidationError, match="mode"):
+        dn.sandboxes.create(template="pt-base", volumes=[{"volume_id": "vol_1", "mount_path": "/m", "mode": "ro"}])
+    with pytest.raises(ValidationError):
+        Sandbox(dn, "sbx_1").fork(volumes="clone")  # type: ignore[arg-type]
+    assert len(seen) == 6
+
+
+@pytest.mark.parametrize("status,body,headers,cls", [
+    (413, {"error": "too many", "code": "quota_exceeded", "limit": 4, "requested": 5}, {}, platinum.QuotaExceededError),
+    (503, {"error": "retry shortly", "code": "unavailable"}, {"retry-after": "30"}, ServerError),
+    (412, {"error": "the file changed since its ETag was read", "code": "busy"}, {}, ConflictError),
+    (416, {"error": "requested range is not satisfiable", "code": "invalid_argument"}, {}, ValidationError),
+    (409, {"error": "volume is mounted", "code": "in_use"}, {}, ConflictError),
+])
+def test_volume_error_envelope_maps_to_sdk_errors(status, body, headers, cls):
+    dn = make_client(lambda req: httpx.Response(status, json=body, headers=headers))
+    with pytest.raises(cls) as info:
+        dn.volumes.read_file("data", "f")
+    assert info.value.code == body["code"] and info.value.status == status
+    if status == 413:
+        assert (info.value.limit, info.value.requested) == (4, 5)
+    if status == 503:
+        assert info.value.retry_after_seconds == 30
+
+
+def _uploads_server(fail_part=False):
+    seen = []
+    def handler(req):
+        seen.append((req.method, req.url.path, dict(req.url.params), req.headers.get("x-pt-sha256"), req.content))
+        p = req.url.path
+        if p == "/v1/volumes/data/uploads":
+            return httpx.Response(201, json={"id": "vbu_1", "state": "open", "force": json.loads(req.content)["force"], "expires_at": "t"})
+        if p.endswith("/entries"):
+            return httpx.Response(200, json={"written": 2, "directories": 0, "bytes": 5})
+        if p.endswith("/parts"):
+            if fail_part:
+                return httpx.Response(400, json={"error": "bad part", "code": "invalid_argument"})
+            import hashlib
+            return httpx.Response(200, json={"sha256": hashlib.sha256(req.content).hexdigest()})
+        if p.endswith("/close"):
+            return httpx.Response(200, json={"id": "vbu_1", "state": "closed", "force": True, "expires_at": None, "completed": ["big.bin"]})
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(418, json={"error": "unexpected", "code": "internal"})
+    return seen, handler
+
+
+def test_upload_files_batches_small_files_and_parts_large_ones(monkeypatch, tmp_path):
+    import io
+    import tarfile
+    monkeypatch.setattr(platinum, "_BATCH_ENTRY_MAX", 8)
+    monkeypatch.setattr(platinum, "_BATCH_PART_BYTES", 4)
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"0123456789")
+    files = {"a.txt": b"ab", "/dir/c.txt": b"cde", "big.bin": big}
+
+    seen, handler = _uploads_server()
+    done = make_client(handler).volumes.upload_files("data", files, force=True)
+    assert done["completed"] == ["big.bin"]
+    assert seen[0][:2] == ("POST", "/v1/volumes/data/uploads")
+    tar = tarfile.open(fileobj=io.BytesIO(seen[1][4]))
+    assert {m.name: tar.extractfile(m).read() for m in tar.getmembers()} == {"a.txt": b"ab", "dir/c.txt": b"cde"}
+    parts = sorted((q["n"], q["size"], body) for m, p, q, sha, body in seen if p.endswith("/parts"))
+    assert parts == [("0", "10", b"0123"), ("1", "10", b"4567"), ("2", "10", b"89")]
+    assert all(sha and len(sha) == 64 for m, p, q, sha, body in seen if p.endswith("/parts"))
+    assert seen[-1][1] == "/v1/volumes/data/uploads/vbu_1/close"
+
+    async_seen, async_handler = _uploads_server()
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(async_handler)) as adn:
+            return await adn.volumes.upload_files("data", files, force=True)
+    assert run(scenario()) == done
+    key = lambda row: (row[0], row[1], sorted(row[2].items()))
+    assert sorted(map(key, async_seen)) == sorted(map(key, seen))
+
+
+def test_upload_files_failure_aborts_and_names_the_session(monkeypatch):
+    monkeypatch.setattr(platinum, "_BATCH_ENTRY_MAX", 1)
+    seen, handler = _uploads_server(fail_part=True)
+    with pytest.raises(ValidationError) as info:
+        make_client(handler).volumes.upload_files("data", {"big.bin": b"xyz"})
+    assert info.value.upload_id == "vbu_1"
+    assert seen[-1][:2] == ("DELETE", "/v1/volumes/data/uploads/vbu_1")
+
+
+def test_older_volume_routes_still_send_recovery_keys_and_poll_operations():
     seen = []
     polls = 0
 
     def handler(req):
         nonlocal polls
         seen.append((req.method, req.url.path, req.headers.get("idempotency-key")))
-        if req.url.path == "/v1/volume-operations/jop_2":
+        if req.url.path == "/v1/volume-operations/jop_1":
             polls += 1
-            return httpx.Response(200, json={
-                "id": "jop_2", "operation_id": "jop_2", "kind": "checkpoint",
-                "state": "succeeded" if polls > 1 else "running", "poll_after_ms": 0,
-            })
-        return httpx.Response(202, json={"id": "jop_2", "operation_id": "jop_2", "kind": "checkpoint", "state": "dispatched"})
+            return httpx.Response(200, json={"id": "jop_1", "operation_id": "jop_1", "kind": "usage",
+                                             "state": "succeeded" if polls > 1 else "running", "poll_after_ms": 0})
+        return httpx.Response(202, json={"id": "jop_1", "operation_id": "jop_1", "kind": "usage", "state": "dispatched"})
 
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            await dn.volumes.create("project", type="shared", driver="juicefs", size_gb=20, inode_quota=1000,
-                                    idempotency_key="create-recovery")
-            await dn.volumes.create_snapshot("vol_1", idempotency_key="checkpoint-recovery")
-            await dn.volumes.create_snapshot("vol_1", idempotency_key="checkpoint-recovery")
-            return await dn.volumes.wait_operation("jop_2", timeout=1)
-
-    operation = run(scenario())
-    assert operation["state"] == "succeeded"
-    assert seen[0][2] == "create-recovery"
-    assert [call[2] for call in seen[1:3]] == ["checkpoint-recovery", "checkpoint-recovery"]
-    assert seen[-1][1] == "/v1/volume-operations/jop_2"
-    assert seen[-1][2] is None
-
-
-import re as _re
-
-_UUID = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-
-
-def _keyless_mutations(vols):
-    """Every volume lifecycle mutation, called without an idempotency key."""
-    return [
-        lambda: vols.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000),
-        lambda: vols.attach("vol_j", "sbx_1", "/mnt/j"),
-        lambda: vols.detach("vol_j", "sbx_1", "/mnt/j"),
-        lambda: vols.resize("vol_j", 8),
-        lambda: vols.create_snapshot("vol_j"),
-        lambda: vols.restore_snapshot("vol_j", "vsnap_1"),
-        lambda: vols.delete_snapshot("vol_j", "vsnap_1"),
-        lambda: vols.reconcile_usage("vol_j"),
-        lambda: vols.delete("vol_j"),
-    ]
-
-
-def test_keyless_mutations_send_a_minted_uuid_per_call_sync():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
     dn = make_client(handler)
-    for call in _keyless_mutations(dn.volumes):
-        call()
-    # No hidden retry: one request per call, each with its own key.
-    assert len(keys) == 9
-    assert all(k and _UUID.match(k) for k in keys)
-    assert len(set(keys)) == 9
+    dn.volumes.reconcile_usage("vol_1", idempotency_key="usage-recovery")
+    dn.volumes.restore_snapshot("vol_1", "vsnap_1", name="fork", idempotency_key="restore-recovery")
+    dn.volumes.restore_snapshot("vol_1", "vsnap_1")
+    assert dn.volumes.wait_operation("jop_1", timeout=1)["state"] == "succeeded"
 
-
-def test_keyless_mutations_send_a_minted_uuid_per_call_async():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
     async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            for call in _keyless_mutations(dn.volumes):
-                await call()
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await adn.volumes.reconcile_usage("vol_1", idempotency_key="usage-recovery")
     run(scenario())
-    assert len(keys) == 9
-    assert all(k and _UUID.match(k) for k in keys)
-    assert len(set(keys)) == 9
+    assert [s[2] for s in seen[:2]] == ["usage-recovery", "restore-recovery"]
+    assert seen[1][1] == "/v1/volumes/vol_1/snapshots/vsnap_1/restore"
+    assert _UUID.match(seen[2][2])  # minted when the caller passes none
+    assert seen[3][1] == "/v1/volume-operations/jop_1" and seen[3][2] is None
+    assert seen[-1][2] == "usage-recovery"
 
 
-def test_caller_key_is_sent_verbatim_sync_and_async():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
-    make_client(handler).volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
-                                        idempotency_key="order-42:create-volume")
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
-                                    idempotency_key="order-42:create-volume")
-    run(scenario())
-    assert keys == ["order-42:create-volume", "order-42:create-volume"]
-
-
-def test_failed_create_carries_the_minted_key_for_recovery_sync():
+def test_failed_older_route_carries_the_minted_key_for_recovery():
     keys = []
     def handler(req):
         keys.append(req.headers.get("idempotency-key"))
         if len(keys) == 1:
             return httpx.Response(503, json={"error": "upstream reset", "code": "unavailable"})
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
+        return httpx.Response(202, json={"id": "jop_1", "state": "dispatched"})
     dn = make_client(handler)
-    with pytest.raises(platinum.ServerError) as info:
-        dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
+    with pytest.raises(ServerError) as info:
+        dn.volumes.reconcile_usage("vol_1")
     assert _UUID.match(info.value.idempotency_key)
     assert len(keys) == 1  # the SDK did not retry on its own
-    dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
-                      idempotency_key=info.value.idempotency_key)
-    assert keys[1] == keys[0] == info.value.idempotency_key
-
-
-def test_failed_create_carries_the_minted_key_for_recovery_async():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        if len(keys) == 1:
-            raise httpx.ConnectError("socket hang up", request=req)
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            try:
-                await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
-            except platinum.PlatinumConnectionError as e:
-                await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
-                                        idempotency_key=e.idempotency_key)
-                return e
-    err = run(scenario())
-    assert _UUID.match(err.idempotency_key)
-    assert keys == [err.idempotency_key, err.idempotency_key]
+    dn.volumes.reconcile_usage("vol_1", idempotency_key=info.value.idempotency_key)
+    assert keys[1] == keys[0]
 
 
 def test_error_without_a_key_leaves_idempotency_key_unset():
@@ -516,66 +691,6 @@ def test_barrier_without_a_key_mints_and_returns_it_async():
     assert _UUID.match(err.idempotency_key)
     assert keys == [err.idempotency_key, err.idempotency_key]
     assert got["idempotency_key"] == err.idempotency_key
-
-
-_VOL = {"id": "vol_j", "name": "data", "type": "shared", "driver": "juicefs", "size_gb": 4,
-        "inode_quota": 1000, "state": "available"}
-
-
-def _get_or_create_handler(mode, seen):
-    lookups = 0
-    def handler(req):
-        nonlocal lookups
-        seen.append(f"{req.method} {req.url.path}")
-        if req.url.path == "/v1/volumes/by-name":
-            lookups += 1
-            if mode == "exists" or (mode == "race" and lookups > 1):
-                return httpx.Response(200, json=_VOL)
-            return httpx.Response(404, json={"error": "volume not found"})
-        if req.method == "POST":
-            if mode == "race":
-                return httpx.Response(409, json={"error": "a volume with this name already exists", "code": "duplicate_name"})
-            return httpx.Response(202, json={**_VOL, "state": "pending", "operation_id": "op_c"})
-        if req.url.path == "/v1/volume-operations/op_c":
-            state = "failed" if mode == "fail" else "succeeded"
-            return httpx.Response(200, json={"id": "op_c", "operation_id": "op_c", "kind": "create",
-                                             "state": state, "volume_id": "vol_j", "error": "format failed",
-                                             "poll_after_ms": None})
-        return httpx.Response(200, json=_VOL)
-    return handler
-
-
-_SPEC = dict(type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
-
-
-@pytest.mark.parametrize("mode,expected", [
-    ("exists", ["GET /v1/volumes/by-name"]),
-    ("absent", ["GET /v1/volumes/by-name", "POST /v1/volumes", "GET /v1/volume-operations/op_c", "GET /v1/volumes/vol_j"]),
-    ("race", ["GET /v1/volumes/by-name", "POST /v1/volumes", "GET /v1/volumes/by-name"]),
-])
-def test_get_or_create_sync_and_async(mode, expected):
-    seen = []
-    got = make_client(_get_or_create_handler(mode, seen)).volumes.get_or_create("data", **_SPEC)
-    assert got["id"] == "vol_j" and seen == expected
-
-    seen_async = []
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t",
-                                 transport=httpx.MockTransport(_get_or_create_handler(mode, seen_async))) as dn:
-            return await dn.volumes.get_or_create("data", **_SPEC)
-    assert run(scenario())["id"] == "vol_j" and seen_async == expected
-
-
-def test_get_or_create_raises_on_a_failed_create_operation():
-    with pytest.raises(PlatinumError) as info:
-        make_client(_get_or_create_handler("fail", [])).volumes.get_or_create("data", **_SPEC)
-    assert info.value.code == "volume_create_failed"
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t",
-                                 transport=httpx.MockTransport(_get_or_create_handler("fail", []))) as dn:
-            await dn.volumes.get_or_create("data", **_SPEC)
-    with pytest.raises(PlatinumError, match="format failed"):
-        run(scenario())
 
 
 def test_juicefs_wait_surfaces_manual_recovery_without_claiming_terminal_completion():

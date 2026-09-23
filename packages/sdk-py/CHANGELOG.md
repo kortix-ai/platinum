@@ -1,5 +1,25 @@
 # platinum-sdk changelog
 
+## Unreleased
+
+### Changed (breaking)
+- **Volumes use the `/v1/volumes` API.** A volume is addressed by id or name everywhere.
+  `create(name, size_gib=, from_snapshot=, if_exists=)`, `get_or_create` (one request),
+  `list(name=)` returns a list, `update(name=, size_gib=)` (with `rename` / `resize`),
+  `delete`, `mount` / `unmount` / `mounts` (`attach` / `detach` / `attachments` are the
+  same calls), `list_files(path, recursive=)`, `read_file` (range, `if_match`),
+  `delete_file` / `remove`, `copy(src_paths, dst)`, `create_snapshot(name=)`,
+  `list_snapshots`, `delete_snapshot`. Lifecycle calls wait until the server has
+  finished unless `wait=False`; they no longer take `idempotency_key`.
+- **Batch uploads**: `volumes.upload_files(volume, {path: bytes | local path})`, and the
+  session calls under `volumes.uploads` (`open`, `entries`, `part`, `get`, `complete`,
+  `abort`).
+- **Sandbox volumes**: `sandboxes.create(volumes=[{"volume", "mount_path", "read_only",
+  "sub_path"}])`; `volume_ids` is gone. `fork` / `clone` take `volumes="reattach" | "omit"`
+  (was `volume_policy`).
+- **Errors**: 413 raises `QuotaExceededError` (`limit`, `requested`); every error has
+  `retry_after_seconds` (set on 429 and 503 `unavailable`); a 412 or 416 maps by its code.
+
 ## 0.4.0
 
 ### Added

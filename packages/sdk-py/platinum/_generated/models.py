@@ -128,16 +128,6 @@ class Type(Enum):
     ephemeral = 'ephemeral'
 
 
-class SandboxCreated(BaseModel):
-    id: str
-    name: str | None = None
-    state: str
-    host_id: str | None = None
-    via: str | None = None
-    warm: bool | None = None
-    exposed: list[ExposedPort] | None = None
-
-
 class ExecResponse(BaseModel):
     result: ExecResult
     error: str | None = None
@@ -616,6 +606,7 @@ class Juicefs(BaseModel):
     )
     enabled: bool
     available: bool
+    snapshots_available: bool | None = Field(None, description='Whether a volume snapshot (and a volume created from one) can be taken now.')
 
 
 class VolumeAvailability(BaseModel):
@@ -1245,11 +1236,16 @@ class VolumeError(BaseModel):
     requested: int | None = Field(None, description='quota_exceeded: what the request would have needed.')
     path: str | None = Field(None, description='already_exists on an upload: the path that exists.')
     incomplete: list[str] | None = Field(None, description='invalid_argument on close: files still missing parts.')
+    retryable: bool | None = Field(None, description='unavailable: false when the feature is not enabled on this deployment or organization, so no retry will succeed (no Retry-After is sent).')
 
 
 class Status1(Enum):
+    """
+    creating, resizing and deleting are transitional. While resizing, size_gib is still the previous size.
+    """
     creating = 'creating'
     ready = 'ready'
+    resizing = 'resizing'
     deleting = 'deleting'
     failed = 'failed'
 
@@ -1260,10 +1256,11 @@ class VolumeInfo(BaseModel):
     )
     id: str
     name: str
-    status: Status1
+    status: Status1 = Field(..., description='creating, resizing and deleting are transitional. While resizing, size_gib is still the previous size.')
     size_gib: conint(ge=1)
     used_bytes: int | None = Field(..., description='Bytes stored, null until the volume has been measured.')
     created_at: str
+    mountable: bool | None = Field(None, description='false for an older Local or object-storage volume: it can still be read and deleted, but not mounted.')
 
 
 class Status2(Enum):
@@ -1356,6 +1353,17 @@ class SandboxState(BaseModel):
     startedAt: str | None = None
     stoppedAt: str | None = None
     deletedAt: str | None = None
+
+
+class SandboxCreated(BaseModel):
+    id: str
+    name: str | None = None
+    state: str
+    host_id: str | None = None
+    via: str | None = None
+    warm: bool | None = None
+    exposed: list[ExposedPort] | None = None
+    volume_attachments: list[SandboxVolumeAttachment] | None = Field(None, description='Present only when the request waited for running and a requested volume mount failed while it waited. Each entry has state `failed`; the sandbox is running without that mount.')
 
 
 class VolumeAttachment(BaseModel):

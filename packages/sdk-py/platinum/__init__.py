@@ -42,7 +42,7 @@ __all__ = [
     "Process", "ProcessLogs", "ProcessEvent",
     # errors
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
-    "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
+    "NotFoundError", "ConflictError", "QuotaExceededError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
     "AtomicReplaceUnsupportedError",
     "ALL_TRAFFIC",
@@ -60,8 +60,7 @@ _SHARE_TIMEOUT = 5 * 60.0
 _Bytes = Union[bytes, bytearray, str]
 
 
-#: 2**30 bytes. The wire field is ``size_gb`` and the ``gb`` is a frozen legacy
-#: spelling: it has always meant gibibytes, never 10**9 bytes.
+#: 2**30 bytes: a volume's ``size_gib`` always means gibibytes, never 10**9 bytes.
 VOLUME_GIB_BYTES = 1024 ** 3
 
 #: The longest an ``exec`` / ``sh`` / ``run_code`` call can actually run.
@@ -91,33 +90,17 @@ def volume_gib_to_bytes(gib: int) -> int:
 
 
 def volume_size_gib(volume: dict[str, Any]) -> Optional[int]:
-    """Declared capacity in GiB (2**30 bytes), under a name that says the unit.
+    """Declared capacity in GiB (2**30 bytes).
 
-    Prefers ``capacity.gib`` and falls back to the frozen ``size_gb`` field,
-    which means the same thing and is what an older control plane sends.
+    Reads ``size_gib`` (the volumes API), falling back to the ``capacity.gib``
+    and ``size_gb`` fields older responses carried.
     """
     capacity = volume.get("capacity")
-    if isinstance(capacity, dict) and isinstance(capacity.get("gib"), int):
-        return cast(int, capacity["gib"])
-    size = volume.get("size_gb")
-    return size if isinstance(size, int) else None
-
-
-def _volume_create_size_gib(size_gb: Optional[int], size_gib: Optional[int]) -> Optional[int]:
-    """``size_gib`` and ``size_gb`` name the same number (GiB, 2**30 bytes).
-
-    Refuse rather than pick a winner when both arrive with different values: a
-    silent choice there is a volume of the wrong size.
-    """
-    if size_gib is None:
-        return size_gb
-    if size_gb is not None and size_gb != size_gib:
-        raise PlatinumError(
-            0, None,
-            "volume create received both size_gib and size_gb with different values; "
-            "they are the same field (GiB, 2**30 bytes)",
-            "invalid_volume_size")
-    return size_gib
+    for value in (volume.get("size_gib"), capacity.get("gib") if isinstance(capacity, dict) else None,
+                  volume.get("size_gb")):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
 
 
 #: Above this, ``upload`` of bytes or a real file uses a multipart upload.
@@ -245,6 +228,241 @@ def _attach_idempotency_key(error: "PlatinumError", headers: Optional[Dict[str, 
         error.idempotency_key = key
 
 
+_VOLUME_REF = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+
+def _volume_ref(value: str) -> str:
+    """A volume id (``vol_...``) or name, checked before it becomes one URL segment."""
+    ref = str(value or "")
+    if _VOLUME_REF.fullmatch(ref) is None or set(ref) == {"."}:
+        raise ValidationError(
+            0, {"field": "volume"},
+            "volume must be a volume id or a name of letters, numbers, '.', '_' or '-'",
+            "invalid_resource_id")
+    return ref
+
+
+def _volume_mount_pending(sandbox: Any) -> bool:
+    """Whether a sandbox answer still has a volume mount attaching."""
+    attachments = sandbox.get("volume_attachments") if isinstance(sandbox, dict) else None
+    return any(isinstance(a, dict) and a.get("state") == "pending" for a in (attachments or []))
+
+
+def _volume_path(volume: str, suffix: str = "") -> str:
+    return f"/v1/volumes/{_volume_ref(volume)}{suffix}"
+
+
+def _volume_id(client: Any, volume: str) -> str:
+    """The volume id for the older routes, which address a volume by id only.
+    A name is resolved with one lookup."""
+    ref = _volume_ref(volume)
+    return ref if ref.startswith("vol_") else _volume_ref(client.volumes.get(ref)["id"])
+
+
+async def _avolume_id(client: Any, volume: str) -> str:
+    """:func:`_volume_id` for the async client."""
+    ref = _volume_ref(volume)
+    return ref if ref.startswith("vol_") else _volume_ref((await client.volumes.get(ref))["id"])
+
+
+_VOLUME_MOUNT_KEYS = ("volume", "mount_path", "read_only", "sub_path")
+
+
+def _volume_mount_spec(entry: Any) -> dict[str, Any]:
+    """One ``sandboxes.create(volumes=[...])`` entry in its wire shape:
+    ``{"volume": <id or name>, "mount_path": "/mnt/x", "read_only"?: bool,
+    "sub_path"?: str}``. Any other key is refused rather than dropped, so a
+    typo cannot turn a read-only mount into a read-write one."""
+    if not isinstance(entry, dict):
+        raise ValidationError(0, {"field": "volumes"},
+                              "each volumes entry is a dict {volume, mount_path, read_only?, sub_path?}",
+                              "invalid_volume_mount")
+    unknown = sorted(k for k in entry if k not in _VOLUME_MOUNT_KEYS)
+    if unknown:
+        raise ValidationError(0, {"field": "volumes", "unknown": unknown},
+                              f"unknown volumes entry field(s) {unknown}; use volume, mount_path, read_only, sub_path",
+                              "invalid_volume_mount")
+    volume, mount_path = entry.get("volume"), entry.get("mount_path")
+    if not isinstance(volume, str) or not volume or not isinstance(mount_path, str) or not mount_path:
+        raise ValidationError(0, {"field": "volumes"},
+                              "a volumes entry needs volume (an id or name) and mount_path",
+                              "invalid_volume_mount")
+    out: Dict[str, Any] = {"volume": volume, "mount_path": mount_path}
+    read_only = entry.get("read_only")
+    if read_only is not None:
+        if not isinstance(read_only, bool):
+            raise ValidationError(0, {"field": "volumes"}, "read_only must be a bool", "invalid_volume_mount")
+        out["read_only"] = read_only
+    if entry.get("sub_path") is not None:
+        out["sub_path"] = entry["sub_path"]
+    return out
+
+
+def _volume_reattach(volumes: Optional[str]) -> Optional[str]:
+    """Clone/fork ``volumes``: ``"reattach"`` (the server default) or ``"omit"``."""
+    if volumes is not None and volumes not in ("reattach", "omit"):
+        raise ValidationError(0, {"field": "volumes"}, 'volumes must be "reattach" or "omit"', "invalid_volume_policy")
+    return volumes
+
+
+def _dict_or_none(body: Any) -> Optional[dict[str, Any]]:
+    """A 204 answer parses to ``""``; a 202 carries the resource."""
+    return body if isinstance(body, dict) else None
+
+
+def _norm_mount_path(path: str) -> str:
+    return path.rstrip("/") or "/"
+
+
+def _only_detaching(mounts: List[dict[str, Any]]) -> bool:
+    """True while a volume is held only by mounts already being released."""
+    return bool(mounts) and all(m.get("status") == "detaching" for m in mounts)
+
+
+def _find_mount(mounts: List[dict[str, Any]], sandbox_id: str, mount_path: Optional[str]) -> List[dict[str, Any]]:
+    want = None if mount_path is None else _norm_mount_path(mount_path)
+    return [m for m in mounts if m.get("sandbox_id") == sandbox_id and (want is None or m.get("mount_path") == want)]
+
+
+def _volume_failed(what: str, resource: Any) -> PlatinumError:
+    return PlatinumError(0, resource, f"{what} failed; delete it and try again", "volume_operation_failed")
+
+
+def _volume_settled(volume: dict[str, Any]) -> bool:
+    """True once a volume is ready; raises if it failed."""
+    if volume.get("status") == "failed":
+        raise _volume_failed(f"volume {volume.get('name') or volume.get('id')}", volume)
+    return volume.get("status") == "ready"
+
+
+def _mount_settled(found: List[dict[str, Any]], volume: str, sandbox_id: str) -> bool:
+    """True once the mount is attached; raises if it failed or vanished."""
+    if not found:
+        raise PlatinumError(0, None, f"volume {volume} is no longer being mounted in {sandbox_id}", "volume_operation_failed")
+    if found[0].get("status") == "failed":
+        raise _volume_failed(f"mounting volume {volume} in {sandbox_id}", found[0])
+    return found[0].get("status") == "attached"
+
+
+def _snapshot_settled(found: Optional[dict[str, Any]], volume: str, snapshot_id: str) -> bool:
+    """True once a snapshot is ready; raises if it failed or vanished."""
+    if found is None:
+        raise PlatinumError(0, None, f"snapshot {snapshot_id} of volume {volume} is gone", "volume_operation_failed")
+    if found.get("status") == "failed":
+        raise _volume_failed(f"snapshot {snapshot_id} of volume {volume}", found)
+    return found.get("status") == "ready"
+
+
+def _snapshot_deleted(found: Optional[dict[str, Any]], volume: str, snapshot_id: str) -> bool:
+    """True once a snapshot is gone; raises if its delete failed."""
+    if found is not None and found.get("status") == "failed":
+        raise PlatinumError(0, found, f"snapshot {snapshot_id} of volume {volume} could not be deleted; retry",
+                            "volume_snapshot_delete_failed")
+    return found is None
+
+
+def _check_resized(volume: dict[str, Any], size_gib: Optional[int], wait: bool) -> dict[str, Any]:
+    """A resize that settled at another size was refused by the host."""
+    if size_gib is None or not wait or volume.get("status") != "ready" or volume.get("size_gib") == size_gib:
+        return volume
+    raise PlatinumError(0, volume, f"volume {volume.get('name') or volume.get('id')} could not be resized to "
+                        f"{size_gib} GiB; it is still {volume.get('size_gib')} GiB", "volume_resize_failed")
+
+
+def _volume_wait_timeout(what: str, timeout: float, last: Any) -> PlatinumTimeoutError:
+    return PlatinumTimeoutError(last, f"{what} did not finish within {timeout}s; it is still in progress on the server")
+
+
+#: The volumes API takes a large file in parts of exactly this size (the last
+#: one shorter) and small files, up to ``_BATCH_ENTRY_MAX``, in tar batches.
+_BATCH_PART_BYTES = 32 * 1024 * 1024
+_BATCH_ENTRY_MAX = 64 * 1024 * 1024
+#: Bytes of tar (data, headers and padding) per batch; well under the
+#: server's request cap.
+_BATCH_TAR_BYTES = 64 * 1024 * 1024
+
+
+def _tar_entry_bytes(f: "_BatchFile") -> int:
+    """Bytes one file adds to a :func:`_tar_batch` archive: its header, a pax
+    record for a long name, and its data padded to 512."""
+    def block(n: int) -> int:
+        return -(-n // 512) * 512
+    name = len(f.path.encode("utf-8"))
+    pax = 512 + block(name + 32) if name > 100 else 0
+    return pax + 512 + block(f.size)
+
+
+class _BatchFile:
+    """One file of a ``upload_files`` call: bytes, or a local path read by offset."""
+
+    def __init__(self, path: str, source: Any):
+        self.path = path.lstrip("/")
+        if not self.path:
+            raise ValueError("upload_files: a volume path must name a file, not the volume root")
+        self._bytes: Optional[bytes] = None
+        self._file: Optional[str] = None
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            self._bytes = bytes(source)
+            self.size = len(self._bytes)
+        elif isinstance(source, (str, os.PathLike)):
+            self._file = os.fspath(source)
+            self.size = os.stat(self._file).st_size
+        else:
+            raise ValueError(f"upload_files: {path} must be bytes or a local file path")
+
+    def read(self, offset: int = 0, length: Optional[int] = None) -> bytes:
+        n = self.size - offset if length is None else length
+        if self._bytes is not None:
+            return self._bytes[offset:offset + n]
+        with open(cast(str, self._file), "rb") as f:
+            f.seek(offset)
+            data = f.read(n)
+        if len(data) != n:
+            raise PlatinumError(0, None, f"{self._file} changed size while it was being uploaded", "upload_source_changed")
+        return data
+
+
+def _batch_plan(files: Any) -> Tuple[List[List[_BatchFile]], List[_BatchFile]]:
+    """Split ``upload_files`` input into tar batches of small files and a list
+    of large files that go as parts."""
+    items = files.items() if hasattr(files, "items") else files
+    small: List[List[_BatchFile]] = [[]]
+    large: List[_BatchFile] = []
+    batch_bytes = 0
+    for path, source in items:
+        f = _BatchFile(path, source)
+        if f.size > _BATCH_ENTRY_MAX:
+            large.append(f)
+            continue
+        size = _tar_entry_bytes(f)
+        if small[-1] and batch_bytes + size > _BATCH_TAR_BYTES:
+            small.append([])
+            batch_bytes = 0
+        small[-1].append(f)
+        batch_bytes += size
+    return [b for b in small if b], large
+
+
+def _tar_batch(batch: List[_BatchFile]) -> bytes:
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for f in batch:
+            info = tarfile.TarInfo(f.path)
+            info.size = f.size
+            info.mode = 0o644
+            info.mtime = int(time.time())
+            tar.addfile(info, io.BytesIO(f.read()))
+    return buf.getvalue()
+
+
+def _batch_parts(f: _BatchFile) -> List[Tuple[int, int, int]]:
+    """(n, offset, length) of every part of a large file."""
+    count = -(-f.size // _BATCH_PART_BYTES)
+    return [(n, n * _BATCH_PART_BYTES, min(_BATCH_PART_BYTES, f.size - n * _BATCH_PART_BYTES)) for n in range(count)]
+
+
 class PlatinumError(Exception):
     """Base class for everything the SDK raises.
 
@@ -269,6 +487,9 @@ class PlatinumError(Exception):
         #: expires: calling ``upload_multipart`` again (``resume="auto"``, the
         #: default, or ``resume=err.upload_id``) sends only the missing parts.
         self.upload_id: Optional[str] = None
+        #: Seconds the server asked the caller to wait (``Retry-After``), on a
+        #: 429 and on a 503 ``unavailable``. The SDK never waits on its own.
+        self.retry_after_seconds: Optional[int] = None
 
 
 class ValidationError(PlatinumError):
@@ -303,9 +524,21 @@ class RateLimitError(PlatinumError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class QuotaExceededError(PlatinumError):
+    """413 ``quota_exceeded``: a volume, mount, writer or snapshot limit.
+    ``limit`` is the limit that applies and ``requested`` what the request
+    would have needed, when the server said."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = None):
+        super().__init__(status, body, message, code)
+        detail = body if isinstance(body, dict) else {}
+        self.limit: Optional[int] = detail.get("limit") if isinstance(detail.get("limit"), int) else None
+        self.requested: Optional[int] = detail.get("requested") if isinstance(detail.get("requested"), int) else None
+
+
 class ServerError(PlatinumError):
     """5xx — the API or data plane failed; the request may or may not have
-    taken effect."""
+    taken effect. A 503 ``unavailable`` sets ``retry_after_seconds``."""
 
 
 class PlatinumTimeoutError(PlatinumError):
@@ -361,10 +594,34 @@ class PlatinumConnectionError(PlatinumError):
         super().__init__(0, body, message, "connection_error")
 
 
+#: The volumes API answers every failure with one of these codes. A status
+#: that is not in the table below (412 or 416 from a ranged or conditional
+#: read) is classified by its code instead.
+_VOLUME_CODE_ERRORS: Dict[str, type] = {
+    "unauthenticated": AuthenticationError,
+    "forbidden": ForbiddenError,
+    "not_found": NotFoundError,
+    "invalid_argument": ValidationError,
+    "already_exists": ConflictError,
+    "in_use": ConflictError,
+    "busy": ConflictError,
+    "quota_exceeded": QuotaExceededError,
+    "unavailable": ServerError,
+    "internal": ServerError,
+}
+
+
 def _error_from_response(method: str, path: str, status: int, body: Any,
                          retry_after_seconds: Optional[int] = None) -> PlatinumError:
     """Build the right subclass for an HTTP status, folding the API's ``code``
     and human message into str(err) so a bare log line is actionable."""
+    err = _classify_error(method, path, status, body, retry_after_seconds)
+    err.retry_after_seconds = retry_after_seconds
+    return err
+
+
+def _classify_error(method: str, path: str, status: int, body: Any,
+                    retry_after_seconds: Optional[int]) -> PlatinumError:
     code = body.get("code") if isinstance(body, dict) else None
     detail = None
     if isinstance(body, dict):
@@ -386,11 +643,39 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
         return NotFoundError(status, body, message, code)
     if status == 409:
         return ConflictError(status, body, message, code)
+    if status == 413:
+        return QuotaExceededError(status, body, message, code)
     if status == 429:
         return RateLimitError(status, body, message, code, retry_after_seconds)
     if status >= 500:
         return ServerError(status, body, message, code)
+    by_code = _VOLUME_CODE_ERRORS.get(code) if isinstance(code, str) else None
+    if by_code is not None:
+        return cast(PlatinumError, by_code(status, body, message, code))
     return PlatinumError(status, body, message, code)
+
+
+def _response_error(method: str, path: str, response: httpx.Response) -> PlatinumError:
+    """The typed error for a response already read into memory."""
+    try:
+        body: Any = response.json()
+    except Exception:
+        body = response.text
+    ra = response.headers.get("retry-after")
+    return _error_from_response(method, path, response.status_code, body, int(ra) if ra and ra.isdigit() else None)
+
+
+def _range_headers(offset: Optional[int], length: Optional[int], if_match: Optional[str]) -> Dict[str, str]:
+    """``Range`` and ``If-Match`` for a volume file read."""
+    headers: Dict[str, str] = {}
+    if offset is not None or length is not None:
+        start = offset or 0
+        if start < 0 or (length is not None and length < 1):
+            raise ValueError("offset must be >= 0 and length >= 1")
+        headers["range"] = f"bytes={start}-" if length is None else f"bytes={start}-{start + length - 1}"
+    if if_match:
+        headers["if-match"] = if_match
+    return headers
 
 
 def _atomic_route_missing(route: str, cause: PlatinumError) -> AtomicReplaceUnsupportedError:
@@ -565,7 +850,6 @@ class _Sandboxes:
                gpus: Optional[int] = None,
                env: Optional[dict[str, Any]] = None,
                env_vars: Optional[dict[str, Any]] = None,
-               volume_ids: Optional[List[str]] = None,
                volumes: Optional[List[dict[str, Any]]] = None,
                ssh_keys: Optional[List[str]] = None,
                language: Optional[str] = None,
@@ -610,6 +894,10 @@ class _Sandboxes:
         cannot spend what it was created with is the failure this exists to
         kill. Nothing lands in the guest: no env var, no file, no placeholder.
         Read back what is attached with ``sbx.secrets.list()``.
+
+        ``volumes``: volumes mounted before the sandbox boots, each
+        ``{"volume": <id or name>, "mount_path": "/mnt/data", "read_only":
+        False, "sub_path": "some/dir"}`` (the last two optional).
         """
         body: Dict[str, Any] = {}
         if template is not None:
@@ -619,7 +907,7 @@ class _Sandboxes:
         for k, v in (
             ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
-            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
+            ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
@@ -643,6 +931,8 @@ class _Sandboxes:
         # loop is exactly the silent-drop this whitelist exists to prevent.
         if secrets is not None:
             body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
+        if volumes is not None:
+            body["volumes"] = [_volume_mount_spec(e) for e in volumes]
 
         query = None
         rpc_timeout = None
@@ -784,170 +1074,284 @@ class _Webhooks:
             "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
 
 
-def _created_volume_id(name: str, created: dict[str, Any], operation: dict[str, Any]) -> str:
-    """The volume a finished create operation produced, or raise if it failed."""
-    if operation.get("state") != "succeeded":
-        detail = f": {operation['error']}" if operation.get("error") else ""
-        raise PlatinumError(0, operation,
-                            f"volume {name}: create operation {operation.get('id')} ended {operation.get('state')}{detail}",
-                            "volume_create_failed")
-    return cast(str, operation.get("volume_id") or created["id"])
+class _VolumeUploads:
+    """Batch upload sessions (``POST /v1/volumes/{id}/uploads``).
+
+    One session is one writer however many files it carries. Small files (up
+    to 64 MiB each) go as tar batches with :meth:`entries`; a large file goes
+    as 32 MiB parts with :meth:`part`, in any order and in parallel, and is
+    placed by :meth:`complete` (the API's close). Nothing is replaced unless
+    the session was opened with ``force=True``.
+    :meth:`Platinum.volumes.upload_files` does all of this for you.
+    """
+
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def _path(self, volume: str, upload_id: Optional[str] = None, suffix: str = "") -> str:
+        base = _volume_path(volume, "/uploads")
+        return base if upload_id is None else f"{base}/{_resource_id_segment(upload_id, 'upload id')}{suffix}"
+
+    def open(self, volume: str, *, force: bool = False) -> dict[str, Any]:
+        """Open a session: ``{id, state, force, expires_at}``."""
+        return cast("dict[str, Any]", self._c.request("POST", self._path(volume), json={"force": force}))
+
+    def entries(self, volume: str, upload_id: str, tar: Any, *, content_length: Optional[int] = None,
+                timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        """Send one tar of regular files and directories: ``{written, directories, bytes}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "PUT", self._path(volume, upload_id, "/entries"), content=tar,
+            headers=_shared_volume_upload_headers(tar, "application/x-tar", content_length), timeout=timeout))
+
+    def part(self, volume: str, upload_id: str, path: str, n: int, size: int, data: bytes, *,
+             sha256: Optional[str] = None, timeout: float = 600.0) -> dict[str, Any]:
+        """Send part ``n`` (from 0) of the ``size``-byte file at ``path``: ``{sha256}``.
+        Every part is exactly 32 MiB except the last. Re-sending a received part is a no-op."""
+        headers = {"content-type": "application/octet-stream", "content-length": str(len(data))}
+        if sha256:
+            headers["x-pt-sha256"] = sha256
+        return cast("dict[str, Any]", self._c.request(
+            "PUT", self._path(volume, upload_id, "/parts"), query={"path": path, "n": int(n), "size": int(size)},
+            content=data, headers=headers, timeout=timeout))
+
+    def get(self, volume: str, upload_id: str) -> dict[str, Any]:
+        """The session and, per large file, which parts arrived (for a resume)."""
+        return cast("dict[str, Any]", self._c.request("GET", self._path(volume, upload_id)))
+
+    def complete(self, volume: str, upload_id: str, *, timeout: float = 1800.0) -> dict[str, Any]:
+        """Place every fully received large file and release the writer.
+        The answer lists the placed paths in ``completed``."""
+        return cast("dict[str, Any]", self._c.request("POST", self._path(volume, upload_id, "/close"), json={}, timeout=timeout))
+
+    def abort(self, volume: str, upload_id: str) -> None:
+        """Abort the session and remove what it staged. Files already placed stay."""
+        self._c.request("DELETE", self._path(volume, upload_id))
 
 
 class _Volumes:
-    """Named Local and Shared Volumes.
+    """Named, persistent volumes you can mount into sandboxes.
 
-    Local Volumes are host-pinned virtio-blk disks. Shared Volumes are
-    object-storage-backed, may attach to multiple sandboxes, and are not
-    database/POSIX-transaction storage. Shared operations need the server's
-    per-org rollout flag in addition to the main volumes flag.
-
-    Every lifecycle mutation carries an Idempotency-Key. The SDK mints one per
-    call when you pass none, and reuses it for that call (the SDK itself never
-    retries). If the call fails, the key it sent is on the error as
-    ``err.idempotency_key``; resend it to recover the same operation. Pass your
-    own ``idempotency_key`` when a retry must stay safe across a process
-    restart or from your own application-level retry loop.
+    A volume is addressed by its id (``vol_...``) or its name everywhere below.
+    Lifecycle calls (create, resize, delete, mount, unmount, snapshots) finish
+    on the server within a short inline wait, or answer with the resource in a
+    transitional status. With ``wait=True`` (the default) the SDK then polls
+    until the resource settles, up to ``timeout`` seconds; with ``wait=False``
+    you get the transitional resource back and poll it yourself. The SDK never
+    resubmits a mutation.
     """
 
     def __init__(self, client: "Platinum"):
         self._c = client
         self.git = _GitWorkspaces(client)
+        self.uploads = _VolumeUploads(client)
 
-    def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
-               size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
-               mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
-               host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Create a named Local or Shared Volume.
+    def _poll(self, what: str, fetch: Any, done: Any, timeout: float) -> Any:
+        deadline = time.monotonic() + timeout
+        delay = 0.25
+        while True:
+            last = fetch()
+            if done(last):
+                return last
+            if time.monotonic() + delay > deadline:
+                raise _volume_wait_timeout(what, timeout, last)
+            time.sleep(delay)
+            delay = min(delay * 2, 2.0)
 
-        ``size_gib`` and ``size_gb`` are the same field: capacity in GiB
-        (2**30 bytes). ``size_gib`` is the spelling to reach for in new code;
-        the wire name keeps its frozen ``gb``.
+    def _wait_ready(self, volume: dict[str, Any], wait: bool, timeout: float) -> dict[str, Any]:
+        if not wait or _volume_settled(volume):
+            return volume
+        return cast("dict[str, Any]", self._poll(f"volume {volume.get('name')}", lambda: self.get(volume["id"]),
+                                                 _volume_settled, timeout))
 
-        ``mount_path``/host selection apply to Local Volumes. Attach Shared
-        Volumes with :meth:`attach` or pass explicit ``volumes`` descriptors
-        to ``sandboxes.create``.
+    # ── lifecycle ──
+    def create(self, name: str, *, size_gib: Optional[int] = None, from_snapshot: Optional[str] = None,
+               if_exists: Literal["error", "return"] = "error", wait: bool = True,
+               timeout: float = 300.0) -> dict[str, Any]:
+        """Create a volume: ``{id, name, status, size_gib, used_bytes, created_at}``.
+
+        ``size_gib`` is the capacity in GiB (2**30 bytes); the organization
+        default applies when omitted. ``from_snapshot`` (a ``vsnap_...`` id)
+        creates the volume with that snapshot's contents. ``if_exists="return"``
+        answers with the existing volume of that name instead of a
+        ``ConflictError``. With ``wait`` the call returns once the volume is
+        ``ready``.
         """
-        return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
-                               json=_compact({"name": name, "type": type, "driver": driver,
-                                              "size_gb": _volume_create_size_gib(size_gb, size_gib),
-                                              "inode_quota": inode_quota, "mount_path": mount_path,
-                                              "sandbox_id": sandbox_id, "host_id": host_id}),
-                               headers=_volume_idempotency_headers(idempotency_key)))
+        created = cast("dict[str, Any]", self._c.request("POST", "/v1/volumes", json=_compact({
+            "name": name, "size_gib": size_gib, "from_snapshot": from_snapshot, "if_exists": if_exists})))
+        return self._wait_ready(created, wait, timeout)
 
-    def get_or_create(self, name: str, *, type: str = "local", driver: Optional[str] = None,
-                      size_gb: Optional[int] = None, size_gib: Optional[int] = None,
-                      inode_quota: Optional[int] = None, mount_path: Optional[str] = None,
-                      sandbox_id: Optional[str] = None, host_id: Optional[str] = None,
-                      idempotency_key: Optional[str] = None, timeout: float = 60.0) -> dict[str, Any]:
-        """Return the volume named ``name``, creating it if none exists.
-
-        Names are unique per organization, so the name is the identity: a
-        concurrent creator that wins the race (409 ``duplicate_name``) resolves
-        to its volume rather than an error. A JuiceFS create is waited on until
-        its durable operation finishes (``timeout`` seconds); a failed one
-        raises. An existing volume is returned as it is, whatever its state.
-        """
-        try:
-            return self.get_by_name(name)
-        except NotFoundError:
-            pass
-        try:
-            created = self.create(name, type=type, driver=driver, size_gb=size_gb, size_gib=size_gib,
-                                  inode_quota=inode_quota, mount_path=mount_path, sandbox_id=sandbox_id,
-                                  host_id=host_id, idempotency_key=idempotency_key)
-        except ConflictError as e:
-            if e.code != "duplicate_name":
-                raise
-            return self.get_by_name(name)
-        operation_id = created.get("operation_id")
-        if not isinstance(operation_id, str):
-            return created
-        operation = self.wait_operation(operation_id, timeout=timeout)
-        return self.get(_created_volume_id(name, created, operation))
+    def get_or_create(self, name: str, *, size_gib: Optional[int] = None, from_snapshot: Optional[str] = None,
+                      wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        """Return the volume named ``name``, creating it if none exists. One
+        request: concurrent callers all get the same volume."""
+        return self.create(name, size_gib=size_gib, from_snapshot=from_snapshot, if_exists="return",
+                           wait=wait, timeout=timeout)
 
     def limits(self) -> dict[str, Any]:
         """The effective capacity policy for this organization.
 
         Read this instead of hardcoding a maximum: a client-side constant
-        drifts the moment an operator moves the server-side limit, and the
-        customer then meets the ceiling as a failed request rather than as a
-        disabled control. Capacity is in GiB (2**30 bytes); exceeding
-        ``capacity.max_gib`` returns 413 ``volume_capacity_above_max`` with the
-        requested and permitted sizes on the error body.
+        drifts the moment an operator moves the server-side limit. Capacity is
+        in GiB (2**30 bytes).
         """
         return cast("dict[str, Any]", self._c.request("GET", "/v1/volumes/limits"))
 
-    def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
-                               query={"include_deleted": "true" if include_deleted else None,
-                                      "include_deleting": "true" if include_deleting else None}))
+    def list(self, *, name: Optional[str] = None) -> List[dict[str, Any]]:
+        """Every volume of the organization, oldest first (``name`` narrows to one)."""
+        out = self._c.request("GET", "/v1/volumes", query={"name": name})
+        return cast("List[dict[str, Any]]", out.get("volumes", []) if isinstance(out, dict) else out)
 
-    def get(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}"))
+    def get(self, volume: str) -> dict[str, Any]:
+        """One volume by id or name."""
+        return cast("dict[str, Any]", self._c.request("GET", _volume_path(volume)))
 
     def get_by_name(self, name: str) -> dict[str, Any]:
-        """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
-        return cast("dict[str, Any]", self._c.request("GET", "/v1/volumes/by-name", query={"name": name}))
+        """One volume by name (names are case-insensitive); same as :meth:`get`."""
+        return self.get(name)
 
-    def rename(self, volume_id: str, name: str) -> dict[str, Any]:
-        """Rename without moving the backing disk or Shared Volume objects."""
-        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}", json={"name": name}))
+    def update(self, volume: str, *, name: Optional[str] = None, size_gib: Optional[int] = None,
+               wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        """Rename and/or resize. A resize below what the volume holds is refused."""
+        if name is None and size_gib is None:
+            raise ValueError("update needs name, size_gib, or both")
+        updated = cast("dict[str, Any]", self._c.request("PATCH", _volume_path(volume),
+                                                         json=_compact({"name": name, "size_gib": size_gib})))
+        return _check_resized(self._wait_ready(updated, wait, timeout), size_gib, wait)
 
-    def resize(self, volume_id: str, size_gib: int, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Resize a cap. JuiceFS returns a durable asynchronous operation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/resize", json={"size_gb": size_gib},
-                               headers=_volume_idempotency_headers(idempotency_key)))
+    def rename(self, volume: str, name: str) -> dict[str, Any]:
+        """Rename; the contents and mounts are untouched."""
+        return self.update(volume, name=name)
 
-    def delete(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}",
-                               headers=_volume_idempotency_headers(idempotency_key)))
+    def resize(self, volume: str, size_gib: int, *, wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        """Change the capacity (GiB, 2**30 bytes)."""
+        return self.update(volume, size_gib=size_gib, wait=wait, timeout=timeout)
 
-    def attachments(self, volume_id: str) -> List[dict[str, Any]]:
-        """List all attachments (Shared Volumes can have many)."""
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attachments"))
+    def delete(self, volume: str, *, wait: bool = True, timeout: float = 300.0) -> Optional[dict[str, Any]]:
+        """Delete a volume and its snapshots. Refused (``ConflictError``,
+        ``in_use``) while it is mounted. Returns ``None`` once it is gone, or
+        the volume in status ``deleting`` when ``wait=False`` and the server
+        has not finished. When waiting, a volume whose only mounts are already
+        ``detaching`` (an unmount, or a deleted sandbox, still releasing it) is
+        waited out and the delete retried, instead of refused."""
+        try:
+            pending = _dict_or_none(self._c.request("DELETE", _volume_path(volume)))
+        except ConflictError as e:
+            if e.code != "in_use" or not wait:
+                raise
+            try:
+                releasing = _only_detaching(self.mounts(volume))
+            except PlatinumError:
+                releasing = False
+            if not releasing:
+                raise e
+            left = self._poll(f"unmounting volume {volume} before delete", lambda: self.mounts(volume),
+                              lambda m: not _only_detaching(m), timeout)
+            if left:
+                raise e
+            pending = _dict_or_none(self._c.request("DELETE", _volume_path(volume)))
+        if pending is None or not wait:
+            return pending
+        ref = cast(str, pending.get("id") or volume)
 
-    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
-               subpath: Optional[str] = None, mode: Optional[str] = None,
-               *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Hot-attach with mount path/subpath/mode. JuiceFS returns an operation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attach",
-                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
-                                              "subpath": subpath, "mode": mode}),
-                               headers=_volume_idempotency_headers(idempotency_key)))
+        def fetch() -> Optional[dict[str, Any]]:
+            try:
+                return self.get(ref)
+            except NotFoundError:
+                return None
+        self._poll(f"deleting volume {volume}", fetch, lambda v: v is None, timeout)
+        return None
 
-    def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
-               mount_path: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Detach. Shared Volume calls select an attachment with sandbox + path."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/detach",
-                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}),
-                               headers=_volume_idempotency_headers(idempotency_key)))
+    # ── mounts ──
+    def mounts(self, volume: str) -> List[dict[str, Any]]:
+        """Where the volume is mounted: ``[{volume_id, sandbox_id, mount_path, read_only, sub_path, status}]``."""
+        out = self._c.request("GET", _volume_path(volume, "/mounts"))
+        return cast("List[dict[str, Any]]", out.get("mounts", []) if isinstance(out, dict) else out)
 
-    def create_snapshot(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Create an explicit volume snapshot.
+    def mount(self, volume: str, sandbox_id: str, mount_path: str, *, read_only: bool = False,
+              sub_path: Optional[str] = None, wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        """Mount into a running sandbox at ``mount_path``; ``sub_path`` mounts
+        one directory of the volume instead of its root."""
+        mounted = cast("dict[str, Any]", self._c.request("POST", _volume_path(volume, "/mounts"), json=_compact({
+            "sandbox_id": sandbox_id, "mount_path": mount_path, "read_only": read_only, "sub_path": sub_path})))
+        if not wait or mounted.get("status") == "attached":
+            return mounted
+        path = cast(str, mounted.get("mount_path") or mount_path)
+        found = self._poll(f"mounting volume {volume} in {sandbox_id}",
+                           lambda: _find_mount(self.mounts(volume), sandbox_id, path),
+                           lambda f: _mount_settled(f, volume, sandbox_id), timeout)
+        return cast("dict[str, Any]", found[0])
 
-        Shared snapshots require no active read/write attachments. Local
-        snapshots use an offline verified capture and require detachment.
-        """
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots", json={},
-                               headers=_volume_idempotency_headers(idempotency_key)))
+    def unmount(self, volume: str, sandbox_id: str, *, mount_path: Optional[str] = None,
+                wait: bool = True, timeout: float = 300.0) -> Optional[dict[str, Any]]:
+        """Unmount from a sandbox. ``mount_path`` is needed only when the
+        volume is mounted at several paths there."""
+        pending = _dict_or_none(self._c.request(
+            "DELETE", _volume_path(volume, f"/mounts/{_resource_id_segment(sandbox_id, 'sandbox id')}"),
+            query={"mount_path": mount_path}))
+        if pending is None or not wait:
+            return pending
+        path = cast(Optional[str], pending.get("mount_path") or mount_path)
+        self._poll(f"unmounting volume {volume} from {sandbox_id}",
+                   lambda: _find_mount(self.mounts(volume), sandbox_id, path), lambda f: not f, timeout)
+        return None
 
-    def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots"))
+    def attachments(self, volume: str) -> List[dict[str, Any]]:
+        """Same as :meth:`mounts`."""
+        return self.mounts(volume)
 
-    def restore_snapshot(self, volume_id: str, snapshot_id: str, *, name: Optional[str] = None,
+    def attach(self, volume: str, sandbox_id: str, mount_path: str, *, read_only: bool = False,
+               sub_path: Optional[str] = None, wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        """Same as :meth:`mount`."""
+        return self.mount(volume, sandbox_id, mount_path, read_only=read_only, sub_path=sub_path,
+                          wait=wait, timeout=timeout)
+
+    def detach(self, volume: str, sandbox_id: str, *, mount_path: Optional[str] = None,
+               wait: bool = True, timeout: float = 300.0) -> Optional[dict[str, Any]]:
+        """Same as :meth:`unmount`."""
+        return self.unmount(volume, sandbox_id, mount_path=mount_path, wait=wait, timeout=timeout)
+
+    # ── snapshots ──
+    def list_snapshots(self, volume: str) -> List[dict[str, Any]]:
+        """``[{id, name, volume_id, status, created_at}]``, oldest first."""
+        out = self._c.request("GET", _volume_path(volume, "/snapshots"))
+        return cast("List[dict[str, Any]]", out.get("snapshots", []) if isinstance(out, dict) else out)
+
+    def _snapshot(self, volume: str, snapshot_id: str) -> Optional[dict[str, Any]]:
+        return next((s for s in self.list_snapshots(volume) if s.get("id") == snapshot_id), None)
+
+    def create_snapshot(self, volume: str, *, name: Optional[str] = None, wait: bool = True,
+                        timeout: float = 300.0) -> dict[str, Any]:
+        """Snapshot the volume's current contents. Restore one by creating a
+        volume from it: ``create(name, from_snapshot=snapshot["id"])``."""
+        snap = cast("dict[str, Any]", self._c.request("POST", _volume_path(volume, "/snapshots"),
+                                                      json=_compact({"name": name})))
+        if not wait or _snapshot_settled(snap, volume, snap["id"]):
+            return snap
+        return cast("dict[str, Any]", self._poll(
+            f"snapshot {snap['id']} of volume {volume}", lambda: self._snapshot(volume, snap["id"]),
+            lambda s: _snapshot_settled(s, volume, snap["id"]), timeout))
+
+    def delete_snapshot(self, volume: str, snapshot_id: str, *, wait: bool = True,
+                        timeout: float = 300.0) -> Optional[dict[str, Any]]:
+        pending = _dict_or_none(self._c.request(
+            "DELETE", _volume_path(volume, f"/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}")))
+        if pending is None or not wait:
+            return pending
+        self._poll(f"deleting snapshot {snapshot_id}", lambda: self._snapshot(volume, snapshot_id),
+                   lambda s: _snapshot_deleted(s, volume, snapshot_id), timeout)
+        return None
+
+    def restore_snapshot(self, volume: str, snapshot_id: str, *, name: Optional[str] = None,
                          idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Restore a snapshot. JuiceFS always forks a new target volume."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}/restore",
-                               json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
+        """Restore a snapshot through the durable-operation route. New code can
+        use ``create(name, from_snapshot=snapshot_id)``, which returns the volume."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/volumes/{_volume_id(self._c, volume)}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}/restore",
+            json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
 
-    def delete_snapshot(self, volume_id: str, snapshot_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}",
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Queue a read-only JuiceFS logical-byte/inode reconciliation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
+    def reconcile_usage(self, volume: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Queue a read-only logical-byte/inode reconciliation."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_volume_id(self._c, volume)}/usage/reconcile", json={},
                                headers=_volume_idempotency_headers(idempotency_key)))
 
     # ── Durability: what is safe, and how you would know ──────────────────
@@ -973,7 +1377,7 @@ class _Volumes:
         one bucket, one copy, reported as a state rather than as 0 or by
         omission).
         """
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_volume_id(self._c, volume_id)}/sync"))
 
     def barrier(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Take a durability barrier and return its receipt.
@@ -992,7 +1396,7 @@ class _Volumes:
         barrier will not turn it into either.
         """
         headers = _volume_idempotency_headers(idempotency_key)
-        receipt = cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
+        receipt = cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_volume_id(self._c, volume_id)}/barriers",
                                json={}, headers=headers))
         return {**receipt, "idempotency_key": headers["idempotency-key"]}
 
@@ -1001,7 +1405,7 @@ class _Volumes:
         if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
             raise ValueError("wait_ms must be an integer from 0 through 5000")
         return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
+            "GET", f"/v1/volumes/{_volume_id(self._c, volume_id)}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
             query={"wait_ms": wait_ms}))
 
     def get_operation(self, operation_id: str, *, wait_ms: int = 0,
@@ -1057,14 +1461,72 @@ class _Volumes:
                 except PlatinumError as e:
                     if e.code != "multipart_upload_unavailable" or multipart == "always":
                         raise
-        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
+        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_volume_id(self._c, volume_id)}/files",
                                query={"path": path}, content=content,
                                headers=_shared_volume_upload_headers(content, content_type, content_length),
                                timeout=timeout))
 
-    # ── resumable multipart uploads (JuiceFS volumes) ──
+    def upload_files(self, volume_id: str, files: Any, *, force: bool = False, concurrency: int = 4,
+                     checksum: bool = True, retries: int = 3, part_timeout: float = 600.0) -> dict[str, Any]:
+        """Upload many files in one batch session.
+
+        ``files`` maps a volume path to its content: bytes, or a local file
+        path (``str`` or ``os.PathLike``). Files up to 64 MiB travel together
+        as tar batches; larger ones go as 32 MiB parts, ``concurrency`` at a
+        time, and are placed when the session closes. An existing path is an
+        error (``ConflictError``, ``already_exists``) unless ``force=True``.
+
+        Returns the closed session; ``completed`` lists the large files placed
+        at close. On failure the session is aborted, and the error carries its
+        id as ``upload_id``; files placed before the failure stay.
+        """
+        import hashlib
+        from concurrent.futures import ThreadPoolExecutor
+
+        batches, large = _batch_plan(files)
+        session = self.uploads.open(volume_id, force=force)
+        upload_id = cast(str, session["id"])
+
+        def with_retry(fn: Any) -> Any:
+            for attempt in range(retries + 1):
+                try:
+                    return fn()
+                except PlatinumError as e:
+                    if attempt >= retries or not _multipart_retryable(e):
+                        raise
+                    time.sleep(min(2 ** (attempt + 1), 15))
+
+        def send(f: _BatchFile, n: int, offset: int, length: int) -> None:
+            data = f.read(offset, length)
+            digest = hashlib.sha256(data).hexdigest() if checksum else None
+            with_retry(lambda: self.uploads.part(volume_id, upload_id, f.path, n, f.size, data,
+                                                 sha256=digest, timeout=part_timeout))
+
+        try:
+            for batch in batches:
+                self.uploads.entries(volume_id, upload_id, _tar_batch(batch))
+            with ThreadPoolExecutor(max_workers=max(1, min(concurrency, 64))) as pool:
+                futures = [pool.submit(send, f, n, offset, length) for f in large for n, offset, length in _batch_parts(f)]
+                try:
+                    for fut in futures:
+                        fut.result()
+                except BaseException:
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+            return self.uploads.complete(volume_id, upload_id)
+        except BaseException as e:
+            try:
+                self.uploads.abort(volume_id, upload_id)
+            except PlatinumError:
+                pass
+            if isinstance(e, PlatinumError) and e.upload_id is None:
+                e.upload_id = upload_id
+            raise
+
+    # ── resumable multipart uploads (older single-file sessions) ──
     def _uploads_path(self, volume_id: str, upload_id: Optional[str] = None) -> str:
-        base = f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/uploads"
+        base = f"/v1/volumes/{_volume_id(self._c, volume_id)}/files/uploads"
         return base if upload_id is None else f"{base}/{_resource_id_segment(upload_id, 'upload id')}"
 
     def create_upload(self, volume_id: str, path: str, size_bytes: int, *,
@@ -1184,29 +1646,37 @@ class _Volumes:
         finally:
             src.close()
 
+    def read_file(self, volume_id: str, path: str, *, offset: Optional[int] = None, length: Optional[int] = None,
+                  if_match: Optional[str] = None, timeout: float = _SHARE_TIMEOUT) -> bytes:
+        """Read a file into memory, or ``length`` bytes from ``offset``. With
+        ``if_match`` (an ETag) a file that changed since raises ``ConflictError``
+        (``busy``). Use ``download_stream`` for large files."""
+        return cast(bytes, self._c.request("GET", _volume_path(volume_id, "/files/content"), query={"path": path},
+                                           headers=_range_headers(offset, length, if_match) or None,
+                                           raw=True, timeout=timeout))
+
     def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
-        """Download a file into memory. Use ``download_stream`` for large files."""
-        return cast(bytes, self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
-                                           query={"path": path}, raw=True, timeout=timeout))
+        """Read a whole file into memory (same as :meth:`read_file`)."""
+        return self.read_file(volume_id, path, timeout=timeout)
 
     def download_stream(self, volume_id: str, path: str, *, chunk_size: int = 64 * 1024,
                         timeout: float = _SHARE_TIMEOUT) -> Iterator[bytes]:
-        """Yield a Shared Volume file without buffering it in control-plane or SDK memory."""
+        """Yield a file without buffering it in control-plane or SDK memory."""
+        url_path = _volume_path(volume_id, "/files/content")
         def iterator() -> Iterator[bytes]:
             try:
-                with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
+                with self._c._http.stream("GET", self._c.api_url + url_path,
                                           params={"path": path}, timeout=timeout) as response:
                     if response.status_code >= 400:
-                        try: body: Any = response.json()
-                        except Exception: body = response.text
-                        raise _error_from_response("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download", response.status_code, body)
+                        response.read()
+                        raise _response_error("GET", url_path, response)
                     yield from response.iter_bytes(chunk_size=chunk_size)
             except PlatinumError:
                 raise
             except httpx.TimeoutException as e:
-                raise PlatinumTimeoutError(None, "Shared Volume download timed out client-side") from e
+                raise PlatinumTimeoutError(None, "volume download timed out client-side") from e
             except httpx.HTTPError as e:
-                raise PlatinumConnectionError(None, f"Shared Volume download failed: {e}") from e
+                raise PlatinumConnectionError(None, f"volume download failed: {e}") from e
         return iterator()
 
     def upload_archive(self, volume_id: str, path: str, content: Any, *,
@@ -1217,7 +1687,7 @@ class _Volumes:
         Regular files and directories only; each file lands atomically. Streams
         like ``upload``; pass ``content_length`` for an iterator or file object.
         """
-        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/archive",
+        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_volume_id(self._c, volume_id)}/files/archive",
                                query={"path": path}, content=content,
                                headers=_shared_volume_upload_headers(content, "application/x-tar", content_length),
                                timeout=timeout))
@@ -1229,14 +1699,13 @@ class _Volumes:
         Symbolic links and special files are skipped (counted in the
         ``x-pt-skipped-entries`` response header).
         """
-        url_path = f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/archive"
+        url_path = f"/v1/volumes/{_volume_id(self._c, volume_id)}/files/archive"
         def iterator() -> Iterator[bytes]:
             try:
                 with self._c._http.stream("GET", self._c.api_url + url_path, params={"path": path}, timeout=timeout) as response:
                     if response.status_code >= 400:
-                        try: body: Any = response.json()
-                        except Exception: body = response.text
-                        raise _error_from_response("GET", url_path, response.status_code, body)
+                        response.read()
+                        raise _response_error("GET", url_path, response)
                     yield from response.iter_bytes(chunk_size=chunk_size)
             except PlatinumError:
                 raise
@@ -1247,27 +1716,39 @@ class _Volumes:
         return iterator()
 
     def stat(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/stat", query={"path": path}))
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_volume_id(self._c, volume_id)}/files/stat", query={"path": path}))
 
-    def list_files(self, volume_id: str, *, path: Optional[str] = None,
-                   cursor: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                               query={"path": path, "cursor": cursor, "limit": limit}))
+    def list_files(self, volume_id: str, path: Optional[str] = None, *, recursive: bool = False) -> List[dict[str, Any]]:
+        """Entries of a directory (the root by default), or of the whole tree
+        below it with ``recursive``: ``[{path, type, size, mtime}]``, where
+        ``type`` is ``file``, ``directory``, ``symlink`` or ``other``."""
+        out = self._c.request("GET", _volume_path(volume_id, "/files"),
+                              query={"path": path, "recursive": "true" if recursive else None})
+        return cast("List[dict[str, Any]]", out.get("entries", []) if isinstance(out, dict) else out)
 
     def mkdir(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/mkdir", json={"path": path}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_volume_id(self._c, volume_id)}/files/mkdir", json={"path": path}))
 
-    def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                               json={"path": path, "recursive": recursive}))
+    def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> None:
+        """Remove a file or directory. A non-empty directory needs
+        ``recursive=True`` (otherwise ``ConflictError``, ``in_use``)."""
+        self._c.request("DELETE", _volume_path(volume_id, "/files"),
+                        query={"path": path, "recursive": "true" if recursive else None})
 
-    def copy(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/copy",
-                               json={"source_path": source_path, "destination_path": destination_path}))
+    def remove(self, volume_id: str, path: str, *, recursive: bool = False) -> None:
+        """Same as :meth:`delete_file`."""
+        self.delete_file(volume_id, path, recursive=recursive)
+
+    def copy(self, volume_id: str, src_paths: Union[str, List[str]], dst: str, *, recursive: bool = False) -> None:
+        """Copy one or more paths within the volume, on the host. Copying a
+        directory needs ``recursive=True``."""
+        sources = [src_paths] if isinstance(src_paths, str) else list(src_paths)
+        self._c.request("POST", _volume_path(volume_id, "/files/copy"),
+                        json={"src_paths": sources, "dst": dst, "recursive": recursive})
 
     def move(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
         """Move is object-store copy+delete and is not atomic across paths."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/move",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_volume_id(self._c, volume_id)}/files/move",
                                json={"source_path": source_path, "destination_path": destination_path}))
 
     def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
@@ -1279,7 +1760,7 @@ class _Volumes:
         """
         if operation != "download":
             raise ValueError('Shared Volume upload presigns are disabled; use upload()')
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/presign",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_volume_id(self._c, volume_id)}/files/presign",
                                json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
                                               "content_type": content_type})))
 
@@ -1325,7 +1806,7 @@ class _GitWorkspaces:
                          mount_path: Optional[str] = None,
                          idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/git/workspaces",
+            "POST", f"/v1/volumes/{_volume_id(self._c, volume_id)}/git/workspaces",
             json=_compact({"project_id": project_id, "sandbox_id": sandbox_id,
                            "branch": branch, "base_commit": base_commit, "mount_path": mount_path}),
             headers=_volume_idempotency_headers(idempotency_key)))
@@ -1817,7 +2298,9 @@ class Sandbox:
         while True:
             last = self.refresh()
             st = last.get("state")
-            if st == target:
+            # Volumes are mounted just after the sandbox starts; ``running``
+            # means usable, so a mount still attaching keeps the wait going.
+            if st == target and not (target == "running" and _volume_mount_pending(last)):
                 return last
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
                 raise PlatinumError(0, last, f"sandbox {_resource_id_segment(self.id, 'sandbox id')} terminal: {st}", "terminal_state")
@@ -1835,8 +2318,11 @@ class Sandbox:
     def resume(self) -> None:
         self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
 
-    def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json=_compact({"volume_policy": volume_policy})))
+    def fork(self, volumes: Optional[Literal["reattach", "omit"]] = None) -> dict[str, Any]:
+        """Fork this sandbox. ``volumes="reattach"`` (the default) mounts the
+        same volumes in the fork; ``"omit"`` starts it without them."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork",
+                                                      json=_compact({"volumes": _volume_reattach(volumes)})))
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
@@ -1909,11 +2395,13 @@ class Sandbox:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resize",
                                json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
+    def clone(self, snapshot_id: Optional[str] = None,
+              volumes: Optional[Literal["reattach", "omit"]] = None) -> dict[str, Any]:
         """POST /:id/clone — boot a NEW sandbox from one of this sandbox's
-        snapshots (latest when omitted). The source keeps running."""
+        snapshots (latest when omitted). The source keeps running.
+        ``volumes`` as in :meth:`fork`."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/clone",
-                               json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
+                               json=_compact({"snapshot_id": snapshot_id, "volumes": _volume_reattach(volumes)})))
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         """GET /:id/snapshots — snapshots taken of this sandbox (newest first)."""

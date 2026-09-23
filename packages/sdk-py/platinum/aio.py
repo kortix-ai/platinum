@@ -39,13 +39,32 @@ from . import (
     _atomic_route_missing,
     _attach_idempotency_key,
     _compact,
-    _created_volume_id,
+    _BatchFile,
+    _batch_parts,
+    _batch_plan,
+    _dict_or_none,
+    _find_mount,
+    _only_detaching,
+    _mount_settled,
+    _range_headers,
+    _response_error,
+    _snapshot_settled,
+    _tar_batch,
+    _avolume_id,
+    _check_resized,
+    _snapshot_deleted,
+    _volume_mount_pending,
+    _volume_mount_spec,
+    _volume_path,
+    _volume_reattach,
+    _volume_ref,
+    _volume_settled,
+    _volume_wait_timeout,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
     _SHARE_TIMEOUT,
     _shared_volume_upload_headers,
-    _volume_create_size_gib,
     _volume_idempotency_headers,
     _MULTIPART_THRESHOLD,
     _MultipartSource,
@@ -202,7 +221,6 @@ class _AsyncSandboxes:
                      gpus: Optional[int] = None,
                      env: Optional[dict[str, Any]] = None,
                      env_vars: Optional[dict[str, Any]] = None,
-                     volume_ids: Optional[List[str]] = None,
                      volumes: Optional[List[dict[str, Any]]] = None,
                      ssh_keys: Optional[List[str]] = None,
                      language: Optional[str] = None,
@@ -233,7 +251,7 @@ class _AsyncSandboxes:
         for k, v in (
             ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
-            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
+            ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
@@ -248,6 +266,8 @@ class _AsyncSandboxes:
             body["network"] = serialize_network(network)
         if secrets is not None:
             body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
+        if volumes is not None:
+            body["volumes"] = [_volume_mount_spec(e) for e in volumes]
 
         query = None
         rpc_timeout = None
@@ -510,115 +530,220 @@ class _AsyncWebhooks:
             "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
 
 
+class _AsyncVolumeUploads:
+    """Async mirror of ``Platinum.volumes.uploads`` (batch upload sessions)."""
+
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    def _path(self, volume: str, upload_id: Optional[str] = None, suffix: str = "") -> str:
+        base = _volume_path(volume, "/uploads")
+        return base if upload_id is None else f"{base}/{_resource_id_segment(upload_id, 'upload id')}{suffix}"
+
+    async def open(self, volume: str, *, force: bool = False) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", self._path(volume), json={"force": force}))
+
+    async def entries(self, volume: str, upload_id: str, tar: Any, *, content_length: Optional[int] = None,
+                      timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "PUT", self._path(volume, upload_id, "/entries"), content=tar,
+            headers=_shared_volume_upload_headers(tar, "application/x-tar", content_length), timeout=timeout))
+
+    async def part(self, volume: str, upload_id: str, path: str, n: int, size: int, data: bytes, *,
+                   sha256: Optional[str] = None, timeout: float = 600.0) -> dict[str, Any]:
+        headers = {"content-type": "application/octet-stream", "content-length": str(len(data))}
+        if sha256:
+            headers["x-pt-sha256"] = sha256
+        return cast("dict[str, Any]", await self._c.request(
+            "PUT", self._path(volume, upload_id, "/parts"), query={"path": path, "n": int(n), "size": int(size)},
+            content=data, headers=headers, timeout=timeout))
+
+    async def get(self, volume: str, upload_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", self._path(volume, upload_id)))
+
+    async def complete(self, volume: str, upload_id: str, *, timeout: float = 1800.0) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", self._path(volume, upload_id, "/close"), json={}, timeout=timeout))
+
+    async def abort(self, volume: str, upload_id: str) -> None:
+        await self._c.request("DELETE", self._path(volume, upload_id))
+
+
 class _AsyncVolumes:
+    """Async mirror of ``Platinum.volumes``: same methods, same waits, awaited."""
+
     def __init__(self, client: "AsyncPlatinum"):
         self._c = client
         self.git = _AsyncGitWorkspaces(client)
+        self.uploads = _AsyncVolumeUploads(client)
 
-    async def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
-                     size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
-                     mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
-                     host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """``size_gib`` and ``size_gb`` are the same field: GiB (2**30 bytes)."""
-        return cast("dict[str, Any]", await self._c.request("POST", "/v1/volumes",
-                                     json=_compact({"name": name, "type": type, "driver": driver,
-                                                    "size_gb": _volume_create_size_gib(size_gb, size_gib),
-                                                    "inode_quota": inode_quota, "mount_path": mount_path,
-                                                    "sandbox_id": sandbox_id, "host_id": host_id}),
-                                     headers=_volume_idempotency_headers(idempotency_key)))
+    async def _poll(self, what: str, fetch: Any, done: Any, timeout: float) -> Any:
+        deadline = time.monotonic() + timeout
+        delay = 0.25
+        while True:
+            last = await fetch()
+            if done(last):
+                return last
+            if time.monotonic() + delay > deadline:
+                raise _volume_wait_timeout(what, timeout, last)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 2.0)
 
-    async def get_or_create(self, name: str, *, type: str = "local", driver: Optional[str] = None,
-                            size_gb: Optional[int] = None, size_gib: Optional[int] = None,
-                            inode_quota: Optional[int] = None, mount_path: Optional[str] = None,
-                            sandbox_id: Optional[str] = None, host_id: Optional[str] = None,
-                            idempotency_key: Optional[str] = None, timeout: float = 60.0) -> dict[str, Any]:
-        """Async twin of ``Platinum.volumes.get_or_create``."""
-        try:
-            return await self.get_by_name(name)
-        except NotFoundError:
-            pass
-        try:
-            created = await self.create(name, type=type, driver=driver, size_gb=size_gb, size_gib=size_gib,
-                                        inode_quota=inode_quota, mount_path=mount_path, sandbox_id=sandbox_id,
-                                        host_id=host_id, idempotency_key=idempotency_key)
-        except ConflictError as e:
-            if e.code != "duplicate_name":
-                raise
-            return await self.get_by_name(name)
-        operation_id = created.get("operation_id")
-        if not isinstance(operation_id, str):
-            return created
-        operation = await self.wait_operation(operation_id, timeout=timeout)
-        return await self.get(_created_volume_id(name, created, operation))
+    async def _wait_ready(self, volume: dict[str, Any], wait: bool, timeout: float) -> dict[str, Any]:
+        if not wait or _volume_settled(volume):
+            return volume
+        return cast("dict[str, Any]", await self._poll(f"volume {volume.get('name')}", lambda: self.get(volume["id"]),
+                                                       _volume_settled, timeout))
+
+    # ── lifecycle ──
+    async def create(self, name: str, *, size_gib: Optional[int] = None, from_snapshot: Optional[str] = None,
+                     if_exists: Literal["error", "return"] = "error", wait: bool = True,
+                     timeout: float = 300.0) -> dict[str, Any]:
+        created = cast("dict[str, Any]", await self._c.request("POST", "/v1/volumes", json=_compact({
+            "name": name, "size_gib": size_gib, "from_snapshot": from_snapshot, "if_exists": if_exists})))
+        return await self._wait_ready(created, wait, timeout)
+
+    async def get_or_create(self, name: str, *, size_gib: Optional[int] = None, from_snapshot: Optional[str] = None,
+                            wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        return await self.create(name, size_gib=size_gib, from_snapshot=from_snapshot, if_exists="return",
+                                 wait=wait, timeout=timeout)
 
     async def limits(self) -> dict[str, Any]:
-        """The effective capacity policy for this organization.
-
-        Mirrors :meth:`platinum.Platinum.volumes.limits`. Read it instead of
-        hardcoding a maximum; capacity is in GiB (2**30 bytes) and exceeding
-        ``capacity.max_gib`` returns 413 ``volume_capacity_above_max``.
-        """
+        """The effective capacity policy for this organization (GiB, 2**30 bytes)."""
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/volumes/limits"))
 
-    async def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", "/v1/volumes",
-                                     query={"include_deleted": "true" if include_deleted else None,
-                                            "include_deleting": "true" if include_deleting else None}))
+    async def list(self, *, name: Optional[str] = None) -> List[dict[str, Any]]:
+        out = await self._c.request("GET", "/v1/volumes", query={"name": name})
+        return cast("List[dict[str, Any]]", out.get("volumes", []) if isinstance(out, dict) else out)
 
-    async def get(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}"))
+    async def get(self, volume: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", _volume_path(volume)))
 
     async def get_by_name(self, name: str) -> dict[str, Any]:
-        """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
-        return cast("dict[str, Any]", await self._c.request("GET", "/v1/volumes/by-name", query={"name": name}))
+        return await self.get(name)
 
-    async def rename(self, volume_id: str, name: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("PATCH", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}", json={"name": name}))
+    async def update(self, volume: str, *, name: Optional[str] = None, size_gib: Optional[int] = None,
+                     wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        if name is None and size_gib is None:
+            raise ValueError("update needs name, size_gib, or both")
+        updated = cast("dict[str, Any]", await self._c.request("PATCH", _volume_path(volume),
+                                                               json=_compact({"name": name, "size_gib": size_gib})))
+        return _check_resized(await self._wait_ready(updated, wait, timeout), size_gib, wait)
 
-    async def resize(self, volume_id: str, size_gib: int, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Resize a Shared Volume cap; shrinking below physical usage is rejected."""
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/resize", json={"size_gb": size_gib},
-                                     headers=_volume_idempotency_headers(idempotency_key)))
+    async def rename(self, volume: str, name: str) -> dict[str, Any]:
+        return await self.update(volume, name=name)
 
-    async def delete(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}",
-                                     headers=_volume_idempotency_headers(idempotency_key)))
+    async def resize(self, volume: str, size_gib: int, *, wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        return await self.update(volume, size_gib=size_gib, wait=wait, timeout=timeout)
 
-    async def attachments(self, volume_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attachments"))
+    async def delete(self, volume: str, *, wait: bool = True, timeout: float = 300.0) -> Optional[dict[str, Any]]:
+        try:
+            pending = _dict_or_none(await self._c.request("DELETE", _volume_path(volume)))
+        except ConflictError as e:
+            if e.code != "in_use" or not wait:
+                raise
+            try:
+                releasing = _only_detaching(await self.mounts(volume))
+            except PlatinumError:
+                releasing = False
+            if not releasing:
+                raise e
+            left = await self._poll(f"unmounting volume {volume} before delete", lambda: self.mounts(volume),
+                                    lambda m: not _only_detaching(m), timeout)
+            if left:
+                raise e
+            pending = _dict_or_none(await self._c.request("DELETE", _volume_path(volume)))
+        if pending is None or not wait:
+            return pending
+        ref = cast(str, pending.get("id") or volume)
 
-    async def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
-                     subpath: Optional[str] = None, mode: Optional[str] = None,
-                     *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attach",
-                                     json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
-                                                    "subpath": subpath, "mode": mode}),
-                                     headers=_volume_idempotency_headers(idempotency_key)))
+        async def fetch() -> Optional[dict[str, Any]]:
+            try:
+                return await self.get(ref)
+            except NotFoundError:
+                return None
+        await self._poll(f"deleting volume {volume}", fetch, lambda v: v is None, timeout)
+        return None
 
-    async def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
-                     mount_path: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/detach", json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}),
-            headers=_volume_idempotency_headers(idempotency_key)))
+    # ── mounts ──
+    async def mounts(self, volume: str) -> List[dict[str, Any]]:
+        out = await self._c.request("GET", _volume_path(volume, "/mounts"))
+        return cast("List[dict[str, Any]]", out.get("mounts", []) if isinstance(out, dict) else out)
 
-    async def create_snapshot(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots", json={},
-                                     headers=_volume_idempotency_headers(idempotency_key)))
+    async def _mounts_of(self, volume: str, sandbox_id: str, mount_path: Optional[str]) -> List[dict[str, Any]]:
+        return _find_mount(await self.mounts(volume), sandbox_id, mount_path)
 
-    async def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots"))
+    async def mount(self, volume: str, sandbox_id: str, mount_path: str, *, read_only: bool = False,
+                    sub_path: Optional[str] = None, wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        mounted = cast("dict[str, Any]", await self._c.request("POST", _volume_path(volume, "/mounts"), json=_compact({
+            "sandbox_id": sandbox_id, "mount_path": mount_path, "read_only": read_only, "sub_path": sub_path})))
+        if not wait or mounted.get("status") == "attached":
+            return mounted
+        path = cast(str, mounted.get("mount_path") or mount_path)
+        found = await self._poll(f"mounting volume {volume} in {sandbox_id}",
+                                 lambda: self._mounts_of(volume, sandbox_id, path),
+                                 lambda f: _mount_settled(f, volume, sandbox_id), timeout)
+        return cast("dict[str, Any]", found[0])
 
-    async def restore_snapshot(self, volume_id: str, snapshot_id: str, *, name: Optional[str] = None,
+    async def unmount(self, volume: str, sandbox_id: str, *, mount_path: Optional[str] = None,
+                      wait: bool = True, timeout: float = 300.0) -> Optional[dict[str, Any]]:
+        pending = _dict_or_none(await self._c.request(
+            "DELETE", _volume_path(volume, f"/mounts/{_resource_id_segment(sandbox_id, 'sandbox id')}"),
+            query={"mount_path": mount_path}))
+        if pending is None or not wait:
+            return pending
+        path = cast(Optional[str], pending.get("mount_path") or mount_path)
+        await self._poll(f"unmounting volume {volume} from {sandbox_id}",
+                         lambda: self._mounts_of(volume, sandbox_id, path), lambda f: not f, timeout)
+        return None
+
+    async def attachments(self, volume: str) -> List[dict[str, Any]]:
+        return await self.mounts(volume)
+
+    async def attach(self, volume: str, sandbox_id: str, mount_path: str, *, read_only: bool = False,
+                     sub_path: Optional[str] = None, wait: bool = True, timeout: float = 300.0) -> dict[str, Any]:
+        return await self.mount(volume, sandbox_id, mount_path, read_only=read_only, sub_path=sub_path,
+                                wait=wait, timeout=timeout)
+
+    async def detach(self, volume: str, sandbox_id: str, *, mount_path: Optional[str] = None,
+                     wait: bool = True, timeout: float = 300.0) -> Optional[dict[str, Any]]:
+        return await self.unmount(volume, sandbox_id, mount_path=mount_path, wait=wait, timeout=timeout)
+
+    # ── snapshots ──
+    async def list_snapshots(self, volume: str) -> List[dict[str, Any]]:
+        out = await self._c.request("GET", _volume_path(volume, "/snapshots"))
+        return cast("List[dict[str, Any]]", out.get("snapshots", []) if isinstance(out, dict) else out)
+
+    async def _snapshot(self, volume: str, snapshot_id: str) -> Optional[dict[str, Any]]:
+        return next((s for s in await self.list_snapshots(volume) if s.get("id") == snapshot_id), None)
+
+    async def create_snapshot(self, volume: str, *, name: Optional[str] = None, wait: bool = True,
+                              timeout: float = 300.0) -> dict[str, Any]:
+        snap = cast("dict[str, Any]", await self._c.request("POST", _volume_path(volume, "/snapshots"),
+                                                            json=_compact({"name": name})))
+        if not wait or _snapshot_settled(snap, volume, snap["id"]):
+            return snap
+        return cast("dict[str, Any]", await self._poll(
+            f"snapshot {snap['id']} of volume {volume}", lambda: self._snapshot(volume, snap["id"]),
+            lambda s: _snapshot_settled(s, volume, snap["id"]), timeout))
+
+    async def delete_snapshot(self, volume: str, snapshot_id: str, *, wait: bool = True,
+                              timeout: float = 300.0) -> Optional[dict[str, Any]]:
+        pending = _dict_or_none(await self._c.request(
+            "DELETE", _volume_path(volume, f"/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}")))
+        if pending is None or not wait:
+            return pending
+        await self._poll(f"deleting snapshot {snapshot_id}", lambda: self._snapshot(volume, snapshot_id),
+                         lambda s: _snapshot_deleted(s, volume, snapshot_id), timeout)
+        return None
+
+    async def restore_snapshot(self, volume: str, snapshot_id: str, *, name: Optional[str] = None,
                                idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}/restore",
-                                     json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/volumes/{await _avolume_id(self._c, volume)}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}/restore",
+            json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
 
-    async def delete_snapshot(self, volume_id: str, snapshot_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}",
-                                     headers=_volume_idempotency_headers(idempotency_key)))
-
-    async def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
+    async def reconcile_usage(self, volume: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{await _avolume_id(self._c, volume)}/usage/reconcile", json={},
                                      headers=_volume_idempotency_headers(idempotency_key)))
 
     # ── Durability: what is safe, and how you would know ──────────────────
@@ -644,7 +769,7 @@ class _AsyncVolumes:
         one bucket, one copy, reported as a state rather than as 0 or by
         omission).
         """
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/sync"))
 
     async def barrier(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
         """Take a durability barrier and return its receipt.
@@ -663,7 +788,7 @@ class _AsyncVolumes:
         barrier will not turn it into either.
         """
         headers = _volume_idempotency_headers(idempotency_key)
-        receipt = cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
+        receipt = cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/barriers",
                                json={}, headers=headers))
         return {**receipt, "idempotency_key": headers["idempotency-key"]}
 
@@ -672,7 +797,7 @@ class _AsyncVolumes:
         if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
             raise ValueError("wait_ms must be an integer from 0 through 5000")
         return cast("dict[str, Any]", await self._c.request(
-            "GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
+            "GET", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
             query={"wait_ms": wait_ms}))
 
     async def get_operation(self, operation_id: str, *, wait_ms: int = 0,
@@ -720,19 +845,71 @@ class _AsyncVolumes:
                 except PlatinumError as e:
                     if e.code != "multipart_upload_unavailable" or multipart == "always":
                         raise
-        return cast("dict[str, Any]", await self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
+        return cast("dict[str, Any]", await self._c.request("PUT", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/files",
                                      query={"path": path}, content=content,
                                      headers=_shared_volume_upload_headers(content, content_type, content_length),
                                      timeout=timeout))
 
-    # ── resumable multipart uploads (JuiceFS volumes) ──
-    def _uploads_path(self, volume_id: str, upload_id: Optional[str] = None) -> str:
-        base = f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/uploads"
+    async def upload_files(self, volume_id: str, files: Any, *, force: bool = False, concurrency: int = 4,
+                           checksum: bool = True, retries: int = 3, part_timeout: float = 600.0) -> dict[str, Any]:
+        """Async twin of ``Platinum.volumes.upload_files``: parts are read and
+        hashed off the event loop, at most ``concurrency`` in flight."""
+        import hashlib
+
+        batches, large = _batch_plan(files)
+        session = await self.uploads.open(volume_id, force=force)
+        upload_id = cast(str, session["id"])
+
+        async def with_retry(fn: Any) -> Any:
+            for attempt in range(retries + 1):
+                try:
+                    return await fn()
+                except PlatinumError as e:
+                    if attempt >= retries or not _multipart_retryable(e):
+                        raise
+                    await asyncio.sleep(min(2 ** (attempt + 1), 15))
+
+        gate = asyncio.Semaphore(max(1, min(concurrency, 64)))
+
+        def read_part(f: _BatchFile, offset: int, length: int) -> tuple[bytes, Optional[str]]:
+            data = f.read(offset, length)
+            return data, (hashlib.sha256(data).hexdigest() if checksum else None)
+
+        async def send(f: _BatchFile, n: int, offset: int, length: int) -> None:
+            async with gate:
+                data, digest = await asyncio.to_thread(read_part, f, offset, length)
+                await with_retry(lambda: self.uploads.part(volume_id, upload_id, f.path, n, f.size, data,
+                                                           sha256=digest, timeout=part_timeout))
+
+        try:
+            for batch in batches:
+                tar = await asyncio.to_thread(_tar_batch, batch)
+                await self.uploads.entries(volume_id, upload_id, tar)
+            tasks = [asyncio.ensure_future(send(f, n, offset, length)) for f in large for n, offset, length in _batch_parts(f)]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    t.cancel()
+                raise
+            return await self.uploads.complete(volume_id, upload_id)
+        except BaseException as e:
+            try:
+                await self.uploads.abort(volume_id, upload_id)
+            except PlatinumError:
+                pass
+            if isinstance(e, PlatinumError) and e.upload_id is None:
+                e.upload_id = upload_id
+            raise
+
+    # ── resumable multipart uploads (older single-file sessions) ──
+    async def _uploads_path(self, volume_id: str, upload_id: Optional[str] = None) -> str:
+        base = f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/files/uploads"
         return base if upload_id is None else f"{base}/{_resource_id_segment(upload_id, 'upload id')}"
 
     async def create_upload(self, volume_id: str, path: str, size_bytes: int, *,
                             part_size: Optional[int] = None, sha256: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", self._uploads_path(volume_id), json=_compact({
+        return cast("dict[str, Any]", await self._c.request("POST", await self._uploads_path(volume_id), json=_compact({
             "path": path, "size_bytes": size_bytes, "part_size": part_size, "sha256": sha256})))
 
     async def upload_part(self, volume_id: str, upload_id: str, part_number: int, data: bytes, *,
@@ -740,22 +917,22 @@ class _AsyncVolumes:
         headers = {"content-type": "application/octet-stream", "content-length": str(len(data))}
         if sha256:
             headers["x-pt-part-sha256"] = sha256
-        return cast("dict[str, Any]", await self._c.request("PUT", f"{self._uploads_path(volume_id, upload_id)}/parts/{int(part_number)}",
+        return cast("dict[str, Any]", await self._c.request("PUT", f"{await self._uploads_path(volume_id, upload_id)}/parts/{int(part_number)}",
                                                             content=data, headers=headers, timeout=timeout))
 
     async def get_upload(self, volume_id: str, upload_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", self._uploads_path(volume_id, upload_id)))
+        return cast("dict[str, Any]", await self._c.request("GET", await self._uploads_path(volume_id, upload_id)))
 
     async def list_uploads(self, volume_id: str, *, path: Optional[str] = None, state: Optional[str] = None) -> List[Dict[str, Any]]:
-        out = await self._c.request("GET", self._uploads_path(volume_id), query={"path": path, "state": state})
+        out = await self._c.request("GET", await self._uploads_path(volume_id), query={"path": path, "state": state})
         return cast("List[Dict[str, Any]]", out.get("uploads", []))
 
     async def complete_upload(self, volume_id: str, upload_id: str, *, sha256: Optional[str] = None, timeout: float = 1800.0) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"{self._uploads_path(volume_id, upload_id)}/complete",
+        return cast("dict[str, Any]", await self._c.request("POST", f"{await self._uploads_path(volume_id, upload_id)}/complete",
                                                             json=_compact({"sha256": sha256}), timeout=timeout))
 
     async def abort_upload(self, volume_id: str, upload_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", self._uploads_path(volume_id, upload_id)))
+        return cast("dict[str, Any]", await self._c.request("DELETE", await self._uploads_path(volume_id, upload_id)))
 
     async def upload_multipart(self, volume_id: str, path: str, source: Any, *,
                                part_size: Optional[int] = None, concurrency: int = 4,
@@ -836,34 +1013,39 @@ class _AsyncVolumes:
         finally:
             src.close()
 
+    async def read_file(self, volume_id: str, path: str, *, offset: Optional[int] = None, length: Optional[int] = None,
+                        if_match: Optional[str] = None, timeout: float = _SHARE_TIMEOUT) -> bytes:
+        return cast(bytes, await self._c.request("GET", _volume_path(volume_id, "/files/content"), query={"path": path},
+                                                 headers=_range_headers(offset, length, if_match) or None,
+                                                 raw=True, timeout=timeout))
+
     async def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
-        return cast(bytes, await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
-                                                 query={"path": path}, raw=True, timeout=timeout))
+        return await self.read_file(volume_id, path, timeout=timeout)
 
     async def download_stream(self, volume_id: str, path: str, *, chunk_size: int = 64 * 1024,
                               timeout: float = _SHARE_TIMEOUT) -> AsyncIterator[bytes]:
-        """Yield a Shared Volume file without buffering it in the SDK."""
+        """Yield a file without buffering it in the SDK."""
+        url_path = _volume_path(volume_id, "/files/content")
         try:
-            async with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
+            async with self._c._http.stream("GET", self._c.api_url + url_path,
                                              params={"path": path}, timeout=timeout) as response:
                 if response.status_code >= 400:
-                    try: body: Any = response.json()
-                    except Exception: body = response.text
-                    raise _error_from_response("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download", response.status_code, body)
+                    await response.aread()
+                    raise _response_error("GET", url_path, response)
                 async for chunk in response.aiter_bytes(chunk_size=chunk_size):
                     yield chunk
         except PlatinumError:
             raise
         except httpx.TimeoutException as e:
-            raise PlatinumTimeoutError(None, "Shared Volume download timed out client-side") from e
+            raise PlatinumTimeoutError(None, "volume download timed out client-side") from e
         except httpx.HTTPError as e:
-            raise PlatinumConnectionError(None, f"Shared Volume download failed: {e}") from e
+            raise PlatinumConnectionError(None, f"volume download failed: {e}") from e
 
     async def upload_archive(self, volume_id: str, path: str, content: Any, *,
                              content_length: Optional[int] = None,
                              timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
         """JuiceFS volumes: extract a tar archive below ``path`` ("" = volume root)."""
-        return cast("dict[str, Any]", await self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/archive",
+        return cast("dict[str, Any]", await self._c.request("PUT", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/files/archive",
                                      query={"path": path}, content=content,
                                      headers=_shared_volume_upload_headers(content, "application/x-tar", content_length),
                                      timeout=timeout))
@@ -871,13 +1053,12 @@ class _AsyncVolumes:
     async def download_archive_stream(self, volume_id: str, path: str = "", *, chunk_size: int = 64 * 1024,
                                       timeout: float = _SHARE_TIMEOUT) -> AsyncIterator[bytes]:
         """JuiceFS volumes: yield a directory as a tar stream without buffering it."""
-        url_path = f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/archive"
+        url_path = f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/files/archive"
         try:
             async with self._c._http.stream("GET", self._c.api_url + url_path, params={"path": path}, timeout=timeout) as response:
                 if response.status_code >= 400:
-                    try: body: Any = response.json()
-                    except Exception: body = response.text
-                    raise _error_from_response("GET", url_path, response.status_code, body)
+                    await response.aread()
+                    raise _response_error("GET", url_path, response)
                 async for chunk in response.aiter_bytes(chunk_size=chunk_size):
                     yield chunk
         except PlatinumError:
@@ -888,33 +1069,37 @@ class _AsyncVolumes:
             raise PlatinumConnectionError(None, f"Shared Volume archive download failed: {e}") from e
 
     async def stat(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/stat", query={"path": path}))
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/files/stat", query={"path": path}))
 
-    async def list_files(self, volume_id: str, *, path: Optional[str] = None,
-                         cursor: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                                     query={"path": path, "cursor": cursor, "limit": limit}))
+    async def list_files(self, volume_id: str, path: Optional[str] = None, *, recursive: bool = False) -> List[dict[str, Any]]:
+        out = await self._c.request("GET", _volume_path(volume_id, "/files"),
+                                    query={"path": path, "recursive": "true" if recursive else None})
+        return cast("List[dict[str, Any]]", out.get("entries", []) if isinstance(out, dict) else out)
 
     async def mkdir(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/mkdir", json={"path": path}))
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/files/mkdir", json={"path": path}))
 
-    async def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                                     json={"path": path, "recursive": recursive}))
+    async def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> None:
+        await self._c.request("DELETE", _volume_path(volume_id, "/files"),
+                              query={"path": path, "recursive": "true" if recursive else None})
 
-    async def copy(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/copy",
-                                     json={"source_path": source_path, "destination_path": destination_path}))
+    async def remove(self, volume_id: str, path: str, *, recursive: bool = False) -> None:
+        await self.delete_file(volume_id, path, recursive=recursive)
+
+    async def copy(self, volume_id: str, src_paths: Union[str, List[str]], dst: str, *, recursive: bool = False) -> None:
+        sources = [src_paths] if isinstance(src_paths, str) else list(src_paths)
+        await self._c.request("POST", _volume_path(volume_id, "/files/copy"),
+                              json={"src_paths": sources, "dst": dst, "recursive": recursive})
 
     async def move(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/move",
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/files/move",
                                      json={"source_path": source_path, "destination_path": destination_path}))
 
     async def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
                       content_type: Optional[str] = None) -> dict[str, Any]:
         if operation != "download":
             raise ValueError("Shared Volume upload presigns are disabled; use upload()")
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/presign",
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/files/presign",
                                json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
                                                     "content_type": content_type})))
 
@@ -953,7 +1138,7 @@ class _AsyncGitWorkspaces:
                                mount_path: Optional[str] = None,
                                idempotency_key: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/git/workspaces",
+            "POST", f"/v1/volumes/{await _avolume_id(self._c, volume_id)}/git/workspaces",
             json=_compact({"project_id": project_id, "sandbox_id": sandbox_id,
                            "branch": branch, "base_commit": base_commit, "mount_path": mount_path}),
             headers=_volume_idempotency_headers(idempotency_key)))
@@ -1051,7 +1236,9 @@ class AsyncSandbox:
         while True:
             last = await self.refresh()
             st = last.get("state")
-            if st == target:
+            # Volumes are mounted just after the sandbox starts; ``running``
+            # means usable, so a mount still attaching keeps the wait going.
+            if st == target and not (target == "running" and _volume_mount_pending(last)):
                 return last
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
                 raise PlatinumError(0, last, f"sandbox {_resource_id_segment(self.id, 'sandbox id')} terminal: {st}", "terminal_state")
@@ -1096,13 +1283,15 @@ class AsyncSandbox:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resize",
                                      json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    async def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
+    async def fork(self, volumes: Optional[Literal["reattach", "omit"]] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json=_compact({"volume_policy": volume_policy})))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork",
+            json=_compact({"volumes": _volume_reattach(volumes)})))
 
-    async def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
+    async def clone(self, snapshot_id: Optional[str] = None,
+                    volumes: Optional[Literal["reattach", "omit"]] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/clone",
-                                     json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
+                                     json=_compact({"snapshot_id": snapshot_id, "volumes": _volume_reattach(volumes)})))
 
     async def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                        clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:

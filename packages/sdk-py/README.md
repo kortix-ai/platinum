@@ -112,33 +112,34 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `volumes.*` · `regions.list()` · `me()` · `health.check()` |
 | Results | `ExecResult(stdout, stderr, exit_code, duration_ms, lang)` with `.check()` |
 
-### JuiceFS Shared Volumes
+### Volumes
 
-With the independent JuiceFS feature enabled:
+A volume is addressed by its id (`vol_...`) or its name:
 
 ```python
-# Returns the volume named "data", creating it (and waiting for it) if absent.
-vol = dn.volumes.get_or_create("data", type="shared", driver="juicefs", size_gib=20, inode_quota=100_000)
-dn.volumes.attach(vol["id"], sbx.id, "/mnt/data")
-
-# Choose the key yourself when a retry must be safe across process restarts.
-dn.volumes.resize(vol["id"], 40, idempotency_key=f"resize-{vol['id']}-40")
+# Returns the volume named "data", creating it (and waiting until it is ready) if absent.
+vol = dn.volumes.get_or_create("data", size_gib=20)
+sbx = dn.sandboxes.create(template="pt-base", volumes=[{"volume": "data", "mount_path": "/mnt/data"}])
+dn.volumes.mount("data", "sbx_123", "/mnt/data", read_only=True)  # into a running sandbox
+dn.volumes.upload_files("data", {"config.json": b"{}", "model.bin": "/local/model.bin"})
+print(dn.volumes.list_files("data", recursive=True))
+dn.volumes.resize("data", 40)
 ```
 
-Every lifecycle write (sync and async) sends an `Idempotency-Key`. The SDK
-generates one per call when you pass none and never retries on its own. If a
-call fails with an unknown outcome (lost response, timeout, 5xx), the key it
-sent is on the error as `err.idempotency_key`: resend it with
-`idempotency_key=err.idempotency_key` to recover the same operation instead of
-starting a second one. Pass your own `idempotency_key` when a retry must survive
-a process restart or comes from your own retry loop. `volumes.barrier(id)`
-returns the key it used as `idempotency_key` on the receipt.
-`get_operation` and `wait_operation` only read the durable operation. Restore is fork-only. See the
-[JuiceFS client parity guide](../../docs/juicefs-client-parity.md) for the
-cross-client contract. When `juicefsGitWorkspacesEnabled` is discovered,
-`volumes.git` / `async_volumes.git` expose public project/workspace lifecycle
-and project usage reconciliation. Git reads return either content or
-`{"pending": True, "error": ...}` and never a host command id, path, remote,
+Lifecycle calls (`create`, `update`/`rename`/`resize`, `delete`, `mount`/`unmount`,
+`create_snapshot`/`delete_snapshot`) wait until the server has finished by default;
+pass `wait=False` to get the resource back in its transitional status instead. Every
+failure is a typed error with one of the API's codes on `.code` (`not_found`,
+`in_use`, `quota_exceeded`, ...); `QuotaExceededError` carries `limit` and `requested`,
+and a 503 `unavailable` carries `retry_after_seconds`. The SDK never retries on its own.
+
+The durable-operation routes (`restore_snapshot`, `reconcile_usage`, `barrier`,
+`volumes.git`) send an `Idempotency-Key`, minted per call when you pass none; after an
+unknown outcome, resend `idempotency_key=err.idempotency_key` to recover the same
+operation. `get_operation` and `wait_operation` only read it. When
+`juicefsGitWorkspacesEnabled` is discovered, `volumes.git` exposes public
+project/workspace lifecycle and project usage reconciliation; Git reads return either
+content or `{"pending": True, "error": ...}` and never a host command id, path, remote,
 gitdir, or credential.
 
 Run something that outlives the call — `exec` kills its process group the moment it
