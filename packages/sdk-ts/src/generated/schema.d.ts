@@ -1595,6 +1595,8 @@ export interface components {
             via?: string;
             warm?: boolean;
             exposed?: components["schemas"]["ExposedPort"][];
+            /** @description Present only when the request waited for running and a requested volume mount failed while it waited. Each entry has state `failed`; the sandbox is running without that mount. */
+            volume_attachments?: components["schemas"]["SandboxVolumeAttachment"][];
         };
         ExecResponse: {
             result: components["schemas"]["ExecResult"];
@@ -1938,6 +1940,8 @@ export interface components {
             juicefs: {
                 enabled: boolean;
                 available: boolean;
+                /** @description Whether a volume snapshot (and a volume created from one) can be taken now. */
+                snapshots_available?: boolean;
             };
         };
         /** @description Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume. */
@@ -2303,16 +2307,23 @@ export interface components {
             path?: string;
             /** @description invalid_argument on close: files still missing parts. */
             incomplete?: string[];
+            /** @description unavailable: false when the feature is not enabled on this deployment or organization, so no retry will succeed (no Retry-After is sent). */
+            retryable?: boolean;
         };
         VolumeInfo: {
             id: string;
             name: string;
-            /** @enum {string} */
-            status: "creating" | "ready" | "deleting" | "failed";
+            /**
+             * @description creating, resizing and deleting are transitional. While resizing, size_gib is still the previous size.
+             * @enum {string}
+             */
+            status: "creating" | "ready" | "resizing" | "deleting" | "failed";
             size_gib: number;
             /** @description Bytes stored, null until the volume has been measured. */
             used_bytes: number | null;
             created_at: string;
+            /** @description false for an older Local or object-storage volume: it can still be read and deleted, but not mounted. */
+            mountable?: boolean;
         };
         VolumeMount: {
             volume_id: string;
@@ -5744,6 +5755,8 @@ export interface operations {
                         id: string;
                         state: string;
                         host_id?: string | null;
+                        /** @description Present only when a volume mount failed while the request waited for running. */
+                        volume_attachments?: components["schemas"]["SandboxVolumeAttachment"][];
                     };
                 };
             };

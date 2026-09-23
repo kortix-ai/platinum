@@ -4,10 +4,10 @@ import { describe, test, expect } from 'bun:test';
 import {
   Platinum, Sandbox, Template, ExecResult,
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
-  NotFoundError, ConflictError, RateLimitError, ServerError,
+  NotFoundError, ConflictError, RateLimitError, ServerError, ServiceUnavailableError, QuotaExceededError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
   AtomicReplaceUnsupportedError,
-  serializeVolumeCreateSpec, volumeGiBToBytes, volumeSizeGiB,
+  volumeGiBToBytes,
   MAX_EXEC_TIMEOUT_MS,
 } from '../src/index.js';
 
@@ -131,76 +131,291 @@ describe('Volume capacity', () => {
     expect(volumeGiBToBytes(5)).toBe(5_368_709_120);
   });
 
-  test('sizeGiB serializes to the frozen size_gb wire field', async () => {
-    const { dn, calls } = client(() => json(201, { id: 'vol_1', name: 'data', type: 'local', size_gb: 5, state: 'available' }));
-    await dn.volumes.create({ name: 'data', type: 'local', sizeGiB: 5 });
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'data', type: 'local', size_gb: 5 });
-    // Both spellings, disagreeing, is a volume of the wrong size. Refuse it
-    // rather than silently picking a winner.
-    expect(() => serializeVolumeCreateSpec({ size_gb: 4, sizeGiB: 5 })).toThrow(ValidationError);
-    expect(serializeVolumeCreateSpec({ size_gb: 5, sizeGiB: 5 })).toEqual({ size_gb: 5 });
+  test('a quota refusal is a QuotaExceededError carrying the numbers', async () => {
+    const { dn } = client(() => json(413, { error: 'size_gib exceeds the limit', code: 'quota_exceeded', limit: 5, requested: 64 }));
+    const err = await dn.volumes.create({ name: 'too-big', size_gib: 64 }).catch((e) => e);
+    expect(err).toBeInstanceOf(QuotaExceededError);
+    expect(err).toMatchObject({ status: 413, code: 'quota_exceeded', limit: 5, requested: 64 });
   });
 
-  test('capacity is readable under a name that states its unit', () => {
-    expect(volumeSizeGiB({ size_gb: 20, capacity: { gib: 20 } })).toBe(20);
-    // An older control plane sends only the frozen field; it means the same.
-    expect(volumeSizeGiB({ size_gb: 20 })).toBe(20);
-  });
-
-  test('a refusal above the maximum arrives with the numbers on the body', async () => {
-    const { dn } = client(() => json(413, {
-      error: 'volume capacity of 64 GiB exceeds the 5 GiB maximum for this organization',
-      code: 'volume_capacity_above_max', requested_gib: 64, max_gib: 5, unit: 'GiB',
-    }));
-    try {
-      await dn.volumes.create({ name: 'too-big', type: 'local', sizeGiB: 64 });
-      throw new Error('expected a refusal');
-    } catch (error: any) {
-      expect(error).toBeInstanceOf(PlatinumError);
-      expect(error.code).toBe('volume_capacity_above_max');
-      expect(error.body.max_gib).toBe(5);
-      expect(error.body.unit).toBe('GiB');
-    }
+  test('unavailable is a retryable ServiceUnavailableError with Retry-After', async () => {
+    const { dn } = client(() => json(503, { error: 'retry shortly', code: 'unavailable' }, { 'retry-after': '30' }));
+    const err = await dn.volumes.get('data').catch((e) => e);
+    expect(err).toBeInstanceOf(ServiceUnavailableError);
+    expect(err).toBeInstanceOf(ServerError);
+    expect(err.retryAfterSeconds).toBe(30);
   });
 });
 
-describe('Shared Volumes', () => {
-  test('serializes named create, explicit create-time attachment, and direct file APIs without dropping subpath/mode', async () => {
+/** Read a tar back: names (PAX path records applied) and contents. */
+async function untar(body: unknown): Promise<Map<string, Uint8Array>> {
+  const bytes = new Uint8Array(await new Response(body as BodyInit).arrayBuffer());
+  const dec = new TextDecoder();
+  const out = new Map<string, Uint8Array>();
+  let paxPath: string | undefined;
+  for (let off = 0; off + 512 <= bytes.length;) {
+    const h = bytes.subarray(off, off + 512);
+    if (h.every((b) => b === 0)) break;
+    const field = (a: number, n: number) => dec.decode(h.subarray(a, a + n)).replace(/\0.*$/s, '');
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 32 : h[i]!;
+    expect(parseInt(field(148, 8), 8)).toBe(sum);
+    const size = parseInt(field(124, 12), 8);
+    const data = bytes.slice(off + 512, off + 512 + size);
+    const type = field(156, 1);
+    if (type === 'x') paxPath = /\d+ path=(.*)\n/.exec(dec.decode(data))?.[1];
+    else { out.set(paxPath ?? field(0, 100), data); paxPath = undefined; }
+    off += 512 + Math.ceil(size / 512) * 512;
+  }
+  return out;
+}
+
+describe('Volumes', () => {
+  const vol = { id: 'vol_1', name: 'data', status: 'ready', size_gib: 10, used_bytes: null, created_at: 't' };
+  const mount = { volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/data', read_only: true, sub_path: 'users/a', status: 'attached' };
+  const snap = { id: 'vsnap_1', name: 'nightly', volume_id: 'vol_1', status: 'ready', created_at: 't' };
+
+  test('every call speaks the /v1/volumes shapes', async () => {
     const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/vol_1/files/download') return new Response('dataset', { status: 200 });
-      return json(200, { id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available' });
+      const p = call.url.pathname;
+      if (call.method === 'DELETE') return new Response(null, { status: 204 });
+      if (p === '/v1/volumes' && call.method === 'GET') return json(200, { volumes: [vol] });
+      if (p.endsWith('/mounts')) return call.method === 'GET' ? json(200, { mounts: [mount] }) : json(200, mount);
+      if (p.endsWith('/files/content')) return new Response('abc', { status: 206, headers: { etag: '"e1"' } });
+      if (p.endsWith('/files')) return json(200, { entries: [{ path: 'a.txt', type: 'file', size: 3, mtime: 't' }] });
+      if (p.endsWith('/files/copy')) return new Response(null, { status: 204 });
+      if (p.endsWith('/snapshots')) return call.method === 'GET' ? json(200, { snapshots: [snap] }) : json(201, snap);
+      if (p === '/v1/sandboxes') return json(201, { id: 'sbx_2', state: 'provisioning' });
+      if (call.method === 'PATCH') return json(200, { ...vol, name: 'data2', size_gib: 20 });
+      return json(200, vol);
     });
-    await dn.volumes.create({ name: 'project-data', type: 'shared', size_gb: 20 });
-    await dn.volumes.resize('vol_1', 25);
-    await dn.sandboxes.create({ template: 'pt-base', volumes: [{ volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' }] });
-    await dn.volumes.attach('vol_1', 'sbx_1', { mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    await dn.volumes.files.mkdir('vol_1', 'datasets');
-    const response = await dn.volumes.files.download('vol_1', 'datasets/a.txt');
-    expect(await response.text()).toBe('dataset');
+    expect(await dn.volumes.create({ name: 'data', size_gib: 10 })).toEqual(vol as any);
+    expect(await dn.volumes.list()).toEqual([vol] as any);
+    await dn.volumes.get('data');
+    await dn.volumes.update('data', { name: 'data2', size_gib: 20 });
+    expect(await dn.volumes.mount('data', 'sbx_1', '/mnt/data', { readOnly: true, subPath: 'users/a' })).toEqual(mount as any);
+    expect(await dn.volumes.mounts('data')).toEqual([mount] as any);
+    await dn.volumes.unmount('data', 'sbx_1', { mountPath: '/mnt/data' });
+    expect(await dn.volumes.files.list('data', { path: 'dir', recursive: true })).toHaveLength(1);
+    const read = await dn.volumes.files.read('data', 'a.txt', { range: { start: 0, end: 2 }, ifMatch: '"e1"' });
+    expect(await read.text()).toBe('abc');
+    await dn.volumes.files.remove('data', 'dir', { recursive: true });
+    await dn.volumes.files.copy('data', ['a.txt', 'b.txt'], 'backup');
+    expect(await dn.volumes.snapshots.create('data', { name: 'nightly' })).toEqual(snap as any);
+    expect(await dn.volumes.snapshots.list('data')).toEqual([snap] as any);
+    await dn.volumes.snapshots.delete('data', 'vsnap_1');
+    await dn.volumes.delete('data');
+    await dn.sandboxes.create({ template: 'pt-base', volumes: [{ volume: 'data', mount_path: '/mnt/data', read_only: true, sub_path: 'users/a' }] });
 
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'project-data', type: 'shared', size_gb: 20 });
-    expect(JSON.parse(String(calls[1].body))).toEqual({ size_gb: 25 });
-    expect(JSON.parse(String(calls[2].body)).volumes).toEqual([
-      { volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' },
+    expect(calls.map((c) => `${c.method} ${c.url.pathname}${c.url.search}`)).toEqual([
+      'POST /v1/volumes',
+      'GET /v1/volumes',
+      'GET /v1/volumes/data',
+      'PATCH /v1/volumes/data',
+      'POST /v1/volumes/data/mounts',
+      'GET /v1/volumes/data/mounts',
+      'DELETE /v1/volumes/data/mounts/sbx_1?mount_path=%2Fmnt%2Fdata',
+      'GET /v1/volumes/data/files?path=dir&recursive=true',
+      'GET /v1/volumes/data/files/content?path=a.txt',
+      'DELETE /v1/volumes/data/files?path=dir&recursive=true',
+      'POST /v1/volumes/data/files/copy',
+      'POST /v1/volumes/data/snapshots',
+      'GET /v1/volumes/data/snapshots',
+      'DELETE /v1/volumes/data/snapshots/vsnap_1',
+      'DELETE /v1/volumes/data',
+      'POST /v1/sandboxes',
     ]);
-    expect(JSON.parse(String(calls[3].body))).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    // Every lifecycle mutation carries a key; the server ignores it for
-    // Local/object-FUSE volumes. Each logical call gets its own.
-    const keys = [calls[0], calls[1], calls[3]].map((c) => c.headers?.get('idempotency-key'));
-    for (const k of keys) expect(k).toMatch(UUID);
-    expect(new Set(keys).size).toBe(3);
-    expect(calls[5].url.searchParams.get('path')).toBe('datasets/a.txt');
+    const body = (i: number) => (calls[i]!.body === undefined ? undefined : JSON.parse(String(calls[i]!.body)));
+    expect(body(0)).toEqual({ name: 'data', size_gib: 10 });
+    expect(body(3)).toEqual({ name: 'data2', size_gib: 20 });
+    expect(body(4)).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/data', read_only: true, sub_path: 'users/a' });
+    expect(calls[8]!.headers?.get('range')).toBe('bytes=0-2');
+    expect(calls[8]!.headers?.get('if-match')).toBe('"e1"');
+    // The remove selector travels in the query; a DELETE body is dropped by proxies.
+    expect(calls[9]!.body).toBeUndefined();
+    expect(body(10)).toEqual({ src_paths: ['a.txt', 'b.txt'], dst: 'backup' });
+    expect(body(11)).toEqual({ name: 'nightly' });
+    expect(body(15).volumes).toEqual([{ volume: 'data', mount_path: '/mnt/data', read_only: true, sub_path: 'users/a' }]);
+    expect('volume_ids' in body(15)).toBe(false);
   });
 
-  test('streaming download preserves typed errors instead of returning a failed Response', async () => {
-    const { dn } = client(() => json(404, { error: 'file not found', code: 'not_found' }));
-    await expect(dn.volumes.files.download('vol_1', 'gone')).rejects.toBeInstanceOf(NotFoundError);
+  test('a 202 is waited out by polling; wait:false returns it as it is', async () => {
+    let gets = 0;
+    const { dn, calls } = client((call) => {
+      if (call.method === 'POST') return json(202, { ...vol, status: 'creating' });
+      return json(200, { ...vol, status: gets++ === 0 ? 'creating' : 'ready' });
+    });
+    expect((await dn.volumes.create({ name: 'data' }, { wait: false })).status).toBe('creating');
+    expect((await dn.volumes.create({ name: 'data' })).status).toBe('ready');
+    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
+      'POST /v1/volumes', 'POST /v1/volumes', 'GET /v1/volumes/vol_1', 'GET /v1/volumes/vol_1',
+    ]);
   });
 
-  test('adds the known length without buffering byte-like uploads and rejects unbounded streams', async () => {
+  test('a volume that fails while creating is an error, not a result', async () => {
+    const { dn } = client((call) => (call.method === 'POST' ? json(202, { ...vol, status: 'creating' }) : json(200, { ...vol, status: 'failed' })));
+    await expect(dn.volumes.create({ name: 'data' })).rejects.toMatchObject({ code: 'volume_failed' });
+  });
+
+  test('mount waits until attached; unmount and delete wait until gone', async () => {
+    let listed = 0;
+    let got = 0;
+    const { dn } = client((call) => {
+      const p = call.url.pathname;
+      if (p.endsWith('/mounts') && call.method === 'POST') return json(202, { ...mount, status: 'attaching' });
+      if (p.endsWith('/mounts')) {
+        listed++;
+        if (listed === 1) return json(200, { mounts: [mount] });
+        return json(200, { mounts: listed === 2 ? [{ ...mount, status: 'detaching' }] : [] });
+      }
+      if (call.method === 'DELETE' && p.includes('/mounts/')) return json(202, { ...mount, status: 'detaching' });
+      if (call.method === 'DELETE') return json(202, { ...vol, status: 'deleting' });
+      return got++ === 0 ? json(200, { ...vol, status: 'deleting' }) : json(404, { error: 'volume not found', code: 'not_found' });
+    });
+    expect((await dn.volumes.mount('vol_1', 'sbx_1', '/mnt/data')).status).toBe('attached');
+    await dn.volumes.unmount('vol_1', 'sbx_1');
+    expect(listed).toBe(3);
+    await dn.volumes.delete('vol_1');
+    expect(got).toBe(2);
+  });
+
+  test('a mounted volume refuses delete with ConflictError in_use', async () => {
+    const { dn } = client(() => json(409, { error: 'volume is mounted', code: 'in_use' }));
+    await expect(dn.volumes.delete('data')).rejects.toMatchObject({ name: 'ConflictError', code: 'in_use' });
+  });
+
+  test('delete waits out a mount that is only detaching, then deletes', async () => {
+    let deletes = 0; let listed = 0; let got = 0;
+    const { dn } = client((call) => {
+      const p = call.url.pathname;
+      if (call.method === 'DELETE') return deletes++ === 0 ? json(409, { error: 'volume is mounted', code: 'in_use' }) : json(202, { ...vol, status: 'deleting' });
+      if (p.endsWith('/mounts')) return json(200, { mounts: listed++ < 2 ? [{ volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/data', read_only: false, sub_path: '', status: 'detaching' }] : [] });
+      return got++ === 0 ? json(200, { ...vol, status: 'deleting' }) : json(404, { error: 'volume not found', code: 'not_found' });
+    });
+    await dn.volumes.delete('vol_1');
+    expect(deletes).toBe(2);
+  });
+
+  test('getOrCreate asks the server to return an existing volume; getByName filters the list', async () => {
+    const { dn, calls } = client((call) => (call.method === 'POST'
+      ? json(200, vol)
+      : json(200, { volumes: call.url.searchParams.get('name') === 'data' ? [vol] : [] })));
+    expect((await dn.volumes.getOrCreate('data', { size_gib: 10 })).id).toBe('vol_1');
+    expect(JSON.parse(String(calls[0]!.body))).toEqual({ name: 'data', size_gib: 10, if_exists: 'return' });
+    expect((await dn.volumes.getByName('data')).id).toBe('vol_1');
+    await expect(dn.volumes.getByName('limits')).rejects.toBeInstanceOf(NotFoundError);
+    expect(calls[1]!.url.search).toBe('?name=data');
+  });
+
+  test('clone and fork send the volumes policy', async () => {
+    const { dn, calls } = client(() => json(200, { id: 'sbx_2', state: 'resuming' }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await sbx.fork({ volumes: 'omit' });
+    await sbx.clone({ volumes: 'reattach', snapshotId: 'snap_1' });
+    expect(JSON.parse(String(calls[0]!.body))).toEqual({ volumes: 'omit' });
+    expect(JSON.parse(String(calls[1]!.body))).toEqual({ snapshot_id: 'snap_1', volumes: 'reattach' });
+  });
+
+  test('uploadMany sends small files as a tar and large files as checksummed parts, then closes', async () => {
+    const MiB = 1024 * 1024;
+    const big = new Uint8Array(64 * MiB + 1);
+    big[0] = 7; big[big.length - 1] = 9;
+    const longPath = `deep/${'x'.repeat(120)}/file.txt`;
+    const tars: unknown[] = [];
+    const parts: Array<{ n: number; size: number; bytes: number; sha: string | null }> = [];
+    const { dn, calls } = client((call) => {
+      const p = call.url.pathname;
+      if (p === '/v1/volumes/data/uploads') return json(201, { id: 'vbu_1', state: 'open', force: true, expires_at: 't' });
+      if (p.endsWith('/entries')) { tars.push(call.body); return json(200, { written: 2, directories: 0, bytes: 5 }); }
+      if (p.endsWith('/parts')) {
+        const q = call.url.searchParams;
+        parts.push({ n: Number(q.get('n')), size: Number(q.get('size')), bytes: (call.body as Uint8Array).byteLength, sha: call.headers!.get('x-pt-sha256') });
+        return json(200, { sha256: call.headers!.get('x-pt-sha256') });
+      }
+      if (p.endsWith('/close')) return json(200, { id: 'vbu_1', state: 'closed', force: true, expires_at: 't', completed: ['big.bin'] });
+      throw new Error(`unexpected ${call.method} ${p}`);
+    });
+    const result = await dn.volumes.files.uploadMany('data', [
+      { path: '/a.txt', data: 'hi' },
+      { path: longPath, data: new Uint8Array([1, 2, 3]) },
+      { path: 'big.bin', data: big },
+    ], { force: true });
+    expect(result).toEqual({ upload_id: 'vbu_1', files: 3, bytes: 5 + big.length });
+    expect(JSON.parse(String(calls[0]!.body))).toEqual({ force: true });
+    expect(tars).toHaveLength(1);
+    const files = await untar(tars[0]);
+    expect([...files.keys()]).toEqual(['a.txt', longPath]);
+    expect(new TextDecoder().decode(files.get('a.txt'))).toBe('hi');
+    expect([...files.get(longPath)!]).toEqual([1, 2, 3]);
+    expect(parts.sort((a, b) => a.n - b.n).map((p) => [p.n, p.size, p.bytes])).toEqual([
+      [0, big.length, 32 * MiB], [1, big.length, 32 * MiB], [2, big.length, 1],
+    ]);
+    for (const p of parts) expect(p.sha).toMatch(/^[0-9a-f]{64}$/);
+    expect(calls.at(-1)!.url.pathname).toBe('/v1/volumes/data/uploads/vbu_1/close');
+  });
+
+  test('a failed uploadMany aborts its session and rethrows', async () => {
+    const { dn, calls } = client((call) => {
+      if (call.url.pathname === '/v1/volumes/data/uploads') return json(201, { id: 'vbu_1', state: 'open', force: false, expires_at: 't' });
+      if (call.method === 'DELETE') return new Response(null, { status: 204 });
+      return json(409, { error: 'path already exists; set force to overwrite', code: 'already_exists', path: 'a.txt' });
+    });
+    await expect(dn.volumes.files.uploadMany('data', [{ path: 'a.txt', data: 'hi' }])).rejects.toMatchObject({ code: 'already_exists' });
+    expect(calls.at(-1)!.method).toBe('DELETE');
+    expect(calls.at(-1)!.url.pathname).toBe('/v1/volumes/data/uploads/vbu_1');
+  });
+
+  test('a name with dots is a valid volume reference', async () => {
+    const { dn, calls } = client(() => json(200, { ...vol, name: 'my.data' }));
+    await dn.volumes.get('my.data');
+    expect(calls[0]!.url.pathname).toBe('/v1/volumes/my.data');
+    await expect(dn.volumes.get('..')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+  });
+
+  test('a resize is waited out while resizing, and a refused one is an error', async () => {
+    let gets = 0;
+    const { dn } = client((call) => call.method === 'PATCH'
+      ? json(202, { ...vol, status: 'resizing' })
+      : json(200, { ...vol, status: gets++ === 0 ? 'resizing' : 'ready' }));
+    await expect(dn.volumes.resize('data', 20)).rejects.toMatchObject({ code: 'volume_resize_failed' });
+    expect(gets).toBe(2);
+  });
+
+  test('an entries batch whose answer was lost resends only the files that did not land', async () => {
+    const tars: unknown[] = [];
+    const { dn } = client((call) => {
+      const p = call.url.pathname;
+      if (p === '/v1/volumes/data/uploads') return json(201, { id: 'vbu_1', state: 'open', force: false, expires_at: 't' });
+      if (p.endsWith('/entries')) {
+        tars.push(call.body);
+        return tars.length === 1 ? json(503, { error: 'lost', code: 'unavailable' }) : json(200, { written: 1, directories: 0, bytes: 2 });
+      }
+      if (p === '/v1/volumes/data/files') return json(200, { entries: [{ path: 'a.txt', type: 'file', size: 2, mtime: 't' }] });
+      if (p.endsWith('/close')) return json(200, { id: 'vbu_1', state: 'closed', force: false, expires_at: 't', completed: [] });
+      throw new Error(`unexpected ${call.method} ${p}`);
+    });
+    await dn.volumes.files.uploadMany('data', [{ path: 'a.txt', data: 'hi' }, { path: 'b.txt', data: 'yo' }], { retries: 1 });
+    expect(tars).toHaveLength(2);
+    expect([...(await untar(tars[1])).keys()]).toEqual(['b.txt']);
+  });
+
+  test('older id-only routes resolve a volume name first', async () => {
+    const { dn, calls } = client((call) => json(200, call.url.pathname === '/v1/volumes/data' ? vol : { path: 'a', size_bytes: 1 }));
+    await dn.volumes.files.stat('data', 'a');
+    await dn.volumes.files.stat('vol_1', 'a');
+    expect(calls.map((c) => c.url.pathname)).toEqual(['/v1/volumes/data', '/v1/volumes/vol_1/files/stat', '/v1/volumes/vol_1/files/stat']);
+  });
+
+  test('streaming read preserves typed errors instead of returning a failed Response', async () => {
+    const { dn } = client(() => json(404, { error: 'path not found', code: 'not_found' }));
+    await expect(dn.volumes.files.read('vol_1', 'gone')).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  test('a single-file upload adds the known length without buffering and rejects unbounded streams', async () => {
     const { dn, calls } = client(() => json(200, { path: 'datasets/a.bin', size_bytes: 3 }));
     const body = new Uint8Array([1, 2, 3]);
     await dn.volumes.files.upload('vol_1', 'datasets/a.bin', body);
+    expect(calls[0].method).toBe('PUT');
     expect(calls[0].headers?.get('content-length')).toBe('3');
     expect(calls[0].body).toBe(body);
 
@@ -212,32 +427,7 @@ describe('Shared Volumes', () => {
     expect(calls[1].body).toBe(stream);
   });
 
-  test('serializes explicit volume snapshot create, restore, list, and delete', async () => {
-    const { dn, calls } = client(() => json(200, { id: 'vsnap_1', volume_id: 'vol_1', state: 'ready' }));
-    await dn.volumes.snapshots.create('vol_1');
-    await dn.volumes.snapshots.list('vol_1');
-    await dn.volumes.snapshots.restore('vol_1', 'vsnap_1');
-    await dn.volumes.snapshots.delete('vol_1', 'vsnap_1');
-    expect(calls.map((call) => [call.method, call.url.pathname])).toEqual([
-      ['POST', '/v1/volumes/vol_1/snapshots'],
-      ['GET', '/v1/volumes/vol_1/snapshots'],
-      ['POST', '/v1/volumes/vol_1/snapshots/vsnap_1/restore'],
-      ['DELETE', '/v1/volumes/vol_1/snapshots/vsnap_1'],
-    ]);
-  });
-
-  test('surfaces asynchronous deletion and can request only in-progress tombstones', async () => {
-    const { dn, calls } = client((call) => call.method === 'DELETE'
-      ? json(202, { id: 'vol_1', state: 'deleting' })
-      : json(200, [{ id: 'vol_1', name: 'project', type: 'shared', state: 'deleting', deletion_started_at: '2026-08-24T00:00:00Z' }]));
-    await dn.volumes.list({ includeDeleting: true });
-    const deletion = await dn.volumes.delete('vol_1');
-    expect(calls[0].url.searchParams.get('include_deleting')).toBe('true');
-    expect(calls[0].url.searchParams.has('include_deleted')).toBe(false);
-    expect(deletion).toEqual({ id: 'vol_1', state: 'deleting' });
-  });
-
-  test('models JuiceFS create/reconcile/restore-fork operations with one stable caller recovery key', async () => {
+  test('restore and usage reconcile are durable operations with one stable caller recovery key', async () => {
     const { dn, calls } = client((call) => {
       if (call.url.pathname === '/v1/volume-operations/op_1') {
         return json(200, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'succeeded', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', completed_at: '2026-08-28T00:00:01Z', poll_after_ms: null });
@@ -245,52 +435,38 @@ describe('Shared Volumes', () => {
       if (call.url.pathname.endsWith('/usage/reconcile')) {
         return json(202, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'dispatched', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', poll_after_ms: 1 });
       }
-      if (call.url.pathname.endsWith('/restore')) {
-        return json(202, { operation: { id: 'op_restore', operation_id: 'op_restore', kind: 'restore', state: 'dispatched', created_at: '2026-08-28T00:00:00Z' }, target_volume_id: 'vol_fork', source_volume_id: 'vol_j', snapshot_id: 'vsnap_1' });
-      }
-      return json(202, { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_create' });
+      return json(202, { operation: { id: 'op_restore', operation_id: 'op_restore', kind: 'restore', state: 'dispatched', created_at: '2026-08-28T00:00:00Z' }, target_volume_id: 'vol_fork', source_volume_id: 'vol_j', snapshot_id: 'vsnap_1' });
     });
-    const created = await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 }, { idempotencyKey: 'recover-create-1' });
-    expect(created).toMatchObject({ driver: 'juicefs', inode_quota: 1000, operation_id: 'op_create' });
     const reconcile = await dn.volumes.usage.reconcile('vol_j', { idempotencyKey: 'recover-usage-1' });
     expect(reconcile.operation_id).toBe('op_1');
     const finished = await dn.volumes.operations.wait('op_1', { timeoutMs: 100 });
     expect(finished.state).toBe('succeeded');
     const restored = await dn.volumes.snapshots.restore('vol_j', 'vsnap_1', { name: 'j-fork', idempotencyKey: 'recover-restore-1' });
     expect(restored).toMatchObject({ target_volume_id: 'vol_fork', source_volume_id: 'vol_j' });
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
-    expect(calls[0].headers?.get('idempotency-key')).toBe('recover-create-1');
-    expect(calls[1].headers?.get('idempotency-key')).toBe('recover-usage-1');
-    expect(calls[3].headers?.get('idempotency-key')).toBe('recover-restore-1');
+    expect(calls[0]!.headers?.get('idempotency-key')).toBe('recover-usage-1');
+    expect(calls[2]!.headers?.get('idempotency-key')).toBe('recover-restore-1');
   });
 
-  test('a JuiceFS create without a key sends a minted UUID; each logical call gets its own', async () => {
-    const { dn, calls } = client(() => json(202, { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_create' }));
-    await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', sizeGiB: 4, inode_quota: 1000 });
-    await dn.volumes.attach('vol_j', 'sbx_1', { mountPath: '/mnt/j' });
-    await dn.volumes.detach('vol_j', { sandboxId: 'sbx_1', mountPath: '/mnt/j' });
-    await dn.volumes.resize('vol_j', 8);
-    await dn.volumes.snapshots.create('vol_j');
+  test('without a key each durable call sends its own minted UUID', async () => {
+    const { dn, calls } = client(() => json(202, { id: 'op_1', operation_id: 'op_1', state: 'dispatched' }));
     await dn.volumes.snapshots.restore('vol_j', 'vsnap_1');
-    await dn.volumes.snapshots.delete('vol_j', 'vsnap_1');
     await dn.volumes.usage.reconcile('vol_j');
-    await dn.volumes.delete('vol_j');
     // No hidden retry: exactly one request per call, each with one key.
-    expect(calls).toHaveLength(9);
+    expect(calls).toHaveLength(2);
     const keys = calls.map((c) => c.headers?.get('idempotency-key'));
     for (const k of keys) expect(k).toMatch(UUID);
-    expect(new Set(keys).size).toBe(9);
+    expect(new Set(keys).size).toBe(2);
   });
 
   test('mints a v4 UUID from getRandomValues where randomUUID is missing, and omits the header with no Web Crypto', async () => {
     const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto')!;
     const real = globalThis.crypto;
-    const { dn, calls } = client(() => json(200, { id: 'vol_1' }));
+    const { dn, calls } = client(() => json(200, { id: 'op_1' }));
     try {
       Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { getRandomValues: (a: Uint8Array) => real.getRandomValues(a) } });
-      await dn.volumes.resize('vol_1', 2);
+      await dn.volumes.usage.reconcile('vol_1');
       Object.defineProperty(globalThis, 'crypto', { configurable: true, value: undefined });
-      await dn.volumes.resize('vol_1', 3);
+      await dn.volumes.usage.reconcile('vol_1');
     } finally {
       Object.defineProperty(globalThis, 'crypto', original);
     }
@@ -298,25 +474,16 @@ describe('Shared Volumes', () => {
     expect(calls[1]!.headers?.get('idempotency-key')).toBeNull();
   });
 
-  test('a caller-supplied key is sent verbatim instead of a minted one', async () => {
-    const { dn, calls } = client(() => json(202, { id: 'vol_j', operation_id: 'op_create' }));
-    await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', sizeGiB: 4, inode_quota: 1000 }, { idempotencyKey: 'order-42:create-volume' });
-    expect(calls[0]!.headers?.get('idempotency-key')).toBe('order-42:create-volume');
-  });
-
-  test('a failed create carries its minted key; resending it recovers the same operation', async () => {
+  test('a failed durable call carries its minted key; resending it recovers the same operation', async () => {
     let n = 0;
     const { dn, calls } = client(() => (n++ === 0
       ? json(503, { error: 'upstream reset', code: 'unavailable' })
-      : json(202, { id: 'vol_j', operation_id: 'op_create' })));
-    const spec = { name: 'j', type: 'shared' as const, driver: 'juicefs' as const, sizeGiB: 4, inode_quota: 1000 };
-    const err = await dn.volumes.create(spec).catch((e) => e);
+      : json(202, { id: 'op_1', operation_id: 'op_1' })));
+    const err = await dn.volumes.usage.reconcile('vol_j').catch((e) => e);
     expect(err).toBeInstanceOf(ServerError);
     expect(err.idempotencyKey).toMatch(UUID);
-    // The SDK did not retry on its own: one request so far.
     expect(calls).toHaveLength(1);
-    await dn.volumes.create(spec, { idempotencyKey: err.idempotencyKey });
-    expect(calls).toHaveLength(2);
+    await dn.volumes.usage.reconcile('vol_j', { idempotencyKey: err.idempotencyKey });
     expect(calls[1]!.headers?.get('idempotency-key')).toBe(calls[0]!.headers?.get('idempotency-key')!);
   });
 
@@ -1308,61 +1475,5 @@ describe('durability barriers', () => {
     expect(status.state).toBe('unverified');
     expect(calls[0]!.method).toBe('GET');
     expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/sync');
-  });
-});
-
-describe('volumes.getOrCreate', () => {
-  const vol = { id: 'vol_j', name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'available' };
-  const spec = { type: 'shared' as const, driver: 'juicefs' as const, sizeGiB: 4, inode_quota: 1000 };
-
-  test('returns the existing volume without creating', async () => {
-    const { dn, calls } = client(() => json(200, vol));
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got.id).toBe('vol_j');
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual(['GET /v1/volumes/by-name']);
-    expect(calls[0]!.url.searchParams.get('name')).toBe('data');
-  });
-
-  test('creates when absent, waits on the durable operation, and returns the volume', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return json(404, { error: 'volume not found' });
-      if (call.method === 'POST') return json(202, { ...vol, state: 'pending', operation_id: 'op_c' });
-      if (call.url.pathname === '/v1/volume-operations/op_c') return json(200, { id: 'op_c', operation_id: 'op_c', kind: 'create', state: 'succeeded', volume_id: 'vol_j', poll_after_ms: null });
-      return json(200, vol);
-    });
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got).toMatchObject({ id: 'vol_j', state: 'available' });
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
-      'GET /v1/volumes/by-name', 'POST /v1/volumes', 'GET /v1/volume-operations/op_c', 'GET /v1/volumes/vol_j',
-    ]);
-    expect(JSON.parse(String(calls[1]!.body))).toEqual({ name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
-    expect(calls[1]!.headers?.get('idempotency-key')).toMatch(UUID);
-  });
-
-  test('a concurrent creator winning the race (409 duplicate_name) resolves to its volume', async () => {
-    let lookups = 0;
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return lookups++ === 0 ? json(404, { error: 'volume not found' }) : json(200, vol);
-      return json(409, { error: 'a volume with this name already exists', code: 'duplicate_name' });
-    });
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got.id).toBe('vol_j');
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual(['GET /v1/volumes/by-name', 'POST /v1/volumes', 'GET /v1/volumes/by-name']);
-  });
-
-  test('a failed create operation throws instead of returning a broken volume', async () => {
-    const { dn } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return json(404, { error: 'volume not found' });
-      if (call.method === 'POST') return json(202, { ...vol, state: 'pending', operation_id: 'op_c' });
-      return json(200, { id: 'op_c', operation_id: 'op_c', kind: 'create', state: 'failed', error: 'format failed', poll_after_ms: null });
-    });
-    await expect(dn.volumes.getOrCreate('data', spec)).rejects.toMatchObject({ code: 'volume_create_failed' });
-  });
-
-  test('other create errors propagate', async () => {
-    const { dn } = client((call) => (call.url.pathname === '/v1/volumes/by-name'
-      ? json(404, { error: 'volume not found' })
-      : json(409, { error: 'busy', code: 'something_else' })));
-    await expect(dn.volumes.getOrCreate('data', spec)).rejects.toMatchObject({ code: 'something_else' });
   });
 });

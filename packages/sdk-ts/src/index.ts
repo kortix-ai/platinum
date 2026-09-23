@@ -31,7 +31,7 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 
 // ───────────────────────── types ─────────────────────────
 
-import { portSegment, resourceIdSegment } from './resource-id.js';
+import { portSegment, resourceIdSegment, volumeRefSegment } from './resource-id.js';
 
 export interface PlatinumOptions {
   apiUrl?: string;       // default: process.env.PT_API_URL ?? 'http://127.0.0.1:3000'
@@ -43,10 +43,6 @@ export interface PlatinumOptions {
 
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
-export type VolumeType = 'local' | 'shared';
-/** Never infer JuiceFS from type=shared: object_fuse and juicefs are distinct products. */
-export type VolumeDriver = 'local' | 'object_fuse' | 'juicefs';
-export type VolumeMode = 'rw' | 'ro';
 
 export type JuicefsOperationState = 'pending' | 'dispatched' | 'running' | 'succeeded' | 'failed' | 'uncertain' | 'cancelled';
 export type JuicefsOperationKind =
@@ -92,25 +88,6 @@ export interface JuicefsVolumeOperation {
   created_at?: string;
   completed_at?: string | null;
   poll_after_ms?: number | null;
-}
-
-export interface JuicefsVolumeCreateResponse {
-  id: string;
-  name: string;
-  type: 'shared';
-  driver: 'juicefs';
-  size_gb: number;
-  inode_quota: number;
-  state: 'pending';
-  operation_id: string;
-}
-
-export interface JuicefsCheckpointResponse {
-  id: string;
-  volume_id: string;
-  driver: 'juicefs';
-  /** Stable public operation receipt for both first admission and replay. */
-  operation: JuicefsVolumeOperation;
 }
 
 export interface JuicefsRestoreForkResponse {
@@ -208,102 +185,138 @@ export interface JuicefsGitReadContent { status?: string; diff?: string; log?: s
  * this shape. */
 export interface JuicefsGitProjectUsageResponse { project_id: string; operation: JuicefsGitOperationReceipt; }
 
-/** A concrete mount requested at sandbox creation. `volume_ids` remains the
- * legacy Local Volume shorthand; use this descriptor for Shared Volumes and
- * any attachment whose mount path differs from the volume default. */
-export interface VolumeAttachmentSpec {
-  volume_id: string;
+/** A volume mount requested when a sandbox is created (also the shape clone
+ * and fork carry over). `volume` is a volume id (vol_...) or its name. */
+export interface VolumeMountSpec {
+  volume: string;
+  /** Absolute guest path, outside the system directories. */
   mount_path: string;
-  subpath?: string;
-  mode?: VolumeMode;
+  read_only?: boolean;
+  /** Mount only this directory of the volume (volume-relative). */
+  sub_path?: string;
+}
+
+/** `creating`, `resizing` and `deleting` are transitional; `failed` needs a
+ *  delete. While `resizing`, `size_gib` is still the previous size. */
+export type VolumeStatus = 'creating' | 'ready' | 'resizing' | 'deleting' | 'failed';
+
+/** A persistent volume. One kind, addressed by id or by name. */
+export interface Volume {
+  id: string;
+  name: string;
+  status: VolumeStatus;
+  /** Capacity in GiB (2^30 bytes). */
+  size_gib: number;
+  /** Bytes stored, or `null` until the volume has been measured. `null` is
+   *  unknown, not empty: only `0` means empty. */
+  used_bytes: number | null;
+  created_at: string;
+  /** `false` for an older Local or object-storage volume: still listed so it
+   *  can be read and deleted, but it cannot be mounted. */
+  mountable?: boolean;
 }
 
 export interface VolumeCreateSpec {
-  /** User-visible, organization-unique name. Renaming never moves data. */
-  /** Required for Shared Volumes; optional legacy Local callers receive a deterministic name. */
-  name?: string;
-  type?: VolumeType;
-  /** Local is the only Local driver; Shared must choose object_fuse or juicefs explicitly for new integrations. */
-  driver?: VolumeDriver;
-  /**
-   * Capacity in GiB (2^30 bytes). The wire field is `size_gb` and the `gb` is a
-   * frozen legacy spelling — it has always meant gibibytes, never 10^9 bytes.
-   * Prefer `sizeGiB`, which is the same value under a name that says so.
-   */
-  size_gb?: number;
-  /**
-   * Capacity in GiB (2^30 bytes). Serialized as `size_gb`, which means the same
-   * thing; this is the spelling to reach for in new code. Supplying both is a
-   * ValidationError rather than a silent winner.
-   */
-  sizeGiB?: number;
-  /** Required for driver='juicefs'. This is the logical inode hard quota. */
-  inode_quota?: number;
-  /** Local Volume default mount path; Shared Volumes set it per attachment. */
-  mount_path?: string;
-  /** Local Volume host selection / optional running-sandbox auto-attach. */
-  sandbox_id?: string;
-  host_id?: string;
+  /** Organization-unique: 1-64 of A-Z a-z 0-9 . _ - and not starting with `vol_`. */
+  name: string;
+  /** Capacity in GiB (2^30 bytes). The organization default when omitted. */
+  size_gib?: number;
+  /** Create the volume as a copy of this snapshot (vsnap_...). */
+  from_snapshot?: string;
+  /** `return`: answer with the existing volume of this name instead of a
+   *  409 `already_exists`. Default `error`. */
+  if_exists?: 'error' | 'return';
 }
 
-export interface VolumeAttachment {
-  id: string;
+/** A change to a volume: rename, resize, or both. Renaming never moves data. */
+export interface VolumeUpdateSpec {
+  name?: string;
+  size_gib?: number;
+}
+
+/** How long a mutating call waits for a transitional state to settle. The API
+ * answers 202 with the resource when an operation outlasts its own inline wait;
+ * with `wait` (the default) the SDK then polls until it finishes. */
+export interface VolumeWaitOptions {
+  /** Default true. False returns the first answer, possibly transitional. */
+  wait?: boolean;
+  /** Default 300000 (5 min). */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface VolumeMount {
   volume_id: string;
   sandbox_id: string;
-  host_id?: string | null;
   mount_path: string;
-  subpath: string;
-  mode: VolumeMode;
-  driver?: VolumeDriver | null;
-  /**
-   * What this mount actually guarantees. Sent for EVERY storage implementation,
-   * because a missing answer was being read as a guarantee.
-   *
-   * On the shared paths, two sandboxes appending to one file silently lose and
-   * tear writes, and `flock`/`fcntl` are not visible inside a guest — so the
-   * usual workaround for the first problem is unavailable too. Give each
-   * concurrent writer its own file.
-   *
-   * A host-local volume is an ordinary POSIX filesystem inside its one guest,
-   * so appends and locks behave normally; `attachment_model: 'single-writer'`
-   * says there is never a second writer rather than claiming a sharing
-   * guarantee it does not offer.
-   */
-  consistency?: VolumeConsistency;
-  state: 'pending' | 'attached' | 'detaching' | 'detached' | 'failed' | string;
-  error?: string | null;
-  attached_at?: string | null;
-  detached_at?: string | null;
-  created_at?: string;
-  updated_at?: string;
+  read_only: boolean;
+  /** Volume-relative directory that is mounted; `''` is the whole volume. */
+  sub_path: string;
+  status: 'attaching' | 'attached' | 'detaching' | 'failed';
 }
 
-/** What a mounted volume actually guarantees. Reported for every driver. */
-export interface VolumeConsistency {
-  model: 'close-to-open' | 'whole-object-replace' | 'posix' | string;
-  atomic_append: boolean;
-  advisory_locks: boolean;
-  /**
-   * Whether `mmap(MAP_SHARED)` works on this mount. False on the shared
-   * drivers, where it fails with ENODEV for reads as well as writes;
-   * `MAP_PRIVATE` is unaffected. Most embedded databases memory-map their data
-   * file and therefore need a host-local volume.
-   */
-  shared_mmap: boolean;
-  /**
-   * Whether extended attributes are carried. False on the shared drivers,
-   * where `setxattr`/`getxattr` fail with ENOTSUP.
-   */
-  extended_attributes: boolean;
-  shared_file_writes: 'unsafe' | 'single-writer' | string;
-  /**
-   * Whether more than one live read-write attachment can exist at once. This
-   * is the organization's effective policy, not a property of the driver: a
-   * second concurrent read-write attachment is refused by default and is
-   * admitted only where an operator has granted it.
-   */
-  attachment_model: 'single-writer' | 'multi-writer' | string;
-  safe_pattern: string;
+export interface VolumeSnapshot {
+  id: string;
+  name: string | null;
+  volume_id: string;
+  status: 'creating' | 'ready' | 'deleting' | 'failed';
+  created_at: string;
+}
+
+export interface VolumeFileEntry {
+  /** Volume-relative path. */
+  path: string;
+  type: 'file' | 'directory' | 'symlink' | 'other';
+  size: number;
+  mtime: string;
+}
+
+/** A batch upload session: one writer however many files it carries. */
+export interface VolumeBatchUpload {
+  id: string;
+  state: 'open' | 'closing' | 'closed' | 'aborted' | 'expired';
+  /** Whether existing paths are overwritten. Without it nothing is replaced. */
+  force: boolean;
+  expires_at: string | null;
+}
+
+export interface VolumeBatchUploadStatus extends VolumeBatchUpload {
+  /** Large files started with parts, and which of their parts arrived. */
+  files: Array<{ path: string; size: number; part_count: number; received_parts: number[]; completed: boolean }>;
+}
+
+/** Large files travel as parts of exactly this size (the last one shorter). */
+export const VOLUME_UPLOAD_PART_BYTES = 32 * 1024 * 1024;
+/** Files up to this size travel inside a tar of entries; larger ones as parts. */
+export const VOLUME_UPLOAD_ENTRY_MAX_BYTES = 64 * 1024 * 1024;
+
+export type VolumeUploadData = Uint8Array | ArrayBuffer | Blob | string;
+
+export interface VolumeUploadManyProgress {
+  uploadId: string;
+  uploadedBytes: number;
+  totalBytes: number;
+  filesDone: number;
+  fileCount: number;
+}
+
+export interface VolumeUploadManyOptions {
+  /** Overwrite paths that already exist. Default false: an existing path is a
+   *  409 `already_exists` naming it. */
+  force?: boolean;
+  /** Requests in flight at once (default 4). Memory is bounded by
+   *  concurrency x 32 MiB for large files. */
+  concurrency?: number;
+  /** Attempts per request after the first, for transient failures (default 3). */
+  retries?: number;
+  onProgress?: (p: VolumeUploadManyProgress) => void;
+  signal?: AbortSignal;
+}
+
+export interface VolumeUploadManyResult {
+  upload_id: string;
+  files: number;
+  bytes: number;
 }
 
 /**
@@ -478,101 +491,6 @@ export interface VolumeSyncStatus {
   caveat?: string;
 }
 
-export interface Volume {
-  id: string;
-  name: string;
-  type: VolumeType;
-  driver: VolumeDriver;
-  /**
-   * The one customer-facing product word. Everything created since the storage
-   * products were unified is `'volume'`, whichever implementation serves it.
-   * The two legacy values mark rows written earlier whose behaviour differs in
-   * ways a UI must be able to show — badge them, do not name the engine.
-   */
-  kind?: 'volume' | 'local-legacy' | 'shared-object-legacy' | string;
-  /**
-   * Whether this volume constrains where its sandbox can run. `reason` is a
-   * stable code, not display text: `single_host_backed` means the bytes live
-   * on one machine, so a sandbox mounting it is scheduled there.
-   */
-  placement?: { pinned: boolean; reason?: 'single_host_backed' | string };
-  /** Declared capacity. `gib` is 2^30 bytes; `bytes` saves you the arithmetic. */
-  capacity?: { gib: number; bytes: number };
-  /** What this volume guarantees once mounted. Present for every driver. */
-  consistency?: VolumeConsistency;
-  /** Where an acknowledged write has actually landed. Present for every driver. */
-  durability?: VolumeDurability;
-  /**
-   * Declared capacity in GiB (2^30 bytes), despite the `gb` in this frozen wire
-   * name. Identical to `capacity.gib`. Use {@link volumeSizeGiB} to read it
-   * under a name that states the unit.
-   */
-  size_gb: number;
-  state: string;
-  host_id?: string | null;
-  mount_path?: string | null;
-  attachment_count?: number;
-  attachments?: VolumeAttachment[];
-  /**
-   * Observed bytes, or `null` when usage has never been measured for this
-   * volume. `null` is UNKNOWN, not empty: a volume holding gigabytes reads
-   * `null` until its first reading completes, and only `0` means empty.
-   */
-  usage_bytes?: number | null;
-  inode_quota?: number | null;
-  /** Observed inodes, or `null` when usage has never been measured. */
-  usage_inodes?: number | null;
-  /** Correction the last reading applied; `null` until one has completed. */
-  usage_drift_bytes?: number | null;
-  usage_drift_inodes?: number | null;
-  usage_reconciled_at?: string | null;
-  generation?: number;
-  write_locked?: boolean;
-  object_count?: number;
-  usage_updated_at?: string | null;
-  created_at?: string;
-  deleted_at?: string | null;
-  deletion_started_at?: string | null;
-  deletion_completed_at?: string | null;
-  deletion_error?: string | null;
-  [key: string]: unknown;
-}
-
-export interface VolumeDeleteResponse {
-  id: string;
-  state: 'deleting' | 'deleted';
-}
-
-export interface VolumeRenameResponse { id: string; name: string; type: VolumeType; }
-export interface LocalVolumeAttachResponse {
-  id: string; attachment_id: string; sandbox_id: string; mount_path: string;
-  device_path?: string; state?: 'attaching' | 'attached';
-}
-export interface LocalVolumeDetachResponse {
-  id: string; attachment_id?: string; state: 'detaching' | 'available';
-}
-export type VolumeAttachResponse = VolumeAttachment | LocalVolumeAttachResponse;
-export type VolumeDetachResponse = VolumeAttachment | LocalVolumeDetachResponse;
-
-export interface VolumeSnapshot {
-  id: string;
-  volume_id: string;
-  type?: VolumeType;
-  driver?: VolumeDriver;
-  state: 'creating' | 'ready' | 'failed' | 'deleted' | 'restored' | string;
-  manifest_key?: string | null;
-  object_count?: number;
-  size_bytes?: number;
-  logical_bytes?: number;
-  inode_count?: number;
-  error?: string | null;
-  source_generation?: number | null;
-  restore_volume_id?: string | null;
-  retention_until?: string | null;
-  created_at?: string;
-  completed_at?: string | null;
-}
-
 /**
  * Options for a direct Shared Volume upload. The control plane deliberately
  * requires a byte length so it can admit an upload against the volume quota
@@ -704,6 +622,63 @@ function multipartSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** A ustar archive of regular files, as a Blob so file-backed Blob data is
+ * never copied. A path longer than the 100-byte name field travels in a PAX
+ * extended header. */
+/** Bytes one regular file adds to a {@link volumeTar} archive. */
+function volumeTarEntryBytes(path: string, size: number): number {
+  const block = (n: number) => Math.ceil(n / 512) * 512;
+  const name = new TextEncoder().encode(path).byteLength;
+  // A long name travels in a pax record of about its own length first.
+  const pax = name > 100 ? 512 + block(name + 32) : 0;
+  return pax + 512 + block(size);
+}
+
+function volumeTar(entries: ReadonlyArray<{ path: string; data: Uint8Array | ArrayBuffer | Blob; size: number }>): Blob {
+  const enc = new TextEncoder();
+  const parts: BlobPart[] = [];
+  const pad = (n: number) => { const r = n % 512; if (r) parts.push(new Uint8Array(512 - r)); };
+  const header = (name: Uint8Array, size: number, type: string) => {
+    const h = new Uint8Array(512);
+    const put = (off: number, len: number, value: string | Uint8Array) => {
+      const bytes = typeof value === 'string' ? enc.encode(value) : value;
+      h.set(bytes.subarray(0, len), off);
+    };
+    const octal = (n: number, len: number) => n.toString(8).padStart(len - 1, '0') + '\0';
+    put(0, 100, name);
+    put(100, 8, '0000644\0');
+    put(108, 8, '0000000\0');
+    put(116, 8, '0000000\0');
+    put(124, 12, octal(size, 12));
+    put(136, 12, octal(Math.floor(Date.now() / 1000), 12));
+    put(148, 8, '        ');
+    put(156, 1, type);
+    put(257, 6, 'ustar\0');
+    put(263, 2, '00');
+    let sum = 0;
+    for (const b of h) sum += b;
+    put(148, 8, sum.toString(8).padStart(6, '0') + '\0 ');
+    parts.push(h);
+  };
+  for (const e of entries) {
+    const name = enc.encode(e.path);
+    if (name.byteLength > 100) {
+      const record = (len: number) => `${len} path=${e.path}\n`;
+      let len = enc.encode(record(0)).byteLength;
+      while (enc.encode(record(len)).byteLength !== len) len = enc.encode(record(len)).byteLength;
+      const pax = enc.encode(record(len));
+      header(enc.encode('PaxHeader'), pax.byteLength, 'x');
+      parts.push(pax);
+      pad(pax.byteLength);
+    }
+    header(name, e.size, '0');
+    parts.push(e.data as BlobPart);
+    pad(e.size);
+  }
+  parts.push(new Uint8Array(1024));
+  return new Blob(parts, { type: 'application/x-tar' });
+}
+
 function sharedVolumeContentLength(
   body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>,
   supplied?: number,
@@ -776,16 +751,6 @@ function isManualRecoveryJuicefsOperation(op: JuicefsVolumeOperation): boolean {
   return op.state === 'uncertain' && op.manual_required === true;
 }
 
-export interface SharedVolumeFileEntry {
-  path: string;
-  name?: string;
-  type?: 'file' | 'directory';
-  size_bytes?: number;
-  etag?: string | null;
-  last_modified?: string | null;
-  [key: string]: unknown;
-}
-
 /** Inline declarative image spec — alternative to `template`. Mirror of
  *  `POST /v1/templates/from-spec` body, minus `name`/`version` (Platinum
  *  derives `inline-<hash>` deterministically). Identical specs across any
@@ -829,12 +794,9 @@ export interface SandboxSpec {
   env?:               Record<string, string>;
   /** Alias of `env` for E2B compatibility. Both are merged. */
   envVars?:           Record<string, string>;
-  /** Pre-existing volume IDs to attach at create-time. */
-  volume_ids?:        string[];
-  /** Explicit Local/Shared Volume attachments. This supports distinct mount
-   * paths, Shared Volume subpaths, and read-only mode. May be mixed with the
-   * legacy `volume_ids` shorthand. */
-  volumes?:           VolumeAttachmentSpec[];
+  /** Volumes to mount at boot: `[{ volume, mount_path, read_only?, sub_path? }]`
+   *  where `volume` is a volume id or name. */
+  volumes?:           VolumeMountSpec[];
   /** OpenSSH public keys, one per line — written to /root/.ssh/authorized_keys. */
   ssh_keys?:          string[];
   /** Default language for `runCode` calls. */
@@ -1278,46 +1240,18 @@ export function serializeSecretAttach(entry: SecretAttach): unknown {
 const serializeAttachList = (list: readonly SecretAttach[] | undefined): unknown[] | undefined =>
   (list === undefined ? undefined : list.map(serializeSecretAttach));
 
-/** Rebuild a volume attachment rather than spreading caller input so the wire
+/** Rebuild a volume mount rather than spreading caller input, so the wire
  * shape cannot silently carry a misspelled security-relevant field. */
-export function serializeVolumeAttachment(entry: VolumeAttachmentSpec): Record<string, unknown> {
-  const out: Record<string, unknown> = {
-    volume_id: entry.volume_id,
-    mount_path: entry.mount_path,
-  };
-  if (entry.subpath !== undefined) out.subpath = entry.subpath;
-  if (entry.mode !== undefined) out.mode = entry.mode;
+export function serializeVolumeMount(entry: VolumeMountSpec): Record<string, unknown> {
+  const out: Record<string, unknown> = { volume: entry.volume, mount_path: entry.mount_path };
+  if (entry.read_only !== undefined) out.read_only = entry.read_only;
+  if (entry.sub_path !== undefined) out.sub_path = entry.sub_path;
   return out;
 }
 
-/**
- * Capacity in GiB (2^30 bytes), read under a name that states its unit.
- *
- * Prefers `capacity.gib` and falls back to the frozen `size_gb` wire field,
- * which means the same thing and is what an older control plane sends.
- */
-export function volumeSizeGiB(volume: Pick<Volume, 'size_gb'> & { capacity?: { gib?: number } }): number {
-  const fromCapacity = volume.capacity?.gib;
-  return typeof fromCapacity === 'number' ? fromCapacity : volume.size_gb;
-}
-
-/** GiB (2^30 bytes) → bytes, so no caller reaches for 10^9 by accident. */
+/** GiB (2^30 bytes) to bytes, so no caller reaches for 10^9 by accident. */
 export function volumeGiBToBytes(gib: number): number {
   return gib * (1024 ** 3);
-}
-
-/**
- * `sizeGiB` and `size_gb` name the same number. Serialize exactly one, and
- * refuse rather than pick a winner when a caller sends both with different
- * values — a silent choice there is a volume of the wrong size.
- */
-export function serializeVolumeCreateSpec(spec: VolumeCreateSpec): Record<string, unknown> {
-  const { sizeGiB, ...rest } = spec;
-  if (sizeGiB === undefined) return { ...rest };
-  if (rest.size_gb !== undefined && rest.size_gb !== sizeGiB) {
-    throw new ValidationError(0, undefined, 'volume create received both sizeGiB and size_gb with different values; they are the same field (GiB, 2^30 bytes)', 'invalid_volume_size');
-  }
-  return { ...rest, size_gb: sizeGiB };
 }
 
 function toAttachedSecret(raw: unknown): AttachedSecret {
@@ -1554,7 +1488,7 @@ import {
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
-  NotFoundError, ConflictError, RateLimitError, ServerError,
+  NotFoundError, ConflictError, RateLimitError, ServerError, ServiceUnavailableError, QuotaExceededError,
   PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
   AtomicReplaceUnsupportedError,
 } from './errors.js';
@@ -1749,6 +1683,170 @@ export class Platinum {
     }
   }
 
+  /** Volume id for the older routes, which address a volume by id only. A
+   *  name is resolved with one lookup. */
+  private async _volumeRef(ref: string): Promise<string> {
+    const segment = volumeRefSegment(ref);
+    return segment.startsWith('vol_') ? segment : (await this.volumes.get(ref)).id;
+  }
+
+  /** Poll `settled` until it answers true, with a bounded backoff. */
+  private async _pollVolumes(what: string, settled: () => Promise<boolean>, opts?: VolumeWaitOptions): Promise<void> {
+    const timeoutMs = opts?.timeoutMs ?? 300_000;
+    const deadline = Date.now() + timeoutMs;
+    let delay = 250;
+    for (;;) {
+      if (opts?.signal?.aborted) throw new PlatinumConnectionError(undefined, `waiting for ${what} aborted by caller`);
+      if (await settled()) return;
+      if (Date.now() + delay > deadline) throw new PlatinumTimeoutError(undefined, `${what} did not finish within ${timeoutMs}ms`);
+      await multipartSleep(delay, opts?.signal);
+      delay = Math.min(delay * 2, 2_000);
+    }
+  }
+
+  /** The entries of a batch that are not on the volume yet: a path counts as
+   *  landed when it is a file of the same size. One listing per directory. */
+  private async _entriesNotLanded<T extends { path: string; size: number }>(id: string, entries: ReadonlyArray<T>): Promise<T[]> {
+    const landed = new Map<string, number>();
+    const dirs = new Set(entries.map((f) => f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : ''));
+    for (const dir of dirs) {
+      try {
+        for (const e of await this.volumes.files.list(id, { path: dir })) if (e.type === 'file') landed.set(e.path, e.size);
+      } catch (e) {
+        if (!(e instanceof NotFoundError)) throw e;
+      }
+    }
+    return entries.filter((f) => landed.get(f.path) !== f.size);
+  }
+
+  /** Wait out a `creating` or `resizing` volume; a `failed` one is an error,
+   *  never a result. With `sizeGiB`, a resize that settled at another size
+   *  (the host refused it) is an error too. */
+  private async _settleVolume(volume: Volume, opts?: VolumeWaitOptions & { sizeGiB?: number }): Promise<Volume> {
+    const failed = (v: Volume) => new PlatinumError(0, v, `volume ${v.name} failed; delete it and try again`, 'volume_failed');
+    const moving = (v: Volume) => v.status === 'creating' || v.status === 'resizing';
+    if (volume.status === 'failed') throw failed(volume);
+    if (!moving(volume) || opts?.wait === false) return this._checkResized(volume, opts);
+    let current = volume;
+    await this._pollVolumes(`volume ${volume.name}`, async () => {
+      current = await this.volumes.get(volume.id);
+      if (current.status === 'failed') throw failed(current);
+      return !moving(current);
+    }, opts);
+    return this._checkResized(current, opts);
+  }
+
+  private _checkResized(volume: Volume, opts?: VolumeWaitOptions & { sizeGiB?: number }): Volume {
+    if (opts?.sizeGiB === undefined || opts.wait === false || volume.status !== 'ready' || volume.size_gib === opts.sizeGiB) return volume;
+    throw new PlatinumError(0, volume, `volume ${volume.name} could not be resized to ${opts.sizeGiB} GiB; it is still ${volume.size_gib} GiB`, 'volume_resize_failed');
+  }
+
+  private async _uploadMany(id: string, files: ReadonlyArray<{ path: string; data: VolumeUploadData }>, opts: VolumeUploadManyOptions = {}): Promise<VolumeUploadManyResult> {
+    const up = this.volumes.uploads;
+    const retries = opts.retries ?? 3;
+    const concurrency = Math.max(1, Math.min(opts.concurrency ?? 4, 32));
+    const withRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await fn();
+        } catch (e) {
+          if (attempt >= retries || !multipartRetryable(e) || opts.signal?.aborted) throw e;
+          await multipartSleep(Math.min(1000 * 2 ** attempt, 15_000), opts.signal);
+        }
+      }
+    };
+    const items = files.map((f) => {
+      const data = typeof f.data === 'string' ? new TextEncoder().encode(f.data) : f.data;
+      return { path: f.path.replace(/^\/+/, ''), data, size: multipartSourceSize(data) };
+    });
+    const totalBytes = items.reduce((a, f) => a + f.size, 0);
+    const session = await up.open(id, { force: opts.force });
+    let uploadedBytes = 0;
+    let filesDone = 0;
+    const report = () => opts.onProgress?.({ uploadId: session.id, uploadedBytes, totalBytes, filesDone, fileCount: items.length });
+
+    // Small files share tar batches of up to one entry's worth of bytes each;
+    // a large file is a list of parts. Every unit is one request.
+    type Unit = () => Promise<void>;
+    const units: Unit[] = [];
+    let batch: typeof items = [];
+    let batchBytes = 0;
+    const flush = () => {
+      if (!batch.length) return;
+      const entries = batch;
+      units.push(async () => {
+        // Not withRetry: without force every file lands create-only, so a
+        // batch whose answer was lost may have landed in part, and resending
+        // it whole would be refused on the first file that is already there.
+        // A retry resends only the files that have not landed.
+        let pending = entries;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await up.putEntries(id, session.id, volumeTar(pending), { signal: opts.signal });
+            break;
+          } catch (e) {
+            if (attempt >= retries || !multipartRetryable(e) || opts.signal?.aborted) throw e;
+            await multipartSleep(Math.min(1000 * 2 ** attempt, 15_000), opts.signal);
+            if (!opts.force) pending = await this._entriesNotLanded(id, pending);
+            if (!pending.length) break;
+          }
+        }
+        uploadedBytes += entries.reduce((a, f) => a + f.size, 0);
+        filesDone += entries.length;
+        report();
+      });
+      batch = [];
+      batchBytes = 0;
+    };
+    const partsLeft = new Map<string, number>();
+    for (const f of items) {
+      if (f.size <= VOLUME_UPLOAD_ENTRY_MAX_BYTES) {
+        // The budget is the tar itself (headers and padding included), so
+        // many tiny files cannot build a request over the server's body cap.
+        const bytes = volumeTarEntryBytes(f.path, f.size);
+        if (batch.length && batchBytes + bytes > VOLUME_UPLOAD_ENTRY_MAX_BYTES) flush();
+        batch.push(f);
+        batchBytes += bytes;
+        continue;
+      }
+      const count = Math.ceil(f.size / VOLUME_UPLOAD_PART_BYTES);
+      partsLeft.set(f.path, count);
+      for (let n = 0; n < count; n++) {
+        units.push(async () => {
+          const start = n * VOLUME_UPLOAD_PART_BYTES;
+          const bytes = await multipartSlice(f.data as MultipartUploadSource, start, Math.min(start + VOLUME_UPLOAD_PART_BYTES, f.size));
+          const sha256 = await sha256Hex(bytes);
+          await withRetry(() => up.putPart(id, session.id, { path: f.path, n, size: f.size, bytes, sha256 }, { signal: opts.signal }));
+          uploadedBytes += bytes.byteLength;
+          const left = partsLeft.get(f.path)! - 1;
+          partsLeft.set(f.path, left);
+          if (left === 0) filesDone++;
+          report();
+        });
+      }
+    }
+    flush();
+
+    try {
+      report();
+      let next = 0;
+      let failed: unknown;
+      const worker = async () => {
+        while (failed === undefined && next < units.length) {
+          const unit = units[next++]!;
+          try { await unit(); } catch (e) { if (failed === undefined) failed = e; }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, units.length) }, worker));
+      if (failed !== undefined) throw failed;
+      await withRetry(() => up.close(id, session.id));
+    } catch (e) {
+      await up.abort(id, session.id).catch(() => undefined);
+      throw e;
+    }
+    return { upload_id: session.id, files: items.length, bytes: totalBytes };
+  }
+
   private async _uploadMultipart(id: string, path: string, source: MultipartUploadSource, opts: MultipartUploadOptions = {}): Promise<MultipartUploadResult> {
     const up = this.volumes.files.uploads;
     const size = multipartSourceSize(source);
@@ -1880,7 +1978,7 @@ export class Platinum {
       // the network config is: the object form has exactly three keys and a
       // typo'd fourth silently attaching nothing is worse than a 400.
       if (spec.secrets) body.secrets = serializeAttachList(spec.secrets);
-      if (spec.volumes) body.volumes = spec.volumes.map(serializeVolumeAttachment);
+      if (spec.volumes) body.volumes = spec.volumes.map(serializeVolumeMount);
       const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
       const query = wait
         ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
@@ -1989,108 +2087,206 @@ export class Platinum {
       this.request('POST', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/deliveries/${resourceIdSegment(deliveryId, 'delivery id')}/retry`, {}),
   };
 
-  /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
-   * object_fuse and JuiceFS are distinct Shared drivers. JuiceFS lifecycle
-   * mutations are durable asynchronous operations.
+  /** Persistent volumes: one kind, addressed by id (vol_...) or by name,
+   * mountable into any number of sandboxes at once.
    *
-   * Every lifecycle mutation carries an Idempotency-Key. The SDK mints one per
-   * call when you pass none, and reuses it for that call (the SDK itself never
-   * retries). If the call fails, the key it sent is on the error as
-   * `err.idempotencyKey`; resend it to recover the same operation. Pass your
-   * own `idempotencyKey` when a retry must stay safe across a process restart
-   * or from your own application-level retry loop. */
+   * A mutation answers with the resource once it is done, or with the same
+   * resource in a transitional status (`creating`, `attaching`, `deleting`)
+   * when it outlasts the server's inline wait. By default the SDK then polls
+   * until it settles; pass `{ wait: false }` to return at once. Failures are
+   * typed: 404 NotFoundError, 409 ConflictError (`already_exists`, `in_use`,
+   * `busy`), 413 QuotaExceededError, 503 ServiceUnavailableError (with
+   * `retryAfterSeconds`). */
   readonly volumes = {
-    create: async (spec: VolumeCreateSpec, opts?: VolumeIdempotencyOptions): Promise<Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation> =>
-      this.request('POST', '/v1/volumes', serializeVolumeCreateSpec(spec), { headers: volumeIdempotencyHeaders(opts) }),
-    /**
-     * Return the volume named `name`, creating it from `spec` if none exists.
-     * Names are unique per organization, so the name is the identity: a
-     * concurrent creator that wins the race (409 `duplicate_name`) resolves to
-     * its volume rather than an error. A JuiceFS create is waited on until its
-     * durable operation finishes (`timeoutMs`, default 60 s); a failed one
-     * throws. An existing volume is returned as it is, whatever its state.
-     */
-    getOrCreate: async (name: string, spec: Omit<VolumeCreateSpec, 'name'>, opts?: VolumeIdempotencyOptions & { timeoutMs?: number; signal?: AbortSignal }): Promise<Volume> => {
+    /** Create an empty volume, or a copy of a snapshot with `from_snapshot`. */
+    create: async (spec: VolumeCreateSpec, opts?: VolumeWaitOptions): Promise<Volume> => {
+      const body: Record<string, unknown> = { name: spec.name };
+      if (spec.size_gib !== undefined) body.size_gib = spec.size_gib;
+      if (spec.from_snapshot !== undefined) body.from_snapshot = spec.from_snapshot;
+      if (spec.if_exists !== undefined) body.if_exists = spec.if_exists;
+      const volume = await this.request<Volume>('POST', '/v1/volumes', body, { signal: opts?.signal });
+      return this._settleVolume(volume, opts);
+    },
+    /** The volume named `name`, created from `spec` when there is none. The
+     * name is the identity, so a concurrent creator resolves to one volume. */
+    getOrCreate: async (name: string, spec?: Omit<VolumeCreateSpec, 'name' | 'if_exists'>, opts?: VolumeWaitOptions): Promise<Volume> =>
+      this.volumes.create({ ...spec, name, if_exists: 'return' }, opts),
+    list: async (opts?: { name?: string }): Promise<Volume[]> =>
+      (await this.request<{ volumes: Volume[] }>('GET', '/v1/volumes', undefined, { query: { name: opts?.name } })).volumes,
+    /** By id or by name. */
+    get: async (id: string): Promise<Volume> =>
+      this.request('GET', `/v1/volumes/${volumeRefSegment(id)}`),
+    /** Case-insensitive exact name lookup; throws NotFoundError when absent. */
+    getByName: async (name: string): Promise<Volume> => {
+      const [volume] = await this.volumes.list({ name });
+      if (!volume) throw new NotFoundError(404, { error: 'volume not found', code: 'not_found' }, `volume ${name} not found`, 'not_found');
+      return volume;
+    },
+    /** Rename and/or resize. A resize below current usage blocks further
+     * growth without deleting anything. */
+    update: async (id: string, patch: VolumeUpdateSpec, opts?: VolumeWaitOptions): Promise<Volume> => {
+      const body: Record<string, unknown> = {};
+      if (patch.name !== undefined) body.name = patch.name;
+      if (patch.size_gib !== undefined) body.size_gib = patch.size_gib;
+      const volume = await this.request<Volume>('PATCH', `/v1/volumes/${volumeRefSegment(id)}`, body, { signal: opts?.signal });
+      return this._settleVolume(volume, { ...opts, sizeGiB: patch.size_gib });
+    },
+    rename: async (id: string, name: string): Promise<Volume> => this.volumes.update(id, { name }),
+    resize: async (id: string, sizeGiB: number, opts?: VolumeWaitOptions): Promise<Volume> => this.volumes.update(id, { size_gib: sizeGiB }, opts),
+    /** Delete a volume and its snapshots. A mounted volume is refused with 409
+     * `in_use`: unmount it first. When waiting, a volume whose only mounts are
+     * already `detaching` (an unmount, or a deleted sandbox, still releasing
+     * it) is waited out and the delete retried, instead of refused. */
+    delete: async (id: string, opts?: VolumeWaitOptions): Promise<void> => {
+      const ref = volumeRefSegment(id);
+      const del = () => this.request<Volume | null>('DELETE', `/v1/volumes/${ref}`, undefined, { signal: opts?.signal });
+      let answer: Volume | null;
       try {
-        return await this.volumes.getByName(name);
+        answer = await del();
       } catch (e) {
-        if (!(e instanceof NotFoundError)) throw e;
+        if (!(e instanceof ConflictError) || e.code !== 'in_use' || opts?.wait === false) throw e;
+        const releasing = (mounts: VolumeMount[]) => mounts.length > 0 && mounts.every((m) => m.status === 'detaching');
+        if (!releasing(await this.volumes.mounts(ref).catch(() => []))) throw e;
+        let left: VolumeMount[] = [];
+        await this._pollVolumes(`volume ${id} unmount before delete`, async () => {
+          left = await this.volumes.mounts(ref);
+          return !releasing(left);
+        }, opts);
+        if (left.length) throw e;
+        answer = await del();
       }
-      let created: Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation;
-      try {
-        created = await this.volumes.create({ ...spec, name }, opts?.idempotencyKey === undefined ? undefined : { idempotencyKey: opts.idempotencyKey });
-      } catch (e) {
-        if (e instanceof ConflictError && e.code === 'duplicate_name') return this.volumes.getByName(name);
-        throw e;
-      }
-      const operationId = (created as { operation_id?: unknown }).operation_id;
-      if (typeof operationId !== 'string') return created as Volume;
-      const operation = await this.volumes.operations.wait(operationId, { timeoutMs: opts?.timeoutMs, signal: opts?.signal });
-      if (operation.state !== 'succeeded') {
-        throw new PlatinumError(0, operation, `volume ${name}: create operation ${operationId} ended ${operation.state}${operation.error ? `: ${operation.error}` : ''}`, 'volume_create_failed');
-      }
-      return this.volumes.get(operation.volume_id ?? (created as JuicefsVolumeCreateResponse).id);
+      if (!answer || opts?.wait === false) return;
+      await this._pollVolumes(`volume ${id} delete`, async () => {
+        try { await this.volumes.get(answer.id); return false; } catch (e) { if (e instanceof NotFoundError) return true; throw e; }
+      }, opts);
     },
     /**
      * The effective capacity policy for this organization, resolved server-side
      * by the same function admission uses. Read this rather than hardcoding a
      * maximum: a client constant drifts the moment an operator moves the limit.
-     * Exceeding `capacity.max_gib` returns 413 `volume_capacity_above_max` with
-     * the requested and permitted sizes on the error body.
      */
     limits: async (): Promise<VolumeLimits> =>
       this.request('GET', '/v1/volumes/limits'),
-    list: async (opts?: { includeDeleted?: boolean; includeDeleting?: boolean }): Promise<Volume[]> =>
-      this.request('GET', '/v1/volumes', undefined, { query: {
-        include_deleted: opts?.includeDeleted ? 'true' : undefined,
-        include_deleting: opts?.includeDeleting ? 'true' : undefined,
-      } }),
-    get: async (id: string): Promise<Volume> =>
-      this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`),
-    /** Case-insensitive exact lookup; unlike list(), this is not capped at 200 rows. */
-    getByName: async (name: string): Promise<Volume> =>
-      this.request('GET', '/v1/volumes/by-name', undefined, { query: { name } }),
-    /** Rename without moving the Local backing file or Shared object prefix. */
-    rename: async (id: string, name: string): Promise<VolumeRenameResponse> =>
-      this.request('PATCH', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`, { name }),
-    /** Change a Shared Volume's admitted logical cap. Physical bytes are never
-     * deleted by resize; a JuiceFS cap below current usage blocks growth while
-     * preserving reads and deletes. */
-    resize: async (id: string, sizeGiB: number, opts?: VolumeIdempotencyOptions): Promise<{ id: string; size_gb: number } | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/resize`, { size_gb: sizeGiB }, { headers: volumeIdempotencyHeaders(opts) }),
-    delete: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeDeleteResponse | JuicefsVolumeOperation> =>
-      this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
-    /** All simultaneous Shared Volume attachments. Local Volumes return at most one. */
-    attachments: async (id: string): Promise<VolumeAttachment[]> =>
-      this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/attachments`),
-    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string; subpath?: string; mode?: VolumeMode; idempotencyKey?: string }): Promise<VolumeAttachResponse | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/attach`, {
+    /** Where the volume is mounted. */
+    mounts: async (id: string): Promise<VolumeMount[]> =>
+      (await this.request<{ mounts: VolumeMount[] }>('GET', `/v1/volumes/${volumeRefSegment(id)}/mounts`)).mounts,
+    /** Mount into a running sandbox. Repeating an identical mount returns it. */
+    mount: async (id: string, sandboxId: string, mountPath: string, opts?: VolumeWaitOptions & { readOnly?: boolean; subPath?: string }): Promise<VolumeMount> => {
+      const ref = volumeRefSegment(id);
+      const mount = await this.request<VolumeMount>('POST', `/v1/volumes/${ref}/mounts`, {
         sandbox_id: sandboxId,
-        ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
-        ...(opts?.subpath !== undefined ? { subpath: opts.subpath } : {}),
-        ...(opts?.mode !== undefined ? { mode: opts.mode } : {}),
-      }, { headers: volumeIdempotencyHeaders(opts) }),
-    /** Local Volume detach needs no selector. For a multi-attach Shared
-     * Volume, pass the exact sandbox + mountPath attachment selector. */
-    detach: async (id: string, opts?: { sandboxId?: string; mountPath?: string; idempotencyKey?: string }): Promise<VolumeDetachResponse | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/detach`, {
-        ...(opts?.sandboxId !== undefined ? { sandbox_id: opts.sandboxId } : {}),
-        ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
-      }, { headers: volumeIdempotencyHeaders(opts) }),
-    /** Explicit snapshots are separate from sandbox snapshots. JuiceFS freezes
-     * mounted RW guests behind a lease-bound host RO barrier, clones, then
-     * proves every thaw before this durable operation completes. */
+        mount_path: mountPath,
+        ...(opts?.readOnly !== undefined ? { read_only: opts.readOnly } : {}),
+        ...(opts?.subPath !== undefined ? { sub_path: opts.subPath } : {}),
+      }, { signal: opts?.signal });
+      if (mount.status !== 'attaching' || opts?.wait === false) return mount;
+      let settled: VolumeMount | undefined;
+      await this._pollVolumes(`volume ${id} mount at ${mount.mount_path}`, async () => {
+        settled = (await this.volumes.mounts(ref)).find((m) => m.sandbox_id === mount.sandbox_id && m.mount_path === mount.mount_path);
+        if (!settled || settled.status === 'failed') {
+          throw new PlatinumError(0, settled ?? mount, `volume ${id} could not be mounted at ${mount.mount_path}`, 'volume_mount_failed');
+        }
+        return settled.status === 'attached';
+      }, opts);
+      return settled!;
+    },
+    /** Unmount from a sandbox. `mountPath` is required only when the volume is
+     * mounted at several paths in that sandbox. */
+    unmount: async (id: string, sandboxId: string, opts?: VolumeWaitOptions & { mountPath?: string }): Promise<void> => {
+      const ref = volumeRefSegment(id);
+      const answer = await this.request<VolumeMount | null>('DELETE', `/v1/volumes/${ref}/mounts/${resourceIdSegment(sandboxId, 'sandbox id')}`, undefined, {
+        query: { mount_path: opts?.mountPath }, signal: opts?.signal,
+      });
+      if (!answer || opts?.wait === false) return;
+      await this._pollVolumes(`volume ${id} unmount from ${sandboxId}`, async () =>
+        !(await this.volumes.mounts(ref)).some((m) => m.sandbox_id === answer.sandbox_id && m.mount_path === answer.mount_path), opts);
+    },
+    /** Alias of {@link mount}. */
+    attach: async (id: string, sandboxId: string, mountPath: string, opts?: VolumeWaitOptions & { readOnly?: boolean; subPath?: string }): Promise<VolumeMount> =>
+      this.volumes.mount(id, sandboxId, mountPath, opts),
+    /** Alias of {@link unmount}. */
+    detach: async (id: string, sandboxId: string, opts?: VolumeWaitOptions & { mountPath?: string }): Promise<void> =>
+      this.volumes.unmount(id, sandboxId, opts),
+    /** Alias of {@link mounts}. */
+    attachments: async (id: string): Promise<VolumeMount[]> => this.volumes.mounts(id),
+    /** Point-in-time copies of a volume. A new volume is made from one with
+     * `create({ name, from_snapshot })`. */
     snapshots: {
-      create: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsCheckpointResponse> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+      create: async (id: string, opts?: VolumeWaitOptions & { name?: string }): Promise<VolumeSnapshot> => {
+        const ref = volumeRefSegment(id);
+        const snapshot = await this.request<VolumeSnapshot>('POST', `/v1/volumes/${ref}/snapshots`,
+          opts?.name !== undefined ? { name: opts.name } : {}, { signal: opts?.signal });
+        if (snapshot.status !== 'creating' || opts?.wait === false) return snapshot;
+        let settled: VolumeSnapshot | undefined;
+        await this._pollVolumes(`snapshot ${snapshot.id}`, async () => {
+          settled = (await this.volumes.snapshots.list(ref)).find((s) => s.id === snapshot.id);
+          if (!settled || settled.status === 'failed') {
+            throw new PlatinumError(0, settled ?? snapshot, `snapshot ${snapshot.id} of volume ${id} could not be taken`, 'volume_snapshot_failed');
+          }
+          return settled.status === 'ready';
+        }, opts);
+        return settled!;
+      },
       list: async (id: string): Promise<VolumeSnapshot[]> =>
-        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots`),
-      /** JuiceFS restore is always fork-only: it returns a new target volume id
-       * and never overwrites the source. */
-      restore: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions & { name?: string }): Promise<VolumeSnapshot | JuicefsRestoreForkResponse> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
-      delete: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsVolumeOperation> =>
-        this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
+        (await this.request<{ snapshots: VolumeSnapshot[] }>('GET', `/v1/volumes/${volumeRefSegment(id)}/snapshots`)).snapshots,
+      /** Restore a snapshot as a new volume (the source is never overwritten).
+       * Returns a durable operation; `create({ name, from_snapshot })` does the
+       * same and answers with the new volume. */
+      restore: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions & { name?: string }): Promise<JuicefsRestoreForkResponse> =>
+        this.request('POST', `/v1/volumes/${await this._volumeRef(id)}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
+      delete: async (id: string, snapshotId: string, opts?: VolumeWaitOptions): Promise<void> => {
+        const ref = volumeRefSegment(id);
+        const answer = await this.request<VolumeSnapshot | null>('DELETE', `/v1/volumes/${ref}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}`, undefined, { signal: opts?.signal });
+        if (!answer || opts?.wait === false) return;
+        await this._pollVolumes(`snapshot ${snapshotId} delete`, async () => {
+          const current = (await this.volumes.snapshots.list(ref)).find((s) => s.id === snapshotId);
+          if (current?.status === 'failed') {
+            throw new PlatinumError(0, current, `snapshot ${snapshotId} of volume ${id} could not be deleted; retry`, 'volume_snapshot_delete_failed');
+          }
+          return !current;
+        }, opts);
+      },
+    },
+    /** Batch upload sessions: many files in one writer. Small files (at most
+     * 64 MiB) travel as a tar of entries, larger ones as 32 MiB parts that can
+     * be sent in any order and resumed. `files.uploadMany` drives all of it. */
+    uploads: {
+      open: async (id: string, opts?: { force?: boolean }): Promise<VolumeBatchUpload> =>
+        this.request('POST', `/v1/volumes/${volumeRefSegment(id)}/uploads`, opts?.force ? { force: true } : {}),
+      /** A tar of regular files (each at most 64 MiB) and directories. Each
+       * file lands atomically; without `force` an existing path is refused. */
+      putEntries: async (id: string, uploadId: string, tar: Uint8Array | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: { contentLength?: number; signal?: AbortSignal; timeoutMs?: number }): Promise<{ written: number; directories: number; bytes: number }> =>
+        this.request('PUT', `/v1/volumes/${volumeRefSegment(id)}/uploads/${resourceIdSegment(uploadId, 'upload id')}/entries`, undefined, {
+          rawBody: tar,
+          headers: { 'content-type': 'application/x-tar', 'content-length': String(sharedVolumeContentLength(tar, opts?.contentLength)) },
+          signal: opts?.signal,
+          timeoutMs: opts?.timeoutMs ?? 600_000,
+        }),
+      /** Part `n` (from 0) of the `size`-byte file at `path`: exactly
+       * {@link VOLUME_UPLOAD_PART_BYTES} bytes, the last part shorter. Sending
+       * a part again is answered from the record. */
+      putPart: async (id: string, uploadId: string, part: { path: string; n: number; size: number; bytes: Uint8Array; sha256?: string }, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ sha256: string }> =>
+        this.request('PUT', `/v1/volumes/${volumeRefSegment(id)}/uploads/${resourceIdSegment(uploadId, 'upload id')}/parts`, undefined, {
+          rawBody: part.bytes,
+          query: { path: part.path, n: part.n, size: part.size },
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-length': String(part.bytes.byteLength),
+            ...(part.sha256 ? { 'x-pt-sha256': part.sha256 } : {}),
+          },
+          signal: opts?.signal,
+          timeoutMs: opts?.timeoutMs ?? 600_000,
+        }),
+      /** What has arrived, so an interrupted upload can send only what is missing. */
+      status: async (id: string, uploadId: string): Promise<VolumeBatchUploadStatus> =>
+        this.request('GET', `/v1/volumes/${volumeRefSegment(id)}/uploads/${resourceIdSegment(uploadId, 'upload id')}`),
+      /** Place every fully received large file and release the writer. */
+      close: async (id: string, uploadId: string, opts?: { timeoutMs?: number }): Promise<VolumeBatchUpload & { completed: string[] }> =>
+        this.request('POST', `/v1/volumes/${volumeRefSegment(id)}/uploads/${resourceIdSegment(uploadId, 'upload id')}/close`, {}, { timeoutMs: opts?.timeoutMs ?? 1_800_000 }),
+      /** Abandon the session; staged parts are removed. */
+      abort: async (id: string, uploadId: string): Promise<void> => {
+        await this.request('DELETE', `/v1/volumes/${volumeRefSegment(id)}/uploads/${resourceIdSegment(uploadId, 'upload id')}`);
+      },
     },
     /**
      * Durability: what is safe, and how you would know.
@@ -2105,7 +2301,7 @@ export class Platinum {
        *  last receipt that proved anything. Reports `verified` only when a
        *  settled receipt of the CURRENT generation says so. */
       status: async (id: string): Promise<VolumeSyncStatus> =>
-        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/sync`),
+        this.request('GET', `/v1/volumes/${await this._volumeRef(id)}/sync`),
       /**
        * Take a barrier. A receipt is something you keep and quote later, so a
        * lost response has to recover the SAME receipt rather than take a
@@ -2123,7 +2319,7 @@ export class Platinum {
        */
       barrier: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeBarrier & { idempotency_key: string }> => {
         const headers = volumeIdempotencyHeaders(opts);
-        const receipt = await this.request<VolumeBarrier>('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers`, {}, { headers });
+        const receipt = await this.request<VolumeBarrier>('POST', `/v1/volumes/${await this._volumeRef(id)}/barriers`, {}, { headers });
         return { ...receipt, idempotency_key: headers['idempotency-key'] ?? '' };
       },
       /** Read one receipt. `waitMs` long-polls server-side for at most 5000 ms. */
@@ -2132,13 +2328,13 @@ export class Platinum {
         if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000)) {
           throw new ValidationError(0, undefined, 'waitMs must be an integer from 0 through 5000', 'invalid_wait_ms');
         }
-        return this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/barriers/${resourceIdSegment(barrierId, 'barrier id')}`, undefined, { query: { wait_ms: waitMs } });
+        return this.request('GET', `/v1/volumes/${await this._volumeRef(id)}/barriers/${resourceIdSegment(barrierId, 'barrier id')}`, undefined, { query: { wait_ms: waitMs } });
       },
     },
     /** Read-only usage reconciliation for a JuiceFS logical-byte/inode view. */
     usage: {
       reconcile: async (id: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsVolumeOperation> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
+        this.request('POST', `/v1/volumes/${await this._volumeRef(id)}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
     },
     operations: {
       get: async (id: string, opts?: { waitMs?: number }): Promise<JuicefsVolumeOperation> => {
@@ -2208,7 +2404,7 @@ export class Platinum {
       },
       workspaces: {
         create: async (volumeId: string, spec: { projectId: string; sandboxId: string; branch?: string; baseCommit?: string | null; mountPath?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitWorkspaceCreateResponse> =>
-          this.request('POST', `/v1/volumes/${resourceIdSegment(volumeId, 'volume id')}/git/workspaces`, {
+          this.request('POST', `/v1/volumes/${await this._volumeRef(volumeId)}/git/workspaces`, {
             project_id: spec.projectId,
             sandbox_id: spec.sandboxId,
             ...(spec.branch !== undefined ? { branch: spec.branch } : {}),
@@ -2244,26 +2440,71 @@ export class Platinum {
       },
     },
     files: {
-      /** Stream bytes directly through the control plane; it does not buffer
-       * the file in SDK memory. The byte length is inferred for byte-like
-       * bodies; pass `contentLength` for a ReadableStream. */
+      /** List a directory (`''` or omitted is the volume root); `recursive`
+       * walks the whole tree below it. */
+      list: async (id: string, opts?: { path?: string; recursive?: boolean }): Promise<VolumeFileEntry[]> =>
+        (await this.request<{ entries: VolumeFileEntry[] }>('GET', `/v1/volumes/${volumeRefSegment(id)}/files`, undefined, {
+          query: { path: opts?.path, recursive: opts?.recursive ? 'true' : undefined },
+        })).entries,
+      /** A file's bytes as the raw streaming Response (consume `response.body`).
+       * `range` asks for bytes [start, end] inclusive and answers 206;
+       * `ifMatch` refuses with a 412 ConflictError when the file changed since
+       * its `etag` header was read. */
+      read: async (id: string, path: string, opts?: { range?: { start: number; end?: number }; ifMatch?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<Response> => {
+        const headers: Record<string, string> = {};
+        if (opts?.range) headers.range = `bytes=${opts.range.start}-${opts.range.end ?? ''}`;
+        if (opts?.ifMatch) headers['if-match'] = opts.ifMatch;
+        return this.request<Response>('GET', `/v1/volumes/${volumeRefSegment(id)}/files/content`, undefined, {
+          query: { path }, headers, rawResponse: true, signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 300_000,
+        });
+      },
+      /** Alias of {@link read}. */
+      download: async (id: string, path: string, opts?: { range?: { start: number; end?: number }; ifMatch?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<Response> =>
+        this.volumes.files.read(id, path, opts),
+      /** Remove a file, or a directory with `recursive` (a non-empty directory
+       * without it is a 409 `in_use`). */
+      remove: async (id: string, path: string, opts?: { recursive?: boolean }): Promise<void> => {
+        await this.request('DELETE', `/v1/volumes/${volumeRefSegment(id)}/files`, undefined, {
+          query: { path, recursive: opts?.recursive ? 'true' : undefined },
+        });
+      },
+      /** Alias of {@link remove}. */
+      delete: async (id: string, path: string, opts?: { recursive?: boolean }): Promise<void> =>
+        this.volumes.files.remove(id, path, opts),
+      /** Copy within the volume, on the host. One source copies to `dst`;
+       * several copy into the directory `dst`. Directories need `recursive`. */
+      copy: async (id: string, src: string | string[], dst: string, opts?: { recursive?: boolean }): Promise<void> => {
+        await this.request('POST', `/v1/volumes/${volumeRefSegment(id)}/files/copy`, {
+          src_paths: Array.isArray(src) ? src : [src], dst, ...(opts?.recursive ? { recursive: true } : {}),
+        });
+      },
+      /** Upload many files in one batch session: small files go as tar
+       * entries, large ones as 32 MiB parts sent in parallel with a checksum
+       * the host verifies. Nothing existing is replaced unless `force`. On a
+       * failure the session is aborted and the error rethrown; files already
+       * placed stay placed. */
+      uploadMany: async (id: string, files: ReadonlyArray<{ path: string; data: VolumeUploadData }>, opts?: VolumeUploadManyOptions): Promise<VolumeUploadManyResult> =>
+        this._uploadMany(id, files, opts),
+      /** Stream one file's bytes into the volume. The byte length is inferred
+       * for byte-like bodies; pass `contentLength` for a ReadableStream. */
       upload: async (id: string, path: string, body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions & {
         /** 'auto' (default): a Blob or byte array larger than 64 MiB goes as a
-         *  resumable multipart upload on JuiceFS volumes, falling back to a
-         *  single request where multipart is unavailable. */
+         *  resumable multipart upload, falling back to a single request where
+         *  multipart is unavailable. */
         multipart?: 'auto' | 'never' | 'always';
         multipartOptions?: MultipartUploadOptions;
       }): Promise<{ path: string; size_bytes: number }> => {
+        const volumeId = await this._volumeRef(id);
         const mode = opts?.multipart ?? 'auto';
         const seekable = body instanceof Blob || body instanceof Uint8Array || body instanceof ArrayBuffer;
         if (mode !== 'never' && seekable && (mode === 'always' || multipartSourceSize(body as MultipartUploadSource) > MULTIPART_UPLOAD_THRESHOLD)) {
           try {
-            return await this._uploadMultipart(id, path, body as MultipartUploadSource, { signal: opts?.signal, ...opts?.multipartOptions });
+            return await this._uploadMultipart(volumeId, path, body as MultipartUploadSource, { signal: opts?.signal, ...opts?.multipartOptions });
           } catch (e) {
             if (!(e instanceof PlatinumError && e.code === 'multipart_upload_unavailable') || mode === 'always') throw e;
           }
         }
-        return this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, {
+        return this.request('PUT', `/v1/volumes/${volumeId}/files`, undefined, {
           rawBody: body,
           query: { path },
           headers: {
@@ -2279,17 +2520,17 @@ export class Platinum {
        * parts the server has not received are sent, so re-running after a
        * failure continues where it stopped. A thrown error carries `uploadId`. */
       uploadMultipart: async (id: string, path: string, source: MultipartUploadSource, opts?: MultipartUploadOptions): Promise<MultipartUploadResult> =>
-        this._uploadMultipart(id, path, source, opts),
+        this._uploadMultipart(await this._volumeRef(id), path, source, opts),
       /** The multipart session primitives behind `uploadMultipart`. */
       uploads: {
         create: async (id: string, spec: { path: string; sizeBytes: number; partSize?: number; sha256?: string }): Promise<VolumeUploadSession> =>
-          this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads`, {
+          this.request('POST', `/v1/volumes/${await this._volumeRef(id)}/files/uploads`, {
             path: spec.path, size_bytes: spec.sizeBytes,
             ...(spec.partSize !== undefined ? { part_size: spec.partSize } : {}),
             ...(spec.sha256 !== undefined ? { sha256: spec.sha256 } : {}),
           }),
         putPart: async (id: string, uploadId: string, partNumber: number, bytes: Uint8Array, opts?: { sha256?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<VolumeUploadPartResult> =>
-          this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}/parts/${partNumber}`, undefined, {
+          this.request('PUT', `/v1/volumes/${await this._volumeRef(id)}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}/parts/${partNumber}`, undefined, {
             rawBody: bytes,
             headers: {
               'content-type': 'application/octet-stream',
@@ -2300,39 +2541,27 @@ export class Platinum {
             timeoutMs: opts?.timeoutMs ?? 600_000,
           }),
         get: async (id: string, uploadId: string): Promise<VolumeUploadSession> =>
-          this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}`),
+          this.request('GET', `/v1/volumes/${await this._volumeRef(id)}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}`),
         list: async (id: string, opts?: { path?: string; state?: VolumeUploadSession['state'] | 'all' }): Promise<{ uploads: VolumeUploadSession[] }> =>
-          this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads`, undefined, { query: { path: opts?.path, state: opts?.state } }),
+          this.request('GET', `/v1/volumes/${await this._volumeRef(id)}/files/uploads`, undefined, { query: { path: opts?.path, state: opts?.state } }),
         complete: async (id: string, uploadId: string, opts?: { sha256?: string; timeoutMs?: number }): Promise<VolumeUploadCompleteResult> =>
-          this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}/complete`,
+          this.request('POST', `/v1/volumes/${await this._volumeRef(id)}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}/complete`,
             opts?.sha256 ? { sha256: opts.sha256 } : {}, { timeoutMs: opts?.timeoutMs ?? 1_800_000 }),
         abort: async (id: string, uploadId: string): Promise<{ upload_id: string; state: string }> =>
-          this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}`),
+          this.request('DELETE', `/v1/volumes/${await this._volumeRef(id)}/files/uploads/${resourceIdSegment(uploadId, 'upload id')}`),
       },
-      /** Returns the raw streaming Response. Consume `response.body`; this is
-       * intentionally not a convenience `bytes()` call. */
-      download: async (id: string, path: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Response> =>
-        this.request<Response>('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/download`, undefined, {
-          query: { path }, rawResponse: true, signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 300_000,
-        }),
       stat: async (id: string, path: string): Promise<{ path: string; size_bytes: number; etag?: string | null; content_type?: string | null; last_modified: string }> =>
-        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/stat`, undefined, { query: { path } }),
-      list: async (id: string, opts?: { path?: string; cursor?: string; limit?: number }): Promise<{ path: string; entries: SharedVolumeFileEntry[]; next_cursor: string | null }> =>
-        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, { query: { path: opts?.path, cursor: opts?.cursor, limit: opts?.limit } }),
+        this.request('GET', `/v1/volumes/${await this._volumeRef(id)}/files/stat`, undefined, { query: { path } }),
       mkdir: async (id: string, path: string): Promise<{ path: string; type: 'directory' }> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/mkdir`, { path }),
-      delete: async (id: string, path: string, opts?: { recursive?: boolean }): Promise<{ path: string; deleted: number; recursive: boolean }> =>
-        this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, { path, ...(opts?.recursive ? { recursive: true } : {}) }),
-      copy: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/copy`, { source_path: sourcePath, destination_path: destinationPath }),
-      /** Object-store move is copy+delete; it is explicitly non-atomic. */
+        this.request('POST', `/v1/volumes/${await this._volumeRef(id)}/files/mkdir`, { path }),
+      /** Move or rename a path within the volume. */
       move: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
+        this.request('POST', `/v1/volumes/${await this._volumeRef(id)}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
       /** JuiceFS volumes: extract a tar archive below `path` (empty = volume
        * root). Regular files and directories only; each file lands atomically.
        * Streams like `upload`; pass `contentLength` for a ReadableStream. */
       uploadArchive: async (id: string, path: string, tar: Uint8Array | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions): Promise<{ path: string; files: number; directories: number; bytes: number }> =>
-        this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/archive`, undefined, {
+        this.request('PUT', `/v1/volumes/${await this._volumeRef(id)}/files/archive`, undefined, {
           rawBody: tar,
           query: { path },
           headers: { 'content-length': String(sharedVolumeContentLength(tar, opts?.contentLength)), 'content-type': 'application/x-tar' },
@@ -2343,12 +2572,12 @@ export class Platinum {
        * links and special files are skipped; the count is in the
        * `x-pt-skipped-entries` header. */
       downloadArchive: async (id: string, path = '', opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Response> =>
-        this.request<Response>('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/archive`, undefined, {
+        this.request<Response>('GET', `/v1/volumes/${await this._volumeRef(id)}/files/archive`, undefined, {
           query: { path }, rawResponse: true, signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 600_000,
         }),
       presign: async (id: string, spec: { path: string; operation?: 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'download'; url: string; expires_in: number }> => {
         if (spec.operation && spec.operation !== 'download') throw new Error('Shared Volume upload presigns are disabled; use files.upload()');
-        return this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/presign`, {
+        return this.request('POST', `/v1/volumes/${await this._volumeRef(id)}/files/presign`, {
           path: spec.path, operation: 'download',
           ...(spec.expiresIn !== undefined ? { expires_in: spec.expiresIn } : {}),
           ...(spec.contentType !== undefined ? { content_type: spec.contentType } : {}),
@@ -2602,7 +2831,11 @@ export class Sandbox {
     let last: SandboxState;
     do {
       last = await this.refresh();
-      if (last.state === target) return last;
+      // Volumes are mounted just after the sandbox starts; `running` means
+      // usable, so a mount still attaching keeps the wait going.
+      const mounting = target === 'running'
+        && ((last as { volume_attachments?: Array<{ state?: string }> }).volume_attachments ?? []).some((a) => a.state === 'pending');
+      if (last.state === target && !mounting) return last;
       if (last.state.startsWith('failed') || last.state === 'lost' || last.state === 'deleted') {
         throw new PlatinumError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}`, 'terminal_state');
       }
@@ -2616,9 +2849,10 @@ export class Sandbox {
 
   async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
-  /** Fork requires an explicit volume policy when the source has attachments. */
-  async fork(opts?: { volumePolicy?: 'omit' | 'reattach' | 'clone' }): Promise<ForkResult> {
-    return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, opts?.volumePolicy ? { volume_policy: opts.volumePolicy } : {});
+  /** Fork this sandbox. `volumes`: `reattach` (default) mounts the same
+   *  volumes in the fork; `omit` starts it without them. */
+  async fork(opts?: { volumes?: 'reattach' | 'omit' }): Promise<ForkResult> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, opts?.volumes ? { volumes: opts.volumes } : {});
   }
   /** Take a DISK snapshot. Optional scrub flags wipe secrets before the disk
    *  image is taken (useful when the snapshot will be shared).
@@ -2681,10 +2915,12 @@ export class Sandbox {
   }
 
   /** POST /:id/clone — boot a NEW sandbox from one of this sandbox's
-   *  snapshots (latest when snapshotId is omitted). The source keeps running. */
-  async clone(opts?: { snapshotId?: string; volumePolicy?: 'omit' | 'reattach' | 'clone' }): Promise<CloneResult> {
+   *  snapshots (latest when snapshotId is omitted). The source keeps running.
+   *  `volumes`: `reattach` (default) mounts the source's volumes again; `omit`
+   *  starts the clone without them. */
+  async clone(opts?: { snapshotId?: string; volumes?: 'reattach' | 'omit' }): Promise<CloneResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/clone`,
-      { ...(opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {}), ...(opts?.volumePolicy ? { volume_policy: opts.volumePolicy } : {}) });
+      { ...(opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {}), ...(opts?.volumes ? { volumes: opts.volumes } : {}) });
   }
 
   /** GET /:id/snapshots — snapshots taken of this sandbox (newest first). */

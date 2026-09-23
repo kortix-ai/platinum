@@ -72,7 +72,10 @@ export class NotFoundError extends PlatinumError {
 }
 
 /** 409 — valid request, wrong state (e.g. `sandbox_not_running`, name taken,
- *  operation already in progress). Inspect `.code` to branch. */
+ *  operation already in progress). Inspect `.code` to branch. Volumes use
+ *  `already_exists`, `in_use` (mounted, or a non-empty directory) and `busy`
+ *  (not ready yet, or changed underneath: retry); a 412 from a conditional
+ *  volume read (`If-Match`) is `busy` too. */
 export class ConflictError extends PlatinumError {
   constructor(status: number, body: unknown, message: string, code?: string) {
     super(status, body, message, code);
@@ -95,6 +98,30 @@ export class ServerError extends PlatinumError {
   constructor(status: number, body: unknown, message: string, code?: string) {
     super(status, body, message, code);
     this.name = 'ServerError';
+  }
+}
+
+/** 503: temporarily unavailable (volume code `unavailable`). Safe to retry
+ *  after `retryAfterSeconds` when the server sent one. */
+export class ServiceUnavailableError extends ServerError {
+  constructor(status: number, body: unknown, message: string, code?: string,
+              public readonly retryAfterSeconds?: number) {
+    super(status, body, message, code);
+    this.name = 'ServiceUnavailableError';
+  }
+}
+
+/** 413: a quota or size limit refused the request (volume code
+ *  `quota_exceeded`). `limit` and `requested` are set when the API names them. */
+export class QuotaExceededError extends PlatinumError {
+  readonly limit?: number;
+  readonly requested?: number;
+  constructor(status: number, body: unknown, message: string, code?: string) {
+    super(status, body, message, code);
+    this.name = 'QuotaExceededError';
+    const o = (body && typeof body === 'object') ? body as Record<string, unknown> : {};
+    if (typeof o.limit === 'number') this.limit = o.limit;
+    if (typeof o.requested === 'number') this.requested = o.requested;
   }
 }
 
@@ -168,12 +195,15 @@ export function errorFromResponse(
   const message = `${method} ${path} → ${status}`
     + (code ? ` [${code}]` : '')
     + (detail ? `: ${detail}` : '');
-  if (status === 400 || status === 422) return new ValidationError(status, body, message, code);
+  const retryAfter = retryAfterSeconds !== undefined && Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined;
+  if (status === 400 || status === 422 || status === 416) return new ValidationError(status, body, message, code);
   if (status === 401) return new AuthenticationError(status, body, message, code);
   if (status === 403) return new ForbiddenError(status, body, message, code);
   if (status === 404) return new NotFoundError(status, body, message, code);
-  if (status === 409) return new ConflictError(status, body, message, code);
-  if (status === 429) return new RateLimitError(status, body, message, code, retryAfterSeconds);
+  if (status === 409 || status === 412) return new ConflictError(status, body, message, code);
+  if (status === 413 || code === 'quota_exceeded') return new QuotaExceededError(status, body, message, code);
+  if (status === 429) return new RateLimitError(status, body, message, code, retryAfter);
+  if (status === 503) return new ServiceUnavailableError(status, body, message, code, retryAfter);
   if (status >= 500) return new ServerError(status, body, message, code);
   return new PlatinumError(status, body, message, code);
 }

@@ -97,32 +97,52 @@ Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `Forbidden
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (async iterator of change events) |
 | Networking | `expose(port, {public, ttlSeconds})` · `unexpose` · `exposedUrl` · `revokeExposeToken` · `setEgressPolicy` · `addSshKeys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
-| Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `volumes.*` (create/getOrCreate/list/get/delete/attach/detach) · `regions.list` · `me()` · `health.check` |
+| Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `volumes.*` (create/getOrCreate/list/get/update/delete/mount/unmount/files/snapshots/uploads) · `regions.list` · `me()` · `health.check` |
 
-### JuiceFS Shared Volumes
+### Volumes
 
-When `features.juicefsVolumesEnabled` is enabled for the organization:
+A volume is persistent storage that any number of sandboxes can mount at once.
+Address it by id (`vol_...`) or by name.
 
 ```ts
 // Returns the volume named "data", creating it (and waiting for it) if absent.
-const vol = await dn.volumes.getOrCreate('data', { type: 'shared', driver: 'juicefs', sizeGiB: 20, inode_quota: 100_000 });
-await dn.volumes.attach(vol.id, sbx.id, { mountPath: '/mnt/data' });
+const vol = await dn.volumes.getOrCreate('data', { size_gib: 20 });
 
-// Choose the key yourself when a retry must be safe across process restarts.
-await dn.volumes.resize(vol.id, 40, { idempotencyKey: `resize-${vol.id}-40` });
+// Mount at boot, or into a running sandbox.
+const sbx = await dn.sandboxes.create({ template: 'pt-base', volumes: [{ volume: 'data', mount_path: '/mnt/data' }] });
+await dn.volumes.mount('data', anotherSandbox.id, '/mnt/data', { readOnly: true });
+
+// Files, straight from the volume.
+await dn.volumes.files.uploadMany('data', [{ path: 'config.json', data: '{}' }, { path: 'model.bin', data: blob }]);
+const entries = await dn.volumes.files.list('data', { recursive: true });
+const text = await (await dn.volumes.files.read('data', 'config.json')).text();
+
+// Snapshot, and a new volume from it.
+const snap = await dn.volumes.snapshots.create('data', { name: 'nightly' });
+await dn.volumes.create({ name: 'data-copy', from_snapshot: snap.id });
+
+await dn.volumes.update('data', { size_gib: 40 });
 ```
 
-Every lifecycle write sends an `Idempotency-Key`. The SDK generates one per call
-when you pass none and never retries on its own. If a call fails with an unknown
-outcome (lost response, timeout, 5xx), the key it sent is on the error as
-`err.idempotencyKey`: resend it with `{ idempotencyKey: err.idempotencyKey }` to
-recover the same operation instead of starting a second one. Pass your own
-`{ idempotencyKey }` when a retry must survive a process restart or comes from
-your own retry loop. `volumes.sync.barrier(id)` returns the key it used as
-`idempotency_key` on the receipt. Durable operations are read with
-`volumes.operations.get/wait` without resubmitting.
-`snapshots.restore` is fork-only and returns its target volume id. The complete
-cross-client contract is in [the JuiceFS client parity guide](../../docs/juicefs-client-parity.md).
+A call that outlasts the server's inline wait is answered in a transitional
+status (`creating`, `attaching`, `deleting`); the SDK polls until it settles.
+Pass `{ wait: false }` to return at once. Failures are typed: `NotFoundError`,
+`ConflictError` (`.code` is `already_exists`, `in_use` or `busy`),
+`QuotaExceededError` (with `limit` and `requested`) and
+`ServiceUnavailableError` (with `retryAfterSeconds`). A mounted volume cannot be
+deleted: unmount it first.
+
+`files.uploadMany` sends small files as tar batches and files over 64 MiB as
+32 MiB parts, each checksummed and verified on the host; nothing existing is
+replaced unless you pass `{ force: true }`.
+
+Durable operations on the older routes (`snapshots.restore`, `usage.reconcile`,
+`sync.barrier`, `git.*`) send an `Idempotency-Key`. The SDK generates one per
+call when you pass none and never retries on its own. If a call fails with an
+unknown outcome, the key it sent is on the error as `err.idempotencyKey`: resend
+it with `{ idempotencyKey: err.idempotencyKey }` to recover the same operation.
+Durable operations are read with `volumes.operations.get/wait` without
+resubmitting.
 When `juicefsGitWorkspacesEnabled` is discovered, `volumes.git` exposes the
 public Git project/workspace lifecycle and project usage reconciliation. Git
 reads are a content-or-`{ pending: true, error }` union and never surface an
