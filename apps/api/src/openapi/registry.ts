@@ -174,6 +174,7 @@ export const COMPONENTS: Record<string, JSON> = {
       startedAt: { type: ['string', 'null'] },
       stoppedAt: { type: ['string', 'null'] },
       deletedAt: { type: ['string', 'null'] },
+      volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },
     },
     required: ['id', 'name', 'state', 'cpu', 'ramMb', 'diskGb', 'createdAt'],
   },
@@ -187,6 +188,7 @@ export const COMPONENTS: Record<string, JSON> = {
       via: { type: 'string' },
       warm: { type: 'boolean' },
       exposed: { type: 'array', items: ref('ExposedPort') },
+      volume_mounts: { type: 'array', items: ref('VolumeMount') },
     },
     required: ['id', 'state'],
   },
@@ -210,6 +212,122 @@ export const COMPONENTS: Record<string, JSON> = {
       version: { type: 'string' }, state: { type: 'string' },
     },
     required: ['id', 'name', 'state'],
+  },
+  // ── Volumes v1 ──
+  Volume: {
+    type: 'object',
+    description: 'A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.',
+    properties: {
+      id: { type: 'string', description: 'vol_<ulid>' },
+      name: { type: 'string' },
+      kind: { type: 'string', enum: ['volume'] },
+      temporary: { type: 'boolean', description: 'Deleted 10 minutes after its last heartbeat or live mount.' },
+      head_commit_id: { type: ['string', 'null'] },
+      size_limit_bytes: { type: 'integer', description: 'The filesystem size; the tier cap.' },
+      logical_bytes: { type: 'integer', description: 'Bytes used by files at the head.' },
+      unique_bytes: { type: 'integer', description: 'Stored bytes billed to this volume, sampled daily.' },
+      file_count: { type: 'integer' },
+      region: { type: ['string', 'null'] },
+      forked_from: { type: ['object', 'null'], properties: { volume_id: { type: 'string' }, commit_id: { type: 'string' } } },
+      created_at: { type: 'string' },
+      updated_at: { type: 'string' },
+      last_commit_at: { type: ['string', 'null'] },
+      live_mounts: { type: 'integer' },
+    },
+    required: ['id', 'name', 'kind', 'temporary', 'head_commit_id', 'size_limit_bytes', 'created_at'],
+  },
+  FileEntry: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Absolute path within the volume.' },
+      type: { type: 'string', enum: ['file', 'dir', 'symlink', 'other'] },
+      size: { type: 'integer' },
+      mtime: { type: 'integer', description: 'Unix milliseconds.' },
+    },
+    required: ['path', 'type', 'size', 'mtime'],
+  },
+  VolumeStat: {
+    allOf: [
+      ref('FileEntry'),
+      {
+        type: 'object',
+        properties: {
+          mode: { type: 'integer' }, uid: { type: 'integer' }, gid: { type: 'integer' },
+          symlink_target: { type: ['string', 'null'] },
+          version: { type: ['string', 'null'], description: 'Id of the commit that last changed this entry.' },
+          commit_id: { type: 'string', description: 'The commit that was read.' },
+        },
+      },
+    ],
+  },
+  PathReport: {
+    type: 'object',
+    properties: { path: { type: 'string' }, reason: { type: 'string' } },
+    required: ['path', 'reason'],
+  },
+  VolumeCommit: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, volume_id: { type: 'string' },
+      seq: { type: ['integer', 'null'], description: 'Position on the head chain; null for a side commit.' },
+      on_head: { type: 'boolean' },
+      kind: { type: 'string', enum: ['init', 'fast', 'side', 'merge', 'api', 'restore', 'fork', 'import', 'orphan'] },
+      parent_id: { type: ['string', 'null'] }, base_id: { type: ['string', 'null'] },
+      merged_from: { type: 'array', items: { type: 'string' } },
+      author: { type: 'object', properties: { kind: { type: 'string' }, id: { type: ['string', 'null'] }, mount_id: { type: ['string', 'null'] } } },
+      created_at: { type: 'string' },
+      logical_bytes: { type: 'integer' }, file_count: { type: 'integer' },
+      overwritten_count: { type: 'integer' },
+      tags: { type: 'array', items: { type: 'string' } },
+      stats: { type: 'object', additionalProperties: true },
+      overwritten: { type: 'array', items: ref('PathReport'), description: 'Only on GET …/commits/{ref}.' },
+      skipped: { type: 'array', items: ref('PathReport'), description: 'Only on GET …/commits/{ref}.' },
+    },
+    required: ['id', 'volume_id', 'on_head', 'kind', 'created_at'],
+  },
+  CommitResult: {
+    type: 'object',
+    description: 'The outcome of one commit. `merged`: someone committed first and the changed paths were laid over the new head (per-file last write wins); `overwritten` lists newer paths this commit replaced, `skipped` the deletes that lost.',
+    properties: {
+      commit_id: { type: 'string' },
+      outcome: { type: 'string', enum: ['fast', 'merged', 'queued', 'noop'] },
+      head_commit_id: { type: 'string' },
+      overwritten: { type: 'array', items: ref('PathReport') },
+      skipped: { type: 'array', items: ref('PathReport') },
+      overwritten_count: { type: 'integer' },
+      duration_ms: { type: 'integer' },
+    },
+    required: ['commit_id', 'outcome', 'head_commit_id', 'overwritten', 'skipped'],
+  },
+  VolumeMount: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'vm_<ulid>' },
+      sandbox_id: { type: 'string' }, volume_id: { type: 'string' }, volume_name: { type: ['string', 'null'] },
+      mount_path: { type: 'string' }, read_only: { type: 'boolean' },
+      subdir: { type: 'string', description: '"/" for the whole volume.' },
+      state: { type: 'string', enum: ['pending', 'mounted', 'pulling', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'] },
+      generation: { type: 'integer' },
+      base_commit_id: { type: ['string', 'null'] }, mounted_commit_id: { type: ['string', 'null'] },
+      last_commit_id: { type: ['string', 'null'] }, last_commit_at: { type: ['string', 'null'] },
+      dirty_bytes: { type: 'integer' }, unflushed: { type: 'boolean' },
+      created_at: { type: 'string' },
+    },
+    required: ['id', 'sandbox_id', 'volume_id', 'mount_path', 'read_only', 'state'],
+  },
+  VolumeTag: {
+    type: 'object',
+    properties: { name: { type: 'string' }, commit_id: { type: 'string' }, created_at: { type: 'string' } },
+    required: ['name', 'commit_id'],
+  },
+  SandboxVolumeSpec: {
+    type: 'object',
+    properties: {
+      volume: { type: 'string', description: 'Volume name or id.' },
+      read_only: { type: 'boolean', default: false },
+      subdir: { type: 'string', description: 'Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.' },
+    },
+    required: ['volume'],
   },
   ApiError: {
     type: 'object',
@@ -424,6 +542,11 @@ const CreateRequest: JSON = {
     // be resolved fails the create rather than producing a sandbox that cannot
     // spend what it was created with. Requires `secrets:use`, exactly as
     // POST /v1/secrets/bindings does.
+    volumes: {
+      type: 'object',
+      description: 'Volume mounts keyed by absolute guest path, e.g. {"/data": {"volume": "data"}}. At most 8; paths must not nest. The legacy array [{volume_id, mount_path, subpath, mode}] is also accepted.',
+      additionalProperties: ref('SandboxVolumeSpec'),
+    },
     secrets: {
       type: 'array', maxItems: 16, items: ref('SecretAttach'),
       description: 'Org secrets this sandbox may spend. Nothing lands in the guest: no env var, no file, no placeholder. Read back with GET /v1/sandboxes/{id}/secrets.',
@@ -446,6 +569,54 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object', properties: { version: { type: 'string', description: '16 hex, from POST …/versions' } }, required: ['version'],
   },
   'POST /v1/sandboxes': CreateRequest,
+  // ── Volumes v1 ──
+  'POST /v1/volumes': {
+    type: 'object',
+    description: 'Either a name or {"temporary": true}.',
+    properties: { name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' } },
+  },
+  'PUT /v1/volumes/{v}': { type: 'object', properties: {} },
+  'PATCH /v1/volumes/{v}': { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+  'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
+  'POST /v1/volumes/{v}/restore': { type: 'object', properties: { to: { type: 'string', description: 'A commit id or tag.' } }, required: ['to'] },
+  'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
+  'PUT /v1/volumes/{v}/files/content': { type: 'string', format: 'binary', description: 'The file bytes, at most 64 MiB. Larger files use the upload protocol.' },
+  'POST /v1/volumes/{v}/files/upload': {
+    type: 'object',
+    properties: {
+      overwrite: { type: 'boolean', default: false },
+      files: {
+        type: 'array', maxItems: 10000,
+        items: {
+          type: 'object',
+          properties: {
+            path: { type: 'string' }, size: { type: 'integer' }, mode: { type: 'integer' }, mtime: { type: 'integer', description: 'Unix ms.' },
+            blocks: { type: 'array', items: { type: 'string' }, description: 'sha256 of each 1 MiB chunk of the file, in order; the last may be short.' },
+          },
+          required: ['path', 'size', 'blocks'],
+        },
+      },
+      dirs: { type: 'array', items: { type: 'string' } },
+    },
+  },
+  'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { type: 'string', format: 'binary', description: 'One chunk, at most 1 MiB; its sha256 must equal {sha}.' },
+  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': { type: 'object', properties: {} },
+  'POST /v1/volumes/{v}/files/copy': {
+    type: 'object',
+    properties: { src: { type: 'string' }, dst: { type: 'string' }, recursive: { type: 'boolean' }, overwrite: { type: 'boolean' } },
+    required: ['src', 'dst'],
+  },
+  'POST /v1/volumes/{v}/files/move': {
+    type: 'object', properties: { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' } }, required: ['src', 'dst'],
+  },
+  'POST /v1/sandboxes/{id}/volumes/{mount}': {
+    type: 'object',
+    description: '{mount} is the URL-encoded absolute mount path (e.g. %2Fdata).',
+    properties: { volume: { type: 'string' }, read_only: { type: 'boolean' }, subdir: { type: 'string' }, mount_path: { type: 'string', description: 'The mount path, when {mount} is not one.' } },
+    required: ['volume'],
+  },
+  'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true } } },
+  'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: {} },
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
     description: 'Clone the latest or selected sandbox snapshot.',
@@ -616,9 +787,13 @@ export const REQUEST_BODIES: Record<string, JSON> = {
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
+  'PUT /v1/volumes/{v}/files/content': 'application/octet-stream',
+  'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': 'application/octet-stream',
 };
 
-export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {};
+export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
+  'GET /v1/volumes/{v}/files/content': { '200': 'application/octet-stream', '206': 'application/octet-stream' },
+};
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
@@ -844,6 +1019,86 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '502': ref('TemplateMaterialization'),
     '503': ref('TemplateMaterialization'),
   },
+  // ── Volumes v1 ──
+  'POST /v1/volumes': { '201': ref('Volume'), '403': ref('ApiError'), '409': ref('ApiError') },
+  'GET /v1/volumes': {
+    '200': { type: 'object', properties: { volumes: { type: 'array', items: ref('Volume') }, next_cursor: { type: ['string', 'null'] } }, required: ['volumes', 'next_cursor'] },
+  },
+  'GET /v1/volumes/limits': {
+    '200': {
+      type: 'object',
+      properties: {
+        max_volumes: { type: 'integer' }, max_bytes_per_volume: { type: 'integer' }, commits_per_minute: { type: 'integer' },
+        max_mounts_per_sandbox: { type: 'integer' }, subdir_max_bytes: { type: 'integer' }, used_volumes: { type: 'integer' },
+      },
+      required: ['max_volumes', 'max_bytes_per_volume', 'used_volumes'],
+    },
+  },
+  'PUT /v1/volumes/{v}': { '200': ref('Volume'), '201': ref('Volume') },
+  'GET /v1/volumes/{v}': { '200': ref('Volume'), '404': ref('ApiError') },
+  'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '409': ref('ApiError') },
+  'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
+  'POST /v1/volumes/{v}/heartbeat': { '204': { type: 'null' } },
+  'GET /v1/volumes/{v}/mounts': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
+  'GET /v1/volumes/{v}/commits': {
+    '200': { type: 'object', properties: { commits: { type: 'array', items: ref('VolumeCommit') }, next_cursor: { type: ['string', 'null'] } }, required: ['commits', 'next_cursor'] },
+  },
+  'GET /v1/volumes/{v}/commits/{ref}': { '200': ref('VolumeCommit'), '404': ref('ApiError') },
+  'GET /v1/volumes/{v}/tags': { '200': { type: 'object', properties: { tags: { type: 'array', items: ref('VolumeTag') } }, required: ['tags'] } },
+  'PUT /v1/volumes/{v}/tags/{tag}': { '200': ref('VolumeTag') },
+  'DELETE /v1/volumes/{v}/tags/{tag}': { '204': { type: 'null' } },
+  'POST /v1/volumes/{v}/restore': { '200': ref('VolumeCommit') },
+  'POST /v1/volumes/{v}/fork': { '201': ref('Volume') },
+  'GET /v1/volumes/{v}/files': {
+    '200': {
+      type: 'object',
+      properties: { entries: { type: 'array', items: ref('FileEntry') }, next_cursor: { type: ['string', 'null'] }, commit_id: { type: 'string' } },
+      required: ['entries', 'next_cursor', 'commit_id'],
+    },
+  },
+  'GET /v1/volumes/{v}/files/stat': { '200': ref('VolumeStat'), '404': ref('ApiError') },
+  'GET /v1/volumes/{v}/files/content': { '200': { type: 'string', format: 'binary' }, '206': { type: 'string', format: 'binary' } },
+  'PUT /v1/volumes/{v}/files/content': {
+    '201': { allOf: [ref('CommitResult'), { type: 'object', properties: { path: { type: 'string' }, size: { type: 'integer' }, version: { type: 'string' } } }] },
+    '409': ref('ApiError'), '413': ref('ApiError'),
+  },
+  'POST /v1/volumes/{v}/files/upload': {
+    '200': {
+      type: 'object',
+      properties: { upload_id: { type: 'string' }, missing: { type: 'array', items: { type: 'string' } }, expires_at: { type: 'string' } },
+      required: ['upload_id', 'missing', 'expires_at'],
+    },
+  },
+  'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { '204': { type: 'null' } },
+  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
+    '200': { allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' } } }] },
+  },
+  'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
+  'POST /v1/volumes/{v}/files/move': { '200': ref('CommitResult') },
+  'DELETE /v1/volumes/{v}/files': { '200': ref('CommitResult') },
+  'GET /v1/sandboxes/{id}/volumes': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
+  'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },
+  'POST /v1/sandboxes/{id}/volumes/{mount}': { '201': ref('VolumeMount'), '202': ref('VolumeMount'), '409': ref('ApiError') },
+  'DELETE /v1/sandboxes/{id}/volumes/{mount}': {
+    '200': { type: 'object', properties: { commit: { oneOf: [ref('CommitResult'), { type: 'null' }] } }, required: ['commit'] },
+    '409': ref('ApiError'),
+  },
+  'POST /v1/sandboxes/{id}/volumes/{mount}/commit': {
+    '200': ref('CommitResult'),
+    '202': { type: 'object', properties: { command_id: { type: 'string' } }, required: ['command_id'] },
+    '409': ref('ApiError'), '503': ref('ApiError'),
+  },
+  'POST /v1/sandboxes/{id}/volumes/{mount}/pull': {
+    '200': {
+      type: 'object',
+      properties: {
+        commit: { oneOf: [ref('CommitResult'), { type: 'null' }] },
+        head_commit_id: { type: 'string' }, mounted_commit_id: { type: 'string' }, generation: { type: 'integer' },
+      },
+      required: ['commit', 'head_commit_id', 'mounted_commit_id', 'generation'],
+    },
+    '409': ref('ApiError'),
+  },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
   'GET /v1/me': { '200': ref('Identity') },
   'GET /health': { '200': ref('Health') },
@@ -888,6 +1143,17 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('encoding'), q('max_seconds', 'integer'),
   ],
   'GET /v1/secrets': [q('limit', 'integer'), q('cursor')],
+  'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean')],
+  'DELETE /v1/volumes/{v}': [q('missing_ok', 'boolean')],
+  'GET /v1/volumes/{v}/commits': [q('limit', 'integer'), q('before'), q('include_side', 'boolean')],
+  'GET /v1/volumes/{v}/files': [q('path'), q('recursive', 'boolean'), q('limit', 'integer'), q('cursor'), q('at')],
+  'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at')],
+  'GET /v1/volumes/{v}/files/content': [q('path', 'string', true), q('at')],
+  'PUT /v1/volumes/{v}/files/content': [q('path', 'string', true), q('overwrite', 'boolean'), q('mode')],
+  'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
+  'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };
 
-export const HEADER_PARAMS: Record<string, JSON[]> = {};
+export const HEADER_PARAMS: Record<string, JSON[]> = {
+  'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
+};

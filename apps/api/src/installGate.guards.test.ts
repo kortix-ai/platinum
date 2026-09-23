@@ -103,7 +103,6 @@ test('private health exposes rollout metadata without coupling API health to the
   const end = SRC.indexOf('// Graceful shutdown.', start);
   const body = SRC.slice(start, end);
   expect(body).toContain('sourceVersion: SOURCE_VERSION');
-  expect(body).toContain('sharedVolumesEnabled: false');
   expect(body).not.toContain('INSTALL_BUNDLE_SNAPSHOT');
   expect(body).not.toContain("status: 'install_bundle_unavailable'");
 });

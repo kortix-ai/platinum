@@ -140,13 +140,15 @@ const TIER_NUMERIC_FIELDS = new Set([
   // boolean here, and orgTemplateSizeCapMb's Number() coercion turns `true`
   // into a 1 MB cap that rejects every build the org attempts.
   'maxTemplateSizeMb',
+  // Volumes v1 tier bundle (volLimits below).
+  'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -162,6 +164,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
+  'volumes', 'volV1', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox',
 ]);
 
 /**
@@ -501,6 +504,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
+  // Volumes. flags.volumes_enabled is the namespace switch; flags.vol_v1_enabled
+  // dark-launches this implementation under it (per-org override .volV1 wins).
+  'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
+  'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
+  'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
+  'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter and charge for Volumes. v1 volumes bill their unique stored bytes, sampled daily by the block sweep. Rates default to 0, so ON alone meters without charging; flags.billing_enforced separately controls whether credits are deducted. Enrollment starts now and never back-bills.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -857,6 +867,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // enforced (gated + debited + reaped); everyone else stays metering-only.
   // Empty [] = enforcement applies to all orgs. Lets real-money enforcement
   // roll out org-by-org instead of a cluster-wide flip.
+  'billing.volume_gib_hour_micros':          { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored Volume GiB-hour. v1 volumes meter unique stored bytes; legacy rows meter provisioned capacity.', validate: validateMicrosPrice('per GiB-hour') },
+  'billing.volume_snapshot_gib_hour_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored legacy Volume snapshot GiB-hour.', validate: validateMicrosPrice('per GiB-hour') },
   'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.', validate: validateOrgIdList },
   // ── auto top-up (autoTopup.ts) ───────────────────────────────────────────
   // Master kill switch for the off-session recharge sweep. DEFAULT OFF, and that
@@ -902,6 +914,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // placeable + to render (else its templates/sandboxes would show the raw DC).
   // Edit to add a region or move a datacenter between regions — live, no deploy.
   // Default seeded from code (regionsDefault.ts); blanking to {} falls back to it.
+  // Volumes v1 knobs. Tier-dependent caps live in the tier bundle (volLimits).
+  'vol.background_commit_ms': { type: 'number', default: 5000, min: 1000, max: 600000, category: 'volumes', description: 'A dirty mount commits in the background at most this often (policy.backgroundMs in every mount payload).' },
+  'vol.retention_commits':    { type: 'number', default: 50, min: 1, max: 100000, category: 'volumes', description: 'The newest N head-chain commits of a volume are always retained.' },
+  'vol.retention_days':       { type: 'number', default: 7, min: 1, max: 3650, category: 'volumes', description: 'Head-chain commits younger than this are retained (thinned to one per 10 minutes once older than an hour); side commits younger than this are retained.' },
+  'vol.temp_ttl_s':           { type: 'number', default: 600, min: 60, max: 604800, category: 'volumes', description: 'A temporary volume is deleted this long after its last heartbeat or live mount.' },
+  'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Lease of a commit intent. The block sweep never reclaims an object younger than the oldest active intent of its org.' },
+  'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
+  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Largest subtree a sub_path mount may derive (bytes). Over it the mount fails with sub_path_too_large.' },
   'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
 };
 
@@ -931,6 +951,20 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  VOLUMES_ENABLED:  'flags.volumes_enabled',
+  VOL_V1_ENABLED:   'flags.vol_v1_enabled',
+  VOL_L2_ENABLED:   'flags.vol_l2_enabled',
+  VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
+  BILL_VOLUMES:     'flags.bill_volumes',
+  VOLUME_PRICE:     'billing.volume_gib_hour_micros',
+  VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',
+  VOL_BACKGROUND_COMMIT_MS: 'vol.background_commit_ms',
+  VOL_RETENTION_COMMITS: 'vol.retention_commits',
+  VOL_RETENTION_DAYS: 'vol.retention_days',
+  VOL_TEMP_TTL_S:   'vol.temp_ttl_s',
+  VOL_INTENT_LEASE_S: 'vol.intent_lease_s',
+  VOL_GC_TRASH_HOURS: 'vol.gc_trash_hours',
+  VOL_SUBDIR_MAX_BYTES: 'vol.subdir_max_bytes',
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
   PROMOTIONS:       'flags.promotions',
   USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
@@ -1433,6 +1467,76 @@ export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { apps?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.apps !== false;
   } catch { return true; }
+}
+
+// Volumes namespace gate — same shape as appsEnabled(): master off → nobody,
+// admin bypasses when on, otherwise an explicit per-org `volumes: false` opts out.
+export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (!cfgBool(K.VOLUMES_ENABLED)) return false;
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { volumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.volumes !== false;
+  } catch { return true; }
+}
+
+/**
+ * Volumes v1 gate: the namespace switch AND (the org's explicit volV1 override,
+ * else the global dark-launch flag). An override of `true` enables one org while
+ * flags.vol_v1_enabled is off; `false` disables one org while it is on. Every
+ * /v1/volumes* route and the `volumes` field on sandbox create go through it.
+ */
+export function volV1Enabled(orgId: string): boolean {
+  if (!cfgBool(K.VOLUMES_ENABLED)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { volV1?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volV1; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.VOL_V1_ENABLED);
+}
+
+export type VolLimits = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number };
+
+/** Code defaults per tier. A tier not listed here falls back to `free`. */
+export const VOL_TIER_DEFAULTS: Record<string, VolLimits> = {
+  free:       { volMaxCount: 3,  volMaxGiB: 10,  volCommitsPerMinute: 30,  volMaxMountsPerSandbox: 8 },
+  t1:         { volMaxCount: 10, volMaxGiB: 50,  volCommitsPerMinute: 120, volMaxMountsPerSandbox: 8 },
+  t2:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  t3:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  t4:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  pro:        { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  enterprise: { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+};
+/** The size classes an empty image exists for. volMaxGiB always resolves to one of them. */
+export const VOL_SIZE_CLASSES_GIB = [10, 50, 100] as const;
+
+/**
+ * Volume limits for an org: explicit per-org override, then the org's tier
+ * bundle in limits.tiers, then the code default for that tier, then free.
+ * volMaxGiB is rounded UP to a size class, because an empty image exists only
+ * for those. Never throws.
+ */
+export function volLimits(orgId: string): VolLimits {
+  let o: any;
+  try { o = resolveOrgEntry(orgId); } catch { o = undefined; }
+  const tierName = typeof o?.tier === 'string' ? o.tier : 'free';
+  let tierBundle: any = {};
+  try { tierBundle = (cfgJson<Record<string, any>>(K.TIERS) || {})[tierName] ?? {}; } catch { tierBundle = {}; }
+  const def = VOL_TIER_DEFAULTS[tierName] ?? VOL_TIER_DEFAULTS.free!;
+  const pick = (k: keyof VolLimits): number => {
+    const explicit = Number(o?.[k]); if (Number.isFinite(explicit) && explicit > 0) return explicit;
+    const fromTier = Number(tierBundle?.[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
+    return def[k];
+  };
+  const gib = pick('volMaxGiB');
+  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
+  return {
+    volMaxCount: Math.floor(pick('volMaxCount')),
+    volMaxGiB: sizeClass,
+    volCommitsPerMinute: Math.floor(pick('volCommitsPerMinute')),
+    volMaxMountsPerSandbox: Math.min(8, Math.floor(pick('volMaxMountsPerSandbox'))),
+  };
 }
 
 /** The non-home regions this org may see and place into.

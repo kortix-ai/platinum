@@ -1,0 +1,566 @@
+// /v1/volumes and /v1/sandboxes/{id}/volumes — Volumes v1 (contract section 4).
+//
+// A volume is a chain of commits in object storage. Nothing here touches file
+// bytes except by streaming them to or from the volume's gateway host; sandbox
+// mounts are host commands. Every route is behind volV1Enabled(org): off, the
+// whole surface answers 404 as if it did not exist.
+
+import { Hono } from 'hono';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { sandboxes, volumes, volumeMounts } from '../db/schema';
+import type { AuthCtx } from '../auth';
+import { err } from '../apiError';
+import { audit } from '../audit';
+import { volLimits, volV1Enabled, cfgNumber, K } from '../config';
+import { enqueueHostCommand } from '../hostCommandPolicy';
+import { wakeHost } from '../commandWake';
+import { orgScope, waitForCommand } from './_helpers';
+import { VolPathError, normalizeSubdir, normalizeVolPath, validVolumeName, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
+import { VolConflict, commitById, refOf } from '../vol/commits';
+import { GatewayError } from '../vol/gateway';
+import {
+  createVolume, deleteTag, deleteVolume, forkVolume, history, listTags, listVolumes, liveMountCounts, putTag,
+  renameVolume, resolveRef, resolveVolume, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor,
+  type Author,
+} from '../vol/service';
+import {
+  awaitMerge, commitUpload, listFiles, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  type CommitResultApi,
+} from '../vol/files';
+import {
+  MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
+  volMountPayload,
+} from '../vol/mounts';
+import { mountKey, waitUntil } from '../vol/events';
+
+type Env = { Variables: { auth: AuthCtx } };
+
+export const SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024;
+const BLOCK_MAX_BYTES = 1024 * 1024;
+const MOUNT_WAIT_MS = 30_000;
+const COMMIT_WAIT_MS = 60_000;
+
+const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId ? { kind: 'api_key', id: auth.apiKeyId } : { kind: 'user', id: auth.userId ?? null });
+
+/** Map every error this surface can raise onto the {error, code, ...extra} envelope. */
+function fail(c: any, e: unknown) {
+  if (e instanceof VolConflict || e instanceof GatewayError) {
+    if (e.code === 'commit_failed') c.header('Retry-After', '2');
+    else if (e.status === 503) c.header('Retry-After', String((e.extra as any)?.retry_after ?? 2));
+    return err(c, e.status, e.code, e.message, e.extra);
+  }
+  if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
+  throw e;
+}
+
+function wrap(h: (c: any) => Promise<Response>) {
+  return async (c: any) => { try { return await h(c); } catch (e) { return fail(c, e); } };
+}
+
+async function loadVolume(c: any) {
+  const auth = c.get('auth') as AuthCtx;
+  const vol = await resolveVolume(auth.orgId, c.req.param('v'));
+  if (!vol) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+  return vol;
+}
+
+const clampInt = (raw: string | undefined, dflt: number, min: number, max: number) => {
+  const n = raw === undefined ? dflt : Number(raw);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : dflt;
+};
+const boolQ = (raw: string | undefined, dflt = false) => (raw === undefined ? dflt : raw === 'true' || raw === '1');
+
+function toCommitResult(r: Partial<CommitResultApi> & Record<string, unknown>): CommitResultApi {
+  return {
+    commit_id: String(r.commit_id), outcome: r.outcome ?? 'fast', head_commit_id: String(r.head_commit_id),
+    overwritten: r.overwritten ?? [], skipped: r.skipped ?? [], overwritten_count: r.overwritten_count ?? 0, duration_ms: r.duration_ms ?? 0,
+  };
+}
+const withoutExtra = ({ extra: _extra, ...rest }: CommitResultApi & { extra?: unknown }) => rest;
+
+// ── /v1/volumes ────────────────────────────────────────────────────────────
+
+export const volumesRoute = new Hono<Env>()
+  .use('*', async (c, next) => {
+    const auth = c.get('auth');
+    if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
+    return next();
+  })
+
+  .post('/', wrap(async (c) => {
+    const auth = c.get('auth');
+    const body = await c.req.json().catch(() => ({}));
+    const temporary = body?.temporary === true;
+    if (!temporary && !validVolumeName(body?.name)) return err(c, 400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp-');
+    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, author: authorOf(auth) });
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary } });
+    return c.json(serializeVolume(vol), 201);
+  }))
+
+  .get('/', wrap(async (c) => {
+    const auth = c.get('auth');
+    return c.json(await listVolumes(auth.orgId, {
+      limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null,
+      includeTemporary: boolQ(c.req.query('include_temporary')),
+    }));
+  }))
+
+  .get('/limits', wrap(async (c) => {
+    const auth = c.get('auth');
+    const l = volLimits(auth.orgId);
+    const [{ n }] = await db.execute(sql`
+      SELECT count(*)::int AS n FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
+    `) as any[];
+    const gib = 1024 ** 3;
+    return c.json({
+      max_volumes: l.volMaxCount, max_bytes_per_volume: l.volMaxGiB * gib, commits_per_minute: l.volCommitsPerMinute,
+      max_mounts_per_sandbox: l.volMaxMountsPerSandbox, subdir_max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), used_volumes: Number(n),
+    });
+  }))
+
+  // Open-or-create by name: 200 with the existing volume, 201 when created.
+  .put('/:v', wrap(async (c) => {
+    const auth = c.get('auth');
+    const name = c.req.param('v');
+    const existing = await resolveVolume(auth.orgId, name);
+    if (existing) {
+      await audit(c, 'volume.open', { resourceType: 'volume', resourceId: existing.id });
+      const counts = await liveMountCounts([existing.id]);
+      return c.json(serializeVolume(existing, counts.get(existing.id) ?? 0), 200);
+    }
+    try {
+      const vol = await createVolume(auth.orgId, { name, author: authorOf(auth) });
+      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open' } });
+      return c.json(serializeVolume(vol), 201);
+    } catch (e) {
+      // Lost a create race to another open of the same name: that one is ours too.
+      if (e instanceof VolConflict && e.code === 'volume_exists') {
+        const again = await resolveVolume(auth.orgId, name);
+        if (again) { await audit(c, 'volume.open', { resourceType: 'volume', resourceId: again.id }); return c.json(serializeVolume(again), 200); }
+      }
+      throw e;
+    }
+  }))
+
+  .get('/:v', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const counts = await liveMountCounts([vol.id]);
+    return c.json(serializeVolume(vol, counts.get(vol.id) ?? 0));
+  }))
+
+  .patch('/:v', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const body = await c.req.json().catch(() => ({}));
+    const renamed = await renameVolume(vol, body?.name);
+    await audit(c, 'volume.rename', { resourceType: 'volume', resourceId: vol.id, metadata: { from: vol.name, to: renamed.name } });
+    return c.json(serializeVolume(renamed));
+  }))
+
+  .delete('/:v', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await resolveVolume(auth.orgId, c.req.param('v'));
+    if (!vol) {
+      await audit(c, 'volume.delete', { resourceType: 'volume', resourceId: c.req.param('v'), status: 'error', metadata: { missing: true } });
+      if (boolQ(c.req.query('missing_ok'))) return c.body(null, 204);
+      return err(c, 404, 'volume_not_found', 'volume not found');
+    }
+    const r = await deleteVolume(vol);
+    if ('busy' in r) {
+      await audit(c, 'volume.delete', { resourceType: 'volume', resourceId: vol.id, status: 'denied', metadata: { busy: r.busy.length } });
+      const mounts = await mountsWithNames(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt)));
+      return err(c, 409, 'volume_busy', 'the volume is mounted; detach it first', { mounts: mounts.filter((m) => r.busy.some((b) => b.id === m.id)) });
+    }
+    await audit(c, 'volume.delete', { resourceType: 'volume', resourceId: vol.id });
+    return c.body(null, 204);
+  }))
+
+  .post('/:v/heartbeat', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    // Called every 30 s by a temporary volume's owner; one audit row each
+    // would bury the log (audit-coverage exempts it).
+    c.set('audited' as any, true);
+    await db.update(volumes).set({ tempHeartbeatAt: new Date() }).where(eq(volumes.id, vol.id));
+    return c.body(null, 204);
+  }))
+
+  .get('/:v/mounts', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return c.json({ mounts: await mountsWithNames(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt))) });
+  }))
+
+  // ── history and tags ──
+  .get('/:v/commits', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return c.json(await history(vol, {
+      limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null, includeSide: boolQ(c.req.query('include_side')),
+    }));
+  }))
+
+  .get('/:v/commits/:ref', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const commit = await resolveRef(vol, c.req.param('ref'));
+    if (!commit) return err(c, 404, 'not_found', 'commit not found');
+    const tags = await tagsFor(vol.id, [commit.id]);
+    return c.json(serializeCommit(commit, tags.get(commit.id) ?? [], true));
+  }))
+
+  .get('/:v/tags', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return c.json({ tags: await listTags(vol) });
+  }))
+
+  .put('/:v/tags/:tag', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const body = await c.req.json().catch(() => ({}));
+    const commit = await resolveRef(vol, body?.commit ?? 'head');
+    if (!commit) return err(c, 404, 'not_found', 'commit not found');
+    const tag = await putTag(vol, c.req.param('tag'), commit);
+    await audit(c, 'volume.tag', { resourceType: 'volume', resourceId: vol.id, metadata: { tag: tag.name, commit_id: commit.id } });
+    return c.json(serializeTag(tag));
+  }))
+
+  .delete('/:v/tags/:tag', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const gone = await deleteTag(vol, c.req.param('tag'));
+    await audit(c, 'volume.untag', { resourceType: 'volume', resourceId: vol.id, status: gone ? 'ok' : 'error', metadata: { tag: c.req.param('tag') } });
+    if (!gone) return err(c, 404, 'not_found', 'tag not found');
+    return c.body(null, 204);
+  }))
+
+  .post('/:v/restore', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const body = await c.req.json().catch(() => ({}));
+    const to = await resolveRef(vol, body?.to);
+    if (!to || !body?.to) return err(c, 404, 'not_found', 'commit not found');
+    const row = await restoreVolume(vol, to, authorOf(auth));
+    await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: to.id, commit_id: row.id } });
+    return c.json(serializeCommit(row));
+  }))
+
+  .post('/:v/fork', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const body = await c.req.json().catch(() => ({}));
+    const at = await resolveRef(vol, body?.at ?? 'head');
+    if (!at) return err(c, 404, 'not_found', 'commit not found');
+    const fork = await forkVolume(vol, at, body?.name, authorOf(auth));
+    await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: at.id } });
+    return c.json(serializeVolume(fork), 201);
+  }))
+
+  // ── files (no sandbox) ──
+  .get('/:v/files', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const at = await refForRead(vol, c.req.query('at'));
+    const res = await listFiles(vol, at, {
+      path: normalizeVolPath(c.req.query('path') ?? '/'), recursive: boolQ(c.req.query('recursive')),
+      limit: clampInt(c.req.query('limit'), 1000, 1, 10_000), cursor: c.req.query('cursor'),
+    });
+    c.header('X-Pt-Commit', at.id);
+    return c.json(res);
+  }))
+
+  .get('/:v/files/stat', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const at = await refForRead(vol, c.req.query('at'));
+    const res = await statFile(vol, at, normalizeVolPath(c.req.query('path')));
+    c.header('X-Pt-Commit', at.id);
+    return c.json(res);
+  }))
+
+  .get('/:v/files/content', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const at = await refForRead(vol, c.req.query('at'));
+    const upstream = await readFile(vol, at, normalizeVolPath(c.req.query('path')), c.req.header('range'));
+    const headers = new Headers({ 'content-type': 'application/octet-stream', 'x-pt-commit': at.id });
+    for (const h of ['content-length', 'content-range', 'etag', 'accept-ranges']) {
+      const v = upstream.headers.get(h);
+      if (v) headers.set(h, v);
+    }
+    return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
+  }))
+
+  .put('/:v/files/content', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const path = normalizeVolPath(c.req.query('path'));
+    if (!path) return err(c, 400, 'bad_request', 'path must name a file, not the root');
+    const declared = c.req.header('content-length');
+    const len = declared === undefined ? undefined : Number(declared);
+    if (len !== undefined && (!Number.isFinite(len) || len > SINGLE_PUT_MAX_BYTES)) {
+      return err(c, 413, 'payload_too_large', `a single write is capped at ${SINGLE_PUT_MAX_BYTES} bytes; use the upload protocol`, { max_bytes: SINGLE_PUT_MAX_BYTES });
+    }
+    const modeRaw = c.req.query('mode');
+    const mode = modeRaw === undefined ? 0o644 : Number.parseInt(modeRaw, modeRaw.startsWith('0') ? 8 : 10);
+    if (!Number.isFinite(mode) || mode < 0 || mode > 0o7777) return err(c, 400, 'bad_request', 'mode must be an octal permission like 0644');
+    // Without a declared length the body is buffered here, bounded by the cap.
+    let body: ReadableStream<Uint8Array> | Uint8Array;
+    if (len === undefined) {
+      const buf = new Uint8Array(await c.req.arrayBuffer());
+      if (buf.byteLength > SINGLE_PUT_MAX_BYTES) return err(c, 413, 'payload_too_large', 'use the upload protocol', { max_bytes: SINGLE_PUT_MAX_BYTES });
+      body = buf;
+    } else {
+      body = c.req.raw.body ?? new Uint8Array();
+    }
+    const r = await writeFile(vol, authorOf(auth), path, body, { overwrite: boolQ(c.req.query('overwrite'), true), mode, contentLength: len });
+    await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id, outcome: r.outcome } });
+    return c.json({ ...withoutExtra(r), path: `/${path}`, size: Number(r.extra.size ?? len ?? 0), version: r.extra.version ?? r.commit_id }, 201);
+  }))
+
+  .post('/:v/files/upload', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const plan = normalizePlan(await c.req.json().catch(() => null));
+    const r = await planUpload(vol, plan);
+    await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
+    return c.json(r);
+  }))
+
+  .put('/:v/files/upload/:uploadId/blocks/:sha', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const sha = c.req.param('sha');
+    if (!/^[0-9a-f]{64}$/.test(sha)) return err(c, 400, 'bad_request', 'block name must be a lowercase sha256');
+    const len = Number(c.req.header('content-length') ?? NaN);
+    if (Number.isFinite(len) && len > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { max_bytes: BLOCK_MAX_BYTES });
+    const buf = new Uint8Array(await c.req.arrayBuffer());
+    if (buf.byteLength > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { max_bytes: BLOCK_MAX_BYTES });
+    // Per-MiB data-plane traffic: one audit row per block would bury the log.
+    c.set('audited' as any, true);
+    await putUploadBlock(vol, c.req.param('uploadId'), sha, buf);
+    return c.body(null, 204);
+  }))
+
+  .post('/:v/files/upload/:uploadId/commit', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const r = await commitUpload(vol, authorOf(auth), c.req.param('uploadId'));
+    await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
+    return c.json({ ...withoutExtra(r), files: r.files });
+  }))
+
+  .post('/:v/files/copy', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const b = await c.req.json().catch(() => ({}));
+    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'copy', src: normalizeVolPath(b?.src), dst: normalizeVolPath(b?.dst), recursive: b?.recursive === true, overwrite: b?.overwrite === true }]);
+    await audit(c, 'volume.file.copy', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
+    return c.json(withoutExtra(r));
+  }))
+
+  .post('/:v/files/move', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const b = await c.req.json().catch(() => ({}));
+    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'move', src: normalizeVolPath(b?.src), dst: normalizeVolPath(b?.dst), overwrite: b?.overwrite === true }]);
+    await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
+    return c.json(withoutExtra(r));
+  }))
+
+  .delete('/:v/files', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const path = normalizeVolPath(c.req.query('path'));
+    if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
+    const r = await mutateFiles(vol, authorOf(auth), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]);
+    await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
+    return c.json(withoutExtra(r));
+  }));
+
+// ── /v1/sandboxes/{id}/volumes ─────────────────────────────────────────────
+
+async function loadSandbox(c: any) {
+  const auth = c.get('auth') as AuthCtx;
+  const [sbx] = await db.select().from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), orgScope(auth, sandboxes))).limit(1);
+  if (!sbx || sbx.deletedAt) throw new VolConflict(404, 'sandbox_not_found', 'sandbox not found');
+  return sbx;
+}
+
+/** `{mount}`: a mount id, or an absolute mount path (URL-encoded, e.g. %2Fdata). */
+function mountParam(c: any): string {
+  let m = c.req.param('mount') as string;
+  if (m.includes('%')) { try { m = decodeURIComponent(m); } catch { /* keep raw */ } }
+  return m;
+}
+
+/** Turn a failed host command into the API error the host named in `result.code`. */
+function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fallback: 'commit_failed' | 'unavailable'): VolConflict {
+  const r = (cmd.result ?? {}) as Record<string, any>;
+  const msg = cmd.errorMessage ?? r.error ?? 'the host could not complete the volume operation';
+  switch (r.code) {
+    case 'volume_busy': return new VolConflict(409, 'volume_busy', msg, { holders: Array.isArray(r.holders) ? r.holders : [] });
+    case 'sub_path_too_large': return new VolConflict(422, 'sub_path_too_large', msg, { max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r.bytes ?? 0) });
+    case 'read_only_mount': return new VolConflict(409, 'read_only_mount', msg);
+    case 'commit_failed': return new VolConflict(503, 'commit_failed', msg, { retryable: true });
+    default: return fallback === 'commit_failed'
+      ? new VolConflict(503, 'commit_failed', msg, { retryable: true })
+      : new VolConflict(503, 'unavailable', msg);
+  }
+}
+
+/** HostCommitResult → CommitResult, waiting for the merge when the commit was queued. */
+async function hostCommitToApi(volumeId: string, r: any): Promise<CommitResultApi | null> {
+  if (!r || !r.commitId) return null;
+  const base = toCommitResult({
+    commit_id: r.commitId, outcome: r.outcome, head_commit_id: r.headCommitId,
+    overwritten: splitOverwritten(r.overwritten).overwritten, skipped: splitOverwritten(r.skipped).skipped,
+    overwritten_count: r.overwrittenCount ?? 0, duration_ms: r.durationMs ?? 0,
+  });
+  if (base.outcome === 'queued' && r.mergeJobId) {
+    const merged = await awaitMerge(volumeId, r.mergeJobId, r.commitId, 30_000);
+    if (merged) return { ...base, ...merged };
+  }
+  return base;
+}
+
+async function enqueueTx(hostId: string, sandboxId: string, op: string, payload: unknown, tx: any): Promise<string> {
+  return enqueueHostCommand({ hostId, sandboxId, op, payload } as any, tx);
+}
+
+export const sandboxVolumesRoute = new Hono<Env>()
+  .use('/:id/volumes', async (c, next) => {
+    const auth = c.get('auth');
+    if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
+    return next();
+  })
+  .use('/:id/volumes/*', async (c, next) => {
+    const auth = c.get('auth');
+    if (!auth || !volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'no such route');
+    return next();
+  })
+
+  .get('/:id/volumes', wrap(async (c) => {
+    const sbx = await loadSandbox(c);
+    return c.json({ mounts: await mountsWithNames(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt))) });
+  }))
+
+  .get('/:id/volumes/:mount', wrap(async (c) => {
+    const sbx = await loadSandbox(c);
+    const m = await findSandboxMount(sbx.id, mountParam(c));
+    if (!m) return err(c, 404, 'not_found', 'mount not found');
+    const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
+    return c.json(row);
+  }))
+
+  .post('/:id/volumes/:mount', wrap(async (c) => {
+    const auth = c.get('auth');
+    const sbx = await loadSandbox(c);
+    const body = await c.req.json().catch(() => ({}));
+    const raw = mountParam(c);
+    const mountPath = validateGuestMountPath(raw.startsWith('/') ? raw : body?.mount_path);
+    if (sbx.state !== 'running' || !sbx.hostId) return err(c, 409, 'sandbox_not_running', 'sandbox is not running');
+    if (typeof body?.volume !== 'string' || !body.volume) return err(c, 400, 'bad_request', 'volume is required');
+    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: body.read_only === true, subdir: normalizeSubdir(body.subdir) }], { subimageWaitMs: MOUNT_WAIT_MS });
+    if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
+      return err(c, 409, 'conflict', "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can");
+    }
+    const limit = Math.min(MAX_MOUNTS_PER_SANDBOX, volLimits(auth.orgId).volMaxMountsPerSandbox);
+    let hostId = '';
+    const out = await db.transaction(async (tx: any) => {
+      const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1).for('update');
+      if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) throw new VolConflict(409, 'sandbox_not_running', 'sandbox is not running');
+      const live = await tx.select().from(volumeMounts).where(and(eq(volumeMounts.sandboxId, sbx.id), isNull(volumeMounts.unmountedAt)));
+      if (live.length >= limit) throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${limit} volume mounts`, { limit: 'mounts', max: limit });
+      const clash = live.find((m: any) => volumeMountPathsOverlap(m.mountPath, mountPath));
+      if (clash) throw new VolConflict(409, 'path_exists', `mount path ${mountPath} is used by ${clash.mountPath}`, { path: clash.mountPath });
+      const [row] = await tx.insert(volumeMounts).values({
+        id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
+        subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
+        mountedCommitId: prepared!.commit.commitId, state: 'pending',
+      }).returning();
+      const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit) }, tx);
+      await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
+      hostId = locked.hostId;
+      return { row, cmd };
+    });
+    wakeHost(hostId);
+    await audit(c, 'sandbox.volume.attach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: out.row.id, volume_id: prepared!.vol.id, mount_path: mountPath, read_only: prepared!.readOnly } });
+    const cmd = await waitForCommand(out.cmd, MOUNT_WAIT_MS);
+    if (cmd?.status === 'failed') throw hostFailure(cmd, 'unavailable');
+    const [row] = await mountsWithNames(eq(volumeMounts.id, out.row.id));
+    return c.json(row, cmd?.status === 'done' ? 201 : 202);
+  }))
+
+  .delete('/:id/volumes/:mount', wrap(async (c) => {
+    const sbx = await loadSandbox(c);
+    const m = await findSandboxMount(sbx.id, mountParam(c));
+    if (!m) return err(c, 404, 'not_found', 'mount not found');
+    const commit = !m.readOnly && boolQ(c.req.query('commit'), true);
+    if (m.state === 'unflushed') {
+      await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, status: 'error', metadata: { mount_id: m.id, unflushed: true } });
+      throw new VolConflict(503, 'commit_failed', 'the mount has changes that are not yet committed; retry once they flush', { retryable: true });
+    }
+    // Not attached to a running guest: its final commit already ran (parked)
+    // or there is nothing to flush (pending, failed, lost). End the row.
+    if (sbx.state !== 'running' || !sbx.hostId || !['mounted', 'pulling', 'pending'].includes(m.state)) {
+      await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() }).where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt)));
+      await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
+      return c.json({ commit: null });
+    }
+    const cmdId = await db.transaction(async (tx: any) => {
+      await tx.update(volumeMounts).set({ state: 'unmounting', updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
+      return enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
+    });
+    wakeHost(sbx.hostId);
+    await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit } });
+    const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
+    if (!cmd) {
+      const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
+      return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
+    }
+    if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
+    return c.json({ commit: await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit) });
+  }))
+
+  .post('/:id/volumes/:mount/commit', wrap(async (c) => {
+    const sbx = await loadSandbox(c);
+    const m = await findSandboxMount(sbx.id, mountParam(c));
+    if (!m) return err(c, 404, 'not_found', 'mount not found');
+    if (m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
+    if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
+    const body = await c.req.json().catch(() => ({}));
+    const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
+    await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId } });
+    if (body?.wait === false) return c.json({ command_id: cmdId }, 202);
+    const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
+    if (!cmd) throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
+    if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
+    const r = (cmd.result ?? {}) as any;
+    const res = await hostCommitToApi(m.volumeId, r);
+    return c.json(res ?? toCommitResult({ commit_id: m.baseCommitId ?? '', outcome: 'noop', head_commit_id: r.headCommitId ?? '' }));
+  }))
+
+  .post('/:id/volumes/:mount/pull', wrap(async (c) => {
+    const sbx = await loadSandbox(c);
+    const m = await findSandboxMount(sbx.id, mountParam(c));
+    if (!m) return err(c, 404, 'not_found', 'mount not found');
+    if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
+    const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
+    const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+    if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');
+    let headRef = refOf(head);
+    if (m.subPath) {
+      const derived = await ensureSubimage(vol, head, m.subPath, MOUNT_WAIT_MS);
+      if (!derived) throw new VolConflict(503, 'unavailable', 'the head is still being prepared for this sub_path mount', { retry_after: 2 });
+      headRef = derived;
+    }
+    const cmdId = await db.transaction(async (tx: any) => {
+      await tx.update(volumeMounts).set({ state: 'pulling', updatedAt: new Date() }).where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'mounted')));
+      return enqueueTx(sbx.hostId!, sbx.id, 'volume.pull', { sandboxId: sbx.id, mountId: m.id, head: headRef }, tx);
+    });
+    wakeHost(sbx.hostId);
+    await audit(c, 'sandbox.volume.pull', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, head: head.id } });
+    const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
+    if (!cmd) throw new VolConflict(503, 'commit_failed', 'the pull is still running', { retryable: true, command_id: cmdId });
+    if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
+    const r = (cmd.result ?? {}) as any;
+    await waitUntil(mountKey(m.id), 2_000, async () => {
+      const [row] = await db.select({ s: volumeMounts.state }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
+      return row?.s !== 'pulling' ? true : null;
+    });
+    return c.json({
+      commit: await hostCommitToApi(m.volumeId, r.commit), head_commit_id: head.id,
+      mounted_commit_id: r.mountedCommitId ?? headRef.commitId, generation: Number(r.generation ?? m.generation + 1),
+    });
+  }));
+

@@ -1,0 +1,253 @@
+// Host → CP volume endpoints (contract section 6) and the reaction to volume
+// host commands completing. The routes in api/hosts.ts authenticate the host
+// (hostSelfGuard); everything here enforces AUTHORITY on top of that: a mount
+// route requires volume_mounts.host_id = the caller, a gateway route requires
+// volumes.gateway_host_id = the caller. Anything else is a 403.
+
+import { and, eq, isNull } from 'drizzle-orm';
+import { z } from 'zod';
+import { db } from '../db/client';
+import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts } from '../db/schema';
+import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict } from './commits';
+import { ensureSubimage, onSandboxState, recordSubimage, reportMount } from './mounts';
+import { recordEmptyImage, splitOverwritten } from './service';
+import { headKey, mountKey, notifyVol, waitUntil } from './events';
+
+export type HostReply = { status: number; body: Record<string, unknown> };
+const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
+const deny = (msg: string): HostReply => ({ status: 403, body: { error: msg, code: 'forbidden' } });
+const fail = (e: unknown): HostReply => {
+  if (e instanceof VolConflict) return { status: e.status, body: { error: e.message, code: e.code, ...e.extra } };
+  if (e instanceof z.ZodError) return { status: 400, body: { error: e.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' } };
+  throw e;
+};
+
+const sha = z.string().regex(/^[0-9a-f]{64}$/);
+const IntentBody = z.object({
+  volumeId: z.string().min(1).max(64), mountId: z.string().max(64).nullish(), commitId: z.string().regex(/^vc_[0-9A-HJKMNP-TV-Z]{26}$/),
+  baseCommitId: z.string().max(64).nullish(),
+});
+const CommitBody = IntentBody.extend({
+  intentId: z.string().max(64).nullish(), subPath: z.string().max(4096).optional(),
+  imageSha: sha, indexSha: sha, sizeBytes: z.number().int().nonnegative(),
+  logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
+  stats: z.record(z.unknown()).default({}),
+});
+const ReportBody = z.object({
+  state: z.enum(['mounted', 'unflushed', 'unmounted']), dirtyBytes: z.number().nonnegative().default(0),
+  lastCommitId: z.string().max(64).nullish(), lastCommitAt: z.string().max(64).nullish(), error: z.string().max(4000).nullish(),
+});
+const Report = z.object({ path: z.string().max(4096), reason: z.string().max(64) });
+const MergeBody = z.object({
+  commandId: z.string().min(1).max(64), headCommitId: z.string().min(1).max(64), commitId: z.string().regex(/^vc_[0-9A-HJKMNP-TV-Z]{26}$/),
+  imageSha: sha, indexSha: sha, sizeBytes: z.number().int().nonnegative(),
+  logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
+  jobs: z.array(z.object({ jobId: z.string().min(1).max(64), overwritten: z.array(Report).max(1000).default([]), skipped: z.array(Report).max(1000).default([]) })).min(1).max(64),
+  stats: z.record(z.unknown()).default({}),
+});
+
+type Authority = { kind: 'mount'; mount: typeof volumeMounts.$inferSelect; sandboxDeleted: boolean } | { kind: 'gateway' };
+
+/** The caller must own the mount (mountId given) or be the volume's gateway (no mountId). */
+async function authority(hostId: string, volumeId: string, mountId: string | null | undefined): Promise<Authority | null> {
+  if (mountId) {
+    const [row] = await db.select({ m: volumeMounts, sbx: sandboxes.id, deletedAt: sandboxes.deletedAt }).from(volumeMounts)
+      .leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId))).limit(1);
+    return row ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
+  }
+  const [vol] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  return vol?.gw === hostId ? { kind: 'gateway' } : null;
+}
+
+export async function hostBeginIntent(hostId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = IntentBody.parse(raw);
+    const auth = await authority(hostId, b.volumeId, b.mountId);
+    if (!auth) return deny('this host does not own that mount or volume');
+    const [vol] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
+    const r = await beginIntent({ volumeId: b.volumeId, orgId: vol!.orgId, hostId, mountId: b.mountId ?? null, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null });
+    return ok({ intentId: r.intentId, leaseExpiresAt: r.leaseExpiresAt.toISOString() });
+  } catch (e) { return fail(e); }
+}
+
+export async function hostReleaseIntent(hostId: string, intentId: string): Promise<HostReply> {
+  const [row] = await db.select({ hostId: volumeCommitIntents.hostId }).from(volumeCommitIntents).where(eq(volumeCommitIntents.id, intentId)).limit(1);
+  if (!row) return { status: 404, body: { error: 'intent not found', code: 'not_found' } };
+  if (row.hostId !== hostId) return deny('this host does not hold that intent');
+  await finishIntent(intentId, 'released');
+  return ok({});
+}
+
+export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = CommitBody.parse(raw);
+    const auth = await authority(hostId, b.volumeId, b.mountId);
+    if (!auth) return deny('this host does not own that mount or volume');
+    if (auth.kind === 'mount' && auth.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
+    const subPath = auth.kind === 'mount' ? auth.mount.subPath : (b.subPath ?? '');
+    const r = await submitCommit({
+      volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
+      mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
+      imageSha: b.imageSha, indexSha: b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
+      authorKind: auth.kind === 'mount' ? 'sandbox' : 'system', authorId: auth.kind === 'mount' ? auth.mount.sandboxId : null,
+      sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' : 'side',
+    });
+    const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
+    if (r.seq !== undefined) body.seq = r.seq;
+    if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
+    return ok(body);
+  } catch (e) { return fail(e); }
+}
+
+/**
+ * The head a mount should pull to, as a CommitRef (derived for sub_path
+ * mounts). With `afterJob`, first long-polls until that merge job leaves
+ * pending and returns its outcome as a HostCommitResult.
+ */
+export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string }): Promise<HostReply> {
+  try {
+    const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
+    const deadline = Date.now() + waitMs;
+    const [row] = await db.select({ m: volumeMounts, v: volumes }).from(volumeMounts).innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
+      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId))).limit(1);
+    if (!row) return deny('this host does not own that mount');
+    const out: Record<string, unknown> = {};
+    if (q.afterJob) {
+      const st = await waitUntil(headKey(row.v.id), waitMs, async () => {
+        const s = await mergeJobState(q.afterJob!);
+        return s && s.state !== 'pending' ? s : null;
+      });
+      if (!st) out.jobState = 'pending';
+      else {
+        out.jobState = st.state;
+        if (st.state === 'done') {
+          const side = await commitById(st.job.sideCommitId);
+          const { overwritten, skipped } = splitOverwritten(side?.overwritten);
+          out.jobResult = { commitId: st.job.sideCommitId, outcome: 'merged', headCommitId: st.job.resultCommitId, overwritten, skipped,
+            overwrittenCount: side?.overwrittenCount ?? 0, durationMs: 0 };
+        }
+      }
+    }
+    const [vol] = await db.select().from(volumes).where(eq(volumes.id, row.v.id)).limit(1);
+    const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+    if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
+    if (row.m.subPath) {
+      const derived = await ensureSubimage(vol, head, row.m.subPath, Math.max(1_000, deadline - Date.now()));
+      if (!derived) return { status: 503, body: { error: 'the sub_path image of the head is still being derived', code: 'unavailable', retryable: true } };
+      out.head = derived;
+    } else {
+      out.head = refOf(head);
+    }
+    return ok(out);
+  } catch (e) { return fail(e); }
+}
+
+export async function hostReportMount(hostId: string, mountId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = ReportBody.parse(raw);
+    const found = await reportMount(hostId, mountId, b);
+    return found ? ok({}) : deny('this host does not own that mount');
+  } catch (e) { return fail(e); }
+}
+
+export async function hostCompleteMerge(hostId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = MergeBody.parse(raw);
+    return ok(await completeMerge(hostId, b));
+  } catch (e) { return fail(e); }
+}
+
+// ── command completion ────────────────────────────────────────────────────
+
+type Cmd = { id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
+type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
+
+/**
+ * Everything the CP does when a volume.* command finishes, and the mount
+ * transitions a sandbox state change implies. Called after the completion is
+ * committed; failures are logged, never surfaced to the host.
+ */
+export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completion, appliedSandboxState: { sandboxId: string; state: string } | null): Promise<void> {
+  try {
+    if (appliedSandboxState) await onSandboxState(appliedSandboxState.sandboxId, appliedSandboxState.state);
+    if (!cmd || !cmd.op.startsWith('volume.')) return;
+    const p = (cmd.payload ?? {}) as any;
+    const r = (body.result ?? {}) as any;
+    const now = new Date();
+    switch (cmd.op) {
+      case 'volume.mount': {
+        const mountId = p.mount?.mountId;
+        if (!mountId) return;
+        if (body.status === 'done') {
+          await db.update(volumeMounts).set({
+            state: 'mounted', deviceId: r.deviceId ?? null, serial: r.serial ?? null,
+            ...(r.generation ? { generation: Number(r.generation) } : {}),
+            ...(r.mountedCommitId ? { mountedCommitId: r.mountedCommitId } : {}), error: null, updatedAt: now,
+          }).where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
+        } else {
+          await db.update(volumeMounts).set({ state: 'failed', error: body.errorMessage ?? r.code ?? 'mount failed', unmountedAt: now, updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        }
+        notifyVol(mountKey(mountId));
+        return;
+      }
+      case 'volume.unmount': {
+        const mountId = p.mountId;
+        if (!mountId) return;
+        if (body.status === 'done') {
+          await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now, dirtyBytes: 0 })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else if (r.code === 'commit_failed') {
+          await db.update(volumeMounts).set({ state: 'unflushed', error: body.errorMessage ?? 'final commit failed', updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else {
+          // Busy or refused: the device is still attached and serving.
+          await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'unmounting')));
+        }
+        notifyVol(mountKey(mountId));
+        return;
+      }
+      case 'volume.pull': {
+        const mountId = p.mountId;
+        if (!mountId) return;
+        if (body.status === 'done') {
+          await db.update(volumeMounts).set({
+            state: 'mounted', mountedCommitId: r.mountedCommitId ?? undefined,
+            ...(r.generation ? { generation: Number(r.generation) } : {}),
+            deviceId: r.deviceId ?? undefined, serial: r.serial ?? undefined,
+            baseCommitId: p.head?.commitId ?? undefined, updatedAt: now,
+          }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else {
+          await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pulling')));
+        }
+        notifyVol(mountKey(mountId));
+        return;
+      }
+      case 'volume.gateway.merge':
+        // A done merge already handed off through /vol/merges/complete; only
+        // the jobs of a failed (or hand-off-less) command need requeueing.
+        await onMergeCommandFailed(cmd.id, body.status === 'failed' ? (body.errorMessage ?? 'merge failed') : 'merge finished without a hand-off');
+        return;
+      case 'volume.gateway.subimage':
+        if (body.status === 'done' && r.imageSha && r.indexSha && p.volumeId && p.commit?.commitId) {
+          await recordSubimage(p.volumeId, p.commit.commitId, p.subPath ?? '', r);
+        } else if (p.volumeId) {
+          notifyVol(`vol-sub:${p.volumeId}`);
+        }
+        return;
+      case 'volume.gateway.mkempty':
+        if (body.status === 'done' && r.imageSha && r.indexSha && Number(p.sizeGiB) > 0) {
+          const [h] = await db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, cmd.hostId)).limit(1);
+          if (h?.fp) await recordEmptyImage(h.fp, Number(p.sizeGiB), r.imageSha, r.indexSha, cmd.hostId);
+        }
+        return;
+      default:
+        if (p.volumeId) notifyVol(headKey(p.volumeId));
+    }
+  } catch (e: any) {
+    console.warn(`[vol] completion of ${cmd?.op ?? 'sandbox state'} ${cmd?.id ?? ''}: ${e?.message ?? e}`);
+  }
+}

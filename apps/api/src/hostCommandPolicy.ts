@@ -139,6 +139,19 @@ const POLICIES: Record<string, OpPolicy> = {
   // which makes retries free.
   'template.materialize':         { visibilityTimeoutS: 900,  maxAttempts: 2 },
   'cas.gc':                       { visibilityTimeoutS: 1800, maxAttempts: 1 },
+
+  // ── volumes v1 (contract section 5) ──────────────────────────────
+  // One attempt each: every op is idempotent on the host (mount on mount id +
+  // generation, commit on a host-minted commit id), and the CP is the one that
+  // decides whether to try again. mkempty is a pure function of its size and
+  // may run twice.
+  'volume.mount':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  'volume.unmount':               { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  'volume.commit':                { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  'volume.pull':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
+  'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
+  'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
 };
 
 export function policyFor(op: string): OpPolicy {
@@ -698,7 +711,26 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'template.drop_snapshot':       'no-tap',
   'template.boot_test':           'no-tap',
   'cas.gc':                       'no-tap',
+  // Volumes: device and data work against an existing TAP, or none at all.
+  'volume.mount':                 'no-tap',
+  'volume.unmount':               'no-tap',
+  'volume.commit':                'no-tap',
+  'volume.pull':                  'no-tap',
+  'volume.gateway.merge':         'no-tap',
+  'volume.gateway.subimage':      'no-tap',
+  'volume.gateway.mkempty':       'no-tap',
 };
+
+// ── volume mounts ─────────────────────────────────────────────────────────
+/** Ops that boot a guest and therefore carry `volMounts` (Volumes v1, see vol/mounts.ts). */
+export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+/** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
+export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.delete']);
+export const VOL_FLUSH_EXTRA_S = 120;
+// Loaded on first use: most enqueues never need it, and keeping the volume
+// modules out of this file's import graph keeps every importer's graph small.
+const volMountsForCommand = async (...a: Parameters<typeof import('./vol/mounts').volMountsForCommand>) =>
+  (await import('./vol/mounts')).volMountsForCommand(...a);
 
 /** True when `op` hands the sandbox a TAP with no nft chain on it. Unknown ops
  *  answer true — see the fail-closed note on OP_TAP_CLASS. */
@@ -865,34 +897,41 @@ type RequireDestroyProof<O extends string> =
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
  */
-async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown> {
+async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ payload: unknown; volMounts?: boolean }> {
   const payload = args.payload;
-  if (!args.sandboxId) return payload;                                  // host-scoped op
-  if (!isFreshTapOp(args.op)) return payload;
-  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  if (!args.sandboxId) return { payload };                              // host-scoped op
+  if (!isFreshTapOp(args.op)) return { payload };
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return { payload };
+  // "Has volume mounts" rides on the same row read (an index probe), so a
+  // boot op learns whether to build volMounts without a query of its own.
   const rows = await dbOrTx.execute(sql`
     SELECT s.metadata,
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
              SELECT 1 FROM sandbox_secret_bindings b
               WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL
-           ) AS "hasLiveSecrets"
+           ) AS "hasLiveSecrets",
+           EXISTS (
+             SELECT 1 FROM volume_mounts m
+              WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL
+           ) AS "hasVolMounts"
       FROM sandboxes s
       LEFT JOIN hosts h ON h.id = ${args.hostId}
      WHERE s.id = ${args.sandboxId}
      LIMIT 1
   `);
   const target = (rows as any[])[0];
+  const volMounts = target?.hasVolMounts === true;
   if (target?.hasLiveSecrets && Number(target.secretPolicyV ?? 0) < SECRETS_WIRE_VERSION) {
     throw new Error(
       `refusing ${args.op} for ${args.sandboxId} on host ${args.hostId}: `
       + `live org-secret bindings require secret_policy_v >= ${SECRETS_WIRE_VERSION}`,
     );
   }
-  if ((payload as Record<string, unknown>).egress != null) return payload; // caller was explicit
+  if ((payload as Record<string, unknown>).egress != null) return { payload, volMounts }; // caller was explicit
   const meta = target?.metadata;
   const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx, { noLiveBindings: !target?.hasLiveSecrets });
-  return Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload;
+  return { payload: Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload, volMounts };
 }
 
 /**
@@ -927,7 +966,9 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
   try {
     const rows = await dbOrTx.execute(sql`
       SELECT ram_mb AS "ramMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
-             backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes"
+             backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes",
+             EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id
+                       AND m.unmounted_at IS NULL AND NOT m.read_only) AS "volRw"
         FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
     `);
     const row = (rows as any[])[0];
@@ -941,7 +982,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
       return { s: s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb,
         op === 'sandbox.archive' ? row?.ramMb : null) };
     }
-    return forStart ? { s: startVisibilityTimeoutS(row?.diskGb), row } : { s: stopVisibilityTimeoutS(row?.ramMb) };
+    return forStart ? { s: startVisibilityTimeoutS(row?.diskGb), row } : { s: stopVisibilityTimeoutS(row?.ramMb), row };
   } catch (e: any) {
     // Say so. A degrade that is silent is a degrade nobody fixes: if this query
     // ever breaks outright (renamed column, permissions) every stop would quietly
@@ -984,15 +1025,37 @@ export async function enqueueHostCommand<O extends string>(
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
-  let payload = await withEgressReplay(dbOrTx, args);
+  const replay = await withEgressReplay(dbOrTx, args);
+  let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
+  let volRw: boolean | undefined;
   if (args.visibilityTimeoutS === undefined && args.sandboxId
       && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op)
           || S3_OFFLOAD_OPS.has(args.op))) {
     const sized = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
     visibilityTimeoutS = sized.s;
+    volRw = sized.row ? sized.row.volRw === true : undefined;
     if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
+  }
+  // Volume mounts. Boot ops carry the sandbox's VolMounts (re-pointed at the
+  // head) and ops that run a final commit get time for it — here, for the same
+  // reason as the egress replay: sandbox.start alone has six call sites. Both
+  // answers come from reads this function already makes; a sandbox without
+  // mounts pays nothing. sandbox.delete is the one op with no such read, so it
+  // alone probes (delete is no hot path).
+  if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
+      && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      && (payload as Record<string, unknown>).volMounts === undefined) {
+    const vol = await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true);
+    if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
+    volRw ??= vol.hasRw;
+  }
+  if (args.sandboxId && args.visibilityTimeoutS === undefined && VOL_FLUSH_OPS.has(args.op)) {
+    if (volRw === undefined && args.op === 'sandbox.delete') {
+      volRw = (await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, false)).hasRw;
+    }
+    if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
   const command = {
     id,

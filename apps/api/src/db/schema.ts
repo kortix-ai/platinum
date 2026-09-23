@@ -580,6 +580,15 @@ export const hosts = pgTable('hosts', {
   // derived from anything the host sends, so the heartbeat can gate on it
   // without ever reading it back out of the thing it's protecting against.
   regionalCacheEnabled: boolean('regional_cache_enabled').notNull().default(false),
+  // Volumes v1 data-plane capability: 1 = this agent runs vold mounts and the
+  // volume gateway. Same discipline as casTrashV: a column written from every
+  // beat, absent => 0, so a rollback drops the capability within one beat.
+  volV: integer('vol_v').notNull().default(0),
+  // sha256 of the host's volume object-store identity (endpoint|region|bucket|
+  // prefix). Mounts and gateways only land where it equals the volume's
+  // storage_config_fingerprint.
+  volConfigFingerprint: text('vol_config_fingerprint'),
+  volL1Bytes: bigint('vol_l1_bytes', { mode: 'number' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),
@@ -1224,13 +1233,36 @@ export const volumes = pgTable('volumes', {
   juicefsQuotaRecoveryOperationId: text('juicefs_quota_recovery_operation_id'),
   juicefsQuotaRecoveryState: text('juicefs_quota_recovery_state'), // quiescing | repairing | reattaching | manual_required
   juicefsQuotaRecoveryStartedAt: timestamp('juicefs_quota_recovery_started_at', { withTimezone: true }),
+  // ── Volumes v1 (type='vol', driver='vold') ──────────────────────────────
+  // The volume is a chain of commits in S3 under <prefix>/vol/<org>/; the row
+  // holds the head pointer and the numbers the API shows. Every column above
+  // this block that is not reused (see vol/service.ts) stays NULL/default and is
+  // never read for driver='vold'.
+  headCommitId: text('head_commit_id'),
+  commitSeq: bigint('commit_seq', { mode: 'number' }).notNull().default(0),
+  maxBytes: bigint('max_bytes', { mode: 'number' }),
+  logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
+  fileCount: bigint('file_count', { mode: 'number' }).notNull().default(0),
+  // Billed quantity. Written ONLY by the daily block sweep, so commits never
+  // fragment a billing interval.
+  uniqueBytes: bigint('unique_bytes', { mode: 'number' }).notNull().default(0),
+  lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
+  temporary: boolean('temporary').notNull().default(false),
+  tempHeartbeatAt: timestamp('temp_heartbeat_at', { withTimezone: true }),
+  gatewayHostId: text('gateway_host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  region: text('region'),
+  forkedFromVolumeId: text('forked_from_volume_id'),
+  forkedFromCommitId: text('forked_from_commit_id'),
+  volFormat: integer('vol_format'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
   orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
     .on(t.orgId, sql`lower(${t.name})`)
     .where(sql`${t.deletedAt} is null`),
-  typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared')`),
-  driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs'))`),
+  volOrgLiveIdx: index('volumes_vold_org_live_idx').on(t.orgId, t.createdAt).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
+  typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared', 'vol')`),
+  driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs')) or (${t.type} = 'vol' and ${t.driver} = 'vold')`),
   inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
   usageInodesCk: check('volumes_usage_inodes_ck', sql`${t.usageInodes} >= 0 and ${t.generation} > 0`),
   snapshotOperationCk: check('volumes_snapshot_operation_ck', sql`
@@ -1251,6 +1283,134 @@ export const volumes = pgTable('volumes', {
       and ${t.juicefsQuotaRecoveryStartedAt} is not null)
   `),
 }));
+
+// ── Volumes v1 ─────────────────────────────────────────────────────────────
+// One row per commit. The head chain is the on_head rows ordered by seq; side
+// commits (seq NULL) are what a writer produced against a stale base, folded
+// into the head by a merge. commit.json in S3 mirrors every row, so the chain
+// can be rebuilt from the bucket alone.
+export const volumeCommits = pgTable('volume_commits', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  seq: bigint('seq', { mode: 'number' }),
+  onHead: boolean('on_head').notNull().default(false),
+  kind: text('kind').notNull(), // init|fast|side|merge|api|restore|fork|import|orphan
+  parentId: text('parent_id'),
+  baseId: text('base_id'),
+  mergedFrom: jsonb('merged_from').$type<string[]>().notNull().default([]),
+  authorKind: text('author_kind').notNull(), // sandbox|api_key|user|system
+  authorId: text('author_id'),
+  sandboxId: text('sandbox_id'),
+  mountId: text('mount_id'),
+  imageSha: text('image_sha').notNull(),
+  indexSha: text('index_sha').notNull(),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+  logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
+  fileCount: bigint('file_count', { mode: 'number' }).notNull().default(0),
+  stats: jsonb('stats').notNull().default({}),
+  overwritten: jsonb('overwritten').$type<Array<{ path: string; reason: string }>>().notNull().default([]),
+  overwrittenCount: integer('overwritten_count').notNull().default(0),
+  s3Written: boolean('s3_written').notNull().default(false),
+  expiredAt: timestamp('expired_at', { withTimezone: true }),
+  purgedAt: timestamp('purged_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  seqUq: uniqueIndex('volume_commits_volume_seq_uq').on(t.volumeId, t.seq).where(sql`${t.seq} is not null`),
+  volCreatedIdx: index('volume_commits_volume_created_idx').on(t.volumeId, t.createdAt),
+  kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
+}));
+
+export const volumeTags = pgTable('volume_tags', {
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  commitId: text('commit_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.volumeId, t.name] }) }));
+
+// One row per (sandbox, mount path) attachment. sandbox_id has no FK on
+// purpose: a mount whose final commit has not landed outlives its sandbox row.
+export const volumeMounts = pgTable('volume_mounts', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id),
+  orgId: text('org_id').notNull(),
+  sandboxId: text('sandbox_id').notNull(),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  mountPath: text('mount_path').notNull(),
+  subPath: text('sub_path').notNull().default(''),
+  readOnly: boolean('read_only').notNull().default(false),
+  generation: integer('generation').notNull().default(1),
+  baseCommitId: text('base_commit_id'),
+  mountedCommitId: text('mounted_commit_id'),
+  lastCommitId: text('last_commit_id'),
+  lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
+  dirtyBytes: bigint('dirty_bytes', { mode: 'number' }).notNull().default(0),
+  state: text('state').notNull().default('pending'),
+  deviceId: text('device_id'),
+  serial: text('serial'),
+  commandId: text('command_id'),
+  error: text('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  unmountedAt: timestamp('unmounted_at', { withTimezone: true }),
+}, (t) => ({
+  liveSbxPathUq: uniqueIndex('volume_mounts_live_sandbox_path_uq').on(t.sandboxId, t.mountPath).where(sql`${t.unmountedAt} is null`),
+  volStateIdx: index('volume_mounts_volume_state_idx').on(t.volumeId, t.state),
+  hostIdx: index('volume_mounts_host_idx').on(t.hostId).where(sql`${t.unmountedAt} is null`),
+  stateCk: check('volume_mounts_state_ck', sql`${t.state} in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')`),
+}));
+
+// A writer's promise that blocks it is uploading will be referenced by
+// commit_id. The block sweep never reclaims an object younger than the oldest
+// active intent of its org.
+export const volumeCommitIntents = pgTable('volume_commit_intents', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull(),
+  orgId: text('org_id').notNull(),
+  hostId: text('host_id').notNull(),
+  mountId: text('mount_id'),
+  commitId: text('commit_id').notNull(),
+  baseCommitId: text('base_commit_id'),
+  state: text('state').notNull().default('active'), // active|done|released|expired
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  orgActiveIdx: index('volume_commit_intents_org_active_idx').on(t.orgId, t.createdAt).where(sql`${t.state} = 'active'`),
+  commitIdx: index('volume_commit_intents_commit_idx').on(t.commitId),
+}));
+
+// FIFO of side commits waiting to be folded into the head, one actor per volume.
+export const volumeMergeJobs = pgTable('volume_merge_jobs', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  seq: bigserial('seq', { mode: 'number' }).notNull(),
+  sideCommitId: text('side_commit_id').notNull().unique(),
+  subPath: text('sub_path').notNull().default(''),
+  state: text('state').notNull().default('pending'), // pending|running|done|failed
+  commandId: text('command_id'),
+  resultCommitId: text('result_commit_id'),
+  attempts: integer('attempts').notNull().default(0),
+  error: text('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  volPendingIdx: index('volume_merge_jobs_volume_pending_idx').on(t.volumeId, t.seq).where(sql`${t.state} in ('pending','running')`),
+}));
+
+// Derived sub_path images, one per (commit, sub_path), built by the gateway.
+// Rows are the GC's record of which derived roots are live.
+export const volumeSubimages = pgTable('volume_subimages', {
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  commitId: text('commit_id').notNull(),
+  subPath: text('sub_path').notNull(),
+  imageSha: text('image_sha').notNull(),
+  indexSha: text('index_sha').notNull(),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+  contentBytes: bigint('content_bytes', { mode: 'number' }).notNull().default(0),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.volumeId, t.commitId, t.subPath] }) }));
 
 // Attachment history is independent from the old single-attach columns above.
 // Those columns remain the compatibility projection for local volumes while

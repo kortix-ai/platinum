@@ -58,7 +58,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, billingSinks, orgMayUseRegion } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, billingSinks, orgMayUseRegion, volLimits, volV1Enabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -86,6 +86,9 @@ import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
+import { VolConflict } from '../vol/commits';
+import { VolPathError } from '../vol/paths';
+import { commitSourceMounts, hostMeetsVol, insertCloneMountRows, insertMountRows, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -368,11 +371,13 @@ const CreateBody = z.object({
   // org — validated in the handler so an agent driving the API from inside a
   // sandbox can only ever build a subtree under something it already owns.
   parent_id: z.string().min(1).max(128).optional(),
-  // Volume attachment fields are still accepted by the schema so a caller that
-  // sends them is refused explicitly (501) instead of silently getting a
-  // sandbox without the storage it asked for.
+  // Volume mounts: the map {"/data": {"volume", "read_only", "subdir"}} or the
+  // legacy array [{"volume_id","mount_path","subpath","mode"}]. Parsed and
+  // validated by vol/mounts.ts parseSandboxVolumes. `volume_ids` is the old
+  // shorthand, refused explicitly so a caller never silently gets a sandbox
+  // without the storage it asked for.
   volume_ids: z.array(z.unknown()).max(32).default([]),
-  volumes: z.array(z.unknown()).max(32).default([]),
+  volumes: z.union([z.array(z.unknown()).max(32), z.record(z.unknown())]).optional(),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
   // (never make that transition). Omitted fields fall back to the defaults in the
@@ -2005,8 +2010,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (throttled) return throttled;
     const raw = CreateBody.parse(await c.req.json());
 
-    if (raw.volume_ids.length > 0 || raw.volumes.length > 0) {
-      return c.json({ error: 'volume attachments are not available on this control plane', code: 'not_implemented' }, 501);
+    // Volumes: parsed and validated before anything is reserved. Resolving them
+    // to images (and building a sub_path image) happens just before the spawn
+    // transaction, once the cheap refusals below have had their say.
+    const wantsVolumes = raw.volume_ids.length > 0
+      || (Array.isArray(raw.volumes) ? raw.volumes.length > 0 : raw.volumes != null && Object.keys(raw.volumes).length > 0);
+    let mountSpecs: MountSpec[] = [];
+    if (wantsVolumes) {
+      if (!volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
+      if (raw.volume_ids.length > 0) return err(c, 400, 'bad_request', 'volume_ids is not supported; use volumes: {"/mount/path": {"volume": "name"}}');
+      try { mountSpecs = parseSandboxVolumes(raw.volumes); }
+      catch (e: any) { return err(c, 400, 'bad_request', String(e?.message ?? e)); }
+      const maxMounts = volLimits(auth.orgId).volMaxMountsPerSandbox;
+      if (mountSpecs.length > maxMounts) {
+        return err(c, 403, 'quota_exceeded', `a sandbox may have at most ${maxMounts} volume mounts`, { limit: 'mounts', max: maxMounts });
+      }
     }
 
     // Network policy: normalized here so an invalid one is a 400 with a human
@@ -2542,6 +2560,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
 
+    // Each mount resolved to the image it will serve. Before the transaction:
+    // it may take a gateway round trip (a missing subdir, a sub_path image).
+    let preparedMounts: PreparedMount[] = [];
+    let mountNeeds: { minVolV: number; volFingerprint: string | null } = { minVolV: 0, volFingerprint: null };
+    if (mountSpecs.length) {
+      try {
+        preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000 });
+        mountNeeds = mountPlacement(preparedMounts);
+      } catch (e: any) {
+        if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
+        if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
+        throw e;
+      }
+    }
+
     type SpawnOutcome =
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
       | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
@@ -2719,6 +2752,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, minSecretPolicyV, runtime,
+            ...mountNeeds,
             deferCapacityReconcile: deferral,
           }, tx)
         : await schedule({
@@ -2726,6 +2760,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
             preferTemplateId: tpl.id,
             preferSnapshotName, minSecretPolicyV, runtime,
+            ...mountNeeds,
             deferCapacityReconcile: deferral,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
@@ -2959,7 +2994,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // flag and vice-versa. Either way the checks below (cfg present, host
       // carries the snapshot) + cold-boot fallback are identical.
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
-      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool;
+      // A warm fork resumes a snapshot built without the caller's volumes, so
+      // any mount forces the cold path, which boots with them attached.
+      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0;
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
       // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
@@ -3016,6 +3053,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const createVisTimeoutS = tpl.manifestS3Key
         ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
         : undefined;
+      // Volume mount rows, placed on this host. enqueueHostCommand reads them
+      // back (same transaction) into the sandbox.create payload's volMounts.
+      if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts);
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
       // The EFFECTIVE policy, not the tenant's: the transform rules and domains
@@ -3322,6 +3362,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const created = {
       id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot',
       region: placedRegion, api_url: apiOriginForRegion(placedRegion),
+      ...(preparedMounts.length ? { volume_mounts: await sandboxMounts(sbxId) } : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
     // preview tokens are not persisted a second time, so a replay never returns
@@ -3522,12 +3563,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //     refreshes every 30 s, which is what made a 6 s-ready sandbox report
     //     not-ready for 30 s. Single-sandbox GET only: LIST must never fan out
     //     guest RPCs.
-    const [tpl, fresh] = await Promise.all([
+    //   - the volume mounts, only where Volumes v1 is on for the org
+    const [tpl, fresh, mounts] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
+      volV1Enabled(sbx.orgId) ? sandboxMounts(sbx.id) : Promise.resolve(null),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
-    return c.json(withPublicRegion(fresh));
+    return c.json(mounts ? { ...withPublicRegion(fresh), volume_mounts: mounts } : withPublicRegion(fresh));
   })
 
   // PATCH /v1/sandboxes/:id — update mutable sandbox fields. Today only `name`
@@ -4807,6 +4850,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
     const family = origHost?.family || null;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
+    const volNeeds = await sandboxMountPlacement(id);
     // Stay in the sandbox's region: the backup lives in the region-local S3 CAS
     // bucket, so a cross-region host could never fetch it (silent foreign-bucket
     // 404). Single-region → sbx.region is a local DC → scheduler unaffected.
@@ -4815,7 +4859,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: sbx.runtime,
-      family, minSecretPolicyV,
+      family, minSecretPolicyV, ...volNeeds,
     });
     if (!sched) {
       return minSecretPolicyV
@@ -5038,6 +5082,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
+    const volNeeds = await sandboxMountPlacement(id);
 
     // If the sandbox's bytes live in S3 and no live LOCAL snapshot is trustworthy,
     // queue an unarchive first; chain start after.
@@ -5075,7 +5120,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && String((origHost.metadata as any)?.cordoned ?? '') !== 'true'
           && origHost.lastHeartbeat
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
-          && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV;
+          && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
+          && hostMeetsVol(origHost, volNeeds);
         if (!origAlive) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
@@ -5094,7 +5140,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               runtime: sbx.runtime,
               family: origHost?.family || null,
               requiredVsockCid: sbx.vsockCid,
-              minSecretPolicyV,
+              minSecretPolicyV, ...volNeeds,
             });
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
@@ -5161,7 +5207,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const origAlive = origHost && origHost.state === 'ready'
         && origHost.lastHeartbeat
         && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
-        && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV;
+        && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
+        && hostMeetsVol(origHost, volNeeds);
       const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
 
@@ -5228,7 +5275,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
             family: origHost?.family || null,
-            minSecretPolicyV,
+            minSecretPolicyV, ...volNeeds,
             // Without this the scheduler is free to hand back the very host we
             // are re-placing AWAY FROM, and it does: the host still has the
             // capacity and the template locality that make it the best score.
@@ -5348,7 +5395,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (fresh!.hostId === sbx.hostId) {
       const ok = await reserveCapacity(fresh!.hostId!, {
         cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb,
-        gpus: fresh!.gpus ?? 0, minSecretPolicyV,
+        gpus: fresh!.gpus ?? 0, minSecretPolicyV, ...volNeeds,
       });
       if (!ok) {
         // Roll the state claim back before 503ing. Returning with the row
@@ -5574,9 +5621,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Reserve the NEW capacity on the sandbox's host. Fail-closed: revert to
     // stopped so the user can pick a smaller size or another time.
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
+    const volNeeds = await sandboxMountPlacement(id);
     const ok = await reserveCapacity(sbx.hostId!, {
       cpu: newCpu, ramMb: newRam, diskGb: newDisk,
-      gpus: sbx.gpus ?? 0, minSecretPolicyV,
+      gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
     });
     if (!ok) {
       await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
@@ -5927,6 +5975,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!own) return c.json({ error: 'snapshot not found for this sandbox' }, 404);
     }
 
+    // Volume mounts: commit the source's pending writes so the clone sees them;
+    // the clone then mounts the same volumes afresh at head.
+    const sourceMounts = await commitSourceMounts(id, sbx.state === 'running', sbx.hostId);
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
     // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
@@ -5964,6 +6015,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           vsockCid: cid,
           metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
+        await insertCloneMountRows(tx, sourceMounts, newId, sbx.hostId!);
         await enqueueHostCommand({
           hostId: sbx.hostId!,
           sandboxId: newId,
@@ -6095,7 +6147,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
 
-    // 2. clone into a new sandbox (same shape, same host for now)
+    // 2. clone into a new sandbox (same shape, same host for now). Its volume
+    // mounts see everything the source committed, including what it wrote up
+    // to the snapshot.
+    const sourceMounts = await commitSourceMounts(id, stillThere.state === 'running', sbx.hostId);
     const newId = `sbx_${ulid()}`;
     // Reserve capacity fail-closed before placing the fork. Snapshot above is
     // already taken; a 503 here leaves the user a usable snapshot to clone later
@@ -6123,6 +6178,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           lastActivityAt: new Date(),
           metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
+        await insertCloneMountRows(tx, sourceMounts, newId, sbx.hostId!);
         await enqueueHostCommand({
           hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
           payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
@@ -6287,6 +6343,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!(resumeClaim as any[]).length) return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
+    const volNeeds = await sandboxMountPlacement(id);
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the
       // scheduler when the archive lives in S3, fall back to the original
@@ -6310,7 +6367,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
-            family, minSecretPolicyV,
+            family, minSecretPolicyV, ...volNeeds,
             requiredVsockCid: sbx.vsockCid,
           });
           if (sched) targetHostId = sched.hostId;
@@ -6399,7 +6456,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // CP can't reach this host's data plane → resuming here is a black hole
         // (exec/files would fail). Force a migrate to a reachable host instead.
         || srcHost.proxyReachable === false
-        || Number(srcHost.secretPolicyV ?? 0) < minSecretPolicyV;
+        || Number(srcHost.secretPolicyV ?? 0) < minSecretPolicyV
+        || !hostMeetsVol(srcHost, volNeeds);
       if (cantStartHere) {
         // Pin the auto-migrate target to the source's snapshot-compatibility
         // family. Without this, /resume on a saturated source could re-home
@@ -6463,7 +6521,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // schedule() path performs.
             const placement = await scheduleOnHost(replicas[0].hostId, {
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
-              gpus: sbx.gpus ?? 0, minSecretPolicyV,
+              gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
               // A warm replica is still a NAMED host that has to be able to run
               // this backend. The replica was chosen for its warm rootfs, which
               // says nothing about which runners the host advertises.
@@ -6484,7 +6542,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
-            family, minSecretPolicyV,
+            family, minSecretPolicyV, ...volNeeds,
             // When the source is only unusable FOR THIS BOX — its guest address
             // is held by a live neighbour — the host is otherwise healthy and
             // the scheduler will happily pick it again. The migrate branch below

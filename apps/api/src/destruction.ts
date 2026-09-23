@@ -145,6 +145,16 @@ export const DESTROY_SITES = {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
   },
+  'volume-delete': {
+    file: 'vol/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/volumes/:v soft-deletes a volumes row the owner named, and refuses while any mount pins it. '
+       + 'Its commits stay readable for 48 h before the block sweep may reclaim anything.',
+  },
+  'volume-temp-reap': {
+    file: 'vol/gc.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'soft-deletes a TEMPORARY volume (created as throwaway by its owner) 10 minutes after its last '
+       + 'heartbeat, and only when no mount holds it. A volumes row, never a sandbox.',
+  },
   'secret-delete': {
     file: 'api/secrets.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'soft-deletes org_secrets rows. TWO sites for one deletion: org_secrets is a global '

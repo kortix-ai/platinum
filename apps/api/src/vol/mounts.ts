@@ -1,0 +1,427 @@
+// Sandbox mounts: parsing the create-time `volumes` field, resolving each
+// mount to the image it will serve (the head, or a derived sub_path image), the
+// VolMount payload hosts receive, and the mount rows' life cycle as commands
+// complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
+
+import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { hosts, sandboxes, volumes, volumeMounts, volumeSubimages } from '../db/schema';
+import { cfgBool, cfgNumber, K, volLimits } from '../config';
+import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
+import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
+import { resolveVolume, LIVE_MOUNT_STATES } from './service';
+import type { CommitRef } from './format';
+import { notifyVol, mountKey, subimageKey, waitUntil } from './events';
+
+type Tx = any;
+export type MountRow = typeof volumeMounts.$inferSelect;
+
+export const MAX_MOUNTS_PER_SANDBOX = 8;
+
+// ── the create-time `volumes` field ───────────────────────────────────────
+
+export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string };
+
+/**
+ * Both accepted shapes (contract 4.4): the map `{"/data": {"volume", "read_only",
+ * "subdir"}}` and the legacy array `[{"volume_id","mount_path","subpath","mode"}]`.
+ * Validates paths, overlap and the 8-mount ceiling; one volume may appear more
+ * than once.
+ */
+export function parseSandboxVolumes(raw: unknown): MountSpec[] {
+  const specs: MountSpec[] = [];
+  if (raw === undefined || raw === null) return specs;
+  if (Array.isArray(raw)) {
+    for (const e of raw as any[]) {
+      if (!e || typeof e !== 'object') throw new VolPathError('each volumes[] entry must be an object');
+      const volume = e.volume_id ?? e.volume;
+      if (typeof volume !== 'string' || !volume) throw new VolPathError('volumes[].volume_id is required');
+      const mode = e.mode ?? 'rw';
+      if (mode !== 'rw' && mode !== 'ro') throw new VolPathError('volumes[].mode must be "rw" or "ro"');
+      specs.push({ mountPath: e.mount_path, volume, readOnly: mode === 'ro' || e.read_only === true, subdir: e.subpath ?? e.subdir ?? '' });
+    }
+  } else if (typeof raw === 'object') {
+    for (const [mountPath, e] of Object.entries(raw as Record<string, any>)) {
+      const v = typeof e === 'string' ? { volume: e } : e;
+      if (!v || typeof v !== 'object' || typeof v.volume !== 'string' || !v.volume) throw new VolPathError(`volumes["${mountPath}"].volume is required`);
+      specs.push({ mountPath, volume: v.volume, readOnly: v.read_only === true, subdir: v.subdir ?? '' });
+    }
+  } else {
+    throw new VolPathError('volumes must be an object keyed by mount path');
+  }
+  if (specs.length > MAX_MOUNTS_PER_SANDBOX) throw new VolPathError(`at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts per sandbox`);
+  for (let i = 0; i < specs.length; i++) {
+    const s = specs[i]!;
+    s.mountPath = validateGuestMountPath(s.mountPath);
+    s.subdir = normalizeSubdir(s.subdir);
+    for (let j = 0; j < i; j++) {
+      if (volumeMountPathsOverlap(specs[j]!.mountPath, s.mountPath)) {
+        throw new VolPathError(`mount path ${s.mountPath} overlaps ${specs[j]!.mountPath}`);
+      }
+    }
+  }
+  return specs;
+}
+
+// ── resolving a mount to an image ─────────────────────────────────────────
+
+export type PreparedMount = {
+  vol: VolumeRecord; mountPath: string; readOnly: boolean; subPath: string;
+  /** The image the device serves: the head, or the derived sub_path image of the head. */
+  commit: CommitRef;
+  /** The plain volume commit the mount's changes are computed against. */
+  baseCommitId: string;
+};
+
+export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
+  const [row] = await ex.select().from(volumeSubimages).where(and(
+    eq(volumeSubimages.volumeId, volumeId), eq(volumeSubimages.commitId, commitId), eq(volumeSubimages.subPath, subPath),
+  )).limit(1);
+  return row ? { commitId, imageSha: row.imageSha, indexSha: row.indexSha, sizeBytes: Number(row.sizeBytes), subPath } : null;
+}
+
+export async function recordSubimage(volumeId: string, commitId: string, subPath: string, r: { imageSha: string; indexSha: string; sizeBytes: number; contentBytes?: number }): Promise<void> {
+  const values = { volumeId, commitId, subPath, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.sizeBytes), contentBytes: Number(r.contentBytes ?? 0) };
+  await db.insert(volumeSubimages).values(values).onConflictDoUpdate({
+    target: [volumeSubimages.volumeId, volumeSubimages.commitId, volumeSubimages.subPath],
+    set: { imageSha: values.imageSha, indexSha: values.indexSha, sizeBytes: values.sizeBytes, contentBytes: values.contentBytes, lastUsedAt: new Date() },
+  });
+  notifyVol(subimageKey(volumeId));
+}
+
+/**
+ * The derived image of (commit, subPath), building it on the gateway when it
+ * does not exist yet and waiting up to `waitMs`. Null on timeout — the build
+ * keeps running and the next call finds it. A build that fails with
+ * sub_path_too_large raises that error.
+ */
+export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, subPath: string, waitMs: number): Promise<CommitRef | null> {
+  const hit = await subimageOf(vol.id, commit.id, subPath);
+  if (hit) {
+    // Keeps it (and the commit it derives from) retained while it is in use.
+    void db.update(volumeSubimages).set({ lastUsedAt: new Date() }).where(and(
+      eq(volumeSubimages.volumeId, vol.id), eq(volumeSubimages.commitId, commit.id), eq(volumeSubimages.subPath, subPath),
+    )).catch(() => {});
+    return hit;
+  }
+  const { ensureGateway } = await import('./gateway');
+  const { enqueueNow } = await import('./service');
+  const gw = await ensureGateway(vol);
+  const existing = await db.execute(sql`
+    SELECT id, status, result FROM host_commands
+     WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
+       AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
+       AND created_at > now() - interval '1 hour'
+     ORDER BY created_at DESC LIMIT 1
+  `) as any[];
+  let cmdId: string = existing[0]?.id;
+  if (!cmdId || existing[0].status === 'failed') {
+    const tooLarge = existing[0]?.result?.code === 'sub_path_too_large';
+    if (tooLarge) throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result));
+    cmdId = await enqueueNow(gw.id, 'volume.gateway.subimage', {
+      volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES),
+    });
+  }
+  return waitUntil(subimageKey(vol.id), waitMs, async () => {
+    const got = await subimageOf(vol.id, commit.id, subPath);
+    if (got) return got;
+    const [cmd] = await db.execute(sql`SELECT status, result, error_message FROM host_commands WHERE id = ${cmdId}`) as any[];
+    if (cmd?.status === 'failed') {
+      if (cmd.result?.code === 'sub_path_too_large') {
+        throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(cmd.result));
+      }
+      throw new VolConflict(503, 'unavailable', `deriving the sub_path image failed: ${cmd.error_message ?? 'unknown error'}`);
+    }
+    return null;
+  });
+}
+
+const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r?.bytes ?? 0) });
+
+/**
+ * Resolve every spec to a volume and an image, before any capacity is booked.
+ * A missing subdir chain is created by a gateway mkdirs commit first.
+ */
+export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number }): Promise<PreparedMount[]> {
+  const out: PreparedMount[] = [];
+  for (const s of specs) {
+    let vol = await resolveVolume(orgId, s.volume);
+    if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
+    if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
+    if (s.subdir) {
+      const { ensureDir } = await import('./files');
+      vol = await ensureDir(vol, s.subdir);
+    }
+    const head = await commitById(vol.headCommitId!);
+    if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);
+    let commit: CommitRef = refOf(head);
+    if (s.subdir) {
+      const derived = await ensureSubimage(vol, head, s.subdir, opts.subimageWaitMs);
+      if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
+      commit = derived;
+    }
+    out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id });
+  }
+  return out;
+}
+
+/** Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes' object store. */
+export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): { minVolV: number; volFingerprint: string | null } {
+  if (!prepared.length) return { minVolV: 0, volFingerprint: null };
+  const fps = new Set(prepared.map((p) => p.vol.storageConfigFingerprint ?? ''));
+  if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
+  const fp = [...fps][0] || null;
+  return { minVolV: 1, volFingerprint: fp };
+}
+
+/** The same requirement for an existing sandbox, from its live mount rows. */
+export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Promise<{ minVolV: number; volFingerprint: string | null }> {
+  const rows = await ex.select({ fp: volumes.storageConfigFingerprint }).from(volumeMounts)
+    .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))).limit(MAX_MOUNTS_PER_SANDBOX);
+  if (!rows.length) return { minVolV: 0, volFingerprint: null };
+  return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null };
+}
+
+/** Does an already-chosen host satisfy a sandbox's mount requirement? */
+export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?: string | null } | null | undefined, needs: { minVolV: number; volFingerprint: string | null }): boolean {
+  if (needs.minVolV <= 0) return true;
+  return !!host && Number(host.volV ?? 0) >= needs.minVolV && (!needs.volFingerprint || host.volConfigFingerprint === needs.volFingerprint);
+}
+
+/** Insert the rows for a create; the sandbox.create enqueue that follows reads them back. */
+export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[]): Promise<MountRow[]> {
+  if (!prepared.length) return [];
+  return tx.insert(volumeMounts).values(prepared.map((p) => ({
+    id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
+    readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
+  }))).returning();
+}
+
+// ── the VolMount payload ──────────────────────────────────────────────────
+
+export type VolMount = {
+  mountId: string; volumeId: string; orgId: string; mountPath: string; readOnly: boolean; subPath: string;
+  generation: number; commit: CommitRef; baseCommitId: string; s3Prefix: string;
+  policy: { backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean };
+};
+
+export function s3PrefixFor(orgId: string): string {
+  const p = (process.env.PT_S3_PREFIX ?? '').replace(/\/+$/, '');
+  return `${p ? `${p}/` : ''}vol/${orgId}/`;
+}
+
+export function mountPolicy(orgId: string): VolMount['policy'] {
+  const l2 = cfgBool(K.VOL_L2_ENABLED);
+  const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
+  return {
+    backgroundMs: cfgNumber(K.VOL_BACKGROUND_COMMIT_MS) || 5000,
+    minIntervalMs: Math.floor(60_000 / perMinute),
+    l2,
+    fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
+  };
+}
+
+export function volMountPayload(row: MountRow, commit: CommitRef): VolMount {
+  return {
+    mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
+    subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
+    s3Prefix: s3PrefixFor(row.orgId), policy: mountPolicy(row.orgId),
+  };
+}
+
+
+/**
+ * Called by enqueueHostCommand for boot and flush ops. Reads the sandbox's live
+ * mounts ONCE and answers both questions: does it have a read/write mount (the
+ * visibility allowance), and — for a boot op — the VolMount list, with every
+ * row re-pointed at the current head, placed on `hostId`, and set to pending.
+ * A create's rows were written moments ago in the same transaction and are
+ * passed through untouched.
+ */
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean): Promise<{ volMounts: VolMount[] | null; hasRw: boolean }> {
+  // One narrow read first: the overwhelming majority of sandboxes have no
+  // mounts, and for them this is the only query (an index probe).
+  const probe = await ex.execute(sql`
+    SELECT id AS mount_id, read_only FROM volume_mounts WHERE sandbox_id = ${sandboxId} AND unmounted_at IS NULL
+  `) as Array<{ mount_id?: string; read_only?: boolean }>;
+  const live = probe.filter((r) => typeof r?.mount_id === 'string');
+  if (!live.length) return { volMounts: null, hasRw: false };
+  const hasRw = live.some((r) => r.read_only !== true);
+  if (!boot) return { volMounts: null, hasRw };
+  const rows: MountRow[] = await ex.select().from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
+  const out: VolMount[] = [];
+  for (const row of rows) {
+    // An unflushed overlay lives on the host that has it. Only that host can
+    // bring the mount back; anywhere else it stays unflushed until it drains.
+    if (row.state === 'unflushed' && row.hostId !== hostId) continue;
+    if (op === 'sandbox.create') {
+      const c = row.mountedCommitId ? await commitById(row.mountedCommitId, ex) : null;
+      if (!c) continue;
+      const ref = row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
+      if (ref) out.push(volMountPayload(row, ref));
+      continue;
+    }
+    const [vol] = await ex.select().from(volumes).where(eq(volumes.id, row.volumeId)).limit(1);
+    if (!vol?.headCommitId) continue;
+    const head = await commitById(vol.headCommitId, ex);
+    if (!head) continue;
+    let ref: CommitRef | null = refOf(head);
+    let base = head.id;
+    if (row.subPath) {
+      ref = await subimageOf(row.volumeId, head.id, row.subPath, ex);
+      if (!ref && row.mountedCommitId) {
+        // The head's derived image is not built yet: boot on the last one this
+        // mount served and let a pull catch up. Deriving it here would put a
+        // gateway round trip inside the boot.
+        ref = await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
+        base = row.mountedCommitId;
+      }
+      if (!ref) continue;
+    }
+    const [updated] = await ex.update(volumeMounts).set({
+      state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: base,
+      mountedCommitId: ref.commitId, error: null, updatedAt: new Date(),
+    }).where(eq(volumeMounts.id, row.id)).returning();
+    out.push(volMountPayload(updated, ref));
+  }
+  return { volMounts: out, hasRw };
+}
+
+// ── clone and fork ────────────────────────────────────────────────────────
+
+/**
+ * A clone or fork sees what its source wrote: commit every read/write mount of
+ * a running source first (bounded wait; a mount that does not finish in time
+ * is simply cloned at whatever head it reached), then hand back the rows the
+ * clone mounts afresh at head.
+ */
+export async function commitSourceMounts(sourceSandboxId: string, running: boolean, hostId: string | null, waitMs = 30_000): Promise<MountRow[]> {
+  // The common case is a source without mounts: one narrow probe, then out.
+  const probe = await db.execute(sql`
+    SELECT id AS mount_id FROM volume_mounts WHERE sandbox_id = ${sourceSandboxId} AND unmounted_at IS NULL
+  `) as Array<{ mount_id?: string }>;
+  if (!probe.some((r) => typeof r?.mount_id === 'string')) return [];
+  const rows: MountRow[] = await db.select().from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sourceSandboxId), isNull(volumeMounts.unmountedAt)));
+  if (!rows.length || !running || !hostId) return rows;
+  const { enqueueNow } = await import('./service');
+  const { waitForCommand } = await import('../api/_helpers');
+  const cmds = await Promise.all(rows.filter((r) => !r.readOnly && r.state === 'mounted').map((r) =>
+    enqueueNow(hostId, 'volume.commit', { sandboxId: sourceSandboxId, mountId: r.id, reason: 'clone' }, sourceSandboxId)));
+  await Promise.all(cmds.map((id) => waitForCommand(id, waitMs).catch(() => null)));
+  return rows;
+}
+
+/** Fresh mount rows for a clone, same paths and modes, at the head (re-pointed by the boot enqueue). */
+export async function insertCloneMountRows(tx: Tx, source: MountRow[], sandboxId: string, hostId: string): Promise<void> {
+  if (!source.length) return;
+  await tx.insert(volumeMounts).values(source.map((r) => ({
+    id: newMountId(), volumeId: r.volumeId, orgId: r.orgId, sandboxId, hostId, mountPath: r.mountPath, subPath: r.subPath,
+    readOnly: r.readOnly, generation: 1, baseCommitId: r.baseCommitId, mountedCommitId: r.mountedCommitId, state: 'pending',
+  })));
+}
+
+// ── projections and lookups ───────────────────────────────────────────────
+
+const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
+
+export function serializeMount(m: MountRow, volumeName: string | null) {
+  return {
+    id: m.id, sandbox_id: m.sandboxId, volume_id: m.volumeId, volume_name: volumeName, mount_path: m.mountPath,
+    read_only: m.readOnly, subdir: m.subPath ? apiPath(m.subPath) : '/', state: m.state, generation: m.generation,
+    base_commit_id: m.baseCommitId, mounted_commit_id: m.mountedCommitId, last_commit_id: m.lastCommitId,
+    last_commit_at: iso(m.lastCommitAt), dirty_bytes: Number(m.dirtyBytes), unflushed: m.state === 'unflushed',
+    created_at: iso(m.createdAt),
+  };
+}
+
+export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {
+  const rows = await db.select({ m: volumeMounts, name: volumes.name }).from(volumeMounts)
+    .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).where(where).orderBy(volumeMounts.createdAt);
+  return rows.map((r) => serializeMount(r.m, r.name));
+}
+
+/** Live mounts of a sandbox, for the sandbox response's `volume_mounts`. */
+export function sandboxMounts(sandboxId: string) {
+  return mountsWithNames(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
+}
+
+/** `{mount}` in a URL: a mount id, or an absolute mount path (URL-decoded by the router). */
+export async function findSandboxMount(sandboxId: string, mount: string): Promise<MountRow | null> {
+  const byId = mount.startsWith('vm_');
+  const [row] = await db.select().from(volumeMounts).where(and(
+    eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
+    byId ? eq(volumeMounts.id, mount) : eq(volumeMounts.mountPath, mount),
+  )).limit(1);
+  return row ?? null;
+}
+
+/** Can this host take a mount of this volume right now? */
+export async function hostCanMount(hostId: string, fingerprint: string | null): Promise<boolean> {
+  const [h] = await db.select({ volV: hosts.volV, fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  return !!h && h.volV >= 1 && (!fingerprint || h.fp === fingerprint);
+}
+
+// ── life cycle ────────────────────────────────────────────────────────────
+
+/**
+ * A sandbox changed state on its host. Stopped/paused/archived: every attached
+ * mount parks (its final commit ran on the host; a failed one was reported
+ * unflushed and stays so). Deleted: mounts end, except unflushed ones, which
+ * the host keeps flushing as orphans and reports unmounted when done.
+ * failed-start: pending mounts park so the next start remounts them.
+ */
+export async function onSandboxState(sandboxId: string, state: string): Promise<void> {
+  const now = new Date();
+  let changed: Array<{ id: string }> = [];
+  if (state === 'stopped' || state === 'paused' || state === 'archived' || state === 'failed-start') {
+    changed = await db.update(volumeMounts).set({ state: 'parked', updatedAt: now })
+      .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
+        inArray(volumeMounts.state, ['pending', 'mounted', 'pulling', 'unmounting'])))
+      .returning({ id: volumeMounts.id });
+  } else if (state === 'deleted') {
+    changed = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now })
+      .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
+        notInArray(volumeMounts.state, ['unflushed'])))
+      .returning({ id: volumeMounts.id });
+  }
+  for (const r of changed) notifyVol(mountKey(r.id));
+}
+
+/** Mounts on a host that was declared lost: uncommitted data is gone; the volume is its last commit. */
+export async function markHostMountsLost(hostId: string): Promise<number> {
+  const rows = await db.update(volumeMounts).set({ state: 'lost', updatedAt: new Date() })
+    .where(and(eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt),
+      inArray(volumeMounts.state, [...LIVE_MOUNT_STATES, 'parked'])))
+    .returning({ id: volumeMounts.id });
+  for (const r of rows) notifyVol(mountKey(r.id));
+  return rows.length;
+}
+
+/**
+ * Host → CP mount report (contract section 6). `unmounted` ends the mount only
+ * when a detach asked for it or the sandbox is gone; a device closed by a stop
+ * or pause parks the mount instead, so the next start remounts it at head.
+ */
+export async function reportMount(hostId: string, mountId: string, r: {
+  state: 'mounted' | 'unflushed' | 'unmounted'; dirtyBytes?: number; lastCommitId?: string | null; lastCommitAt?: string | null; error?: string | null;
+}): Promise<boolean> {
+  const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)` })
+    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
+  if (!row) return false;
+  const now = new Date();
+  let state: string = r.state;
+  if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted) state = 'parked';
+  const set: Record<string, unknown> = { state, dirtyBytes: Math.max(0, Number(r.dirtyBytes ?? 0)), updatedAt: now, error: r.error ?? null };
+  if (r.lastCommitId) set.lastCommitId = r.lastCommitId;
+  if (r.lastCommitAt) set.lastCommitAt = new Date(r.lastCommitAt);
+  if (state === 'unmounted') set.unmountedAt = now;
+  await db.update(volumeMounts).set(set).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+  // A live mount report keeps a temporary volume alive, like a heartbeat.
+  await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));
+  notifyVol(mountKey(mountId));
+  return true;
+}

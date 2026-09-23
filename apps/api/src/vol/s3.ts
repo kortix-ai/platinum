@@ -1,0 +1,139 @@
+// The control plane's view of the volume namespace in the bucket: key layout
+// (contract section 3) and the handful of object operations the CP performs
+// itself — commit.json and tags.json, the byte copies behind init/fork/restore
+// commit dirs, and the GC's list/copy/stat/delete.
+//
+// Everything lives under <PT_S3_PREFIX>/vol/. The template CAS sweep lists only
+// <prefix>/chunks/, so nothing here is structurally reachable by it.
+
+import { s3Cfg, makeClient, type S3Cfg } from '../s3';
+
+export type VolS3 = { cfg: S3Cfg; client: any };
+
+let cached: { key: string; s3: VolS3 } | null = null;
+
+/** The configured bucket, or null when S3 is not configured on this CP. */
+export function volS3(): VolS3 | null {
+  const cfg = s3Cfg();
+  if (!cfg) return null;
+  const key = `${cfg.endpoint}\0${cfg.bucket}\0${cfg.prefix}\0${cfg.access}`;
+  if (cached?.key !== key) cached = { key, s3: { cfg, client: makeClient(cfg) } };
+  return cached.s3;
+}
+
+/** `<P>/vol/` — the root of every volume key. */
+export function volRoot(cfg: S3Cfg): string {
+  return cfg.prefix ? `${cfg.prefix}/vol/` : 'vol/';
+}
+/** `<P>/vol/<org>/` — what hosts receive as VolMount.s3Prefix. */
+export const orgPrefix = (cfg: S3Cfg, org: string) => `${volRoot(cfg)}${org}/`;
+export const commitDir = (cfg: S3Cfg, org: string, volumeId: string, commitId: string) =>
+  `${orgPrefix(cfg, org)}${volumeId}/commits/${commitId}/`;
+export const tagsKey = (cfg: S3Cfg, org: string, volumeId: string) => `${orgPrefix(cfg, org)}${volumeId}/tags.json`;
+export const platformEmptyDir = (cfg: S3Cfg, sizeGiB: number) => `${volRoot(cfg)}_platform/empty/${sizeGiB}/`;
+export type ObjKind = 'blocks' | 'maps' | 'idx';
+export const objKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
+  `${orgPrefix(cfg, org)}${kind}/${sha.slice(0, 2)}/${sha}`;
+export const platformObjKey = (cfg: S3Cfg, kind: ObjKind, sha: string) =>
+  `${volRoot(cfg)}_platform/${kind}/${sha.slice(0, 2)}/${sha}`;
+export const trashKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
+  `${orgPrefix(cfg, org)}trash/${kind}/${sha}`;
+
+// ── object operations ─────────────────────────────────────────────────────
+
+export async function putObject(s3: VolS3, key: string, body: string | Uint8Array, contentType = 'application/octet-stream'): Promise<void> {
+  await s3.client.write(key, body, { type: contentType });
+}
+
+/** Whole object, or null when it does not exist. Any other failure throws. */
+export async function getObject(s3: VolS3, key: string): Promise<Uint8Array | null> {
+  const f = s3.client.file(key);
+  try {
+    return new Uint8Array(await f.arrayBuffer());
+  } catch (e: any) {
+    if (isNotFound(e)) return null;
+    throw e;
+  }
+}
+
+/** LastModified in epoch ms and size, or null when absent. Throws on anything but a clean absence. */
+export async function statObject(s3: VolS3, key: string): Promise<{ mtimeMs: number; size: number } | null> {
+  try {
+    const st = await s3.client.file(key).stat();
+    const ms = new Date(st.lastModified).getTime();
+    return { mtimeMs: Number.isFinite(ms) ? ms : NaN, size: Number(st.size ?? 0) };
+  } catch (e: any) {
+    if (isNotFound(e)) return null;
+    throw e;
+  }
+}
+
+export async function deleteObject(s3: VolS3, key: string): Promise<void> {
+  await s3.client.delete(key);
+}
+
+export type ListedObject = { key: string; size: number; mtimeMs: number };
+/** Every object under `prefix`, page by page. A page error throws; callers fail closed. */
+export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<ListedObject> {
+  let token: string | undefined;
+  do {
+    const page: any = await s3.client.list({ prefix, maxKeys: 1000, continuationToken: token });
+    for (const obj of page?.contents ?? []) {
+      const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
+      yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm };
+    }
+    token = page?.isTruncated ? page?.nextContinuationToken : undefined;
+  } while (token);
+}
+
+function isNotFound(e: any): boolean {
+  const code = String(e?.code ?? e?.name ?? '');
+  const msg = String(e?.message ?? '');
+  return code === 'NoSuchKey' || code === 'ENOENT' || code === 'NotFound' || /404|NoSuchKey|not found/i.test(msg);
+}
+
+// Server-side CopyObject: no bytes pass through the control plane. Bun's
+// S3Client has no copy, so this signs one request with aws4fetch, the same
+// dependency casGC.ts uses for the same reason. Loaded lazily.
+let aws: { key: string; client: Promise<any> } | null = null;
+function awsClient(cfg: S3Cfg): Promise<any> {
+  const key = `${cfg.access}\0${cfg.region}`;
+  if (aws?.key !== key) {
+    aws = {
+      key,
+      client: import('aws4fetch').then(({ AwsClient }) => new AwsClient({
+        accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3',
+      })),
+    };
+  }
+  return aws.client;
+}
+
+/** Test seam: replace server-side copy without reaching S3. */
+export type VolCopyFn = (srcKey: string, dstKey: string) => Promise<void>;
+let copyImpl: VolCopyFn | null = null;
+export function __setVolCopyImpl(fn: VolCopyFn | null): void { copyImpl = fn; }
+
+export async function copyObject(s3: VolS3, srcKey: string, dstKey: string): Promise<void> {
+  if (copyImpl) return copyImpl(srcKey, dstKey);
+  const client = await awsClient(s3.cfg);
+  const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
+  const res = await client.fetch(`${s3.cfg.endpoint}/${s3.cfg.bucket}/${enc(dstKey)}`, {
+    method: 'PUT',
+    headers: { 'x-amz-copy-source': `/${s3.cfg.bucket}/${enc(srcKey)}` },
+  });
+  const body = await res.text();
+  if (!res.ok) throw new Error(`CopyObject ${srcKey} -> ${dstKey}: HTTP ${res.status}: ${body.slice(0, 200)}`);
+  // A copy can fail after the status line was sent: an <Error> inside a 200.
+  if (!body.includes('<CopyObjectResult')) throw new Error(`CopyObject ${srcKey} -> ${dstKey}: 200 without CopyObjectResult`);
+}
+
+// ── CAS wire envelope (internal/cas/codec.go) ─────────────────────────────
+// v1 is the raw bytes; v2 is CA 5F 00 02 followed by a zstd frame.
+const ZSTD_MAGIC = [0xca, 0x5f, 0x00, 0x02];
+export function decodeEnvelope(blob: Uint8Array): Uint8Array {
+  if (blob.length >= 4 && ZSTD_MAGIC.every((b, i) => blob[i] === b)) {
+    return new Uint8Array((Bun as any).zstdDecompressSync(blob.subarray(4)));
+  }
+  return blob;
+}

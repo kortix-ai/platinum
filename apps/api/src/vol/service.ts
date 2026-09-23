@@ -1,0 +1,392 @@
+// Volume records: create, open, fork, restore, rename, delete, tags, history,
+// and the API projections of all of them (contract sections 2.1, 4.1, 4.2).
+//
+// A v1 volume is a `volumes` row with type='vol', driver='vold'. Reused old
+// columns: id, org_id, name, created_at, deleted_at, deletion_*, and
+// storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
+// NOT NULL holds; max_bytes is the real cap.
+
+import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { regionState, volumes, volumeCommits, volumeMounts, volumeTags } from '../db/schema';
+import { volLimits } from '../config';
+import { publicRegionForDatacenter } from '../regions';
+import { enqueueHostCommand } from '../hostCommandPolicy';
+import { COMMIT_ID_RE, VOLUME_ID_RE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
+import { tagsJson, type CommitRef } from './format';
+import { volS3, commitDir, platformEmptyDir, tagsKey, copyObject, putObject, type VolS3 } from './s3';
+import { pickGatewayHost } from './gateway';
+import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
+import { headKey, notifyVol } from './events';
+
+type Tx = any;
+const GIB = 1024 ** 3;
+
+/** Mount states that pin a volume: delete refuses while any row is in one of them. */
+export const BUSY_MOUNT_STATES = ['pending', 'mounted', 'pulling', 'unmounting', 'unflushed', 'parked'] as const;
+/** States in which a mount is attached to a running guest (or about to be). */
+export const LIVE_MOUNT_STATES = ['pending', 'mounted', 'pulling', 'unmounting', 'unflushed'] as const;
+
+// ── lookup ────────────────────────────────────────────────────────────────
+
+/** A live v1 volume of `orgId` by id or name (case-insensitive), or null. */
+export async function resolveVolume(orgId: string, v: string, ex: Tx = db, forUpdate = false): Promise<VolumeRecord | null> {
+  const byId = VOLUME_ID_RE.test(v);
+  let q = ex.select().from(volumes).where(and(
+    eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
+    byId ? eq(volumes.id, v) : sql`lower(${volumes.name}) = lower(${v})`,
+  )).limit(1);
+  if (forUpdate) q = q.for('update');
+  const [row] = await q;
+  return row ?? null;
+}
+
+/** `head`, a commit id of this volume, or a tag name. Purged commits are gone. */
+export async function resolveRef(vol: VolumeRecord, ref: string | undefined | null, ex: Tx = db): Promise<CommitRecord | null> {
+  const r = !ref || ref === 'head' ? vol.headCommitId : ref;
+  if (!r) return null;
+  let id = r;
+  if (!COMMIT_ID_RE.test(r)) {
+    const [tag] = await ex.select().from(volumeTags).where(and(eq(volumeTags.volumeId, vol.id), eq(volumeTags.name, r))).limit(1);
+    if (!tag) return null;
+    id = tag.commitId;
+  }
+  const c = await commitById(id, ex);
+  if (!c || c.volumeId !== vol.id || c.purgedAt) return null;
+  return c;
+}
+
+// ── projections ───────────────────────────────────────────────────────────
+
+const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
+
+export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
+  return {
+    id: v.id, name: v.name, kind: 'volume', temporary: v.temporary, head_commit_id: v.headCommitId,
+    size_limit_bytes: Number(v.maxBytes ?? v.sizeGb * GIB), logical_bytes: Number(v.logicalBytes),
+    unique_bytes: Number(v.uniqueBytes), file_count: Number(v.fileCount), region: publicRegionForDatacenter(v.region) ?? v.region,
+    forked_from: v.forkedFromVolumeId ? { volume_id: v.forkedFromVolumeId, commit_id: v.forkedFromCommitId } : null,
+    created_at: iso(v.createdAt), updated_at: iso(v.updatedAt ?? v.createdAt), last_commit_at: iso(v.lastCommitAt),
+    live_mounts: liveMounts,
+  };
+}
+
+const SKIP_REASONS = new Set(['delete_lost_to_newer_remote', 'dir_kept_unseen_children']);
+/** Split a stored overwritten list back into the API's overwritten and skipped lists. */
+export function splitOverwritten(list: Array<{ path: string; reason: string }> | null | undefined) {
+  const overwritten: Array<{ path: string; reason: string }> = [];
+  const skipped: Array<{ path: string; reason: string }> = [];
+  for (const e of list ?? []) (SKIP_REASONS.has(e.reason) ? skipped : overwritten).push({ path: apiPathOf(e.path), reason: e.reason });
+  return { overwritten, skipped };
+}
+const apiPathOf = (p: string) => (p.startsWith('/') ? p : `/${p}`);
+
+export function serializeCommit(c: CommitRecord, tags: string[] = [], withOverwritten = false) {
+  const st = (c.stats ?? {}) as Record<string, unknown>;
+  const out: Record<string, unknown> = {
+    id: c.id, volume_id: c.volumeId, seq: c.seq === null ? null : Number(c.seq), on_head: c.onHead, kind: c.kind,
+    parent_id: c.parentId, base_id: c.baseId, merged_from: c.mergedFrom ?? [],
+    author: { kind: c.authorKind, id: c.authorId ?? c.sandboxId ?? null, mount_id: c.mountId ?? null },
+    created_at: iso(c.createdAt), logical_bytes: Number(c.logicalBytes), file_count: Number(c.fileCount),
+    overwritten_count: c.overwrittenCount, tags,
+    stats: {
+      changed_paths: Number(st.changedPaths ?? st.changed_paths ?? 0), deleted_paths: Number(st.deletedPaths ?? st.deleted_paths ?? 0),
+      dirty_blocks: Number(st.dirtyBlocks ?? st.dirty_blocks ?? 0), uploaded_blocks: Number(st.uploadedBlocks ?? st.uploaded_blocks ?? 0),
+      uploaded_bytes: Number(st.uploadedBytes ?? st.uploaded_bytes ?? 0), duration_ms: Number(st.durationMs ?? st.duration_ms ?? 0),
+    },
+  };
+  if (withOverwritten) {
+    const { overwritten, skipped } = splitOverwritten(c.overwritten);
+    out.overwritten = overwritten;
+    out.skipped = skipped;
+  }
+  return out;
+}
+
+export async function tagsFor(volumeId: string, commitIds: string[], ex: Tx = db): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  if (!commitIds.length) return out;
+  const rows = await ex.select().from(volumeTags).where(and(eq(volumeTags.volumeId, volumeId), inArray(volumeTags.commitId, commitIds)));
+  for (const r of rows) out.set(r.commitId, [...(out.get(r.commitId) ?? []), r.name]);
+  return out;
+}
+
+export async function liveMountCounts(volumeIds: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!volumeIds.length) return out;
+  const rows = await db.select({ volumeId: volumeMounts.volumeId, n: sql<number>`count(*)::int` }).from(volumeMounts)
+    .where(and(inArray(volumeMounts.volumeId, volumeIds), isNull(volumeMounts.unmountedAt), inArray(volumeMounts.state, [...LIVE_MOUNT_STATES])))
+    .groupBy(volumeMounts.volumeId);
+  for (const r of rows) out.set(r.volumeId, Number(r.n));
+  return out;
+}
+
+// ── empty images (volume.gateway.mkempty) ─────────────────────────────────
+
+const emptyKey = (fingerprint: string, sizeGiB: number) => `vol.empty.${fingerprint}.${sizeGiB}`;
+
+export async function emptyImage(fingerprint: string, sizeGiB: number): Promise<CommitRef | null> {
+  const [row] = await db.select().from(regionState).where(eq(regionState.key, emptyKey(fingerprint, sizeGiB))).limit(1);
+  const v = row?.value as any;
+  if (!v?.imageSha || !v?.indexSha) return null;
+  return { commitId: '', imageSha: v.imageSha, indexSha: v.indexSha, sizeBytes: sizeGiB * GIB };
+}
+
+export async function recordEmptyImage(fingerprint: string, sizeGiB: number, imageSha: string, indexSha: string, hostId: string): Promise<void> {
+  const value = { imageSha, indexSha, hostId, at: new Date().toISOString() };
+  await db.insert(regionState).values({ key: emptyKey(fingerprint, sizeGiB), value, updatedBy: hostId })
+    .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: hostId, updatedAt: new Date() } });
+}
+
+/**
+ * Make sure a canonical empty image exists (or is being built) for this size
+ * class on this object store. One mkempty per (fingerprint, size) in flight.
+ */
+export async function ensureEmptyImage(fingerprint: string, sizeGiB: number, hostId: string): Promise<void> {
+  const inflight = await db.execute(sql`
+    SELECT 1 FROM host_commands c JOIN hosts h ON h.id = c.host_id
+     WHERE c.op = 'volume.gateway.mkempty' AND c.status IN ('pending', 'in_progress')
+       AND (c.payload->>'sizeGiB')::int = ${sizeGiB} AND h.vol_config_fingerprint = ${fingerprint}
+     LIMIT 1
+  `) as any[];
+  if (inflight.length) return;
+  await enqueueHostCommand({ hostId, sandboxId: null, op: 'volume.gateway.mkempty', payload: { sizeGiB } });
+}
+
+// ── create / open / fork / restore ────────────────────────────────────────
+
+function requireS3(): VolS3 {
+  const s3 = volS3();
+  if (!s3) throw new VolConflict(503, 'unavailable', 'object storage is not configured on this control plane');
+  return s3;
+}
+
+/** Byte-copy a commit's image.json and index.bin into a new commit dir, in parallel. */
+async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
+  await Promise.all([
+    copyObject(s3, `${srcDir}image.json`, `${dstDir}image.json`),
+    copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`),
+  ]);
+}
+
+/** The volume-count limit, under the per-org advisory lock (contract section 12). */
+async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
+  const max = volLimits(orgId).volMaxCount;
+  const [{ n }] = await tx.execute(sql`
+    SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
+  `) as any[];
+  if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `organization has reached its ${max} volume limit`, { limit: 'volumes', max });
+}
+
+function uniqueViolation(e: any): boolean {
+  return e?.code === '23505' || e?.cause?.code === '23505';
+}
+
+export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: string | null };
+
+/**
+ * Create a volume: a row plus an `init` commit whose image and index are byte
+ * copies of the platform's empty image for the org's tier size. Metadata only
+ * — no block is written. 503 until that empty image exists on the chosen
+ * object store (the first create on a fresh deployment kicks off its build).
+ */
+export async function createVolume(orgId: string, opts: { name?: string | null; temporary?: boolean; author: Author }): Promise<VolumeRecord> {
+  const temporary = opts.temporary === true;
+  const name = temporary ? tempVolumeName() : opts.name;
+  if (!temporary && !validVolumeName(name)) {
+    throw new VolConflict(400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp-');
+  }
+  const s3 = requireS3();
+  const gw = await pickGatewayHost(null);
+  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host is available; retry shortly', { retry_after: 5 });
+  const sizeGiB = volLimits(orgId).volMaxGiB;
+  const empty = await emptyImage(gw.fingerprint, sizeGiB);
+  if (!empty) {
+    await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
+    throw new VolConflict(503, 'unavailable', 'volume storage is being initialized; retry shortly', { retry_after: 5 });
+  }
+  const id = newVolumeId();
+  const commitId = newCommitId();
+  await copyCommitFiles(s3, platformEmptyDir(s3.cfg, sizeGiB), commitDir(s3.cfg, orgId, id, commitId));
+  let init: CommitRecord | null = null;
+  let row: VolumeRecord;
+  try {
+    row = await db.transaction(async (tx: Tx) => {
+      await assertCountQuota(tx, orgId);
+      const now = new Date();
+      const [v] = await tx.insert(volumes).values({
+        id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
+        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null,
+        storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
+        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: 1, updatedAt: now,
+      }).returning();
+      init = await appendHead(tx, v, {
+        id: commitId, kind: 'init', ref: { ...empty, commitId }, logicalBytes: 0, fileCount: 0,
+        authorKind: opts.author.kind, authorId: opts.author.id, baseId: null,
+      });
+      const [fresh] = await tx.select().from(volumes).where(eq(volumes.id, id)).limit(1);
+      return fresh;
+    });
+  } catch (e) {
+    if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
+    throw e;
+  }
+  if (init) void writeCommitJson(init);
+  return row;
+}
+
+/** A new volume whose head is a byte copy of `at` in `src`: blocks are shared, nothing is uploaded. */
+export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author): Promise<VolumeRecord> {
+  if (!validVolumeName(name)) throw new VolConflict(400, 'bad_request', 'invalid volume name');
+  const s3 = requireS3();
+  const id = newVolumeId();
+  const commitId = newCommitId();
+  await copyCommitFiles(s3, commitDir(s3.cfg, src.orgId, src.id, at.id), commitDir(s3.cfg, src.orgId, id, commitId));
+  let head: CommitRecord | null = null;
+  let row: VolumeRecord;
+  try {
+    row = await db.transaction(async (tx: Tx) => {
+      await assertCountQuota(tx, src.orgId);
+      const now = new Date();
+      const gib = Math.ceil(Number(at.sizeBytes) / GIB);
+      const [v] = await tx.insert(volumes).values({
+        id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
+        sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: null,
+        storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
+        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: 1, updatedAt: now,
+      }).returning();
+      head = await appendHead(tx, v, {
+        id: commitId, kind: 'fork', ref: { ...refOf(at), commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),
+        authorKind: author.kind, authorId: author.id, baseId: at.id,
+      });
+      const [fresh] = await tx.select().from(volumes).where(eq(volumes.id, id)).limit(1);
+      return fresh;
+    });
+  } catch (e) {
+    if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
+    throw e;
+  }
+  if (head) void writeCommitJson(head);
+  return row;
+}
+
+/** A new head (kind `restore`) whose image is a byte copy of `to`. Pending merges land on top of it. */
+export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author: Author): Promise<CommitRecord> {
+  const s3 = requireS3();
+  const commitId = newCommitId();
+  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId));
+  const row = await db.transaction(async (tx: Tx) => {
+    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+    if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+    return appendHead(tx, locked, {
+      id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
+      authorKind: author.kind, authorId: author.id, baseId: to.id,
+    });
+  });
+  void writeCommitJson(row);
+  notifyVol(headKey(vol.id));
+  return row;
+}
+
+export async function renameVolume(vol: VolumeRecord, name: string): Promise<VolumeRecord> {
+  if (vol.temporary) throw new VolConflict(400, 'bad_request', 'a temporary volume cannot be renamed');
+  if (!validVolumeName(name)) throw new VolConflict(400, 'bad_request', 'invalid volume name');
+  try {
+    const [row] = await db.update(volumes).set({ name, updatedAt: new Date() }).where(eq(volumes.id, vol.id)).returning();
+    return row;
+  } catch (e) {
+    if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
+    throw e;
+  }
+}
+
+/** Soft delete. Refused while any mount pins the volume; blocks are reclaimed by the sweep after 48 h. */
+export async function deleteVolume(vol: VolumeRecord): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
+  return db.transaction(async (tx: Tx) => {
+    const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+    if (!locked || locked.deletedAt) return { ok: true } as const;
+    const busy = await tx.select().from(volumeMounts)
+      .where(and(eq(volumeMounts.volumeId, vol.id), inArray(volumeMounts.state, [...BUSY_MOUNT_STATES])));
+    if (busy.length) return { busy };
+    const now = new Date();
+    // DESTROY(volume-delete)
+    await tx.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now }).where(eq(volumes.id, vol.id));
+    return { ok: true } as const;
+  });
+}
+
+// ── list / history / tags ─────────────────────────────────────────────────
+
+export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean }) {
+  const rows = await db.select().from(volumes).where(and(
+    eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
+    opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
+    opts.before ? lt(volumes.id, opts.before) : sql`true`,
+  )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
+  const page = rows.slice(0, opts.limit);
+  const counts = await liveMountCounts(page.map((r) => r.id));
+  return {
+    volumes: page.map((r) => serializeVolume(r, counts.get(r.id) ?? 0)),
+    next_cursor: rows.length > opts.limit ? page[page.length - 1]!.id : null,
+  };
+}
+
+export async function history(vol: VolumeRecord, opts: { limit: number; before?: string | null; includeSide: boolean }) {
+  const rows = await db.select().from(volumeCommits).where(and(
+    eq(volumeCommits.volumeId, vol.id),
+    opts.includeSide ? sql`true` : eq(volumeCommits.onHead, true),
+    isNull(volumeCommits.expiredAt),
+    // Commit ids are minted by writers when a commit starts, so they do not
+    // order the chain; (created_at, id) does, and the cursor is the last id seen.
+    opts.before
+      ? sql`(${volumeCommits.createdAt}, ${volumeCommits.id}) < (SELECT c.created_at, c.id FROM volume_commits c WHERE c.id = ${opts.before})`
+      : sql`true`,
+  )).orderBy(desc(volumeCommits.createdAt), desc(volumeCommits.id)).limit(opts.limit + 1);
+  const page = rows.slice(0, opts.limit);
+  const tags = await tagsFor(vol.id, page.map((r) => r.id));
+  return {
+    commits: page.map((r) => serializeCommit(r, tags.get(r.id) ?? [])),
+    next_cursor: rows.length > opts.limit ? page[page.length - 1]!.id : null,
+  };
+}
+
+async function rewriteTagsJson(vol: VolumeRecord): Promise<void> {
+  const s3 = volS3();
+  if (!s3) return;
+  const rows = await db.select().from(volumeTags).where(eq(volumeTags.volumeId, vol.id));
+  const map: Record<string, string> = {};
+  for (const r of rows) map[r.name] = r.commitId;
+  await putObject(s3, tagsKey(s3.cfg, vol.orgId, vol.id), tagsJson(map), 'application/json')
+    .catch((e) => console.warn(`[vol] tags.json ${vol.id}: ${e?.message ?? e}`));
+}
+
+export const serializeTag = (t: typeof volumeTags.$inferSelect) => ({ name: t.name, commit_id: t.commitId, created_at: iso(t.createdAt) });
+
+export async function putTag(vol: VolumeRecord, name: string, commit: CommitRecord) {
+  if (!validTagName(name)) throw new VolConflict(400, 'bad_request', 'tag must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and not be "head"');
+  const now = new Date();
+  const [row] = await db.insert(volumeTags).values({ volumeId: vol.id, name, commitId: commit.id, createdAt: now })
+    .onConflictDoUpdate({ target: [volumeTags.volumeId, volumeTags.name], set: { commitId: commit.id, createdAt: now } })
+    .returning();
+  // A tag retains its commit; one that had expired but not yet been purged comes back.
+  if (commit.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(eq(volumeCommits.id, commit.id));
+  await rewriteTagsJson(vol);
+  return row;
+}
+
+export async function deleteTag(vol: VolumeRecord, name: string): Promise<boolean> {
+  const gone = await db.delete(volumeTags).where(and(eq(volumeTags.volumeId, vol.id), eq(volumeTags.name, name))).returning();
+  if (gone.length) await rewriteTagsJson(vol);
+  return gone.length > 0;
+}
+
+export async function listTags(vol: VolumeRecord) {
+  const rows = await db.select().from(volumeTags).where(eq(volumeTags.volumeId, vol.id)).orderBy(volumeTags.name);
+  return rows.map(serializeTag);
+}
+
+/** Enqueue a host command outside any transaction (enqueueHostCommand wakes the host itself). */
+export function enqueueNow(hostId: string, op: string, payload: unknown, sandboxId: string | null = null): Promise<string> {
+  return enqueueHostCommand({ hostId, sandboxId, op, payload } as any);
+}

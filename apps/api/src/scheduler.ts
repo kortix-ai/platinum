@@ -464,6 +464,21 @@ export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
 // the same biggest host until it caught up, defeating the spread.
 // (No backticks in this template literal — they close the JS string early
 // and Bun reports 'free_ram_mb is not defined'.)
+// Volumes v1 placement gate, the same shape as minSecretPolicyV: a sandbox with
+// at least one mount passes minVolV 1 and the volumes' object-store
+// fingerprint. Inert (TRUE) for every sandbox without mounts.
+type VolRequirement = { minVolV: number; fingerprint: string | null };
+const NO_VOL: VolRequirement = { minVolV: 0, fingerprint: null };
+function volRequirement(req: { minVolV?: number; volFingerprint?: string | null }): VolRequirement {
+  return { minVolV: Math.max(0, req.minVolV ?? 0), fingerprint: req.volFingerprint ?? null };
+}
+function volGate(v: VolRequirement) {
+  if (v.minVolV <= 0) return sql`TRUE`;
+  return v.fingerprint
+    ? sql`(${hosts.volV} >= ${v.minVolV} AND ${hosts.volConfigFingerprint} = ${v.fingerprint})`
+    : sql`${hosts.volV} >= ${v.minVolV}`;
+}
+
 async function tryAllocateOnAnyHost(
   dbOrTx: DBOrTx,
   req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
@@ -477,6 +492,7 @@ async function tryAllocateOnAnyHost(
   requireS3Configured = false,
   requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
+  vol: VolRequirement = NO_VOL,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -495,6 +511,7 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+        AND ${volGate(vol)}
         -- Runner-kind gate: a host may only be offered work it can execute.
         -- Inert while every host runs microVMs (see hostRunnerKindGate).
         AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
@@ -687,6 +704,7 @@ async function tryAllocateOnAnyHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${volGate(vol)}
        -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
      RETURNING id
@@ -734,6 +752,10 @@ export async function schedule(
     // A sandbox carrying bound org secrets must only land on a host whose
     // heartbeat advertises an enforced, live secrets datapath.
     minSecretPolicyV?: number;
+    // A sandbox with volume mounts needs a vold-capable host (hosts.vol_v) on
+    // the volumes' object store (hosts.vol_config_fingerprint).
+    minVolV?: number;
+    volFingerprint?: string | null;
     // Execution backend to place for (src/runtimes.ts). Omitted = 'microvm',
     // which is every sandbox today and every host's only runner, so the gate
     // this feeds is inert until a second backend lands.
@@ -767,9 +789,10 @@ export async function schedule(
   const requireS3Configured = req.requireS3Configured === true;
   const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
+  const vol = volRequirement(req);
 
   let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
+    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol,
   );
   if (!row) {
     // Catch the burst case where capacity was just released but
@@ -793,7 +816,7 @@ export async function schedule(
     }
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
+      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol,
     );
     if (!row) return null;
   }
@@ -810,6 +833,9 @@ export async function scheduleOnHost(
   req: {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
+    // See schedule(): volume mounts need vol_v and the volumes' object store.
+    minVolV?: number;
+    volFingerprint?: string | null;
     // Place onto a CORDONED host anyway. Exactly one caller may set this: the
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
@@ -853,6 +879,7 @@ export async function scheduleOnHost(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${volGate(volRequirement(req))}
        -- Same runner-kind gate as schedule(). A NAMED host is still a host that
        -- has to be able to run the thing, and every caller here is NEW work
        -- (seed baker, admin-pinned create, replica placement) with a fallback —
@@ -922,6 +949,9 @@ export async function reserveCapacity(
   req: {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
+    // See schedule(): volume mounts need vol_v and the volumes' object store.
+    minVolV?: number;
+    volFingerprint?: string | null;
     // Set when this reservation puts a sandbox on the host that is NOT there
     // yet: /clone and /fork mint a brand-new billed VM pinned to the parent's
     // host. That is new work, and a cordon means exactly "this host must
@@ -967,6 +997,7 @@ export async function reserveCapacity(
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${volGate(volRequirement(req))}
        -- Explicit recovery maintenance is a stronger, durable host-wide
        -- containment boundary than a normal cordon.  It applies to existing
        -- residents too: a stopped sandbox must not restart on a selected host

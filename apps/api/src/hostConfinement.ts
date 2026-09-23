@@ -19,8 +19,8 @@
 //
 // The list is exhaustive against the host-agent as of this commit: every
 // host→CP call is a POST under /internal/ (hosts/host-agent/cmd/host-agent,
-// via postJSON/postJSONTimeout, plus one raw request for the vsock cert).
-// There are no GETs and no /v1/* calls. If you add a host→CP call, add it
+// via postJSON/postJSONTimeout, plus one raw request for the vsock cert),
+// except the volume head long-poll, which is a GET. If you add a host→CP call, add it
 // here in the same PR or the agent will 403 in production.
 
 // A pattern segment starting with ':' matches exactly one non-empty path
@@ -79,6 +79,16 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/egress-policies',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
+  // Volumes v1 (vold and the volume gateway). Each handler additionally pins
+  // the caller to the mount it owns or the volume it is the gateway for. The
+  // head long-poll is a GET; it is also served as a POST for helpers that only post.
+  'POST /internal/hosts/:hostId/vol/intents',
+  'POST /internal/hosts/:hostId/vol/intents/:intentId/release',
+  'POST /internal/hosts/:hostId/vol/commits',
+  'GET /internal/hosts/:hostId/vol/mounts/:mountId/head',
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
+  'POST /internal/hosts/:hostId/vol/merges/complete',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

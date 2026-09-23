@@ -49,6 +49,17 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/prefault-ram-discarded': 'machine channel — the host reporting that a stop degraded to disk-only and discarded guest RAM; records a host_event only, never state or columns',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
+  // Volumes v1 host channel: vold and the gateway, per commit / per report.
+  // The commits they create are rows in volume_commits, author and all.
+  'hosts.ts:POST:/:id/vol/intents': 'machine channel — per commit, before its blocks upload',
+  'hosts.ts:POST:/:id/vol/intents/:intentId/release': 'machine channel — per abandoned commit',
+  'hosts.ts:POST:/:id/vol/commits': 'machine channel — every volume commit, up to every few seconds per mount; recorded in volume_commits',
+  'hosts.ts:POST:/:id/vol/mounts/:mountId/head': 'machine channel — a read-only long-poll; POST only for helpers that only post',
+  'hosts.ts:POST:/:id/vol/mounts/:mountId/report': 'machine channel — mount state reports',
+  'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
+  // Volume data-plane traffic from a user credential.
+  'volumes.ts:POST:/:v/heartbeat': 'a temporary volume\'s keep-alive every 30 s; one row each would bury the log',
+  'volumes.ts:PUT:/:v/files/upload/:uploadId/blocks/:sha': 'one request per MiB of an upload; the plan and the commit are audited',
   'cacheNodes.ts:POST:/:id/heartbeat': 'machine channel — every 5s per cache node; state and counters are retained on cache_nodes',
   // Enrollment install-progress breadcrumbs, ticked once per stage as the
   // box's oneshot works through the install (inventory -> disk prep -> TLS ->

@@ -38,6 +38,8 @@ import {
 } from './oauth';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
+import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
+import { startVolumeLoops } from './vol/gc';
 import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
 import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute } from './api/hosts';
@@ -1902,7 +1904,11 @@ app.use('/v1/sandboxes/:id/*', async (c, next) => {
   }
   return forwardToRegion(c, d.origin);
 });
+// Volume mounts of a sandbox live in api/volumes.ts; registered first so the
+// /:id/volumes* paths never reach the sandbox catch-alls.
+app.route('/v1/sandboxes', sandboxVolumesRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
+app.route('/v1/volumes', volumesRoute);
 // Git-repo template builds are the apps build primitive (from-git powers apps'
 // git source; nothing else uses it). Gate that single route on flags.apps_enabled
 // — same global switch as the /v1/apps namespace — so it 404s (invisible) when
@@ -2898,6 +2904,9 @@ const hiddenApiPrefixes = (): string[] => [
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
+  // Volumes: per-org gated at runtime; the spec hides the namespace unless the
+  // switch and the v1 implementation are on globally.
+  ...(cfgBool(K.VOLUMES_ENABLED) && cfgBool(K.VOL_V1_ENABLED) ? [] : ['/v1/volumes']),
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
@@ -3122,6 +3131,8 @@ startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
+// Volume GC, retention and reapers: region-local data, one CP per region.
+startVolumeLoops(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.
@@ -3655,9 +3666,6 @@ if (healthPort > 0) {
         const version = {
           version: SOURCE_VERSION,
           sourceVersion: SOURCE_VERSION,
-          // Constant false: infra/scripts/verify-control-plane-manifest.sh still
-          // requires the field when a lane ships no volume carrier.
-          sharedVolumesEnabled: false,
           // Echoed so a prober — cp-swap.sh, or this process itself below — can
           // tell WHICH instance answered, not merely that something did.
           instanceId: HEALTH_INSTANCE_ID,

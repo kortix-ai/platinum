@@ -51,6 +51,7 @@ import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostReportMount, hostCompleteMerge, onVolCommandComplete } from '../vol/hostApi';
 
 // Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -489,6 +490,13 @@ const HeartbeatBody = z.object({
   // S3 chunk sweep will not move a byte into the quarantine while any host
   // reports less than the current version.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
+  // Volumes v1: data-plane capability, object-store fingerprint and L1 cache
+  // use. Sent on every beat; an absent volV is 0 (hosts.vol_v in db/schema.ts).
+  volV: z.number().int().min(0).max(1_000_000).optional(),
+  // Lenient on purpose: a malformed value must never fail the whole beat (a
+  // host that cannot beat is declared lost). It is only ever compared for equality.
+  volConfigFingerprint: z.string().max(128).optional(),
+  volL1Bytes: z.number().min(0).optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
@@ -1584,6 +1592,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and the sweep would go on moving chunks out from under it.
     upd.casTrashV = body.casTrashV ?? 0;
 
+    // ── Volumes v1 capability ────────────────────────────────────────────────
+    // Same discipline: columns, every beat, absent ⇒ 0 / null, so a rollback
+    // stops mounts and gateway work landing here within one beat.
+    upd.volV = body.volV ?? 0;
+    upd.volConfigFingerprint = body.volConfigFingerprint ?? null;
+    upd.volL1Bytes = body.volL1Bytes === undefined ? null : Math.floor(body.volL1Bytes);
+
     if (body.agentVersion !== undefined) upd.agentVersion = body.agentVersion;
 
     // Only stamp reported_at when this beat actually carried a measurement.
@@ -2594,6 +2609,54 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Oldest stop first, so a resume soon after a stop stays local as long as
   // possible. Completeness is the rebalancer's necessary-conditions set; the
   // resume path fetches by these same keys.
+  // ── Volumes v1: host → CP (contract section 6) ────────────────────────────
+  // hostSelfGuard pins the caller to its own id; the handlers then require it
+  // to own the mount (volume_mounts.host_id) or be the volume's gateway
+  // (volumes.gateway_host_id). Each path is on hostConfinement's allowlist.
+  .post('/:id/vol/intents', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostBeginIntent(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/vol/intents/:intentId/release', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostReleaseIntent(id, c.req.param('intentId'));
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/vol/commits', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostSubmitCommit(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .get('/:id/vol/mounts/:mountId/head', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs') });
+    return c.json(r.body, r.status as any);
+  })
+  // The same long-poll as a POST, for an agent helper that only posts.
+  .post('/:id/vol/mounts/:mountId/head', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs') });
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/vol/mounts/:mountId/report', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostReportMount(id, c.req.param('mountId'), await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/vol/merges/complete', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostCompleteMerge(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+
   .post('/:id/evictable-stop-snaps', async (c) => {
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
@@ -3371,6 +3434,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     notifyCommand(body.commandId);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
     if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
+    // Volume mounts follow the sandbox (parked on stop, ended on delete), and
+    // volume.* commands update their rows. After the commit, never blocking it.
+    if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate)) {
+      void onVolCommandComplete(origCmd, body,
+        appliedStateRow && body.sandboxStateUpdate ? { sandboxId: body.sandboxStateUpdate.sandboxId, state: appliedStateRow.state } : null);
+    }
 
     // The start was recorded above; this only makes a resumed capture that is
     // not the row's current stop epoch visible. Severity error: it means the

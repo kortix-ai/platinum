@@ -1,0 +1,112 @@
+// The binary and JSON formats of contract section 3, as far as the control
+// plane reads or writes them. The CP never reads file content: it reads
+// image.json and the map segments / index roots only to compute the set of
+// objects a commit references (GC), and writes commit.json and tags.json.
+
+import { decodeEnvelope } from './s3';
+
+export const BLOCK_SIZE = 1_048_576;
+export const SEGMENT_BLOCKS = 4096;
+const ZERO_SHA = '0'.repeat(64);
+
+export type CommitRef = { commitId: string; imageSha: string; indexSha: string; sizeBytes: number; subPath?: string };
+
+export type ImageDescriptor = {
+  v: 1; blockSize: number; sizeBytes: number; segmentBlocks: number;
+  segments: (string | null)[]; fs?: unknown; nonZeroBlocks?: number;
+};
+
+export function parseImageJson(raw: Uint8Array): ImageDescriptor {
+  const text = new TextDecoder().decode(decodeEnvelope(raw));
+  const d = JSON.parse(text);
+  if (!d || d.v !== 1 || !Array.isArray(d.segments)) throw new Error('image.json: unsupported format');
+  for (const s of d.segments) {
+    if (s !== null && (typeof s !== 'string' || !/^[0-9a-f]{64}$/.test(s))) throw new Error('image.json: bad segment sha');
+  }
+  return d as ImageDescriptor;
+}
+
+const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
+
+function expectMagic(buf: Uint8Array, magic: string, what: string) {
+  if (buf.length < 8 || new TextDecoder().decode(buf.subarray(0, 4)) !== magic) throw new Error(`${what}: bad magic`);
+  const v = buf[4]! | (buf[5]! << 8);
+  if (v !== 1) throw new Error(`${what}: unsupported version ${v}`);
+}
+
+/** Block shas of a map segment ("PTVM"). Holes (all-zero sha) are skipped. */
+export function parseMapSegment(raw: Uint8Array): string[] {
+  const buf = decodeEnvelope(raw);
+  expectMagic(buf, 'PTVM', 'map segment');
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const n = dv.getUint32(8, true);
+  if (n > SEGMENT_BLOCKS || buf.length < 12 + n * 32) throw new Error('map segment: truncated');
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const sha = hex(buf.subarray(12 + i * 32, 12 + (i + 1) * 32));
+    if (sha !== ZERO_SHA) out.push(sha);
+  }
+  return out;
+}
+
+/** Page and ino-page shas named by an index root ("PTVI"). */
+export function parseIndexRoot(raw: Uint8Array): { pages: string[]; inoPages: string[]; entryCount: number } {
+  const buf = decodeEnvelope(raw);
+  expectMagic(buf, 'PTVI', 'index root');
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let off = 8;
+  const need = (n: number) => { if (off + n > buf.length) throw new Error('index root: truncated'); };
+  need(12);
+  const entryCount = Number(dv.getBigUint64(off, true)); off += 8;
+  const pageCount = dv.getUint32(off, true); off += 4;
+  const pages: string[] = [];
+  for (let i = 0; i < pageCount; i++) {
+    need(2); const kl = dv.getUint16(off, true); off += 2;
+    need(kl + 36); off += kl;
+    pages.push(hex(buf.subarray(off, off + 32))); off += 32;
+    off += 4;
+  }
+  need(4);
+  const inoCount = dv.getUint32(off, true); off += 4;
+  const inoPages: string[] = [];
+  for (let i = 0; i < inoCount; i++) {
+    need(40); off += 8;
+    inoPages.push(hex(buf.subarray(off, off + 32))); off += 32;
+  }
+  return { pages, inoPages, entryCount };
+}
+
+// ── commit.json ───────────────────────────────────────────────────────────
+
+export type CommitRow = {
+  id: string; volumeId: string; orgId: string; seq: number | null; onHead: boolean; kind: string;
+  parentId: string | null; baseId: string | null; mergedFrom: string[];
+  authorKind: string; authorId: string | null; sandboxId: string | null; mountId: string | null;
+  imageSha: string; indexSha: string; sizeBytes: number; logicalBytes: number; fileCount: number;
+  stats: unknown; overwrittenCount: number; createdAt: Date | string;
+};
+
+/** RFC 3339 with microseconds and a Z, the form commit.json uses. */
+export function rfc3339Micro(d: Date | string): string {
+  const iso = new Date(d).toISOString(); // ms precision
+  return `${iso.slice(0, 23)}000Z`;
+}
+
+export function commitJson(c: CommitRow): string {
+  const author: Record<string, unknown> = { kind: c.authorKind, id: c.authorId ?? c.sandboxId ?? null };
+  if (c.mountId) author.mountId = c.mountId;
+  return JSON.stringify({
+    v: 1, volumeId: c.volumeId, orgId: c.orgId, commitId: c.id, seq: c.seq, onHead: c.onHead, kind: c.kind,
+    parentId: c.parentId, baseId: c.baseId, mergedFrom: c.mergedFrom ?? [],
+    image: { key: `commits/${c.id}/image.json`, sha: c.imageSha },
+    index: { key: `commits/${c.id}/index.bin`, sha: c.indexSha },
+    sizeBytes: c.sizeBytes, logicalBytes: c.logicalBytes, fileCount: c.fileCount, author,
+    createdAt: rfc3339Micro(c.createdAt), stats: c.stats ?? {}, overwrittenCount: c.overwrittenCount ?? 0,
+  });
+}
+
+export function tagsJson(tags: Record<string, string>): string {
+  const sorted: Record<string, string> = {};
+  for (const k of Object.keys(tags).sort()) sorted[k] = tags[k]!;
+  return JSON.stringify({ v: 1, tags: sorted });
+}

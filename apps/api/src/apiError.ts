@@ -76,6 +76,18 @@ export const ErrorCodes = {
   ORG_TEMPLATE_QUOTA_EXCEEDED: 'org_template_quota_exceeded',
   TEMPLATE_SIZE_CAP_EXCEEDED: 'template_size_cap_exceeded',
   FLOATING_TAG_REJECTED: 'floating_tag_rejected',
+  // volumes
+  VOLUME_NOT_FOUND: 'volume_not_found',
+  VOLUME_EXISTS: 'volume_exists',
+  VOLUME_BUSY: 'volume_busy',
+  PATH_EXISTS: 'path_exists',
+  NOT_A_DIRECTORY: 'not_a_directory',
+  NOT_A_FILE: 'not_a_file',
+  DIRECTORY_NOT_EMPTY: 'directory_not_empty',
+  QUOTA_EXCEEDED: 'quota_exceeded',
+  READ_ONLY_MOUNT: 'read_only_mount',
+  SUB_PATH_TOO_LARGE: 'sub_path_too_large',
+  COMMIT_FAILED: 'commit_failed',
   // auth
   SCOPE_FORBIDDEN: 'scope_forbidden',
   INVALID_API_KEY: 'invalid_api_key',
