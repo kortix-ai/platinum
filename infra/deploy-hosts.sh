@@ -676,8 +676,12 @@ for H in "${HOSTS[@]}"; do
     done
 
     # ── health-gated restart ──────────────────────────────────────────────
-    pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    # Session VMs by sandbox id, not just a count: the VM gate below needs to
+    # know WHICH VMs went away, to tell a kill from a user's stop.
+    live_vms() { pgrep -af '[c]loud-hypervisor' 2>/dev/null | grep -oE '/vms/sbx_[A-Za-z0-9]+/api[.]sock' | sed -e 's#^/vms/##' -e 's#/api[.]sock##' | sort -u; }
     restart_epoch=\$(date +%s)
+    pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    pre_vms=\$(live_vms)
     sudo systemctl restart platinum-host-agent
     # Wait up to 20s for the unit to come back active (Bun-free Go binary is
     # fast, but recovery probes each VM's api.sock with a 2s timeout).
@@ -748,7 +752,6 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    Shared Volume capability gate: CP accepted v1 with exact storage fingerprint; gateway v\$expected_shared_gateway_v\"
     fi
-    post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     # recoverRunningVMs() re-scans /var/platinum/data/vms/sbx_*/api.sock and re-adopts
     # every LIVE session VM; its count is authoritative. Detect that the recovery
     # actually RAN (line present) vs crashed (line absent) — separately from the
@@ -778,16 +781,53 @@ for H in "${HOSTS[@]}"; do
       sleep 2
     done
     recovered=\$(echo \"\$rec_line\" | grep -oE '[0-9]+' | head -1); recovered=\${recovered:-?}
-    echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
     # HARD: recovery must have COMPLETED (a crash mid-recovery = broken agent).
     if [ -z \"\$rec_line\" ]; then
+      echo \"    health: pre_ch=\$pre_ch recovered=\$recovered\"
       echo \"    GATE FAIL: agent never logged VM recovery after restart (recoverRunningVMs crashed?)\"; exit 13
     fi
-    # HARD: catastrophic-kill guard — a restart must NOT kill running VMs
-    # (KillMode=process + per-VM systemd scope guarantee this). Tolerate ±1
-    # organic builder churn; a collapse means VMs died.
-    if [ \"\$pre_ch\" -gt 0 ] && [ \"\$post_ch\" -lt \"\$((pre_ch - 1))\" ]; then
-      echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / pt-vms.slice)\"; exit 12
+    # SETTLE, then count. The count used to be taken ~4 s after the restart,
+    # before recovery had judged a single VM, so a recovery that killed VMs
+    # sailed through: node-1 2026-09-23, 37 healthy VMs SIGKILLed by recovery
+    # after the gate had already sampled. Count after the recovered line plus
+    # a window that covers the first background re-probes (+2 s, +10 s).
+    sleep ${PT_RECOVERY_SETTLE_SECONDS:-30}
+    post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    post_vms=\$(live_vms)
+    # Ten seconds of slack before the restart: a stop dispatched by the old
+    # agent just before it went down still counts as a stop.
+    window_journal=\$(journalctl -u platinum-host-agent --since \"@\$((restart_epoch - 10))\" --no-pager 2>/dev/null)
+    echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
+    # HARD: a restart must never kill a VM. These are the only lines the agent
+    # logs when it kills a hypervisor on its own judgement; any of them in the
+    # restart window means a roll is killing customer VMs, so stop the roll.
+    if printf '%s\n' \"\$window_journal\" | grep -Eq 'force-killing the ghost|force-killing the wedged VMM|force-terminated wedged CH'; then
+      printf '%s\n' \"\$window_journal\" | grep -E 'force-killing the ghost|force-killing the wedged VMM|force-terminated wedged CH' | tail -5
+      echo \"    GATE FAIL: the agent force-killed hypervisor(s) during the restart window\"; exit 31
+    fi
+    # HARD: catastrophic-kill guard (KillMode=process + per-VM systemd scope
+    # guarantee a restart kills nothing), counted by SANDBOX ID. A session VM
+    # live before the restart and gone after it is excused only when the
+    # journal shows a stop/delete/archive/transfer command for that very
+    # sandbox in the window. Users keep stopping sandboxes while a host rolls,
+    # and the count-only check aborted a healthy roll on exactly that. The
+    # control plane's phantom reap cannot excuse a killed VM here: it only
+    # fires after a VM has been missing from heartbeats for >60 s, heartbeats
+    # start after the recovered line, and the settle is 30 s. One unexplained
+    # exit is tolerated (a guest powering itself off); builders and forks are
+    # not session VMs and are not counted.
+    lost=0; excused=0; lost_ids=\"\"
+    for s in \$pre_vms; do
+      printf '%s\n' \"\$post_vms\" | grep -qxF \"\$s\" && continue
+      why=\"\"
+      for op in stop delete archive transfer; do
+        if printf '%s\n' \"\$window_journal\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi
+      done
+      if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi
+    done
+    echo \"    vm gate: \$(printf '%s\n' \"\$pre_vms\" | grep -c . || true) session VM(s) before, \$(printf '%s\n' \"\$post_vms\" | grep -c . || true) after; \$excused ended by a stop/delete command, \$lost unexplained\"
+    if [ \"\$lost\" -gt 1 ]; then
+      echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs:\$lost_ids (check KillMode=process / pt-vms.slice and the recovery journal)\"; exit 12
     fi
     if [ \"${PT_PROMOTE_SECRET_CARRIER:-0}\" = \"1\" ]; then
       # Source IP identifies the tenant at the egress proxy. The helper refuses
