@@ -2672,6 +2672,91 @@ var juicefsObjectStoreFreshPublished = func() {}
 
 var juicefsMountGenerationProbe = juicefsRootMountGeneration
 
+// juicefsRootProbeClass is the verdict of one root-client liveness probe.
+// Only "lost" is evidence of a loss; "unknown" means the probe itself could not
+// answer (a hung or failed systemctl with no direct proof either way) and must
+// never be counted toward a teardown.
+type juicefsRootProbeClass string
+
+const (
+	juicefsRootProbeHealthy juicefsRootProbeClass = "healthy"
+	juicefsRootProbeUnknown juicefsRootProbeClass = "unknown"
+	juicefsRootProbeLost    juicefsRootProbeClass = "lost"
+)
+
+// juicefsRootLostThreshold is the number of consecutive definitive losses the
+// supervisor needs before it tears down every transport on the host.
+const juicefsRootLostThreshold = 3
+
+// Seams for focused tests: the systemctl bound and the direct mount probe.
+var juicefsRootProbeSystemctlTimeout = 5 * time.Second
+var juicefsRootMountDirectProbe = juicefsRootMountDirectProbeFS
+
+// fuseSuperMagic is FUSE_SUPER_MAGIC from linux/magic.h.
+const fuseSuperMagic = 0x65735546
+
+var juicefsRootDirectProbeInFlight atomic.Bool
+
+// juicefsRootMountDirectProbeFS proves the root client from the kernel side,
+// without systemd: statfs must name a FUSE superblock and a stat of the root
+// must not answer ENOTCONN/EIO. Both calls can block on a wedged daemon, so
+// they run bounded; a probe still stuck from an earlier tick is not stacked.
+func juicefsRootMountDirectProbeFS(mountRoot string) (juicefsRootProbeClass, string) {
+	if !juicefsRootDirectProbeInFlight.CompareAndSwap(false, true) {
+		return juicefsRootProbeUnknown, "direct mount probe is still blocked"
+	}
+	type verdict struct {
+		class  juicefsRootProbeClass
+		reason string
+	}
+	done := make(chan verdict, 1)
+	go func() {
+		defer juicefsRootDirectProbeInFlight.Store(false)
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(mountRoot, &st); err != nil {
+			if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.EIO) {
+				done <- verdict{juicefsRootProbeLost, "root mount is not connected"}
+				return
+			}
+			done <- verdict{juicefsRootProbeUnknown, "statfs failed: " + err.Error()}
+			return
+		}
+		if int64(st.Type) != fuseSuperMagic {
+			done <- verdict{juicefsRootProbeUnknown, "root path is not a FUSE superblock"}
+			return
+		}
+		if _, err := os.Stat(mountRoot); err != nil {
+			if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.EIO) {
+				done <- verdict{juicefsRootProbeLost, "root mount is not connected"}
+				return
+			}
+			done <- verdict{juicefsRootProbeUnknown, "stat failed: " + err.Error()}
+			return
+		}
+		done <- verdict{juicefsRootProbeHealthy, ""}
+	}()
+	select {
+	case v := <-done:
+		return v.class, v.reason
+	case <-time.After(2 * time.Second):
+		return juicefsRootProbeUnknown, "direct mount probe timed out"
+	}
+}
+
+// juicefsSystemctlIndeterminate reports whether a systemctl failure says
+// nothing about the unit: the call timed out, could not run, or was killed.
+// Only a completed systemctl that exited non-zero is a unit verdict.
+func juicefsSystemctlIndeterminate(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return true
+	}
+	return exitErr.ExitCode() <= 0
+}
+
 // juicefsRootClientLost answers the only question that may tear down every
 // transport on this host: is the root JuiceFS client actually GONE?
 //
@@ -2683,28 +2768,45 @@ var juicefsMountGenerationProbe = juicefsRootMountGeneration
 // recovery against a client that had never moved. The fence it wrote claimed
 // the loss of a generation it simultaneously recorded as still current.
 //
+// A systemctl that times out or cannot run is not evidence either: a busy or
+// wedged PID 1 once fenced a host whose mount unit had been active for days.
+// Such a probe is "unknown" unless the kernel proves the client directly
+// (generation unchanged across the probe, FUSE superblock, root answers stat),
+// in which case the client is healthy; ENOTCONN/EIO is still a loss.
+//
 // Dependency health still withholds capability through juicefsRuntimeHealthy;
 // it simply no longer destroys anything. A wedged-but-present client stays
 // fail-closed at v0 until it recovers or an operator restarts the unit, which
 // is safer than tearing down every organization's transports because object
 // storage was briefly slow.
-var juicefsRootClientLost = func(c juicefsConfig) (bool, string) {
-	if _, err := juicefsMountGenerationProbe(c); err != nil {
-		return true, "root mount entry is absent"
+var juicefsRootClientLost = func(c juicefsConfig) (juicefsRootProbeClass, string) {
+	before, err := juicefsMountGenerationProbe(c)
+	if err != nil {
+		return juicefsRootProbeLost, "root mount entry is absent"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), juicefsRootProbeSystemctlTimeout)
 	defer cancel()
-	if juicefsSystemctl(ctx, "is-active", "--quiet", "platinum-juicefs-mount.service") != nil {
-		return true, "mount unit is not active"
+	if err := juicefsSystemctl(ctx, "is-active", "--quiet", "platinum-juicefs-mount.service"); err != nil {
+		if !juicefsSystemctlIndeterminate(ctx, err) {
+			return juicefsRootProbeLost, "mount unit is not active"
+		}
+		systemctlReason := "systemctl is-active was indeterminate: " + err.Error()
+		after, err := juicefsMountGenerationProbe(c)
+		if err != nil || after != before {
+			return juicefsRootProbeUnknown, systemctlReason + "; root mount generation moved during the probe"
+		}
+		class, reason := juicefsRootMountDirectProbe(c.MountRoot)
+		if class == juicefsRootProbeHealthy {
+			return juicefsRootProbeHealthy, systemctlReason + "; kernel proves the root client present"
+		}
+		return class, systemctlReason + "; " + reason
 	}
 	// A dead FUSE daemon can leave its mount entry in place; the superblock
 	// then answers ENOTCONN. That is a real loss with an unchanged generation.
-	if _, err := os.Stat(c.MountRoot); err != nil {
-		if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.EIO) {
-			return true, "root mount is not connected"
-		}
+	if class, reason := juicefsRootMountDirectProbe(c.MountRoot); class == juicefsRootProbeLost {
+		return class, reason
 	}
-	return false, ""
+	return juicefsRootProbeHealthy, ""
 }
 
 // juicefsRootMountGeneration derives a kernel mount generation, not a path
@@ -2958,12 +3060,18 @@ func juicefsObserveRootMountGeneration() {
 		// Only a positively LOST client may trigger a teardown. `healthy` folds
 		// in the metadata/object-store probes and still governs capability, but
 		// a slow dependency must never be read as a missing root client.
-		lost, reason := juicefsRootClientLost(c)
-		if !lost {
+		// Only consecutive DEFINITIVE losses count. An unknown probe resets the
+		// run: a stalled systemctl must never accumulate toward a teardown.
+		class, reason := juicefsRootClientLost(c)
+		if class != juicefsRootProbeLost {
 			juicefsRootMountState.unhealthySuccessive = 0
+			if reason != "" {
+				log.Printf("[juicefs] root probe class=%s: %s", class, reason)
+			}
 		} else {
 			juicefsRootMountState.unhealthySuccessive++
-			if juicefsRootMountState.unhealthySuccessive >= 2 {
+			log.Printf("[juicefs] root probe class=%s (%d/%d): %s", class, juicefsRootMountState.unhealthySuccessive, juicefsRootLostThreshold, reason)
+			if juicefsRootMountState.unhealthySuccessive >= juicefsRootLostThreshold {
 				needsRecovery, recoveryReason = true, reason
 			}
 		}

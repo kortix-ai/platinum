@@ -171,3 +171,39 @@ test('any other guest failure on an atomic write is not mistaken for an old agen
   expect(res.status).toBe(500);
   expect((await res.json() as any).error).toContain('read-only file system');
 });
+
+// An old agent reads the header, answers `unknown op` and closes; a body still
+// streaming through the host proxy then dies on a broken pipe before that reply
+// is read. The route has to ask the agent rather than surface the transport error.
+const brokenPipe = 'vsock write_file proxy 502: vsock write: write unix @->/var/platinum/data/vms/sbx_s/vsock.sock: write: broken pipe';
+
+test('a large atomic write to an old agent is still the 409, not the broken pipe', async () => {
+  writeImpl = async (body) => {
+    await body.cancel('guest closed');
+    // The follow-up probe (empty path, zero bytes) gets the agent's real answer.
+    throw new Error(writeCalls.length === 1 ? brokenPipe : 'unknown op: replace_file');
+  };
+  const res = await putAtomic('x'.repeat(4096));
+  expect(res.status).toBe(409);
+  expect((await res.json() as any).code).toBe('atomic_write_unsupported');
+  expect(writeCalls).toHaveLength(2);
+  const [, probePath, , probeSize] = writeCalls[1].args;
+  expect([probePath, probeSize, optsOf(writeCalls[1])]).toEqual(['', 0, { atomic: true }]);
+});
+
+test('a broken pipe on a current agent stays the 500 it is', async () => {
+  writeImpl = async (body) => {
+    await body.cancel('guest closed');
+    throw new Error(writeCalls.length === 1 ? brokenPipe : 'path required');
+  };
+  const res = await putAtomic('x'.repeat(4096));
+  expect(res.status).toBe(500);
+  expect((await res.json() as any).error).toContain('broken pipe');
+});
+
+test('a plain write never probes for replace_file', async () => {
+  writeImpl = async (body) => { await body.cancel('guest closed'); throw new Error(brokenPipe); };
+  const res = await putPlain('x'.repeat(4096));
+  expect(res.status).toBe(500);
+  expect(writeCalls).toHaveLength(1);
+});
