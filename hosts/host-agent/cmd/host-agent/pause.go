@@ -412,6 +412,36 @@ var chHasPrefaultLog = sync.OnceValue(func() bool {
 	return has
 })
 
+// chHasHoleAwarePrefault reports whether the installed cloud-hypervisor skips
+// snapshot holes during the background prefault (infra/ch/patches/0004, #654).
+// Same byte-scan as chHasPrefaultLog, on a string only that patch carries.
+//
+// CH is built once at host install and deploy-hosts never replaces it, so a
+// host installed before a CH patch keeps running without it. Without 0004 the
+// prefault copies every page of guest RAM, holes included, so each resumed VM
+// ends fully resident: prod node-4 (installed 2026-08-03) held 283 GiB for 48
+// VMs against node-5's 41 GiB for 26. Under that pressure the prefault misses
+// its budget and the snapshot-safety gate discards guest RAM on stop
+// (2026-09-23, five sandboxes). Nothing reported the missing patch.
+var chHasHoleAwarePrefault = sync.OnceValue(func() bool {
+	data, err := os.ReadFile(chBinary)
+	return err == nil && strings.Contains(string(data), "no SEEK_HOLE")
+})
+
+// reportCHCapabilities logs the installed hypervisor's prefault capabilities
+// once per agent start and alerts when the hole-aware prefault is missing, so a
+// host left on an old CH is flagged on its first boot, not after a user loses
+// RAM. An unpatched CH (no prefault marker at all) has its own alert in
+// reportPrefaultRAMLoss.
+func reportCHCapabilities() {
+	prefault, holeAware := chHasPrefaultLog(), chHasHoleAwarePrefault()
+	log.Printf("[host-agent] CH capability probe: hole-aware-prefault=%v (%s)", holeAware, chBinary)
+	if prefault && !holeAware {
+		captureErr(fmt.Errorf("cloud-hypervisor at %s lacks the hole-aware prefault (infra/ch/patches/0004): every resumed VM on this host becomes fully resident, and under memory pressure stops discard guest RAM — reinstall the patched CH", chBinary),
+			"ch-capability", map[string]string{"host": hostID, "ch": chBinary, "cause": "no-hole-aware-prefault"})
+	}
+}
+
 // prefaultWaitBudget is how long the snapshot-safety gate waits for CH's UFFD
 // background prefault to confirm before giving up and degrading to a disk-only
 // stop (which throws the guest's RAM away — see the gate in pauseAndSave).

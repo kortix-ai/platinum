@@ -989,6 +989,7 @@ func main() {
 	hostID = id
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
+	reportCHCapabilities()
 
 	// Self-heal vsock trust: re-publish our :18048 cert to the CP (idempotent).
 	// Closes the window where a failed install-time cert POST would leave us
@@ -1733,6 +1734,10 @@ func heartbeatLoop(ctx context.Context) {
 			if hostCpuModel != "" {
 				body["cpuModel"] = hostCpuModel
 			}
+			// Whether this host's CH skips snapshot holes on prefault (see
+			// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
+			// after the agent restarts, and the fleet view shows which hosts lag.
+			body["chPrefaultHoleAware"] = chHasHoleAwarePrefault()
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
 			// Without this, the CP can't tell if `sandbox.fetch_snap` would
