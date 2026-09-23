@@ -1,4 +1,4 @@
-// The /v2 volume entitlement resolver: with nothing configured for an
+// The volume entitlement resolver: with nothing configured for an
 // organization, it resolves to the free tier's complete, working bundle.
 import { expect, test } from 'bun:test';
 import { resolveVolumesEntitlement, VOLUME_TIER_DEFAULTS } from './volumesEntitlement';

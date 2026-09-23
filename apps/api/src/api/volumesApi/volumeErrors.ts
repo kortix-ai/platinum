@@ -1,4 +1,4 @@
-// The /v2 volumes API answers every failure with one of ten codes.
+// The volumes API answers every failure with one of ten codes.
 //
 // Each code has exactly one HTTP status, so a client can branch on either.
 // Everything the host file gateway, the durable lifecycle operations or the
@@ -12,7 +12,7 @@ import { ZodError } from 'zod';
 import { JuicefsVolumeLimitError } from '../../juicefsVolumeQuota';
 import { JuicefsFilesystemRecoveryFenceError } from '../../juicefsVolumeOperations';
 
-export const V2_ERROR_STATUS = {
+export const VOLUME_ERROR_STATUS = {
   unauthenticated: 401,
   forbidden: 403,
   not_found: 404,
@@ -25,32 +25,32 @@ export const V2_ERROR_STATUS = {
   internal: 500,
 } as const;
 
-export type V2ErrorCode = keyof typeof V2_ERROR_STATUS;
+export type VolumeErrorCode = keyof typeof VOLUME_ERROR_STATUS;
 
-export const V2_RETRY_AFTER_SECONDS = 30;
+export const VOLUME_RETRY_AFTER_SECONDS = 30;
 
-export class V2Error extends Error {
-  constructor(readonly code: V2ErrorCode, message: string, readonly details: Record<string, unknown> = {}, readonly httpStatus?: number) {
+export class VolumeError extends Error {
+  constructor(readonly code: VolumeErrorCode, message: string, readonly details: Record<string, unknown> = {}, readonly httpStatus?: number) {
     super(message);
-    this.name = 'V2Error';
+    this.name = 'VolumeError';
   }
-  get status(): number { return this.httpStatus ?? V2_ERROR_STATUS[this.code]; }
+  get status(): number { return this.httpStatus ?? VOLUME_ERROR_STATUS[this.code]; }
 }
 
-export const v2 = {
-  notFound: (what = 'volume') => new V2Error('not_found', `${what} not found`),
-  invalid: (message: string, details?: Record<string, unknown>) => new V2Error('invalid_argument', message, details),
-  busy: (message: string, details?: Record<string, unknown>) => new V2Error('busy', message, details),
-  inUse: (message: string, details?: Record<string, unknown>) => new V2Error('in_use', message, details),
-  exists: (message: string, details?: Record<string, unknown>) => new V2Error('already_exists', message, details),
-  quota: (message: string, limit: number, requested: number) => new V2Error('quota_exceeded', message, { limit, requested }),
-  unavailable: (message = 'volume storage is temporarily unavailable; retry shortly') => new V2Error('unavailable', message),
-  internal: (message = 'volume operation failed') => new V2Error('internal', message),
+export const volErr = {
+  notFound: (what = 'volume') => new VolumeError('not_found', `${what} not found`),
+  invalid: (message: string, details?: Record<string, unknown>) => new VolumeError('invalid_argument', message, details),
+  busy: (message: string, details?: Record<string, unknown>) => new VolumeError('busy', message, details),
+  inUse: (message: string, details?: Record<string, unknown>) => new VolumeError('in_use', message, details),
+  exists: (message: string, details?: Record<string, unknown>) => new VolumeError('already_exists', message, details),
+  quota: (message: string, limit: number, requested: number) => new VolumeError('quota_exceeded', message, { limit, requested }),
+  unavailable: (message = 'volume storage is temporarily unavailable; retry shortly') => new VolumeError('unavailable', message),
+  internal: (message = 'volume operation failed') => new VolumeError('internal', message),
 };
 
-export function v2ErrorResponse(c: any, error: V2Error): Response {
-  c.set('v2_answered', true);
-  if (error.code === 'unavailable') c.header('Retry-After', String(V2_RETRY_AFTER_SECONDS));
+export function volumeErrorResponse(c: any, error: VolumeError): Response {
+  c.set('volume_answered', true);
+  if (error.code === 'unavailable') c.header('Retry-After', String(VOLUME_RETRY_AFTER_SECONDS));
   return c.json({ error: error.message, code: error.code, ...error.details }, error.status as any);
 }
 
@@ -58,7 +58,7 @@ export function v2ErrorResponse(c: any, error: V2Error): Response {
  * Host file gateway codes (juicefs_file_gateway*.go) to the public set. The
  * host's own message is never forwarded; each entry carries ours.
  */
-const HOST_CODES: Record<string, [V2ErrorCode, string]> = {
+const HOST_CODES: Record<string, [VolumeErrorCode, string]> = {
   not_found: ['not_found', 'path not found'],
   volume_not_found: ['not_found', 'volume not found'],
   path_unsafe: ['invalid_argument', 'path resolves through a symbolic link or leaves the volume'],
@@ -105,16 +105,16 @@ const HOST_CODES: Record<string, [V2ErrorCode, string]> = {
 /** Host codes a DIFFERENT host might still serve. */
 export const HOST_RETRYABLE_CODES = new Set(['host_unavailable', 'gateway_busy', 'gateway_disabled']);
 
-export function v2ErrorFromHost(code: string | undefined, httpStatus?: number): V2Error {
+export function volumeErrorFromHost(code: string | undefined, httpStatus?: number): VolumeError {
   const mapped = code ? HOST_CODES[code] : undefined;
-  if (!mapped) return v2.internal();
+  if (!mapped) return volErr.internal();
   // 412/416 keep their HTTP meaning on the content route; the code is still one of the ten.
   const keepStatus = code === 'precondition_failed' ? 412 : code === 'range_not_satisfiable' ? 416 : undefined;
-  return new V2Error(mapped[0], mapped[1], {}, keepStatus ?? (httpStatus === 412 || httpStatus === 416 ? httpStatus : undefined));
+  return new VolumeError(mapped[0], mapped[1], {}, keepStatus ?? (httpStatus === 412 || httpStatus === 416 ? httpStatus : undefined));
 }
 
 /** Admission refusals raised by the shared JuiceFS modules. */
-const LIMIT_CODES: Record<string, V2ErrorCode> = {
+const LIMIT_CODES: Record<string, VolumeErrorCode> = {
   volume_not_found: 'not_found',
   juicefs_volume_not_found: 'not_found',
   juicefs_snapshot_not_ready: 'busy',
@@ -138,48 +138,48 @@ const LIMIT_CODES: Record<string, V2ErrorCode> = {
   juicefs_snapshot_invalid_reservation: 'invalid_argument',
 };
 
-export function v2ErrorFromLimit(error: JuicefsVolumeLimitError): V2Error {
+export function volumeErrorFromLimit(error: JuicefsVolumeLimitError): VolumeError {
   const code = LIMIT_CODES[error.code]
     ?? (error.status === 503 ? 'unavailable' : error.status === 429 ? 'quota_exceeded' : error.status === 413 ? 'quota_exceeded' : 'busy');
-  return new V2Error(code, error.message);
+  return new VolumeError(code, error.message);
 }
 
-/** Anything a v2 handler throws, as a V2Error. Unknown errors are logged, never echoed. */
-export function toV2Error(error: unknown): V2Error {
-  if (error instanceof V2Error) return error;
-  if (error instanceof JuicefsVolumeLimitError) return v2ErrorFromLimit(error);
+/** Anything a volumes handler throws, as a VolumeError. Unknown errors are logged, never echoed. */
+export function toVolumeError(error: unknown): VolumeError {
+  if (error instanceof VolumeError) return error;
+  if (error instanceof JuicefsVolumeLimitError) return volumeErrorFromLimit(error);
   // Every recovery fence reads the same to a caller: not now, try again.
-  if (error instanceof JuicefsFilesystemRecoveryFenceError) return v2.unavailable();
+  if (error instanceof JuicefsFilesystemRecoveryFenceError) return volErr.unavailable();
   if (error instanceof ZodError) {
     const issue = error.issues[0];
-    return v2.invalid(issue ? `${issue.path.join('.') || 'body'}: ${issue.message}` : 'invalid request body');
+    return volErr.invalid(issue ? `${issue.path.join('.') || 'body'}: ${issue.message}` : 'invalid request body');
   }
-  if (error instanceof SyntaxError) return v2.invalid('request body is not valid JSON');
-  if ((error as any)?.code === '23505') return v2.exists('a resource with this identity already exists');
-  console.error(`[volumes-v2] unexpected error: ${String((error as Error)?.stack ?? error).slice(0, 2000)}`);
-  return v2.internal();
+  if (error instanceof SyntaxError) return volErr.invalid('request body is not valid JSON');
+  if ((error as any)?.code === '23505') return volErr.exists('a resource with this identity already exists');
+  console.error(`[volumes] unexpected error: ${String((error as Error)?.stack ?? error).slice(0, 2000)}`);
+  return volErr.internal();
 }
 
-const AUTH_CODES: Record<number, V2ErrorCode> = { 401: 'unauthenticated', 403: 'forbidden', 404: 'not_found', 429: 'unavailable', 402: 'forbidden', 410: 'forbidden' };
+const AUTH_CODES: Record<number, VolumeErrorCode> = { 401: 'unauthenticated', 403: 'forbidden', 404: 'not_found', 429: 'unavailable', 402: 'forbidden', 410: 'forbidden' };
 
 /**
- * Outer middleware for /v2: answers produced BEFORE a v2 handler runs (auth,
+ * Outer middleware for the volumes API: answers produced BEFORE a volumes handler runs (auth,
  * scope, spend and suspension gates, route misses) speak the same ten codes.
- * A v2 handler's own answer already does and passes through untouched.
+ * A volumes handler's own answer already does and passes through untouched.
  */
-export async function v2ErrorEnvelope(c: any, next: any): Promise<void> {
+export async function volumeErrorEnvelope(c: any, next: any): Promise<void> {
   await next();
   try {
     const status: number = c.res?.status ?? 200;
-    if (status < 400 || c.get('v2_answered')) return;
+    if (status < 400 || c.get('volume_answered')) return;
     const ct = c.res.headers.get('content-type') ?? '';
     const body = ct.includes('application/json') ? await c.res.clone().json().catch(() => null) : null;
     const code = AUTH_CODES[status] ?? (status >= 500 ? 'internal' : 'invalid_argument');
     const headers = new Headers(c.res.headers);
     headers.delete('content-length');
     headers.set('content-type', 'application/json');
-    if (code === 'unavailable') headers.set('Retry-After', headers.get('Retry-After') ?? String(V2_RETRY_AFTER_SECONDS));
+    if (code === 'unavailable') headers.set('Retry-After', headers.get('Retry-After') ?? String(VOLUME_RETRY_AFTER_SECONDS));
     const message = typeof body?.error === 'string' ? body.error : 'request failed';
-    c.res = new Response(JSON.stringify({ error: message, code }), { status: V2_ERROR_STATUS[code], headers });
+    c.res = new Response(JSON.stringify({ error: message, code }), { status: VOLUME_ERROR_STATUS[code], headers });
   } catch { /* never let the envelope break a response */ }
 }

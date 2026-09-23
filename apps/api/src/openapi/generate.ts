@@ -169,11 +169,7 @@ function requestBodyFor(key: string, features: OpenApiFeatureOptions): Record<st
   // and JuiceFS are independently filtered, so the mixed endpoint only
   // advertises a Shared shape if at least one driver is enabled.
   const body = structuredClone(registered) as any;
-  if (key === 'POST /v1/volumes') {
-    body.properties.type.enum = objectFuse || juicefs ? ['local', 'shared'] : ['local'];
-    body.properties.driver.enum = ['local', ...(objectFuse ? ['object_fuse'] : []), ...(juicefs ? ['juicefs'] : [])];
-    if (!juicefs) delete body.properties.inode_quota;
-  } else if (key === 'POST /v1/volumes/{id}/attach' && !objectFuse && !juicefs) {
+  if (key === 'POST /v1/volumes/{id}/attach' && !objectFuse && !juicefs) {
     delete body.properties.subpath;
     delete body.properties.mode;
   } else if (key === 'POST /v1/volumes/{id}/detach' && !objectFuse && !juicefs) {

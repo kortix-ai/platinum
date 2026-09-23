@@ -1262,7 +1262,7 @@ export const volumes = pgTable('volumes', {
   juicefsQuotaRecoveryOperationId: text('juicefs_quota_recovery_operation_id'),
   juicefsQuotaRecoveryState: text('juicefs_quota_recovery_state'), // quiescing | repairing | reattaching | manual_required
   juicefsQuotaRecoveryStartedAt: timestamp('juicefs_quota_recovery_started_at', { withTimezone: true }),
-  // A create, delete or resize the /v2 API started through the host file
+  // A create, delete or resize the volumes API started through the host file
   // gateway and has not yet seen succeed: { op, ...target, host_id?, attempts,
   // next_at, error? }. NULL once it completes. The reconciler retries it (the
   // host side of each is idempotent), so a lost response never strands a row
@@ -1587,7 +1587,7 @@ export const volumeSnapshots = pgTable('volume_snapshots', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   completedAt: timestamp('completed_at', { withTimezone: true }),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-  // Optional caller-chosen label (the /v2 API). A repeated create with the
+  // Optional caller-chosen label (the volumes API). A repeated create with the
   // same name returns the existing snapshot instead of taking another.
   name: text('name'),
 }, (t) => ({
@@ -2633,7 +2633,7 @@ export const volumeUploadParts = pgTable('volume_upload_parts', {
   pk: primaryKey({ columns: [t.sessionId, t.partNumber] }),
 }));
 
-// Batch upload sessions of the /v2 volumes API (api/v2/volumeUploads.ts).
+// Batch upload sessions of the volumes API (api/volumesApi/volumeUploads.ts).
 // One session holds ONE write lease (volume_write_leases row lease_id, no FK,
 // expiry mirrored from expires_at), so it counts as a single writer however
 // many files it carries. Small files arrive as tar entries and land at once;

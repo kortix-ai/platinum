@@ -82,7 +82,7 @@ import { revokeOrphanedOpeningSharedVolumeGateways } from './sharedVolumeWriteGa
 import { dispatchPendingJuicefsAttachments, reconcileJuicefsEmergencyWriteLock, reconcileJuicefsManualAttachTransportFences, MANUAL_ATTACH_TRANSPORT_FENCE_ERROR, lockJuicefsAttachmentOrgsForSandbox, moveJuicefsVolumeAttachmentsToHost } from './juicefsAttachmentDispatch';
 import { dispatchPendingJuicefsCheckpoints } from './juicefsCheckpointDispatch';
 import { reapJuicefsUploadSessions } from './api/juicefsVolumeUploads';
-import { reapVolumeBatchUploads } from './api/v2/volumeUploads';
+import { reapVolumeBatchUploads } from './api/volumesApi/volumeUploads';
 import { reconcileVolumeGatewayOps } from './volumeGateway';
 import { validJuicefsCheckpointDrain } from './juicefsCheckpointProtocol';
 import { dispatchPendingJuicefsGitWorkspaceCreates, dispatchPendingJuicefsGitWorkspaceDeletes, reconcileJuicefsGitProjectUsage, reconcileJuicefsGitWorkspaceRetention } from './api/juicefsGitWorkspaces';
@@ -5717,7 +5717,7 @@ async function cycle(): Promise<void> {
       .finally(() => { juicefsUploadReapInFlight = false; });
   }
 
-  // Volumes v2: retry creates/resizes/deletes the host file gateway has not
+  // Volumes: retry creates/resizes/deletes the host file gateway has not
   // confirmed yet, and expire/clean batch upload sessions. Detached for the
   // same reason: a slow host must not stall the cycle.
   if (!volumeGatewayOpsInFlight) {

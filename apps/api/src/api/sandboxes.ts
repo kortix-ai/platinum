@@ -102,10 +102,10 @@ import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import { validateGuestMountPath } from './volumes';
 import { findVolumeMountPathCollision, sandboxVolumeMountPathCollision } from '../volumeMountPaths';
-import { assertSandboxMountLimits, normalizeLegacyVolumeMounts, SandboxVolumeMountsZ, type NormalizedVolumeMount } from './v2/sandboxVolumes';
+import { assertSandboxMountLimits, normalizeLegacyVolumeMounts, SandboxVolumeMountsZ, type NormalizedVolumeMount } from './volumesApi/sandboxVolumes';
 import { volumesEntitlement } from '../volumesEntitlement';
 import { juicefsEnvironmentEnabled } from '../juicefsEnvironment';
-import { V2Error } from './v2/volumeErrors';
+import { VolumeError } from './volumesApi/volumeErrors';
 import { validateRelativePath } from '../sharedVolumeStorage';
 import {
   configuredSharedVolumeFingerprint,
@@ -396,7 +396,7 @@ const CreateBody = z.object({
   volume_ids: z.array(z.string()).optional(),
   // [{ volume, mount_path, read_only?, sub_path? }] where `volume` is a volume
   // id or name. The earlier [{ volume_id, mount_path, subpath?, mode? }]
-  // spelling is still accepted and normalized (v2/sandboxVolumes.ts).
+  // spelling is still accepted and normalized (volumesApi/sandboxVolumes.ts).
   volumes: SandboxVolumeMountsZ,
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
@@ -1664,7 +1664,7 @@ async function assertReattachMountLimits(tx: any, orgId: string, sandboxId: stri
   try {
     await assertSandboxMountLimits(tx, orgId, sandboxId, entries.map((entry) => ({ volumeId: entry.volumeId, mode: entry.mode })));
   } catch (error) {
-    if (error instanceof V2Error) throw new VolumePolicyError(error.code === 'unavailable' ? 'volume_writes_disabled' : 'volume_mount_limit', error.message);
+    if (error instanceof VolumeError) throw new VolumePolicyError(error.code === 'unavailable' ? 'volume_writes_disabled' : 'volume_mount_limit', error.message);
     throw error;
   }
 }
@@ -2512,7 +2512,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let normalizedMounts: NormalizedVolumeMount[];
     try { normalizedMounts = normalizeLegacyVolumeMounts(raw.volumes); }
     catch (error) {
-      if (error instanceof V2Error) {
+      if (error instanceof VolumeError) {
         const code = error.message.includes('nested') ? 'volume_mount_path_collision'
           : error.message.includes('only be mounted once') ? 'duplicate_volume_attachment' : 'invalid_volume_attachment_path';
         return c.json({ error: error.message, code, ...error.details }, code === 'volume_mount_path_collision' ? 409 : 400);
@@ -3230,7 +3230,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         try {
           await assertSandboxMountLimits(tx, auth.orgId, null, juicefsMounts);
         } catch (error) {
-          if (error instanceof V2Error) { outcome = { kind: 'volume_limit', code: error.code, detail: error.message, extra: error.details }; return; }
+          if (error instanceof VolumeError) { outcome = { kind: 'volume_limit', code: error.code, detail: error.message, extra: error.details }; return; }
           throw error;
         }
       }
@@ -3779,7 +3779,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (outcome.kind === 'volume_driver_removed') {
       return c.json({
-        error: 'this volume is a Local or object-storage volume, which can no longer be mounted; use a volume created with POST /v2/volumes',
+        error: 'this volume is a Local or object-storage volume, which can no longer be mounted; use a volume created with POST /v1/volumes',
         code: 'volume_driver_removed', volume_id: outcome.volId,
       }, 410);
     }

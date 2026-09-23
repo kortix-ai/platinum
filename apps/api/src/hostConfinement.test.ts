@@ -208,7 +208,7 @@ describe('the gates a host credential used to satisfy now fail closed', () => {
 import { readFileSync } from 'node:fs';
 test("the /v1 scope middleware lets a host credential through — confinement is its allowlist", () => {
   const src = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
-  const mw = src.slice(src.indexOf('const scopeGate = async (c: any, next: any) => {'));
+  const mw = src.slice(src.indexOf("app.use('/v1/*', async (c: any, next: any) => {"));
   const roleGate = mw.indexOf("if (auth.role === 'host') return next();");
   const scopeLookup = mw.indexOf('requiredScope(method, path)');
   expect(roleGate).toBeGreaterThan(0);

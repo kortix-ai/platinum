@@ -134,7 +134,7 @@ export async function volumeFileRequest(host: VolumeFileGatewayHost, opts: {
   namespace: string;
   op: 'put' | 'get' | 'stat' | 'list' | 'mkdir' | 'delete' | 'copy' | 'move' | 'archive-put' | 'archive-get'
     | 'mpu-create' | 'mpu-part' | 'mpu-complete' | 'mpu-abort'
-    // Wire version 3, the /v2 volumes API.
+    // Wire version 3, the volumes API.
     | 'volume-create' | 'volume-resize' | 'volume-delete'
     | 'ls' | 'read' | 'rm' | 'cp' | 'entries' | 'part' | 'close' | 'abort';
   method: 'GET' | 'PUT' | 'POST' | 'DELETE';

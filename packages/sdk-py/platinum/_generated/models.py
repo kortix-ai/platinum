@@ -1238,7 +1238,7 @@ class Code1(Enum):
     internal = 'internal'
 
 
-class V2Error(BaseModel):
+class VolumeError(BaseModel):
     error: str
     code: Code1
     limit: int | None = Field(None, description='quota_exceeded: the limit that applies.')
@@ -1254,7 +1254,7 @@ class Status1(Enum):
     failed = 'failed'
 
 
-class V2Volume(BaseModel):
+class VolumeInfo(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
@@ -1273,7 +1273,7 @@ class Status2(Enum):
     failed = 'failed'
 
 
-class V2Mount(BaseModel):
+class VolumeMount(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
@@ -1292,7 +1292,7 @@ class Status3(Enum):
     failed = 'failed'
 
 
-class V2Snapshot(BaseModel):
+class VolumeSnapshotInfo(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
@@ -1303,7 +1303,7 @@ class V2Snapshot(BaseModel):
     created_at: str
 
 
-class V2FileEntry(BaseModel):
+class VolumeFileEntry(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
@@ -1321,7 +1321,7 @@ class State19(Enum):
     expired = 'expired'
 
 
-class V2Upload(BaseModel):
+class VolumeBatchUpload(BaseModel):
     id: str
     state: State19
     force: bool

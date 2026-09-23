@@ -157,8 +157,6 @@ test('Shared Volume operations and schema disappear when the global beta gate is
 
   expect(s.paths['/v1/volumes/{id}/files']).toBeUndefined();
   expect(s.paths['/v1/volumes/{id}/files/presign']).toBeUndefined();
-  const create = s.paths['/v1/volumes'].post.requestBody.content['application/json'].schema;
-  expect(create.properties.type.enum).toEqual(['local']);
   const attach = s.paths['/v1/volumes/{id}/attach'].post.requestBody.content['application/json'].schema;
   expect(attach.properties.subpath).toBeUndefined();
   expect(attach.properties.mode).toBeUndefined();
@@ -183,11 +181,6 @@ test('JuiceFS discovery is independently hidden while Local and object-FUSE Shar
 
   expect(s.paths['/v1/volume-operations/{id}']).toBeUndefined();
   expect(s.paths['/v1/volumes/{id}/usage/reconcile']).toBeUndefined();
-  const create = s.paths['/v1/volumes'].post;
-  expect(create.requestBody.content['application/json'].schema.properties.driver.enum).toEqual(['local', 'object_fuse']);
-  expect(create.requestBody.content['application/json'].schema.properties.inode_quota).toBeUndefined();
-  expect(create.responses['200']).toBeUndefined();
-  expect(create.responses['202']).toBeUndefined();
   expect(s.components.schemas.JuicefsVolumeOperation).toBeUndefined();
   expect(s.components.schemas.Volume.properties.driver.enum).toEqual(['local', 'object_fuse']);
   expect(s.components.schemas.Volume.properties.usage_inodes).toBeUndefined();
@@ -200,10 +193,6 @@ test('JuiceFS remains discoverable when object-FUSE Shared Volumes are disabled'
     .post('/', (c) => c.text('create'))
     .post('/:id/attach', (c) => c.text('attach'));
   const s = generateOpenApi(new Hono().route('/v1/volumes', volumes), [], { sharedVolumes: false, juicefsVolumes: true }) as any;
-  const create = s.paths['/v1/volumes'].post.requestBody.content['application/json'].schema;
-  expect(create.properties.type.enum).toEqual(['local', 'shared']);
-  expect(create.properties.driver.enum).toEqual(['local', 'juicefs']);
-  expect(create.properties.inode_quota).toBeTruthy();
   expect(s.paths['/v1/volumes/{id}/attach'].post.requestBody.content['application/json'].schema.properties.mode).toBeTruthy();
   expect(s.components.schemas.Volume.properties.driver.enum).toEqual(['local', 'juicefs']);
 });

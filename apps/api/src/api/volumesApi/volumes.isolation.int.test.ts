@@ -1,4 +1,4 @@
-// Tenant isolation over the whole /v2 volumes route table: every route that
+// Tenant isolation over the whole volumes route table: every route that
 // addresses a volume, called by ANOTHER organization with the owner's volume
 // id or name, answers 404 not_found and changes nothing. The loop reads the
 // live route table, so a route added later is covered without editing this.
@@ -10,7 +10,7 @@ import { cfgBool, K, loadConfig, setConfig } from '../../config';
 import { cleanupOrg, makeOrg } from '../../test/factories';
 import { DB_READY, dbTest, intPg } from '../../test/integration';
 import type { AuthCtx } from '../../auth';
-import { volumesV2Route } from './volumes';
+import { volumesApiRoute } from './volumes';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let owner = '';
@@ -54,20 +54,20 @@ function appAs(orgId: string) {
   const auth: AuthCtx = { orgId, apiKeyId: null, role: 'org', sessionId: 'sess_isolation' };
   const app = new Hono<{ Variables: { auth: AuthCtx } }>();
   app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
-  app.route('/v2/volumes', volumesV2Route as any);
+  app.route('/v1/volumes', volumesApiRoute as any);
   return app;
 }
 
 function concrete(path: string, ref: string): string {
-  return `/v2/volumes${path}`
-    .replace(':ref', encodeURIComponent(ref))
+  return `/v1/volumes${path}`
+    .replace(':id', encodeURIComponent(ref))
     .replace(':sandboxId', 'sbx_isolation')
     .replace(':snapshotId', snapshotId)
-    .replace(':id', uploadId);
+    .replace(':uploadId', uploadId);
 }
 
 dbTest('another organization gets not_found from every volume route, by id and by name', async () => {
-  const routes = volumesV2Route.routes.filter((r) => r.path.includes(':ref') && r.method !== 'ALL');
+  const routes = volumesApiRoute.routes.filter((r) => r.path.startsWith('/:id') && r.method !== 'ALL');
   // Guard against a loop that matches nothing.
   expect(routes.length).toBeGreaterThanOrEqual(18);
   const intruder = appAs(other);
@@ -95,7 +95,7 @@ dbTest('another organization gets not_found from every volume route, by id and b
   const [leases] = await pg!`SELECT count(*)::int AS n FROM volume_write_leases WHERE volume_id = ${volumeId}`;
   expect(leases!.n).toBe(0);
   // The owner reaches the same volume through the same routes.
-  const mine = await appAs(owner).request(`/v2/volumes/${volumeName}`);
+  const mine = await appAs(owner).request(`/v1/volumes/${volumeName}`);
   expect(mine.status).toBe(200);
   expect(((await mine.json()) as { id: string }).id).toBe(volumeId);
 });

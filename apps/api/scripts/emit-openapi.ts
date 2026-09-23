@@ -45,7 +45,7 @@ const paths: Record<string, Record<string, unknown>> = {};
 for (const key of keys) {
   const [method, path] = key.split(' ');
   const m = method.toLowerCase();
-  const secured = path.startsWith('/v1') || path.startsWith('/v2') || path.startsWith('/internal');
+  const secured = path.startsWith('/v1') || path.startsWith('/internal');
 
   const responses: Record<string, unknown> = {};
   const registered = RESPONSES[key];

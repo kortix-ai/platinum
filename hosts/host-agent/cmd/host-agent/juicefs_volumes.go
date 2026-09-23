@@ -47,7 +47,7 @@ const (
 	// v1 serves /v1/volume-files/<volume>/<op> on the :18048 proxy; v2 adds
 	// the mpu-* multipart upload operations. Additive: the control plane
 	// gates each operation on a MINIMUM version, so a v1 host keeps serving
-	// single-request transfers mid-roll. v3 adds the /v2 volumes API: volume
+	// single-request transfers mid-roll. v3 adds the volumes API: volume
 	// create/resize/delete, recursive listing, ranged reads, multi-source
 	// copy and create-only batch uploads.
 	juicefsFileGatewayWireVersion = 3

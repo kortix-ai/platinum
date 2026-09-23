@@ -186,9 +186,9 @@ export const DESTROY_SITES = {
     file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'A verified host receipt tombstones a JuiceFS volume row only after its canonical namespace absence proof; it is not a sandbox lifecycle write.',
   },
-  'volumes-v2-delete': {
+  'volumes-delete': {
     file: 'volumeGateway.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'Tombstones a /v2 JuiceFS volume row only after the host file gateway answered that its directory and quota are gone, fenced on the exact pending delete (gateway_op op_id) and state=deleting. It never changes a sandbox row.',
+    why: 'Tombstones a JuiceFS volume row only after the host file gateway answered that its directory and quota are gone, fenced on the exact pending delete (gateway_op op_id) and state=deleting. It never changes a sandbox row.',
   },
   'juicefs-volume-delete-manual-resolution': {
     file: 'juicefsParkedResolution.ts', sites: 1, safety: 'not-a-sandbox',

@@ -1,4 +1,4 @@
-// Batch uploads into a /v2 volume (endpoints 13-18).
+// Batch uploads into a volume (endpoints 13-18).
 //
 // A session is one writer however many files it carries: it holds ONE write
 // lease (volume_write_leases) for its whole life, counted against the
@@ -33,12 +33,12 @@ import { audit as writeAudit } from '../../audit';
 import { MAX_REQUEST_BODY_BYTES } from '../../limits';
 import type { VolumeFileGatewayHost } from '../../invmAgent';
 import {
-  admitV2WriterInTransaction, callVolumeGateway, gatewayFailure, GATEWAY_V2, METADATA_TIMEOUT_MS, TRANSFER_TIMEOUT_MS, v2GatewayHosts, v2Namespace,
+  admitWriterInTransaction, callVolumeGateway, gatewayFailure, GATEWAY_VERSION, METADATA_TIMEOUT_MS, TRANSFER_TIMEOUT_MS, gatewayHostsFor, volumeNamespace,
   type Volume,
 } from '../../volumeGateway';
 import { boundedBody, freshGatewayHostSql } from '../juicefsVolumeFiles';
-import { toV2Error, v2, v2ErrorResponse } from './volumeErrors';
-import { v2Path } from './volumeModels';
+import { toVolumeError, volErr, volumeErrorResponse } from './volumeErrors';
+import { parseVolumePath } from './volumeModels';
 import { resolveVolumeRef } from './volumeLifecycle';
 
 type Session = typeof volumeBatchUploads.$inferSelect;
@@ -69,7 +69,7 @@ function handle(fn: (c: any) => Promise<Response>) {
     try {
       return await fn(c);
     } catch (error) {
-      const response = v2ErrorResponse(c, toV2Error(error));
+      const response = volumeErrorResponse(c, toVolumeError(error));
       // A part refused before its body was read: read it out first (bounded
       // by one part), so the client sees the answer instead of a broken pipe.
       const body = c.req.raw.body as ReadableStream<Uint8Array> | null;
@@ -85,7 +85,7 @@ async function drain(body: ReadableStream<Uint8Array>): Promise<void> {
 }
 
 function resolveVolume(c: any): Promise<Volume> {
-  return resolveVolumeRef(c.get('auth') as AuthCtx, c.req.param('ref') ?? '');
+  return resolveVolumeRef(c.get('auth') as AuthCtx, c.req.param('id') ?? '');
 }
 
 function iso(d: Date | string | null | undefined): string | null {
@@ -93,16 +93,16 @@ function iso(d: Date | string | null | undefined): string | null {
 }
 
 async function loadSession(volume: Volume, id: string): Promise<Session> {
-  if (!UploadId.test(id)) throw v2.notFound('upload');
+  if (!UploadId.test(id)) throw volErr.notFound('upload');
   const [s] = await db.select().from(volumeBatchUploads).where(and(
     eq(volumeBatchUploads.id, id), eq(volumeBatchUploads.orgId, volume.orgId), eq(volumeBatchUploads.volumeId, volume.id),
   )).limit(1);
-  if (!s) throw v2.notFound('upload');
+  if (!s) throw volErr.notFound('upload');
   return s;
 }
 
 function notOpen(s: { state: string }) {
-  return s.state === 'closing' ? v2.busy('the upload is closing') : v2.busy(`the upload is ${s.state}`, { state: s.state });
+  return s.state === 'closing' ? volErr.busy('the upload is closing') : volErr.busy(`the upload is ${s.state}`, { state: s.state });
 }
 
 /** Extend an open session and its lease by the idle TTL (capped at the deadline). */
@@ -124,15 +124,15 @@ async function touch(id: string): Promise<Session> {
   });
 }
 
-/** The pinned host first while it is fresh, then any other v2 host. */
+/** The pinned host first while it is fresh, then any other host. */
 async function sessionHosts(s: Session, volume: Volume, fingerprint: string): Promise<VolumeFileGatewayHost[]> {
   const out: VolumeFileGatewayHost[] = [];
   if (s.hostId) {
     const [pinned] = await db.select({ id: hosts.id, publicIp: hosts.publicIp, internalIp: hosts.internalIp, region: hosts.region })
-      .from(hosts).where(and(eq(hosts.id, s.hostId), freshGatewayHostSql(fingerprint, GATEWAY_V2))).limit(1);
+      .from(hosts).where(and(eq(hosts.id, s.hostId), freshGatewayHostSql(fingerprint, GATEWAY_VERSION))).limit(1);
     if (pinned) out.push(pinned);
   }
-  for (const h of await v2GatewayHosts(volume.id, fingerprint)) if (!out.some((o) => o.id === h.id)) out.push(h);
+  for (const h of await gatewayHostsFor(volume.id, fingerprint)) if (!out.some((o) => o.id === h.id)) out.push(h);
   return out;
 }
 
@@ -164,7 +164,7 @@ export async function abortBatchStaging(s: Session, volume: Volume): Promise<boo
     .where(and(eq(volumeBatchUploadFiles.uploadId, s.id), isNull(volumeBatchUploadFiles.completedAt)))).map((f) => f.path);
   if (!pending.length) return true;
   try {
-    const fingerprint = await v2Namespace(volume);
+    const fingerprint = await volumeNamespace(volume);
     const payload = new TextEncoder().encode(JSON.stringify({ paths: pending }));
     const { res } = await callVolumeGateway(volume, fingerprint, {
       op: 'abort', method: 'POST', query: { upload: s.id }, body: new Blob([payload]).stream(), contentLength: payload.byteLength,
@@ -180,7 +180,7 @@ export async function abortBatchStaging(s: Session, volume: Volume): Promise<boo
 }
 
 async function audit(c: any, action: string, volumeId: string, metadata: Record<string, unknown>): Promise<void> {
-  await writeAudit(c, action, { resourceType: 'volume', resourceId: volumeId, metadata: { ...metadata, api: 'v2' }, sync: true });
+  await writeAudit(c, action, { resourceType: 'volume', resourceId: volumeId, metadata: { ...metadata }, sync: true });
 }
 
 function sessionView(s: Session) {
@@ -196,14 +196,14 @@ export const volumeUploadsRoute = new Hono<Env>()
     const volume = await resolveVolume(c);
     const text = await c.req.text();
     const body = OpenBody.parse(text.trim() ? JSON.parse(text) : {});
-    const fingerprint = await v2Namespace(volume);
-    const candidates = await v2GatewayHosts(volume.id, fingerprint);
-    if (!candidates.length) throw v2.unavailable();
+    const fingerprint = await volumeNamespace(volume);
+    const candidates = await gatewayHostsFor(volume.id, fingerprint);
+    if (!candidates.length) throw volErr.unavailable();
     const id = `vbu_${ulid()}`;
     const leaseId = `vwlease_${ulid()}`;
     const ttl = Math.min(BATCH_IDLE_TTL_MS, BATCH_MAX_LIFETIME_MS);
     const s = await db.transaction(async (tx) => {
-      await admitV2WriterInTransaction(tx, volume, leaseId, ttl, true);
+      await admitWriterInTransaction(tx, volume, leaseId, ttl, true);
       const [row] = await tx.insert(volumeBatchUploads).values({
         id, orgId: volume.orgId, volumeId: volume.id, force: body.force, leaseId, hostId: candidates[0]!.id,
         expiresAt: sql`NOW() + ${`${ttl} milliseconds`}::interval` as any,
@@ -216,9 +216,9 @@ export const volumeUploadsRoute = new Hono<Env>()
   }))
 
   // 16. Status: what arrived, for a resume.
-  .get('/:id', handle(async (c) => {
+  .get('/:uploadId', handle(async (c) => {
     const volume = await resolveVolume(c);
-    const s = await loadSession(volume, c.req.param('id'));
+    const s = await loadSession(volume, c.req.param('uploadId'));
     const files = await sessionFiles(s.id);
     return c.json({
       ...sessionView(s),
@@ -230,17 +230,17 @@ export const volumeUploadsRoute = new Hono<Env>()
 
   // 14. A tar of small files and directories. Data-plane I/O inside a
   // session whose open and close are audited: no row per batch.
-  .put('/:id/entries', handle(async (c) => {
+  .put('/:uploadId/entries', handle(async (c) => {
     c.set('audited', true);
     const volume = await resolveVolume(c);
-    const s = await loadSession(volume, c.req.param('id'));
+    const s = await loadSession(volume, c.req.param('uploadId'));
     if (s.state !== 'open') throw notOpen(s);
     const raw = c.req.header('content-length');
     const length = raw === undefined ? NaN : Number(raw);
-    if (!Number.isSafeInteger(length) || length < 0) throw v2.invalid('entries require a valid Content-Length');
-    if (length > MAX_REQUEST_BODY_BYTES) throw v2.invalid(`an entries batch is limited to ${MAX_REQUEST_BODY_BYTES} bytes; split it`);
+    if (!Number.isSafeInteger(length) || length < 0) throw volErr.invalid('entries require a valid Content-Length');
+    if (length > MAX_REQUEST_BODY_BYTES) throw volErr.invalid(`an entries batch is limited to ${MAX_REQUEST_BODY_BYTES} bytes; split it`);
     const current = await touch(s.id);
-    const fingerprint = await v2Namespace(volume);
+    const fingerprint = await volumeNamespace(volume);
     const body = boundedBody(c.req.raw.body, length);
     const { res, host } = await callVolumeGateway(volume, fingerprint, {
       op: 'entries', method: 'PUT', query: { upload: s.id, force: s.force ? '1' : undefined }, body: body.stream, contentLength: length,
@@ -254,41 +254,41 @@ export const volumeUploadsRoute = new Hono<Env>()
 
   // 15. One part of a large file. Parts are 32 MiB, the last one shorter.
   // Data-plane I/O like an entries batch: no audit row per part.
-  .put('/:id/parts', handle(async (c) => {
+  .put('/:uploadId/parts', handle(async (c) => {
     c.set('audited', true);
     const volume = await resolveVolume(c);
-    const s = await loadSession(volume, c.req.param('id'));
-    const path = v2Path(c.req.query('path'), false);
+    const s = await loadSession(volume, c.req.param('uploadId'));
+    const path = parseVolumePath(c.req.query('path'), false);
     const n = Number(c.req.query('n'));
     const size = Number(c.req.query('size'));
-    if (!Number.isSafeInteger(size) || size < 1) throw v2.invalid('size must be the whole file size in bytes');
+    if (!Number.isSafeInteger(size) || size < 1) throw volErr.invalid('size must be the whole file size in bytes');
     const partCount = Math.ceil(size / BATCH_PART_BYTES);
-    if (partCount > BATCH_MAX_PARTS) throw v2.invalid(`a file may have at most ${BATCH_MAX_PARTS} parts of ${BATCH_PART_BYTES} bytes`);
-    if (!Number.isInteger(n) || n < 0 || n >= partCount) throw v2.invalid(`n must be a part number from 0 to ${partCount - 1}`);
+    if (partCount > BATCH_MAX_PARTS) throw volErr.invalid(`a file may have at most ${BATCH_MAX_PARTS} parts of ${BATCH_PART_BYTES} bytes`);
+    if (!Number.isInteger(n) || n < 0 || n >= partCount) throw volErr.invalid(`n must be a part number from 0 to ${partCount - 1}`);
     const expected = Math.min(BATCH_PART_BYTES, size - n * BATCH_PART_BYTES);
     const length = Number(c.req.header('content-length'));
-    if (length !== expected) throw v2.invalid(`part ${n} must be exactly ${expected} bytes`, { expected_bytes: expected });
+    if (length !== expected) throw volErr.invalid(`part ${n} must be exactly ${expected} bytes`, { expected_bytes: expected });
     const claimed = c.req.header('x-pt-sha256')?.toLowerCase();
-    if (claimed !== undefined && !Sha256.test(claimed)) throw v2.invalid('x-pt-sha256 must be 64 hex characters');
+    if (claimed !== undefined && !Sha256.test(claimed)) throw volErr.invalid('x-pt-sha256 must be 64 hex characters');
     if (s.state !== 'open') throw notOpen(s);
-    if (size > volume.sizeGb * 1024 ** 3) throw v2.quota(`the file is larger than the volume (${volume.sizeGb} GiB)`, volume.sizeGb * 1024 ** 3, size);
+    if (size > volume.sizeGb * 1024 ** 3) throw volErr.quota(`the file is larger than the volume (${volume.sizeGb} GiB)`, volume.sizeGb * 1024 ** 3, size);
     // The first part of a path declares the file; later parts must agree.
     await db.insert(volumeBatchUploadFiles).values({ uploadId: s.id, path, sizeBytes: size, partSize: BATCH_PART_BYTES, partCount })
       .onConflictDoNothing();
     const [file] = await db.select().from(volumeBatchUploadFiles).where(and(eq(volumeBatchUploadFiles.uploadId, s.id), eq(volumeBatchUploadFiles.path, path))).limit(1);
-    if (!file || file.sizeBytes !== size) throw v2.invalid('this path was started with a different size', { size: file?.sizeBytes });
+    if (!file || file.sizeBytes !== size) throw volErr.invalid('this path was started with a different size', { size: file?.sizeBytes });
     const [have] = await db.select().from(volumeBatchUploadParts).where(and(
       eq(volumeBatchUploadParts.uploadId, s.id), eq(volumeBatchUploadParts.path, path), eq(volumeBatchUploadParts.partNumber, n),
     )).limit(1);
     if (have) {
       // Already received: answered from the record; the body is read out and discarded.
-      if (claimed && claimed !== have.sha256) throw v2.exists(`part ${n} was already received with different bytes`, { sha256: have.sha256 });
+      if (claimed && claimed !== have.sha256) throw volErr.exists(`part ${n} was already received with different bytes`, { sha256: have.sha256 });
       await touch(s.id);
       await drain(c.req.raw.body!);
       return c.json({ sha256: have.sha256 });
     }
     const current = await touch(s.id);
-    const fingerprint = await v2Namespace(volume);
+    const fingerprint = await volumeNamespace(volume);
     const body = boundedBody(c.req.raw.body, length);
     const { res, host } = await callVolumeGateway(volume, fingerprint, {
       op: 'part', method: 'PUT', query: { upload: s.id, path, offset: String(n * BATCH_PART_BYTES), size: String(size) },
@@ -298,20 +298,20 @@ export const volumeUploadsRoute = new Hono<Env>()
     await pin(current, host.id);
     if (res.status !== 200) throw await gatewayFailure(res);
     const out = await res.json() as { size: number; sha256: string };
-    if (out.size !== length || !Sha256.test(out.sha256)) throw v2.internal();
+    if (out.size !== length || !Sha256.test(out.sha256)) throw volErr.internal();
     await db.insert(volumeBatchUploadParts).values({ uploadId: s.id, path, partNumber: n, sizeBytes: out.size, sha256: out.sha256 }).onConflictDoNothing();
     return c.json({ sha256: out.sha256 });
   }))
 
   // 17. Close: place every large file, then release the writer.
-  .post('/:id/close', handle(async (c) => {
+  .post('/:uploadId/close', handle(async (c) => {
     const volume = await resolveVolume(c);
-    const s = await loadSession(volume, c.req.param('id'));
+    const s = await loadSession(volume, c.req.param('uploadId'));
     if (s.state === 'closed') return c.json({ ...sessionView(s), completed: [] });
     if (s.state !== 'open') throw notOpen(s);
     const files = await sessionFiles(s.id);
     const incomplete = files.filter(({ file, received }) => !file.completedAt && received.length < file.partCount).map(({ file }) => file.path);
-    if (incomplete.length) throw v2.invalid(`${incomplete.length} file(s) have not received every part`, { incomplete: incomplete.slice(0, 100) });
+    if (incomplete.length) throw volErr.invalid(`${incomplete.length} file(s) have not received every part`, { incomplete: incomplete.slice(0, 100) });
     const [claimed] = await db.update(volumeBatchUploads).set({ state: 'closing', updatedAt: new Date() })
       .where(and(eq(volumeBatchUploads.id, s.id), eq(volumeBatchUploads.state, 'open'), sql`${volumeBatchUploads.expiresAt} > NOW()`)).returning();
     if (!claimed) throw notOpen({ state: 'expired' });
@@ -321,7 +321,7 @@ export const volumeUploadsRoute = new Hono<Env>()
     const completed: string[] = [];
     try {
       if (pending.length) {
-        const fingerprint = await v2Namespace(volume);
+        const fingerprint = await volumeNamespace(volume);
         const payload = new TextEncoder().encode(JSON.stringify({ files: pending }));
         const { res } = await callVolumeGateway(volume, fingerprint, {
           op: 'close', method: 'POST', query: { upload: s.id, force: s.force ? '1' : undefined }, body: new Blob([payload]).stream(),
@@ -349,10 +349,10 @@ export const volumeUploadsRoute = new Hono<Env>()
   }))
 
   // 18. Abort.
-  .delete('/:id', handle(async (c) => {
+  .delete('/:uploadId', handle(async (c) => {
     const volume = await resolveVolume(c);
-    const s = await loadSession(volume, c.req.param('id'));
-    if (s.state === 'closed') throw v2.busy('the upload is already closed');
+    const s = await loadSession(volume, c.req.param('uploadId'));
+    if (s.state === 'closed') throw volErr.busy('the upload is already closed');
     if (s.state === 'closing') throw notOpen(s);
     const [aborted] = await db.update(volumeBatchUploads).set({ state: 'aborted', updatedAt: new Date() })
       .where(and(eq(volumeBatchUploads.id, s.id), inArray(volumeBatchUploads.state, ['open', 'expired']))).returning();

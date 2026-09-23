@@ -24,6 +24,6 @@ test('sandbox creation and historical manifests reject nested mixed-volume paths
   const route = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
   expect(route.match(/findVolumeMountPathCollision\(/g)?.length).toBeGreaterThanOrEqual(2);
   // Requested mounts are also refused when nested, before any row is read.
-  expect(readFileSync(join(import.meta.dir, 'api/v2/sandboxVolumes.ts'), 'utf8')).toContain('volume mount paths cannot be equal or nested');
+  expect(readFileSync(join(import.meta.dir, 'api/volumesApi/sandboxVolumes.ts'), 'utf8')).toContain('volume mount paths cannot be equal or nested');
   expect(route).toContain('sandboxVolumeMountPathCollision(tx, sandboxId, entry.mountPath)');
 });

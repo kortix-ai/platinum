@@ -183,7 +183,7 @@ var juicefsGatewayOpMethods = map[string]string{
 	"mpu-part":     http.MethodPut,
 	"mpu-complete": http.MethodPost,
 	"mpu-abort":    http.MethodDelete,
-	// The /v2 volumes API (wire version 3).
+	// The volumes API (wire version 3).
 	"volume-create": http.MethodPost,
 	"volume-resize": http.MethodPost,
 	"volume-delete": http.MethodDelete,

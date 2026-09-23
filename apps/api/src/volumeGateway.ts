@@ -1,9 +1,9 @@
-// The /v2 volumes API's path to the storage: the host file gateway.
+// The volumes API's path to the storage: the host file gateway.
 //
-// Every /v2 file operation, and a volume's create, resize and delete, is one
+// Every volumes API file operation, and a volume's create, resize and delete, is one
 // HTTP request to a host's JuiceFS file gateway (/v1/volume-files/<volume>/
 // <op> on :18048, wire version 3). This module picks the hosts, moves on to
-// another host when one cannot serve, and turns every answer into a V2Error.
+// another host when one cannot serve, and turns every answer into a VolumeError.
 //
 // Create, resize and delete are also recorded on the volume row BEFORE the
 // host is asked (volumes.gateway_op). The route drives the operation inline
@@ -21,11 +21,11 @@ import {
 } from './db/schema';
 import { volumeFileRequest, type VolumeFileGatewayHost } from './invmAgent';
 import {
-  JUICEFS_FILE_GATEWAY_VOLUMES_V2_WIRE_VERSION, hostSupportsJuicefsSnapshots, juicefsSnapshotHostSqlGate, readyJuicefsConfigFingerprint,
+  JUICEFS_FILE_GATEWAY_VOLUMES_WIRE_VERSION, hostSupportsJuicefsSnapshots, juicefsSnapshotHostSqlGate, readyJuicefsConfigFingerprint,
 } from './juicefsHostCapability';
 import { JUICEFS_GIB, lockJuicefsVolumeOrgInTransaction } from './juicefsVolumeQuota';
 import { gatewayHosts, freshGatewayHostSql } from './api/juicefsVolumeFiles';
-import { V2Error, v2, v2ErrorFromHost, HOST_RETRYABLE_CODES, toV2Error } from './api/v2/volumeErrors';
+import { VolumeError, volErr, volumeErrorFromHost, HOST_RETRYABLE_CODES, toVolumeError } from './api/volumesApi/volumeErrors';
 import { volumesEntitlement } from './volumesEntitlement';
 import { juicefsNamespace } from './juicefsEnvironment';
 import { getOrCreateJuicefsOperation } from './juicefsVolumeOperations';
@@ -39,18 +39,18 @@ export { liveWriters };
 export type Volume = typeof volumes.$inferSelect;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-export const GATEWAY_V2 = JUICEFS_FILE_GATEWAY_VOLUMES_V2_WIRE_VERSION;
+export const GATEWAY_VERSION = JUICEFS_FILE_GATEWAY_VOLUMES_WIRE_VERSION;
 /** How long a mutating route waits for its work before answering 202. */
-export const V2_INLINE_WAIT_MS = 25_000;
+export const INLINE_WAIT_MS = 25_000;
 export const METADATA_TIMEOUT_MS = 60_000;
 export const TRANSFER_TIMEOUT_MS = 30 * 60_000;
 const LIFECYCLE_TIMEOUT_MS = 90_000;
 
-/** The filesystem namespace a v2 volume must belong to, or unavailable. */
-export async function v2Namespace(volume?: Pick<Volume, 'storageConfigFingerprint'>): Promise<string> {
+/** The filesystem namespace a volume must belong to, or unavailable. */
+export async function volumeNamespace(volume?: Pick<Volume, 'storageConfigFingerprint'>): Promise<string> {
   const fingerprint = await readyJuicefsConfigFingerprint();
-  if (!fingerprint) throw v2.unavailable();
-  if (volume && volume.storageConfigFingerprint !== fingerprint) throw v2.unavailable();
+  if (!fingerprint) throw volErr.unavailable();
+  if (volume && volume.storageConfigFingerprint !== fingerprint) throw volErr.unavailable();
   return fingerprint;
 }
 
@@ -58,19 +58,19 @@ export async function v2Namespace(volume?: Pick<Volume, 'storageConfigFingerprin
 export async function assertNoFilesystemRecovery(handle: Pick<Tx, 'select'> = db): Promise<void> {
   const [epoch] = await handle.select({ state: juicefsFilesystemRecoveryEpochs.state }).from(juicefsFilesystemRecoveryEpochs)
     .where(eq(juicefsFilesystemRecoveryEpochs.namespace, juicefsNamespace())).limit(1);
-  if (epoch && epoch.state !== 'completed') throw v2.unavailable();
+  if (epoch && epoch.state !== 'completed') throw volErr.unavailable();
 }
 
-/** Hosts that can serve the v2 gateway for this volume: `prefer` first while
+/** Hosts that can serve the gateway for this volume: `prefer` first while
  *  it is fresh, then those already running it, then any. */
-export async function v2GatewayHosts(volumeId: string, fingerprint: string, prefer?: string | null): Promise<VolumeFileGatewayHost[]> {
+export async function gatewayHostsFor(volumeId: string, fingerprint: string, prefer?: string | null): Promise<VolumeFileGatewayHost[]> {
   const out: VolumeFileGatewayHost[] = [];
   if (prefer) {
     const [pinned] = await db.select({ id: hosts.id, publicIp: hosts.publicIp, internalIp: hosts.internalIp, region: hosts.region })
-      .from(hosts).where(and(eq(hosts.id, prefer), freshGatewayHostSql(fingerprint, GATEWAY_V2))).limit(1);
+      .from(hosts).where(and(eq(hosts.id, prefer), freshGatewayHostSql(fingerprint, GATEWAY_VERSION))).limit(1);
     if (pinned) out.push(pinned);
   }
-  for (const host of await gatewayHosts(volumeId, fingerprint, GATEWAY_V2)) if (!out.some((h) => h.id === host.id)) out.push(host);
+  for (const host of await gatewayHosts(volumeId, fingerprint, GATEWAY_VERSION)) if (!out.some((h) => h.id === host.id)) out.push(host);
   return out;
 }
 
@@ -86,15 +86,15 @@ export async function callVolumeGateway(
   volume: Pick<Volume, 'id' | 'orgId'>, fingerprint: string, call: GatewayCall,
   opts: { prefer?: string | null; candidates?: VolumeFileGatewayHost[]; bodyPulled?: () => boolean } = {},
 ): Promise<{ res: Response; host: VolumeFileGatewayHost }> {
-  const candidates = opts.candidates ?? await v2GatewayHosts(volume.id, fingerprint, opts.prefer);
-  if (!candidates.length) throw v2.unavailable();
+  const candidates = opts.candidates ?? await gatewayHostsFor(volume.id, fingerprint, opts.prefer);
+  if (!candidates.length) throw volErr.unavailable();
   for (const host of candidates) {
     let res: Response;
     try {
       res = await volumeFileRequest(host, { ...call, volumeId: volume.id, orgId: volume.orgId, namespace: fingerprint });
     } catch (error) {
-      console.warn(`[volumes-v2] ${call.op} ${volume.id} via ${host.id} failed: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
-      if (opts.bodyPulled?.()) throw v2.unavailable();
+      console.warn(`[volumes] ${call.op} ${volume.id} via ${host.id} failed: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+      if (opts.bodyPulled?.()) throw volErr.unavailable();
       continue;
     }
     if (res.status === 503 && !opts.bodyPulled?.()) {
@@ -106,14 +106,14 @@ export async function callVolumeGateway(
     }
     return { res, host };
   }
-  throw v2.unavailable();
+  throw volErr.unavailable();
 }
 
 /** A non-success gateway answer, as the public error. */
-export async function gatewayFailure(res: Response): Promise<V2Error> {
+export async function gatewayFailure(res: Response): Promise<VolumeError> {
   const body = await res.json().catch(() => ({})) as Record<string, unknown>;
-  const error = v2ErrorFromHost(typeof body.code === 'string' ? body.code : undefined, res.status);
-  if (error.code === 'internal') console.error(`[volumes-v2] unexpected gateway answer ${res.status} code=${String(body.code ?? '-')}`);
+  const error = volumeErrorFromHost(typeof body.code === 'string' ? body.code : undefined, res.status);
+  if (error.code === 'internal') console.error(`[volumes] unexpected gateway answer ${res.status} code=${String(body.code ?? '-')}`);
   for (const key of ['path', 'completed', 'written', 'bytes']) if (body[key] !== undefined) error.details[key] = body[key];
   return error;
 }
@@ -128,27 +128,27 @@ export async function gatewayFailure(res: Response): Promise<V2Error> {
  * short mutation (a copy, a remove) does not, but still holds a lease so a
  * delete or snapshot cannot start under it.
  */
-export async function admitV2WriterInTransaction(tx: Tx, volume: Volume, leaseId: string, ttlMs: number, countsAsWriter: boolean): Promise<void> {
+export async function admitWriterInTransaction(tx: Tx, volume: Volume, leaseId: string, ttlMs: number, countsAsWriter: boolean): Promise<void> {
   await lockJuicefsVolumeOrgInTransaction(tx, volume.orgId);
   const [locked] = await tx.select().from(volumes).where(eq(volumes.id, volume.id)).limit(1).for('update');
-  if (!locked || locked.deletedAt || locked.driver !== 'juicefs') throw v2.notFound();
-  if (locked.state !== 'available' || locked.deletionStartedAt) throw v2.busy('the volume is being created, restored or deleted');
-  if (locked.juicefsQuotaRecoveryState) throw v2.unavailable();
-  if (locked.writeLocked || locked.snapshottingAt) throw v2.busy('a snapshot of this volume is in progress; retry after it completes');
+  if (!locked || locked.deletedAt || locked.driver !== 'juicefs') throw volErr.notFound();
+  if (locked.state !== 'available' || locked.deletionStartedAt) throw volErr.busy('the volume is being created, restored or deleted');
+  if (locked.juicefsQuotaRecoveryState) throw volErr.unavailable();
+  if (locked.writeLocked || locked.snapshottingAt) throw volErr.busy('a snapshot of this volume is in progress; retry after it completes');
   const ent = volumesEntitlement(volume.orgId);
-  if (ent.emergency_write_lock) throw v2.unavailable('writes are temporarily disabled');
+  if (ent.emergency_write_lock) throw volErr.unavailable('writes are temporarily disabled');
   await tx.delete(volumeWriteLeases).where(and(eq(volumeWriteLeases.volumeId, volume.id), sql`${volumeWriteLeases.expiresAt} <= NOW()`));
   if (countsAsWriter) {
     const live = await liveWriters(tx, volume.id);
-    if (live + 1 > ent.max_writers) throw v2.quota(`the volume already has ${live} of its ${ent.max_writers} writers`, ent.max_writers, live + 1);
+    if (live + 1 > ent.max_writers) throw volErr.quota(`the volume already has ${live} of its ${ent.max_writers} writers`, ent.max_writers, live + 1);
   }
   await tx.insert(volumeWriteLeases).values({ id: leaseId, volumeId: volume.id, expiresAt: sql`NOW() + ${`${ttlMs} milliseconds`}::interval` as any });
 }
 
 /** Hold a short (non-counting) write lease for the life of `fn`. */
-export async function withV2WriteLease<T>(volume: Volume, fn: () => Promise<T>): Promise<T> {
+export async function withWriteLease<T>(volume: Volume, fn: () => Promise<T>): Promise<T> {
   const leaseId = `vwlease_${ulid()}`;
-  await db.transaction((tx) => admitV2WriterInTransaction(tx, volume, leaseId, TRANSFER_TIMEOUT_MS, false));
+  await db.transaction((tx) => admitWriterInTransaction(tx, volume, leaseId, TRANSFER_TIMEOUT_MS, false));
   const refresh = setInterval(() => {
     void db.update(volumeWriteLeases).set({ expiresAt: new Date(Date.now() + TRANSFER_TIMEOUT_MS) }).where(eq(volumeWriteLeases.id, leaseId)).catch(() => undefined);
   }, 5 * 60_000);
@@ -158,7 +158,7 @@ export async function withV2WriteLease<T>(volume: Volume, fn: () => Promise<T>):
   } finally {
     clearInterval(refresh);
     await db.delete(volumeWriteLeases).where(eq(volumeWriteLeases.id, leaseId)).catch((error) => {
-      console.error(`[volumes-v2] could not release write lease ${leaseId}: ${String(error)}`);
+      console.error(`[volumes] could not release write lease ${leaseId}: ${String(error)}`);
     });
   }
 }
@@ -187,8 +187,8 @@ export function newGatewayOp(op: GatewayOp['op'], fields: Omit<GatewayOp, 'op' |
 
 export type GatewayOutcome =
   | { state: 'done'; volume: Volume | null }
-  | { state: 'pending'; volume: Volume | null; error?: V2Error }
-  | { state: 'failed'; volume: Volume | null; error: V2Error };
+  | { state: 'pending'; volume: Volume | null; error?: VolumeError }
+  | { state: 'failed'; volume: Volume | null; error: VolumeError };
 
 const CLAIM_MS = LIFECYCLE_TIMEOUT_MS + 30_000;
 
@@ -207,7 +207,7 @@ async function claim(volumeId: string): Promise<Volume | null> {
 }
 
 /** Record a retryable failure: release the claim and schedule the next try. */
-async function reschedule(volume: Volume, op: GatewayOp, error: V2Error | null, hostId?: string | null): Promise<void> {
+async function reschedule(volume: Volume, op: GatewayOp, error: VolumeError | null, hostId?: string | null): Promise<void> {
   const attempts = (op.attempts ?? 0) + 1;
   const next: GatewayOp = { ...op, attempts, next_at: new Date(Date.now() + backoffMs(attempts)).toISOString(), host_id: hostId ?? op.host_id ?? null, error: error?.message ?? null };
   delete next.claim_until;
@@ -251,7 +251,7 @@ export async function admitCascadeSnapshotDeletes(volume: Volume): Promise<void>
       if (active.length) return;
       const request = { volumeId: volume.id, snapshotId: snapshot.id, volumeGeneration: volume.generation };
       const { row } = await getOrCreateJuicefsOperation(tx, {
-        orgId: volume.orgId, kind: 'snapshot_delete', idempotencyKey: `v2:snapshot-delete:${snapshot.id}:${ulid()}`, request,
+        orgId: volume.orgId, kind: 'snapshot_delete', idempotencyKey: `volumes:snapshot-delete:${snapshot.id}:${ulid()}`, request,
         volumeId: volume.id, snapshotId: snapshot.id, hostId: host.id,
       });
       const commandId = await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: 'volume.juicefs_snapshot_delete', payload: {
@@ -280,13 +280,13 @@ export async function runGatewayOp(volumeId: string): Promise<GatewayOutcome> {
   const op = volume.gatewayOp as GatewayOp;
   const fingerprint = await readyJuicefsConfigFingerprint();
   if (!fingerprint || volume.storageConfigFingerprint !== fingerprint) {
-    await reschedule(volume, op, v2.unavailable());
-    return { state: 'pending', volume: await reload(volumeId), error: v2.unavailable() };
+    await reschedule(volume, op, volErr.unavailable());
+    return { state: 'pending', volume: await reload(volumeId), error: volErr.unavailable() };
   }
   if (op.op === 'delete') {
     const remaining = await liveSnapshots(volume.id);
     if (remaining.length) {
-      await admitCascadeSnapshotDeletes(volume).catch((error) => console.warn(`[volumes-v2] cascade snapshot delete for ${volume.id}: ${String(error)}`));
+      await admitCascadeSnapshotDeletes(volume).catch((error) => console.warn(`[volumes] cascade snapshot delete for ${volume.id}: ${String(error)}`));
       const unrelease = { ...op, next_at: new Date(Date.now() + 2000).toISOString() };
       delete unrelease.claim_until;
       await db.update(volumes).set({ gatewayOp: unrelease as any }).where(and(eq(volumes.id, volume.id), sql`${volumes.gatewayOp}->>'op_id' = ${op.op_id}`));
@@ -306,7 +306,7 @@ export async function runGatewayOp(volumeId: string): Promise<GatewayOutcome> {
       op: `volume-${op.op}` as const, method: op.op === 'delete' ? 'DELETE' : 'POST', query, timeoutMs: LIFECYCLE_TIMEOUT_MS,
     }, { prefer: op.host_id ?? null });
   } catch (error) {
-    const failure = toV2Error(error);
+    const failure = toVolumeError(error);
     await reschedule(volume, op, failure);
     return { state: 'pending', volume: await reload(volumeId), error: failure };
   }
@@ -341,7 +341,7 @@ async function applySuccess(volume: Volume, op: GatewayOp): Promise<void> {
     return;
   }
   await db.transaction(async (tx) => {
-    // DESTROY(volumes-v2-delete): the host proved the directory and its quota gone.
+    // DESTROY(volumes-delete): the host proved the directory and its quota gone.
     const [deleted] = await tx.update(volumes).set({
       state: 'deleted', deletedAt: new Date(), deletionCompletedAt: new Date(), deletionError: null, gatewayOp: null,
     }).where(and(mine, eq(volumes.state, 'deleting'), isNull(volumes.deletedAt))).returning({ id: volumes.id });
@@ -349,7 +349,7 @@ async function applySuccess(volume: Volume, op: GatewayOp): Promise<void> {
   });
 }
 
-async function applyFailure(volume: Volume, op: GatewayOp, error: V2Error): Promise<void> {
+async function applyFailure(volume: Volume, op: GatewayOp, error: VolumeError): Promise<void> {
   const mine = and(eq(volumes.id, volume.id), sql`${volumes.gatewayOp}->>'op_id' = ${op.op_id}`);
   if (op.op === 'create') {
     await db.update(volumes).set({ state: 'failed', gatewayOp: null, deletionError: `create failed: ${error.code}` }).where(mine);
@@ -362,7 +362,7 @@ async function applyFailure(volume: Volume, op: GatewayOp, error: V2Error): Prom
  * Drive a volume's gateway operation until it finishes or `budgetMs` runs
  * out. The reconciler takes over whatever is left.
  */
-export async function driveGatewayOp(volumeId: string, budgetMs = V2_INLINE_WAIT_MS): Promise<GatewayOutcome> {
+export async function driveGatewayOp(volumeId: string, budgetMs = INLINE_WAIT_MS): Promise<GatewayOutcome> {
   const deadline = Date.now() + budgetMs;
   let outcome = await runGatewayOp(volumeId);
   while (outcome.state === 'pending' && Date.now() < deadline) {
@@ -386,7 +386,7 @@ export async function reconcileVolumeGatewayOps(limit = 20): Promise<number> {
   let settled = 0;
   for (const { id } of due) {
     const outcome = await runGatewayOp(id).catch((error) => {
-      console.warn(`[volumes-v2] gateway op for ${id}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+      console.warn(`[volumes] gateway op for ${id}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
       return null;
     });
     if (outcome && outcome.state !== 'pending') settled++;
@@ -397,7 +397,7 @@ export async function reconcileVolumeGatewayOps(limit = 20): Promise<number> {
 // ─────────────────────────────────────────────────── inline waiting
 
 /** Poll `read` every `stepMs` until `settled` holds or `budgetMs` passes. */
-export async function waitFor<T>(read: () => Promise<T>, settled: (value: T) => boolean, budgetMs = V2_INLINE_WAIT_MS, stepMs = 500): Promise<T> {
+export async function waitFor<T>(read: () => Promise<T>, settled: (value: T) => boolean, budgetMs = INLINE_WAIT_MS, stepMs = 500): Promise<T> {
   const deadline = Date.now() + budgetMs;
   let value = await read();
   while (!settled(value) && Date.now() < deadline) {

@@ -1,6 +1,6 @@
 // What an organization may do with Volumes, in one object.
 //
-// The /v2 volumes API reads every limit from here and nowhere else. Resolution
+// The volumes API reads every limit from here and nowhere else. Resolution
 // is per key, most specific first:
 //
 //   limits.org_overrides[org].volumes   (an object, or `false` to switch off)

@@ -180,6 +180,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/mounts/{sandboxId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1VolumesIdMountsSandboxId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/snapshots/{snapshotId}": {
         parameters: {
             query?: never;
@@ -196,81 +212,17 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v2/volumes/{ref}": {
+    "/v1/volumes/{id}/uploads/{uploadId}": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get: operations["getV2VolumesRef"];
+        get: operations["getV1VolumesIdUploadsUploadId"];
         put?: never;
         post?: never;
-        delete: operations["deleteV2VolumesRef"];
-        options?: never;
-        head?: never;
-        patch: operations["patchV2VolumesRef"];
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/files": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["getV2VolumesRefFiles"];
-        put?: never;
-        post?: never;
-        delete: operations["deleteV2VolumesRefFiles"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/mounts/{sandboxId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete: operations["deleteV2VolumesRefMountsSandboxId"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/snapshots/{snapshotId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete: operations["deleteV2VolumesRefSnapshotsSnapshotId"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/uploads/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["getV2VolumesRefUploadsId"];
-        put?: never;
-        post?: never;
-        delete: operations["deleteV2VolumesRefUploadsId"];
+        delete: operations["deleteV1VolumesIdUploadsUploadId"];
         options?: never;
         head?: never;
         patch?: never;
@@ -772,6 +724,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/files/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdFilesContent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/files/download": {
         parameters: {
             query?: never;
@@ -814,6 +782,22 @@ export interface paths {
         get: operations["getV1VolumesIdFilesUploads"];
         put?: never;
         post: operations["postV1VolumesIdFilesUploads"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/mounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesIdMounts"];
+        put?: never;
+        post: operations["postV1VolumesIdMounts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -878,70 +862,6 @@ export interface paths {
         get: operations["getV1WorkersName"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["getV2Volumes"];
-        put?: never;
-        post: operations["postV2Volumes"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/files/content": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["getV2VolumesRefFilesContent"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/mounts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["getV2VolumesRefMounts"];
-        put?: never;
-        post: operations["postV2VolumesRefMounts"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/snapshots": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["getV2VolumesRefSnapshots"];
-        put?: never;
-        post: operations["postV2VolumesRefSnapshots"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1380,6 +1300,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{id}/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdUploads"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{id}/uploads/{uploadId}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesIdUploadsUploadIdClose"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{id}/usage/reconcile": {
         parameters: {
             query?: never;
@@ -1428,54 +1380,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v2/volumes/{ref}/files/copy": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["postV2VolumesRefFilesCopy"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/uploads": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["postV2VolumesRefUploads"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v2/volumes/{ref}/uploads/{id}/close": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["postV2VolumesRefUploadsIdClose"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/sandboxes/{id}/files/atomic": {
         parameters: {
             query?: never;
@@ -1508,7 +1412,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v2/volumes/{ref}/uploads/{id}/entries": {
+    "/v1/volumes/{id}/uploads/{uploadId}/entries": {
         parameters: {
             query?: never;
             header?: never;
@@ -1516,7 +1420,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        put: operations["putV2VolumesRefUploadsIdEntries"];
+        put: operations["putV1VolumesIdUploadsUploadIdEntries"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1524,7 +1428,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v2/volumes/{ref}/uploads/{id}/parts": {
+    "/v1/volumes/{id}/uploads/{uploadId}/parts": {
         parameters: {
             query?: never;
             header?: never;
@@ -1532,7 +1436,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        put: operations["putV2VolumesRefUploadsIdParts"];
+        put: operations["putV1VolumesIdUploadsUploadIdParts"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2387,7 +2291,7 @@ export interface components {
             };
             secrets: components["schemas"]["AttachedSecret"][];
         };
-        V2Error: {
+        VolumeError: {
             error: string;
             /** @enum {string} */
             code: "unauthenticated" | "forbidden" | "not_found" | "invalid_argument" | "already_exists" | "in_use" | "busy" | "quota_exceeded" | "unavailable" | "internal";
@@ -2400,7 +2304,7 @@ export interface components {
             /** @description invalid_argument on close: files still missing parts. */
             incomplete?: string[];
         };
-        V2Volume: {
+        VolumeInfo: {
             id: string;
             name: string;
             /** @enum {string} */
@@ -2410,7 +2314,7 @@ export interface components {
             used_bytes: number | null;
             created_at: string;
         };
-        V2Mount: {
+        VolumeMount: {
             volume_id: string;
             sandbox_id: string;
             mount_path: string;
@@ -2419,7 +2323,7 @@ export interface components {
             /** @enum {string} */
             status: "attaching" | "attached" | "detaching" | "failed";
         };
-        V2Snapshot: {
+        VolumeSnapshotInfo: {
             id: string;
             name: string | null;
             volume_id: string;
@@ -2427,14 +2331,14 @@ export interface components {
             status: "creating" | "ready" | "deleting" | "failed";
             created_at: string;
         };
-        V2FileEntry: {
+        VolumeFileEntry: {
             path: string;
             /** @enum {string} */
             type: "file" | "directory" | "symlink" | "other";
             size: number;
             mtime: string;
         };
-        V2Upload: {
+        VolumeBatchUpload: {
             id: string;
             /** @enum {string} */
             state: "open" | "closing" | "closed" | "aborted" | "expired";
@@ -3012,7 +2916,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"];
+                    "application/json": components["schemas"]["VolumeInfo"];
                 };
             };
             /** @description Unauthorized */
@@ -3022,14 +2926,21 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
         };
     };
     deleteV1VolumesId: {
         parameters: {
             query?: never;
-            header?: {
-                "Idempotency-Key"?: string;
-            };
+            header?: never;
             path: {
                 id: string;
             };
@@ -3038,21 +2949,21 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["VolumeDeleteResponse"] | components["schemas"]["JuicefsVolumeOperation"];
-                };
-            };
-            /** @description OK */
             202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeDeleteResponse"] | components["schemas"]["JuicefsVolumeOperation"];
+                    "application/json": components["schemas"]["VolumeInfo"];
+                };
+            };
+            /** @description OK */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": null;
                 };
             };
             /** @description Unauthorized */
@@ -3061,6 +2972,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
             };
         };
     };
@@ -3076,7 +2996,8 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    name: string;
+                    name?: string;
+                    size_gib?: number;
                 };
             };
         };
@@ -3087,7 +3008,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeRenameResponse"];
+                    "application/json": components["schemas"]["VolumeInfo"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeInfo"];
                 };
             };
             /** @description Unauthorized */
@@ -3097,14 +3027,31 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
         };
     };
     getV1VolumesIdFiles: {
         parameters: {
             query?: {
                 path?: string;
-                cursor?: string;
-                limit?: number;
+                recursive?: boolean;
             };
             header?: never;
             path: {
@@ -3121,9 +3068,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        path: string;
-                        entries: components["schemas"]["SharedVolumeFileEntry"][];
-                        next_cursor: string | null;
+                        entries: components["schemas"]["VolumeFileEntry"][];
                     };
                 };
             };
@@ -3176,34 +3121,25 @@ export interface operations {
     };
     deleteV1VolumesIdFiles: {
         parameters: {
-            query?: never;
+            query: {
+                path: string;
+                recursive?: boolean;
+            };
             header?: never;
             path: {
                 id: string;
             };
             cookie?: never;
         };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    path: string;
-                    /** @default false */
-                    recursive?: boolean;
-                };
-            };
-        };
+        requestBody?: never;
         responses: {
             /** @description OK */
-            200: {
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        path: string;
-                        deleted: number;
-                        recursive: boolean;
-                    };
+                    "application/json": null;
                 };
             };
             /** @description Unauthorized */
@@ -3212,6 +3148,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
             };
         };
     };
@@ -3278,278 +3223,14 @@ export interface operations {
             };
         };
     };
-    deleteV1VolumesIdSnapshotsSnapshotId: {
-        parameters: {
-            query?: never;
-            header?: {
-                "Idempotency-Key"?: string;
-            };
-            path: {
-                id: string;
-                snapshotId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["VolumeSnapshot"];
-                };
-            };
-            /** @description OK */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["VolumeSnapshot"] | components["schemas"]["JuicefsVolumeOperation"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    getV2VolumesRef: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Volume"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
-    deleteV2VolumesRef: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Volume"];
-                };
-            };
-            /** @description OK */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": null;
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
-    patchV2VolumesRef: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    name?: string;
-                    size_gib?: number;
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Volume"];
-                };
-            };
-            /** @description OK */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Volume"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-            /** @description OK */
-            413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
-    getV2VolumesRefFiles: {
-        parameters: {
-            query?: {
-                path?: string;
-                recursive?: boolean;
-            };
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        entries: components["schemas"]["V2FileEntry"][];
-                    };
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    deleteV2VolumesRefFiles: {
-        parameters: {
-            query: {
-                path: string;
-                recursive?: boolean;
-            };
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": null;
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
-    deleteV2VolumesRefMountsSandboxId: {
+    deleteV1VolumesIdMountsSandboxId: {
         parameters: {
             query?: {
                 mount_path?: string;
             };
             header?: never;
             path: {
-                ref: string;
+                id: string;
                 sandboxId: string;
             };
             cookie?: never;
@@ -3562,7 +3243,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["V2Mount"];
+                    "application/json": components["schemas"]["VolumeMount"];
                 };
             };
             /** @description OK */
@@ -3583,12 +3264,12 @@ export interface operations {
             };
         };
     };
-    deleteV2VolumesRefSnapshotsSnapshotId: {
+    deleteV1VolumesIdSnapshotsSnapshotId: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                ref: string;
+                id: string;
                 snapshotId: string;
             };
             cookie?: never;
@@ -3601,7 +3282,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["V2Snapshot"];
+                    "application/json": components["schemas"]["VolumeSnapshotInfo"];
                 };
             };
             /** @description OK */
@@ -3622,13 +3303,13 @@ export interface operations {
             };
         };
     };
-    getV2VolumesRefUploadsId: {
+    getV1VolumesIdUploadsUploadId: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                ref: string;
                 id: string;
+                uploadId: string;
             };
             cookie?: never;
         };
@@ -3640,7 +3321,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["V2Upload"] & {
+                    "application/json": components["schemas"]["VolumeBatchUpload"] & {
                         files: {
                             path: string;
                             size: number;
@@ -3660,13 +3341,13 @@ export interface operations {
             };
         };
     };
-    deleteV2VolumesRefUploadsId: {
+    deleteV1VolumesIdUploadsUploadId: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                ref: string;
                 id: string;
+                uploadId: string;
             };
             cookie?: never;
         };
@@ -4725,8 +4406,7 @@ export interface operations {
     getV1Volumes: {
         parameters: {
             query?: {
-                include_deleted?: string;
-                include_deleting?: string;
+                name?: string;
             };
             header?: never;
             path?: never;
@@ -4740,7 +4420,9 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"][];
+                    "application/json": {
+                        volumes: components["schemas"]["VolumeInfo"][];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -4755,44 +4437,25 @@ export interface operations {
     postV1Volumes: {
         parameters: {
             query?: never;
-            header?: {
-                "Idempotency-Key"?: string;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: {
             content: {
                 "application/json": {
-                    name?: string;
+                    /** @description Unique per organization, case-insensitive; must not start with vol_. */
+                    name: string;
+                    /** @description Defaults to the organization's default size. Omit with from_snapshot. */
+                    size_gib?: number;
+                    /** @description Create the volume from this snapshot (vsnap_…), with its source's size. */
+                    from_snapshot?: string;
                     /**
-                     * @default local
+                     * @description return: answer 200 with the existing volume of this name.
+                     * @default error
                      * @enum {string}
                      */
-                    type?: "local" | "shared";
-                    /**
-                     * @description Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes.
-                     * @enum {string}
-                     */
-                    driver?: "local" | "object_fuse" | "juicefs";
-                    /**
-                     * @description Capacity in GiB (2^30 bytes) — the `gb` in this frozen wire name has always meant gibibytes. The effective maximum is server policy, identical for every storage implementation, and is readable at GET /v1/volumes/limits; exceeding it returns 413 volume_capacity_above_max. Per-implementation organization caps still apply on top.
-                     * @default 1
-                     */
-                    size_gb?: number;
-                    /** @description Required for driver=juicefs; the logical inode hard quota. */
-                    inode_quota?: number;
-                    /** @description Local Volume default mount path. Shared Volume paths belong to individual attachments. */
-                    mount_path?: string;
-                    /**
-                     * @description Opt-in, additive. When set to "volume_id", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`.
-                     * @enum {string}
-                     */
-                    mount_path_policy?: "volume_id";
-                    /** @description Local Volume only: pick this sandbox host and attach when it is running. */
-                    sandbox_id?: string;
-                    /** @description Local Volume only: pin the backing disk to this host. */
-                    host_id?: string;
+                    if_exists?: "error" | "return";
                 };
             };
         };
@@ -4803,7 +4466,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JuicefsVolumeOperation"];
+                    "application/json": components["schemas"]["VolumeInfo"];
                 };
             };
             /** @description OK */
@@ -4812,7 +4475,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeCreateResponse"];
+                    "application/json": components["schemas"]["VolumeInfo"];
                 };
             };
             /** @description OK */
@@ -4821,16 +4484,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JuicefsVolumeCreateResponse"] | components["schemas"]["JuicefsVolumeOperation"];
-                };
-            };
-            /** @description OK */
-            207: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["VolumeCreateResponse"];
+                    "application/json": components["schemas"]["VolumeInfo"];
                 };
             };
             /** @description Unauthorized */
@@ -4841,12 +4495,30 @@ export interface operations {
                 content?: never;
             };
             /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+            /** @description OK */
             413: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeCapacityError"];
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
                 };
             };
         };
@@ -5064,6 +4736,58 @@ export interface operations {
             };
         };
     };
+    getV1VolumesIdFilesContent: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: {
+                Range?: string;
+                "If-Match"?: string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description OK */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+        };
+    };
     getV1VolumesIdFilesDownload: {
         parameters: {
             query: {
@@ -5211,6 +4935,108 @@ export interface operations {
             };
         };
     };
+    getV1VolumesIdMounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        mounts: components["schemas"]["VolumeMount"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesIdMounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    sandbox_id: string;
+                    /** @description Absolute guest path. */
+                    mount_path: string;
+                    /** @default false */
+                    read_only?: boolean;
+                    /**
+                     * @description Mount only this directory of the volume.
+                     * @default
+                     */
+                    sub_path?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeMount"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeMount"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+        };
+    };
     getV1VolumesIdSnapshots: {
         parameters: {
             query?: never;
@@ -5228,7 +5054,9 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeSnapshot"][];
+                    "application/json": {
+                        snapshots: components["schemas"]["VolumeSnapshotInfo"][];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -5243,9 +5071,7 @@ export interface operations {
     postV1VolumesIdSnapshots: {
         parameters: {
             query?: never;
-            header?: {
-                "Idempotency-Key"?: string;
-            };
+            header?: never;
             path: {
                 id: string;
             };
@@ -5253,17 +5079,29 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /** @description A repeated create with the same name returns the existing snapshot. */
+                    name?: string;
+                };
             };
         };
         responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSnapshotInfo"];
+                };
+            };
             /** @description OK */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeSnapshot"];
+                    "application/json": components["schemas"]["VolumeSnapshotInfo"];
                 };
             };
             /** @description OK */
@@ -5272,7 +5110,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeSnapshot"] | components["schemas"]["JuicefsCheckpointResponse"];
+                    "application/json": components["schemas"]["VolumeSnapshotInfo"];
                 };
             };
             /** @description Unauthorized */
@@ -5281,6 +5119,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
             };
         };
     };
@@ -5368,374 +5215,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
-            };
-        };
-    };
-    getV2Volumes: {
-        parameters: {
-            query?: {
-                name?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        volumes: components["schemas"]["V2Volume"][];
-                    };
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    postV2Volumes: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    /** @description Unique per organization, case-insensitive; must not start with vol_. */
-                    name: string;
-                    /** @description Defaults to the organization's default size. Omit with from_snapshot. */
-                    size_gib?: number;
-                    /** @description Create the volume from this snapshot (vsnap_…), with its source's size. */
-                    from_snapshot?: string;
-                    /**
-                     * @description return: answer 200 with the existing volume of this name.
-                     * @default error
-                     * @enum {string}
-                     */
-                    if_exists?: "error" | "return";
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Volume"];
-                };
-            };
-            /** @description OK */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Volume"];
-                };
-            };
-            /** @description OK */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Volume"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-            /** @description OK */
-            413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-            /** @description OK */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
-    getV2VolumesRefFilesContent: {
-        parameters: {
-            query: {
-                path: string;
-            };
-            header?: {
-                Range?: string;
-                "If-Match"?: string;
-            };
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/octet-stream": string;
-                };
-            };
-            /** @description OK */
-            206: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/octet-stream": string;
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            412: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
-    getV2VolumesRefMounts: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        mounts: components["schemas"]["V2Mount"][];
-                    };
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    postV2VolumesRefMounts: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    sandbox_id: string;
-                    /** @description Absolute guest path. */
-                    mount_path: string;
-                    /** @default false */
-                    read_only?: boolean;
-                    /**
-                     * @description Mount only this directory of the volume.
-                     * @default
-                     */
-                    sub_path?: string;
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Mount"];
-                };
-            };
-            /** @description OK */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Mount"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-            /** @description OK */
-            413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
-    getV2VolumesRefSnapshots: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        snapshots: components["schemas"]["V2Snapshot"][];
-                    };
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    postV2VolumesRefSnapshots: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    /** @description A repeated create with the same name returns the existing snapshot. */
-                    name?: string;
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Snapshot"];
-                };
-            };
-            /** @description OK */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Snapshot"];
-                };
-            };
-            /** @description OK */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Snapshot"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
             };
         };
     };
@@ -6619,21 +6098,22 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    source_path: string;
-                    destination_path: string;
+                    src_paths: string[];
+                    /** @description With several sources, or an existing directory: copy into it. Otherwise the new path. */
+                    dst: string;
+                    /** @default false */
+                    recursive?: boolean;
                 };
             };
         };
         responses: {
             /** @description OK */
-            201: {
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": null;
                 };
             };
             /** @description Unauthorized */
@@ -6974,6 +6454,113 @@ export interface operations {
             };
         };
     };
+    postV1VolumesIdUploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description Overwrite paths that already exist. Without it nothing is replaced.
+                     * @default false
+                     */
+                    force?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeBatchUpload"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+        };
+    };
+    postV1VolumesIdUploadsUploadIdClose: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                uploadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeBatchUpload"] & {
+                        completed: string[];
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeError"];
+                };
+            };
+        };
+    };
     postV1VolumesIdUsageReconcile: {
         parameters: {
             query?: never;
@@ -7095,152 +6682,6 @@ export interface operations {
             };
         };
     };
-    postV2VolumesRefFilesCopy: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    src_paths: string[];
-                    /** @description With several sources, or an existing directory: copy into it. Otherwise the new path. */
-                    dst: string;
-                    /** @default false */
-                    recursive?: boolean;
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": null;
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    postV2VolumesRefUploads: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    /**
-                     * @description Overwrite paths that already exist. Without it nothing is replaced.
-                     * @default false
-                     */
-                    force?: boolean;
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Upload"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-            /** @description OK */
-            413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
-    postV2VolumesRefUploadsIdClose: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                ref: string;
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Upload"] & {
-                        completed: string[];
-                    };
-                };
-            };
-            /** @description OK */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["V2Error"];
-                };
-            };
-        };
-    };
     putV1SandboxesIdFilesAtomic: {
         parameters: {
             query: {
@@ -7316,13 +6757,13 @@ export interface operations {
             };
         };
     };
-    putV2VolumesRefUploadsIdEntries: {
+    putV1VolumesIdUploadsUploadIdEntries: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                ref: string;
                 id: string;
+                uploadId: string;
             };
             cookie?: never;
         };
@@ -7358,12 +6799,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["V2Error"];
+                    "application/json": components["schemas"]["VolumeError"];
                 };
             };
         };
     };
-    putV2VolumesRefUploadsIdParts: {
+    putV1VolumesIdUploadsUploadIdParts: {
         parameters: {
             query: {
                 path: string;
@@ -7374,8 +6815,8 @@ export interface operations {
                 "x-pt-sha256"?: string;
             };
             path: {
-                ref: string;
                 id: string;
+                uploadId: string;
             };
             cookie?: never;
         };
