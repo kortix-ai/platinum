@@ -77,10 +77,10 @@ test('every lifecycle write invalidates the exec cache', () => {
 });
 
 test('the delete route — the exact 2026-07-30 path — invalidates', () => {
-  // Its row write is raw SQL (`SET state = 'stopping', deleted_at = now()`),
+  // Its row write is raw SQL (`SET state = CASE … END, deleted_at = now()`),
   // which a grep for db.update(sandboxes) misses entirely. That is how it was
   // overlooked, so it is pinned by name.
-  const i = LINES.findIndex((l) => /SET state = 'stopping', deleted_at = now\(\)/.test(l));
+  const i = LINES.findIndex((l) => /SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now\(\)/.test(l));
   expect(i).toBeGreaterThan(-1);
   const { end } = statementAt(i);
   expect(invalidatedWithin(end)).toBe(true);

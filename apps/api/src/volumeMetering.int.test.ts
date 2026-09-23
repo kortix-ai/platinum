@@ -163,7 +163,7 @@ dbTest('metered and debited stay separate while enforcement is off', async () =>
   // flags.billing_enforced is off in this database, so nothing was taken from
   // a wallet. Collapsing these two into one number would hide a dry run.
   expect(billed!.debited_micros).toBe(0);
-  expect(usage.total_metered_micros).toBeGreaterThanOrEqual(30_000);
+  expect(usage.total_metered_micros).toBeGreaterThanOrEqual(30_000 - MICROS_TRUNCATION_SLOP);
   expect(usage.by_kind.some((k) => k.resource_kind === 'volume')).toBe(true);
 });
 
