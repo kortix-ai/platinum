@@ -304,6 +304,10 @@ type vmEntry struct {
 	// confirms full residency. Persisted as <jailDir>/resumed-ondemand so it
 	// survives host-agent restarts; entryFromDisk repopulates it.
 	resumedOndemand bool
+	// chState is the hypervisor's own vm.info state (Running, Paused, ...) as
+	// read by entryFromDisk. Only recovery reads it, to tell a VM to adopt from
+	// the leftover of a stop whose kill never landed (recovery.IsGhost).
+	chState string
 	// epoch uniquely identifies THIS boot of the sandbox. The vms map is keyed
 	// by sandboxID, which a stop→start / resize reuses for a brand-new VM — so
 	// the boot-watchdog carries the epoch it was spawned with and only acts while
@@ -985,6 +989,7 @@ func main() {
 	hostID = id
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
+	reportCHCapabilities()
 
 	// Self-heal vsock trust: re-publish our :18048 cert to the CP (idempotent).
 	// Closes the window where a failed install-time cert POST would leave us
@@ -1729,6 +1734,10 @@ func heartbeatLoop(ctx context.Context) {
 			if hostCpuModel != "" {
 				body["cpuModel"] = hostCpuModel
 			}
+			// Whether this host's CH skips snapshot holes on prefault (see
+			// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
+			// after the agent restarts, and the fleet view shows which hosts lag.
+			body["chPrefaultHoleAware"] = chHasHoleAwarePrefault()
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
 			// Without this, the CP can't tell if `sandbox.fetch_snap` would
@@ -3181,6 +3190,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// gone. Fall through so tar produces the "Cannot stat" the CP
 			// terminalizes on; that path is still correct.
 		}
+		// After the idempotence check above, which is cheap and must still report a
+		// redelivered archive that already landed: failing it would revert a row
+		// whose local files are gone to 'stopped'.
+		if err := offloadExpiredOnSlot(c); err != nil {
+			errMsg = fmt.Sprintf("archive s3 upload: %v", err)
+			break
+		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
 		out, err := exec.Command("nice", archiveTarArgs(archPath, filepath.Join(dataRoot, "vms"), p.SandboxID, archiveExcludes)...).CombinedOutput()
@@ -3405,6 +3421,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// saturate the NIC and stall every S3 upload past its deadline (2026-07-21).
 		acquireArchiveSlot()
 		defer releaseArchiveSlot()
+		if err := offloadExpiredOnSlot(c); err != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", err)
+			break
+		}
 		// Local staging (reflink rootfs copy + tar + meta) is always transient (S3 is
 		// the store). A failed upload used to strand the multi-GB rootfs copy here,
 		// filling disk — always clean it up on exit.
@@ -4205,6 +4225,19 @@ func handle(ctx context.Context, c hostCommand) {
 			// back wide open. loadAndResume applies it to the new TAP before CH
 			// runs.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The sandbox's own env, replayed by the control plane. A resume is a
+			// COLD BOOT: the guest's environment comes from the kernel cmdline this
+			// agent writes, and pendingEnvVars is in-memory and filled by
+			// sandbox.create. Without this a stopped sandbox comes back with none
+			// of what the caller set. Absent on an older CP, which reads as the
+			// pre-fix behaviour.
+			EnvVars map[string]string `json:"envVars,omitempty"`
+			// The sandbox's shape, so a jail with a kept rootfs and no
+			// stop-meta can still cold-boot (recoverMissingStopMeta). Absent on
+			// an older CP, which keeps the old hard failure.
+			Cpu      int    `json:"cpu,omitempty"`
+			RamMb    int    `json:"ramMb,omitempty"`
+			VsockCid uint32 `json:"vsockCid,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Cell storage on the RESUME path, and it matters most when this host has
@@ -4222,15 +4255,33 @@ func handle(ctx context.Context, c hostCommand) {
 		// already running with the old environment — so a cell that must move
 		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
 		// says so.
+		//
+		// The caller's env FIRST and the managed storage settings ON TOP — the
+		// same order sandbox.create uses, and for the same reason: the runner
+		// reads its configuration from the environment, so a caller-set AWS_* or
+		// CELLD_ENDPOINT must not displace the gateway that scopes it to its
+		// org's prefix. This used to ASSIGN `managed`, which threw the caller's
+		// own env away on every resume.
+		startEnv := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
 			if managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker); err != nil {
 				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
 				break
 			} else {
-				envVarsMu.Lock()
-				pendingEnvVars[p.SandboxID] = managed
-				envVarsMu.Unlock()
+				if startEnv == nil {
+					startEnv = map[string]string{}
+				} else {
+					startEnv = cloneStringMap(startEnv)
+				}
+				for k, v := range managed {
+					startEnv[k] = v
+				}
 			}
+		}
+		if startEnv != nil {
+			envVarsMu.Lock()
+			pendingEnvVars[p.SandboxID] = startEnv
+			envVarsMu.Unlock()
 		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),
@@ -4245,9 +4296,22 @@ func handle(ctx context.Context, c hostCommand) {
 			defer fcancel()
 			return downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
 		}
+		recoveredStopMeta := false
 		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
+			// After the source decision, so an authoritative fetch always wins
+			// over booting whatever disk was left behind.
+			recovered, rerr := recoverMissingStopMeta(p.SandboxID, jailDir, p.Cpu, p.RamMb, p.VsockCid)
+			if rerr != nil {
+				return "", fmt.Errorf("recover missing stop-meta: %w", rerr)
+			}
+			recoveredStopMeta = recovered
 			return loadAndResumeLocked(p.SandboxID, p.Egress)
 		})
+		if err == nil && recoveredStopMeta {
+			if perr := postJuiceFSTransportEvent(p.SandboxID, "kept-disk-cold-booted", ""); perr != nil {
+				log.Printf("[host-agent] sandbox %s: could not report the recovered stop-meta: %v", p.SandboxID, perr)
+			}
+		}
 		// Safety net only: both success branches release the lock themselves as
 		// soon as the guest is restored, and releaseLifecycle is idempotent.
 		defer startLifecycle.releaseLifecycle()
@@ -6731,6 +6795,8 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		return nil, fmt.Errorf("ch-remote info: %w", err)
 	}
 	var info struct {
+		// vm.info's state: Created | Running | Shutdown | Paused | BreakPoint.
+		State  string `json:"state"`
 		Config struct {
 			Net  []struct{ Tap, Mac string } `json:"net"`
 			Cpus struct {
@@ -6771,6 +6837,7 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
+		chState:         info.State,
 		cpu:             info.Config.Cpus.BootVcpus,
 		ramMb:           int(info.Config.Memory.Size / (1024 * 1024)),
 	}, nil
@@ -7310,6 +7377,25 @@ func recoverRunningVMs() {
 	if err != nil {
 		return
 	}
+	// Register every jail a live hypervisor still serves as HELD before probing
+	// anything. From this instant the owned set and isPendingRecovery are right
+	// for every live VM, whatever its probe later says; a probe that answers
+	// moves it into vms[], one that fails leaves it held. Nothing below may
+	// read a slow probe as a reason to kill.
+	preIdx, preOK := scanCHProcs()
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") {
+			continue
+		}
+		apiSock := filepath.Join(dataRoot, "vms", e.Name(), "api.sock")
+		if _, err := os.Stat(apiSock); err != nil {
+			continue
+		}
+		// A failed /proc scan cannot prove death: hold every socketed jail.
+		if pid := preIdx[apiSock]; pid > 0 || !preOK {
+			addPending(e.Name(), newHeldVM(e.Name(), pid))
+		}
+	}
 	// Parallelize the ch-remote probes so a host with N live VMs doesn't
 	// take N×timeout to come up. Each entryFromDisk runs in its own
 	// goroutine with its own 2 s context (set inside the helper). A
@@ -7357,10 +7443,20 @@ func recoverRunningVMs() {
 			held += handleRecoveryFailure(r.name, r.err, sockIdx, procScanOK)
 			continue
 		}
+		// The probe answered, so there is evidence to judge a ghost on.
+		if ghost, _ := killIfGhost(r.name, r.v); ghost {
+			continue
+		}
+		// trackVM before dropPending, so the VM is never in neither set.
 		trackVM(r.name, r.v)
+		dropPending(r.name)
 		// FMEA G8: attach a death-watcher so a recovered CH that later dies
 		// releases its TAP/IP/GPU promptly (it's not our child → PID-poll).
-		if pid := findCHPidForSock(r.v.apiSock); pid > 0 {
+		pid := sockIdx[r.v.apiSock]
+		if pid == 0 && !procScanOK {
+			pid = findCHPidForSock(r.v.apiSock)
+		}
+		if pid > 0 {
 			go watchCHByPid(r.name, pid, r.v.epoch)
 		}
 		recovered++

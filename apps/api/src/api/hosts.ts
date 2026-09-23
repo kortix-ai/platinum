@@ -16,7 +16,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -47,6 +47,7 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
+import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { collectJuicefsRecoveryAbsenceCompletion } from '../juicefsRecoveryAbsenceCollector';
 import { JUICEFS_RECOVERY_ABSENCE_COMMAND_OP } from '../juicefsRecoveryAbsenceEvidence';
@@ -759,6 +760,9 @@ const HeartbeatBody = z.object({
   // reports less than the current version.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
+  // Whether the host's cloud-hypervisor skips snapshot holes on prefault
+  // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
+  chPrefaultHoleAware: z.boolean().optional(),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.
   // Omission from an older agent preserves the last known version; unlike a
@@ -2214,7 +2218,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined || body.juicefsMetrics !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.sharedVolumeGatewayMetrics !== undefined || body.juicefsMetrics !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -2241,6 +2245,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       // Host can re-push a stopped sandbox's memory image on request (snapRepush.ts).
       if (body.snapRepushV !== undefined) md.snapRepushV = body.snapRepushV;
+      if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
       if (body.peering !== undefined) {
         md.peering = body.peering;
         md.peeringAt = new Date().toISOString();
@@ -3192,42 +3197,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const max = parseInt(c.req.query('max') ?? '8');
 
-    // The claim. Unchanged, and still the ONLY thing that hands a command to a host —
-    // long-polling below only decides WHEN to run it, never what it returns.
-    const claim = () => db.execute(sql`
-      WITH picked AS (
-        SELECT hc.id FROM ${hostCommands} hc
-         WHERE hc.host_id = ${id} AND hc.finished_at IS NULL AND (
-           hc.status = 'pending'
-           OR (hc.status = 'in_progress' AND hc.acked_at IS NULL
-               AND hc.picked_at < now() - interval '3 seconds')
-         )
-         -- A delete is a terminal fence for one sandbox, not just another
-         -- host-wide queue item.  It must wait for earlier work on that
-         -- sandbox; conversely, work queued after it must wait for the delete.
-         -- Without this, a poll could hand a live backup and sandbox.delete to
-         -- two goroutines at once.  The host guard then has to refuse the
-         -- delete (correctly), but immediate retries only race the same backup.
-         AND (hc.sandbox_id IS NULL OR NOT EXISTS (
-           SELECT 1 FROM ${hostCommands} barrier
-            WHERE barrier.host_id = hc.host_id
-              AND barrier.sandbox_id = hc.sandbox_id
-              AND barrier.finished_at IS NULL
-              AND (barrier.created_at, barrier.id) < (hc.created_at, hc.id)
-              AND (
-                hc.op = 'sandbox.delete'
-                OR barrier.op = 'sandbox.delete'
-              )
-         ))
-         ORDER BY hc.created_at ASC
-         LIMIT ${max}
-         FOR UPDATE SKIP LOCKED
-      )
-      UPDATE ${hostCommands}
-         SET status = 'in_progress', picked_at = now()
-       WHERE id IN (SELECT id FROM picked)
-       RETURNING *
-    `);
+    // The claim is the ONLY thing that hands a command to a host — long-polling
+    // below only decides WHEN to run it, never what it returns.
+    const claim = () => claimHostCommands(id, max);
 
     const rows = await claim();
     if ((rows as any[]).length) return c.json(rows);
@@ -4482,7 +4454,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // (cold-boots failing across MANY distinct templates → drain) from a
       // single bad image (failures all on one template → don't drain).
       const [fs] = origCmd?.sandboxId
-        ? await db.select({ templateId: sandboxes.templateId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
+        ? await db.select({ templateId: sandboxes.templateId, deletedAt: sandboxes.deletedAt })
+          .from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
         : [undefined as any];
       // A guest-address conflict is a PLACEMENT problem, not a defect: this host
       // cannot serve this box, another one can, and the S3 stop-snap restores
@@ -4499,6 +4472,36 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Stack as a production Error from EITHER row.
       const tenantFault = isBuildOp(origCmd?.op)
         && isTenantBuildFault(body.sandboxStateUpdate.errorMessage, (body.result as any)?.buildLogs);
+      // AND THE SAME RULE THE cmd_failed ARM ABOVE ALREADY APPLIES. That arm asks
+      // isBenignCommandFailure and files 'warn'; this one never asked, so ONE
+      // command failure produced a benign cmd_failed AND a paging failed_start —
+      // the two gates in this handler disagreeing about the same request.
+      // Measured on prod 2026-09-22: a start that lost the race to its own
+      // delete filed cmd_failed_benign/warn here and failed_start/error there.
+      //
+      // Severity, not kind: the row still says failed_start, because the boot
+      // really did not happen and the timeline should say so. What changes is
+      // who is woken — and, just as load-bearing, the host-drain count in
+      // reconciler.ts reads `kind='failed_start' AND severity='error'`, so an
+      // error row for a sandbox somebody deliberately deleted votes to cordon a
+      // healthy host. That is the same reasoning start_replace_needed already
+      // uses one line up.
+      //
+      // A resume that fails on a vanished jail path has TWO causes wearing one
+      // message (see isVanishedJailResume, buildRetry.ts):
+      //   - the sandbox was DELETED out from under a queued start — nobody
+      //     wanted that boot, nothing is lost;
+      //   - the stop never wrote stop-meta.json because push_snap was timing
+      //     out. The sandbox is alive, left 'failed-start', and its owner can
+      //     no longer resume it.
+      // Prod 2026-09-23: twelve of these in twelve hours and NOT ONE was
+      // deleted. Judging on the message alone would have silenced every one, so
+      // the deleted_at check IS the point of this line — do not drop it to
+      // "simplify" the condition.
+      const benignStart =
+        isBenignCommandFailure(origCmd?.op, body.sandboxStateUpdate.errorMessage)
+        || (isVanishedJailResume(origCmd?.op, body.sandboxStateUpdate.errorMessage)
+            && fs?.deletedAt != null);
       // internal_ip STAYS. Clearing it here erased the one field the re-placement
       // needs: /resume decides whether to migrate off this host with
       // `!!sbx.internalIp && ...` (ipHeldByLiveNeighbour, api/sandboxes.ts), so a
@@ -4520,7 +4523,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId,
         sandboxId: body.sandboxStateUpdate.sandboxId,
         kind: ipConflict ? 'start_replace_needed' : 'failed_start',
-        severity: (ipConflict || tenantFault) ? 'warn' : 'error',
+        severity: (ipConflict || tenantFault || benignStart) ? 'warn' : 'error',
         message: body.sandboxStateUpdate.errorMessage ?? 'sandbox failed to start (no detail)',
         context: { op: origCmd?.op, commandId: origCmd?.id, templateId: fs?.templateId ?? null, errorMessage: body.sandboxStateUpdate.errorMessage },
       });
@@ -5050,7 +5053,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // snapshot-state-quarantined rides the same map for the same reason: the
     // host changed the sandbox's snapshot state underneath the tenant, and this
     // route is already allowed.
-    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned' | 'snapshot_state_quarantined'; severity: 'warn' | 'error'; message: string }> = {
+    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned' | 'snapshot_state_quarantined' | 'wedged_stop_memory_image_discarded' | 'stop_meta_recovered'; severity: 'warn' | 'error'; message: string }> = {
       'juicefs-device-unplug-unproven': {
         kind: 'juicefs_memory_image_discarded', severity: 'warn',
         message: 'guest RAM discarded on stop — the sandbox\'s JuiceFS virtio-fs device could not be proven removed from the guest before the snapshot, and a memory image that still carries one restores a mount that never answers. The disk is intact and the next start cold-boots; process state is lost',
@@ -5062,6 +5065,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       'juicefs-transport-poisoned': {
         kind: 'juicefs_transport_poisoned', severity: 'error',
         message: 'the restored guest held a dead virtio-fs binding for its JuiceFS volume and could not be made to re-probe it. The memory image has been DISCARDED so the next start cold-boots with the disk intact; the attachment is failed in place until then',
+      },
+      'vmm-wedged-on-stop': {
+        kind: 'wedged_stop_memory_image_discarded', severity: 'warn',
+        message: 'guest RAM discarded on stop — the hypervisor stopped answering mid-snapshot and was force-torn down. The disk is intact and the next start cold-boots; process state is lost',
+      },
+      'kept-disk-cold-booted': {
+        kind: 'stop_meta_recovered', severity: 'warn',
+        message: 'started by cold-booting the kept disk — an earlier stop left no stop snapshot (its hypervisor wedged before the disk-only fix). The disk is intact; process state from before that stop is lost',
       },
       'snapshot-state-quarantined': {
         kind: 'snapshot_state_quarantined', severity: 'error',

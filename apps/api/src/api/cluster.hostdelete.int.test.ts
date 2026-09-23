@@ -99,10 +99,19 @@ afterAll(async () => {
       await pg`DELETE FROM sandboxes WHERE host_id = ${id}`;
       await pg`DELETE FROM hosts     WHERE id      = ${id}`;
     }
+    // BEFORE the templates go. A host delete that SUCCEEDS nulls
+    // sandboxes.host_id (the FK is onDelete: 'set null'), so the by-host sweep
+    // above cannot see those rows and the template delete then trips
+    // sandboxes_template_id_templates_id_fk. Same reasoning the volume sweep
+    // below already carries, one table earlier.
+    for (const id of made.orgs) await pg`DELETE FROM sandboxes WHERE org_id = ${id}`;
     for (const id of made.tpls) await pg`DELETE FROM templates WHERE id = ${id}`;
     for (const id of made.orgs) {
       // By org, not by host: hosts.id ON DELETE SET NULL means a volume whose
-      // host was removed mid-test no longer names it.
+      // host was removed mid-test no longer names it. The same is now true of
+      // SANDBOXES — a host delete that succeeds nulls sandboxes.host_id, so the
+      // by-host sweep above misses the row and the template delete then trips
+      // sandboxes_template_id_templates_id_fk.
       await pg`DELETE FROM volumes  WHERE org_id = ${id}`;
       await pg`DELETE FROM api_keys WHERE org_id = ${id}`;
       await cleanupOrg(pg, id);
@@ -204,6 +213,53 @@ describe('DELETE /v1/cluster/hosts/:id', () => {
 
     expect((await del(hostId, orgId)).status).toBe(200);
     expect(await revokedAt(key.id)).not.toBeNull();
+  });
+
+  dbTest('an archived sandbox does not block — and it is STILL RESTORABLE afterwards', async () => {
+    const orgId = await org();
+    const hostId = await host();
+    const tplId = await makeTemplate(pg, {});
+    made.tpls.push(tplId);
+    const sbxId = await makeSandbox(pg, { orgId, templateId: tplId, hostId }, { state: 'archived' });
+    await pg`UPDATE sandboxes SET archive_s3_key = ${'archives/' + sbxId + '.tar.zst'},
+                                  archive_s3_bucket = 'pt-archives'
+              WHERE id = ${sbxId}`;
+    const key = await mintKey(orgId, { hostId, scopes: ['host:*'] });
+
+    expect((await del(hostId, orgId)).status).toBe(200);
+    expect(await hostRows(hostId)).toBe(0);
+    expect(await revokedAt(key.id)).not.toBeNull();
+
+    // THE PROPERTY THAT MATTERS TO A USER. Retiring the box must not cost them
+    // the archive. The row survives, still archived, still pointing at its
+    // object-storage copy — and host_id is NULL because the FK is
+    // `onDelete: 'set null'`, which is exactly what unarchive overwrites when
+    // it re-places the sandbox through the scheduler.
+    const [row] = await pg`SELECT state, host_id, archive_s3_key, archive_s3_bucket, deleted_at
+                             FROM sandboxes WHERE id = ${sbxId}`;
+    expect(row).toBeTruthy();
+    expect(row.state).toBe('archived');
+    expect(row.deleted_at).toBeNull();
+    expect(row.host_id).toBeNull();
+    expect(row.archive_s3_key).toBe('archives/' + sbxId + '.tar.zst');
+    expect(row.archive_s3_bucket).toBe('pt-archives');
+  });
+
+  dbTest('a stopped sandbox still 409s — its local stop-snap may be the only copy', async () => {
+    const orgId = await org();
+    const hostId = await host();
+    const tplId = await makeTemplate(pg, {});
+    made.tpls.push(tplId);
+    await makeSandbox(pg, { orgId, templateId: tplId, hostId }, { state: 'stopped' });
+    const key = await mintKey(orgId, { hostId, scopes: ['host:*'] });
+
+    // Deliberately NOT excluded alongside archived. A stopped box can be
+    // re-placed from S3, but only with complete snap_refs; without them the
+    // jaildir on this host is the only copy and the resume is a failed-start.
+    const res = await del(hostId, orgId);
+    expect(res.status).toBe(409);
+    expect(await hostRows(hostId)).toBe(1);
+    expect(await revokedAt(key.id)).toBeNull();
   });
 
   dbTest('revokes a legacy name-bound key, leaves a lookalike org key alone', async () => {

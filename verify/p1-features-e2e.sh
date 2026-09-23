@@ -11,6 +11,14 @@ EDGE=${EDGE:-http://127.0.0.1:80}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
 
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
+
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
 nok() { echo "  ✗ $*"; FAIL=$((FAIL+1)); }
@@ -43,7 +51,7 @@ echo "$OUT" | sed -n '3p' | python3 -c 'import json,sys;d=json.load(sys.stdin);a
 
 H1 "4. auto-resume on inbound HTTP (edge-proxy wakes a paused sandbox)"
 # Boot, expose a port serving HTTP, pause, then hit the exposed URL.
-SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"language":"bash"}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"'"$TPL"'","ram_mb":256,"language":"bash"}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 sleep 3
 # Bring up a tiny HTTP server inside the sandbox on :8080 (BusyBox httpd works on Alpine; fall back to python3 if not present).
 # Start a tiny HTTP server inside the sandbox. python3 -m http.server is universally

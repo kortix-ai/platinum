@@ -14,6 +14,14 @@
 API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_TOKEN:?set PT_TOKEN to a non-admin bearer (or admin — either works)}"
 H="Authorization: Bearer $TOK"
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 RUN="$(date +%s)$$"
 
 set -uo pipefail
@@ -30,7 +38,7 @@ trap cleanup EXIT
 # ──────────────────────────────────────────────────────────────────────
 hr "0. spawn a fresh persistent sandbox for the test"
 spawn_resp=$(curl -fsSL -X POST -H "$H" -H 'Content-Type: application/json' \
-  -d '{"template":"pt-base","type":"persistent","cpu":1,"ram_mb":256,"disk_gb":2}' \
+  -d '{"template":"'"$TPL"'","type":"persistent","cpu":1,"ram_mb":256,"disk_gb":2}' \
   "$API/v1/sandboxes")
 SBX=$(printf '%s' "$spawn_resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 [ -n "$SBX" ] || { echo "spawn failed: $spawn_resp"; exit 1; }

@@ -39,32 +39,71 @@ export async function shipAuditOutbox(limit = BATCH): Promise<ShipResult> {
   }) as Array<{ id: string; payload: any }>;
   if (!rows.length) return { shipped: 0, failed: 0 };
 
-  const values = rows.map((r) => {
-    const p = { ...(r.payload ?? {}) } as any;
-    // JSON carries the timestamp as a string; the column wants a Date.
-    if (typeof p.createdAt === 'string') p.createdAt = new Date(p.createdAt);
-    p.id = r.id;
-    return p;
-  });
+  const values = rows.map((r) => toRow(r.id, r.payload));
 
   try {
     await dbGlobal.insert(auditEvents).values(values).onConflictDoNothing();
   } catch (e: any) {
-    // Record the attempt so a poison batch is visible rather than silent, and
-    // leave the rows in place for the next pass.
-    await db.execute(sql`
-      UPDATE ${auditOutbox}
-         SET attempts = attempts + 1, last_error = ${String(e?.message ?? e).slice(0, 500)}
-       WHERE id IN (${sql.join(rows.map((r) => sql`${r.id}`), sql`, `)})
-    `).catch(() => {});
-    console.warn(`[audit-ship] ${rows.length} row(s) held in the outbox: ${e?.message ?? e}`);
-    return { shipped: 0, failed: rows.length };
+    // ONE UNSHIPPABLE ROW MUST NOT HOLD THE REST. The batch is all-or-nothing,
+    // so a single row the global side refuses — an audit for an organisation
+    // that does not exist there — used to hold everything behind it and retry
+    // the whole batch forever. Measured on us-east: 3 bad rows held 93 good ones
+    // for an hour at 1,889 attempts each, and audit is the one record that must
+    // not silently stop.
+    //
+    // So fall back to one INSERT per row. The rows that can ship, ship; the ones
+    // that cannot are left in place with their attempt count and error, visible
+    // and isolated, and the queue keeps draining past them.
+    return await shipIndividually(rows);
   }
 
   await db.execute(sql`
     DELETE FROM ${auditOutbox} WHERE id IN (${sql.join(rows.map((r) => sql`${r.id}`), sql`, `)})
   `).catch((e: any) => console.warn(`[audit-ship] shipped ${rows.length} but could not clear them: ${e?.message ?? e}`));
   return { shipped: rows.length, failed: 0 };
+}
+
+/** The global row for an outbox entry.
+ *
+ *  EMPTY IS NOT AN ID. audit_events.org_id is nullable and carries a foreign key
+ *  to bauth_organization, and production holds 266k rows with a null org — an
+ *  auth.sign_in_failed has no organisation, because the caller never
+ *  authenticated. The payload serialises that absence as "", which is not null
+ *  and is not an organisation either, so the insert is refused forever. The same
+ *  applies to the actor and api-key columns. Coerce empty to null.
+ */
+export function toRow(id: string, payload: any): any {
+  const p = { ...(payload ?? {}) } as any;
+  // JSON carries the timestamp as a string; the column wants a Date.
+  if (typeof p.createdAt === 'string') p.createdAt = new Date(p.createdAt);
+  for (const k of ['orgId', 'apiKeyId', 'actorUserId', 'resourceId', 'source']) {
+    if (p[k] === '') p[k] = null;
+  }
+  p.id = id;
+  return p;
+}
+
+async function shipIndividually(rows: Array<{ id: string; payload: any }>): Promise<{ shipped: number; failed: number }> {
+  let shipped = 0;
+  const stuck: Array<{ id: string; err: string }> = [];
+  for (const r of rows) {
+    try {
+      await dbGlobal.insert(auditEvents).values(toRow(r.id, r.payload)).onConflictDoNothing();
+      await db.execute(sql`DELETE FROM ${auditOutbox} WHERE id = ${r.id}`).catch(() => {});
+      shipped++;
+    } catch (e: any) {
+      stuck.push({ id: r.id, err: String(e?.message ?? e).slice(0, 500) });
+    }
+  }
+  for (const s of stuck) {
+    await db.execute(sql`
+      UPDATE ${auditOutbox} SET attempts = attempts + 1, last_error = ${s.err} WHERE id = ${s.id}
+    `).catch(() => {});
+  }
+  if (stuck.length) {
+    console.warn(`[audit-ship] shipped ${shipped}, ${stuck.length} row(s) the global side refuses: ${stuck[0].err}`);
+  }
+  return { shipped, failed: stuck.length };
 }
 
 async function tick() {

@@ -412,6 +412,36 @@ var chHasPrefaultLog = sync.OnceValue(func() bool {
 	return has
 })
 
+// chHasHoleAwarePrefault reports whether the installed cloud-hypervisor skips
+// snapshot holes during the background prefault (infra/ch/patches/0004, #654).
+// Same byte-scan as chHasPrefaultLog, on a string only that patch carries.
+//
+// CH is built once at host install and deploy-hosts never replaces it, so a
+// host installed before a CH patch keeps running without it. Without 0004 the
+// prefault copies every page of guest RAM, holes included, so each resumed VM
+// ends fully resident: prod node-4 (installed 2026-08-03) held 283 GiB for 48
+// VMs against node-5's 41 GiB for 26. Under that pressure the prefault misses
+// its budget and the snapshot-safety gate discards guest RAM on stop
+// (2026-09-23, five sandboxes). Nothing reported the missing patch.
+var chHasHoleAwarePrefault = sync.OnceValue(func() bool {
+	data, err := os.ReadFile(chBinary)
+	return err == nil && strings.Contains(string(data), "no SEEK_HOLE")
+})
+
+// reportCHCapabilities logs the installed hypervisor's prefault capabilities
+// once per agent start and alerts when the hole-aware prefault is missing, so a
+// host left on an old CH is flagged on its first boot, not after a user loses
+// RAM. An unpatched CH (no prefault marker at all) has its own alert in
+// reportPrefaultRAMLoss.
+func reportCHCapabilities() {
+	prefault, holeAware := chHasPrefaultLog(), chHasHoleAwarePrefault()
+	log.Printf("[host-agent] CH capability probe: hole-aware-prefault=%v (%s)", holeAware, chBinary)
+	if prefault && !holeAware {
+		captureErr(fmt.Errorf("cloud-hypervisor at %s lacks the hole-aware prefault (infra/ch/patches/0004): every resumed VM on this host becomes fully resident, and under memory pressure stops discard guest RAM — reinstall the patched CH", chBinary),
+			"ch-capability", map[string]string{"host": hostID, "ch": chBinary, "cause": "no-hole-aware-prefault"})
+	}
+}
+
 // prefaultWaitBudget is how long the snapshot-safety gate waits for CH's UFFD
 // background prefault to confirm before giving up and degrading to a disk-only
 // stop (which throws the guest's RAM away — see the gate in pauseAndSave).
@@ -689,6 +719,58 @@ type stopSnapMeta struct {
 // sandbox 'stopping' ~11h; see pauseAndSave). The context kill guarantees the
 // handler always returns; a DeadlineExceeded is surfaced as a distinct
 // "(VMM wedged)" error so callers can fail fast instead of falling through.
+// The VMM thread answers no API request until --restore finishes, and on a
+// loaded host that restore can run many times its usual ~200 ms (prod node-4,
+// 2026-09-23: load 70, still creating vCPUs at 9.7 s). A fixed deadline killed
+// such VMs mid-restore, after their memory image was already consumed, so the
+// retry cold-booted and lost the guest's RAM. CH logs every restore step at
+// -v, so ch.log growth separates a slow restore from a stuck one.
+const (
+	chAPIReadyStallWindow = 10 * time.Second // no ch.log growth for this long = stuck
+	chAPIReadyMax         = 60 * time.Second // hard cap even while CH keeps logging
+)
+
+// chAPIReadyGiveUp says why the wait should stop, or "" to keep waiting.
+func chAPIReadyGiveUp(elapsed, sinceProgress time.Duration) string {
+	if elapsed >= chAPIReadyMax {
+		return fmt.Sprintf("no API after %s", elapsed.Round(time.Millisecond))
+	}
+	if sinceProgress >= chAPIReadyStallWindow {
+		return fmt.Sprintf("no restore progress in ch.log for %s, %s elapsed", sinceProgress.Round(time.Millisecond), elapsed.Round(time.Millisecond))
+	}
+	return ""
+}
+
+func waitCHAPIReady(sandboxID, apiSock, chLogPath string, chPid int) error {
+	logSize := func() int64 {
+		if info, err := os.Stat(chLogPath); err == nil {
+			return info.Size()
+		}
+		return -1
+	}
+	start := time.Now()
+	lastProgress, lastSize := start, logSize()
+	for {
+		if _, err := chRemoteCtx(apiSock, 3*time.Second, "ping"); err == nil {
+			if elapsed := time.Since(start); elapsed > chAPIReadyStallWindow {
+				log.Printf("[host-agent] resume %s: hypervisor API answered after a slow restore (%s)", sandboxID, elapsed.Round(time.Millisecond))
+			}
+			return nil
+		}
+		now := time.Now()
+		if size := logSize(); size != lastSize {
+			lastSize, lastProgress = size, now
+		}
+		if syscall.Kill(chPid, 0) == syscall.ESRCH {
+			return fmt.Errorf("ch api.sock never reached pingable state (cloud-hypervisor exited after %s)", now.Sub(start).Round(time.Millisecond))
+		}
+		if why := chAPIReadyGiveUp(now.Sub(start), now.Sub(lastProgress)); why != "" {
+			return fmt.Errorf("ch api.sock never reached pingable state (%s)", why)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -731,22 +813,8 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 			}
 		}
 	}
-	if err := os.RemoveAll(snapDir); err != nil {
+	if err := writeDiskOnlyStopMeta(sandboxID, v, snapDir, cpu, ramMb, token); err != nil {
 		return err
-	}
-	if err := os.MkdirAll(snapDir, 0755); err != nil {
-		return err
-	}
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, Cid: v.vsockCid, DiskOnly: true}
-	mb, _ := json.Marshal(meta)
-	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
-		return err
-	}
-	if err := writeLocalStopCapture(snapDir, token); err != nil {
-		// Disk-only has no remote RAM generation to confuse this with, and the CP
-		// clears any prior refs below. Keep completing the coherent cold-stop
-		// instead of returning with a still-running guest and a replaced snap dir.
-		log.Printf("[host-agent] sandbox %s: disk-only stop capture marker unavailable (continuing safe local stop): %v", sandboxID, err)
 	}
 	stopVMKeepDisk(sandboxID)
 	_ = os.Remove(ondemandMarkerPath(v.jailDir)) // VM is down; provenance resets
@@ -768,6 +836,123 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 	}
 	log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (%s)", sandboxID, reason)
 	return nil
+}
+
+// writeDiskOnlyStopMeta replaces snapDir with a disk-only stop-meta.json: no
+// memory image, so the next start cold-boots the kept rootfs.
+func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ramMb int, token string) error {
+	if err := os.RemoveAll(snapDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return err
+	}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, Cid: v.vsockCid, DiskOnly: true}
+	mb, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+		return err
+	}
+	if err := writeLocalStopCapture(snapDir, token); err != nil {
+		// Disk-only has no remote RAM generation to confuse this with, and the
+		// caller clears any prior refs. Keep completing the coherent cold-stop
+		// instead of returning with a still-running guest and a replaced snap dir.
+		log.Printf("[host-agent] sandbox %s: disk-only stop capture marker unavailable (continuing safe local stop): %v", sandboxID, err)
+	}
+	return nil
+}
+
+// stopWedgedDiskOnly force-tears-down a VM whose VMM stopped answering mid-stop
+// and leaves it resumable as a disk-only stop.
+//
+// The guest's RAM is lost, but the rootfs is kept and is exactly as current as
+// the moment CH died: a cold boot of it is the same outcome as any other
+// disk-only stop. Leaving NO stop-meta instead (prod 2026-09-23, node-4) made
+// every later start fail on "read stop-meta: no such file or directory", and
+// the only way back was a backup restore that discards everything since.
+//
+// The meta is written BEFORE the teardown so settleStoppedIP holds the guest
+// IP exactly as it does for stopDiskOnly. A wedged CH may still be writing its
+// snapshot into the fresh dir until it is killed, so anything it left there is
+// swept afterwards.
+func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) {
+	snapDir := filepath.Join(v.jailDir, "stop-snap")
+	metaErr := errors.New("vm entry has no cpu/ram to cold-boot with")
+	if v.cpu > 0 && v.ramMb > 0 {
+		metaErr = writeDiskOnlyStopMeta(sandboxID, v, snapDir, v.cpu, v.ramMb, token)
+	}
+	stopVMKeepDisk(sandboxID)
+	if metaErr != nil {
+		_ = os.RemoveAll(snapDir)
+		log.Printf("[host-agent] sandbox %s: %s; torn down with NO stop snapshot (disk-only meta: %v)", sandboxID, reason, metaErr)
+		if perr := postStoppedWithoutSnapshot(sandboxID, reason+", so it was torn down without a snapshot"); perr != nil {
+			log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
+		}
+		return
+	}
+	keep := map[string]bool{"stop-meta.json": true, filepath.Base(snapshotIncarnationPath(snapDir)): true}
+	if ents, err := os.ReadDir(snapDir); err == nil {
+		for _, e := range ents {
+			if !keep[e.Name()] {
+				_ = os.RemoveAll(filepath.Join(snapDir, e.Name()))
+			}
+		}
+	}
+	_ = os.Remove(ondemandMarkerPath(v.jailDir))
+	// Same as stopDiskOnly: refs from an earlier stop now name stale RAM.
+	if err := postSnapRefsCleared(sandboxID); err != nil {
+		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed (CP freshness guard still protects cross-host resume): %v", sandboxID, err)
+	}
+	if err := postJuiceFSTransportEvent(sandboxID, "vmm-wedged-on-stop", reason); err != nil {
+		log.Printf("[host-agent] sandbox %s: could not report the discarded memory image: %v", sandboxID, err)
+	}
+	log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (%s; force-torn down, disk kept)", sandboxID, reason)
+}
+
+// recoverMissingStopMeta turns a jail that holds a kept rootfs but no
+// stop-meta.json into a disk-only stop, so the start that found it cold-boots
+// the disk instead of failing on "read stop-meta: no such file or directory".
+//
+// That jail is what a wedged-VMM stop left before stopWedgedDiskOnly existed:
+// the VM force-torn down, the disk kept, no meta. The disk is as current as the
+// moment CH died, so a cold boot of it is the same outcome that path now
+// produces at stop time. Without this, every sandbox stopped that way by an
+// older agent stays unstartable after the fix ships, and its only way back is
+// a backup restore that discards everything since.
+//
+// cpu and ramMb come from the control plane's start payload; the VM entry that
+// held them is gone. Returns false, touching nothing, when the meta exists,
+// when there is no disk to boot, or when the shape is unknown (an older CP):
+// the caller then fails exactly as before. Requires the snapshot lifecycle lock.
+func recoverMissingStopMeta(sandboxID, jailDir string, cpu, ramMb int, cid uint32) (bool, error) {
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	if _, err := os.Stat(filepath.Join(snapDir, "stop-meta.json")); !os.IsNotExist(err) {
+		return false, nil
+	}
+	if cpu <= 0 || ramMb <= 0 {
+		return false, nil
+	}
+	rootfs := filepath.Join(jailDir, "rootfs.ext4")
+	if _, err := os.Stat(rootfs); err != nil {
+		if _, serr := os.Stat(filepath.Join(jailDir, "rootfs-resume-src.ext4")); serr != nil {
+			return false, nil
+		}
+	}
+	// Anything else in stop-snap/ is a memory snapshot the wedged CH was still
+	// writing when it was killed: stale RAM that must never be restored.
+	if err := os.RemoveAll(snapDir); err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return false, err
+	}
+	meta := stopSnapMeta{Rootfs: rootfs, Cpu: cpu, RamMb: ramMb, Cid: cid, DiskOnly: true}
+	mb, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+		return false, err
+	}
+	_ = os.Remove(ondemandMarkerPath(jailDir))
+	log.Printf("[host-agent] sandbox %s: no stop-meta but the rootfs was kept; recovered as a disk-only stop (cold boot, cpu=%d ram=%dMB)", sandboxID, cpu, ramMb)
+	return true, nil
 }
 
 // guestWedged reports whether a guest is too wedged to memory-snapshot safely:
@@ -827,6 +1012,43 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
+	// A VM the recovery path is deliberately HOLDING (live CH found, probe not
+	// yet answering) must not be judged by the short 3-attempt loop below. The
+	// pending registry exists precisely because a transient probe failure is
+	// not proof of death. Force-killing here on ~2s of failures would undo
+	// that, and the loss is worse than memory state: with no stop-meta written,
+	// the next sandbox.start hard-fails on "read stop-meta".
+	//
+	// But refusing outright failed the stop (sandbox.stop runs once), so give
+	// the VMM one probe with a generous budget and adopt it inline. Only a VMM
+	// that still does not answer gets the refusal.
+	if !ok && isPendingRecovery(sandboxID) {
+		pv, perr := entryFromDiskT(sandboxID, 10*time.Second)
+		if perr != nil {
+			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it and the VMM did not answer (%v); "+
+				"refusing the wedged verdict and letting adoption finish", sandboxID, perr)
+			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+		}
+		if ghost, kerr := killIfGhost(sandboxID, pv); ghost {
+			if kerr != nil {
+				return kerr
+			}
+			return fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
+		}
+		if adoptPending(sandboxID, pv) {
+			if pid := findCHPidForSock(pv.apiSock); pid > 0 {
+				go watchCHByPid(sandboxID, pid, pv.epoch)
+			}
+			log.Printf("[host-agent] sandbox %s: stop arrived while recovery was holding it; VMM answered (state=%s) → adopted inline", sandboxID, pv.chState)
+		}
+		// Adopted here or, concurrently, by the retry loop.
+		vmsMu.Lock()
+		v, ok = vms[sandboxID]
+		vmsMu.Unlock()
+		if !ok {
+			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+		}
+	}
 	if !ok {
 		// vms map lost the entry across a host-agent restart and recoverRunningVMs
 		// missed it. Try to recover-on-demand from disk: if the sandbox dir + a live
@@ -839,19 +1061,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// VM was fine 8 min later — Running, ch-remote working). A one-shot probe is
 		// too brittle to base an unstoppable-box decision on. Retry a few times with
 		// short backoff first — this alone fixes the transient-under-load case.
-		// A VM the recovery path is deliberately HOLDING (live CH found, probe not
-		// yet answering) must not be judged by this short 3-attempt loop. The
-		// pending registry exists precisely because a transient probe failure is
-		// not proof of death, and the background loop re-probes it with a longer
-		// timeout for ~10 minutes. Force-killing here on ~2s of failures would
-		// undo that, and the loss is worse than memory state: with no stop-meta
-		// written, the next sandbox.start hard-fails on "read stop-meta".
-		if isPendingRecovery(sandboxID) {
-			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it; "+
-				"refusing the wedged verdict and letting adoption finish", sandboxID)
-			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
-		}
-
 		var recovered *vmEntry
 		var err error
 		for attempt := 1; attempt <= 3; attempt++ {
@@ -898,6 +1107,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			log.Printf("[host-agent] sandbox %s: CH wedged (api.sock present, ch-remote failing after retries: %v); force-terminating (disk kept, no resumable snapshot)", sandboxID, err)
 			if killErr := forceKillWedgedCHFromDisk(sandboxID); killErr != nil {
 				return killErr
+			}
+			if stampErr := stampForceTerminatedStop(filepath.Join(dataRoot, "vms", sandboxID), token); stampErr != nil {
+				log.Printf("[host-agent] sandbox %s: force-terminated stop could not restamp its local capture: %v", sandboxID, stampErr)
 			}
 			return nil
 		}
@@ -1215,20 +1427,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and
 		// the VM is unusable. Force it down (bounded SIGTERM→SIGKILL via
 		// killCHAndWait) so the host frees the slot and the row converges to
-		// 'stopped' instead of stranding 'stopping'. Disk is preserved (keepDisk)
-		// so the sandbox isn't destroyed — the missing stop-snap just means a
-		// later /start fails cleanly rather than the VM leaking forever.
+		// 'stopped' instead of stranding 'stopping'. The disk is kept and the
+		// stop becomes disk-only, so the next /start cold-boots it.
 		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
 		restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
 		sharedVolumeSnapshotMu.Unlock()
 		snapshotVolumeFenceHeld = false
-		stopVMKeepDisk(sandboxID)
-		// Say so. The VM is down and the disk is intact, but there is no
-		// snapshot, so this sandbox CANNOT resume — and until now nothing told
-		// the CP that. See postStoppedWithoutSnapshot.
-		if perr := postStoppedWithoutSnapshot(sandboxID, "the VM could not be paused (VMM wedged), so no snapshot could be taken"); perr != nil {
-			log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
-		}
+		stopWedgedDiskOnly(sandboxID, v, "the VM could not be paused (VMM wedged)", token)
 		return nil
 	}
 	if out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir); err != nil {
@@ -1240,10 +1445,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			restoreQuiescedVolumes = false // CH is being torn down; start recovery owns metadata replay
 			sharedVolumeSnapshotMu.Unlock()
 			snapshotVolumeFenceHeld = false
-			stopVMKeepDisk(sandboxID)
-			if perr := postStoppedWithoutSnapshot(sandboxID, "the snapshot failed and the VM could not be resumed, so it was torn down without one"); perr != nil {
-				log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
-			}
+			stopWedgedDiskOnly(sandboxID, v, "the snapshot failed and the VM could not be resumed (VMM wedged)", token)
 			return nil
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)
@@ -1523,6 +1725,30 @@ func clearStaleSnapRefs(sandboxID, why string, captureToken ...string) {
 // memory image), so a later /start fails cleanly rather than resuming garbage.
 // Idempotent + fail-safe: every step is best-effort; a missing pid / already-dead
 // CH / absent tap all no-op.
+// stampForceTerminatedStop makes the jail's local stop capture describe the
+// stop that just force-terminated a wedged hypervisor. That stop completes as
+// 'stopped' with its own command id as the row's capture token, but it wrote
+// no snapshot, so the stop-snap left on disk still carries the marker of an
+// earlier capture. The next start cold-boots the kept rootfs and would report
+// that earlier token as what it resumed.
+//
+// The old marker goes first, so a failure below leaves no identity claim
+// rather than a wrong one. Any memory image is downgraded to disk-only: the
+// guest ran past it, so it no longer matches the disk.
+func stampForceTerminatedStop(jailDir, captureToken string) error {
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	if err := os.Remove(snapshotIncarnationPath(snapDir)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(snapDir, "stop-meta.json")); os.IsNotExist(err) {
+		return nil
+	}
+	if _, err := consumeStopSnapMemoryImage(snapDir); err != nil {
+		return err
+	}
+	return writeLocalStopCapture(snapDir, captureToken)
+}
+
 func forceKillWedgedCHFromDisk(sandboxID string) error {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
@@ -2027,20 +2253,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
 	// ready to handle requests. A simple file-existence poll lets ch-remote
 	// connect into a half-initialized server and the client returns
-	// HttpApiClient(MissingProtocol). Poll with ping until 2xx, capped at 10 s.
+	// HttpApiClient(MissingProtocol). Poll with ping until 2xx.
 	timing.begin("hypervisor_api_ready")
-	{
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			if _, perr := chRemoteCtx(apiSock, 3*time.Second, "ping"); perr == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				stopVMKeepDisk(sandboxID)
-				return "", fmt.Errorf("ch api.sock never reached pingable state")
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+	if err := waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
+		stopVMKeepDisk(sandboxID)
+		return "", err
 	}
 	step("api-pingable")
 	timing.begin("hypervisor_resume")

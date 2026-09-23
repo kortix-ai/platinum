@@ -24,6 +24,14 @@ set -euo pipefail
 # Config / auth
 # ─────────────────────────────────────────────────────────────────────────
 API="${PT_API_URL:-https://api.platinum.dev}"
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 CRED_FILE="$HOME/.config/platinum/credentials"
 if [ ! -f "$CRED_FILE" ]; then
   echo "FATAL: credentials file not found at $CRED_FILE" >&2
@@ -431,7 +439,7 @@ fi
 # ═══════════════════════════════════════════════════════════════════════
 
 step "sandbox create from template=pt-base (expected gap: pt-base absent in this org)"
-PTBASE_RESP=$(req POST "/v1/sandboxes" '{"template":"pt-base","cpu":1,"ram_mb":512,"disk_gb":2,"type":"ephemeral","metadata":{"name":"'"$RUN"'-ptbase-probe"}}')
+PTBASE_RESP=$(req POST "/v1/sandboxes" '{"template":"'"$TPL"'","cpu":1,"ram_mb":512,"disk_gb":2,"type":"ephemeral","metadata":{"name":"'"$RUN"'-ptbase-probe"}}')
 PTBASE_ERR=$(echo "$PTBASE_RESP" | jget "['error']")
 PTBASE_ID=$(echo "$PTBASE_RESP" | jget "['id']")
 if [[ "$PTBASE_ID" == sbx_* ]]; then

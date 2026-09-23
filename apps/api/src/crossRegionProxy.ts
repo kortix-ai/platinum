@@ -39,7 +39,7 @@ import type { Context } from 'hono';
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { sandboxes, hosts } from './db/schema';
-import { myDatacenters, publicRegionForDatacenter, apiOriginForRegion } from './regions';
+import { myDatacenters, publicRegionForDatacenter, apiOriginForRegion, resolveRegionToDatacenters } from './regions';
 
 /** Marks a request as already proxied, so two CPs cannot bounce it forever. */
 export const PROXY_HEADER = 'x-pt-proxied';
@@ -142,6 +142,45 @@ export function isProxyableRequest(req: Request): boolean {
  * body and — critically — the caller's own Authorization header, which the
  * target re-authenticates itself.
  */
+/** Can THIS control plane place a sandbox in `region`?
+ *
+ *  True for a single-region deployment whatever is asked for: myDatacenters() is
+ *  null there and the scheduler places on every host it can see, which is the
+ *  behaviour every caller had before a second region existed.
+ */
+export function servedHere(region: string | null | undefined): boolean {
+  const mine = myDatacenters();
+  if (!mine) return true;                 // single-region: this CP serves everything
+  if (!region) return true;               // no region asked for: placement decides locally
+  const target = resolveRegionToDatacenters(region);
+  if (!target || !target.length) return true;   // unknown region: let the normal 400 explain it
+  return target.some((dc: string) => mine.includes(dc));
+}
+
+/** Forward an already-parsed create to the region that owns it.
+ *
+ *  A create cannot reuse forwardToRegion: by the time the region is known the
+ *  handler has read the body and resolved the template, and the raw stream is
+ *  spent. So the parsed body is re-encoded. The loop guard is the same header
+ *  the per-sandbox proxy uses, and the target authenticates the caller's own
+ *  credential exactly as it would a direct call.
+ */
+export async function forwardCreateToRegion(c: Context, origin: string, body: unknown): Promise<Response> {
+  const url = new URL(c.req.raw.url);
+  const headers = new Headers();
+  c.req.raw.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) headers.set(k, v); });
+  headers.set(PROXY_HEADER, '1');
+  headers.set('content-type', 'application/json');
+  headers.delete('content-length');       // the re-encoded body is a different length
+  const upstream = await fetch(`${origin}${url.pathname}${url.search}`, {
+    method: 'POST', headers, body: JSON.stringify(body), redirect: 'manual',
+  });
+  const out = new Headers();
+  upstream.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) out.set(k, v); });
+  out.set('x-pt-served-by', origin);
+  return new Response(upstream.body, { status: upstream.status, headers: out });
+}
+
 export async function forwardToRegion(c: Context, origin: string): Promise<Response> {
   const src = c.req.raw;
   const url = new URL(src.url);

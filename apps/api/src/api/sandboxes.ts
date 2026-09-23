@@ -74,6 +74,7 @@ import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { PT_REGION } from '../cpRegion';
+import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
 import { residencyFor } from '../templateResidency';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -2404,6 +2405,19 @@ export { snapRefsFreshForCurrentStop };
 // Atomic replace stays opt-in because it swaps the inode — see
 // handleReplaceFile in the guest agent (a symlink becomes a regular file, hard
 // links keep the old bytes, ownership and mode are not inherited).
+// A replace_file with an empty path: a current agent refuses it with
+// `path required` before creating anything, an agent that predates the verb
+// answers `unknown op`. Any other outcome (transport down, timeout) proves
+// nothing, so it is not treated as an old agent.
+async function agentLacksReplaceFile(sandboxId: string): Promise<boolean> {
+  try {
+    await writeFileStream(sandboxId, '', new Blob([]).stream(), 0, 0o644, 15_000, undefined, {}, { atomic: true });
+    return false;
+  } catch (e: any) {
+    return isUnknownOpError({ ok: false, error: e?.message ?? String(e) });
+  }
+}
+
 async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   const sbx = await loadRunning(c);
   if (sbx instanceof Response) return sbx;
@@ -2465,6 +2479,16 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     }
     if (e instanceof FileUploadReceiveTimeout) return c.json({ error: e.message, code: 'upload_timeout' }, 408);
     if (e?.name === 'AbortError') return fileClientGone('upload aborted');
+    // An old agent rejects replace_file after reading only the header and
+    // closes, so a body still streaming through the host proxy dies on a
+    // broken pipe before the `unknown op` reply is read. Ask the agent directly
+    // with a request it answers before touching the filesystem.
+    if (atomic && await agentLacksReplaceFile(sbx.id)) {
+      return err(c, 409, 'atomic_write_unsupported',
+        "this sandbox's in-VM agent predates atomic replace, so PUT /files/atomic is not available on it — "
+        + 'rebuild the template (or upgrade the agent in this guest) to use it. A plain write is unaffected.',
+        { agent_error: 'unknown op: replace_file' });
+    }
     return c.json({ error: e?.message ?? String(e) }, 500);
   } finally {
     // A guest write that failed before draining the spool reader must not
@@ -3055,6 +3079,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         region: landingRegion,
         hint: 'regions are enabled per organization — ask support to enable it, or omit the region to use the default',
       }, 403);
+    }
+
+    // THE REGION OWNS THE CREATE. A caller who asks for a region this control
+    // plane does not serve — directly, or through a template that lives there —
+    // used to get a no-capacity refusal, because resolveRegionToDatacenters
+    // yields that region's datacenters and this region's `hosts` table has none
+    // of them. The caller did nothing wrong; the request simply arrived at the
+    // wrong control plane.
+    //
+    // Forward it instead. The target authenticates the same credential (api_keys
+    // and bauth_session are global), applies the same grant, and answers with its
+    // own api_url so the handle pins there — which is what makes one endpoint
+    // work for a caller who should never have to know a region exists.
+    //
+    // Ordered AFTER the grant check on purpose: an org without a grant is
+    // refused here rather than at the far end, so a region it cannot use never
+    // sees its traffic. The loop guard is the same header the per-sandbox proxy
+    // uses; a request that arrives carrying it is served locally or fails
+    // legibly rather than bouncing between two control planes.
+    if (!servedHere(landingRegion) && c.req.header(PROXY_HEADER) !== '1') {
+      const origin = apiOriginForRegion(landingRegion);
+      if (origin) return forwardCreateToRegion(c, origin, body);
     }
 
     // Can a host in that region READ this template? A host materializes only
@@ -6287,6 +6333,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
     // from scratch here, taking the per-sandbox nft chain with it.
     try {
+      // ENV, because a resume is a COLD BOOT and the guest's environment is
+      // built from the kernel cmdline the host writes at start. The agent's
+      // pendingEnvVars is in-memory, filled by sandbox.create; a start that
+      // sends none leaves a cell running with no configuration at all.
+      // Measured on dev 2026-09-08: a cell created with CELLD_VAR_* answered
+      // `{"backend":"cell"}` before a stop/start and `{"backend":"daemon"}`
+      // after it — every resumed session came back unconfigured, with no
+      // model and none of its own tools, and nothing reported an error.
       await enqueueHostCommand({
         hostId: fresh!.hostId!,
         sandboxId: id,
@@ -6297,6 +6351,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // its original host boots with that host's credential and 403s on every
         // storage request. Absent on an older agent, which ignores them.
         payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
+                   envVars: sbx.envVars ?? {},
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
       });
     } catch (e: any) {
@@ -8071,29 +8126,41 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         )
         UPDATE ${sandboxes}
            -- DESTROY(user-delete-sandbox): the owner asked for this one.
-           SET state = 'stopping', deleted_at = now()
+           -- A row with no host goes straight to 'deleted': see below.
+           SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now()
          WHERE id = ${id}
         RETURNING (SELECT state      FROM prev) AS prev_state,
-                  (SELECT stopped_at FROM prev) AS prev_stopped_at
+                  (SELECT stopped_at FROM prev) AS prev_stopped_at,
+                  host_id
       `) as any[];
+      // No host, nothing to tell. sandboxes.host_id is ON DELETE SET NULL, so
+      // every stopped or archived box left on a host an operator removed has
+      // lost it, and host_commands.host_id is NOT NULL: enqueueing here failed
+      // the whole transaction and the delete 500'd forever. Nothing on disk is
+      // reachable any more, so the tombstone above is the entire delete; the
+      // reconciler's terminal sweeps release any volume lease it still holds.
+      const hostId: string | null = previous[0]?.host_id ?? null;
       // The tombstone and destructive command are one admission decision.  The
       // old order INSERTed sandbox.delete before deleted_at committed, leaving
       // a window in which claimDueBackups could still see a running sandbox and
       // queue sandbox.backup.  The host correctly refuses that delete while the
       // backup is live, but the CP should never admit that collision.
-      await enqueueHostCommand({
-        destroys: 'user-delete-sandbox',
-        hostId: sbx.hostId!,
-        sandboxId: id,
-        op: 'sandbox.delete',
-        payload: { sandboxId: id, vsockCid: sbx.vsockCid },
-      }, tx);
+      if (hostId) {
+        await enqueueHostCommand({
+          destroys: 'user-delete-sandbox',
+          hostId,
+          sandboxId: id,
+          op: 'sandbox.delete',
+          payload: { sandboxId: id, vsockCid: sbx.vsockCid },
+        }, tx);
+      }
       return previous;
     });
     // enqueueHostCommand intentionally does not wake from inside a transaction:
     // a host must never be woken before it can see the committed tombstone and
     // command.  Signal only after both are durable.
-    wakeHost(sbx.hostId!);
+    const hostId: string | null = prev?.host_id ?? null;
+    if (hostId) wakeHost(hostId);
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
     await audit(auth, 'sandbox.delete', id, c);
     // Terminal flush: bills the outstanding interval and stamps the watermark
@@ -8146,7 +8213,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
       sandbox_id: id, host_id: sbx.hostId,
     })).catch(() => {});
-    return c.json({ id, state: 'stopping' });
+    return c.json({ id, state: hostId ? 'stopping' : 'deleted' });
   })
 
   // Sweep failed-start rows in ONE org. Surfaced as a "Clear failed" button in
