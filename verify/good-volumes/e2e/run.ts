@@ -1,0 +1,21 @@
+// Entry point: bun verify/good-volumes/e2e/run.ts [--list] [--only c01,rw-swarm] [--skip slow,chaos] [--bail]
+import { chaosScenarios } from './scenarios/chaos';
+import { contractScenarios } from './scenarios/contract';
+import { perfScenarios } from './scenarios/perf';
+import { realWorldScenarios } from './scenarios/realworld';
+import { rebuildScenarios } from './scenarios/rebuild';
+import { runScenarios } from './lib/harness';
+
+const all = [...contractScenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios]
+  .sort((a, b) => (a.id < b.id ? -1 : 1));
+
+const args = process.argv.slice(2);
+const opt = (name: string) => { const i = args.indexOf(name); return i >= 0 ? (args[i + 1] ?? '').split(',').filter(Boolean) : undefined; };
+
+if (args.includes('--list')) {
+  for (const s of all) console.log(`${s.id.padEnd(26)} [${s.tags.join(',')}]${s.minHosts ? ` hosts>=${s.minHosts}` : ''}  ${s.title}`);
+  process.exit(0);
+}
+
+const ok = await runScenarios(all, { only: opt('--only'), skipTags: opt('--skip') ?? (process.env.GV_SLOW ? [] : ['slow', 'chaos']), bail: args.includes('--bail') });
+process.exit(ok ? 0 : 1);
