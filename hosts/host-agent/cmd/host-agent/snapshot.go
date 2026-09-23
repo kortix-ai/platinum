@@ -274,6 +274,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	var cfg struct {
 		Disks []struct {
 			Path string `json:"path"`
+			ID   string `json:"id"`
 		} `json:"disks"`
 		Net  []struct{ Tap, Mac string } `json:"net"`
 		Cpus struct {
@@ -298,6 +299,15 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	var ipOct int
 	var oldMac string
 	if clone {
+		// A volume disk in the snapshot is the SOURCE's live device, and the
+		// guest memory being cloned caches its filesystem at the snapshot
+		// moment; no device can stand in for it. Refuse rather than let two
+		// guests write one volume device.
+		for _, d := range cfg.Disks {
+			if strings.HasPrefix(d.ID, "vol-") {
+				return "", fmt.Errorf("snapshot %s has volume disk %s attached; a sandbox with mounted volumes cannot be cloned from memory", snapshotID, d.ID)
+			}
+		}
 		if len(cfg.Net) > 0 {
 			oldMac = cfg.Net[0].Mac
 		}

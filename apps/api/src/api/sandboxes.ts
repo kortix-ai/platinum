@@ -88,7 +88,7 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
-import { commitSourceMounts, hostMeetsVol, insertCloneMountRows, insertMountRows, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -5975,9 +5975,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!own) return c.json({ error: 'snapshot not found for this sandbox' }, 404);
     }
 
-    // Volume mounts: commit the source's pending writes so the clone sees them;
-    // the clone then mounts the same volumes afresh at head.
-    const sourceMounts = await commitSourceMounts(id, sbx.state === 'running', sbx.hostId);
+    // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
+    const blocking = await mountsBlockingMemoryClone(id);
+    if (blocking.length) {
+      return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be cloned from memory; detach its volumes first', { mounts: blocking });
+    }
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
     // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
@@ -6015,7 +6017,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           vsockCid: cid,
           metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
-        await insertCloneMountRows(tx, sourceMounts, newId, sbx.hostId!);
         await enqueueHostCommand({
           hostId: sbx.hostId!,
           sandboxId: newId,
@@ -6074,6 +6075,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // request in the group and must not be reachable unthrottled.
     const throttledFork = await spawnThrottled(c, auth);
     if (throttledFork) return throttledFork;
+    // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
+    // Checked before the snapshot so a refusal costs nothing.
+    const blockingFork = await mountsBlockingMemoryClone(id);
+    if (blockingFork.length) {
+      return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be forked from memory; detach its volumes first', { mounts: blockingFork });
+    }
 
     // 1. snapshot
     const snapId = `snap_${ulid()}`;
@@ -6147,10 +6154,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
 
-    // 2. clone into a new sandbox (same shape, same host for now). Its volume
-    // mounts see everything the source committed, including what it wrote up
-    // to the snapshot.
-    const sourceMounts = await commitSourceMounts(id, stillThere.state === 'running', sbx.hostId);
+    // 2. clone into a new sandbox (same shape, same host for now).
     const newId = `sbx_${ulid()}`;
     // Reserve capacity fail-closed before placing the fork. Snapshot above is
     // already taken; a 503 here leaves the user a usable snapshot to clone later
@@ -6178,7 +6182,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           lastActivityAt: new Date(),
           metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
-        await insertCloneMountRows(tx, sourceMounts, newId, sbx.hostId!);
         await enqueueHostCommand({
           hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
           payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,

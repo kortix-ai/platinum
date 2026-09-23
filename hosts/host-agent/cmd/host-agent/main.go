@@ -3592,6 +3592,8 @@ func handle(ctx context.Context, c hostCommand) {
 			// host (this is the host-loss failover path), so there is no chain
 			// anywhere to inherit. Replayed by the control plane.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// Volume mounts at head (backups never hold volume data).
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Same third door as sandbox.restore above: this tears down and cold-boots
@@ -3744,19 +3746,32 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-placing it where the cmd would have written. We pass the
 		// staged file path AS the templateRootfsPath so startVM clones from
 		// IT instead of the template's pristine image.
+		// A copy still running here commits its volumes before it goes away.
+		if len(volSandboxMounts(p.SandboxID)) > 0 {
+			volFinalCommitAndClose(p.SandboxID, true, false)
+		}
 		stopVM(p.SandboxID) // safe even if not running
+		if verr := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); verr != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup: %v", verr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
 		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, 0, p.KernelPath, stagedRootfs, p.VsockCid, p.Egress)
 		if err != nil {
+			volAbortBoot(p.SandboxID)
 			_ = os.RemoveAll(stageDir)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if waitForGuestReady(p.SandboxID, 30*time.Second) {
 			_ = os.RemoveAll(stageDir)
+			volAfterBoot(ctx, p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		} else {
 			_ = os.RemoveAll(stageDir)
 			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
+			volAbortBoot(p.SandboxID)
 			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		}
@@ -4170,6 +4185,8 @@ func handle(ctx context.Context, c hostCommand) {
 			// chain the sandbox had before its /stop is long gone. Replayed by
 			// the control plane like every other fresh-TAP op.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// Volume mounts at head: a resize is a cold boot like any other.
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// THE SECOND DOOR into the stop-snap tear. loadAndResume fences against
@@ -4201,8 +4218,15 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
+		resizeMounts := volParseMounts(p.VolMounts)
+		if verr := volPrepareBoot(ctx, p.SandboxID, resizeMounts); verr != nil {
+			errMsg = fmt.Sprintf("resize_boot: %v", verr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
 		ipR, errR := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, overlay, p.VsockCid, p.Egress)
 		if errR != nil {
+			volAbortBoot(p.SandboxID)
 			// Boot failed: KEEP the stop-snap so the sandbox can still recover via a
 			// resume — deleting it up-front would make a failed resize strictly worse
 			// than a failed start (no snapshot left to fall back to).
@@ -4214,6 +4238,16 @@ func handle(ctx context.Context, c hostCommand) {
 			// incompatible snapshot. The next /stop writes a fresh one.
 			_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
+			if len(resizeMounts) > 0 {
+				// This op reports running without waiting for the guest; the
+				// guest mounts follow once its agent answers.
+				go func(id string) {
+					defer guard("volResizeMounts")
+					if waitForGuestReady(id, guestReadyTimeout()) {
+						volAfterBoot(context.Background(), id)
+					}
+				}(p.SandboxID)
+			}
 		}
 
 	case "sandbox.warm_chunks":
