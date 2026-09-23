@@ -140,6 +140,11 @@ export class Api {
     const r = await this.http.json<{ result: ExecResult; error?: string }>('POST', `/v1/sandboxes/${id}/exec`, { body: { cmd, timeout_ms: timeoutMs }, timeoutMs: timeoutMs + 30_000 });
     return { ok: r.result?.ok ?? false, stdout: r.result?.stdout ?? '', stderr: r.result?.stderr ?? '', exit_code: r.result?.exit_code ?? -1, error: r.result?.error ?? r.error };
   }
+  /** A managed process (POST /processes): it outlives the request, unlike an exec's children. */
+  startProcess(id: string, cmd: string, cwd?: string) {
+    return this.http.json<{ handle: string; pid: number }>('POST', `/v1/sandboxes/${id}/processes`, { body: cwd ? { cmd, cwd } : { cmd } });
+  }
+  killProcess(id: string, handle: string) { return this.http.json('DELETE', `/v1/sandboxes/${id}/processes/${handle}`); }
   attach(id: string, mountPath: string, spec: MountSpec) { return this.http.json<Mount>('POST', `/v1/sandboxes/${id}/volumes/${mountRef(mountPath)}`, { body: spec, timeoutMs: 60_000 }); }
   detach(id: string, mount: string, commit = true) { return this.http.json<{ commit: CommitResult | null }>('DELETE', `/v1/sandboxes/${id}/volumes/${mountRef(mount)}`, { query: { commit }, timeoutMs: 120_000 }); }
   sandboxMounts(id: string) { return this.http.json<{ mounts: Mount[] }>('GET', `/v1/sandboxes/${id}/volumes`); }

@@ -85,8 +85,19 @@ export class Ctx {
 
   async volume(suffix = ''): Promise<Volume> {
     const v = await this.api.createVolume(this.name(suffix));
-    this.defer(() => this.api.deleteVolume(v.id, true));
+    this.defer(() => this.deleteVolumeWhenFree(v.id));
     return v;
+  }
+
+  /** Deletes a volume once the sandboxes deleted before it have let go of their mounts. */
+  async deleteVolumeWhenFree(id: string, timeoutMs = 90_000) {
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+      try { return await this.api.deleteVolume(id, true); } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'volume_busy') || Date.now() > end) throw e;
+      }
+      await Bun.sleep(1000);
+    }
   }
 
   needHosts(n: number) {

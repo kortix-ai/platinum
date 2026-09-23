@@ -251,12 +251,15 @@ const commitPull: Scenario = {
     ctx.eq(gc.exit_code, 0, `pt-vol commit exits 0 (${gc.stderr.slice(0, 200)})`);
     ctx.eq(await ctx.api.readText(v.id, '/durable.txt'), 'yes', 'durable as soon as pt-vol commit returns');
 
-    for (const [kind, hold] of [['fd', `sleep 600 < ${D}/synced.txt`], ['cwd', `cd ${D} && sleep 600`]] as const) {
-      await b.sh(`(${hold}) >/dev/null 2>&1 & echo $! > /tmp/holder`);
+    // Holders run as managed processes: an exec's children die with the exec.
+    for (const [kind, hold, cwd] of [['fd', `exec sleep 600 < ${D}/synced.txt`, undefined], ['cwd', 'exec sleep 600', D]] as const) {
+      const proc = await ctx.api.startProcess(b.id, hold, cwd);
+      await ctx.until('holder running', async () => (await b.sh(`kill -0 ${proc.pid}`, { allowFail: true })).exit_code === 0, 5_000);
       const e = await expectError(() => b.pull(D), 409, 'volume_busy');
       const holders: any[] = e.body?.holders ?? [];
       ctx.check(holders.some((h) => h.kind === kind && h.pid > 0), `volume_busy names a ${kind} holder with a PID (${JSON.stringify(holders)})`);
-      await b.sh('kill $(cat /tmp/holder) 2>/dev/null; pkill -f "sleep 600" || true');
+      await ctx.api.killProcess(b.id, proc.handle).catch(() => {});
+      await ctx.until('holder gone', async () => (await b.sh(`kill -0 ${proc.pid}`, { allowFail: true })).exit_code !== 0, 5_000);
     }
     const p = await ctx.timed('pull_ms', () => b.pull(D));
     ctx.check(p.generation >= 2, 'pull swaps to a new device generation');
