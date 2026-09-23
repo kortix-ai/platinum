@@ -632,7 +632,7 @@ function CommitNode({ kind, head }: { kind: string; head: boolean }) {
   return h('svg', { width: 13, height: 13, viewBox: '0 0 13 13', 'aria-hidden': true, className: 'block' },
     h('circle', { cx: 6.5, cy: 6.5, r: 5, fill: 'var(--color-zinc-950, #09090b)', stroke: ring, strokeWidth: 1.4 }),
     head ? h('circle', { cx: 6.5, cy: 6.5, r: 2.6, fill: ring }) : null,
-    !head && kind === 'merged' ? h('path', { d: 'M6.5 1.5 A5 5 0 0 1 6.5 11.5 Z', fill: ring }) : null,
+    !head && kind === 'merge' ? h('path', { d: 'M6.5 1.5 A5 5 0 0 1 6.5 11.5 Z', fill: ring }) : null,
     !head && kind === 'restore' ? h('path', { d: 'M4 6.5 H9', stroke: ring, strokeWidth: 1.4 }) : null,
   );
 }

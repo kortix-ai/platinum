@@ -133,7 +133,8 @@ export function commitAuthor(author: any): { label: string; detail: string | nul
 }
 
 const KIND_LABEL: Record<string, string> = {
-  init: 'Created', fork: 'Forked', fast: 'Commit', merged: 'Merged commit', restore: 'Restored',
+  init: 'Created', fork: 'Forked', fast: 'Commit', merge: 'Merged commit', side: 'Side commit', api: 'Changed via API',
+  restore: 'Restored', import: 'Imported', orphan: 'Recovered commit',
 };
 export const commitKindLabel = (kind: any) => KIND_LABEL[String(kind)] ?? 'Commit';
 
