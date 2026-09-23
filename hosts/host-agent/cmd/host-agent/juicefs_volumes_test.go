@@ -2313,3 +2313,21 @@ func TestJuiceFSDeploymentLaneIdentity(t *testing.T) {
 		}
 	}
 }
+
+// Attach (and every other hydrate) compares only the hard limits with the CP's
+// evidence. The accounting check lags in-flight writes by seconds, and gating
+// attach on it made a volume another sandbox was writing unmountable.
+func TestJuiceFSHydrateVerifiesLimitsNotLaggingAccounting(t *testing.T) {
+	src := srcOf(t, "juicefs_volumes.go")
+	start := strings.Index(src, "func hydrateJuiceFSVolumeForRequestWithRootRecovery(")
+	end := strings.Index(src[start:], "\n}\n")
+	body := src[start : start+end]
+	if !strings.Contains(body, "verifyJuiceFSQuotaLimits(") || strings.Contains(body, "verifyJuiceFSQuota(") {
+		t.Fatal("hydrate must verify quota limits only, never the lagging accounting check")
+	}
+	limits := src[strings.Index(src, "func verifyJuiceFSQuotaLimits("):]
+	limits = limits[:strings.Index(limits, "\n}\n")]
+	if !strings.Contains(limits, "juicefsQuotaGetPath(") || strings.Contains(limits, "juicefsQuotaCheckPath(") {
+		t.Fatal("limit verification must read `quota get`, not `quota check`")
+	}
+}

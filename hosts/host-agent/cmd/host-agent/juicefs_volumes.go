@@ -119,6 +119,13 @@ var (
 	juicefsCreateVolume                = createJuiceFSVolume
 	juicefsResizeVolume                = resizeJuiceFSVolume
 	juicefsDeleteVolume                = deleteJuiceFSVolume
+	// Every JuiceFS client loads directory quotas on its session refresh
+	// (--heartbeat 1 in infra/scripts/juicefs-mount.sh). A write through a
+	// client that has not loaded a new volume's quota yet is not charged to
+	// it, and the quota's accounting then disagrees with the directory
+	// forever after (quota check fails). A new quota is therefore not handed
+	// out until every client has had several refreshes to load it.
+	juicefsQuotaPropagationWait = 5 * time.Second
 )
 
 func juicefsQuotaRecoveryLeafLock(volumeID string) func() {
@@ -6370,14 +6377,26 @@ func juicefsQuotaCheckPath(c juicefsConfig, canonicalPath string) error {
 			return errors.New("invalid canonical JuiceFS quota path")
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	if _, err := juicefsCommand(ctx, c, "quota", "check", c.MetaURL, "--path", canonicalPath); err != nil {
-		juicefsMetricCounters.quotaDrift.Add(1)
-		return errors.New("JuiceFS quota accounting check is uncertain")
+	// Clients flush directory-quota usage deltas asynchronously, so a check
+	// taken while writes are in flight (or just after one) reports a transient
+	// quota != summary mismatch that clears within seconds. Only a mismatch
+	// that survives a few spaced re-checks counts as uncertain accounting.
+	for attempt := 0; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		_, err := juicefsCommand(ctx, c, "quota", "check", c.MetaURL, "--path", canonicalPath)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if attempt >= len(juicefsQuotaCheckRetryDelays) {
+			juicefsMetricCounters.quotaDrift.Add(1)
+			return errors.New("JuiceFS quota accounting check is uncertain")
+		}
+		time.Sleep(juicefsQuotaCheckRetryDelays[attempt])
 	}
-	return nil
 }
+
+var juicefsQuotaCheckRetryDelays = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
 
 // juicefsQuotaObservationForPath is deliberately private. Its only callers
 // pass stable-ID-derived canonical paths (tenant volume or hidden system Git
@@ -6394,6 +6413,13 @@ func juicefsQuotaObservationForPath(c juicefsConfig, canonicalPath string) (juic
 	if err := juicefsQuotaCheckPath(c, canonicalPath); err != nil {
 		return juicefsQuotaObservation{}, err
 	}
+	return juicefsQuotaGetPath(c, canonicalPath)
+}
+
+// juicefsQuotaGetPath reads a quota's limits and recorded usage without the
+// accounting check. Only a caller that does not trust the usage (a delete
+// about to remove the quota) may use it alone.
+func juicefsQuotaGetPath(c juicefsConfig, canonicalPath string) (juicefsQuotaObservation, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	out, err := juicefsCommand(ctx, c, "quota", "get", c.MetaURL, "--path", canonicalPath)
@@ -6439,6 +6465,23 @@ func juicefsQuotaObservationForPath(c juicefsConfig, canonicalPath string) (juic
 
 func verifyJuiceFSQuota(c juicefsConfig, orgID, volumeID string, quotaBytes, inodeQuota int64) (juicefsQuotaObservation, error) {
 	return verifyJuiceFSQuotaPath(c, juicefsInternalPath(orgID, volumeID), quotaBytes, inodeQuota)
+}
+
+// verifyJuiceFSQuotaLimits compares only the hard limits with the CP's
+// evidence. It is what attach/hydrate needs: whether the usage counters have
+// caught up with in-flight writes says nothing about which limits are set, and
+// gating on it made a volume that another sandbox was writing unmountable.
+func verifyJuiceFSQuotaLimits(c juicefsConfig, orgID, volumeID string, quotaBytes, inodeQuota int64) error {
+	juicefsMetricCounters.quotaReconciliations.Add(1)
+	observation, err := juicefsQuotaGetPath(c, juicefsInternalPath(orgID, volumeID))
+	if err != nil {
+		return err
+	}
+	if observation.QuotaBytes != quotaBytes || observation.InodeQuota != inodeQuota {
+		juicefsMetricCounters.quotaDrift.Add(1)
+		return errors.New("JuiceFS quota readback does not match requested hard limits")
+	}
+	return nil
 }
 
 func verifyJuiceFSQuotaPath(c juicefsConfig, canonicalPath string, quotaBytes, inodeQuota int64) (juicefsQuotaObservation, error) {
@@ -6508,7 +6551,7 @@ func hydrateJuiceFSVolumeForRequestWithRootRecovery(c juicefsConfig, p juicefsVo
 		return juicefsVolumeMeta{}, errors.New("JuiceFS canonical volume directory is unavailable")
 	}
 	export.Close()
-	if _, err := verifyJuiceFSQuota(c, p.OrganizationID, p.VolumeID, p.QuotaBytes, p.InodeQuota); err != nil {
+	if err := verifyJuiceFSQuotaLimits(c, p.OrganizationID, p.VolumeID, p.QuotaBytes, p.InodeQuota); err != nil {
 		return juicefsVolumeMeta{}, errors.New("JuiceFS canonical volume quota differs from CP evidence")
 	}
 	m := juicefsVolumeMeta{VolumeID: p.VolumeID, OrganizationID: p.OrganizationID, NamespaceFingerprint: p.NamespaceFingerprint, QuotaBytes: p.QuotaBytes, InodeQuota: p.InodeQuota, OperationID: "cache:" + p.VolumeGeneration}
@@ -6557,6 +6600,9 @@ func createJuiceFSVolume(volumeID, orgID string, quotaBytes, inodeQuota int64, f
 	if _, err := verifyJuiceFSQuota(c, orgID, volumeID, quotaBytes, inodeQuota); err != nil {
 		return juicefsVolumeMeta{}, juicefsPostEffectUncertain("volume quota readback", err)
 	}
+	// Before the durable record, so a replay that finds the record knows the
+	// wait already happened.
+	time.Sleep(juicefsQuotaPropagationWait)
 	m := juicefsVolumeMeta{volumeID, orgID, fingerprint, quotaBytes, inodeQuota, operationID}
 	if err := writeJuiceFSJSON(path, m); err != nil {
 		return juicefsVolumeMeta{}, juicefsPostEffectUncertain("volume quota durable evidence", err)

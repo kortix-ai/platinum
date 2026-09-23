@@ -499,6 +499,10 @@ type juicefsGatewayCopyRequest struct {
 	Sources     []string `json:"sources"`
 	Destination string   `json:"destination"`
 	Recursive   bool     `json:"recursive"`
+	// Into says the caller named the destination as a directory (a trailing
+	// slash): copy into it under each source's own name even when it does not
+	// exist yet, instead of creating a file at that path.
+	Into bool `json:"into"`
 }
 
 // juicefsGatewayStatBeneath stats parts below liveFD without following a
@@ -646,8 +650,8 @@ func juicefsGatewayCopyMany(w http.ResponseWriter, r *http.Request, liveFD int, 
 	if len(dst) == 0 {
 		dstIsDir = true
 	}
-	into := len(srcs) > 1 || dstIsDir
-	if len(srcs) > 1 && dstErr == nil && !dstIsDir {
+	into := len(srcs) > 1 || dstIsDir || req.Into
+	if into && dstErr == nil && !dstIsDir {
 		writeGatewayError(w, gatewayErr(http.StatusConflict, "not_a_directory", "destination of several sources must be a directory"))
 		return
 	}

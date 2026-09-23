@@ -83,7 +83,14 @@ var juicefsDeleteRuntimeOperations = juicefsDeleteRuntime{
 	namespace:      juicefsDeleteNamespace,
 	precondition: func(c juicefsConfig, p juicefsVolumeRequest, recovery bool) error {
 		_, err := hydrateJuiceFSVolumeForRequestWithRootRecovery(c, p, true, recovery)
-		return err
+		if err == nil {
+			return nil
+		}
+		// The delete removes the quota and every byte it accounts for, so a
+		// usage count that drifted from the directory (a write through a
+		// client that had not loaded the quota yet) must not block it. The
+		// authorization is the exact limits, read back without the check.
+		return juicefsDeleteQuotaLimitsMatch(c, p)
 	},
 	fences: func(c juicefsConfig, p juicefsVolumeRequest) error {
 		if juicefsVolumeHasAttachment(p.VolumeID) || juicefsVolumeHasPersistedAttachment(p.VolumeID) {
@@ -116,6 +123,24 @@ var juicefsDeleteRuntimeOperations = juicefsDeleteRuntime{
 	remove: func(c juicefsConfig, p juicefsVolumeRequest) error {
 		return juicefsRmrSkipTrash(c, juicefsVolumeDir(c, p.OrganizationID, p.VolumeID))
 	},
+}
+
+// juicefsDeleteQuotaLimitsMatch proves the canonical directory exists and its
+// quota has exactly the limits the delete was authorized for, ignoring usage.
+func juicefsDeleteQuotaLimitsMatch(c juicefsConfig, p juicefsVolumeRequest) error {
+	export, err := openJuiceFSConfinedExport(c, juicefsAttachmentMeta{OrganizationID: p.OrganizationID, VolumeID: p.VolumeID})
+	if err != nil {
+		return errors.New("JuiceFS canonical volume directory is unavailable")
+	}
+	export.Close()
+	observation, err := juicefsQuotaGetPath(c, juicefsInternalPath(p.OrganizationID, p.VolumeID))
+	if err != nil {
+		return err
+	}
+	if observation.QuotaBytes != p.QuotaBytes || observation.InodeQuota != p.InodeQuota {
+		return errors.New("JuiceFS canonical volume quota differs from CP evidence")
+	}
+	return nil
 }
 
 type juicefsDeleteAdmission int
