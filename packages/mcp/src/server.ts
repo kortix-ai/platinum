@@ -25,7 +25,7 @@ import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError, JuicefsManualRecoveryRequiredError,
 } from '@platinum-dev/sdk';
 export { Platinum };
-import { toolErrorMessage, isSandboxNotFound } from './errors.js';
+import { toolErrorMessage, volumeErrorMessage, isSandboxNotFound } from './errors.js';
 import { capBytes, capList, capStrings, truncationNote, utf8Window, MAX_TEXT_BYTES } from './output.js';
 import {
   DefaultSandboxManager, DEFAULT_TAG, EPHEMERAL_ARCHIVE_DAYS, EPHEMERAL_DELETE_DAYS,
@@ -281,14 +281,20 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // them under that hard scope.
   const canVolumeRegister = (p: Permission) => enabled(p) && !confined;
   const stableIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/, 'invalid resource id');
-  const volumeIdSchema = stableIdSchema;
+  // A volume is addressed by its id (vol_...) or by its name. Names may hold
+  // dots, but never lead with one, so `.` / `..` can never reach a route.
+  const volumeIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-][A-Za-z0-9._-]*$/, 'invalid volume id or name')
+    .describe('Volume id (vol_...) or name.');
+  // How long a volume mutation waits for a transitional state (creating,
+  // attaching, deleting) to settle inside one tool call. Kept under common MCP
+  // client request timeouts; past it the operation carries on server-side.
+  const VOLUME_WAIT_MS = 50_000;
   // Every mutation carries a key. When the calling agent passes none, one is
   // generated per tool call (MCP never retries a call itself) and returned in
   // the result, and on an SDK failure, as `idempotency_key`, so a retry after
   // a timeout, reconnect, or lost response can resend it and recover the same
   // operation. Pass your own to make a retry safe across an MCP restart.
   const idempotencyKeySchema = z.string().uuid().optional().describe('Optional mutation key (UUID); one is generated when omitted and returned as idempotency_key. To retry after a timeout, reconnect, or lost response, resend that exact value.');
-  const juicefsOperationSchema = z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough();
   const volumeOperationKey = (tool: string, request: Record<string, unknown>, supplied: string | undefined) => {
     void tool; void request;
     return supplied ?? randomUUID();
@@ -312,7 +318,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
    * the same operation instead of starting a second one. Errors raised before
    * any request (confinement, validation) carry no key and are unchanged. */
   const volumeErr = (e: unknown, ctx?: { sandboxId?: string }): ToolResult => {
-    const base = errResult(e, ctx);
+    const base: ToolResult = { content: [text(`Error: ${volumeErrorMessage(e, ctx)}`)], isError: true };
     const key = (e as { idempotencyKey?: unknown } | null)?.idempotencyKey;
     if (typeof key !== 'string') return base;
     return {
@@ -321,16 +327,6 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       structuredContent: { idempotency_key: key },
     };
   };
-
-  /** Direct file APIs are object-FUSE only. This explicit preflight keeps a
-   * future MCP tool from translating a JuiceFS pathname into object storage;
-   * an absent/legacy driver is intentionally not enough to proceed. */
-  async function requireObjectFuseVolume(volumeId: string): Promise<void> {
-    const volume = await client.volumes.get(volumeId);
-    if (volume.driver !== 'object_fuse') {
-      throw new Error(`direct file tools require driver=object_fuse; volume ${volumeId} uses ${volume.driver ?? 'an unknown driver'}. Use a mounted JuiceFS volume for POSIX file operations.`);
-    }
-  }
 
   // ── target resolution ────────────────────────────────────────────────────
   // ONE centralized resolver every sandbox-bound tool calls as its FIRST await.
@@ -1025,13 +1021,12 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
-      volume_ids: z.array(volumeIdSchema).max(16).optional().describe('Legacy Local Volume ids to attach at their default paths. Use volumes for mixed Local/Shared attachments.'),
       volumes: z.array(z.object({
-        volume_id: volumeIdSchema,
-        mount_path: z.string().min(1).max(255),
-        subpath: z.string().max(1024).optional(),
-        mode: z.enum(['rw', 'ro']).default('rw'),
-      })).max(16).optional().describe('Explicit Local/Shared attachments. May mix types; each mount path is independent.'),
+        volume: volumeIdSchema,
+        mount_path: z.string().min(1).max(255).describe('Absolute guest path to mount at.'),
+        read_only: z.boolean().optional(),
+        sub_path: z.string().max(1024).optional().describe('Mount only this directory of the volume (volume-relative).'),
+      })).max(16).optional().describe('Volumes to mount at boot, from volume_list. The same volume may be mounted in many sandboxes at once.'),
       // Attaching a credential at create is the same authority secret_bind
       // needs, and sandbox_create is already `manage`, so this adds no reach a
       // granted session did not have. It just does it in one call, before the
@@ -1070,7 +1065,6 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         template: a.template, name: a.name, region: a.region,
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
-        volume_ids: a.volume_ids,
         volumes: a.volumes,
         ...LIFECYCLE[a.type],
         secrets: a.secrets,
@@ -1123,82 +1117,101 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   // ═══ Named volumes ═══════════════════════════════════════════════════════
   // These tools intentionally operate on the VOLUME resource, not a sandbox:
-  // Shared Volume files remain available while no sandbox is running. Byte
-  // transfer is deliberately omitted from MCP (use a short-lived presign for
-  // large data) so an agent cannot flood its own context with a dataset.
+  // a volume's files remain available while no sandbox is running. Byte
+  // transfer is capped (5 MB per call) so an agent cannot flood its own
+  // context with a dataset; larger data goes through a mounted volume.
+  const volumeSchema = z.object({
+    id: z.string(), name: z.string(), status: z.string(), size_gib: z.number(),
+    used_bytes: z.number().nullable(), created_at: z.string(),
+  }).passthrough();
+  const mountSchema = z.object({
+    volume_id: z.string(), sandbox_id: z.string(), mount_path: z.string(),
+    read_only: z.boolean(), sub_path: z.string(), status: z.string(),
+  }).passthrough();
+  const snapshotSchema = z.object({
+    id: z.string(), name: z.string().nullable(), volume_id: z.string(), status: z.string(), created_at: z.string(),
+  }).passthrough();
+  const volumeWait = (signal?: AbortSignal) => ({ timeoutMs: VOLUME_WAIT_MS, signal });
+  const gib = (v: { size_gib: number }) => `${v.size_gib} GiB`;
+  const used = (v: { used_bytes: number | null }) => (v.used_bytes === null ? 'usage not yet measured' : `${v.used_bytes} bytes used`);
+  const volumeLine = (v: { id: string; name: string; status: string; size_gib: number; used_bytes: number | null }) =>
+    `${v.id}  ${v.name}  ${v.status}  ${gib(v)}  ${used(v)}`;
+
   if (canVolumeRegister('read')) server.registerTool('volume_list', {
     title: 'List volumes',
-    description: 'List named Local and Shared Volumes available to this organization. Shared Volumes are portable multi-attach storage; Local Volumes are host-pinned disks.',
-    inputSchema: { include_deleted: z.boolean().default(false) },
-    outputSchema: { volumes: z.array(z.object({
-      id: z.string(), name: z.string(), type: z.string(), state: z.string(), size_gb: z.number().optional(), attachment_count: z.number().optional(),
-      deletion_started_at: z.string().nullable().optional(), deletion_completed_at: z.string().nullable().optional(), deletion_error: z.string().nullable().optional(),
-    })) },
+    description: 'List the persistent volumes of this organization. A volume can be mounted into many sandboxes at once and keeps its files while no sandbox runs.',
+    inputSchema: { name: z.string().min(1).max(128).optional().describe('Only the volume with this exact name (case-insensitive).') },
+    outputSchema: { volumes: z.array(volumeSchema) },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ include_deleted }) => {
+  }, async ({ name }) => {
     try {
-      const volumes = await client.volumes.list({ includeDeleted: include_deleted });
+      const volumes = await client.volumes.list({ name });
       return {
-        content: [text(volumes.length ? volumes.map((v) => `${v.id}  ${v.name}  ${v.type}  ${v.state}`).join('\n') : 'No volumes.')],
+        content: [text(volumes.length ? volumes.map(volumeLine).join('\n') : 'No volumes.')],
         structuredContent: { volumes },
       };
-    } catch (e) { return errResult(e); }
+    } catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('read')) server.registerTool('volume_get', {
-    title: 'Get volume', description: 'Inspect one named Local or Shared Volume.',
-    inputSchema: { volume_id: volumeIdSchema }, outputSchema: { volume: z.object({ id: z.string(), name: z.string(), type: z.string(), state: z.string() }).passthrough() },
+    title: 'Get volume', description: 'Inspect one volume by id or name: status, size, and bytes used.',
+    inputSchema: { volume_id: volumeIdSchema }, outputSchema: { volume: volumeSchema },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ volume_id }) => {
-    try { const volume = await client.volumes.get(volume_id); return { content: [text(JSON.stringify(volume, null, 2))], structuredContent: { volume } }; }
-    catch (e) { return errResult(e); }
-  });
-
-  if (canVolumeRegister('read')) server.registerTool('volume_attachments', {
-    title: 'List volume attachments', description: 'List a volume\'s attachment state. Shared Volumes may have multiple live attachments.',
-    inputSchema: { volume_id: volumeIdSchema }, outputSchema: { attachments: z.array(z.object({ id: z.string(), sandbox_id: z.string(), mount_path: z.string(), subpath: z.string(), mode: z.string(), state: z.string() }).passthrough()) },
-    annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ volume_id }) => {
-    try { const attachments = await client.volumes.attachments(volume_id); return { content: [text(attachments.length ? attachments.map((a) => `${a.id}  ${a.sandbox_id}:${a.mount_path}  ${a.mode}  ${a.state}`).join('\n') : 'No attachments.')], structuredContent: { attachments } }; }
-    catch (e) { return errResult(e); }
-  });
-
-  if (canVolumeRegister('read')) server.registerTool('volume_snapshots_list', {
-    title: 'List volume snapshots', description: 'List explicit snapshots for a volume. Shared snapshots are immutable S3 generations; Local snapshots are offline verified reflinks.',
-    inputSchema: { volume_id: volumeIdSchema },
-    outputSchema: { snapshots: z.array(z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough()) },
-    annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ volume_id }) => {
-    try { const snapshots = await client.volumes.snapshots.list(volume_id); return { content: [text(snapshots.length ? snapshots.map((s) => `${s.id}  ${s.state}`).join('\n') : 'No volume snapshots.')], structuredContent: { snapshots } }; }
-    catch (e) { return errResult(e); }
-  });
-
-  if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_create', {
-    title: 'Create volume checkpoint', description: 'Create an explicit volume snapshot/checkpoint. JuiceFS freezes mounted writers behind a durable lease and returns a nested operation receipt.',
-    inputSchema: { volume_id: volumeIdSchema, idempotency_key: idempotencyKeySchema },
-    outputSchema: { snapshot: z.union([
-      z.object({ id: z.string(), state: z.string() }).passthrough(),
-      z.object({ id: z.string(), volume_id: z.string(), driver: z.literal('juicefs'), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(),
-    ]), idempotency_key: z.string().uuid() },
-    annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ volume_id, idempotency_key }) => {
-    const intent = { volume_id }; const key = volumeOperationKey('volume_snapshot_create', intent, idempotency_key);
-    try {
-      const snapshot = await client.volumes.snapshots.create(volume_id, { idempotencyKey: key });
-      retainVolumeOperationKey('volume_snapshot_create', intent, key, snapshot);
-      const state = 'operation' in snapshot ? snapshot.operation.state : snapshot.state;
-      return { content: [text(`created volume checkpoint ${snapshot.id} (${state}); retry key ${key}`)], structuredContent: operationResult(key, { snapshot }) };
-    }
+    try { const volume = await client.volumes.get(volume_id); return { content: [text(volumeLine(volume))], structuredContent: { volume } }; }
     catch (e) { return volumeErr(e); }
   });
 
-  // Fork restore creates a new JuiceFS volume/generation. That is a storage
-  // management action, not ordinary in-guest write access.
+  if (canVolumeRegister('read')) server.registerTool('volume_attachments', {
+    title: 'List volume mounts', description: 'List where a volume is mounted: sandbox, mount path, read-only, sub-path, and status.',
+    inputSchema: { volume_id: volumeIdSchema }, outputSchema: { mounts: z.array(mountSchema) },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume_id }) => {
+    try {
+      const mounts = await client.volumes.mounts(volume_id);
+      return {
+        content: [text(mounts.length
+          ? mounts.map((m) => `${m.sandbox_id}:${m.mount_path}  ${m.read_only ? 'ro' : 'rw'}${m.sub_path ? `  sub_path=${m.sub_path}` : ''}  ${m.status}`).join('\n')
+          : 'Not mounted anywhere.')],
+        structuredContent: { mounts },
+      };
+    } catch (e) { return volumeErr(e); }
+  });
+
+  if (canVolumeRegister('read')) server.registerTool('volume_snapshots_list', {
+    title: 'List volume snapshots', description: 'List the point-in-time snapshots of a volume. volume_create with from_snapshot makes a new volume from one.',
+    inputSchema: { volume_id: volumeIdSchema },
+    outputSchema: { snapshots: z.array(snapshotSchema) },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume_id }) => {
+    try {
+      const snapshots = await client.volumes.snapshots.list(volume_id);
+      return {
+        content: [text(snapshots.length ? snapshots.map((s) => `${s.id}  ${s.name ?? '-'}  ${s.status}  ${s.created_at}`).join('\n') : 'No volume snapshots.')],
+        structuredContent: { snapshots },
+      };
+    } catch (e) { return volumeErr(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_create', {
+    title: 'Snapshot volume', description: 'Take a point-in-time snapshot of a volume. Waits until the snapshot is ready.',
+    inputSchema: { volume_id: volumeIdSchema, name: z.string().trim().min(1).max(128).optional().describe('Optional snapshot label.') },
+    outputSchema: { snapshot: snapshotSchema },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, name }, extra) => {
+    try {
+      const snapshot = await client.volumes.snapshots.create(volume_id, { name, ...volumeWait(extra.signal) });
+      return { content: [text(`snapshot ${snapshot.id} of ${volume_id} (${snapshot.status})`)], structuredContent: { snapshot } };
+    } catch (e) { return volumeErr(e); }
+  });
+
+  // Restore forks a new volume from a snapshot. That is a storage management
+  // action, not ordinary in-guest write access.
   if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_restore', {
-    title: 'Restore volume snapshot', description: 'Restore an offline Local snapshot or fork a new JuiceFS volume from a checkpoint. JuiceFS never overwrites the source.',
-    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128), name: z.string().trim().min(1).max(128).optional(), idempotency_key: idempotencyKeySchema },
+    title: 'Restore volume snapshot', description: 'Restore a snapshot as a NEW volume; the source volume is never overwritten. Returns a durable operation: follow it with volume_operation_wait. volume_create with from_snapshot does the same and answers with the new volume.',
+    inputSchema: { volume_id: volumeIdSchema, snapshot_id: stableIdSchema, name: z.string().trim().min(1).max(128).optional(), idempotency_key: idempotencyKeySchema },
     outputSchema: { result: z.object({}).passthrough(), idempotency_key: z.string().uuid() },
-    annotations: { destructiveHint: true, openWorldHint: true },
+    annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, snapshot_id, name, idempotency_key }) => {
     const intent = { volume_id, snapshot_id, name: name ?? null }; const key = volumeOperationKey('volume_snapshot_restore', intent, idempotency_key);
     try { const result = await client.volumes.snapshots.restore(volume_id, snapshot_id, { name, idempotencyKey: key }); retainVolumeOperationKey('volume_snapshot_restore', intent, key, result); return { content: [text(`restore requested from ${snapshot_id}; retry key ${key}`)], structuredContent: operationResult(key, { result }) }; }
@@ -1206,114 +1219,109 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_delete', {
-    title: 'Delete volume snapshot', description: 'Irreversibly delete one explicit volume snapshot generation.',
-    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128), idempotency_key: idempotencyKeySchema },
-    outputSchema: { result: z.object({}).passthrough(), idempotency_key: z.string().uuid() },
+    title: 'Delete volume snapshot', description: 'Irreversibly delete one volume snapshot.',
+    inputSchema: { volume_id: volumeIdSchema, snapshot_id: stableIdSchema },
+    outputSchema: { volume_id: z.string(), snapshot_id: z.string(), deleted: z.boolean() },
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ volume_id, snapshot_id, idempotency_key }) => {
-    const intent = { volume_id, snapshot_id }; const key = volumeOperationKey('volume_snapshot_delete', intent, idempotency_key);
-    try { const result = await client.volumes.snapshots.delete(volume_id, snapshot_id, { idempotencyKey: key }); retainVolumeOperationKey('volume_snapshot_delete', intent, key, result); return { content: [text(`deleted volume snapshot ${snapshot_id}; retry key ${key}`)], structuredContent: operationResult(key, { result }) }; }
-    catch (e) { return volumeErr(e); }
+  }, async ({ volume_id, snapshot_id }, extra) => {
+    try {
+      await client.volumes.snapshots.delete(volume_id, snapshot_id, volumeWait(extra.signal));
+      return { content: [text(`deleted volume snapshot ${snapshot_id}`)], structuredContent: { volume_id, snapshot_id, deleted: true } };
+    } catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
-    title: 'Create volume', description: 'Create a Local Volume, object-FUSE Shared Volume, or separately gated JuiceFS Shared Volume. JuiceFS requires inode_quota and returns a durable operation.',
-    inputSchema: { name: z.string().trim().min(1).max(128), type: z.enum(['local', 'shared']).default('local'), driver: z.enum(['local', 'object_fuse', 'juicefs']).optional(), size_gb: z.number().int().min(1).max(8192).default(1), inode_quota: z.number().int().min(1).max(100_000_000).optional(), idempotency_key: idempotencyKeySchema },
-    outputSchema: { volume: z.union([z.object({ id: z.string(), name: z.string(), type: z.string(), state: z.string() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
+    title: 'Create volume',
+    description: 'Create a persistent volume (empty, or a copy of a snapshot with from_snapshot). Waits until it is ready. '
+      + "Names are unique per organization; if_exists='return' answers with the existing volume of that name instead of an error.",
+    inputSchema: {
+      name: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9._-]+$/, 'name uses only letters, digits, . _ -').describe('1-64 of A-Z a-z 0-9 . _ - (not starting with vol_).'),
+      size_gib: z.number().int().min(1).max(8192).optional().describe('Capacity in GiB. The organization default when omitted.'),
+      from_snapshot: stableIdSchema.optional().describe('Snapshot id (vsnap_...) to copy.'),
+      if_exists: z.enum(['error', 'return']).default('error'),
+    },
+    outputSchema: { volume: volumeSchema },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, type, driver, size_gb, inode_quota, idempotency_key }) => {
-    const intent = { name, type, driver: driver ?? null, size_gb, inode_quota: inode_quota ?? null }; const key = volumeOperationKey('volume_create', intent, idempotency_key);
+  }, async ({ name, size_gib, from_snapshot, if_exists }, extra) => {
     try {
-      const volume = await client.volumes.create({ name, type, driver, size_gb, inode_quota }, { idempotencyKey: key });
-      retainVolumeOperationKey('volume_create', intent, key, volume);
-      const label = 'name' in volume ? volume.name : volume.id;
-      return { content: [text(`created ${driver ?? type} volume ${label} (${volume.id}); retry key ${key}`)], structuredContent: operationResult(key, { volume }) };
-    }
-    catch (e) { return volumeErr(e); }
+      const volume = await client.volumes.create({ name, size_gib, from_snapshot, if_exists }, volumeWait(extra.signal));
+      return { content: [text(`volume ${volume.name} (${volume.id}) ${volume.status}, ${gib(volume)}`)], structuredContent: { volume } };
+    } catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_rename', {
     title: 'Rename volume',
-    description: 'Rename a Local or Shared Volume without moving its backing disk or object-storage prefix.',
-    inputSchema: { volume_id: volumeIdSchema, name: z.string().trim().min(1).max(128) },
-    outputSchema: { volume: z.object({ id: z.string(), name: z.string(), type: z.string() }).passthrough() },
+    description: 'Rename a volume. Its data does not move, and mounts keep working.',
+    inputSchema: { volume_id: volumeIdSchema, name: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9._-]+$/, 'name uses only letters, digits, . _ -') },
+    outputSchema: { volume: volumeSchema },
     annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, name }) => {
     try {
       const volume = await client.volumes.rename(volume_id, name);
       return { content: [text(`renamed volume ${volume_id} to ${volume.name}`)], structuredContent: { volume } };
-    } catch (e) { return errResult(e); }
+    } catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_resize', {
-    title: 'Resize Shared Volume',
-    description: 'Change a Shared Volume logical size cap. Shrinking below current physical usage is rejected.',
-    inputSchema: { volume_id: volumeIdSchema, size_gib: z.number().int().min(1).max(8192), idempotency_key: idempotencyKeySchema },
-    outputSchema: { result: z.union([z.object({ id: z.string(), size_gb: z.number().int() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
+    title: 'Resize volume',
+    description: 'Change a volume\'s capacity in GiB. Shrinking below current usage deletes nothing, it only blocks further growth.',
+    inputSchema: { volume_id: volumeIdSchema, size_gib: z.number().int().min(1).max(8192) },
+    outputSchema: { volume: volumeSchema },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ volume_id, size_gib, idempotency_key }) => {
-    const intent = { volume_id, size_gib }; const key = volumeOperationKey('volume_resize', intent, idempotency_key);
+  }, async ({ volume_id, size_gib }, extra) => {
     try {
-      const result = await client.volumes.resize(volume_id, size_gib, { idempotencyKey: key });
-      retainVolumeOperationKey('volume_resize', intent, key, result);
-      return { content: [text(`resize requested for volume ${volume_id}; retry key ${key}`)], structuredContent: operationResult(key, { result }) };
+      const volume = await client.volumes.resize(volume_id, size_gib, volumeWait(extra.signal));
+      return { content: [text(`volume ${volume.name} is now ${gib(volume)} (${volume.status})`)], structuredContent: { volume } };
     } catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('manage')) server.registerTool('volume_delete', {
     title: 'Delete volume',
-    description: 'Delete a Local or Shared Volume. Shared data is tombstoned first and reaped asynchronously; active attachments are rejected.',
-    inputSchema: { volume_id: volumeIdSchema, idempotency_key: idempotencyKeySchema },
-    outputSchema: { volume: z.union([z.object({ id: z.string(), state: z.string() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
+    description: 'Irreversibly delete a volume and all its snapshots. A mounted volume is refused (in_use): volume_detach it everywhere first.',
+    inputSchema: { volume_id: volumeIdSchema },
+    outputSchema: { volume_id: z.string(), deleted: z.boolean() },
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ volume_id, idempotency_key }) => {
-    const intent = { volume_id }; const key = volumeOperationKey('volume_delete', intent, idempotency_key);
+  }, async ({ volume_id }, extra) => {
     try {
-      const volume = await client.volumes.delete(volume_id, { idempotencyKey: key });
-      retainVolumeOperationKey('volume_delete', intent, key, volume);
-      return { content: [text(`deletion queued for volume ${volume_id} (${volume.state}); retry key ${key}`)], structuredContent: operationResult(key, { volume }) };
+      await client.volumes.delete(volume_id, volumeWait(extra.signal));
+      return { content: [text(`deleted volume ${volume_id}`)], structuredContent: { volume_id, deleted: true } };
     } catch (e) { return volumeErr(e); }
   });
 
   if (canRegister('manage', 'volume_attach')) server.registerTool('volume_attach', {
-    title: 'Attach volume', description: 'Hot-attach a named volume to a running sandbox. Shared Volume subpath and ro/rw mode are enforced at the mount boundary.',
-    inputSchema: { volume_id: volumeIdSchema, sandbox_id: stableIdSchema, mount_path: z.string().min(1).max(255), subpath: z.string().max(1024).optional(), mode: z.enum(['rw', 'ro']).default('rw'), idempotency_key: idempotencyKeySchema },
-    outputSchema: { attachment: z.union([
-      z.object({ id: z.string(), state: z.string(), sandbox_id: z.string(), mount_path: z.string() }).passthrough(),
-      z.object({ id: z.string(), attachment_id: z.string(), sandbox_id: z.string(), mount_path: z.string(), state: z.string().optional() }).passthrough(),
-      juicefsOperationSchema,
-    ]), idempotency_key: z.string().uuid() },
+    title: 'Mount volume', description: 'Mount a volume into a running sandbox at mount_path. read_only and sub_path are enforced at the mount. Repeating an identical mount returns it.',
+    inputSchema: {
+      volume_id: volumeIdSchema, sandbox_id: stableIdSchema, mount_path: z.string().min(1).max(255).describe('Absolute guest path.'),
+      read_only: z.boolean().default(false), sub_path: z.string().max(1024).optional().describe('Mount only this directory of the volume (volume-relative).'),
+    },
+    outputSchema: { mount: mountSchema },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ volume_id, sandbox_id, mount_path, subpath, mode, idempotency_key }) => {
-    const intent = { volume_id, sandbox_id, mount_path, subpath: subpath ?? null, mode }; const key = volumeOperationKey('volume_attach', intent, idempotency_key);
+  }, async ({ volume_id, sandbox_id, mount_path, read_only, sub_path }, extra) => {
     try {
       const notes: string[] = [];
       const { id } = await resolveSandbox(sandbox_id, 'net', notes);
-      const attachment = await client.volumes.attach(volume_id, id, { mountPath: mount_path, subpath, mode, idempotencyKey: key });
-      retainVolumeOperationKey('volume_attach', intent, key, attachment);
-      const local = 'attachment_id' in attachment;
-      const attachmentId = local ? attachment.attachment_id : attachment.id;
-      const attachmentMode = local ? 'rw' : ('mode' in attachment ? attachment.mode : 'pending');
-      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} attachment ${attachmentId}: ${id}:${mount_path} (${attachmentMode}, ${attachment.state ?? 'attached'}); retry key ${key}`)], structuredContent: operationResult(key, { attachment }) };
+      const mount = await client.volumes.mount(volume_id, id, mount_path, { readOnly: read_only, subPath: sub_path, ...volumeWait(extra.signal) });
+      const head = notes.map((n) => `[${n}] `).join('');
+      return { content: [text(`${head}mounted ${volume_id} at ${mount.sandbox_id}:${mount.mount_path} (${mount.read_only ? 'ro' : 'rw'}, ${mount.status})`)], structuredContent: { mount } };
     }
     catch (e) { return volumeErr(e, { sandboxId: sandbox_id }); }
   });
 
   if (canRegister('manage', 'volume_detach')) server.registerTool('volume_detach', {
-    title: 'Detach volume', description: 'Detach a volume. For Shared Volumes select the exact sandbox and mount path.',
-    inputSchema: { volume_id: volumeIdSchema, sandbox_id: stableIdSchema.optional(), mount_path: z.string().min(1).max(255).optional(), idempotency_key: idempotencyKeySchema },
-    outputSchema: { attachment: z.union([z.object({ id: z.string(), state: z.string() }).passthrough(), juicefsOperationSchema]), idempotency_key: z.string().uuid() },
+    title: 'Unmount volume', description: 'Unmount a volume from a sandbox. mount_path is needed only when the volume is mounted at several paths in that sandbox.',
+    inputSchema: { volume_id: volumeIdSchema, sandbox_id: stableIdSchema, mount_path: z.string().min(1).max(255).optional() },
+    outputSchema: { volume_id: z.string(), sandbox_id: z.string(), mount_path: z.string().nullable(), detached: z.boolean() },
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ volume_id, sandbox_id, mount_path, idempotency_key }) => {
-    const intent = { volume_id, sandbox_id: sandbox_id ?? null, mount_path: mount_path ?? null }; const key = volumeOperationKey('volume_detach', intent, idempotency_key);
+  }, async ({ volume_id, sandbox_id, mount_path }, extra) => {
     try {
       const notes: string[] = [];
-      const selectedSandbox = sandbox_id === undefined
-        ? (confined ? (await resolveSandbox(undefined, 'net', notes)).id : undefined)
-        : (await resolveSandbox(sandbox_id, 'net', notes)).id;
-      const attachment = await client.volumes.detach(volume_id, { sandboxId: selectedSandbox, mountPath: mount_path, idempotencyKey: key });
-      retainVolumeOperationKey('volume_detach', intent, key, attachment);
-      return { content: [text(`${notes.map((n) => `[${n}]`).join(' ')} detached ${attachment.id} (${attachment.state}); retry key ${key}`)], structuredContent: operationResult(key, { attachment }) };
+      const { id } = await resolveSandbox(sandbox_id, 'net', notes);
+      await client.volumes.unmount(volume_id, id, { mountPath: mount_path, ...volumeWait(extra.signal) });
+      const head = notes.map((n) => `[${n}] `).join('');
+      return {
+        content: [text(`${head}unmounted ${volume_id} from ${id}${mount_path ? `:${mount_path}` : ''}`)],
+        structuredContent: { volume_id, sandbox_id: id, mount_path: mount_path ?? null, detached: true },
+      };
     }
     catch (e) { return volumeErr(e, { sandboxId: sandbox_id }); }
   });
@@ -1423,33 +1431,45 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Merge Git project branch', description: 'Request one durable host-side Git project merge; inspect project merges for persisted conflict results.', inputSchema: { project_id: stableIdSchema, source_branch: z.string().min(1).max(255), target_branch: z.string().min(1).max(255), expected_target: z.string().regex(/^[0-9a-f]{40,64}$/i).optional(), message: z.string().max(512).optional(), idempotency_key: idempotencyKeySchema }, outputSchema: { result: z.object({ merge_id: z.string(), operation: z.object({ id: z.string(), state: z.string(), kind: z.string() }).passthrough() }).passthrough(), idempotency_key: z.string().uuid() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ project_id, source_branch, target_branch, expected_target, message, idempotency_key }) => { const intent = { project_id, source_branch, target_branch, expected_target: expected_target ?? null, message: message ?? null }; const key = volumeOperationKey('volume_git_project_merge', intent, idempotency_key); try { const result = await client.volumes.git.projects.merge(project_id, { sourceBranch: source_branch, targetBranch: target_branch, expectedTarget: expected_target, message }, { idempotencyKey: key }); retainVolumeOperationKey('volume_git_project_merge', intent, key, result); return { content: [text(`Git merge ${result.merge_id} requested (${result.operation.id}); retry key ${key}`)], structuredContent: operationResult(key, { result }) }; } catch (e) { return volumeErr(e); } });
 
+  // Volume file tools. A path is volume-relative; '' is the volume root.
+  const VOLUME_LIST_MAX = 1000;
   if (canVolumeRegister('read')) server.registerTool('volume_files_list', {
-    title: 'List Shared Volume files', description: 'List a Shared Volume directory, paginated. File paths are confined to the volume.',
-    inputSchema: { volume_id: volumeIdSchema, path: z.string().max(1024).default(''), cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(1000).default(100) },
-    outputSchema: { path: z.string(), entries: z.array(z.object({ path: z.string() }).passthrough()), next_cursor: z.string().nullable() },
+    title: 'List volume files', description: `List a directory of a volume (recursive walks the whole tree below it). Shows at most ${VOLUME_LIST_MAX} entries; narrow path for more.`,
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().max(1024).default(''), recursive: z.boolean().default(false) },
+    outputSchema: {
+      path: z.string(),
+      entries: z.array(z.object({ path: z.string(), type: z.string(), size: z.number(), mtime: z.string() }).passthrough()),
+      truncated: z.boolean(), total: z.number().int(),
+    },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ volume_id, path, cursor, limit }) => {
-    try { await requireObjectFuseVolume(volume_id); const page = await client.volumes.files.list(volume_id, { path, cursor, limit }); return { content: [text(page.entries.length ? page.entries.map((e) => e.path).join('\n') : 'Empty directory.')], structuredContent: page }; }
-    catch (e) { return errResult(e); }
+  }, async ({ volume_id, path, recursive }) => {
+    try {
+      const all = await client.volumes.files.list(volume_id, { path, recursive });
+      const { items: entries, truncated, total } = capList(all, VOLUME_LIST_MAX);
+      const lines = entries.map((e) => `${e.type === 'directory' ? `${e.path}/` : e.path}${e.type === 'file' ? `  ${e.size}` : ''}`);
+      if (truncated) lines.push(`[showing ${entries.length} of ${total} entries; list a narrower path]`);
+      return { content: [text(lines.length ? lines.join('\n') : 'Empty directory.')], structuredContent: { path, entries, truncated, total } };
+    }
+    catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('read')) server.registerTool('volume_file_stat', {
-    title: 'Stat Shared Volume file', description: 'Get size, ETag, content type, and last-modified time for one Shared Volume file.',
+    title: 'Stat volume file', description: 'Get the type, size, and last-modified time of one path in a volume.',
     inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024) },
     outputSchema: { file: z.object({ path: z.string(), size_bytes: z.number() }).passthrough() },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ volume_id, path }) => {
-    try { await requireObjectFuseVolume(volume_id); const file = await client.volumes.files.stat(volume_id, path); return { content: [text(JSON.stringify(file, null, 2))], structuredContent: { file } }; }
-    catch (e) { return errResult(e); }
+    try { const file = await client.volumes.files.stat(volume_id, path); return { content: [text(JSON.stringify(file, null, 2))], structuredContent: { file } }; }
+    catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_mkdir', {
-    title: 'Create Shared Volume directory', description: 'Create an empty-directory marker in a Shared Volume.',
+    title: 'Create volume directory', description: 'Create a directory in a volume.',
     inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024) },
     outputSchema: { path: z.string(), type: z.string() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, path }) => {
-    try { await requireObjectFuseVolume(volume_id); const result = await client.volumes.files.mkdir(volume_id, path); return { content: [text(`created directory ${result.path}`)], structuredContent: result }; }
-    catch (e) { return errResult(e); }
+    try { const result = await client.volumes.files.mkdir(volume_id, path); return { content: [text(`created directory ${result.path}`)], structuredContent: result }; }
+    catch (e) { return volumeErr(e); }
   });
 
   const VOLUME_FILE_MAX = 5 * 1024 * 1024;
@@ -1458,7 +1478,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const advertised = response.headers.get('content-length');
     if (advertised && /^\d+$/.test(advertised) && Number(advertised) > maxBytes) {
       await response.body?.cancel();
-      throw new Error(`download is ${advertised} bytes; MCP downloads are capped at ${maxBytes} bytes`);
+      throw new Error(`download is ${advertised} bytes; MCP downloads are capped at ${maxBytes} bytes. Read it in pieces with offset and length.`);
     }
     if (!response.body) return new Uint8Array();
     const reader = response.body.getReader();
@@ -1471,7 +1491,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         total += next.value.byteLength;
         if (total > maxBytes) {
           await reader.cancel();
-          throw new Error(`download exceeds the MCP ${maxBytes}-byte limit; use volume_file_presign for large files`);
+          throw new Error(`download exceeds the MCP ${maxBytes}-byte limit. Read it in pieces with offset and length.`);
         }
         chunks.push(next.value);
       }
@@ -1483,8 +1503,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_upload', {
-    title: 'Upload Shared Volume file',
-    description: 'Upload a small file directly to an unmounted Shared Volume. Content is capped at 5 MB; use the SDK/CLI streaming upload up to the control-plane limit or a mounted volume for larger files. Upload presigns are disabled by the current rollout policy.',
+    title: 'Upload volume file',
+    description: 'Write a small file into a volume, replacing any file at that path. Content is capped at 5 MB per call; use the SDK or CLI for larger files, or write through a mounted volume.',
     inputSchema: {
       volume_id: volumeIdSchema,
       path: z.string().min(1).max(1024),
@@ -1496,7 +1516,6 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume_id, path, content, encoding, content_type }) => {
     try {
-      await requireObjectFuseVolume(volume_id);
       let body: string | Uint8Array = content;
       if (encoding === 'base64') {
         if (content.length > VOLUME_FILE_B64_MAX_CHARS || !/^[A-Za-z0-9+/]*={0,2}$/.test(content) || content.length % 4 !== 0) {
@@ -1506,66 +1525,76 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       }
       if (body instanceof Uint8Array && body.byteLength > VOLUME_FILE_MAX) return errText('decoded content exceeds the 5 MB MCP upload limit');
       if (typeof body === 'string' && new TextEncoder().encode(body).byteLength > VOLUME_FILE_MAX) return errText('UTF-8 content exceeds the 5 MB MCP upload limit');
-      const result = await client.volumes.files.upload(volume_id, path, body, { contentType: content_type });
-      return { content: [text(`uploaded ${result.path} (${result.size_bytes} bytes) `)], structuredContent: result };
-    } catch (e) { return errResult(e); }
+      const result = await client.volumes.files.upload(volume_id, path, body, { contentType: content_type, multipart: 'never' });
+      return { content: [text(`uploaded ${result.path} (${result.size_bytes} bytes)`)], structuredContent: { path: result.path, size_bytes: result.size_bytes } };
+    } catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('read')) server.registerTool('volume_file_download', {
-    title: 'Download Shared Volume file',
-    description: 'Download a small Shared Volume file directly into the MCP result. Responses are capped at 5 MB; use volume_file_presign for large files.',
-    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), encoding: z.enum(['utf8', 'base64']).default('utf8') },
-    outputSchema: { path: z.string(), content: z.string(), encoding: z.string(), size_bytes: z.number().int() },
+    title: 'Download volume file',
+    description: 'Read a volume file into the MCP result, capped at 5 MB per call. offset and length read one byte range of a larger file.',
+    inputSchema: {
+      volume_id: volumeIdSchema, path: z.string().min(1).max(1024), encoding: z.enum(['utf8', 'base64']).default('utf8'),
+      offset: z.number().int().min(0).optional().describe('First byte to read (default 0).'),
+      length: z.number().int().min(1).max(VOLUME_FILE_MAX).optional().describe('Bytes to read from offset (default: to the end, within the 5 MB cap).'),
+    },
+    outputSchema: { path: z.string(), content: z.string(), encoding: z.string(), size_bytes: z.number().int(), offset: z.number().int(), etag: z.string().nullable() },
     annotations: { readOnlyHint: true, openWorldHint: true },
-  }, async ({ volume_id, path, encoding }) => {
+  }, async ({ volume_id, path, encoding, offset, length }) => {
     try {
-      await requireObjectFuseVolume(volume_id);
-      const response = await client.volumes.files.download(volume_id, path);
+      const range = offset !== undefined || length !== undefined
+        ? { start: offset ?? 0, end: length !== undefined ? (offset ?? 0) + length - 1 : undefined }
+        : undefined;
+      const response = await client.volumes.files.read(volume_id, path, { range });
       const bytes = await readVolumeResponse(response, VOLUME_FILE_MAX);
       const content = encoding === 'base64'
         ? Buffer.from(bytes).toString('base64')
         : new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-      return { content: [text(`downloaded ${path} (${bytes.byteLength} bytes)`), text(content)], structuredContent: { path, content, encoding, size_bytes: bytes.byteLength } };
-    } catch (e) { return errResult(e); }
+      const start = range?.start ?? 0;
+      return {
+        content: [text(`downloaded ${path} (${bytes.byteLength} bytes${range ? ` from offset ${start}` : ''})`), text(content)],
+        structuredContent: { path, content, encoding, size_bytes: bytes.byteLength, offset: start, etag: response.headers.get('etag') },
+      };
+    } catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_delete', {
-    title: 'Delete Shared Volume file', description: 'Irreversibly delete a Shared Volume file or recursive directory. Recursive API deletion is atomic-at-admission and capped at 10,000 objects; larger trees must be removed in smaller subtrees or through a mounted volume.',
+    title: 'Delete volume file', description: 'Irreversibly delete a file, or a directory tree with recursive=true (a non-empty directory without it is refused).',
     inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), recursive: z.boolean().default(false) },
-    outputSchema: { path: z.string(), deleted: z.number(), recursive: z.boolean() }, annotations: { destructiveHint: true, openWorldHint: true },
+    outputSchema: { path: z.string(), recursive: z.boolean(), deleted: z.boolean() }, annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume_id, path, recursive }) => {
-    try { await requireObjectFuseVolume(volume_id); const result = await client.volumes.files.delete(volume_id, path, { recursive }); return { content: [text(`deleted ${result.deleted} object(s) at ${result.path}`)], structuredContent: result }; }
-    catch (e) { return errResult(e); }
+    try {
+      await client.volumes.files.remove(volume_id, path, { recursive });
+      return { content: [text(`deleted ${path}${recursive ? ' (recursive)' : ''}`)], structuredContent: { path, recursive, deleted: true } };
+    }
+    catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_copy', {
-    title: 'Copy Shared Volume file', description: 'Copy a file within a Shared Volume. Destination creation is atomic, but the source is not locked.',
-    inputSchema: { volume_id: volumeIdSchema, source_path: z.string().min(1).max(1024), destination_path: z.string().min(1).max(1024) },
-    outputSchema: { result: z.object({}).passthrough() }, annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ volume_id, source_path, destination_path }) => {
-    try { await requireObjectFuseVolume(volume_id); const result = await client.volumes.files.copy(volume_id, source_path, destination_path); return { content: [text(`copied ${source_path} → ${destination_path}`)], structuredContent: { result } }; }
-    catch (e) { return errResult(e); }
+    title: 'Copy volume files', description: 'Copy within a volume. One source copies to destination_path; several copy into the directory destination_path. Directories need recursive=true.',
+    inputSchema: {
+      volume_id: volumeIdSchema,
+      source_path: z.union([z.string().min(1).max(1024), z.array(z.string().min(1).max(1024)).min(1).max(1000)]),
+      destination_path: z.string().min(1).max(1024),
+      recursive: z.boolean().default(false),
+    },
+    outputSchema: { source_paths: z.array(z.string()), destination_path: z.string(), recursive: z.boolean() }, annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id, source_path, destination_path, recursive }) => {
+    const sources = Array.isArray(source_path) ? source_path : [source_path];
+    try {
+      await client.volumes.files.copy(volume_id, sources, destination_path, { recursive });
+      return { content: [text(`copied ${sources.join(', ')} → ${destination_path}`)], structuredContent: { source_paths: sources, destination_path, recursive } };
+    }
+    catch (e) { return volumeErr(e); }
   });
 
   if (canVolumeRegister('write')) server.registerTool('volume_file_move', {
-    title: 'Move Shared Volume file', description: 'Move a file within a Shared Volume (copy + delete; explicitly non-atomic).',
+    title: 'Move volume file', description: 'Move or rename a path within a volume.',
     inputSchema: { volume_id: volumeIdSchema, source_path: z.string().min(1).max(1024), destination_path: z.string().min(1).max(1024) },
     outputSchema: { result: z.object({}).passthrough() }, annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume_id, source_path, destination_path }) => {
-    try { await requireObjectFuseVolume(volume_id); const result = await client.volumes.files.move(volume_id, source_path, destination_path); return { content: [text(`moved ${source_path} → ${destination_path} (non-atomic)`)], structuredContent: { result } }; }
-    catch (e) { return errResult(e); }
-  });
-
-  if (canVolumeRegister('read')) server.registerTool('volume_file_presign', {
-    title: 'Presign Shared Volume download', description: 'Mint a short-lived, path-bound download URL. Upload presigns are disabled because they bypass write leases and quota admission. Do not log or publish the returned URL.',
-    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), operation: z.literal('download').default('download'), expires_in: z.number().int().min(60).max(3600).default(900), content_type: z.string().max(255).optional() },
-    outputSchema: { path: z.string(), operation: z.string(), url: z.string(), expires_in: z.number() }, annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ volume_id, path, operation, expires_in, content_type }) => {
-    try {
-      await requireObjectFuseVolume(volume_id);
-      const result = await client.volumes.files.presign(volume_id, { path, operation, expiresIn: expires_in, contentType: content_type });
-      return { content: [text(`${operation} URL for ${path}; expires in ${result.expires_in}s\n${result.url}`)], structuredContent: result };
-    } catch (e) { return errResult(e); }
+    try { const result = await client.volumes.files.move(volume_id, source_path, destination_path); return { content: [text(`moved ${source_path} → ${destination_path}`)], structuredContent: { result } }; }
+    catch (e) { return volumeErr(e); }
   });
 
   if (enabled('read')) server.registerTool('sandbox_list', {

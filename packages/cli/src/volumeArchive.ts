@@ -1,54 +1,58 @@
-// Directory transfer for `pt volume files upload|download` on JuiceFS volumes.
+// Directory transfer for `pt volume files upload|download`.
 //
-// A directory goes up as tar batches (each at most ARCHIVE_BATCH_BYTES of file
-// data) to PUT /v1/volumes/:id/files/archive and comes down as one streamed
-// tar from GET .../files/archive, piped into the local `tar`. One request per
-// batch instead of one per file is what makes a tree of small files fast.
+// Upload: a tree is planned into tar batches (each at most ARCHIVE_BATCH_BYTES
+// of file data) sent as the entries of one batch upload session; files larger
+// than that go as parts of the same session. Download: a directory comes down
+// as one streamed tar, piped into the local `tar`. One request per batch
+// instead of one per file is what makes a tree of small files fast.
 
 import { spawn } from 'node:child_process';
-import { closeSync, lstatSync, openSync, readdirSync, readSync, writeSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 
+/** The largest file an entries batch may carry, and the file data per batch. */
 export const ARCHIVE_BATCH_BYTES = 64 * 1024 * 1024;
 
 export type ArchivePlan = {
-  /** Each batch: relative paths (directories first) packed into one tar. */
-  batches: string[][];
-  /** Files too large for a batch; uploaded with a single-file PUT each. */
+  /** Every directory below the root, parents before children. */
+  dirs: string[];
+  /** Files that fit an entries batch (at most ARCHIVE_BATCH_BYTES each). */
+  files: Array<{ rel: string; size: number }>;
+  /** Files too large for a batch; sent as parts. */
   large: Array<{ rel: string; size: number }>;
   /** Symlinks and devices. */
   skipped: string[];
-  files: number;
-  directories: number;
 };
 
-/** Walk `root` and group its entries into upload batches. */
+/** Walk `root` into what an upload sends. */
 export function planArchive(root: string, batchBytes = ARCHIVE_BATCH_BYTES): ArchivePlan {
-  const dirs: string[] = [];
-  const files: Array<{ rel: string; size: number }> = [];
-  const skipped: string[] = [];
+  const plan: ArchivePlan = { dirs: [], files: [], large: [], skipped: [] };
   const walk = (rel: string) => {
     for (const name of readdirSync(join(root, rel)).sort()) {
       const child = rel ? `${rel}/${name}` : name;
       const st = lstatSync(join(root, child));
-      if (st.isDirectory()) { dirs.push(child); walk(child); }
-      else if (st.isFile()) files.push({ rel: child, size: st.size });
-      else skipped.push(child);
+      if (st.isDirectory()) { plan.dirs.push(child); walk(child); }
+      else if (st.isFile()) (st.size > batchBytes ? plan.large : plan.files).push({ rel: child, size: st.size });
+      else plan.skipped.push(child);
     }
   };
   walk('');
-  const batches: string[][] = [];
-  const large: Array<{ rel: string; size: number }> = [];
-  let current: string[] = [...dirs];
+  return plan;
+}
+
+/** Group items into batches of at most `maxBytes` of data and `maxCount`
+ * items each, in order. The count bound keeps tar header overhead small. */
+export function batchBySize<T extends { size: number }>(items: readonly T[], maxBytes = ARCHIVE_BATCH_BYTES, maxCount = 4096): T[][] {
+  const batches: T[][] = [];
+  let current: T[] = [];
   let bytes = 0;
-  for (const f of files) {
-    if (f.size > batchBytes) { large.push(f); continue; }
-    if (bytes + f.size > batchBytes && current.length) { batches.push(current); current = []; bytes = 0; }
-    current.push(f.rel);
-    bytes += f.size;
+  for (const item of items) {
+    if (current.length && (bytes + item.size > maxBytes || current.length >= maxCount)) { batches.push(current); current = []; bytes = 0; }
+    current.push(item);
+    bytes += item.size;
   }
   if (current.length) batches.push(current);
-  return { batches, large, skipped, files: files.length, directories: dirs.length };
+  return batches;
 }
 
 function run(cmd: string, args: string[], opts: { stdin?: ReadableStream<Uint8Array> | null; cwd?: string } = {}): Promise<void> {
@@ -111,42 +115,45 @@ function padding(size: number): Buffer {
   return Buffer.alloc((BLOCK - (size % BLOCK)) % BLOCK);
 }
 
+/** One tar entry: a directory when `source` is absent, else that local file. */
+export type TarEntry = { name: string; source?: string };
+
 /**
- * Pack `entries` (relative to `root`, directories first) into the tar file
- * `out`. Written here rather than by the system tar so names keep their exact
- * bytes (macOS bsdtar rewrites them to NFD, which the API's NFC paths then
- * cannot address) and no AppleDouble `._*` or xattr records are added.
+ * Pack `entries` (directories first) into one in-memory tar. Names are the
+ * volume-relative paths the files land at. Written here rather than by the
+ * system tar so names keep their exact bytes (macOS bsdtar rewrites them to
+ * NFD, which the API's NFC paths then cannot address) and no AppleDouble `._*`
+ * or xattr records are added. A batch is bounded by ARCHIVE_BATCH_BYTES.
  */
-export async function buildTar(root: string, entries: string[], out: string): Promise<void> {
-  const fd = openSync(out, 'w');
-  try {
-    const chunk = Buffer.alloc(1 << 20);
-    for (const rel of entries) {
-      const st = lstatSync(join(root, rel));
-      const dir = st.isDirectory();
-      const name = Buffer.from(dir ? `${rel}/` : rel, 'utf8');
-      const size = dir ? 0 : st.size;
-      if (name.length > 100) {
-        const pax = paxRecord('path', name);
-        writeSync(fd, ustarHeader(Buffer.from('PaxHeader', 'ascii'), 'x', pax.length, 0o644, st.mtimeMs / 1000));
-        writeSync(fd, Buffer.concat([pax, padding(pax.length)]));
-      }
-      writeSync(fd, ustarHeader(name, dir ? '5' : '0', size, st.mode, st.mtimeMs / 1000));
-      if (dir) continue;
-      const src = openSync(join(root, rel), 'r');
-      try {
-        let copied = 0;
-        while (copied < size) {
-          const n = readSync(src, chunk, 0, Math.min(chunk.length, size - copied), copied);
-          if (n <= 0) throw new Error(`${rel} changed size while it was archived`);
-          writeSync(fd, chunk, 0, n);
-          copied += n;
-        }
-      } finally { closeSync(src); }
-      writeSync(fd, padding(size));
+export function buildTar(entries: TarEntry[]): Buffer {
+  const out: Buffer[] = [];
+  for (const entry of entries) {
+    const st = entry.source === undefined ? undefined : lstatSync(entry.source);
+    const dir = st === undefined;
+    const name = Buffer.from(dir ? `${entry.name}/` : entry.name, 'utf8');
+    const size = st?.size ?? 0;
+    const mode = st?.mode ?? 0o755;
+    const mtime = (st?.mtimeMs ?? Date.now()) / 1000;
+    if (name.length > 100) {
+      const pax = paxRecord('path', name);
+      out.push(ustarHeader(Buffer.from('PaxHeader', 'ascii'), 'x', pax.length, 0o644, mtime), pax, padding(pax.length));
     }
-    writeSync(fd, Buffer.alloc(BLOCK * 2));
-  } finally { closeSync(fd); }
+    out.push(ustarHeader(name, dir ? '5' : '0', size, mode, mtime));
+    if (dir) continue;
+    const data = Buffer.alloc(size);
+    const fd = openSync(entry.source!, 'r');
+    try {
+      let copied = 0;
+      while (copied < size) {
+        const n = readSync(fd, data, copied, size - copied, copied);
+        if (n <= 0) throw new Error(`${entry.source} changed size while it was archived`);
+        copied += n;
+      }
+    } finally { closeSync(fd); }
+    out.push(data, padding(size));
+  }
+  out.push(Buffer.alloc(BLOCK * 2));
+  return Buffer.concat(out);
 }
 
 /** Extract a streamed tar into `dest`. */

@@ -52,43 +52,60 @@ const secretRefs = (v: unknown): string[] =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-export type CliVolumeAttachment = {
-  volume_id: string;
+export type CliVolumeMount = {
+  volume: string;
   mount_path: string;
-  subpath: string;
-  mode: 'rw' | 'ro';
+  read_only?: boolean;
+  sub_path?: string;
 };
 
-/** Parse repeatable create-time volume descriptors. The compact spelling is
- * `vol_id:/mount/path[:subpath[:rw|ro]]`; JSON is accepted when a path needs a
- * literal colon. Validation remains authoritative in the control plane. */
-export function volumeAttachmentRefs(value: unknown): CliVolumeAttachment[] {
+/** Parse repeatable create-time volume mounts. The compact spelling is
+ * `<volume>:/mount/path[:sub/path][:ro|rw]` where <volume> is an id (vol_...)
+ * or a name; JSON ({"volume","mount_path","read_only","sub_path"}) is accepted
+ * when a path needs a literal colon. Validation remains authoritative in the
+ * control plane. */
+export function volumeMountRefs(value: unknown): CliVolumeMount[] {
   const raw = value === undefined ? [] : (Array.isArray(value) ? value : [value]);
   return raw.map((entry) => {
     const text = String(entry).trim();
-    let parsed: Record<string, unknown>;
+    let volume: string;
+    let mountPath: string;
+    let subPath = '';
+    let readOnly = false;
     if (text.startsWith('{')) {
+      let parsed: Record<string, unknown>;
       try { parsed = JSON.parse(text); }
-      catch { throw new CliError('invalid --volume JSON', 'pass {"volume_id":"vol_...","mount_path":"/mnt/data","subpath":"","mode":"rw"}'); }
+      catch { throw new CliError('invalid --volume JSON', 'pass {"volume":"data","mount_path":"/mnt/data","read_only":false,"sub_path":""}'); }
+      volume = String(parsed.volume ?? '');
+      mountPath = String(parsed.mount_path ?? '');
+      subPath = String(parsed.sub_path ?? '');
+      if (parsed.read_only !== undefined && typeof parsed.read_only !== 'boolean') throw new CliError('invalid --volume JSON', 'read_only must be true or false');
+      readOnly = parsed.read_only === true;
     } else {
       const parts = text.split(':');
       if (parts.length < 2 || parts.length > 4) {
-        throw new CliError('invalid --volume descriptor', 'use vol_id:/mount/path[:subpath[:rw|ro]], or a JSON object');
+        throw new CliError('invalid --volume', 'use <volume>:/mount/path[:sub/path][:ro|rw], or a JSON object');
       }
-      parsed = { volume_id: parts[0], mount_path: parts[1], subpath: parts[2] ?? '', mode: parts[3] ?? 'rw' };
+      [volume, mountPath] = [parts[0]!, parts[1]!];
+      const rest = parts.slice(2);
+      const last = rest[rest.length - 1];
+      if (last === 'ro' || last === 'rw') { readOnly = last === 'ro'; rest.pop(); }
+      if (rest.length > 1) throw new CliError('invalid --volume access', 'the last field must be ro or rw');
+      subPath = rest[0] ?? '';
     }
-    const volumeId = String(parsed.volume_id ?? '');
-    const mountPath = String(parsed.mount_path ?? '');
-    const subpath = String(parsed.subpath ?? '');
-    const mode = String(parsed.mode ?? 'rw');
-    if (!volumeId || !mountPath.startsWith('/')) {
-      throw new CliError('invalid --volume descriptor', 'volume_id and an absolute mount_path are required');
+    if (!volume || !mountPath.startsWith('/')) {
+      throw new CliError('invalid --volume', 'a volume (id or name) and an absolute mount path are required');
     }
-    if (mode !== 'rw' && mode !== 'ro') {
-      throw new CliError('invalid --volume mode', 'mode must be rw or ro');
-    }
-    return { volume_id: volumeId, mount_path: mountPath, subpath, mode };
+    return { volume, mount_path: mountPath, ...(readOnly ? { read_only: true } : {}), ...(subPath ? { sub_path: subPath } : {}) };
   });
+}
+
+/** Clone and fork carry the source's volume mounts unless told to omit them. */
+function volumesPolicy(args: Record<string, unknown>): 'reattach' | 'omit' | undefined {
+  const value = args.volumes;
+  if (value === undefined) return undefined;
+  if (value !== 'reattach' && value !== 'omit') throw new CliError('--volumes must be reattach or omit', 'to copy a volume, snapshot it: pt volume snapshots create <volume>');
+  return value;
 }
 
 // Any *fail*/*error* state (failed, failed-start, error, boot-error…) or a
@@ -103,7 +120,9 @@ async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): 
   try {
     for (;;) {
       const sb = await ctx.client.get(`/v1/sandboxes/${id}`);
-      if (sb.state === state) return sb;
+      // Volumes are mounted just after the sandbox starts; wait for them too.
+      const mounting = state === 'running' && (sb.volume_attachments ?? []).some((a: any) => a.state === 'pending');
+      if (sb.state === state && !mounting) return sb;
       if (isDoomed(sb.state)) throw new CliError(`sandbox ${id} → ${sb.state}${sb.errorMessage ? `: ${sb.errorMessage}` : ''} (waiting for ${state})`, 'check `pt sandbox get` — the host may be unhealthy');
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
       sp.update(`waiting for ${id} → ${state}  (now ${sb.state})`);
@@ -169,8 +188,7 @@ const create = defineCommand({
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
-    volume: { type: 'string', description: 'Repeatable vol_id:/mount/path[:subpath[:rw|ro]] (Local and Shared may be mixed)' },
-    'volume-id': { type: 'string', description: 'Repeatable legacy Local Volume id shorthand' },
+    volume: { type: 'string', description: 'Mount a volume: <volume>:/mount/path[:sub/path][:ro|rw] (volume = id or name). Repeatable' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
   },
@@ -210,10 +228,8 @@ const create = defineCommand({
     // is attached with `pt sandbox secrets <id>`.
     const secrets = secretRefs(args.secret);
     if (secrets.length) body.secrets = secrets;
-    const volumeSpecs = volumeAttachmentRefs(args.volume);
-    if (volumeSpecs.length) body.volumes = volumeSpecs;
-    const legacyVolumeIds = secretRefs(args['volume-id']);
-    if (legacyVolumeIds.length) body.volume_ids = legacyVolumeIds;
+    const volumeMounts = volumeMountRefs(args.volume);
+    if (volumeMounts.length) body.volumes = volumeMounts;
     const sp = spinner('creating sandbox');
     let sb;
     try {
@@ -601,12 +617,13 @@ const restoreFromBackup = defineCommand({
 });
 const fork = defineCommand({
   meta: { name: 'fork', description: 'Fork a running sandbox into a new one (snapshot + restore).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' }, 'volume-policy': { type: 'string', description: 'Required when attached volumes exist: omit, reattach, or clone' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' }, volumes: { type: 'string', description: 'reattach (default): mount the same volumes; omit: none' } },
   run: handler(async (ctx, args) => {
     const sp = spinner('forking');
     const body: Record<string, unknown> = {};
     if (args.name) body.name = args.name;
-    if (args['volume-policy']) body.volume_policy = args['volume-policy'];
+    const volumes = volumesPolicy(args);
+    if (volumes) body.volumes = volumes;
     const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, body).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` forked → ${r.id || ''} ${r.state ? stateColor(r.state) : ''}`);
     render(r, ctx.output);
@@ -614,11 +631,12 @@ const fork = defineCommand({
 });
 const clone = defineCommand({
   meta: { name: 'clone', description: 'Clone a sandbox from its latest (or a given) snapshot.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'string', description: 'Snapshot id (default: latest)' }, 'volume-policy': { type: 'string', description: 'Required when the snapshot records volumes: omit, reattach, or clone' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'string', description: 'Snapshot id (default: latest)' }, volumes: { type: 'string', description: 'reattach (default): mount the same volumes; omit: none' } },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
     if (args.snapshot) body.snapshot_id = args.snapshot;
-    if (args['volume-policy']) body.volume_policy = args['volume-policy'];
+    const volumes = volumesPolicy(args);
+    if (volumes) body.volumes = volumes;
     const r = await ctx.client.post(`/v1/sandboxes/${args.id}/clone`, body);
     note(ctx, paint.green('✓') + ` cloned → ${r.id || ''}`);
     render(r, ctx.output);

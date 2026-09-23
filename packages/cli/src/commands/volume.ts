@@ -1,36 +1,26 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, createWriteStream, mkdirSync, openSync, readSync, statSync } from 'node:fs';
+import { basename, join, resolve as resolvePath } from 'node:path';
+import { once } from 'node:events';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { defineCommand } from 'citty';
+import {
+  NotFoundError, PlatinumError, QuotaExceededError, ServiceUnavailableError, ValidationError,
+  VOLUME_UPLOAD_PART_BYTES,
+  type Platinum, type Volume, type VolumeFileEntry, type VolumeMount, type VolumeSnapshot, type VolumeWaitOptions,
+} from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, resourceIdSegment, sdk, spinner, viaSdk } from '../util';
-import type { Ctx } from '../context';
-import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { PlatinumError, MULTIPART_UPLOAD_THRESHOLD, type MultipartUploadProgress } from '@platinum-dev/sdk';
+import { CliError, type Ctx } from '../context';
 import { render, paint, type Column } from '../output';
-import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { buildTar, extractTar, planArchive } from '../volumeArchive';
-
-type BunStreamingIO = {
-  file(path: string): Blob & { exists(): Promise<boolean> };
-  write(path: string, data: Response): Promise<number>;
-};
-
-function bunStreamingIO(): BunStreamingIO {
-  // The distributed CLI runs on Bun. Keeping the lookup dynamic preserves a
-  // useful error for an accidentally node-launched source checkout without
-  // forcing Bun's ambient types on the Node-compatible TypeScript build.
-  const runtime = (globalThis as typeof globalThis & { Bun?: BunStreamingIO }).Bun;
-  if (!runtime) throw new Error('pt volume files upload/download requires the Bun CLI runtime');
-  return runtime;
-}
+import { ARCHIVE_BATCH_BYTES, batchBySize, buildTar, extractTar, planArchive, type TarEntry } from '../volumeArchive';
 
 function lifecycleHeaders(key?: string): Record<string, string> {
   // One key per command run, minted before any I/O when the caller passes
   // none. The CLI never retries a request, so the key covers exactly one
   // request; lifecycleRequest() prints it if the outcome is unknown so the
   // command can be rerun with --idempotency-key to recover the same operation.
-  // The server ignores the header for Local and object-FUSE volumes.
   const value = key?.trim();
   if (key !== undefined && !value) throw new Error('--idempotency-key must not be empty');
   if (!value) return { 'idempotency-key': randomUUID() };
@@ -88,9 +78,9 @@ export async function waitForVolumeOperation(ctx: any, operationId: string, time
   throw new Error(`operation ${operationId} did not reach a terminal state within ${timeoutMs}ms`);
 }
 
-/** Initial create/checkpoint receipts carry operation_id but are not operation
- * rows. Only use a bare id when the response is visibly operation-shaped, so
- * --wait never turns a legacy Local/object-FUSE resource id into a poll URL. */
+/** Initial receipts carry operation_id but are not operation rows. Only use a
+ * bare id when the response is visibly operation-shaped, so --wait never turns
+ * a resource id into a poll URL. */
 export function lifecycleOperationId(result: any): string | undefined {
   if (typeof result?.operation_id === 'string') return result.operation_id;
   if (result?.kind && typeof result?.id === 'string') return result.id;
@@ -112,212 +102,392 @@ export async function renderVolumeLifecycle(ctx: any, result: any, wait: boolean
   render(result, ctx.output);
 }
 
-// Accept both legacy camelCase rows and the public snake_case projection while
-// older control planes roll forward.
-const COLS: Column[] = [
+// ── addressing, errors, waiting ─────────────────────────────────────────────
+
+const VOLUME_REF = /^[A-Za-z0-9._-]{1,128}$/;
+
+/** A volume argument: its id (vol_...) or its name. Checked before it becomes
+ * a URL segment, so "." and ".." can never walk the route. */
+export function volumeRef(value: unknown): string {
+  const ref = String(value ?? '');
+  if (!VOLUME_REF.test(ref) || ref === '.' || ref === '..') {
+    throw new CliError('volume must be its id (vol_...) or its name (1-64 of A-Z a-z 0-9 . _ -)');
+  }
+  return ref;
+}
+
+/** handler() for commands whose `volume` positional may be a name: the other
+ * resource ids keep the usual check, the volume gets volumeRef(). */
+function volumeHandler(fn: (ctx: Ctx, args: any) => unknown | Promise<unknown>) {
+  return handler(async (ctx, args) => {
+    if (args.volume !== undefined) volumeRef(args.volume);
+    for (const key of ['sandbox', 'snapshot', 'upload', 'project', 'workspace'] as const) {
+      if (args[key] !== undefined) resourceIdSegment(args[key], `${key} id`);
+    }
+    await fn(ctx, args);
+  }, { resourceIds: false });
+}
+
+/** The id behind a volume argument, for the routes that take an id only. */
+async function volumeIdOf(ctx: Ctx, ref: string): Promise<string> {
+  return ref.startsWith('vol_') ? resourceIdSegment(ref, 'volume id') : (await call(() => sdk(ctx).volumes.get(volumeRef(ref)))).id;
+}
+
+/**
+ * Run one SDK call and turn its failure into one actionable line: a hint keyed
+ * by the API's error code where the next step is obvious, the Retry-After on a
+ * 503, and the limit on a quota refusal. Everything else prints as every other
+ * command's `✗ (status) message [code]`.
+ */
+async function call<T>(fn: () => Promise<T>, hints: Record<string, string> = {}): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof PlatinumError) {
+      const body = e.body as { error?: string } | undefined;
+      const message = String(body?.error ?? e.message);
+      if (e instanceof ServiceUnavailableError) {
+        const permanent = (e.body as { retryable?: boolean } | undefined)?.retryable === false;
+        throw new CliError(`(503) ${message}`, permanent ? 'not enabled here; retrying will not help' : e.retryAfterSeconds ? `retry in ${e.retryAfterSeconds}s` : 'retry shortly');
+      }
+      if (e instanceof QuotaExceededError) {
+        const numbers = e.limit !== undefined ? ` (limit ${e.limit}${e.requested !== undefined ? `, requested ${e.requested}` : ''})` : '';
+        throw new CliError(`(${e.status}) ${message}${numbers}`, hints.quota_exceeded ?? 'see: pt volume limits');
+      }
+      const hint = e.code ? hints[e.code] : undefined;
+      if (hint) throw new CliError(`(${e.status}) ${message} [${e.code}]`, hint);
+      if (e.status === 0 && e instanceof ValidationError) throw new CliError(e.message);
+    }
+    return viaSdk(() => Promise.reject(e));
+  }
+}
+
+const waitArgs = {
+  wait: { type: 'boolean', default: true, description: 'Return the first answer instead of waiting until it settles' },
+  'timeout-ms': { type: 'string', description: 'Wait cap (default 300000)' },
+} as const;
+
+function waitOpts(args: Record<string, unknown>): VolumeWaitOptions {
+  const raw = args['timeout-ms'];
+  const timeoutMs = raw === undefined ? undefined : Number(raw);
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000)) {
+    throw new CliError('--timeout-ms must be an integer from 1 through 3600000');
+  }
+  return { wait: args.wait !== false, timeoutMs };
+}
+
+function positiveGiB(raw: unknown, what: string): number {
+  const gib = Number(raw);
+  if (!Number.isSafeInteger(gib) || gib < 1) throw new CliError(`${what} must be a positive whole number of GiB (2^30 bytes)`);
+  return gib;
+}
+
+// ── formatting ──────────────────────────────────────────────────────────────
+
+function bytes(n: number | null | undefined): string {
+  if (n === null || n === undefined) return '-';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return i === 0 ? `${v} B` : `${v.toFixed(v >= 10 ? 0 : 1)} ${units[i]}`;
+}
+
+const STATUS_PAINT: Record<string, (s: string) => string> = {
+  ready: paint.green, attached: paint.green, creating: paint.yellow, attaching: paint.yellow,
+  deleting: paint.yellow, detaching: paint.yellow, failed: paint.red,
+};
+const status = (s: string) => (STATUS_PAINT[s] ?? ((x: string) => x))(s);
+
+const VOLUME_COLS: Column[] = [
   { key: 'id' },
-  { key: 'name', get: (r) => r.name || '-' },
-  { key: 'kind', get: (r) => r.kind || 'local-legacy' },
-  { key: 'type', get: (r) => r.type || 'local' },
-  { key: 'driver', get: (r) => r.driver || (r.type === 'shared' ? 'object_fuse' : 'local') },
-  { key: 'size_gb', header: 'size(gb)', get: (r) => r.size_gb ?? r.sizeGb ?? '-' },
-  { key: 'state', get: (r) => r.state || '-' },
-  { key: 'deletion', get: (r) => r.deletion_error ? 'error' : r.deletion_completed_at ? 'complete' : r.deletion_started_at ? 'pending' : '-' },
-  { key: 'attachments', get: (r) => r.attachment_count ?? r.attachments?.length ?? (r.attachedTo ?? r.attached_to ? 1 : 0) },
+  { key: 'name' },
+  { key: 'status', get: (r) => status(r.status) },
+  { key: 'size', get: (r) => `${r.size_gib} GiB` },
+  { key: 'used', get: (r) => bytes(r.used_bytes) },
+  { key: 'created', get: (r) => r.created_at ?? '-' },
 ];
+const MOUNT_COLS: Column[] = [
+  { key: 'sandbox_id', header: 'sandbox' },
+  { key: 'mount_path', header: 'mount path' },
+  { key: 'access', get: (r) => (r.read_only ? 'ro' : 'rw') },
+  { key: 'sub_path', header: 'sub path', get: (r) => r.sub_path || '/' },
+  { key: 'status', get: (r) => status(r.status) },
+];
+const SNAPSHOT_COLS: Column[] = [
+  { key: 'id' },
+  { key: 'name', get: (r) => r.name ?? '-' },
+  { key: 'status', get: (r) => status(r.status) },
+  { key: 'created', get: (r) => r.created_at ?? '-' },
+];
+const FILE_COLS: Column[] = [
+  { key: 'path' },
+  { key: 'type' },
+  { key: 'size', get: (r) => (r.type === 'file' ? bytes(r.size) : '-') },
+  { key: 'modified', get: (r) => r.mtime ?? '-' },
+];
+
+/** One volume, as the table user reads it or as the raw object. */
+function renderVolume(ctx: Ctx, volume: Volume): void {
+  render(ctx.output === 'table' ? [volume] : volume, ctx.output, VOLUME_COLS);
+}
+
+// ── volumes ─────────────────────────────────────────────────────────────────
+
+const volumeArg = { type: 'positional', required: true, description: 'Volume id (vol_...) or name' } as const;
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List volumes.' },
-  args: { ...GLOBAL_ARGS, 'include-deleted': { type: 'boolean', description: 'Include tombstones and asynchronous Shared Volume deletion progress' } },
-  run: handler(async (ctx, args) => render(await ctx.client.get('/v1/volumes', { ...(args['include-deleted'] ? { include_deleted: 'true' } : {}) }), ctx.output, COLS)),
+  args: { ...GLOBAL_ARGS, name: { type: 'string', description: 'Only the volume with this exact (case-insensitive) name' } },
+  run: volumeHandler(async (ctx, args) => {
+    render(await call(() => sdk(ctx).volumes.list(args.name ? { name: String(args.name) } : undefined)), ctx.output, VOLUME_COLS);
+  }),
 });
 const get = defineCommand({
-  meta: { name: 'get', description: 'Show one volume.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}`), ctx.output)),
+  meta: { name: 'get', description: 'Show one volume, by id or by name.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg },
+  run: volumeHandler(async (ctx, args) => renderVolume(ctx, await call(() => sdk(ctx).volumes.get(args.volume)))),
 });
 const getByName = defineCommand({
   meta: { name: 'get-by-name', description: 'Show a volume by exact case-insensitive name.' },
   args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get('/v1/volumes/by-name', { name: args.name }), ctx.output)),
+  run: volumeHandler(async (ctx, args) => renderVolume(ctx, await call(() => sdk(ctx).volumes.getByName(String(args.name))))),
 });
 /**
  * The effective, organization-scoped capacity policy.
  *
  * Printed by `pt volume limits`, and read by `pt volume create` before it
  * sends anything so an oversized `--size` fails immediately with the real
- * number instead of after a round trip. The SERVER still enforces it — this is
- * a courtesy, never the gate, and it is deliberately best-effort: an older
- * control plane that does not serve the endpoint must not stop a create that
- * would have succeeded.
+ * number instead of after a round trip. The SERVER still enforces it: this is
+ * a courtesy, never the gate, and it is deliberately best-effort.
  */
 const limits = defineCommand({
   meta: { name: 'limits', description: 'Show the capacity policy this organization may create within.' },
   args: { ...GLOBAL_ARGS },
-  run: handler(async (ctx) => render(await ctx.client.get('/v1/volumes/limits'), ctx.output)),
+  run: volumeHandler(async (ctx) => render(await call(() => sdk(ctx).volumes.limits()), ctx.output)),
 });
 
-async function serverCapacityMaxGib(ctx: any): Promise<number | undefined> {
+async function serverCapacityMaxGib(client: Platinum): Promise<number | undefined> {
   try {
-    const policy = await ctx.client.get('/v1/volumes/limits');
-    const maximum = policy?.capacity?.max_gib;
-    return Number.isSafeInteger(maximum) && maximum > 0 ? maximum as number : undefined;
+    const maximum = (await client.volumes.limits())?.capacity?.max_gib;
+    return Number.isSafeInteger(maximum) && maximum > 0 ? maximum : undefined;
   } catch {
-    // An older control plane, a network blip, or a permission the token lacks.
-    // None of those are a reason to refuse locally: the server decides.
+    // A network blip or a permission the token lacks is no reason to refuse
+    // locally: the server decides.
     return undefined;
   }
 }
 
+const DEFAULT_MOUNT_PATH = '/mnt/data';
+
 const create = defineCommand({
-  meta: { name: 'create', description: 'Create a Local, object-FUSE Shared, or separately-gated JuiceFS Shared Volume.' },
+  meta: { name: 'create', description: 'Create a volume (empty, or a copy of a snapshot), optionally mounting it into a running sandbox.' },
   args: {
     ...GLOBAL_ARGS,
-    name: { type: 'string', description: 'Required for Shared Volumes; Local defaults to a deterministic legacy name' },
-    type: { type: 'string', default: 'local', description: 'local or shared' },
-    driver: { type: 'string', description: 'local, object_fuse, or juicefs (never inferred from shared)' },
-    size: { type: 'string', required: true, description: 'Capacity in GiB (2^30 bytes); the wire field keeps its legacy size_gb name' },
-    'inode-quota': { type: 'string', description: 'Required logical inode hard quota for --driver juicefs' },
-    'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same create request' },
-    wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' },
-    'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' },
-    'mount-path': { type: 'string', description: 'Guest mount path (default /mnt/data)' },
-    sandbox: { type: 'string', description: "Pin to this sandbox's host (hot-attaches if it's running)" },
-    host: { type: 'string', description: 'Pin to this host id instead' },
+    name: { type: 'positional', required: true, description: 'Organization-unique name: 1-64 of A-Z a-z 0-9 . _ - (not starting with vol_)' },
+    size: { type: 'string', description: 'Capacity in GiB (2^30 bytes); the organization default when omitted' },
+    'from-snapshot': { type: 'string', description: 'Create as a copy of this snapshot (vsnap_...)' },
+    'if-exists': { type: 'string', default: 'error', description: 'error, or return: answer with the existing volume of this name' },
+    sandbox: { type: 'string', description: 'Then mount it into this running sandbox' },
+    'mount-path': { type: 'string', description: `Guest mount path with --sandbox (default ${DEFAULT_MOUNT_PATH})` },
+    'read-only': { type: 'boolean', description: 'Mount read-only (with --sandbox)' },
+    ...waitArgs,
   },
-  run: handler(async (ctx, args) => {
-    const sizeGib = Number(args.size);
-    if (!Number.isSafeInteger(sizeGib) || sizeGib < 1) {
-      throw new Error('--size must be a positive whole number of GiB (2^30 bytes)');
+  run: volumeHandler(async (ctx, args) => {
+    const client = sdk(ctx);
+    const ifExists = String(args['if-exists']);
+    if (ifExists !== 'error' && ifExists !== 'return') throw new CliError('--if-exists must be error or return');
+    const sizeGib = args.size === undefined ? undefined : positiveGiB(args.size, '--size');
+    if (sizeGib !== undefined) {
+      // Fail fast with the real ceiling; the server enforces it regardless.
+      const maxGib = await serverCapacityMaxGib(client);
+      if (maxGib !== undefined && sizeGib > maxGib) {
+        throw new CliError(`--size ${sizeGib} GiB exceeds the ${maxGib} GiB maximum for this organization`, 'see: pt volume limits');
+      }
     }
-    // Fail fast with the real ceiling. The server enforces it regardless; this
-    // only turns a 413 into a message the caller can act on before sending.
-    const maxGib = await serverCapacityMaxGib(ctx);
-    if (maxGib !== undefined && sizeGib > maxGib) {
-      throw new Error(`--size ${sizeGib} GiB exceeds the ${maxGib} GiB maximum for this organization (see: pt volume limits)`);
+    const wait = waitOpts(args);
+    const volume = await call(() => client.volumes.create({
+      name: String(args.name),
+      ...(sizeGib !== undefined ? { size_gib: sizeGib } : {}),
+      ...(args['from-snapshot'] ? { from_snapshot: String(args['from-snapshot']) } : {}),
+      if_exists: ifExists,
+    }, wait), { already_exists: `use it as is: pt volume get ${args.name}, or pass --if-exists return` });
+    if (!args.sandbox) {
+      note(ctx, paint.green('✓') + ` ${volume.name} (${volume.id}) ${status(volume.status)}`);
+      return renderVolume(ctx, volume);
     }
-    const body: Record<string, unknown> = { type: args.type, size_gb: sizeGib };
-    if (args.name) body.name = args.name;
-    if (args.driver) body.driver = args.driver;
-    if (args['inode-quota']) body.inode_quota = Number(args['inode-quota']);
-    if (args['mount-path']) body.mount_path = args['mount-path'];
-    if (args.sandbox) body.sandbox_id = args.sandbox;
-    if (args.host) body.host_id = args.host;
-    await renderVolumeLifecycle(ctx, await lifecycleRequest(ctx, 'POST', '/v1/volumes', { body, idempotencyKey: args['idempotency-key'] }), args.wait === true, args['timeout-ms']);
+    const mountPath = String(args['mount-path'] ?? DEFAULT_MOUNT_PATH);
+    const mount = await call(() => client.volumes.mount(volume.id, String(args.sandbox), mountPath, { ...wait, readOnly: args['read-only'] === true }));
+    note(ctx, paint.green('✓') + ` ${volume.name} (${volume.id}) mounted in ${mount.sandbox_id} at ${mount.mount_path}`);
+    render(ctx.output === 'table' ? [volume] : { ...volume, mount }, ctx.output, VOLUME_COLS);
   }),
 });
-const attach = defineCommand({
-  meta: { name: 'attach', description: 'Attach a volume to a running sandbox.' },
-  args: {
-    ...GLOBAL_ARGS,
-    id: { type: 'positional', required: true },
-    sandbox: { type: 'string', required: true, description: 'Sandbox id to attach to' },
-    'mount-path': { type: 'string', description: 'Guest mount path (default /mnt/data)' },
-    subpath: { type: 'string', description: 'Relative subdirectory (Shared Volume only)' },
-    mode: { type: 'string', default: 'rw', description: 'rw or ro (Shared Volume only)' },
-    'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same attach request' },
-    wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' },
-    'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' },
-  },
-  run: handler(async (ctx, args) => {
-    const body: Record<string, unknown> = { sandbox_id: args.sandbox };
-    if (args['mount-path']) body.mount_path = args['mount-path'];
-    if (args.subpath) body.subpath = args.subpath;
-    if (args.mode) body.mode = args.mode;
-    await renderVolumeLifecycle(ctx, await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/attach`, { body, idempotencyKey: args['idempotency-key'] }), args.wait === true, args['timeout-ms']);
-  }),
-});
-const detach = defineCommand({
-  meta: { name: 'detach', description: 'Detach a volume from its sandbox.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, sandbox: { type: 'string', description: 'Required when a Shared Volume has multiple attachments' }, 'mount-path': { type: 'string', description: 'Required with --sandbox for a specific attachment' }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same detach request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
-  run: handler(async (ctx, args) => {
-    const body: Record<string, unknown> = {};
-    if (args.sandbox) body.sandbox_id = args.sandbox;
-    if (args['mount-path']) body.mount_path = args['mount-path'];
-    await renderVolumeLifecycle(ctx, await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/detach`, { body, idempotencyKey: args['idempotency-key'] }), args.wait === true, args['timeout-ms']);
-  }),
-});
+
 const rename = defineCommand({
   meta: { name: 'rename', description: 'Rename a volume without moving its data.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.patch(`/v1/volumes/${args.id}`, { name: args.name }), ctx.output)),
+  args: { ...GLOBAL_ARGS, volume: volumeArg, name: { type: 'positional', required: true, description: 'The new name' } },
+  run: volumeHandler(async (ctx, args) => {
+    const volume = await call(() => sdk(ctx).volumes.rename(args.volume, String(args.name)), {
+      already_exists: 'another volume already has that name',
+    });
+    note(ctx, paint.green('✓') + ` renamed to ${volume.name}`);
+    renderVolume(ctx, volume);
+  }),
 });
 
 const resize = defineCommand({
-  meta: { name: 'resize', description: 'Change a Shared Volume size cap; JuiceFS returns a durable operation.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, size: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same resize request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
-  run: handler(async (ctx, args) => {
-    const size = Number(args.size);
-    if (!Number.isSafeInteger(size) || size < 1) throw new Error('size must be a positive integer GiB value');
+  meta: { name: 'resize', description: 'Change a volume\'s capacity. Shrinking below current usage blocks further growth without deleting anything.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, size: { type: 'positional', required: true, description: 'New capacity in GiB' }, ...waitArgs },
+  run: volumeHandler(async (ctx, args) => {
+    const client = sdk(ctx);
+    const size = positiveGiB(args.size, 'size');
     // Only a GROWTH can exceed the maximum. Shrinking an already-larger volume
     // stays legal, so the local check never stands in the way of one.
-    const current = Number((await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}`).catch(() => null))?.size_gb);
-    if (!(Number.isSafeInteger(current) && size <= current)) {
-      const maxGib = await serverCapacityMaxGib(ctx);
+    const current = await call(() => client.volumes.get(args.volume));
+    if (size > current.size_gib) {
+      const maxGib = await serverCapacityMaxGib(client);
       if (maxGib !== undefined && size > maxGib) {
-        throw new Error(`size ${size} GiB exceeds the ${maxGib} GiB maximum for this organization (see: pt volume limits)`);
+        throw new CliError(`size ${size} GiB exceeds the ${maxGib} GiB maximum for this organization`, 'see: pt volume limits');
       }
     }
-    await renderVolumeLifecycle(ctx, await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/resize`, { body: { size_gb: size }, idempotencyKey: args['idempotency-key'] }), args.wait === true, args['timeout-ms']);
-  }),
-});
-const rm = defineCommand({
-  meta: { name: 'rm', description: 'Delete a volume.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same delete request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
-  run: handler(async (ctx, args) => {
-    const result = await lifecycleRequest(ctx, 'DELETE', `/v1/volumes/${args.id}`, { idempotencyKey: args['idempotency-key'] });
-    if (result?.kind) return renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
-    note(ctx, paint.green('✓') + (result?.state === 'deleting'
-      ? ` deletion requested for ${args.id}; object reaping is in progress`
-      : ` deleted ${args.id}`));
+    const volume = await call(() => client.volumes.resize(current.id, size, waitOpts(args)));
+    note(ctx, paint.green('✓') + ` ${volume.name} is ${volume.size_gib} GiB`);
+    renderVolume(ctx, volume);
   }),
 });
 
-const attachments = defineCommand({
-  meta: { name: 'attachments', description: 'List active and historical attachments for a volume.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/attachments`), ctx.output)),
+function mountsHint(volume: string, mounts: VolumeMount[]): string {
+  if (!mounts.length) return `unmount it first: pt volume unmount ${volume} --sandbox <id>`;
+  const lines = mounts.map((m) => `pt volume unmount ${volume} --sandbox ${m.sandbox_id} --mount-path ${m.mount_path}`);
+  return `mounted ${mounts.length === 1 ? 'once' : `${mounts.length} times`}; unmount first (or pass --force):\n    ${lines.join('\n    ')}`;
+}
+
+const rm = defineCommand({
+  meta: { name: 'rm', description: 'Delete a volume and its snapshots (irreversible). A mounted volume is refused unless --force.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, force: { type: 'boolean', description: 'Unmount it from every sandbox first' }, ...waitArgs },
+  run: volumeHandler(async (ctx, args) => {
+    const client = sdk(ctx);
+    const wait = waitOpts(args);
+    const volume = await call(() => client.volumes.get(args.volume));
+    if (args.force === true) {
+      for (const m of await call(() => client.volumes.mounts(volume.id))) {
+        await call(() => client.volumes.unmount(volume.id, m.sandbox_id, { mountPath: m.mount_path }));
+        note(ctx, paint.dim(`  unmounted from ${m.sandbox_id} at ${m.mount_path}`));
+      }
+    }
+    try {
+      await client.volumes.delete(volume.id, wait);
+    } catch (e) {
+      if (e instanceof PlatinumError && e.code === 'in_use') {
+        const live = await client.volumes.mounts(volume.id).catch(() => [] as VolumeMount[]);
+        throw new CliError(`${volume.name} is mounted and cannot be deleted`, mountsHint(args.volume, live));
+      }
+      await call(() => Promise.reject(e));
+    }
+    note(ctx, paint.green('✓') + (wait.wait === false ? ` deletion of ${volume.name} started` : ` deleted ${volume.name} (${volume.id})`));
+  }),
 });
+
+// ── mounts ──────────────────────────────────────────────────────────────────
+
+const mounts = defineCommand({
+  meta: { name: 'mounts', description: 'List the sandboxes a volume is mounted in.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg },
+  run: volumeHandler(async (ctx, args) => render(await call(() => sdk(ctx).volumes.mounts(args.volume)), ctx.output, MOUNT_COLS)),
+});
+
+const mount = defineCommand({
+  meta: { name: 'mount', description: 'Mount a volume into a running sandbox. Repeating an identical mount returns it.' },
+  args: {
+    ...GLOBAL_ARGS,
+    volume: volumeArg,
+    sandbox: { type: 'string', required: true, description: 'Sandbox id' },
+    'mount-path': { type: 'string', description: `Absolute guest path (default ${DEFAULT_MOUNT_PATH})` },
+    'read-only': { type: 'boolean', description: 'Mount read-only' },
+    'sub-path': { type: 'string', description: 'Mount only this directory of the volume' },
+    ...waitArgs,
+  },
+  run: volumeHandler(async (ctx, args) => {
+    const m = await call(() => sdk(ctx).volumes.mount(args.volume, String(args.sandbox), String(args['mount-path'] ?? DEFAULT_MOUNT_PATH), {
+      ...waitOpts(args),
+      ...(args['read-only'] === true ? { readOnly: true } : {}),
+      ...(args['sub-path'] ? { subPath: String(args['sub-path']) } : {}),
+    }), { quota_exceeded: 'a volume has a writer limit: mount it with --read-only, or unmount a writer' });
+    note(ctx, paint.green('✓') + ` mounted in ${m.sandbox_id} at ${m.mount_path} (${m.read_only ? 'ro' : 'rw'}) ${status(m.status)}`);
+    render(ctx.output === 'table' ? [m] : m, ctx.output, MOUNT_COLS);
+  }),
+});
+
+const unmount = defineCommand({
+  meta: { name: 'unmount', description: 'Unmount a volume from a sandbox. With one mount, --sandbox may be left out.' },
+  args: {
+    ...GLOBAL_ARGS,
+    volume: volumeArg,
+    sandbox: { type: 'string', description: 'Sandbox id (required when the volume has several mounts)' },
+    'mount-path': { type: 'string', description: 'Required when it is mounted at several paths in that sandbox' },
+    ...waitArgs,
+  },
+  run: volumeHandler(async (ctx, args) => {
+    const client = sdk(ctx);
+    let sandbox = args.sandbox as string | undefined;
+    let mountPath = args['mount-path'] as string | undefined;
+    if (!sandbox) {
+      const live = await call(() => client.volumes.mounts(args.volume));
+      if (live.length !== 1) {
+        throw new CliError(live.length ? `${args.volume} has ${live.length} mounts; pass --sandbox` : `${args.volume} is not mounted`,
+          live.length ? live.map((m) => `--sandbox ${m.sandbox_id} --mount-path ${m.mount_path}`).join('\n    ') : undefined);
+      }
+      sandbox = live[0]!.sandbox_id;
+      mountPath ??= live[0]!.mount_path;
+    }
+    await call(() => client.volumes.unmount(args.volume, sandbox!, { ...waitOpts(args), ...(mountPath ? { mountPath } : {}) }));
+    note(ctx, paint.green('✓') + ` unmounted from ${sandbox}${mountPath ? ` at ${mountPath}` : ''}`);
+  }),
+});
+
+// ── snapshots ───────────────────────────────────────────────────────────────
 
 const snapshotsList = defineCommand({
-  meta: { name: 'list', description: 'List explicit volume snapshots.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/snapshots`), ctx.output)),
+  meta: { name: 'list', description: 'List a volume\'s snapshots.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg },
+  run: volumeHandler(async (ctx, args) => render(await call(() => sdk(ctx).volumes.snapshots.list(args.volume)), ctx.output, SNAPSHOT_COLS)),
 });
 const snapshotsCreate = defineCommand({
-  meta: { name: 'create', description: 'Create a checkpoint. JuiceFS returns a durable operation after an exact guest fsfreeze and host bind-remount read-only barrier.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same checkpoint request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
-  run: handler(async (ctx, args) => {
-    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/snapshots`, { body: {}, idempotencyKey: args['idempotency-key'] });
-    await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
+  meta: { name: 'create', description: 'Take a point-in-time snapshot. A new volume is made from one with: pt volume create <name> --from-snapshot <id>.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, name: { type: 'string', description: 'Optional snapshot name' }, ...waitArgs },
+  run: volumeHandler(async (ctx, args) => {
+    const snap: VolumeSnapshot = await call(() => sdk(ctx).volumes.snapshots.create(args.volume, { ...waitOpts(args), ...(args.name ? { name: String(args.name) } : {}) }));
+    note(ctx, paint.green('✓') + ` snapshot ${snap.id} ${status(snap.status)}`);
+    render(ctx.output === 'table' ? [snap] : snap, ctx.output, SNAPSHOT_COLS);
   }),
 });
 const snapshotsRestore = defineCommand({
-  meta: { name: 'restore', description: 'Restore a checkpoint. JuiceFS restore always forks a new volume; it never overwrites the source.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true }, name: { type: 'string', description: 'Optional name for the new JuiceFS fork volume' }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same restore request' }, wait: { type: 'boolean', description: 'Wait for the returned JuiceFS restore-fork operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
-  run: handler(async (ctx, args) => {
-    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/snapshots/${args.snapshot}/restore`, { body: args.name ? { name: args.name } : {}, idempotencyKey: args['idempotency-key'] });
+  meta: { name: 'restore', description: 'Restore a snapshot as a new volume; the source is never overwritten. Same as: pt volume create <name> --from-snapshot <id>.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, snapshot: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the new volume' }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same restore request' }, wait: { type: 'boolean', description: 'Wait for the restore operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  run: volumeHandler(async (ctx, args) => {
+    const id = await volumeIdOf(ctx, args.volume);
+    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${id}/snapshots/${args.snapshot}/restore`, { body: args.name ? { name: args.name } : {}, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
 const snapshotsDelete = defineCommand({
-  meta: { name: 'rm', description: 'Delete an explicit volume snapshot (irreversible).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same checkpoint delete request' }, wait: { type: 'boolean', description: 'Wait for a returned JuiceFS operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
-  run: handler(async (ctx, args) => {
-    const result = await lifecycleRequest(ctx, 'DELETE', `/v1/volumes/${args.id}/snapshots/${args.snapshot}`, { idempotencyKey: args['idempotency-key'] });
-    await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
+  meta: { name: 'rm', description: 'Delete a snapshot (irreversible).' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, snapshot: { type: 'positional', required: true }, ...waitArgs },
+  run: volumeHandler(async (ctx, args) => {
+    await call(() => sdk(ctx).volumes.snapshots.delete(args.volume, String(args.snapshot), waitOpts(args)));
+    note(ctx, paint.green('✓') + ` deleted snapshot ${args.snapshot}`);
   }),
 });
 const snapshots = defineCommand({
-  meta: { name: 'snapshots', description: 'Manage explicit volume snapshots and JuiceFS checkpoints.' },
+  meta: { name: 'snapshots', description: 'Take, list, restore and delete volume snapshots.' },
   subCommands: { list: snapshotsList, ls: snapshotsList, create: snapshotsCreate, restore: snapshotsRestore, rm: snapshotsDelete, delete: snapshotsDelete },
 });
 
 const usageReconcile = defineCommand({
   meta: { name: 'reconcile', description: 'Queue read-only JuiceFS logical-byte and inode reconciliation.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same reconciliation request' }, wait: { type: 'boolean', description: 'Wait for the returned operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
-  run: handler(async (ctx, args) => {
-    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${args.id}/usage/reconcile`, { body: {}, idempotencyKey: args['idempotency-key'] });
+  args: { ...GLOBAL_ARGS, volume: volumeArg, 'idempotency-key': { type: 'string', description: 'Optional (one is generated per run). Pass the same key again to recover this same reconciliation request' }, wait: { type: 'boolean', description: 'Wait for the returned operation to finish' }, 'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' } },
+  run: volumeHandler(async (ctx, args) => {
+    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${await volumeIdOf(ctx, args.volume)}/usage/reconcile`, { body: {}, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
@@ -329,35 +499,36 @@ const usage = defineCommand({ meta: { name: 'usage', description: 'Inspect or re
 // confirmed. It blocks no writer.
 const syncStatus = defineCommand({
   meta: { name: 'status', description: 'Durability class, per-attachment write state, and the last receipt that proved anything.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/sync`), ctx.output)),
+  args: { ...GLOBAL_ARGS, volume: volumeArg },
+  run: volumeHandler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${await volumeIdOf(ctx, args.volume)}/sync`), ctx.output)),
 });
 const syncBarrier = defineCommand({
   meta: { name: 'barrier', description: 'Take a durability barrier and print its receipt with the idempotency_key it used; rerun with --idempotency-key <that key> to recover the same receipt.' },
   args: {
     ...GLOBAL_ARGS,
-    id: { type: 'positional', required: true },
+    volume: volumeArg,
     'idempotency-key': { type: 'string', description: 'Optional (one is generated per run and printed). Resend it to recover THIS receipt instead of taking a second one' },
     wait: { type: 'boolean', description: 'Poll until the receipt settles or the local timeout elapses' },
     'timeout-ms': { type: 'string', description: 'Local wait cap (default 60000; max 3600000)' },
   },
-  run: handler(async (ctx, args) => {
+  run: volumeHandler(async (ctx, args) => {
     // The key is part of the receipt's identity: print it with the receipt so
     // a rerun with --idempotency-key recovers this same receipt.
     const headers = lifecycleHeaders(args['idempotency-key']);
     const idempotency_key = headers['idempotency-key'];
-    const receipt = await sendLifecycle(ctx, 'POST', `/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/barriers`, {}, headers, args['idempotency-key'] === undefined) as Record<string, unknown>;
+    const volumeId = await volumeIdOf(ctx, args.volume);
+    const receipt = await sendLifecycle(ctx, 'POST', `/v1/volumes/${volumeId}/barriers`, {}, headers, args['idempotency-key'] === undefined) as Record<string, unknown>;
     if (args.wait !== true || receipt.state !== 'pending') return render({ ...receipt, idempotency_key }, ctx.output);
-    render({ ...(await waitForVolumeBarrier(ctx, args.id, String(receipt.barrier_id), args['timeout-ms'] ? Number(args['timeout-ms']) : 60_000) as Record<string, unknown>), idempotency_key }, ctx.output);
+    render({ ...(await waitForVolumeBarrier(ctx, volumeId, String(receipt.barrier_id), args['timeout-ms'] ? Number(args['timeout-ms']) : 60_000) as Record<string, unknown>), idempotency_key }, ctx.output);
   }),
 });
 const syncReceipt = defineCommand({
   meta: { name: 'receipt', description: 'Read one barrier receipt; --wait-ms blocks server-side for at most 5000 ms.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, barrier: { type: 'positional', required: true }, 'wait-ms': { type: 'string', description: '0 through 5000' } },
-  run: handler(async (ctx, args) => {
+  args: { ...GLOBAL_ARGS, volume: volumeArg, barrier: { type: 'positional', required: true }, 'wait-ms': { type: 'string', description: '0 through 5000' } },
+  run: volumeHandler(async (ctx, args) => {
     const waitMs = args['wait-ms'] === undefined ? 0 : Number(args['wait-ms']);
     if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000) throw new Error('--wait-ms must be an integer from 0 through 5000');
-    render(await ctx.client.get(`/v1/volumes/${resourceIdSegment(args.id, 'volume id')}/barriers/${resourceIdSegment(args.barrier, 'barrier id')}`, { wait_ms: waitMs }), ctx.output);
+    render(await ctx.client.get(`/v1/volumes/${await volumeIdOf(ctx, args.volume)}/barriers/${resourceIdSegment(args.barrier, 'barrier id')}`, { wait_ms: waitMs }), ctx.output);
   }),
 });
 const sync = defineCommand({
@@ -430,9 +601,9 @@ const gitProjectMerge = defineCommand({
 const gitProjects = defineCommand({ meta: { name: 'projects', description: 'Inspect, reconcile, merge, or receipt-proven-purge canonical Git projects.' }, subCommands: { list: gitProjectsList, ls: gitProjectsList, workspaces: gitProjectWorkspaces, merges: gitProjectMerges, usage: defineCommand({ meta: { name: 'usage', description: 'Observe canonical Git project hard-quota usage.' }, subCommands: { reconcile: gitProjectUsageReconcile } }), merge: gitProjectMerge, delete: gitProjectDelete } });
 const gitWorkspaceCreate = defineCommand({
   meta: { name: 'create', description: 'Create a Git workspace export. Guests receive project files, not .git or a remote.' },
-  args: { ...GLOBAL_ARGS, volume: { type: 'positional', required: true }, project: { type: 'string', required: true }, sandbox: { type: 'string', required: true }, branch: { type: 'string' }, 'base-commit': { type: 'string' }, 'mount-path': { type: 'string' }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
-  run: handler(async (ctx, args) => {
-    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${resourceIdSegment(args.volume, 'volume id')}/git/workspaces`, { body: { project_id: args.project, sandbox_id: args.sandbox, ...(args.branch ? { branch: args.branch } : {}), ...(args['base-commit'] ? { base_commit: args['base-commit'] } : {}), ...(args['mount-path'] ? { mount_path: args['mount-path'] } : {}) }, idempotencyKey: args['idempotency-key'] });
+  args: { ...GLOBAL_ARGS, volume: volumeArg, project: { type: 'string', required: true }, sandbox: { type: 'string', required: true }, branch: { type: 'string' }, 'base-commit': { type: 'string' }, 'mount-path': { type: 'string' }, 'idempotency-key': { type: 'string' }, wait: { type: 'boolean' }, 'timeout-ms': { type: 'string' } },
+  run: volumeHandler(async (ctx, args) => {
+    const result = await lifecycleRequest(ctx, 'POST', `/v1/volumes/${await volumeIdOf(ctx, args.volume)}/git/workspaces`, { body: { project_id: args.project, sandbox_id: args.sandbox, ...(args.branch ? { branch: args.branch } : {}), ...(args['base-commit'] ? { base_commit: args['base-commit'] } : {}), ...(args['mount-path'] ? { mount_path: args['mount-path'] } : {}) }, idempotencyKey: args['idempotency-key'] });
     await renderVolumeLifecycle(ctx, result, args.wait === true, args['timeout-ms']);
   }),
 });
@@ -461,190 +632,319 @@ const gitWorkspaceDelete = defineCommand({
 const gitWorkspaces = defineCommand({ meta: { name: 'workspaces', description: 'Create, inspect, checkpoint, restore, and delete Git workspace exports.' }, subCommands: { create: gitWorkspaceCreate, get: gitWorkspaceGet, status: gitWorkspaceRead('status'), diff: gitWorkspaceRead('diff'), log: gitWorkspaceRead('log'), branches: gitWorkspaceRead('branches'), checkpoints: defineCommand({ meta: { name: 'checkpoints', description: 'List Git checkpoints.' }, subCommands: { list: gitWorkspaceCheckpointsList, ls: gitWorkspaceCheckpointsList } }), checkpoint: gitWorkspaceCheckpoint, restore: gitWorkspaceRestore, rm: gitWorkspaceDelete, delete: gitWorkspaceDelete } });
 const git = defineCommand({ meta: { name: 'git', description: 'Development-gated Git workspaces over JuiceFS; repository internals stay hidden.' }, subCommands: { projects: gitProjects, workspaces: gitWorkspaces } });
 
-const filesList = defineCommand({
-  meta: { name: 'list', description: 'List a Shared Volume directory.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'string' } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/files`, {
-    path: args.path, cursor: args.cursor, limit: args.limit ? Number(args.limit) : undefined,
-  }), ctx.output)),
-});
-const filesStat = defineCommand({
-  meta: { name: 'stat', description: 'Show a Shared Volume file or directory marker.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/files/stat`, { path: args.path }), ctx.output)),
-});
-const filesMkdir = defineCommand({
-  meta: { name: 'mkdir', description: 'Create a Shared Volume directory marker.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/mkdir`, { path: args.path }), ctx.output)),
-});
-const filesRm = defineCommand({
-  meta: { name: 'rm', description: 'Delete a Shared Volume file or directory (irreversible).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, recursive: { type: 'boolean' } },
-  run: handler(async (ctx, args) => render(await ctx.client.request('DELETE', `/v1/volumes/${args.id}/files`, { body: { path: args.path, recursive: args.recursive === true } }), ctx.output)),
-});
-const filesCopy = defineCommand({
-  meta: { name: 'copy', description: 'Copy a Shared Volume file. Destination creation is atomic; source is not locked.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/copy`, { source_path: args.source, destination_path: args.destination }), ctx.output)),
-});
-const filesMove = defineCommand({
-  meta: { name: 'move', description: 'Move a Shared Volume file (copy + delete; non-atomic).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/move`, { source_path: args.source, destination_path: args.destination }), ctx.output)),
-});
-const filesPresign = defineCommand({
-  meta: { name: 'presign', description: 'Create a short-lived, path-bound download URL.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, 'expires-in': { type: 'string' }, 'content-type': { type: 'string' } },
-  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/presign`, {
-    path: args.path, operation: 'download',
-    ...(args['expires-in'] ? { expires_in: Number(args['expires-in']) } : {}),
-    ...(args['content-type'] ? { content_type: args['content-type'] } : {}),
-  }), ctx.output)),
-});
-/** A volume path argument; "." or "/" names the volume root. */
-function volumeDirPath(path: string): string {
-  const trimmed = path.replace(/^\/+|\/+$/g, '');
+// ── files ───────────────────────────────────────────────────────────────────
+
+/** A volume path argument; "", "." and "/" name the volume root (""). */
+function volumePath(path: unknown): string {
+  const trimmed = String(path ?? '').replace(/^\/+|\/+$/g, '');
   return trimmed === '.' ? '' : trimmed;
 }
-const MIB = 1024 * 1024;
+const joinVolumePath = (dir: string, rel: string) => (dir ? `${dir}/${rel}` : rel);
 
-function parseSize(raw: string | undefined, flag: string): number | undefined {
-  if (raw === undefined || raw === '') return undefined;
-  const m = /^(\d+)\s*([kmg]i?b?|b)?$/i.exec(raw.trim());
-  if (!m) throw new Error(`${flag}: expected a size like 64M or 67108864`);
-  const unit = (m[2] ?? 'b').toLowerCase()[0];
-  return Number(m[1]) * (unit === 'k' ? 1024 : unit === 'm' ? MIB : unit === 'g' ? 1024 * MIB : 1);
-}
-
-async function fileSha256(path: string): Promise<string> {
-  const h = createHash('sha256');
-  for await (const chunk of createReadStream(path, { highWaterMark: 4 * MIB })) h.update(chunk as Buffer);
-  return h.digest('hex');
-}
-
-type MultipartFlags = { partSize?: number; concurrency?: number; resume: boolean; sha256: boolean };
-
-/**
- * One large file as a resumable multipart upload with progress. Falls back to
- * a single PUT where multipart is unavailable (object-storage volumes). On
- * failure the session stays open: re-running the same command resumes it.
- */
-async function uploadLargeFile(ctx: Ctx, volumeId: string, source: string, dest: string, size: number, flags: MultipartFlags): Promise<Record<string, unknown>> {
-  const sha256 = flags.sha256 ? await fileSha256(source) : undefined;
-  const started = Date.now();
-  const bar = ctx.quiet ? { update(_s: string) {}, stop(_f?: string) {} } : spinner(`uploading ${source}`);
-  let firstSent = -1;
-  const onProgress = (p: MultipartUploadProgress) => {
-    if (firstSent < 0) firstSent = p.uploadedBytes;
-    const sent = p.uploadedBytes - firstSent;
-    const secs = Math.max((Date.now() - started) / 1000, 0.001);
-    bar.update(`${source}: ${(p.uploadedBytes / MIB).toFixed(0)}/${(p.totalBytes / MIB).toFixed(0)} MiB, part ${p.partsDone}/${p.partCount}`
-      + `, ${(sent / MIB / secs).toFixed(1)} MiB/s${p.resumedBytes ? ` (resumed ${(p.resumedBytes / MIB).toFixed(0)} MiB)` : ''}`);
-  };
-  try {
-    const out = await sdk(ctx).volumes.files.uploadMultipart(volumeId, dest, bunStreamingIO().file(source), {
-      partSize: flags.partSize, concurrency: flags.concurrency, resume: flags.resume ? 'auto' : 'never', sha256, onProgress,
+const filesList = defineCommand({
+  meta: { name: 'list', description: 'List a directory of a volume (the root by default). A file path answers as itself.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, path: { type: 'positional', required: false, description: 'Directory or file (default: the root)' }, recursive: { type: 'boolean', alias: 'r', description: 'Walk the whole tree below it' } },
+  run: volumeHandler(async (ctx, args) => {
+    const entries = await call(() => sdk(ctx).volumes.files.list(args.volume, { path: volumePath(args.path), recursive: args.recursive === true }));
+    render(entries, ctx.output, FILE_COLS);
+  }),
+});
+const filesStat = defineCommand({
+  meta: { name: 'stat', description: 'Show a file or directory of a volume.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, path: { type: 'positional', required: true } },
+  run: volumeHandler(async (ctx, args) => render(await call(() => sdk(ctx).volumes.files.stat(args.volume, String(args.path))), ctx.output)),
+});
+const filesMkdir = defineCommand({
+  meta: { name: 'mkdir', description: 'Create a directory in a volume.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, path: { type: 'positional', required: true } },
+  run: volumeHandler(async (ctx, args) => render(await call(() => sdk(ctx).volumes.files.mkdir(args.volume, String(args.path))), ctx.output)),
+});
+const filesRm = defineCommand({
+  meta: { name: 'rm', description: 'Delete a file, or a directory with --recursive (irreversible).' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, path: { type: 'positional', required: true }, recursive: { type: 'boolean', alias: 'r', description: 'Delete a non-empty directory and everything below it' } },
+  run: volumeHandler(async (ctx, args) => {
+    const path = volumePath(args.path);
+    if (!path) throw new CliError('refusing to delete the volume root', `delete the volume instead: pt volume rm ${args.volume}`);
+    await call(() => sdk(ctx).volumes.files.remove(args.volume, path, { recursive: args.recursive === true }), {
+      in_use: 'the directory is not empty: pass --recursive to delete it and everything below it',
     });
-    bar.stop(paint.green('✓') + ` uploaded ${source} → ${dest} in ${((Date.now() - started) / 1000).toFixed(1)} s`
-      + (out.resumed ? ` (resumed upload, ${out.skipped_parts} part(s) already there)` : ''));
-    return out as unknown as Record<string, unknown>;
-  } catch (e) {
-    bar.stop();
-    if (e instanceof PlatinumError && e.code === 'multipart_upload_unavailable') {
-      return await ctx.client.put(`/v1/volumes/${volumeId}/files`, bunStreamingIO().file(source), { path: dest }) as Record<string, unknown>;
+    note(ctx, paint.green('✓') + ` deleted ${path}`);
+  }),
+});
+const filesCopy = defineCommand({
+  meta: { name: 'copy', description: 'Copy within a volume, on the host: one source to <destination>, several into the directory <destination>.' },
+  args: {
+    ...GLOBAL_ARGS,
+    volume: volumeArg,
+    source: { type: 'positional', required: true, description: 'Source path (several may be given)' },
+    destination: { type: 'positional', required: true, description: 'Destination path (a directory when copying several)' },
+    recursive: { type: 'boolean', alias: 'r', description: 'Copy directories' },
+  },
+  run: volumeHandler(async (ctx, args) => {
+    // citty binds the first positionals by name; `_` holds all of them, so
+    // `cp vol a b c dir` copies a, b and c into dir.
+    const positionals = (args._ as string[] | undefined)?.map(String) ?? [args.volume, args.source, args.destination];
+    const sources = positionals.slice(1, -1).map(volumePath);
+    const rawDestination = String(positionals[positionals.length - 1] ?? '');
+    const destination = volumePath(rawDestination);
+    if (!sources.length || sources.some((s) => !s)) throw new CliError('copy needs at least one source path (not the root) and a destination');
+    // A trailing slash names a directory to copy into; keep it for the server.
+    const target = destination && rawDestination.endsWith('/') ? `${destination}/` : destination;
+    await call(() => sdk(ctx).volumes.files.copy(args.volume, sources, target, { recursive: args.recursive === true }), {
+      already_exists: 'the destination exists; delete it first',
+    });
+    note(ctx, paint.green('✓') + ` copied ${sources.join(', ')} → ${destination || '/'}`);
+  }),
+});
+const filesMove = defineCommand({
+  meta: { name: 'move', description: 'Move or rename a path within a volume.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, source: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
+  run: volumeHandler(async (ctx, args) => render(await call(() => sdk(ctx).volumes.files.move(args.volume, String(args.source), String(args.destination))), ctx.output)),
+});
+
+// ── upload: one batch session for a file or a whole tree ────────────────────
+
+type UploadFile = { source: string; path: string; size: number };
+
+function transient(e: unknown): boolean {
+  if (!(e instanceof PlatinumError)) return false;
+  if (e.status === 0) return !(e instanceof ValidationError);
+  return e.status === 429 || e.status >= 500;
+}
+
+async function retrying<T>(fn: () => Promise<T>, when: (e: unknown) => boolean, attempts = 4): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (attempt >= attempts || !when(e)) throw e;
+      const after = (e as { retryAfterSeconds?: number }).retryAfterSeconds;
+      await new Promise((r) => setTimeout(r, after ? after * 1000 : Math.min(1000 * 2 ** (attempt - 1), 15_000)));
     }
-    if (e instanceof PlatinumError && e.uploadId) {
-      note(ctx, paint.yellow(`upload ${e.uploadId} is still open; re-run the same command to send only the missing parts`
-        + ` (or: pt volume files uploads abort ${volumeId} ${e.uploadId})`));
-    }
-    return viaSdk(() => Promise.reject(e));
   }
 }
 
-const multipartArgs = {
-  'part-size': { type: 'string', description: 'Multipart part size for large files, e.g. 64M (1 MiB multiple, at least 5M)' },
-  concurrency: { type: 'string', description: 'Parts uploaded in parallel (default 4)' },
-  resume: { type: 'boolean', default: true, description: 'Continue an open upload of the same file (--no-resume starts over)' },
-  sha256: { type: 'boolean', description: 'Hash the file locally and have the host verify the assembled file' },
-} as const;
+function readRange(path: string, start: number, length: number): Uint8Array {
+  const out = Buffer.alloc(length);
+  const fd = openSync(path, 'r');
+  try {
+    let got = 0;
+    while (got < length) {
+      const n = readSync(fd, out, got, length - got, start + got);
+      if (n <= 0) throw new CliError(`${path} changed size while it was uploaded`);
+      got += n;
+    }
+  } finally { closeSync(fd); }
+  return out;
+}
 
-function multipartFlags(args: Record<string, unknown>): MultipartFlags {
-  const concurrency = args.concurrency === undefined ? undefined : Number(args.concurrency);
-  if (concurrency !== undefined && (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 64)) throw new Error('--concurrency: expected an integer from 1 to 64');
-  return { partSize: parseSize(args['part-size'] as string | undefined, '--part-size'), concurrency, resume: args.resume !== false, sha256: args.sha256 === true };
+/**
+ * Send `files` (and the directories `dirs`) through one batch upload session.
+ * Small files travel as tar entries, larger ones as 32 MiB parts with a
+ * SHA-256 the host verifies. With `resume`, an open session continues: parts
+ * it already holds and small files already in place are not sent again.
+ */
+async function uploadBatch(ctx: Ctx, volume: Volume, dirs: string[], files: UploadFile[], opts: { force: boolean; concurrency: number; resume?: string }) {
+  const up = sdk(ctx).volumes.uploads;
+  const id = volume.id;
+  const small = files.filter((f) => f.size <= ARCHIVE_BATCH_BYTES);
+  const large = files.filter((f) => f.size > ARCHIVE_BATCH_BYTES);
+  const received = new Map<string, Set<number>>();
+  const done = new Set<string>();
+  let sessionId: string;
+  if (opts.resume) {
+    const s = await call(() => up.status(id, opts.resume!));
+    if (s.state !== 'open') throw new CliError(`upload ${s.id} is ${s.state} and cannot be resumed`, 'start a new upload without --resume');
+    sessionId = s.id;
+    for (const f of s.files) {
+      if (f.completed) done.add(f.path);
+      received.set(f.path, new Set(f.received_parts));
+    }
+    // A small file lands atomically, so one already there at its size is the
+    // one an earlier attempt sent.
+    const here = new Map<string, number>();
+    const roots = [...new Set(small.map((f) => f.path.split('/').slice(0, -1).join('/')))];
+    for (const root of roots) {
+      const listed: VolumeFileEntry[] = await call(() => sdk(ctx).volumes.files.list(id, { path: root })
+        .catch((e) => { if (e instanceof NotFoundError) return []; throw e; }));
+      for (const e of listed) if (e.type === 'file') here.set(e.path, e.size);
+    }
+    for (const f of small) if (here.get(f.path) === f.size) done.add(f.path);
+  } else {
+    sessionId = (await call(() => up.open(id, { force: opts.force }))).id;
+  }
+
+  const totalBytes = files.reduce((a, f) => a + f.size, 0);
+  let sentBytes = 0;
+  let skippedBytes = 0;
+  const started = Date.now();
+  const bar = ctx.quiet ? { update(_s: string) {}, stop(_f?: string) {} } : spinner(`uploading to ${volume.name}`);
+  const progress = () => {
+    const secs = Math.max((Date.now() - started) / 1000, 0.001);
+    bar.update(`${volume.name}: ${bytes(sentBytes + skippedBytes)} / ${bytes(totalBytes)}, ${bytes(Math.round(sentBytes / secs))}/s`);
+  };
+
+  // Every unit is one request. Directories ride in the first entries batch.
+  const units: Array<() => Promise<void>> = [];
+  const pending = small.filter((f) => !done.has(f.path));
+  for (const f of small) if (done.has(f.path)) skippedBytes += f.size;
+  const batches = batchBySize(pending);
+  if (!batches.length && dirs.length) batches.push([]);
+  batches.forEach((batch, index) => units.push(async () => {
+    const entries: TarEntry[] = [...(index === 0 ? dirs.map((name) => ({ name })) : []), ...batch.map((f) => ({ name: f.path, source: f.source }))];
+    // An entries batch can fail after some of its files landed, so only a
+    // refusal that did nothing (503) is retried here; --resume covers the rest.
+    await retrying(() => up.putEntries(id, sessionId, buildTar(entries)), (e) => e instanceof ServiceUnavailableError);
+    sentBytes += batch.reduce((a, f) => a + f.size, 0);
+    progress();
+  }));
+  for (const f of large) {
+    if (done.has(f.path)) { skippedBytes += f.size; continue; }
+    const have = received.get(f.path) ?? new Set<number>();
+    const count = Math.ceil(f.size / VOLUME_UPLOAD_PART_BYTES);
+    for (let n = 0; n < count; n++) {
+      const start = n * VOLUME_UPLOAD_PART_BYTES;
+      const length = Math.min(VOLUME_UPLOAD_PART_BYTES, f.size - start);
+      if (have.has(n)) { skippedBytes += length; continue; }
+      units.push(async () => {
+        const part = readRange(f.source, start, length);
+        const sha256 = createHash('sha256').update(part).digest('hex');
+        // A part is idempotent: a repeat is answered from the record.
+        await retrying(() => up.putPart(id, sessionId, { path: f.path, n, size: f.size, bytes: part, sha256 }), transient);
+        sentBytes += length;
+        progress();
+      });
+    }
+  }
+
+  const sendsParts = large.length > 0;
+  try {
+    progress();
+    let next = 0;
+    let failed: unknown;
+    const worker = async () => {
+      while (failed === undefined && next < units.length) {
+        const unit = units[next++]!;
+        try { await unit(); } catch (e) { failed ??= e; }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(opts.concurrency, Math.max(units.length, 1)) }, worker));
+    if (failed !== undefined) throw failed;
+    const closed = await retrying(() => up.close(id, sessionId), transient);
+    const secs = (Date.now() - started) / 1000;
+    bar.stop(paint.green('✓') + ` uploaded ${files.length - done.size} file(s), ${bytes(sentBytes)} in ${secs.toFixed(1)} s`
+      + (done.size ? paint.dim(` (${done.size} already there)`) : ''));
+    return { upload_id: sessionId, completed: closed.completed };
+  } catch (e) {
+    bar.stop();
+    if (sendsParts) {
+      // Parts received so far stay with the session: a rerun sends only the rest.
+      note(ctx, paint.yellow(`upload ${sessionId} is still open; rerun with --resume ${sessionId} to send only what is missing`
+        + ` (or abandon it: pt volume files uploads abort ${volume.name} ${sessionId})`));
+    } else {
+      await up.abort(id, sessionId).catch(() => undefined);
+    }
+    return call(() => Promise.reject(e), { already_exists: 'nothing is replaced by default: pass --force to overwrite existing paths' });
+  }
 }
 
 const filesUpload = defineCommand({
-  meta: { name: 'upload', description: 'Upload a local file, or a whole directory, to a Shared Volume. A directory is sent as tar batches (JuiceFS volumes); files over 64 MiB go as resumable multipart uploads.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume ("." for the root when uploading a directory)' }, ...multipartArgs },
-  run: handler(async (ctx, args) => {
-    const info = (() => { try { return statSync(args.source); } catch { return null; } })();
-    if (!info) throw new Error(`source does not exist: ${args.source}`);
-    const flags = multipartFlags(args as Record<string, unknown>);
+  meta: { name: 'upload', description: 'Upload a local file or a whole directory. One batch session: small files go as tar entries, large ones as verified 32 MiB parts in parallel.' },
+  args: {
+    ...GLOBAL_ARGS,
+    volume: volumeArg,
+    source: { type: 'positional', required: true, description: 'Local file or directory' },
+    path: { type: 'string', description: 'Destination in the volume: for a file, its path (a trailing / puts it inside that directory; default: its name at the root); for a directory, where its contents go (default: the root)' },
+    force: { type: 'boolean', description: 'Overwrite paths that already exist (by default nothing is replaced)' },
+    concurrency: { type: 'string', description: 'Requests in flight at once (default 4, max 32)' },
+    resume: { type: 'string', description: 'Continue an open upload session (vbu_...) left by a failed run' },
+  },
+  run: volumeHandler(async (ctx, args) => {
+    const source = String(args.source);
+    const info = (() => { try { return statSync(source); } catch { return null; } })();
+    if (!info) throw new CliError(`source does not exist: ${source}`);
+    const concurrency = args.concurrency === undefined ? 4 : Number(args.concurrency);
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 32) throw new CliError('--concurrency must be an integer from 1 to 32');
+    if (args.resume !== undefined) resourceIdSegment(args.resume, 'upload id');
+    const volume = await call(() => sdk(ctx).volumes.get(args.volume));
+    const opts = { force: args.force === true, concurrency, resume: args.resume as string | undefined };
+    const rawPath = args.path === undefined ? undefined : String(args.path);
     if (!info.isDirectory()) {
-      if (info.size > MULTIPART_UPLOAD_THRESHOLD || flags.partSize !== undefined) {
-        render(await uploadLargeFile(ctx, args.id, args.source, args.path, info.size, flags), ctx.output);
-        return;
-      }
-      // BunFile is a Blob: fetch streams it and derives Content-Length without
-      // materializing the whole file in the CLI process.
-      render(await ctx.client.put(`/v1/volumes/${args.id}/files`, bunStreamingIO().file(args.source), { path: args.path }), ctx.output);
-      return;
+      if (!info.isFile()) throw new CliError(`${source} is not a regular file or directory`);
+      const into = rawPath === undefined || rawPath.endsWith('/') || volumePath(rawPath) === '';
+      const dest = into ? joinVolumePath(volumePath(rawPath), basename(source)) : volumePath(rawPath);
+      const result = await uploadBatch(ctx, volume, [], [{ source, path: dest, size: info.size }], opts);
+      return render({ ...result, volume: volume.name, path: dest, files: 1, bytes: info.size }, ctx.output);
     }
-    const dest = volumeDirPath(args.path);
-    const plan = planArchive(args.source);
-    const scratch = mkdtempSync(join(tmpdir(), 'pt-volume-upload-'));
-    const totals = { path: dest, files: 0, directories: 0, bytes: 0, batches: 0, large_files: 0, skipped: plan.skipped.length };
-    try {
-      for (const [index, batch] of plan.batches.entries()) {
-        const tarPath = join(scratch, `batch-${index}.tar`);
-        await buildTar(args.source, batch, tarPath);
-        const result = await ctx.client.request('PUT', `/v1/volumes/${args.id}/files/archive`, { body: bunStreamingIO().file(tarPath), query: { path: dest } }) as { files: number; directories: number; bytes: number };
-        rmSync(tarPath, { force: true });
-        totals.files += result.files; totals.directories += result.directories; totals.bytes += result.bytes; totals.batches++;
-        note(ctx, paint.dim(`  batch ${index + 1}/${plan.batches.length}: ${result.files} files, ${result.bytes} bytes`));
-      }
-      for (const f of plan.large) {
-        const target = dest ? `${dest}/${f.rel}` : f.rel;
-        if (f.size > MULTIPART_UPLOAD_THRESHOLD) await uploadLargeFile(ctx, args.id, join(args.source, f.rel), target, f.size, flags);
-        else await ctx.client.put(`/v1/volumes/${args.id}/files`, bunStreamingIO().file(join(args.source, f.rel)), { path: target });
-        totals.files++; totals.bytes += f.size; totals.large_files++;
-      }
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
-    }
+    const dest = volumePath(rawPath);
+    const plan = planArchive(source);
+    const files = [...plan.files, ...plan.large].map((f) => ({ source: join(source, f.rel), path: joinVolumePath(dest, f.rel), size: f.size }));
+    // The destination's own parents are created by the host as entries land;
+    // naming them keeps an empty tree's directories too.
+    const prefix = dest ? dest.split('/').map((_, i, all) => all.slice(0, i + 1).join('/')) : [];
+    const dirs = [...prefix, ...plan.dirs.map((d) => joinVolumePath(dest, d))];
+    if (!files.length && !dirs.length) throw new CliError(`${source} is empty`);
+    const result = await uploadBatch(ctx, volume, dirs, files, opts);
     if (plan.skipped.length) note(ctx, paint.yellow(`skipped ${plan.skipped.length} symlink/special entries`));
-    render(totals, ctx.output);
-  }),
-});
-const filesDownload = defineCommand({
-  meta: { name: 'download', description: 'Download a Shared Volume file, or a whole directory (JuiceFS volumes), to a local path.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => {
-    const remote = volumeDirPath(args.path);
-    const stat = remote ? await ctx.client.get(`/v1/volumes/${args.id}/files/stat`, { path: remote }) as { type?: string } : { type: 'directory' };
-    if (stat.type === 'directory') {
-      const response = await ctx.client.getResponse(`/v1/volumes/${args.id}/files/archive`, { path: remote });
-      mkdirSync(args.destination, { recursive: true });
-      await extractTar(response.body, args.destination);
-      const skipped = Number(response.headers.get('x-pt-skipped-entries') ?? 0);
-      note(ctx, paint.green('✓') + ` downloaded ${remote || '/'} → ${args.destination}${skipped ? ` (${skipped} symlink/special entries skipped)` : ''}`);
-      return;
-    }
-    const response = await ctx.client.getResponse(`/v1/volumes/${args.id}/files/download`, { path: args.path });
-    // Bun consumes the Response body directly into the destination file; this
-    // stays bounded even for multi-gigabyte Shared Volume objects.
-    await bunStreamingIO().write(args.destination, response);
-    note(ctx, paint.green('✓') + ` downloaded ${args.path} → ${args.destination}`);
+    render({
+      ...result, volume: volume.name, path: dest || '/', files: files.length, directories: plan.dirs.length,
+      bytes: files.reduce((a, f) => a + f.size, 0), skipped: plan.skipped.length,
+    }, ctx.output);
   }),
 });
 
+// ── download ────────────────────────────────────────────────────────────────
+
+async function writeBody(body: ReadableStream<Uint8Array> | null, destination: string | null): Promise<void> {
+  const source = body ? Readable.fromWeb(body as NodeReadableStream<Uint8Array>) : Readable.from([]);
+  if (destination !== null) return pipeline(source, createWriteStream(destination));
+  for await (const chunk of source) if (!process.stdout.write(chunk)) await once(process.stdout, 'drain');
+}
+
+const filesDownload = defineCommand({
+  meta: { name: 'download', description: 'Download a file, or a whole directory, from a volume.' },
+  args: {
+    ...GLOBAL_ARGS,
+    volume: volumeArg,
+    path: { type: 'positional', required: true, description: 'File or directory in the volume ("/" for all of it)' },
+    destination: { type: 'positional', required: false, description: 'Local path (default: its name in the current directory; an existing directory receives it)' },
+    stdout: { type: 'boolean', description: 'Write the file to stdout instead' },
+  },
+  run: volumeHandler(async (ctx, args) => {
+    const client = sdk(ctx);
+    const remote = volumePath(args.path);
+    const volume = await call(() => client.volumes.get(args.volume));
+    // Listing a file answers with the file itself: the listing doubles as stat.
+    const listed = remote ? await call(() => client.volumes.files.list(volume.id, { path: remote })) : [];
+    const isFile = listed.length === 1 && listed[0]!.path === remote && listed[0]!.type !== 'directory';
+    const name = remote ? basename(remote) : volume.name;
+    const toStdout = args.stdout === true;
+    let destination = args.destination === undefined ? name : String(args.destination);
+    if (isFile) {
+      if (!toStdout) {
+        try { if (statSync(destination).isDirectory()) destination = join(destination, name); } catch { /* a new file */ }
+      }
+      const response = await call(() => client.volumes.files.read(volume.id, remote));
+      await writeBody(response.body, toStdout ? null : destination);
+      if (!toStdout) note(ctx, paint.green('✓') + ` downloaded ${remote} → ${destination} (${bytes(Number(response.headers.get('content-length') ?? listed[0]!.size))})`);
+      return;
+    }
+    if (toStdout) throw new CliError(`${remote || '/'} is a directory; give a local directory to extract it into`);
+    const response = await call(() => client.volumes.files.downloadArchive(volume.id, remote));
+    mkdirSync(destination, { recursive: true });
+    await extractTar(response.body, destination);
+    const skipped = Number(response.headers.get('x-pt-skipped-entries') ?? 0);
+    note(ctx, paint.green('✓') + ` downloaded ${remote || '/'} → ${resolvePath(destination)}${skipped ? ` (${skipped} symlink/special entries skipped)` : ''}`);
+  }),
+});
+
+// ── upload sessions ─────────────────────────────────────────────────────────
+
 const uploadsList = defineCommand({
-  meta: { name: 'list', description: 'List multipart uploads of a JuiceFS volume (open ones by default).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'string' }, state: { type: 'string', description: 'active (default), completed, aborted, expired, failed, or all' } },
-  run: handler(async (ctx, args) => {
-    const out = await viaSdk(() => sdk(ctx).volumes.files.uploads.list(args.id, { path: args.path, state: args.state as any }));
+  meta: { name: 'list', description: 'List resumable single-file multipart uploads (open ones by default).' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, path: { type: 'string' }, state: { type: 'string', description: 'active (default), completed, aborted, expired, failed, or all' } },
+  run: volumeHandler(async (ctx, args) => {
+    const out = await call(() => sdk(ctx).volumes.files.uploads.list(args.volume, { path: args.path, state: args.state as any }));
     render(out.uploads, ctx.output, [
       { key: 'upload_id', header: 'UPLOAD' }, { key: 'path', header: 'PATH' }, { key: 'state', header: 'STATE' },
       { key: 'size_bytes', header: 'SIZE' }, { key: 'received_part_count', header: 'PARTS' }, { key: 'part_count', header: 'OF' },
@@ -652,22 +952,50 @@ const uploadsList = defineCommand({
     ]);
   }),
 });
+const uploadsStatus = defineCommand({
+  meta: { name: 'status', description: 'Show a batch upload session (vbu_...): its state and which parts of each large file arrived.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, upload: { type: 'positional', required: true } },
+  run: volumeHandler(async (ctx, args) => {
+    const s = await call(() => sdk(ctx).volumes.uploads.status(args.volume, String(args.upload)));
+    if (ctx.output !== 'table') return render(s, ctx.output);
+    render([s], ctx.output, [{ key: 'id' }, { key: 'state' }, { key: 'force' }, { key: 'expires_at', header: 'expires' }]);
+    if (s.files.length) {
+      render(s.files, ctx.output, [
+        { key: 'path' }, { key: 'size', get: (r) => bytes(r.size) },
+        { key: 'parts', get: (r) => `${r.received_parts.length}/${r.part_count}` }, { key: 'completed' },
+      ]);
+    }
+  }),
+});
 const uploadsAbort = defineCommand({
-  meta: { name: 'abort', description: 'Abort an open multipart upload and remove what it staged.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, upload: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await viaSdk(() => sdk(ctx).volumes.files.uploads.abort(args.id, args.upload)), ctx.output)),
+  meta: { name: 'abort', description: 'Abort an open upload (batch vbu_... or multipart) and remove what it staged.' },
+  args: { ...GLOBAL_ARGS, volume: volumeArg, upload: { type: 'positional', required: true } },
+  run: volumeHandler(async (ctx, args) => {
+    const upload = String(args.upload);
+    if (upload.startsWith('vbu_')) await call(() => sdk(ctx).volumes.uploads.abort(args.volume, upload));
+    else await call(() => sdk(ctx).volumes.files.uploads.abort(args.volume, upload));
+    note(ctx, paint.green('✓') + ` aborted ${upload}`);
+  }),
 });
 const filesUploads = defineCommand({
-  meta: { name: 'uploads', description: 'Inspect and abort resumable multipart uploads (JuiceFS volumes).' },
-  subCommands: { list: uploadsList, ls: uploadsList, abort: uploadsAbort },
+  meta: { name: 'uploads', description: 'Inspect and abort upload sessions.' },
+  subCommands: { list: uploadsList, ls: uploadsList, status: uploadsStatus, abort: uploadsAbort },
 });
 
 const files = defineCommand({
-  meta: { name: 'files', description: 'Manage files in a Shared Volume without attaching it to a sandbox.' },
-  subCommands: { list: filesList, ls: filesList, stat: filesStat, mkdir: filesMkdir, rm: filesRm, delete: filesRm, copy: filesCopy, move: filesMove, presign: filesPresign, upload: filesUpload, uploads: filesUploads, download: filesDownload },
+  meta: { name: 'files', description: 'Manage the files in a volume without mounting it.' },
+  subCommands: {
+    list: filesList, ls: filesList, stat: filesStat, mkdir: filesMkdir, rm: filesRm, delete: filesRm,
+    copy: filesCopy, cp: filesCopy, move: filesMove, mv: filesMove,
+    upload: filesUpload, put: filesUpload, download: filesDownload, get: filesDownload, uploads: filesUploads,
+  },
 });
 
 export const volumeCommand = defineCommand({
-  meta: { name: 'volume', description: 'Manage persistent volumes.' },
-  subCommands: { list, ls: list, get, 'get-by-name': getByName, limits, create, rename, resize, attach, detach, attachments, snapshots, checkpoints: snapshots, sync, usage, operations, git, files, rm, delete: rm },
+  meta: { name: 'volume', description: 'Manage persistent volumes: create them, mount them into sandboxes, and move files in and out.' },
+  subCommands: {
+    list, ls: list, get, 'get-by-name': getByName, limits, create, rename, resize, rm, delete: rm,
+    mounts, attachments: mounts, mount, attach: mount, unmount, detach: unmount,
+    snapshots, checkpoints: snapshots, files, sync, usage, operations, git,
+  },
 });

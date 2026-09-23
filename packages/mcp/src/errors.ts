@@ -8,7 +8,7 @@
 import {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumTimeoutError, PlatinumConnectionError, QuotaExceededError, ServiceUnavailableError,
 } from '@platinum-dev/sdk';
 
 /** A 404 whose request path is a files endpoint is a missing PATH, not a
@@ -97,4 +97,44 @@ export function toolErrorMessage(e: unknown, ctx?: { sandboxId?: string }): stri
   }
   if (e instanceof PlatinumError) return e.message;
   return e instanceof Error ? e.message : String(e);
+}
+
+/** The volume tools' twin of toolErrorMessage. A volume 404 is a missing
+ *  volume, snapshot, or path (never a sandbox), and the volume API's own codes
+ *  (`in_use`, `already_exists`, `busy`, `quota_exceeded`, `unavailable`) each
+ *  say what to do next. Anything else falls through to the generic text. */
+export function volumeErrorMessage(e: unknown, ctx?: { sandboxId?: string }): string {
+  if (e instanceof NotFoundError && e.code !== 'sandbox_not_found') {
+    return `Not found (404): the volume, snapshot, or path does not exist (a volume is addressed by `
+      + `its vol_ id or its name). Check with volume_list, volume_snapshots_list, or volume_files_list. ${e.message}`;
+  }
+  if (e instanceof ConflictError && e.code === 'in_use') {
+    return `In use (409): ${e.message} A mounted volume cannot be deleted (volume_detach it first; `
+      + `volume_attachments lists where it is mounted), and a non-empty directory needs recursive=true.`;
+  }
+  if (e instanceof ConflictError && e.code === 'already_exists') {
+    return `Already exists (409): ${e.message} Pick another name, or for volume_create pass `
+      + `if_exists='return' to get the existing volume.`;
+  }
+  if (e instanceof ConflictError && e.code === 'busy') {
+    return `Busy (409): ${e.message} The volume is not ready or changed underneath this call; `
+      + `check it with volume_get and retry once it is ready.`;
+  }
+  if (e instanceof QuotaExceededError) {
+    const detail = e.limit !== undefined ? ` (limit ${e.limit}${e.requested !== undefined ? `, requested ${e.requested}` : ''})` : '';
+    return `Quota exceeded (${e.status})${detail}: ${e.message} Do NOT retry unchanged: free space, `
+      + `delete unused volumes or snapshots, or ask for less.`;
+  }
+  if (e instanceof ServiceUnavailableError) {
+    if ((e.body as { retryable?: boolean } | undefined)?.retryable === false) {
+      return `Not available (503): ${e.message} This is not enabled on this deployment; do NOT retry.`;
+    }
+    const wait = e.retryAfterSeconds ? `wait ~${e.retryAfterSeconds}s` : 'wait a little';
+    return `Volume service unavailable (503): ${e.message} ${wait}, then retry.`;
+  }
+  if (e instanceof PlatinumTimeoutError) {
+    return `${e.message} The operation continues server-side: check it with volume_get or `
+      + `volume_attachments before repeating the call.`;
+  }
+  return toolErrorMessage(e, ctx);
 }

@@ -14,6 +14,8 @@ const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'v
 // with commands/secret.ts `subCommands`.
 const SUB: Record<string, string[]> = {
   secret: ['create', 'list', 'ls', 'get', 'update', 'rotate', 'rm', 'delete', 'bind', 'unbind'],
+  // Keep in sync with commands/volume.ts `volumeCommand.subCommands`.
+  volume: ['list', 'ls', 'get', 'create', 'rename', 'resize', 'rm', 'delete', 'mounts', 'mount', 'unmount', 'attach', 'detach', 'snapshots', 'files', 'limits', 'sync', 'usage', 'operations', 'git'],
 };
 
 export const completionCommand = defineCommand({

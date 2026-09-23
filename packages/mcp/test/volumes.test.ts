@@ -1,32 +1,24 @@
-// Shared Volume MCP parity: drive the published tools over real MCP transport
-// and prove paths/modes remain on the wire (no raw fetch bypasses the SDK).
+// Volume MCP parity: drive the published tools over real MCP transport and
+// prove the new /v1/volumes wire shapes (bodies, query params, mount routes)
+// come out of the SDK unchanged.
 import { describe, expect, it } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
 import { ALL_PERMISSIONS } from '../src/server.js';
 import { callTool, connectServer, routeMock } from './helpers.js';
 
 const pt = (fetch: typeof globalThis.fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock', fetch });
+const vol = (over: Record<string, unknown> = {}) => ({
+  id: 'vol_1', name: 'project', status: 'ready', size_gib: 20, used_bytes: null, created_at: '2026-09-23T00:00:00Z', ...over,
+});
+const mnt = (over: Record<string, unknown> = {}) => ({
+  volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/project', read_only: true, sub_path: 'alice', status: 'attached', ...over,
+});
+const snap = (over: Record<string, unknown> = {}) => ({
+  id: 'vsnap_1', name: 'before', volume_id: 'vol_1', status: 'ready', created_at: '2026-09-23T00:00:00Z', ...over,
+});
 
-describe('Shared Volume tools', () => {
-  it('returns the nested JuiceFS checkpoint receipt without dereferencing a legacy top-level state', async () => {
-    const mock = routeMock([
-      { method: 'POST', path: '/v1/volumes/vol_j/snapshots', respond: () => ({ json: {
-        id: 'vsnap_j', volume_id: 'vol_j', driver: 'juicefs',
-        operation: { id: 'op_checkpoint_j', operation_id: 'op_checkpoint_j', kind: 'checkpoint', state: 'pending' },
-      } }) },
-    ]);
-    const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
-    const result = await callTool(client, 'volume_snapshot_create', {
-      volume_id: 'vol_j', idempotency_key: '00000000-0000-4000-8000-000000000010',
-    });
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent!.snapshot).toMatchObject({
-      id: 'vsnap_j', operation: { id: 'op_checkpoint_j', state: 'pending' },
-    });
-    await close();
-  });
-
-  it('forwards mixed Local and Shared attachments at sandbox creation', async () => {
+describe('volume tools', () => {
+  it('forwards volume mounts at sandbox creation', async () => {
     const mock = routeMock([
       { method: 'POST', path: '/v1/sandboxes', respond: () => ({ json: { id: 'sbx_mix', state: 'running', host_id: 'host_1' } }) },
       { method: 'GET', path: '/v1/sandboxes/sbx_mix', respond: () => ({ json: { id: 'sbx_mix', state: 'running', region: 'fr-par' } }) },
@@ -35,84 +27,99 @@ describe('Shared Volume tools', () => {
     const result = await callTool(client, 'sandbox_create', {
       template: 'pt-base',
       volumes: [
-        { volume_id: 'vol_local', mount_path: '/mnt/local', mode: 'rw' },
-        { volume_id: 'vol_shared', mount_path: '/mnt/shared', subpath: 'alice', mode: 'ro' },
+        { volume: 'vol_1', mount_path: '/mnt/data' },
+        { volume: 'datasets', mount_path: '/mnt/ro', read_only: true, sub_path: 'alice' },
       ],
     });
-    expect(result.isError).toBeFalsy();
-    expect(mock.calls[0].body.volumes).toEqual([
-      { volume_id: 'vol_local', mount_path: '/mnt/local', mode: 'rw' },
-      { volume_id: 'vol_shared', mount_path: '/mnt/shared', subpath: 'alice', mode: 'ro' },
+    expect(result.isError, result.text).toBeFalsy();
+    expect((mock.calls[0].body as any).volumes).toEqual([
+      { volume: 'vol_1', mount_path: '/mnt/data' },
+      { volume: 'datasets', mount_path: '/mnt/ro', read_only: true, sub_path: 'alice' },
     ]);
+    expect((mock.calls[0].body as any).volume_ids).toBeUndefined();
     await close();
   });
 
-  it('creates, attaches RO subpath, snapshots, lists files, and mints a bounded download through the SDK', async () => {
+  it('drives the lifecycle, mounts, snapshots, and files on the /v1/volumes routes', async () => {
     const mock = routeMock([
-      { method: 'POST', path: '/v1/volumes', respond: () => ({ json: { id: 'vol_1', name: 'project', type: 'shared', size_gb: 20, state: 'available' } }) },
-      { method: 'PATCH', path: '/v1/volumes/vol_1', respond: () => ({ json: { id: 'vol_1', name: 'renamed', type: 'shared', state: 'available' } }) },
-      { method: 'DELETE', path: '/v1/volumes/vol_1', respond: () => ({ json: { id: 'vol_1', name: 'renamed', type: 'shared', state: 'deleting' } }) },
-      { method: 'POST', path: '/v1/volumes/vol_1/attach', respond: () => ({ json: { id: 'vatt_1', volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro', state: 'attached' } }) },
-      { method: 'POST', path: '/v1/volumes/vol_1/snapshots', respond: () => ({ json: { id: 'vsnap_1', volume_id: 'vol_1', state: 'available' } }) },
-      { method: 'GET', path: '/v1/volumes/vol_1/snapshots', respond: () => ({ json: [{ id: 'vsnap_1', volume_id: 'vol_1', state: 'available' }] }) },
-      { method: 'POST', path: '/v1/volumes/vol_1/snapshots/vsnap_1/restore', respond: () => ({ json: { id: 'vsnap_1', volume_id: 'vol_1', state: 'available' } }) },
-      { method: 'DELETE', path: '/v1/volumes/vol_1/snapshots/vsnap_1', respond: () => ({ json: { id: 'vsnap_1', volume_id: 'vol_1', state: 'deleted' } }) },
-      { method: 'GET', path: '/v1/volumes/vol_1', respond: () => ({ json: { id: 'vol_1', name: 'project', type: 'shared', driver: 'object_fuse', size_gb: 20, state: 'available' } }) },
-      { method: 'GET', path: '/v1/volumes/vol_1/files', respond: () => ({ json: { path: 'alice', entries: [{ path: 'alice/readme.md', name: 'readme.md', type: 'file', size_bytes: 2 }], next_cursor: null } }) },
-      { method: 'PUT', path: '/v1/volumes/vol_1/files', respond: () => ({ json: { path: 'alice/readme.md', size_bytes: 2 } }) },
-      { method: 'GET', path: '/v1/volumes/vol_1/files/download', respond: () => ({ raw: 'ok', headers: { 'content-length': '2' } }) },
-      { method: 'POST', path: '/v1/volumes/vol_1/files/presign', respond: () => ({ json: { path: 'alice/model.bin', operation: 'download', url: 'https://signed.example/download', expires_in: 900 } }) },
+      // 202 creating, then the poll sees it ready.
+      { method: 'POST', path: '/v1/volumes', respond: () => ({ status: 202, json: vol({ status: 'creating' }) }) },
+      { method: 'GET', path: '/v1/volumes', respond: () => ({ json: { volumes: [vol()] } }) },
+      { method: 'GET', path: '/v1/volumes/vol_1', respond: () => ({ json: vol() }) },
+      { method: 'PATCH', path: '/v1/volumes/vol_1', respond: ({ body }) => ({ json: vol({ name: body.name ?? 'project', size_gib: body.size_gib ?? 20 }) }) },
+      { method: 'POST', path: '/v1/volumes/vol_1/mounts', respond: () => ({ json: mnt() }) },
+      { method: 'GET', path: '/v1/volumes/vol_1/mounts', respond: () => ({ json: { mounts: [mnt()] } }) },
+      { method: 'DELETE', path: '/v1/volumes/vol_1/mounts/sbx_1', respond: () => ({ status: 204 }) },
+      { method: 'POST', path: '/v1/volumes/vol_1/snapshots', respond: () => ({ status: 201, json: snap() }) },
+      { method: 'GET', path: '/v1/volumes/vol_1/snapshots', respond: () => ({ json: { snapshots: [snap()] } }) },
+      { method: 'DELETE', path: '/v1/volumes/vol_1/snapshots/vsnap_1', respond: () => ({ status: 204 }) },
+      { method: 'GET', path: '/v1/volumes/vol_1/files', respond: () => ({ json: { entries: [
+        { path: 'alice', type: 'directory', size: 0, mtime: '2026-09-23T00:00:00Z' },
+        { path: 'alice/readme.md', type: 'file', size: 2, mtime: '2026-09-23T00:00:00Z' },
+      ] } }) },
+      { method: 'GET', path: '/v1/volumes/vol_1/files/content', respond: () => ({ raw: 'ok', headers: { 'content-length': '2', etag: '"e1"' } }) },
+      { method: 'PUT', path: '/v1/volumes/vol_1/files', respond: () => ({ status: 201, json: { path: 'alice/readme.md', size_bytes: 2 } }) },
+      { method: 'DELETE', path: '/v1/volumes/vol_1/files', respond: () => ({ status: 204 }) },
+      { method: 'POST', path: '/v1/volumes/vol_1/files/copy', respond: () => ({ status: 204 }) },
+      { method: 'DELETE', path: '/v1/volumes/vol_1', respond: () => ({ status: 204 }) },
     ]);
     const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
-    expect((await callTool(client, 'volume_create', { name: 'project', type: 'shared', size_gb: 20, idempotency_key: '00000000-0000-4000-8000-000000000001' })).isError).toBeFalsy();
-    expect((await callTool(client, 'volume_rename', { volume_id: 'vol_1', name: 'renamed' })).isError).toBeFalsy();
-    expect((await callTool(client, 'volume_attach', { volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro', idempotency_key: '00000000-0000-4000-8000-000000000002' })).isError).toBeFalsy();
-    expect((await callTool(client, 'volume_snapshot_create', { volume_id: 'vol_1', idempotency_key: '00000000-0000-4000-8000-000000000003' })).structuredContent!.snapshot.id).toBe('vsnap_1');
-    expect((await callTool(client, 'volume_snapshots_list', { volume_id: 'vol_1' })).structuredContent!.snapshots).toHaveLength(1);
-    expect((await callTool(client, 'volume_snapshot_restore', { volume_id: 'vol_1', snapshot_id: 'vsnap_1', idempotency_key: '00000000-0000-4000-8000-000000000004' })).isError).toBeFalsy();
-    expect((await callTool(client, 'volume_snapshot_delete', { volume_id: 'vol_1', snapshot_id: 'vsnap_1', idempotency_key: '00000000-0000-4000-8000-000000000005' })).isError).toBeFalsy();
-    expect((await callTool(client, 'volume_files_list', { volume_id: 'vol_1', path: 'alice' })).structuredContent!.entries).toHaveLength(1);
-    const signed = await callTool(client, 'volume_file_presign', { volume_id: 'vol_1', path: 'alice/model.bin', operation: 'download', expires_in: 900 });
-    expect(signed.structuredContent!.url).toBe('https://signed.example/download');
-    expect((await callTool(client, 'volume_file_upload', { volume_id: 'vol_1', path: 'alice/readme.md', content: 'ok' })).isError).toBeFalsy();
-    const downloaded = await callTool(client, 'volume_file_download', { volume_id: 'vol_1', path: 'alice/readme.md' });
-    expect(downloaded.structuredContent!.content).toBe('ok');
-    expect((await callTool(client, 'volume_delete', { volume_id: 'vol_1', idempotency_key: '00000000-0000-4000-8000-000000000006' })).isError).toBeFalsy();
+    const ok = async (name: string, args: Record<string, unknown>) => {
+      const r = await callTool(client, name, args);
+      expect(r.isError, `${name}: ${r.text}`).toBeFalsy();
+      return r;
+    };
 
-    expect(mock.calls[0].body).toEqual({ name: 'project', type: 'shared', size_gb: 20 });
-    expect(mock.calls[1].body).toEqual({ name: 'renamed' });
-    expect(mock.calls[2].body).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro' });
-    expect(mock.calls.find((c) => c.path.endsWith('/presign'))?.body).toEqual({ path: 'alice/model.bin', operation: 'download', expires_in: 900 });
-    for (const call of mock.calls.filter((c) => ['POST', 'DELETE'].includes(c.method) && !c.path.includes('/files'))) {
-      expect(call.headers['idempotency-key']).toMatch(/^[0-9a-f-]{36}$/);
-    }
+    const created = await ok('volume_create', { name: 'project', size_gib: 20 });
+    expect(created.structuredContent!.volume).toMatchObject({ id: 'vol_1', status: 'ready' });
+    expect((await ok('volume_list', {})).structuredContent!.volumes).toHaveLength(1);
+    expect((await ok('volume_rename', { volume_id: 'vol_1', name: 'renamed' })).structuredContent!.volume.name).toBe('renamed');
+    expect((await ok('volume_resize', { volume_id: 'vol_1', size_gib: 40 })).structuredContent!.volume.size_gib).toBe(40);
+    const mounted = await ok('volume_attach', { volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/project', read_only: true, sub_path: 'alice' });
+    expect(mounted.structuredContent!.mount).toMatchObject({ sandbox_id: 'sbx_1', status: 'attached' });
+    expect((await ok('volume_attachments', { volume_id: 'vol_1' })).structuredContent!.mounts).toHaveLength(1);
+    expect((await ok('volume_snapshot_create', { volume_id: 'vol_1', name: 'before' })).structuredContent!.snapshot.id).toBe('vsnap_1');
+    expect((await ok('volume_snapshots_list', { volume_id: 'vol_1' })).structuredContent!.snapshots).toHaveLength(1);
+    await ok('volume_snapshot_delete', { volume_id: 'vol_1', snapshot_id: 'vsnap_1' });
+    expect((await ok('volume_files_list', { volume_id: 'vol_1', path: 'alice', recursive: true })).structuredContent!.entries).toHaveLength(2);
+    await ok('volume_file_upload', { volume_id: 'vol_1', path: 'alice/readme.md', content: 'ok' });
+    const downloaded = await ok('volume_file_download', { volume_id: 'vol_1', path: 'alice/readme.md', offset: 0, length: 2 });
+    expect(downloaded.structuredContent).toMatchObject({ content: 'ok', size_bytes: 2, etag: '"e1"' });
+    await ok('volume_file_copy', { volume_id: 'vol_1', source_path: ['a', 'b'], destination_path: 'dir', recursive: true });
+    await ok('volume_file_delete', { volume_id: 'vol_1', path: 'alice', recursive: true });
+    await ok('volume_detach', { volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/project' });
+    await ok('volume_delete', { volume_id: 'vol_1' });
+
+    const find = (method: string, path: string) => mock.calls.find((c) => c.method === method && c.path === path)!;
+    expect(find('POST', '/v1/volumes').body).toEqual({ name: 'project', size_gib: 20, if_exists: 'error' });
+    expect(mock.calls.filter((c) => c.method === 'PATCH').map((c) => c.body)).toEqual([{ name: 'renamed' }, { size_gib: 40 }]);
+    expect(find('POST', '/v1/volumes/vol_1/mounts').body).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', read_only: true, sub_path: 'alice' });
+    expect(find('POST', '/v1/volumes/vol_1/snapshots').body).toEqual({ name: 'before' });
+    expect(find('GET', '/v1/volumes/vol_1/files').query).toEqual({ path: 'alice', recursive: 'true' });
+    expect(find('GET', '/v1/volumes/vol_1/files/content').headers.range).toBe('bytes=0-1');
+    expect(find('POST', '/v1/volumes/vol_1/files/copy').body).toEqual({ src_paths: ['a', 'b'], dst: 'dir', recursive: true });
+    expect(find('DELETE', '/v1/volumes/vol_1/files')).toMatchObject({ query: { path: 'alice', recursive: 'true' }, body: undefined });
+    expect(find('DELETE', '/v1/volumes/vol_1/mounts/sbx_1').query).toEqual({ mount_path: '/mnt/project' });
+    // None of the retired routes is ever reached.
+    expect(mock.calls.some((c) => /\/(attach|detach|resize|by-name|files\/download|presign)\b/.test(c.path))).toBe(false);
     await close();
   });
 
-  it('accepts the legacy Local Volume attach and detach response shapes', async () => {
+  it('explains volume errors in volume terms, never as a missing sandbox', async () => {
     const mock = routeMock([
-      { method: 'POST', path: '/v1/volumes/vol_local/attach', respond: () => ({ json: {
-        id: 'vol_local', attachment_id: 'vol_local', sandbox_id: 'sbx_1', mount_path: '/mnt/local',
-        device_path: '/dev/vdc', state: 'attached',
-      } }) },
-      { method: 'POST', path: '/v1/volumes/vol_local/detach', respond: () => ({ json: {
-        id: 'vol_local', attachment_id: 'vol_local', state: 'available',
-      } }) },
+      { method: 'GET', path: '/v1/volumes/gone', respond: () => ({ status: 404, json: { error: 'volume not found', code: 'not_found' } }) },
+      { method: 'DELETE', path: '/v1/volumes/busy', respond: () => ({ status: 409, json: { error: 'the volume is mounted', code: 'in_use' } }) },
+      { method: 'POST', path: '/v1/volumes', respond: () => ({ status: 413, json: { error: 'over quota', code: 'quota_exceeded', limit: 100, requested: 200 } }) },
     ]);
     const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
-    const attached = await callTool(client, 'volume_attach', {
-      volume_id: 'vol_local', sandbox_id: 'sbx_1', mount_path: '/mnt/local', mode: 'rw', idempotency_key: '00000000-0000-4000-8000-000000000007',
-    });
-    expect(attached.isError).toBeFalsy();
-    expect(attached.structuredContent!.attachment).toMatchObject({
-      id: 'vol_local', attachment_id: 'vol_local', sandbox_id: 'sbx_1', mount_path: '/mnt/local',
-    });
-    expect(attached.content[0]).toMatchObject({ type: 'text' });
-    expect((attached.content[0] as { text: string }).text).toContain('attachment vol_local');
-
-    const detached = await callTool(client, 'volume_detach', { volume_id: 'vol_local', idempotency_key: '00000000-0000-4000-8000-000000000008' });
-    expect(detached.isError).toBeFalsy();
-    expect(detached.structuredContent!.attachment).toMatchObject({ id: 'vol_local', state: 'available' });
+    const missing = await callTool(client, 'volume_get', { volume_id: 'gone' });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain('volume_list');
+    expect(missing.text).not.toContain('Sandbox');
+    const inUse = await callTool(client, 'volume_delete', { volume_id: 'busy' });
+    expect(inUse.text).toContain('volume_detach');
+    const quota = await callTool(client, 'volume_create', { name: 'big', size_gib: 200 });
+    expect(quota.text).toContain('limit 100, requested 200');
     await close();
   });
 
@@ -130,33 +137,6 @@ describe('Shared Volume tools', () => {
     const result = await callTool(client, 'volume_get', { volume_id: '../sandboxes' });
     expect(result.isError).toBe(true);
     expect(mock.calls).toHaveLength(0);
-    await close();
-  });
-
-  it('registers download presigns only for read grants', async () => {
-    const downloadMock = routeMock([
-      { method: 'GET', path: '/v1/volumes/vol_1', respond: () => ({ json: { id: 'vol_1', name: 'project', type: 'shared', driver: 'object_fuse', size_gb: 20, state: 'available' } }) },
-      { method: 'POST', path: '/v1/volumes/vol_1/files/presign', respond: () => ({ json: { path: 'x', operation: 'download', url: 'https://signed.example/get', expires_in: 60 } }) },
-    ]);
-    const read = await connectServer(pt(downloadMock.fetch), { permissions: ['read'] });
-    expect((await callTool(read.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'download', expires_in: 60 })).isError).toBeFalsy();
-    expect((await callTool(read.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'upload', expires_in: 60 })).isError).toBe(true);
-    await read.close();
-
-    const write = await connectServer(pt(routeMock([]).fetch), { permissions: ['write'] });
-    expect((await write.client.listTools()).tools.map((tool) => tool.name)).not.toContain('volume_file_presign');
-    await write.close();
-  });
-
-  it('refuses direct object-file operations for JuiceFS before a file route is reached', async () => {
-    const mock = routeMock([
-      { method: 'GET', path: '/v1/volumes/vol_j', respond: () => ({ json: { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 1, state: 'available' } }) },
-    ]);
-    const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
-    const result = await callTool(client, 'volume_files_list', { volume_id: 'vol_j', path: '' });
-    expect(result.isError).toBe(true);
-    expect(mock.calls).toHaveLength(1);
-    expect(mock.calls[0]).toMatchObject({ method: 'GET', path: '/v1/volumes/vol_j' });
     await close();
   });
 
@@ -220,60 +200,30 @@ describe('Shared Volume tools', () => {
     await close();
   });
 
-  describe('idempotency keys', () => {
+  describe('idempotency keys on durable operations', () => {
     const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-    const juicefsCreate = { json: { id: 'vol_j', name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_c' } };
+    const receipt = { json: { id: 'op_u', operation_id: 'op_u', kind: 'usage_reconcile', state: 'dispatched' } };
 
-    it('generates a key when the agent passes none, sends it, and returns it', async () => {
+    it('generates a key, returns it on failure, and resends a supplied one verbatim', async () => {
       const mock = routeMock([
-        { method: 'POST', path: '/v1/volumes', respond: () => juicefsCreate },
-        { method: 'POST', path: '/v1/volumes/vol_j/resize', respond: () => ({ json: { id: 'op_r', operation_id: 'op_r', kind: 'resize', state: 'dispatched' } }) },
+        { method: 'POST', path: '/v1/volumes/vol_j/usage/reconcile', respond: ({ hit }) => (hit === 0 ? { status: 503, json: { error: 'upstream reset', code: 'unavailable' } } : receipt) },
       ]);
       const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
-      const created = await callTool(client, 'volume_create', { name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
-      const resized = await callTool(client, 'volume_resize', { volume_id: 'vol_j', size_gib: 8 });
-      expect(created.isError).toBeFalsy();
-      expect(resized.isError).toBeFalsy();
-      const keys = mock.calls.map((c) => c.headers['idempotency-key']);
-      expect(keys).toHaveLength(2);
-      for (const k of keys) expect(k).toMatch(UUID);
-      expect(keys[0]).not.toBe(keys[1]);
-      expect(created.structuredContent!.idempotency_key).toBe(keys[0]);
-      expect(resized.structuredContent!.idempotency_key).toBe(keys[1]);
-      expect(created.text).toContain(`retry key ${keys[0]}`);
-      await close();
-    });
-
-    it('sends a supplied key verbatim', async () => {
-      const mock = routeMock([{ method: 'POST', path: '/v1/volumes', respond: () => juicefsCreate }]);
-      const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
-      const key = '00000000-0000-4000-8000-0000000000aa';
-      const created = await callTool(client, 'volume_create', { name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, idempotency_key: key });
-      expect(mock.calls[0].headers['idempotency-key']).toBe(key);
-      expect(created.structuredContent!.idempotency_key).toBe(key);
-      await close();
-    });
-
-    it('surfaces the generated key on a failed mutation so a retry can resend it', async () => {
-      const mock = routeMock([
-        { method: 'POST', path: '/v1/volumes', respond: ({ hit }) => (hit === 0 ? { status: 503, json: { error: 'upstream reset', code: 'unavailable' } } : juicefsCreate) },
-      ]);
-      const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
-      const args = { name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 };
-      const failed = await callTool(client, 'volume_create', args);
+      const failed = await callTool(client, 'volume_usage_reconcile', { volume_id: 'vol_j' });
       expect(failed.isError).toBe(true);
       const key = mock.calls[0].headers['idempotency-key'];
       expect(key).toMatch(UUID);
       expect(mock.calls).toHaveLength(1); // no automatic retry
       expect(failed.structuredContent!.idempotency_key).toBe(key);
       expect(failed.text).toContain(`idempotency_key: ${key}`);
-      const retried = await callTool(client, 'volume_create', { ...args, idempotency_key: key });
+      const retried = await callTool(client, 'volume_usage_reconcile', { volume_id: 'vol_j', idempotency_key: key });
       expect(retried.isError).toBeFalsy();
       expect(mock.calls[1].headers['idempotency-key']).toBe(key);
+      expect(retried.structuredContent!.idempotency_key).toBe(key);
       await close();
     });
 
-    it('a failed read carries no key; only a mutation request does', async () => {
+    it('a failed read carries no key', async () => {
       const mock = routeMock([
         { method: 'GET', path: '/v1/volumes/vol_gone', respond: () => ({ status: 404, json: { error: 'volume not found', code: 'not_found' } }) },
       ]);

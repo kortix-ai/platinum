@@ -26,9 +26,6 @@ const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
   'volume_file_mkdir', 'volume_file_upload', 'volume_file_delete', 'volume_file_copy', 'volume_file_move',
   // Workspace restore mutates an existing independently-exported worktree.
   'volume_git_workspace_restore', 'volume_git_project_merge'];
-// Only download presigns are exposed: upload presigns would bypass the API's
-// write lease and quota admission, so the transfer tool is read-scoped.
-const TRANSFER = ['volume_file_presign'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress',
   'secret_bind', 'secret_unbind', 'secret_delete',
@@ -45,7 +42,7 @@ describe('T1 permission defaults', () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch)); // no opts → DEFAULT_PERMISSIONS
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...TRANSFER].sort());
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE].sort());
     for (const t of MANAGE) expect(names).not.toContain(t);
     await close();
   });
@@ -63,8 +60,8 @@ describe('T1 permission defaults', () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...TRANSFER, ...MANAGE].sort());
-    expect(names.length).toBe(READ.length + EXEC.length + WRITE.length + TRANSFER.length + MANAGE.length);
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...MANAGE].sort());
+    expect(names.length).toBe(READ.length + EXEC.length + WRITE.length + MANAGE.length);
     await close();
   });
 
@@ -77,7 +74,7 @@ describe('T1 permission defaults', () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['read'] });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...TRANSFER].sort()); // read plus download-presign
+    expect(names).toEqual([...READ].sort());
     await close();
   });
 

@@ -103,11 +103,12 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt template list', 'see what you can `pt sandbox create -t`'],
   ],
   'pt volume': [
-    ['pt volume create --size 10 --sandbox <id>', 'create a 10 GB volume + hot-attach to a running sandbox'],
-    ['pt volume attach <vol> --sandbox <id>', 'attach an existing volume'],
-    ['pt volume list', 'list volumes'],
-    ['pt volume sync status <vol>', 'what is durable, and whether a receipt proves it'],
-    ['pt volume sync barrier <vol> --idempotency-key <key>', 'take a verifiable durability barrier'],
+    ['pt volume create data --size 10', 'create a 10 GiB volume named data'],
+    ['pt volume mount data --sandbox <id> --mount-path /mnt/data', 'mount it into a running sandbox'],
+    ['pt sandbox create --volume data:/mnt/data', 'or mount it when the sandbox is created'],
+    ['pt volume files upload data ./dataset --path datasets', 'upload a directory (batched; large files in parallel parts)'],
+    ['pt volume files download data datasets/train.csv', 'download a file (or a directory)'],
+    ['pt volume snapshots create data', 'take a snapshot; restore with: pt volume create copy --from-snapshot <id>'],
   ],
   'pt app': [
     ['pt app create my-app --image ghcr.io/me/app:latest --port 8080', 'create an on-demand app'],
