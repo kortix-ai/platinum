@@ -292,35 +292,23 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
 // ── clone and fork ────────────────────────────────────────────────────────
 
 /**
- * A clone or fork sees what its source wrote: commit every read/write mount of
- * a running source first (bounded wait; a mount that does not finish in time
- * is simply cloned at whatever head it reached), then hand back the rows the
- * clone mounts afresh at head.
+ * A clone or fork restores the source's memory image, and that image holds
+ * the guest's in-memory ext4 state (page cache, inodes, journal position) for
+ * every mounted volume at the moment of the snapshot. No block device can
+ * match it afterwards: the source's own device is live (two guests on one
+ * device), and the committed head is some other point in time. Either way
+ * the clone's kernel would read a filesystem that disagrees with its caches
+ * and could commit the damage back to the shared volume. So a sandbox with
+ * live mounts is not cloned from memory; detach first, then clone and attach.
+ * Returns the blocking mounts, or [] when there are none.
  */
-export async function commitSourceMounts(sourceSandboxId: string, running: boolean, hostId: string | null, waitMs = 30_000): Promise<MountRow[]> {
+export async function mountsBlockingMemoryClone(sourceSandboxId: string): Promise<Array<ReturnType<typeof serializeMount>>> {
   // The common case is a source without mounts: one narrow probe, then out.
   const probe = await db.execute(sql`
-    SELECT id AS mount_id FROM volume_mounts WHERE sandbox_id = ${sourceSandboxId} AND unmounted_at IS NULL
+    SELECT id AS mount_id FROM volume_mounts WHERE sandbox_id = ${sourceSandboxId} AND unmounted_at IS NULL LIMIT 1
   `) as Array<{ mount_id?: string }>;
   if (!probe.some((r) => typeof r?.mount_id === 'string')) return [];
-  const rows: MountRow[] = await db.select().from(volumeMounts)
-    .where(and(eq(volumeMounts.sandboxId, sourceSandboxId), isNull(volumeMounts.unmountedAt)));
-  if (!rows.length || !running || !hostId) return rows;
-  const { enqueueNow } = await import('./service');
-  const { waitForCommand } = await import('../api/_helpers');
-  const cmds = await Promise.all(rows.filter((r) => !r.readOnly && r.state === 'mounted').map((r) =>
-    enqueueNow(hostId, 'volume.commit', { sandboxId: sourceSandboxId, mountId: r.id, reason: 'clone' }, sourceSandboxId)));
-  await Promise.all(cmds.map((id) => waitForCommand(id, waitMs).catch(() => null)));
-  return rows;
-}
-
-/** Fresh mount rows for a clone, same paths and modes, at the head (re-pointed by the boot enqueue). */
-export async function insertCloneMountRows(tx: Tx, source: MountRow[], sandboxId: string, hostId: string): Promise<void> {
-  if (!source.length) return;
-  await tx.insert(volumeMounts).values(source.map((r) => ({
-    id: newMountId(), volumeId: r.volumeId, orgId: r.orgId, sandboxId, hostId, mountPath: r.mountPath, subPath: r.subPath,
-    readOnly: r.readOnly, generation: 1, baseCommitId: r.baseCommitId, mountedCommitId: r.mountedCommitId, state: 'pending',
-  })));
+  return sandboxMounts(sourceSandboxId);
 }
 
 // ── projections and lookups ───────────────────────────────────────────────
@@ -407,6 +395,7 @@ export async function markHostMountsLost(hostId: string): Promise<number> {
  */
 export async function reportMount(hostId: string, mountId: string, r: {
   state: 'mounted' | 'unflushed' | 'unmounted'; dirtyBytes?: number; lastCommitId?: string | null; lastCommitAt?: string | null; error?: string | null;
+  generation?: number; mountedCommitId?: string; baseCommitId?: string; deviceId?: string; serial?: string;
 }): Promise<boolean> {
   const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)` })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
@@ -418,6 +407,16 @@ export async function reportMount(hostId: string, mountId: string, r: {
   const set: Record<string, unknown> = { state, dirtyBytes: Math.max(0, Number(r.dirtyBytes ?? 0)), updatedAt: now, error: r.error ?? null };
   if (r.lastCommitId) set.lastCommitId = r.lastCommitId;
   if (r.lastCommitAt) set.lastCommitAt = new Date(r.lastCommitAt);
+  // The host is the authority on what the device serves: after a memory
+  // resume it is the snapshot's generation and commit, and the base it
+  // commits against must stay pinned for GC.
+  if (r.state === 'mounted') {
+    if (r.generation) set.generation = r.generation;
+    if (r.mountedCommitId) set.mountedCommitId = r.mountedCommitId;
+    if (r.baseCommitId) set.baseCommitId = r.baseCommitId;
+    if (r.deviceId) set.deviceId = r.deviceId;
+    if (r.serial) set.serial = r.serial;
+  }
   if (state === 'unmounted') set.unmountedAt = now;
   await db.update(volumeMounts).set(set).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
   // A live mount report keeps a temporary volume alive, like a heartbeat.

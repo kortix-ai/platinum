@@ -132,7 +132,8 @@ func volAfterBoot(ctx context.Context, sandboxID string) {
 	volBootMu.Unlock()
 	for _, d := range disks {
 		_, err := volGuest{}.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: d.Device.Serial, MountPath: d.Mount.MountPath, ReadOnly: d.Mount.ReadOnly})
-		r := vold.MountReport{State: "mounted"}
+		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
+			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
 		if err != nil {
 			log.Printf("[host-agent] %s: guest mount of %s at %s: %v", sandboxID, d.Mount.MountID, d.Mount.MountPath, err)
 			r = vold.MountReport{State: "unmounted", Error: "guest mount failed: " + err.Error()}
@@ -286,7 +287,8 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 		rollback()
 		return nil, err
 	}
-	volReport(p.SandboxID, p.Mount.MountID, vold.MountReport{State: "mounted"})
+	volReport(p.SandboxID, p.Mount.MountID, vold.MountReport{State: "mounted", Generation: p.Mount.Generation,
+		MountedCommitID: p.Mount.Commit.CommitID, BaseCommitID: p.Mount.BaseCommitID, DeviceID: d.CHID, Serial: d.Serial})
 	return map[string]any{
 		"mountId": p.Mount.MountID, "deviceId": d.CHID, "serial": d.Serial, "guestDevice": guestDev,
 		"generation": p.Mount.Generation, "mountedCommitId": p.Mount.Commit.CommitID,
@@ -523,7 +525,8 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 	if _, err := c.Close(ctx, mountID, mi.Generation, true, false); err != nil {
 		log.Printf("[host-agent] %s: close %s g%d after pull: %v", sandboxID, mountID, mi.Generation, err)
 	}
-	volReport(sandboxID, mountID, vold.MountReport{State: "mounted"})
+	volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: next.Generation, MountedCommitID: h.CommitID,
+		BaseCommitID: h.CommitID, DeviceID: nmi.Device.CHID, Serial: nmi.Device.Serial})
 	out["mountedCommitId"] = h.CommitID
 	out["generation"] = next.Generation
 	out["deviceId"] = nmi.Device.CHID
@@ -789,15 +792,16 @@ func volAfterRestore(sandboxID, snapDir string) {
 		return
 	}
 	for _, m := range metas {
-		if m.ReadOnly {
-			continue
+		if !m.ReadOnly {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := (volGuest{}).Thaw(ctx, sandboxID, m.Serial); err != nil {
+				log.Printf("[host-agent] %s: thaw volume %s after resume: %v", sandboxID, m.Mount.MountID, err)
+			}
+			cancel()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := (volGuest{}).Thaw(ctx, sandboxID, m.Serial); err != nil {
-			log.Printf("[host-agent] %s: thaw volume %s after resume: %v", sandboxID, m.Mount.MountID, err)
-		}
-		cancel()
-		volReport(sandboxID, m.Mount.MountID, vold.MountReport{State: "mounted"})
+		// Read-only mounts too: the start left every row pending.
+		volReport(sandboxID, m.Mount.MountID, vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
+			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial})
 	}
 }
 

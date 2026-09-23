@@ -36,6 +36,10 @@ const CommitBody = IntentBody.extend({
 const ReportBody = z.object({
   state: z.enum(['mounted', 'unflushed', 'unmounted']), dirtyBytes: z.number().nonnegative().default(0),
   lastCommitId: z.string().max(64).nullish(), lastCommitAt: z.string().max(64).nullish(), error: z.string().max(4000).nullish(),
+  // What the device serves (sent with "mounted"). A memory resume reopens the
+  // generation its snapshot recorded, not the one the start re-pointed.
+  generation: z.number().int().positive().optional(), mountedCommitId: z.string().max(64).optional(),
+  baseCommitId: z.string().max(64).optional(), deviceId: z.string().max(128).optional(), serial: z.string().max(32).optional(),
 });
 const Report = z.object({ path: z.string().max(4096), reason: z.string().max(64) });
 const MergeBody = z.object({

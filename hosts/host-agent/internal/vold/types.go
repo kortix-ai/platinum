@@ -169,6 +169,14 @@ type MountReport struct {
 	LastCommitID string `json:"lastCommitId,omitempty"`
 	LastCommitAt string `json:"lastCommitAt,omitempty"`
 	Error        string `json:"error,omitempty"`
+	// What the device now serves, sent with "mounted". A memory resume
+	// reopens the generation its snapshot recorded, which is not the one the
+	// start command asked for, so the host is the authority here.
+	Generation      int    `json:"generation,omitempty"`
+	MountedCommitID string `json:"mountedCommitId,omitempty"`
+	BaseCommitID    string `json:"baseCommitId,omitempty"`
+	DeviceID        string `json:"deviceId,omitempty"`
+	Serial          string `json:"serial,omitempty"`
 }
 
 // CPClient is the host's view of the control plane's /vol endpoints.

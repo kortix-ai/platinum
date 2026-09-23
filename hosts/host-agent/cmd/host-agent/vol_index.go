@@ -80,10 +80,11 @@ func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 type volIndexer struct{ st volimg.BlockStore }
 
 func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResult, error) {
+	// With no base index the delta has nothing to be relative to: it would
+	// list only the changed inodes and drop every unchanged path. Such a
+	// commit indexes the whole filesystem instead.
 	var base *volimg.Index
-	if r.Base.IndexSha == "" {
-		base = volimg.EmptyIndex(x.st, r.Org)
-	} else {
+	if r.Base.IndexSha != "" {
 		b, err := volimg.LoadIndex(ctx, x.st, r.Org, r.VolumeID, volimgRef(r.Base))
 		if err != nil {
 			return vold.IndexResult{}, fmt.Errorf("base index: %w", err)
@@ -110,8 +111,14 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 		}
 	}
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
-	ops, stats, err := volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID)
-	if err != nil {
+	var ops []volimg.EntryOp
+	var stats volimg.DeltaStats
+	if base == nil {
+		if ops, err = volimg.FullIndex(fs, volimg.VidOf(r.CommitID)); err != nil {
+			return vold.IndexResult{}, fmt.Errorf("full index: %w", err)
+		}
+		stats.ChangedPaths = len(ops)
+	} else if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
 		return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
 	}
 	idx, err := volimg.WriteIndex(ctx, x.st, r.Org, base, ops)
