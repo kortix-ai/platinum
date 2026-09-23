@@ -347,6 +347,84 @@ export const BACKUP_INFLIGHT_PER_HOST = 2;
  * Exported so the integration test drives the real query rather than a copy of
  * it that can silently drift back to the broken predicate.
  */
+/**
+ * Hosts whose phantom_reaped history looks like an actual hard reset.
+ *
+ * Exported so the integration test drives THIS query rather than a copy of it
+ * that can silently drift back to the count-only predicate that cordoned a
+ * healthy host on 2026-09-23.
+ */
+export async function findHardResetHosts(): Promise<any[]> {
+    const RESET_BURST_MIN_VMS = 4;
+    // A RESET TAKES THE WHOLE HOST. The count alone cannot tell a hard reset
+    // from an agent restart or one slow presence report, and on prod it never
+    // has: both bursts in the 30-day window were the latter.
+    //
+    // 2026-09-23 18:32:15 — host_A3Z35W12 cordoned for "losing 9 running
+    // sandboxes in one minute" while it was running 39 and still is. Its
+    // heartbeat never gapped, agent_version never changed, no silent_host
+    // event, and all 9 phantom_reaped rows landed inside FOUR MILLISECONDS
+    // (.649 to .653) — one reconciler sweep marking rows, not a minute of VMs
+    // dying. Two were running again immediately and restore_retry pulled one
+    // back from backup within a second. The host was out of placement on a
+    // fleet of five, during a day that had already refused customers for
+    // capacity.
+    //
+    // phantom_reaped means "the host did not report ownership for >60 s". A
+    // healthy host with one partial presence report produces it, in bulk, and
+    // an absolute threshold of 4 turns that into "hardware fault suspected".
+    //
+    // So the burst must also be MOST of what the host was carrying. A sandbox
+    // that predates the burst and is still live on that host is proof the host
+    // did not reset — silicon does not take a quarter of the VMs and leave the
+    // rest serving.
+    const RESET_BURST_MIN_FRACTION = 0.8;
+  const rows = await db.execute(sql`
+      WITH bursts AS (
+        SELECT e.host_id, date_trunc('minute', e.ts) AS minute, count(*) AS lost
+          FROM host_events e
+         WHERE e.kind = 'phantom_reaped'
+           AND e.ts > NOW() - INTERVAL '30 days'
+           -- An operator who has examined the host clears the cordon through
+           -- POST /v1/admin/hosts/:id/uncordon, which stamps the burst's events
+           -- acknowledged. Without this filter the metadata clear was undone by
+           -- the very next cycle (prod 2026-09-16 16:5x: cleared twice, re-derived
+           -- twice), and there was no other way out but editing rows by hand.
+           AND COALESCE((e.context->>'acknowledged')::boolean, false) = false
+         GROUP BY 1, 2
+        HAVING count(*) >= ${RESET_BURST_MIN_VMS}
+      ), sized AS (
+        -- Survivors: sandboxes on that host that PREDATE the burst and are
+        -- still live on it. A hard reset leaves none.
+        SELECT b.host_id, b.minute, b.lost,
+               (SELECT count(*) FROM ${sandboxes} sv
+                 WHERE sv.host_id = b.host_id
+                   AND sv.created_at < b.minute
+                   AND sv.deleted_at IS NULL
+                   AND sv.state IN ('running', 'stopping', 'archiving'))::int AS survivors
+          FROM bursts b
+      ), resets_only AS (
+        SELECT host_id, minute, lost FROM sized
+         WHERE lost::numeric >= ${RESET_BURST_MIN_FRACTION}::numeric * (lost + survivors)::numeric
+      ), agg AS (
+        SELECT host_id, count(*)::int AS resets, max(minute) AS last_reset, max(lost)::int AS worst
+          FROM resets_only GROUP BY 1
+      )
+      SELECT h.id, agg.resets, agg.last_reset, agg.worst, h.state,
+             h.metadata->>'autoDrainedAt' AS auto_drained_at,
+             COALESCE(h.metadata->>'cordonReason', '') AS cordon_reason,
+             (SELECT count(*) FROM hosts p
+               WHERE p.id <> h.id AND p.state = 'ready'
+                 AND COALESCE(p.metadata->>'cordoned', '') <> 'true'
+                 AND p.family = h.family
+                 AND p.last_heartbeat > NOW() - INTERVAL '90 seconds')::int AS healthy_peers
+        FROM agg JOIN hosts h ON h.id = agg.host_id
+       WHERE h.state IN ('ready', 'draining')
+         AND ${regionScope(sql`h.region`)}
+    `);
+  return rows as any[];
+}
+
 export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
   const rows = await db.execute(sql`
     WITH live AS (${LIVE_BACKUP_CMDS}),
@@ -6449,37 +6527,7 @@ async function cycle(): Promise<void> {
     //
     // Never drains the last host: requires a healthy, uncordoned, same-family
     // peer to move onto, or the box would be evacuated to nowhere.
-    const RESET_BURST_MIN_VMS = 4;
-    const resetHosts = await db.execute(sql`
-      WITH bursts AS (
-        SELECT e.host_id, date_trunc('minute', e.ts) AS minute, count(*) AS lost
-          FROM host_events e
-         WHERE e.kind = 'phantom_reaped'
-           AND e.ts > NOW() - INTERVAL '30 days'
-           -- An operator who has examined the host clears the cordon through
-           -- POST /v1/admin/hosts/:id/uncordon, which stamps the burst's events
-           -- acknowledged. Without this filter the metadata clear was undone by
-           -- the very next cycle (prod 2026-09-16 16:5x: cleared twice, re-derived
-           -- twice), and there was no other way out but editing rows by hand.
-           AND COALESCE((e.context->>'acknowledged')::boolean, false) = false
-         GROUP BY 1, 2
-        HAVING count(*) >= ${RESET_BURST_MIN_VMS}
-      ), agg AS (
-        SELECT host_id, count(*)::int AS resets, max(minute) AS last_reset, max(lost)::int AS worst
-          FROM bursts GROUP BY 1
-      )
-      SELECT h.id, agg.resets, agg.last_reset, agg.worst, h.state,
-             h.metadata->>'autoDrainedAt' AS auto_drained_at,
-             COALESCE(h.metadata->>'cordonReason', '') AS cordon_reason,
-             (SELECT count(*) FROM hosts p
-               WHERE p.id <> h.id AND p.state = 'ready'
-                 AND COALESCE(p.metadata->>'cordoned', '') <> 'true'
-                 AND p.family = h.family
-                 AND p.last_heartbeat > NOW() - INTERVAL '90 seconds')::int AS healthy_peers
-        FROM agg JOIN hosts h ON h.id = agg.host_id
-       WHERE h.state IN ('ready', 'draining')
-         AND ${regionScope(sql`h.region`)}
-    `);
+    const resetHosts = await findHardResetHosts();
     for (const r of (resetHosts as any[])) {
       const resets = Number(r.resets);
       const peers = Number(r.healthy_peers);
