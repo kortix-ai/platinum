@@ -2413,6 +2413,19 @@ export { snapRefsFreshForCurrentStop };
 // Atomic replace stays opt-in because it swaps the inode — see
 // handleReplaceFile in the guest agent (a symlink becomes a regular file, hard
 // links keep the old bytes, ownership and mode are not inherited).
+// A replace_file with an empty path: a current agent refuses it with
+// `path required` before creating anything, an agent that predates the verb
+// answers `unknown op`. Any other outcome (transport down, timeout) proves
+// nothing, so it is not treated as an old agent.
+async function agentLacksReplaceFile(sandboxId: string): Promise<boolean> {
+  try {
+    await writeFileStream(sandboxId, '', new Blob([]).stream(), 0, 0o644, 15_000, undefined, {}, { atomic: true });
+    return false;
+  } catch (e: any) {
+    return isUnknownOpError({ ok: false, error: e?.message ?? String(e) });
+  }
+}
+
 async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   const sbx = await loadRunning(c);
   if (sbx instanceof Response) return sbx;
@@ -2474,6 +2487,16 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     }
     if (e instanceof FileUploadReceiveTimeout) return c.json({ error: e.message, code: 'upload_timeout' }, 408);
     if (e?.name === 'AbortError') return fileClientGone('upload aborted');
+    // An old agent rejects replace_file after reading only the header and
+    // closes, so a body still streaming through the host proxy dies on a
+    // broken pipe before the `unknown op` reply is read. Ask the agent directly
+    // with a request it answers before touching the filesystem.
+    if (atomic && await agentLacksReplaceFile(sbx.id)) {
+      return err(c, 409, 'atomic_write_unsupported',
+        "this sandbox's in-VM agent predates atomic replace, so PUT /files/atomic is not available on it — "
+        + 'rebuild the template (or upgrade the agent in this guest) to use it. A plain write is unaffected.',
+        { agent_error: 'unknown op: replace_file' });
+    }
     return c.json({ error: e?.message ?? String(e) }, 500);
   } finally {
     // A guest write that failed before draining the spool reader must not
