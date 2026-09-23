@@ -30,7 +30,7 @@ import {
 } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
-  volMountPayload,
+  mountScopeAllowed, volMountPayload,
 } from '../vol/mounts';
 import { mountKey, waitUntil } from '../vol/events';
 
@@ -456,6 +456,10 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const mountPath = validateGuestMountPath(raw.startsWith('/') ? raw : body?.mount_path);
     if (sbx.state !== 'running' || !sbx.hostId) return err(c, 409, 'sandbox_not_running', 'sandbox is not running');
     if (typeof body?.volume !== 'string' || !body.volume) return err(c, 400, 'bad_request', 'volume is required');
+    if (!mountScopeAllowed(auth, [{ readOnly: body.read_only === true }])) {
+      const required = `volumes:${body.read_only === true ? 'read' : 'write'}`;
+      return c.json({ error: `mounting a volume needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
+    }
     const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: body.read_only === true, subdir: normalizeSubdir(body.subdir) }], { subimageWaitMs: MOUNT_WAIT_MS });
     if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
       return err(c, 409, 'conflict', "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can");

@@ -11,6 +11,7 @@ import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOv
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveVolume, LIVE_MOUNT_STATES } from './service';
 import type { CommitRef } from './format';
+import { scopeAllows } from '../scopes';
 import { notifyVol, mountKey, subimageKey, waitUntil } from './events';
 
 type Tx = any;
@@ -21,6 +22,18 @@ export const MAX_MOUNTS_PER_SANDBOX = 8;
 // ── the create-time `volumes` field ───────────────────────────────────────
 
 export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string };
+
+/**
+ * Mounting a volume reaches its data, so a scoped key needs a volumes scope
+ * as well as the sandboxes one its route is graded on: volumes:read for
+ * read-only mounts, volumes:write when any mount is read/write. Unscoped
+ * credentials (cookie session, ADMIN_TOKEN) are full access by definition.
+ */
+export function mountScopeAllowed(auth: { role?: string | null; scopes?: string[] | null }, specs: Array<{ readOnly: boolean }>): boolean {
+  if (auth.role === 'admin') return true;
+  if (!Array.isArray(auth.scopes)) return true;
+  return scopeAllows(auth.scopes, 'volumes', specs.some((m) => !m.readOnly) ? 'write' : 'read');
+}
 
 /**
  * Both accepted shapes (contract 4.4): the map `{"/data": {"volume", "read_only",
