@@ -3282,7 +3282,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         region: effectiveRegion, pinned_host: outcome.pinnedHostId, excluded_hosts: excluded,
       }));
       return c.json({
-        error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId,
+        error: mountNeeds.minVolV ? 'no capacity on a host that can mount these volumes' : 'no capacity',
+        region: effectiveRegion, pinned_host: outcome.pinnedHostId,
+        ...(mountNeeds.minVolV ? { requires_volume_host: true } : {}),
         ...(excluded.length ? { excluded_hosts: excluded } : {}),
       }, 503);
     }
