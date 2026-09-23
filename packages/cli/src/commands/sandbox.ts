@@ -6,7 +6,7 @@ import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sd
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
-import { repeated, reportCommit, volumeFlagsToMap } from './volume';
+import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
 // citty parses `--no-wait` as the NEGATION of a `wait` flag (args.wait === false)
 // rather than setting args['no-wait'], so reading only the latter silently
@@ -886,7 +886,7 @@ export const shellCommand = defineCommand({
     await openTerminal(ctx, id, sb, async () => {
       for (const [path, m] of Object.entries(volumes ?? {})) {
         if ((m as any).read_only) continue;
-        const r = await viaSdk(() => new Sandbox(sdk(ctx).forOrigin(sb.api_url), id).volumes.get(path).commit())
+        const r = await viaSdk(async () => (await mountHandle(new Sandbox(sdk(ctx).forOrigin(sb.api_url), id), path)).commit())
           .catch((e) => { process.stderr.write(paint.yellow('! ') + `commit ${path}: ${e?.message ?? e}\n`); return null; });
         if (r) reportCommit(ctx, `committed ${path}`, r);
       }

@@ -2038,6 +2038,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
 
   const mountPathSchema = z.string().min(2).max(255).regex(/^\//, 'absolute mount path').describe('Where the volume is mounted in the sandbox, e.g. /data.');
+  // Address the mount by its vm_ id: a path is a percent-encoded URL segment,
+  // which the API refuses from a scoped (confined) key.
+  const mountHandle = async (sandboxId: string, mountPath: string) => {
+    const sbx = new Sandbox(client, sandboxId);
+    const want = mountPath.replace(/\/+$/, '') || '/';
+    const m = (await sbx.volumes.list()).find((x) => x.mount_path === want);
+    return sbx.volumes.get(m?.id ?? mountPath);
+  };
 
   if (enabled('write')) server.registerTool('sandbox_volume_commit', {
     title: 'Commit a sandbox volume mount',
@@ -2057,7 +2065,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     let id: string | undefined;
     try {
       ({ id } = await resolveSandbox(sandbox_id, 'fs-write', notes));
-      const r = await new Sandbox(client, id).volumes.get(mount_path).commit();
+      const r = await (await mountHandle(id, mount_path)).commit();
       return {
         content: [text([...notes.map((n) => `[${n}]`), ...commitLines(`committed ${mount_path}`, r)].join('\n'))],
         structuredContent: { sandbox_id: id, mount_path, ...commitOut(r) },
@@ -2082,7 +2090,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     let id: string | undefined;
     try {
       ({ id } = await resolveSandbox(sandbox_id, 'fs-write', notes));
-      const r = await new Sandbox(client, id).volumes.get(mount_path).pull();
+      const r = await (await mountHandle(id, mount_path)).pull();
       const lines = notes.map((n) => `[${n}]`);
       if (r.commit) lines.push(...commitLines(`committed pending changes on ${mount_path}`, r.commit));
       lines.push(`${mount_path} now at ${r.mounted_commit_id} (head ${r.head_commit_id}, generation ${r.generation})`);

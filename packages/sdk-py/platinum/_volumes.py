@@ -85,7 +85,13 @@ def _abs_path(p: str, label: str = "path") -> str:
     return s
 
 
+#: The ``{mount}`` segment of an attach, which carries ``mount_path`` in the body instead.
+_ATTACH_SEGMENT = "_"
+
+
 def _mount_segment(path_or_id: str) -> str:
+    """A mount's address in a sandbox route: its ``vm_…`` id, or its mount path
+    (percent-encoded, which scoped API keys are refused; prefer the id)."""
     s = str(path_or_id or "")
     if s.startswith("vm_"):
         return _resource_id_segment(s, "mount id")
@@ -152,6 +158,12 @@ def _to_mount_spec(v: Any) -> VolumeMountSpec:
         _volume_segment(v)
         return VolumeMountSpec(v)
     raise _bad("a volume mount is a Volume, a vol.subdir()/read_only() spec, or a volume name", "volumes")
+
+
+def _attach_body(path: str, volume: Any) -> Dict[str, Any]:
+    body = _to_mount_spec(volume).to_json()
+    body["mount_path"] = _abs_path(path, "mount path")
+    return body
 
 
 def serialize_volume_mounts(volumes: Any) -> Any:
@@ -762,11 +774,11 @@ class _SandboxVolumes:
 
     def attach(self, path: str, volume: Any) -> Dict[str, Any]:
         """Mount a volume at ``path``. Waits up to 30 s; a slower mount comes
-        back with ``state: "pending"``."""
+        back with ``state: "pending"``. The path travels in the body (the URL
+        segment is a placeholder), since scoped keys are refused ``%`` in a path."""
         return dict(self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/"
-                    f"{_mount_segment(_abs_path(path, 'mount path'))}",
-            json=_to_mount_spec(volume).to_json(), timeout=60.0))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
+            json=_attach_body(path, volume), timeout=60.0))
 
     def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
         return self.get(path).detach(commit=commit)
@@ -1140,9 +1152,8 @@ class _AsyncSandboxVolumes:
 
     async def attach(self, path: str, volume: Any) -> Dict[str, Any]:
         return dict(await self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/"
-                    f"{_mount_segment(_abs_path(path, 'mount path'))}",
-            json=_to_mount_spec(volume).to_json(), timeout=60.0))
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
+            json=_attach_body(path, volume), timeout=60.0))
 
     async def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
         return await self.get(path).detach(commit=commit)

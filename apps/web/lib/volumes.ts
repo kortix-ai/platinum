@@ -249,8 +249,7 @@ export async function uploadPlan(
   for (const it of items) it.blocks.forEach((sha, index) => { if (!where.has(sha)) where.set(sha, { file: it.file, index }); });
   const missing: string[] = Array.from(new Set<string>(plan?.missing || [])).filter(sha => where.has(sha));
   let done = 0, bytes = 0;
-  onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
-  await pool(missing, 6, async (sha) => {
+  const putBlocks = (shas: string[]) => pool(shas, 6, async (sha) => {
     const loc = where.get(sha)!;
     const chunk = loc.file.slice(loc.index * VOL_BLOCK_SIZE, Math.min(loc.file.size, (loc.index + 1) * VOL_BLOCK_SIZE));
     await api.put(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/blocks/${sha}`), chunk,
@@ -258,8 +257,20 @@ export async function uploadPlan(
     done++; bytes += chunk.size;
     onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
   });
+  onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
+  await putBlocks(missing);
   onProgress?.({ phase: 'committing', done: 0, total: 1 });
-  return api.post(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/commit`), {}, { quiet: true });
+  // A block that went missing between plan and commit comes back as a
+  // bad_request naming `missing`; send those and commit again.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await api.post(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/commit`), {}, { quiet: true });
+    } catch (e: any) {
+      const again: string[] = Array.isArray(e?.body?.missing) ? e.body.missing.filter((sha: string) => where.has(sha)) : [];
+      if (!again.length || attempt >= 2) throw e;
+      await putBlocks(Array.from(new Set(again)));
+    }
+  }
 }
 
 // ── drag and drop ────────────────────────────────────────────────────────────

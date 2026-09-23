@@ -524,6 +524,14 @@ const fork = defineCommand({
 
 const SANDBOX_MOUNT = /^(sbx_[A-Za-z0-9_-]+):(\/.*)$/;
 
+/** A handle for the mount at `mountPath`, addressed by its vm_ id: a path is a
+ *  percent-encoded URL segment, which the API refuses from a scoped key. */
+export async function mountHandle(sbx: Sandbox, mountPath: string) {
+  const want = mountPath.replace(/\/+$/, '') || '/';
+  const m = (await sbx.volumes.list()).find((x) => x.mount_path === want);
+  return sbx.volumes.get(m?.id ?? mountPath);
+}
+
 /** Inside a sandbox, hand off to the guest helper; it prints and sets the exit code. */
 function delegateToGuest(op: 'commit' | 'pull' | 'status', path: string): never {
   const r = spawnSync('pt-vol', [op, path], { stdio: 'inherit' });
@@ -553,7 +561,7 @@ function mountOp(op: 'commit' | 'pull' | 'status', description: string) {
       }
       return handler(async (ctx) => {
         const [, rawId, mountPath] = outside;
-        const handle = new Sandbox(sdk(ctx), resourceIdSegment(rawId, 'sandbox id')).volumes.get(mountPath);
+        const handle = await call(() => mountHandle(new Sandbox(sdk(ctx), resourceIdSegment(rawId, 'sandbox id')), mountPath));
         if (op === 'status') return render(await call(() => handle.info()), ctx.output);
         if (op === 'commit') return reportCommit(ctx, `committed ${path}`, await call(() => handle.commit()));
         const r = await call(() => handle.pull());

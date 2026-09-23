@@ -55,7 +55,7 @@ export interface VolumeStat extends VolumeFileEntry {
   uid: number;
   gid: number;
   symlink_target: string | null;
-  version: string;
+  version: string | null;
   commit_id: string;
 }
 
@@ -83,7 +83,7 @@ export interface VolumeCommit {
   parent_id: string | null;
   base_id: string | null;
   merged_from: string[];
-  author: { kind: 'sandbox' | 'api_key' | 'user' | string; id: string; mount_id?: string };
+  author: { kind: 'sandbox' | 'api_key' | 'user' | 'system' | string; id: string | null; mount_id?: string | null };
   created_at: string;
   logical_bytes: number;
   file_count: number;
@@ -198,7 +198,11 @@ function absPath(p: string, label = 'path'): string {
   return s;
 }
 
-/** A mount's address in a sandbox route: its `vm_…` id, or its mount path. */
+/** The `{mount}` segment of an attach, which carries `mount_path` in the body instead. */
+const ATTACH_SEGMENT = '_';
+
+/** A mount's address in a sandbox route: its `vm_…` id, or its mount path
+ *  (percent-encoded, which scoped API keys are refused; prefer the id). */
 function mountSegment(pathOrId: string): string {
   const s = String(pathOrId ?? '');
   if (s.startsWith('vm_')) return resourceIdSegment(s, 'mount id');
@@ -898,11 +902,12 @@ export class SandboxVolumes {
   constructor(private readonly client: Platinum, private readonly sandboxId: string) {}
 
   /** Mount a volume at `path`. Waits up to 30 s for the mount; a slower one
-   *  comes back with `state: 'pending'`. */
+   *  comes back with `state: 'pending'`. The path travels in the body (the URL
+   *  segment is a placeholder), since scoped keys are refused `%` in a path. */
   async attach(path: string, volume: VolumeMountInput): Promise<VolumeMount> {
     const spec = toMountSpec(volume).toJSON();
-    return this.client.request('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${mountSegment(absPath(path, 'mount path'))}`,
-      spec, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) });
+    return this.client.request('POST', `/v1/sandboxes/${this.sandboxId}/volumes/${ATTACH_SEGMENT}`,
+      { ...spec, mount_path: absPath(path, 'mount path') }, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) });
   }
 
   async detach(path: string, opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {
