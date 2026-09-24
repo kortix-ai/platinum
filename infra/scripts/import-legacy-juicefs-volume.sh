@@ -13,8 +13,14 @@
 # source, prints what it would copy, and unmounts. Nothing is uploaded.
 #
 # Run it on a host that can reach the legacy metadata database and bucket (any
-# former JuiceFS host). The juicefs client is used from PATH, else the pinned
-# release is downloaded to /tmp and verified by sha256.
+# former JuiceFS host). The juicefs client is used from PATH (or $JUICEFS), else
+# the pinned release archive is kept in a private cache dir (0700, owned by the
+# caller), its sha256 checked on EVERY run, and it is unpacked into this run's
+# own private temp dir.
+#
+# The legacy tree is tenant-written. Nothing in it is ever followed: a symlink
+# or special file at the top level is skipped (and listed), and the upload walk
+# skips them below it too. Symlinks are not carried into the v1 volume at all.
 #
 # Environment (the operator's own, never read from a host carrier):
 #   PT_JUICEFS_META_URL        legacy metadata URL (postgres://user@host/db?...)
@@ -49,7 +55,7 @@ while [ "$#" -gt 0 ]; do
     --to) to="${2:-}"; shift 2 ;;
     --execute) execute=1; shift ;;
     --allow-existing) allow_existing=1; shift ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
 done
@@ -70,32 +76,12 @@ fi
 export META_PASSWORD="${META_PASSWORD:-}"
 if [ -n "${PT_JUICEFS_S3_ACCESS_KEY:-}" ]; then export ACCESS_KEY="$PT_JUICEFS_S3_ACCESS_KEY" SECRET_KEY="${PT_JUICEFS_S3_SECRET_KEY:-}"; fi
 
-# ── the juicefs client ─────────────────────────────────────────────────────
-if [ -z "$JUICEFS" ]; then
-  if command -v juicefs >/dev/null 2>&1; then JUICEFS="$(command -v juicefs)"
-  else
-    case "$(uname -m)" in
-      x86_64|amd64) arch=amd64; sum="$JUICEFS_SHA256_AMD64" ;;
-      aarch64|arm64) arch=arm64; sum="$JUICEFS_SHA256_ARM64" ;;
-      *) die "no pinned juicefs release for $(uname -m)" ;;
-    esac
-    dir="/tmp/juicefs-$JUICEFS_VERSION"
-    JUICEFS="$dir/juicefs"
-    if [ ! -x "$JUICEFS" ]; then
-      mkdir -p "$dir"
-      archive="juicefs-$JUICEFS_VERSION-linux-$arch.tar.gz"
-      say "downloading juicefs $JUICEFS_VERSION to $dir"
-      curl --fail --location --retry 3 --silent --show-error \
-        "https://github.com/juicedata/juicefs/releases/download/v$JUICEFS_VERSION/$archive" -o "$dir/$archive"
-      printf '%s  %s\n' "$sum" "$dir/$archive" | sha256sum -c - >/dev/null || die "juicefs archive checksum mismatch"
-      tar -xzf "$dir/$archive" -C "$dir" juicefs
-      rm -f "$dir/$archive"
-    fi
-  fi
-fi
-
-# ── mount the one volume, read-only ────────────────────────────────────────
-work="$(mktemp -d /tmp/pt-legacy-import.XXXXXX)"
+# ── this run's private work dir ────────────────────────────────────────────
+# mktemp -d makes it 0700 and owned by us; nothing another user can predict
+# or pre-create is ever executed or read back.
+umask 077
+work="$(mktemp -d "${TMPDIR:-/tmp}/pt-legacy-import.XXXXXX")"
+chmod 0700 "$work"
 mnt="$work/mnt"
 mkdir -p "$mnt" "$work/cache"
 mounted=0
@@ -105,6 +91,47 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# ── the juicefs client ─────────────────────────────────────────────────────
+# A directory we would read an executable from: ours, and writable by no one
+# else. Anything looser could have been swapped under us.
+private_dir() {
+  local d="$1" owner perm
+  [ -d "$d" ] && [ ! -L "$d" ] || return 1
+  owner=$(stat -c %u "$d" 2>/dev/null || stat -f %u "$d")
+  perm=$(stat -c %a "$d" 2>/dev/null || stat -f %Lp "$d")
+  [ "$owner" = "$(id -u)" ] && [ "$perm" = 700 ]
+}
+if [ -z "$JUICEFS" ]; then
+  if command -v juicefs >/dev/null 2>&1; then JUICEFS="$(command -v juicefs)"
+  else
+    case "$(uname -m)" in
+      x86_64|amd64) arch=amd64; sum="$JUICEFS_SHA256_AMD64" ;;
+      aarch64|arm64) arch=arm64; sum="$JUICEFS_SHA256_ARM64" ;;
+      *) die "no pinned juicefs release for $(uname -m)" ;;
+    esac
+    cache="${PT_IMPORT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pt-legacy-import}"
+    mkdir -p -m 0700 "$cache"
+    private_dir "$cache" || die "$cache must be a directory owned by $(id -un) with mode 0700 (not a symlink); fix or remove it"
+    archive="juicefs-$JUICEFS_VERSION-linux-$arch.tar.gz"
+    if [ ! -f "$cache/$archive" ] || ! printf '%s  %s\n' "$sum" "$cache/$archive" | sha256sum -c - >/dev/null 2>&1; then
+      rm -f "$cache/$archive"
+      say "downloading juicefs $JUICEFS_VERSION"
+      curl --fail --location --retry 3 --silent --show-error \
+        "https://github.com/juicedata/juicefs/releases/download/v$JUICEFS_VERSION/$archive" -o "$work/$archive"
+      mv "$work/$archive" "$cache/$archive"
+    fi
+    # Verified on every run, cached or not, and unpacked into this run's own
+    # dir: the binary executed is always the one the pin names.
+    cp "$cache/$archive" "$work/$archive"
+    printf '%s  %s\n' "$sum" "$work/$archive" | sha256sum -c - >/dev/null || die "juicefs archive checksum mismatch"
+    mkdir -p "$work/bin"
+    tar -xzf "$work/$archive" -C "$work/bin" juicefs
+    rm -f "$work/$archive"
+    JUICEFS="$work/bin/juicefs"
+  fi
+fi
+
+# ── mount the one volume, read-only ────────────────────────────────────────
 subdir="orgs/$org/volumes/$vol/live"
 bucket_args=()
 [ -n "${PT_JUICEFS_S3_BUCKET:-}" ] && bucket_args=(--bucket "$PT_JUICEFS_S3_BUCKET")
@@ -129,11 +156,13 @@ for d,_,fs in os.walk(sys.argv[1]):
         p=os.path.join(d,f)
         if os.path.isfile(p) and not os.path.islink(p): t+=os.path.getsize(p)
 print(t)' "$mnt")
-others=$(cd "$mnt" && find . ! -type f ! -type d | wc -l | tr -d ' ')
+(cd "$mnt" && find -P . ! -type f ! -type d) >"$work/skipped"
+others=$(wc -l <"$work/skipped" | tr -d ' ')
 say "source: $files files, $bytes bytes, $others symlinks or special files"
 if [ "$others" != 0 ]; then
-  say "WARN: these symlinks and special files are NOT covered by the sha256 manifest; check them by hand:"
-  (cd "$mnt" && find . ! -type f ! -type d | head -50)
+  say "these symlinks and special files are SKIPPED (never followed, never copied); recreate any that matter by hand:"
+  head -50 "$work/skipped"
+  if [ "$others" -gt 50 ]; then say "... and $((others - 50)) more"; fi
 fi
 manifest_local >"$work/source.sha256"
 
@@ -148,15 +177,25 @@ if "$PT" vol info "$to" >/dev/null 2>&1; then
   [ "$allow_existing" = 1 ] || die "v1 volume $to already exists; pass --allow-existing to copy into it"
 fi
 # Each top-level entry lands at the volume root under its own name (a
-# destination ending in / keeps the basename).
+# destination ending in / keeps the basename). Only real directories and
+# regular files are handed to pt: `pt vol cp` follows the path it is given, so
+# a top-level symlink (say, to /etc/platinum/host.env) would upload whatever it
+# points at on THIS host. Below the top level the upload walk never follows one.
 shopt -s dotglob nullglob
 entries=("$mnt"/*)
 shopt -u dotglob nullglob
 [ "${#entries[@]}" -gt 0 ] || die "the legacy volume is empty; nothing to import"
+copied=0
 for e in "${entries[@]}"; do
+  if [ -L "$e" ] || { [ ! -d "$e" ] && [ ! -f "$e" ]; }; then
+    say "skipping /$(basename "$e") (symlink or special file)"
+    continue
+  fi
   say "copying /$(basename "$e")"
   "$PT" vol cp -r "$e" "$to:/" || die "pt vol cp failed for $e (rerun is safe: only missing blocks are sent)"
+  copied=$((copied + 1))
 done
+[ "$copied" -gt 0 ] || die "nothing to import: every top-level entry is a symlink or special file"
 
 # ── verify: read every file back from the v1 volume ─────────────────────────
 say "verifying: reading every file back from $to"

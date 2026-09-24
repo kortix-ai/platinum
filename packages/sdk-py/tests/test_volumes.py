@@ -76,6 +76,22 @@ def test_upload_round_trips_bytes(name, files, have, puts, tmp_path):
     assert gw.plan["overwrite"] is True
 
 
+def test_dir_upload_never_follows_a_symlink(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "host.env").write_bytes(b"SECRET=1")
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub" / "a.txt").write_bytes(b"a")
+    (tree / "leak").symlink_to(outside / "host.env")
+    (tree / "sub" / "leakdir").symlink_to(outside)
+    gw = FakeGateway()
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(gw))
+    with dn.volumes.get("data").files.upload() as up:
+        up.dir(str(tree), "/t")
+    assert gw.files == {"/t/sub/a.txt": b"a"}
+
+
 def test_async_upload_round_trips_bytes():
     files = {"/x": b"a" * MIB + b"tail", "/y": b"b" * 3}
     gw = FakeGateway()

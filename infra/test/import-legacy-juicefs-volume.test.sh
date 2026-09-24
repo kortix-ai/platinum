@@ -73,7 +73,38 @@ grep -q 'verified: 4 files' "$TMP/o" || { echo 'the import did not verify 4 file
 touch "$TMP/exists"
 if bash "$SCRIPT" "${args[@]}" --execute >/dev/null 2>&1; then echo 'copied into an existing volume without --allow-existing' >&2; exit 1; fi
 
+# --- a tenant's symlink is never followed onto the host --------------------------
+# A top-level link to a host secret must not reach pt at all (pt follows the
+# path it is given); the import reports it as skipped and still verifies.
+rm -f "$TMP/exists"; rm -rf "$REMOTE"; mkdir -p "$REMOTE"
+printf 'HOST SECRET\n' > "$TMP/host.env"
+ln -s "$TMP/host.env" "$SRC/leak"
+ln -s "$TMP" "$SRC/leakdir"
+: > "$TMP/cp-args"
+cat > "$TMP/pt-wrap" <<FAKE
+#!/usr/bin/env bash
+[ "\$2" = cp ] && printf '%s\n' "\$4" >> "$TMP/cp-args"
+exec "$TMP/pt" "\$@"
+FAKE
+chmod +x "$TMP/pt-wrap"
+PT="$TMP/pt-wrap" bash "$SCRIPT" "${args[@]}" --execute >"$TMP/o" 2>&1 || { echo 'an import with symlinks failed' >&2; cat "$TMP/o" >&2; exit 1; }
+if grep -q 'leak' "$TMP/cp-args"; then echo 'a top-level symlink was handed to pt' >&2; cat "$TMP/cp-args" >&2; exit 1; fi
+grep -q 'skipping /leak ' "$TMP/o" || { echo 'the skipped symlink was not reported' >&2; cat "$TMP/o" >&2; exit 1; }
+if grep -rq 'HOST SECRET' "$REMOTE"; then echo 'a host file reached the v1 volume' >&2; exit 1; fi
+grep -q 'verified: 4 files' "$TMP/o" || { echo 'the import with symlinks did not verify 4 files' >&2; cat "$TMP/o" >&2; exit 1; }
+rm -f "$SRC/leak" "$SRC/leakdir"
+
+# --- the downloaded juicefs is only ever run from a private, verified place -----
+# A shared or loose cache dir is refused before anything is fetched or run.
+mkdir -p "$TMP/loose-cache" "$TMP/pathbin"; chmod 0755 "$TMP/loose-cache"
+for t in sha256sum python3 curl tar; do p="$(command -v "$t" || true)"; [ -n "$p" ] && ln -sf "$p" "$TMP/pathbin/$t"; done
+if env -u JUICEFS PATH="$TMP/pathbin:/usr/bin:/bin" PT_IMPORT_CACHE_DIR="$TMP/loose-cache" \
+     bash "$SCRIPT" "${args[@]}" >"$TMP/o" 2>&1; then
+  echo 'ran with a juicefs cache dir other users could write' >&2; cat "$TMP/o" >&2; exit 1
+fi
+grep -q 'mode 0700' "$TMP/o" || { echo 'no refusal of the loose cache dir' >&2; cat "$TMP/o" >&2; exit 1; }
+
 # --- the legacy tree itself is never modified -----------------------------------
 [ "$before" = "$(cd "$SRC" && find . -type f -exec cat {} + | cksum)" ] || { echo 'the legacy tree changed' >&2; exit 1; }
 
-echo "ok   legacy JuiceFS import is dry-run by default, read-only, and verifies every sha256"
+echo "ok   legacy JuiceFS import is dry-run by default, read-only, never follows a symlink, and verifies every sha256"

@@ -313,7 +313,16 @@ export function serializeVolumeMounts(volumes: Record<string, VolumeMountInput> 
 type UploadSource =
   | { kind: 'bytes'; data: Uint8Array }
   | { kind: 'blob'; data: Blob }
-  | { kind: 'path'; path: string };
+  // nofollow: found by a tree walk, which never follows a symlink; opened
+  // with O_NOFOLLOW so one swapped in after the walk is refused, not read.
+  | { kind: 'path'; path: string; nofollow?: boolean };
+
+/** Open a local source for reading, refusing a symlink where the walk saw a file. */
+async function openSource(src: { path: string; nofollow?: boolean }) {
+  const fs = await fsp();
+  const nofollow = src.nofollow ? (fs.constants?.O_NOFOLLOW ?? 0) : 0;
+  return nofollow ? fs.open(src.path, (fs.constants.O_RDONLY ?? 0) | nofollow) : fs.open(src.path, 'r');
+}
 
 interface PlannedFile {
   path: string;
@@ -368,8 +377,9 @@ export class VolumeUploader {
           const rp = joinPath(remote, e.name);
           if (e.isDirectory()) await walk(lp, rp);
           else if (e.isFile()) {
-            const st = await fs.stat(lp);
-            out.push({ path: rp, size: st.size, mode: st.mode & 0o7777, mtime: Math.floor(st.mtimeMs), source: { kind: 'path', path: lp } });
+            const st = await fs.lstat(lp);
+            if (!st.isFile()) continue;
+            out.push({ path: rp, size: st.size, mode: st.mode & 0o7777, mtime: Math.floor(st.mtimeMs), source: { kind: 'path', path: lp, nofollow: true } });
           }
         }
       };
@@ -389,7 +399,7 @@ export class VolumeUploader {
 async function readSlice(src: UploadSource, offset: number, length: number): Promise<Uint8Array> {
   if (src.kind === 'bytes') return src.data.subarray(offset, offset + length);
   if (src.kind === 'blob') return new Uint8Array(await src.data.slice(offset, offset + length).arrayBuffer());
-  const fh = await (await fsp()).open(src.path, 'r');
+  const fh = await openSource(src);
   try {
     const buf = new Uint8Array(length);
     let got = 0;
@@ -409,7 +419,7 @@ async function readSlice(src: UploadSource, offset: number, length: number): Pro
 async function hashBlocks(f: PlannedFile): Promise<string[]> {
   const out: string[] = [];
   if (f.source.kind === 'path') {
-    const fh = await (await fsp()).open(f.source.path, 'r');
+    const fh = await openSource(f.source);
     try {
       const buf = new Uint8Array(VOLUME_BLOCK_SIZE);
       for (let off = 0; off < f.size; off += VOLUME_BLOCK_SIZE) {

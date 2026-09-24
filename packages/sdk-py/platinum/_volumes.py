@@ -185,6 +185,9 @@ class _Planned:
     mtime: int
     local: Optional[str] = None
     data: Optional[bytes] = None
+    # Found by a tree walk, which never follows a symlink: opened with
+    # O_NOFOLLOW so one swapped in after the walk is refused, not read.
+    nofollow: bool = False
 
 
 class VolumeUploader:
@@ -230,7 +233,7 @@ class VolumeUploader:
                 elif e.is_file(follow_symlinks=False):
                     st = e.stat(follow_symlinks=False)
                     self._files.append(_Planned(rp, st.st_size, st.st_mode & 0o7777,
-                                                int(st.st_mtime * 1000), local=e.path))
+                                                int(st.st_mtime * 1000), local=e.path, nofollow=True))
 
         walk(os.fspath(local_dir), root)
         return self
@@ -241,11 +244,18 @@ class VolumeUploader:
         return self
 
 
+def _open_local(f: _Planned):
+    if not f.nofollow:
+        return open(f.local, "rb")
+    fd = os.open(f.local, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    return os.fdopen(fd, "rb")
+
+
 def _read_slice(f: _Planned, offset: int, length: int) -> bytes:
     if f.data is not None:
         return f.data[offset:offset + length]
     assert f.local is not None
-    with open(f.local, "rb") as fh:
+    with _open_local(f) as fh:
         fh.seek(offset)
         b = fh.read(length)
     if len(b) != length:
@@ -261,7 +271,7 @@ def _hash_blocks(f: _Planned) -> List[str]:
             out.append(hashlib.sha256(f.data[off:off + VOLUME_BLOCK_SIZE]).hexdigest())
         return out
     assert f.local is not None
-    with open(f.local, "rb") as fh:
+    with _open_local(f) as fh:
         for off in range(0, f.size, VOLUME_BLOCK_SIZE):
             want = min(VOLUME_BLOCK_SIZE, f.size - off)
             b = fh.read(want)

@@ -2,7 +2,7 @@
 // is silent data loss), the mount-spec wire shape, and the typed errors.
 import { describe, test, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -75,6 +75,21 @@ describe('volume upload round-trips bytes', () => {
       expect(gw.plan.overwrite).toBe(true);
     });
   }
+});
+
+test('a directory upload never follows a symlink out of the tree', async () => {
+  const gw = gateway();
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });
+  const vol = await dn.volumes.get('data');
+  const outside = mkdtempSync(join(tmpdir(), 'ptvol-secret-'));
+  writeFileSync(join(outside, 'host.env'), 'SECRET=1');
+  const dir = mkdtempSync(join(tmpdir(), 'ptvol-tree-'));
+  mkdirSync(join(dir, 'sub'));
+  writeFileSync(join(dir, 'sub', 'a.txt'), 'a');
+  symlinkSync(join(outside, 'host.env'), join(dir, 'leak'));
+  symlinkSync(outside, join(dir, 'sub', 'leakdir'));
+  await vol.files.upload((up) => { up.dir(dir, '/t'); });
+  expect([...gw.files.keys()]).toEqual(['/t/sub/a.txt']);
 });
 
 test('mount specs serialize to the create map', async () => {
