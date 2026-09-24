@@ -1,0 +1,57 @@
+#!/bin/bash
+# pt-tmp-migrate.sh brings a guest booted before the disk-backed /tmp onto it.
+#
+# It rewrites /sbin/pt-init so the next cold boot mounts /tmp on disk, and
+# never remounts a live /tmp. The script travels over exec as one command
+# string, so every case runs it that way: `sh -c "$(cat …)"`, no file, no $0.
+set -u
+cd "$(dirname "$0")/.."
+fail=0
+pass() { echo "  PASS $*"; }
+bad() { echo "  FAIL $*"; fail=1; }
+block() { sed -n '/^# >>> pt-tmp/,/^# <<< pt-tmp/p' "$1"; }
+MIGRATE=$(cat scripts/pt-tmp-migrate.sh)
+if [ "$(block scripts/pt-tmp-migrate.sh)" = "$(block scripts/template-from-docker.sh)" ]; then
+  pass "the migration carries the same pt-tmp block as new templates"
+else bad "the pt-tmp block in pt-tmp-migrate.sh differs from template-from-docker.sh"; fi
+
+WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
+OLD='mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null'
+# /tmp is not a tmpfs here, so no case starts a sweeper on the test host.
+printf '/dev/vda / ext4 rw 0 0\n/dev/vda /tmp ext4 rw 0 0\n' > "$WORK/mounts"
+migrate() { PT_INIT="$WORK/pt-init" PT_MOUNTS="$WORK/mounts" sh -c "$MIGRATE" 2>&1; }
+
+# A pt-init as templates baked it from 2026-05-26 until the disk-backed /tmp.
+printf '#!/bin/sh\nmount -t proc proc /proc 2>/dev/null\nmkdir -p /tmp /run /var/log\n%s\nip link set lo up 2>/dev/null\n' "$OLD" > "$WORK/pt-init"
+chmod 0750 "$WORK/pt-init"
+out=$(migrate); rc=$?
+[ "$rc" = 0 ] && pass "an old pt-init migrates (exit 0)" || bad "migration exited $rc: $out"
+grep -q '^pt-init: patched' <<<"$out" && pass "it says it patched pt-init" || bad "unexpected output: $out"
+grep -qxF -- "$OLD" "$WORK/pt-init" && bad "the tmpfs line is still there" || pass "the tmpfs line is gone"
+[ "$(block "$WORK/pt-init")" = "$(block scripts/template-from-docker.sh)" ] && pass "the pt-tmp block took its place, byte for byte" || bad "the patched pt-init does not carry the template's block"
+{ head -3 "$WORK/pt-init"; tail -1 "$WORK/pt-init"; } | diff -q - <(printf '#!/bin/sh\nmount -t proc proc /proc 2>/dev/null\nmkdir -p /tmp /run /var/log\nip link set lo up 2>/dev/null\n') >/dev/null \
+  && pass "every other line is untouched" || bad "lines around the block changed"
+sh -n "$WORK/pt-init" && pass "the patched pt-init is valid sh" || bad "the patched pt-init does not parse"
+[ "$(stat -c %a "$WORK/pt-init" 2>/dev/null || stat -f %Lp "$WORK/pt-init")" = 750 ] && pass "its mode is kept" || bad "its mode changed"
+[ -z "$(ls "$WORK" | grep -F 'pt-init.pt-tmp.')" ] && pass "no temporary file is left beside it" || bad "a temporary file was left behind"
+
+# Running it again changes nothing.
+before=$(cksum < "$WORK/pt-init")
+out=$(migrate)
+[ "$(cksum < "$WORK/pt-init")" = "$before" ] && grep -q 'already mounts /tmp on disk' <<<"$out" \
+  && pass "a second run leaves pt-init as it is" || bad "a second run changed pt-init: $out"
+
+# A pt-init this script does not recognise is never rewritten.
+printf '#!/bin/sh\nmkdir -p /tmp\nexec /sbin/init\n' > "$WORK/pt-init"
+before=$(cksum < "$WORK/pt-init")
+out=$(migrate)
+[ "$(cksum < "$WORK/pt-init")" = "$before" ] && grep -q 'left alone' <<<"$out" \
+  && pass "a pt-init without the tmpfs line is left alone" || bad "an unrecognised pt-init was changed: $out"
+
+# Two tmpfs lines is not a shape any template built; do not guess.
+printf '#!/bin/sh\n%s\n%s\n' "$OLD" "$OLD" > "$WORK/pt-init"
+before=$(cksum < "$WORK/pt-init")
+migrate >/dev/null
+[ "$(cksum < "$WORK/pt-init")" = "$before" ] && pass "an ambiguous pt-init is left alone" || bad "an ambiguous pt-init was changed"
+
+exit $fail
