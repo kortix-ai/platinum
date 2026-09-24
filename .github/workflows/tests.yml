@@ -219,9 +219,19 @@ jobs:
           done
       - name: Start MinIO (a real S3 for the suites that write object storage)
         run: |
-          docker run -d --name minio -p 19000:9000 -e MINIO_ROOT_USER=platinum -e MINIO_ROOT_PASSWORD=platinum-int-secret quay.io/minio/minio server /data >/dev/null
-          for i in $(seq 1 60); do curl -sf http://127.0.0.1:19000/minio/health/live >/dev/null && break; sleep 1; done
-          docker run --rm --network host --entrypoint sh quay.io/minio/mc -c "mc alias set m http://127.0.0.1:19000 platinum platinum-int-secret >/dev/null && mc mb --ignore-existing m/pt-int >/dev/null && echo 'minio: bucket pt-int ready'"
+          # The step speaks plain S3 (SigV4 via curl) with the job's PT_INT_S3_*
+          # settings, so any S3-compatible server can take this image's place.
+          # MinIO withdrew its public images and binaries on 2026-09-24 (quay.io
+          # 401, docker.io repository deleted, dl.min.io 410); this is Bitnami's
+          # frozen MinIO build, pinned by digest.
+          docker run -d --name minio -p 19000:9000 \
+            -e MINIO_ROOT_USER="$PT_INT_S3_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$PT_INT_S3_SECRET_KEY" \
+            --entrypoint minio bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20 \
+            server /bitnami/minio/data >/dev/null
+          s3() { curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user "$PT_INT_S3_ACCESS_KEY:$PT_INT_S3_SECRET_KEY" "$@"; }
+          for _ in $(seq 60); do s3 -X PUT "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null && break; sleep 1; done
+          s3 -I "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null || { docker logs minio 2>&1 | tail -20; exit 1; }
+          echo "s3: bucket $PT_INT_S3_BUCKET ready"
       - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
         run: |
