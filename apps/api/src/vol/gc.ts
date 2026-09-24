@@ -392,6 +392,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
     res.listed = listed.length;
 
     // 4. Quarantine the candidates.
+    const justQuarantined = new Set<string>();
     const candidates = sweepCandidates(listed, live, now, { trashMs, oldestIntentMs });
     if (!opts.dryRun) {
       // Each candidate is copied, re-read and deleted on its own, so they go
@@ -407,6 +408,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
           return;
         }
         if (st) await deleteObject(s3, c.key);
+        justQuarantined.add(tk);
         res.quarantined++;
       });
       // 5. Empty the trash of what has sat there a full window, and put back
@@ -416,7 +418,11 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       for (const kind of ['blocks', 'maps', 'idx'] as const) {
         const handle = async (o: ListedObject) => {
           const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
-          const act = trashAction({ sha, mtimeMs: o.mtimeMs }, live, now, trashMs);
+          // What this pass moved to the trash sits there a full window
+          // whatever the clocks say: judged by its copy's mtime against
+          // `now`, a CP clock ahead of the store's (or a pass run at another
+          // clock) would delete it in the same pass that quarantined it.
+          const act = justQuarantined.has(o.key) && !live.has(sha) ? 'keep' : trashAction({ sha, mtimeMs: o.mtimeMs }, live, now, trashMs);
           if (act === 'keep') return;
           if (act === 'restore') {
             const orig = objKey(s3.cfg, org, kind, sha);
