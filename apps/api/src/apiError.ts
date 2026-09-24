@@ -88,6 +88,7 @@ export const ErrorCodes = {
   READ_ONLY_MOUNT: 'read_only_mount',
   SUB_PATH_TOO_LARGE: 'sub_path_too_large',
   COMMIT_FAILED: 'commit_failed',
+  TEMPLATE_LACKS_VOLUME_SUPPORT: 'template_lacks_volume_support',
   // auth
   SCOPE_FORBIDDEN: 'scope_forbidden',
   INVALID_API_KEY: 'invalid_api_key',

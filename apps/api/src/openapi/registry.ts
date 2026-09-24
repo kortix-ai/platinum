@@ -236,6 +236,22 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'kind', 'temporary', 'head_commit_id', 'size_limit_bytes', 'created_at'],
   },
+  LegacyVolume: {
+    type: 'object',
+    description: 'A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it.',
+    properties: {
+      id: { type: 'string' },
+      name: { type: 'string' },
+      legacy: { type: 'boolean', enum: [true] },
+      read_only: { type: 'boolean', enum: [true] },
+      engine: { type: ['string', 'null'], description: 'The retired engine: local, object_fuse or juicefs.' },
+      size_limit_bytes: { type: 'integer' },
+      state: { type: 'string' },
+      retired: { type: 'boolean', description: 'Its data was imported (or given up) and the row is kept for the record.' },
+      created_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'name', 'legacy', 'read_only', 'engine', 'size_limit_bytes', 'state', 'retired', 'created_at'],
+  },
   FileEntry: {
     type: 'object',
     properties: {
@@ -1022,7 +1038,14 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   // ── Volumes v1 ──
   'POST /v1/volumes': { '201': ref('Volume'), '403': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes': {
-    '200': { type: 'object', properties: { volumes: { type: 'array', items: ref('Volume') }, next_cursor: { type: ['string', 'null'] } }, required: ['volumes', 'next_cursor'] },
+    '200': {
+      type: 'object',
+      properties: {
+        volumes: { type: 'array', items: ref('Volume') }, next_cursor: { type: ['string', 'null'] },
+        legacy_volumes: { type: 'array', items: ref('LegacyVolume'), description: 'Only with include_legacy=true.' },
+      },
+      required: ['volumes', 'next_cursor'],
+    },
   },
   'GET /v1/volumes/limits': {
     '200': {
@@ -1143,7 +1166,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('encoding'), q('max_seconds', 'integer'),
   ],
   'GET /v1/secrets': [q('limit', 'integer'), q('cursor')],
-  'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean')],
+  'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean'), q('include_legacy', 'boolean')],
   'DELETE /v1/volumes/{v}': [q('missing_ok', 'boolean')],
   'GET /v1/volumes/{v}/commits': [q('limit', 'integer'), q('before'), q('include_side', 'boolean')],
   'GET /v1/volumes/{v}/files': [q('path'), q('recursive', 'boolean'), q('limit', 'integer'), q('cursor'), q('at')],

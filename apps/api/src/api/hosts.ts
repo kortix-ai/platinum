@@ -3455,7 +3455,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
     // Volume mounts follow the sandbox (parked on stop, ended on delete), and
     // volume.* commands update their rows. After the commit, never blocking it.
-    if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate)) {
+    // A boot op's result may carry the guest's caps (template volume support).
+    if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)) {
       void onVolCommandComplete(origCmd, body,
         appliedStateRow && body.sandboxStateUpdate ? { sandboxId: body.sandboxStateUpdate.sandboxId, state: appliedStateRow.state } : null);
     }

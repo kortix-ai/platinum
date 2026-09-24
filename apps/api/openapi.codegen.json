@@ -691,6 +691,64 @@
           "created_at"
         ]
       },
+      "LegacyVolume": {
+        "type": "object",
+        "description": "A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "legacy": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "read_only": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "engine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The retired engine: local, object_fuse or juicefs."
+          },
+          "size_limit_bytes": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          },
+          "retired": {
+            "type": "boolean",
+            "description": "Its data was imported (or given up) and the row is kept for the record."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "legacy",
+          "read_only",
+          "engine",
+          "size_limit_bytes",
+          "state",
+          "retired",
+          "created_at"
+        ]
+      },
       "FileEntry": {
         "type": "object",
         "properties": {
@@ -4175,6 +4233,14 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "include_legacy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "security": [
@@ -4201,6 +4267,13 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "legacy_volumes": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/LegacyVolume"
+                      },
+                      "description": "Only with include_legacy=true."
                     }
                   },
                   "required": [

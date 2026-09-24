@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, RootModel, conint
+from pydantic import BaseModel, Field, RootModel, conint
 
 
 class Worker(BaseModel):
@@ -128,16 +128,6 @@ class Type(Enum):
     ephemeral = 'ephemeral'
 
 
-class SandboxCreated(BaseModel):
-    id: str
-    name: str | None = None
-    state: str
-    host_id: str | None = None
-    via: str | None = None
-    warm: bool | None = None
-    exposed: list[ExposedPort] | None = None
-
-
 class ExecResponse(BaseModel):
     result: ExecResult
     error: str | None = None
@@ -154,6 +144,188 @@ class TemplateInfo(BaseModel):
     name: str
     version: str | None = None
     state: str
+
+
+class Kind(Enum):
+    volume = 'volume'
+
+
+class ForkedFrom(BaseModel):
+    volume_id: str | None = None
+    commit_id: str | None = None
+
+
+class Volume(BaseModel):
+    """
+    A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.
+    """
+    id: str = Field(..., description='vol_<ulid>')
+    name: str
+    kind: Kind
+    temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
+    head_commit_id: str | None
+    size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
+    logical_bytes: int | None = Field(None, description='Bytes used by files at the head.')
+    unique_bytes: int | None = Field(None, description='Stored bytes billed to this volume, sampled daily.')
+    file_count: int | None = None
+    region: str | None = None
+    forked_from: ForkedFrom | None = None
+    created_at: str
+    updated_at: str | None = None
+    last_commit_at: str | None = None
+    live_mounts: int | None = None
+
+
+class Legacy(Enum):
+    boolean_True = True
+
+
+class ReadOnly(Enum):
+    boolean_True = True
+
+
+class LegacyVolume(BaseModel):
+    """
+    A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it.
+    """
+    id: str
+    name: str
+    legacy: Legacy
+    read_only: ReadOnly
+    engine: str | None = Field(..., description='The retired engine: local, object_fuse or juicefs.')
+    size_limit_bytes: int
+    state: str
+    retired: bool = Field(..., description='Its data was imported (or given up) and the row is kept for the record.')
+    created_at: str | None
+
+
+class Type1(Enum):
+    file = 'file'
+    dir = 'dir'
+    symlink = 'symlink'
+    other = 'other'
+
+
+class FileEntry(BaseModel):
+    path: str = Field(..., description='Absolute path within the volume.')
+    type: Type1
+    size: int
+    mtime: int = Field(..., description='Unix milliseconds.')
+
+
+class VolumeStat(FileEntry):
+    mode: int | None = None
+    uid: int | None = None
+    gid: int | None = None
+    symlink_target: str | None = None
+    version: str | None = Field(None, description='Id of the commit that last changed this entry.')
+    commit_id: str | None = Field(None, description='The commit that was read.')
+
+
+class PathReport(BaseModel):
+    path: str
+    reason: str
+
+
+class Kind1(Enum):
+    init = 'init'
+    fast = 'fast'
+    side = 'side'
+    merge = 'merge'
+    api = 'api'
+    restore = 'restore'
+    fork = 'fork'
+    import_ = 'import'
+    orphan = 'orphan'
+
+
+class Author(BaseModel):
+    kind: str | None = None
+    id: str | None = None
+    mount_id: str | None = None
+
+
+class VolumeCommit(BaseModel):
+    id: str
+    volume_id: str
+    seq: int | None = Field(None, description='Position on the head chain; null for a side commit.')
+    on_head: bool
+    kind: Kind1
+    parent_id: str | None = None
+    base_id: str | None = None
+    merged_from: list[str] | None = None
+    author: Author | None = None
+    created_at: str
+    logical_bytes: int | None = None
+    file_count: int | None = None
+    overwritten_count: int | None = None
+    tags: list[str] | None = None
+    stats: dict[str, Any] | None = None
+    overwritten: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
+    skipped: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
+
+
+class Outcome(Enum):
+    fast = 'fast'
+    merged = 'merged'
+    queued = 'queued'
+    noop = 'noop'
+
+
+class CommitResult(BaseModel):
+    """
+    The outcome of one commit. `merged`: someone committed first and the changed paths were laid over the new head (per-file last write wins); `overwritten` lists newer paths this commit replaced, `skipped` the deletes that lost.
+    """
+    commit_id: str
+    outcome: Outcome
+    head_commit_id: str
+    overwritten: list[PathReport]
+    skipped: list[PathReport]
+    overwritten_count: int | None = None
+    duration_ms: int | None = None
+
+
+class State1(Enum):
+    pending = 'pending'
+    mounted = 'mounted'
+    pulling = 'pulling'
+    unmounting = 'unmounting'
+    unmounted = 'unmounted'
+    unflushed = 'unflushed'
+    parked = 'parked'
+    lost = 'lost'
+    failed = 'failed'
+
+
+class VolumeMount(BaseModel):
+    id: str = Field(..., description='vm_<ulid>')
+    sandbox_id: str
+    volume_id: str
+    volume_name: str | None = None
+    mount_path: str
+    read_only: bool
+    subdir: str | None = Field(None, description='"/" for the whole volume.')
+    state: State1
+    generation: int | None = None
+    base_commit_id: str | None = None
+    mounted_commit_id: str | None = None
+    last_commit_id: str | None = None
+    last_commit_at: str | None = None
+    dirty_bytes: int | None = None
+    unflushed: bool | None = None
+    created_at: str | None = None
+
+
+class VolumeTag(BaseModel):
+    name: str
+    commit_id: str
+    created_at: str | None = None
+
+
+class SandboxVolumeSpec(BaseModel):
+    volume: str = Field(..., description='Volume name or id.')
+    read_only: bool | None = False
+    subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
 
 
 class ApiError(BaseModel):
@@ -201,270 +373,7 @@ class Health(BaseModel):
     ts: str
 
 
-class Mode(Enum):
-    """
-    Shared Volume access mode. Local Volumes are read/write.
-    """
-    rw = 'rw'
-    ro = 'ro'
-
-
-class VolumeAttachmentRequest(BaseModel):
-    """
-    A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    volume_id: str
-    mount_path: str = Field(..., description='Absolute guest path. System directories and conflicting mount paths are refused.')
-    subpath: str | None = Field(None, description='Relative Shared Volume subtree. Empty means the volume root.')
-    mode: Mode | None = Field(None, description='Shared Volume access mode. Local Volumes are read/write.')
-
-
-class Mode1(Enum):
-    rw = 'rw'
-    ro = 'ro'
-
-
-class Driver(Enum):
-    local = 'local'
-    object_fuse = 'object_fuse'
-    juicefs = 'juicefs'
-    NoneType_None = None
-
-
-class State1(Enum):
-    pending = 'pending'
-    attached = 'attached'
-    detaching = 'detaching'
-    detached = 'detached'
-    failed = 'failed'
-
-
-class Model(Enum):
-    close_to_open = 'close-to-open'
-    whole_object_replace = 'whole-object-replace'
-    posix = 'posix'
-
-
-class SharedFileWrites(Enum):
-    unsafe = 'unsafe'
-    single_writer = 'single-writer'
-
-
-class AttachmentModel(Enum):
-    """
-    Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.
-    """
-    single_writer = 'single-writer'
-    multi_writer = 'multi-writer'
-
-
-class VolumeAttachmentConsistency(BaseModel):
-    """
-    What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. The shared paths also refuse shared mappings (mmap(MAP_SHARED) fails with ENODEV, for reads as well as writes; MAP_PRIVATE works) and carry no extended attributes (setxattr/getxattr fail with ENOTSUP), so a workload that memory-maps its data file — most embedded databases do — belongs on a host-local volume. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    model: Model
-    atomic_append: bool
-    advisory_locks: bool
-    shared_mmap: bool = Field(..., description='Whether mmap(MAP_SHARED) works on this mount. False on the shared paths, where it fails with ENODEV for reads as well as writes; MAP_PRIVATE is unaffected.')
-    extended_attributes: bool = Field(..., description='Whether extended attributes are carried. False on the shared paths, where setxattr/getxattr fail with ENOTSUP.')
-    shared_file_writes: SharedFileWrites
-    attachment_model: AttachmentModel = Field(..., description='Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.')
-    safe_pattern: str
-
-
-class Class(Enum):
-    remote_object_store = 'remote-object-store'
-    single_machine_disk = 'single-machine-disk'
-
-
-class AcknowledgedWrites(Enum):
-    """
-    What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine.
-    """
-    accepted_by_the_remote_object_store = 'accepted-by-the-remote-object-store'
-    written_to_one_machines_disk = 'written-to-one-machines-disk'
-
-
-class Replicated(Enum):
-    unavailable = 'unavailable'
-
-
-class Scope(Enum):
-    single_region_single_bucket = 'single-region-single-bucket'
-    single_machine = 'single-machine'
-
-
-class BufferedWrites(Enum):
-    not_observable = 'not-observable'
-
-
-class AtomicMultiFileSnapshot(Enum):
-    boolean_False = False
-
-
-class Verification(Enum):
-    barrier = 'barrier'
-    unavailable = 'unavailable'
-
-
-class VolumeDurability(BaseModel):
-    """
-    Where an acknowledged write to this volume has actually landed, and what is deliberately NOT true of it. Published on every volume: silence here was being read as "it is replicated somewhere". `replicated` is the state `unavailable` — one region, one bucket, one copy — reported as a state rather than as 0 or by omission, because an omitted field reads as fine and a 0 reads as a counter that might move. `buffered_writes` is `not-observable`: nothing in the API can see a sandbox’s page cache, so bytes written but not yet closed or fsynced are never counted, never covered, and never reported as zero. `atomic_multi_file_snapshot` is always false: no barrier, checkpoint or restore point captures every file of a volume at one instant, and none of them makes a database data directory on a shared volume crash-safe.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    class_: Class = Field(..., alias='class')
-    acknowledged_writes: AcknowledgedWrites = Field(..., description='What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine.')
-    replicated: Replicated
-    scope: Scope
-    buffered_writes: BufferedWrites
-    atomic_multi_file_snapshot: AtomicMultiFileSnapshot
-    barrier_supported: bool = Field(..., description='False when there is no remote durable store to verify against; POST /v1/volumes/{id}/barriers then returns 409 volume_barrier_unsupported rather than inventing a receipt.')
-    verification: Verification
-
-
 class State2(Enum):
-    """
-    `uncertain` is a first-class outcome: a check that could not be completed — including a timeout — is reported as uncertain, never as failed and never as success.
-    """
-    pending = 'pending'
-    settled = 'settled'
-    failed = 'failed'
-    uncertain = 'uncertain'
-
-
-class Reason(Enum):
-    """
-    A stable code, never prose and never machine detail. Null once settled.
-    """
-    storage_binding_unconfirmed = 'storage_binding_unconfirmed'
-    machine_unreachable = 'machine_unreachable'
-    storage_recovery_in_progress = 'storage_recovery_in_progress'
-    generation_advanced = 'generation_advanced'
-    volume_deleted = 'volume_deleted'
-    settle_window_elapsed = 'settle_window_elapsed'
-    NoneType_None = None
-
-
-class Verification1(Enum):
-    confirmed = 'confirmed'
-    unconfirmed = 'unconfirmed'
-
-
-class VolumeBarrierAttachment(BaseModel):
-    """
-    One covered attachment, frozen at admission. `verification` is filled in when the receipt settles and says whether the machine serving it still reports the same storage binding the control plane holds — machine-reported evidence, not an assumption from configuration.
-    """
-    attachment_id: str
-    sandbox_id: str
-    host_id: str | None = None
-    mount_path: str
-    mode: str
-    state_at_barrier: str
-    verification: Verification1 | None = None
-    reason: str | None = None
-
-
-class State3(Enum):
-    verified = 'verified'
-    verifying = 'verifying'
-    unverified = 'unverified'
-    uncertain = 'uncertain'
-    unverifiable = 'unverifiable'
-
-
-class Buffered(Enum):
-    not_observable = 'not-observable'
-
-
-class Durable(Enum):
-    on_close = 'on-close'
-    unconfirmed = 'unconfirmed'
-
-
-class Writes(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    buffered: Buffered
-    durable: Durable
-    replicated: Replicated
-
-
-class VolumeSyncAttachment(BaseModel):
-    """
-    One live read-write attachment. `writes` uses the same three words everywhere a durability state is reported, so one cannot be taken for another: buffered (not observable from here), durable (on-close when the machine confirms its binding, unconfirmed when it does not), replicated (unavailable).
-    """
-    attachment_id: str
-    sandbox_id: str
-    host_id: str | None = None
-    mount_path: str
-    mode: str
-    state: str
-    writes: Writes
-    verification: Verification1
-    reason: str | None = None
-
-
-class Type1(Enum):
-    local = 'local'
-    shared = 'shared'
-
-
-class Driver1(Enum):
-    local = 'local'
-    object_fuse = 'object_fuse'
-    juicefs = 'juicefs'
-
-
-class State4(Enum):
-    """
-    Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.
-    """
-    pending = 'pending'
-    attached = 'attached'
-    detaching = 'detaching'
-    detached = 'detached'
-    failed = 'failed'
-
-
-class SandboxVolumeAttachment(BaseModel):
-    """
-    Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    volume_id: str
-    type: Type1
-    driver: Driver1 | None = None
-    mount_path: str
-    subpath: str
-    mode: Mode1
-    state: State4 | None = Field(None, description='Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.')
-    error: str | None = Field(None, description='Why the attachment failed, when state is failed. Null otherwise.')
-
-
-class VolumePolicyError(BaseModel):
-    """
-    A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.
-    """
-    model_config = ConfigDict(
-        extra='allow',
-    )
-    error: str
-    code: str = Field(..., description='For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.')
-    snapshot_id: str | None = None
-
-
-class State5(Enum):
     resuming = 'resuming'
 
 
@@ -472,623 +381,16 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State5
-    warning: str | None = None
+    state: State2
 
 
 class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State5
+    state: State2
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
-    warning: str | None = None
-
-
-class Kind(Enum):
-    """
-    The single customer-facing product word. Every volume created since the products were unified is `volume`, whichever storage implementation serves it. The two legacy values identify rows written earlier whose behaviour differs in ways a UI must be able to show, and are derived from the row itself — never from a storage implementation name a tenant should not have to learn.
-    """
-    volume = 'volume'
-    local_legacy = 'local-legacy'
-    shared_object_legacy = 'shared-object-legacy'
-
-
-class Reason1(Enum):
-    single_host_backed = 'single_host_backed'
-
-
-class Placement(BaseModel):
-    """
-    Whether this volume constrains where its sandbox can run. `reason` is a stable code, not display text: `single_host_backed` means the volume’s bytes live on one machine, so a sandbox that mounts it is scheduled there.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    pinned: bool
-    reason: Reason1 | None = None
-
-
-class Capacity(BaseModel):
-    """
-    Declared capacity. GiB means 2^30 bytes; `bytes` is published so no client performs that multiplication itself.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    gib: conint(ge=0)
-    bytes: conint(ge=0)
-
-
-class Unit(Enum):
-    GiB = 'GiB'
-
-
-class Capacity1(BaseModel):
-    """
-    GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    default_gib: conint(ge=1) = Field(..., description='What a create form should pre-fill. Advisory: never substituted for a size the caller actually sent.')
-    max_gib: conint(ge=1) = Field(..., description='Largest capacity a create, or a resize that grows a volume, may ask for.')
-    unit: Unit
-    default_bytes: conint(ge=0)
-    max_bytes: conint(ge=0)
-
-
-class Unit1(Enum):
-    inodes = 'inodes'
-
-
-class Inodes(BaseModel):
-    """
-    The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    default: conint(ge=0) = Field(..., description='What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`.')
-    max: conint(ge=0) = Field(..., description='Largest inode_quota a create may ask for. The same value admission enforces.')
-    unit: Unit1
-    required: bool = Field(..., description='Whether inode_quota must be supplied on a Shared Volume create. Always true today.')
-
-
-class Permitted(BaseModel):
-    """
-    What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    local: bool
-    shared: bool
-    juicefs: bool
-
-
-class VolumeLimits(BaseModel):
-    """
-    The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    capacity: Capacity1 = Field(..., description='GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself.')
-    inodes: Inodes = Field(..., description='The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.')
-    permitted: Permitted = Field(..., description='What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.')
-
-
-class Code(Enum):
-    volume_capacity_above_max = 'volume_capacity_above_max'
-
-
-class Unit2(Enum):
-    GiB = 'GiB'
-
-
-class VolumeCapacityError(BaseModel):
-    """
-    A capacity refusal a caller can act on: what was asked for, what the ceiling is, and the unit both are in.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    error: str
-    code: Code
-    requested_gib: conint(ge=1)
-    max_gib: conint(ge=1)
-    unit: Unit2
-
-
-class Local(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    enabled: bool
-    available: bool
-
-
-class Shared(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    enabled: bool
-    available: bool
-
-
-class Juicefs(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    enabled: bool
-    available: bool
-
-
-class VolumeAvailability(BaseModel):
-    """
-    Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    local: Local
-    shared: Shared
-    juicefs: Juicefs
-
-
-class Driver3(Enum):
-    local = 'local'
-    object_fuse = 'object_fuse'
-
-
-class VolumeCreateResponse(BaseModel):
-    """
-    Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    name: str
-    type: Type1
-    driver: Driver3 | None = None
-    size_gb: int
-    state: str
-    mount_path: str | None = None
-    host_id: str | None = None
-    attachment_id: str | None = None
-    attached_to: str | None = None
-    device_path: str | None = None
-    auto_attach: dict[str, Any] | None = None
-
-
-class State7(Enum):
-    deleting = 'deleting'
-    deleted = 'deleted'
-
-
-class VolumeDeleteResponse(BaseModel):
-    """
-    Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.
-    """
-    id: str
-    state: State7
-
-
-class VolumeLocalAttachResponse(BaseModel):
-    """
-    Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    attachment_id: str | None = None
-    sandbox_id: str | None = None
-    mount_path: str | None = None
-    device_path: str | None = None
-    state: str | None = None
-
-
-class VolumeLocalDetachResponse(BaseModel):
-    """
-    Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    attachment_id: str | None = None
-    state: str
-
-
-class VolumeRenameResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    name: str
-    type: Type1
-
-
-class Driver4(Enum):
-    local = 'local'
-    object_fuse = 'object_fuse'
-    juicefs = 'juicefs'
-
-
-class State8(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    failed = 'failed'
-    restoring = 'restoring'
-    restored = 'restored'
-    deleting = 'deleting'
-    deleted = 'deleted'
-
-
-class VolumeSnapshot(BaseModel):
-    """
-    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.
-    """
-    id: str
-    volume_id: str
-    type: Type1 | None = None
-    driver: Driver4 | None = None
-    state: State8
-    manifest_key: str | None = None
-    object_count: conint(ge=0) | None = None
-    size_bytes: conint(ge=0) | None = None
-    logical_bytes: conint(ge=0) | None = Field(None, description='Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count.')
-    inode_count: conint(ge=0) | None = Field(None, description='Logical checkpoint inode count.')
-    error: str | None = None
-    source_generation: int | None = None
-    restore_volume_id: str | None = None
-    retention_until: str | None = None
-    created_at: str | None = None
-    completed_at: str | None = None
-
-
-class Kind1(Enum):
-    bootstrap = 'bootstrap'
-    create = 'create'
-    resize = 'resize'
-    usage = 'usage'
-    checkpoint = 'checkpoint'
-    snapshot_delete = 'snapshot_delete'
-    restore = 'restore'
-    delete = 'delete'
-    attach = 'attach'
-    detach = 'detach'
-    git_workspace_create = 'git_workspace_create'
-    git_checkpoint = 'git_checkpoint'
-    git_restore = 'git_restore'
-    git_workspace_delete = 'git_workspace_delete'
-    git_merge = 'git_merge'
-    git_project_usage = 'git_project_usage'
-    git_project_delete = 'git_project_delete'
-
-
-class State9(Enum):
-    pending = 'pending'
-    dispatched = 'dispatched'
-    running = 'running'
-    succeeded = 'succeeded'
-    failed = 'failed'
-    uncertain = 'uncertain'
-    cancelled = 'cancelled'
-
-
-class ManualResolution(Enum):
-    bootstrap_identity = 'bootstrap_identity'
-    attachment_transport = 'attachment_transport'
-    namespace_mutation = 'namespace_mutation'
-    git_workspace = 'git_workspace'
-    usage_evidence = 'usage_evidence'
-    NoneType_None = None
-
-
-class JuicefsVolumeOperation(BaseModel):
-    """
-    Durable asynchronous JuiceFS lifecycle operation. Poll its id rather than resubmitting a logical operation after a lost response.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    operation_id: str
-    kind: Kind1
-    state: State9
-    volume_id: str | None = None
-    target_volume_id: str | None = None
-    attachment_id: str | None = None
-    snapshot_id: str | None = None
-    error: str | None = None
-    manual_required: bool | None = Field(None, description='True only when the host exhausted bounded same-operation recovery without a completion proof. The operation remains fenced and requires operator recovery; it is not a successful or rolled-back mutation.')
-    manual_resolution: ManualResolution | None = None
-    created_at: str
-    completed_at: str | None = None
-    poll_after_ms: conint(ge=0) | None = Field(None, description='Null for terminal operations and manual-required recovery; otherwise the recommended next poll delay.')
-
-
-class Type6(Enum):
-    shared = 'shared'
-
-
-class Driver5(Enum):
-    juicefs = 'juicefs'
-
-
-class State10(Enum):
-    pending = 'pending'
-
-
-class JuicefsVolumeCreateResponse(BaseModel):
-    """
-    Initial asynchronous JuiceFS create receipt. Replay may instead return JuicefsVolumeOperation directly.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    name: str
-    type: Type6
-    driver: Driver5
-    size_gb: conint(ge=1)
-    inode_quota: conint(ge=1)
-    state: State10
-    operation_id: str
-
-
-class JuicefsCheckpointResponse(BaseModel):
-    """
-    Durable JuiceFS checkpoint receipt. The same nested operation shape is returned for first admission and exact idempotency replay.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    volume_id: str
-    driver: Driver5
-    operation: JuicefsVolumeOperation
-
-
-class JuicefsRestoreForkResponse(BaseModel):
-    """
-    Creates a new JuiceFS volume from a ready checkpoint; the source volume is never overwritten.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operation: JuicefsVolumeOperation
-    target_volume_id: str
-    source_volume_id: str
-    snapshot_id: str
-
-
-class State11(Enum):
-    pending = 'pending'
-    dispatched = 'dispatched'
-    running = 'running'
-    succeeded = 'succeeded'
-    failed = 'failed'
-    uncertain = 'uncertain'
-    cancelled = 'cancelled'
-
-
-class Kind2(Enum):
-    git_workspace_create = 'git_workspace_create'
-    git_checkpoint = 'git_checkpoint'
-    git_restore = 'git_restore'
-    git_workspace_delete = 'git_workspace_delete'
-    git_merge = 'git_merge'
-    git_project_usage = 'git_project_usage'
-    git_project_delete = 'git_project_delete'
-
-
-class JuicefsGitOperation(BaseModel):
-    """
-    Durable public Git workspace operation. The same id is read through GET /v1/volume-operations/{id}; no host Git path, remote, gitdir, or credential is returned.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    state: State11
-    kind: Kind2
-    result: dict[str, Any] | None = None
-    error: str | None = None
-    manual_required: bool
-    manual_resolution: ManualResolution | None
-    created_at: str
-    updated_at: str
-
-
-class State12(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    conflicted = 'conflicted'
-    failed = 'failed'
-    deleting = 'deleting'
-    deleted = 'deleted'
-
-
-class JuicefsGitProject(BaseModel):
-    """
-    Tenant-visible Git project projection. Storage paths, remotes, and credentials remain host-only.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    default_branch: str
-    default_commit: str | None = None
-    quota_bytes: conint(ge=1)
-    inode_quota: conint(ge=1)
-    logical_bytes: conint(ge=0) | None
-    logical_inodes: conint(ge=0) | None
-    usage_reconciled_at: str | None
-    state: State12
-    created_at: str
-    updated_at: str
-
-
-class State13(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    checkpointing = 'checkpointing'
-    restoring = 'restoring'
-    deleting = 'deleting'
-    retained = 'retained'
-    conflicted = 'conflicted'
-    failed = 'failed'
-    deleted = 'deleted'
-
-
-class JuicefsGitWorkspace(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    project_id: str
-    volume_id: str
-    sandbox_id: str
-    attachment_id: str
-    branch: str
-    base_commit: str | None
-    head_commit: str | None
-    head_tree: str | None
-    state: State13
-    generation: conint(ge=1)
-    retention_until: str | None
-    last_checkpoint_at: str | None
-    created_at: str
-    updated_at: str
-
-
-class State14(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    failed = 'failed'
-    deleted = 'deleted'
-
-
-class JuicefsGitCheckpoint(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    branch: str
-    commit: str | None
-    tree: str | None
-    message: str
-    state: State14
-    created_at: str
-    completed_at: str | None
-    restored_at: str | None
-
-
-class State15(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    conflicted = 'conflicted'
-    failed = 'failed'
-
-
-class JuicefsGitMerge(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    source_branch: str
-    target_branch: str
-    commit: str | None
-    tree: str | None
-    state: State15
-    conflict_code: str | None
-    created_at: str
-    completed_at: str | None
-
-
-class JuicefsGitWorkspaceCreateResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    workspace_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitCheckpointCreateResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    checkpoint_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitRestoreResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    checkpoint_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitWorkspaceDeleteResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitMergeResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    merge_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitProjectUsageResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    project_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitProjectDeleteResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    project_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitRead(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    status: str | None = None
-    diff: str | None = None
-    log: str | None = None
-    branches: str | None = None
-
-
-class Type7(Enum):
-    file = 'file'
-    directory = 'directory'
-
-
-class SharedVolumeFileEntry(BaseModel):
-    path: str
-    name: str
-    type: Type7
-    size_bytes: conint(ge=0) | None = None
-    etag: str | None = None
-    last_modified: str | None = None
 
 
 class OnEcho(Enum):
@@ -1136,7 +438,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State16(Enum):
+class State4(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -1155,10 +457,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State16 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State4 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State17(Enum):
+class State5(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -1191,7 +493,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State17 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State5 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
@@ -1218,93 +520,21 @@ class SandboxState(BaseModel):
     vsockCid: int | None = None
     internalIp: str | None = None
     exposedPorts: list[int] | None = None
-    volume_attachments: list[SandboxVolumeAttachment] | None = Field(None, description='Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy.')
     metadata: dict[str, Any] | None = None
     errorMessage: str | None = None
     createdAt: str
     startedAt: str | None = None
     stoppedAt: str | None = None
     deletedAt: str | None = None
+    volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
 
 
-class VolumeAttachment(BaseModel):
+class SandboxCreated(BaseModel):
     id: str
-    volume_id: str
-    sandbox_id: str
-    host_id: str | None = None
-    mount_path: str
-    subpath: str
-    mode: Mode1
-    driver: Driver | None = None
-    state: State1
-    error: str | None = None
-    attached_at: str | None = None
-    detached_at: str | None = None
-    created_at: str
-    updated_at: str
-    consistency: VolumeAttachmentConsistency | None = None
-    durability: VolumeDurability | None = None
-
-
-class VolumeBarrier(BaseModel):
-    """
-    A durability barrier receipt. It is NOT a flush: an acknowledged close()/fsync() on this deployment has already been accepted by the durable store, so there is no staging queue to drain. It is a verification primitive that identifies exactly what it covers — one volume, one generation, and the live read-write attachments frozen at the instant it was accepted — and records whether that coverage could be confirmed. It covers writes CLOSED OR FSYNCED BEFORE `covers.accepted_at`; it never covers bytes still in a sandbox’s page cache, and it is never widened to cover writes other attachments made afterwards. It takes no lock and blocks no writer. A checkpoint or restore point receipt is a different thing and is not a capture of every write to the volume.
-    """
-    barrier_id: str
-    volume_id: str
-    generation: conint(ge=1) = Field(..., description='The volume generation this receipt is bound to. A restore moves the generation and supersedes the receipt.')
-    state: State2 = Field(..., description='`uncertain` is a first-class outcome: a check that could not be completed — including a timeout — is reported as uncertain, never as failed and never as success.')
-    covers: dict[str, Any] = Field(..., description='The verbatim coverage statement, stored on the receipt so an old receipt re-reads exactly as issued. Carries accepted_at, the buffered/durable/replicated states, what is excluded, and what is not implied.')
-    attachments_at_barrier: list[VolumeBarrierAttachment]
-    reason: Reason | None = Field(None, description='A stable code, never prose and never machine detail. Null once settled.')
-    created_at: str
-    settled_at: str | None
-    poll_after_ms: int | None = None
-
-
-class VolumeSyncStatus(BaseModel):
-    """
-    Per-attachment write state and the volume’s durability class. `state` is `verified` if and ONLY if a SETTLED barrier receipt of the volume’s CURRENT generation proves it — no attachment state, machine health or elapsed time produces that word on its own, and a receipt taken before a restore replaced the volume’s contents is reported as superseded (`last_settled_barrier.current: false`) rather than as proof. `unverifiable` means this volume has no remote durable store to verify against.
-    """
-    volume_id: str
-    generation: conint(ge=1)
-    durability: VolumeDurability
-    state: State3
-    verified_through: str | None = Field(None, description='The instant a current-generation receipt proved coverage through. Null whenever state is not `verified`.')
-    last_settled_barrier: dict[str, Any] | None = None
-    pending_barrier_id: str | None = None
-    attachments: list[VolumeSyncAttachment]
-    error: dict[str, Any] | None = None
-    caveat: str | None = None
-
-
-class Volume(BaseModel):
-    id: str
-    name: str
-    type: Type1
-    driver: Driver1 | None = None
-    kind: Kind | None = Field(None, description='The single customer-facing product word. Every volume created since the products were unified is `volume`, whichever storage implementation serves it. The two legacy values identify rows written earlier whose behaviour differs in ways a UI must be able to show, and are derived from the row itself — never from a storage implementation name a tenant should not have to learn.')
-    placement: Placement | None = Field(None, description='Whether this volume constrains where its sandbox can run. `reason` is a stable code, not display text: `single_host_backed` means the volume’s bytes live on one machine, so a sandbox that mounts it is scheduled there.')
-    capacity: Capacity | None = Field(None, description='Declared capacity. GiB means 2^30 bytes; `bytes` is published so no client performs that multiplication itself.')
-    consistency: VolumeAttachmentConsistency | None = None
-    size_gb: conint(ge=1, le=8192) = Field(..., description='Declared capacity in GiB (2^30 bytes), despite the `gb` in the frozen wire name. Identical to capacity.gib; kept for compatibility and never removed.')
+    name: str | None = None
     state: str
     host_id: str | None = None
-    mount_path: str | None = None
-    attachment_count: conint(ge=0) | None = None
-    attachments: list[VolumeAttachment] | None = None
-    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero.')
-    inode_quota: conint(ge=1) | None = Field(None, description='JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.')
-    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume.')
-    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed.')
-    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed.')
-    usage_reconciled_at: str | None = Field(None, description='Timestamp of the last completed JuiceFS usage reconciliation.')
-    generation: conint(ge=1) | None = Field(None, description='JuiceFS namespace generation. Checkpoints are valid only for their source generation.')
-    write_locked: bool | None = Field(None, description='True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.')
-    object_count: conint(ge=0) | None = None
-    usage_updated_at: str | None = None
-    created_at: str | None = None
-    deleted_at: str | None = None
-    deletion_started_at: str | None = Field(None, description='Shared Volume object-reaping start time.')
-    deletion_completed_at: str | None = Field(None, description='Set only after the complete isolated S3 namespace has been reaped.')
-    deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
+    via: str | None = None
+    warm: bool | None = None
+    exposed: list[ExposedPort] | None = None
+    volume_mounts: list[VolumeMount] | None = None

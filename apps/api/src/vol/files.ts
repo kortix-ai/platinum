@@ -11,7 +11,7 @@ import { volumes } from '../db/schema';
 import { newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, refQuery } from './gateway';
-import { splitOverwritten, type Author } from './service';
+import { assertStoredBudget, splitOverwritten, type Author } from './service';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 
@@ -59,9 +59,11 @@ export async function awaitMerge(volumeId: string, jobId: string, commitId: stri
  * the gateway build the image, CAS it onto the head, and wait for a merge when
  * the head moved underneath.
  */
-async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string }): Promise<CommitResultApi & { extra: MutationResult }> {
+async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string }, adding = 0): Promise<CommitResultApi & { extra: MutationResult }> {
   const t0 = Date.now();
   const base = preset?.base ?? await headOf(vol);
+  // An upload commit was budgeted when it was planned; its blocks are stored already.
+  if (!preset) await assertStoredBudget(vol, adding);
   const commitId = preset?.commitId ?? newCommitId();
   const gw = await ensureGateway(vol);
   const intent = await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id });
@@ -128,7 +130,7 @@ export function writeFile(vol: VolumeRecord, author: Author, path: string, body:
     query: { ...refQuery(refOf(base), 'base'), commitId, path: apiPath(path), overwrite: opts.overwrite ? '1' : '0', mode: String(opts.mode) },
     body, write: true, timeoutMs: 300_000,
     headers: opts.contentLength !== undefined ? { 'content-length': String(opts.contentLength) } : {},
-  }));
+  }), undefined, opts.contentLength ?? (body instanceof Uint8Array ? body.byteLength : 0));
 }
 
 export type MutateOp =
@@ -202,6 +204,15 @@ export function normalizePlan(body: any): UploadPlan {
 }
 
 export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
+  // A plan stages its blocks in the org namespace before any commit exists,
+  // so it is bounded by what the volume could ever hold, and counted against
+  // the stored-bytes budget like history is.
+  const total = plan.files.reduce((a, f) => a + f.size, 0);
+  const maxBytes = Number(vol.maxBytes ?? 0);
+  if (maxBytes > 0 && total > maxBytes) {
+    throw new VolConflict(403, 'quota_exceeded', `the upload is ${total} bytes; the volume holds at most ${maxBytes}`, { limit: 'bytes', max: maxBytes });
+  }
+  await assertStoredBudget(vol, total);
   const base = await headOf(vol);
   const commitId = newCommitId();
   const gw = await ensureGateway(vol);

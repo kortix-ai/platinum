@@ -5,7 +5,7 @@
 
 import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { hosts, sandboxes, volumes, volumeMounts, volumeSubimages } from '../db/schema';
+import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -271,6 +271,25 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // An unflushed overlay lives on the host that has it. Only that host can
     // bring the mount back; anywhere else it stays unflushed until it drains.
     if (row.state === 'unflushed' && row.hostId !== hostId) continue;
+    // A detach that left the mount unflushed: the user took it off; it only
+    // drains now and is never mounted again.
+    if (row.state === 'unflushed' && await unflushedByDetach(row, ex)) continue;
+    if (row.state === 'unflushed') {
+      // Same host: reopen THAT generation, overlays and all (vold.Open on an
+      // existing closed generation reattaches it). Opening generation+1 at
+      // head instead would boot the guest without its own last writes, and
+      // the old generation's retry would later merge them over newer edits.
+      const c = row.mountedCommitId ? await commitById(row.mountedCommitId, ex) : null;
+      const ref = !c ? null : row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
+      if (!ref) {
+        console.warn(`[vol] mount ${row.id} is unflushed but its mounted commit ${row.mountedCommitId} cannot be resolved; left out of ${op}`);
+        continue;
+      }
+      const [updated] = await ex.update(volumeMounts).set({ state: 'pending', error: null, updatedAt: new Date() })
+        .where(eq(volumeMounts.id, row.id)).returning();
+      out.push(volMountPayload(updated, ref));
+      continue;
+    }
     if (op === 'sandbox.create') {
       const c = row.mountedCommitId ? await commitById(row.mountedCommitId, ex) : null;
       if (!c) continue;
@@ -361,6 +380,46 @@ export async function findSandboxMount(sandboxId: string, mount: string): Promis
   return row ?? null;
 }
 
+// ── guest capability ──────────────────────────────────────────────────────
+
+/** The in-VM agent capability that serves vol_mount (contract section 9). */
+export const GUEST_VOL_CAP = 'vol1';
+
+/**
+ * Can sandboxes of this template mount volumes? true / false once a host has
+ * reported the caps of a guest booted from it, null while unknown. The
+ * in-VM agent is baked into the template's rootfs, so a template built before
+ * volumes shipped answers 'unknown op' to vol_mount: its sandbox would run
+ * with the volume never mounted and its writes landing on the rootfs.
+ */
+export function volumeSupportFromCaps(caps: unknown): boolean | null {
+  if (!Array.isArray(caps)) return null;
+  return caps.includes(GUEST_VOL_CAP);
+}
+
+export async function templateVolumeSupport(templateId: string | null | undefined): Promise<boolean | null> {
+  if (!templateId) return null;
+  const [t] = await db.select({ caps: templates.guestCaps }).from(templates).where(eq(templates.id, templateId)).limit(1);
+  return volumeSupportFromCaps(t?.caps);
+}
+
+/**
+ * Record the caps a host saw on a guest booted from `templateId` (a boot
+ * op's result carries `guestCaps`). Only the newest observation counts: a
+ * rebuilt template keeps its id only when its bytes are the same.
+ */
+export async function recordGuestCaps(templateId: string, caps: unknown): Promise<void> {
+  if (!Array.isArray(caps) || caps.some((c) => typeof c !== 'string') || caps.length > 64) return;
+  const clean = [...new Set(caps as string[])].map((c) => c.slice(0, 64)).sort();
+  await db.update(templates).set({ guestCaps: clean })
+    .where(and(eq(templates.id, templateId), sql`${templates.guestCaps} IS DISTINCT FROM ${JSON.stringify(clean)}::jsonb`));
+}
+
+export async function recordSandboxGuestCaps(sandboxId: string, caps: unknown): Promise<void> {
+  const [sbx] = await db.select({ templateId: sandboxes.templateId }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  if (sbx?.templateId) await recordGuestCaps(sbx.templateId, caps);
+}
+
 /** Can this host take a mount of this volume right now? */
 export async function hostCanMount(hostId: string, fingerprint: string | null): Promise<boolean> {
   const [h] = await db.select({ volV: hosts.volV, fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
@@ -393,6 +452,17 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
   for (const r of changed) notifyVol(mountKey(r.id));
 }
 
+/**
+ * A detach whose final commit failed leaves the row unflushed with the
+ * failed volume.unmount as its command. When the overlay later drains, the
+ * mount ends: parking it would remount a volume the user detached.
+ */
+async function unflushedByDetach(m: MountRow, ex: Tx = db): Promise<boolean> {
+  if (m.state !== 'unflushed' || !m.commandId) return false;
+  const [cmd] = await ex.execute(sql`SELECT op FROM host_commands WHERE id = ${m.commandId}`) as any[];
+  return cmd?.op === 'volume.unmount';
+}
+
 /** Mounts on a host that was declared lost: uncommitted data is gone; the volume is its last commit. */
 export async function markHostMountsLost(hostId: string): Promise<number> {
   const rows = await db.update(volumeMounts).set({ state: 'lost', updatedAt: new Date() })
@@ -409,8 +479,9 @@ export async function markHostMountsLost(hostId: string): Promise<number> {
  * or pause parks the mount instead, so the next start remounts it at head.
  */
 export async function reportMount(hostId: string, mountId: string, r: {
-  state: 'mounted' | 'unflushed' | 'unmounted' | 'lost'; dirtyBytes?: number; lastCommitId?: string | null; lastCommitAt?: string | null; error?: string | null;
+  state: 'mounted' | 'unflushed' | 'unmounted' | 'lost' | 'failed'; dirtyBytes?: number; lastCommitId?: string | null; lastCommitAt?: string | null; error?: string | null;
   generation?: number; mountedCommitId?: string; baseCommitId?: string; deviceId?: string; serial?: string;
+  code?: string; guestCaps?: string[];
 }): Promise<boolean> {
   const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)` })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
@@ -424,7 +495,7 @@ export async function reportMount(hostId: string, mountId: string, r: {
   if (r.state !== 'mounted' && r.generation && r.generation < row.m.generation) return true;
   const now = new Date();
   let state: string = r.state;
-  if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted) state = 'parked';
+  if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted && !(await unflushedByDetach(row.m))) state = 'parked';
   // A host that restarted reports the mounts whose uncommitted data went
   // with it: the volume is its last commit (contract 2.3). A gone sandbox
   // ends the row; a live one keeps it for the next start to remount at head.
@@ -442,7 +513,11 @@ export async function reportMount(hostId: string, mountId: string, r: {
     if (r.deviceId) set.deviceId = r.deviceId;
     if (r.serial) set.serial = r.serial;
   }
-  if (state === 'unmounted') set.unmountedAt = now;
+  if (state === 'unmounted' || state === 'failed') set.unmountedAt = now;
+  if (state === 'failed' && !r.error && r.code) set.error = r.code;
+  // A guest that cannot mount volumes at all marks its template, so the next
+  // create or attach with it is refused up front (409) instead of booting.
+  if (r.code === 'template_lacks_volume_support') await recordSandboxGuestCaps(row.m.sandboxId, r.guestCaps ?? []);
   await db.update(volumeMounts).set(set).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
   // A live mount report keeps a temporary volume alive, like a heartbeat.
   await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));

@@ -178,7 +178,7 @@ export class VolumeBusyError extends ConflictError {
   }
 }
 
-/** 403 `quota_exceeded`. `limit` says which one: `volumes`, `bytes` or `mounts`. */
+/** 403 `quota_exceeded`. `limit` says which one: `volumes`, `bytes`, `stored_bytes` (history, tags and pending uploads), `tags` or `mounts`. */
 export class QuotaExceededError extends ForbiddenError {
   readonly limit?: string;
   readonly max?: number;

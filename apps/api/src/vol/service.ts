@@ -8,8 +8,8 @@
 
 import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { regionState, volumes, volumeCommits, volumeMounts, volumeTags } from '../db/schema';
-import { volLimits } from '../config';
+import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
+import { cfgNumber, K, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
@@ -365,6 +365,13 @@ export const serializeTag = (t: typeof volumeTags.$inferSelect) => ({ name: t.na
 
 export async function putTag(vol: VolumeRecord, name: string, commit: CommitRecord) {
   if (!validTagName(name)) throw new VolConflict(400, 'bad_request', 'tag must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and not be "head"');
+  // Each tag pins its commit's blocks forever, and tags.json is rewritten
+  // whole on every change: bounded per volume. Moving an existing tag is free.
+  const max = Math.max(1, cfgNumber(K.VOL_MAX_TAGS) || 100);
+  const [{ n }] = await db.execute(sql`
+    SELECT count(*)::int AS n FROM volume_tags WHERE volume_id = ${vol.id} AND name <> ${name}
+  `) as any[];
+  if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max });
   const now = new Date();
   const [row] = await db.insert(volumeTags).values({ volumeId: vol.id, name, commitId: commit.id, createdAt: now })
     .onConflictDoUpdate({ target: [volumeTags.volumeId, volumeTags.name], set: { commitId: commit.id, createdAt: now } })
@@ -389,4 +396,115 @@ export async function listTags(vol: VolumeRecord) {
 /** Enqueue a host command outside any transaction (enqueueHostCommand wakes the host itself). */
 export function enqueueNow(hostId: string, op: string, payload: unknown, sandboxId: string | null = null): Promise<string> {
   return enqueueHostCommand({ hostId, sandboxId, op, payload } as any);
+}
+
+// ── what restore, fork and tag may point at ───────────────────────────────
+
+/**
+ * The commit a restore, fork or tag of `c` really means. A head-chain commit,
+ * or a whole-volume side commit (its image is the full volume as that writer
+ * saw it), is itself. A sub_path mount's side commit is a DERIVED image
+ * holding only that subdirectory at its root: restoring it would replace the
+ * whole volume with one re-rooted subdirectory. It resolves to the merge
+ * commit that folded it in, and is refused until that merge has happened.
+ */
+export async function restorableCommit(vol: VolumeRecord, c: CommitRecord): Promise<CommitRecord> {
+  if (c.onHead) return c;
+  const [job] = await db.select().from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, c.id)).limit(1);
+  if (!job || job.subPath === '') return c;
+  if (job.state === 'done' && job.resultCommitId) {
+    const merged = await commitById(job.resultCommitId);
+    if (merged && merged.volumeId === vol.id && !merged.purgedAt) return merged;
+  }
+  throw new VolConflict(409, 'conflict',
+    `commit ${c.id} holds only the sub_path mount's subdirectory and is not merged into the volume yet; use its merge commit once it lands`,
+    { commit_id: c.id, merge_state: job.state });
+}
+
+// ── stored-bytes budget ───────────────────────────────────────────────────
+
+/**
+ * What a volume holds in object storage, as far as the control plane can
+ * tell without listing it: the unique bytes the last sweep measured, plus
+ * every byte commits uploaded since (dedup ignored, so this over-counts,
+ * never under-counts), plus what is being added now.
+ */
+export async function storedBytesEstimate(vol: VolumeRecord): Promise<number> {
+  const [r] = await db.execute(sql`
+    SELECT COALESCE(sum(COALESCE((stats->>'uploadedBytes')::bigint, (stats->>'uploaded_bytes')::bigint, 0)), 0)::bigint AS b
+      FROM volume_commits
+     WHERE volume_id = ${vol.id}
+       AND created_at > COALESCE((SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0)
+                                    FROM region_state WHERE key = 'vol.gc.block_sweep'), now() - interval '1 day')
+  `) as any[];
+  return Number(vol.uniqueBytes ?? 0) + Number(r?.b ?? 0);
+}
+
+/**
+ * Refuse a file-API write or upload plan that would take a volume past its
+ * stored-bytes budget (vol.stored_bytes_factor x its size cap), or its org
+ * past the sum of its tier's volumes. History, tags and pending uploads all
+ * count, which is what keeps a small volume from holding terabytes of
+ * history. Mount commits are never refused here: they carry a guest's writes.
+ */
+export async function assertStoredBudget(vol: VolumeRecord, adding: number): Promise<void> {
+  const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+  const cap = Number(vol.maxBytes ?? vol.sizeGb * GIB) * factor;
+  const est = await storedBytesEstimate(vol);
+  if (est + Math.max(0, adding) > cap) {
+    throw new VolConflict(403, 'quota_exceeded',
+      `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`,
+      { limit: 'stored_bytes', max: cap, bytes: est });
+  }
+  const l = volLimits(vol.orgId);
+  const orgCap = l.volMaxCount * l.volMaxGiB * GIB * factor;
+  const [o] = await db.execute(sql`
+    SELECT COALESCE(sum(unique_bytes), 0)::bigint AS b FROM volumes WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL
+  `) as any[];
+  const orgEst = Number(o?.b ?? 0) - Number(vol.uniqueBytes ?? 0) + est;
+  if (orgEst + Math.max(0, adding) > orgCap) {
+    throw new VolConflict(403, 'quota_exceeded', `the organization stores about ${orgEst} bytes in volumes; its budget is ${orgCap}`,
+      { limit: 'stored_bytes', max: orgCap, bytes: orgEst });
+  }
+}
+
+// ── legacy volumes (the retired engines) ──────────────────────────────────
+
+/**
+ * Rows of the retired engines (local disk images, object-FUSE and JuiceFS
+ * shared volumes). No v1 route reads or writes them and nothing bills them
+ * (0112); they are listed read-only so their owners can see what exists
+ * until an operator imports each into a v1 volume
+ * (infra/scripts/import-legacy-juicefs-volume.sh) and marks it retired.
+ */
+export async function listLegacyVolumes(orgId: string) {
+  const rows = await db.select().from(volumes).where(and(
+    eq(volumes.orgId, orgId), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`,
+  )).orderBy(desc(volumes.createdAt)).limit(500);
+  return rows.map(serializeLegacyVolume);
+}
+
+export function serializeLegacyVolume(v: VolumeRecord) {
+  return {
+    id: v.id, name: v.name, legacy: true, read_only: true, engine: v.driver ?? v.type,
+    size_limit_bytes: Number(v.sizeGb) * GIB, state: v.state, retired: v.state === 'retired',
+    created_at: iso(v.createdAt),
+  };
+}
+
+/** Mark a legacy row retired (admin, after its data was imported or given up on). Idempotent. */
+export async function retireLegacyVolume(id: string): Promise<VolumeRecord | null> {
+  const [row] = await db.update(volumes).set({ state: 'retired', updatedAt: new Date() }).where(and(
+    eq(volumes.id, id), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`,
+  )).returning();
+  return row ?? null;
+}
+
+/** Fleet inventory of legacy rows, for the operator gating the prod roll. */
+export async function legacyVolumeInventory() {
+  return db.execute(sql`
+    SELECT type, driver, state, count(*)::int AS n, count(DISTINCT org_id)::int AS orgs
+      FROM volumes WHERE deleted_at IS NULL AND driver IS DISTINCT FROM 'vold'
+     GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
+  `);
 }

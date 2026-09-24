@@ -2102,6 +2102,48 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ retention: retained, sweeps });
   })
 
+  // GET /internal/admin/vol/legacy: rows of the retired volume engines still
+  // live (by type, driver and state). Gate the prod roll on it: every one is
+  // either imported into a v1 volume and retired, or deliberately given up.
+  .get('/vol/legacy', async (c) => {
+    const { legacyVolumeInventory } = await import('../vol/service');
+    return c.json({ legacy: await legacyVolumeInventory() });
+  })
+
+  // POST /internal/admin/vol/legacy/:id/retire: mark one legacy row retired
+  // (after import-legacy-juicefs-volume.sh copied it into a v1 volume). It
+  // stays listed read-only as retired and bills nothing. Idempotent.
+  .post('/vol/legacy/:id/retire', async (c) => {
+    const { retireLegacyVolume } = await import('../vol/service');
+    const row = await retireLegacyVolume(c.req.param('id'));
+    if (!row) return c.json({ error: 'no live legacy volume with that id', code: 'volume_not_found' }, 404);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: row.orgId, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.legacy.retire', resourceType: 'volume', resourceId: row.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { driver: row.driver, type: row.type, name: row.name, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ id: row.id, state: row.state });
+  })
+
+  // POST /internal/admin/vol/merge-jobs/:id/retry: requeue a merge job the
+  // FIFO parked as failed (aec_vol_merge_failed). Its attempts start over; it
+  // merges after every job queued since, so its changes win over theirs.
+  .post('/vol/merge-jobs/:id/retry', async (c) => {
+    const { retryFailedMergeJob } = await import('../vol/commits');
+    const ok = await retryFailedMergeJob(c.req.param('id'));
+    if (!ok) return c.json({ error: 'no failed merge job with that id', code: 'not_found' }, 404);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.merge.retry', resourceType: 'volume', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ id: c.req.param('id'), state: 'pending' });
+  })
+
   // PUT /internal/admin/config/:key  {"value": <number|boolean|string>}
   // Validated against the registry (type + bounds); unknown keys / out-of-bounds
   // values are rejected 400. Audited (records old → new). Applies fleet-wide

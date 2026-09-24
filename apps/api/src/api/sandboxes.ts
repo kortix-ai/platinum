@@ -88,7 +88,7 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -2573,6 +2573,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let mountNeeds: { minVolV: number; volFingerprint: string | null } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
+        // A template whose in-VM agent predates volumes would boot with the
+        // volume never mounted and the guest writing to its rootfs. Refuse it
+        // up front when a host has already reported its caps.
+        if ((await templateVolumeSupport(tpl.id)) === false) {
+          return err(c, 409, 'template_lacks_volume_support',
+            `template ${tpl.name ?? tpl.id} was built with an in-VM agent that cannot mount volumes; rebuild the template to use volumes`,
+            { template_id: tpl.id });
+        }
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000 });
         mountNeeds = mountPlacement(preparedMounts);
       } catch (e: any) {

@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict } from './commits';
-import { ensureSubimage, onSandboxState, recordSubimage, reportMount } from './mounts';
+import { ensureSubimage, onSandboxState, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { headKey, mountKey, notifyVol, waitUntil } from './events';
 
@@ -35,12 +35,14 @@ const CommitBody = IntentBody.extend({
 });
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
-  state: z.enum(['mounted', 'unflushed', 'unmounted', 'lost']), dirtyBytes: z.number().nonnegative().default(0),
+  // failed: the guest could not mount it (code says why, e.g. template_lacks_volume_support).
+  state: z.enum(['mounted', 'unflushed', 'unmounted', 'lost', 'failed']), dirtyBytes: z.number().nonnegative().default(0),
   lastCommitId: z.string().max(64).nullish(), lastCommitAt: z.string().max(64).nullish(), error: z.string().max(4000).nullish(),
   // What the device serves (sent with "mounted"). A memory resume reopens the
   // generation its snapshot recorded, not the one the start re-pointed.
   generation: z.number().int().positive().optional(), mountedCommitId: z.string().max(64).optional(),
   baseCommitId: z.string().max(64).optional(), deviceId: z.string().max(128).optional(), serial: z.string().max(32).optional(),
+  code: z.string().max(64).optional(), guestCaps: z.array(z.string().max(64)).max(64).optional(),
 });
 const Report = z.object({ path: z.string().max(4096), reason: z.string().max(64) });
 const MergeBody = z.object({
@@ -132,6 +134,9 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       if (!st) out.jobState = 'pending';
       else {
         out.jobState = st.state;
+        // A parked job: vold treats the epoch as not on the head, reports the
+        // mount unflushed, and resubmits it (contract section 17).
+        if (st.state === 'failed') out.jobError = st.job.error ?? 'merge failed';
         if (st.state === 'done') {
           const side = await commitById(st.job.sideCommitId);
           const { overwritten, skipped } = splitOverwritten(side?.overwritten);
@@ -215,7 +220,9 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now, dirtyBytes: 0 })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else if (r.code === 'commit_failed') {
-          await db.update(volumeMounts).set({ state: 'unflushed', error: body.errorMessage ?? 'final commit failed', updatedAt: now })
+          // commandId remembers that a DETACH left it unflushed: once it drains,
+          // the mount ends instead of parking (mounts.ts unflushedByDetach).
+          await db.update(volumeMounts).set({ state: 'unflushed', commandId: cmd.id, error: body.errorMessage ?? 'final commit failed', updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else {
           // Busy or refused: the device is still attached and serving.
@@ -247,7 +254,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
       case 'volume.gateway.merge':
         // A done merge already handed off through /vol/merges/complete; only
         // the jobs of a failed (or hand-off-less) command need requeueing.
-        await onMergeCommandFailed(cmd.id, body.status === 'failed' ? (body.errorMessage ?? 'merge failed') : 'merge finished without a hand-off');
+        await onMergeCommandFailed(cmd.id, body.status === 'failed' ? (body.errorMessage ?? 'merge failed') : 'merge finished without a hand-off', body.result);
         return;
       case 'volume.gateway.subimage':
         if (body.status === 'done' && r.imageSha && r.indexSha && p.volumeId && p.commit?.commitId) {

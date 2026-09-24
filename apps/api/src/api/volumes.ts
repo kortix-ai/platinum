@@ -17,13 +17,15 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { orgScope, waitForCommand } from './_helpers';
 import { VolPathError, normalizeSubdir, normalizeVolPath, validVolumeName, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
-import { VolConflict, commitById, refOf } from '../vol/commits';
+import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
-  createVolume, deleteTag, deleteVolume, forkVolume, history, listTags, listVolumes, liveMountCounts, putTag,
-  renameVolume, resolveRef, resolveVolume, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor,
+  createVolume, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
+  renameVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor,
   type Author,
 } from '../vol/service';
+import { claimCommitObjects } from '../vol/gc';
+import { templateVolumeSupport } from '../vol/mounts';
 import {
   awaitMerge, commitUpload, listFiles, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
@@ -80,6 +82,19 @@ function toCommitResult(r: Partial<CommitResultApi> & Record<string, unknown>): 
 }
 const withoutExtra = ({ extra: _extra, ...rest }: CommitResultApi & { extra?: unknown }) => rest;
 
+/**
+ * A commit a restore, fork or tag may build on: a sub_path side commit means
+ * its merge commit (restorableCommit), and an expired, not yet purged commit
+ * has every object it reaches claimed back from the sweep first
+ * (claimCommitObjects), or the new head would point at blocks the trash pass
+ * is about to delete.
+ */
+async function pinnable(vol: VolumeRecord, found: CommitRecord): Promise<CommitRecord> {
+  const c = await restorableCommit(vol, found);
+  if (c.expiredAt) await claimCommitObjects(vol, c);
+  return c;
+}
+
 // ── /v1/volumes ────────────────────────────────────────────────────────────
 
 export const volumesRoute = new Hono<Env>()
@@ -101,10 +116,14 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/', wrap(async (c) => {
     const auth = c.get('auth');
-    return c.json(await listVolumes(auth.orgId, {
+    const page = await listVolumes(auth.orgId, {
       limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null,
       includeTemporary: boolQ(c.req.query('include_temporary')),
-    }));
+    });
+    // Volumes of the retired engines, read-only, so an owner can see what
+    // still awaits import. Never paginated with v1 rows: a separate list.
+    if (boolQ(c.req.query('include_legacy'))) return c.json({ ...page, legacy_volumes: await listLegacyVolumes(auth.orgId) });
+    return c.json(page);
   }))
 
   .get('/limits', wrap(async (c) => {
@@ -214,8 +233,9 @@ export const volumesRoute = new Hono<Env>()
   .put('/:v/tags/:tag', wrap(async (c) => {
     const vol = await loadVolume(c);
     const body = await c.req.json().catch(() => ({}));
-    const commit = await resolveRef(vol, body?.commit ?? 'head');
-    if (!commit) return err(c, 404, 'not_found', 'commit not found');
+    const found = await resolveRef(vol, body?.commit ?? 'head');
+    if (!found) return err(c, 404, 'not_found', 'commit not found');
+    const commit = await pinnable(vol, found);
     const tag = await putTag(vol, c.req.param('tag'), commit);
     await audit(c, 'volume.tag', { resourceType: 'volume', resourceId: vol.id, metadata: { tag: tag.name, commit_id: commit.id } });
     return c.json(serializeTag(tag));
@@ -234,8 +254,9 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const body = await c.req.json().catch(() => ({}));
     if (typeof body?.to !== 'string' || !body.to) return err(c, 400, 'bad_request', 'to is required (a commit id, a tag or head)');
-    const to = await resolveRef(vol, body.to);
-    if (!to) return err(c, 404, 'not_found', 'commit not found');
+    const found = await resolveRef(vol, body.to);
+    if (!found) return err(c, 404, 'not_found', 'commit not found');
+    const to = await pinnable(vol, found);
     const row = await restoreVolume(vol, to, authorOf(auth));
     await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: to.id, commit_id: row.id } });
     return c.json(serializeCommit(row));
@@ -245,8 +266,9 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const body = await c.req.json().catch(() => ({}));
-    const at = await resolveRef(vol, body?.at ?? 'head');
-    if (!at) return err(c, 404, 'not_found', 'commit not found');
+    const found = await resolveRef(vol, body?.at ?? 'head');
+    if (!found) return err(c, 404, 'not_found', 'commit not found');
+    const at = await pinnable(vol, found);
     const fork = await forkVolume(vol, at, body?.name, authorOf(auth));
     await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: at.id } });
     return c.json(serializeVolume(fork), 201);
@@ -397,6 +419,7 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
     case 'volume_busy': return new VolConflict(409, 'volume_busy', msg, { holders: Array.isArray(r.holders) ? r.holders : [] });
     case 'sub_path_too_large': return new VolConflict(422, 'sub_path_too_large', msg, { max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r.bytes ?? 0) });
     case 'read_only_mount': return new VolConflict(409, 'read_only_mount', msg);
+    case 'template_lacks_volume_support': return new VolConflict(409, 'template_lacks_volume_support', msg);
     case 'commit_failed': return new VolConflict(503, 'commit_failed', msg, { retryable: true });
     default: return fallback === 'commit_failed'
       ? new VolConflict(503, 'commit_failed', msg, { retryable: true })
@@ -462,6 +485,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if (!mountScopeAllowed(auth, [{ readOnly: body.read_only === true }])) {
       const required = `volumes:${body.read_only === true ? 'read' : 'write'}`;
       return c.json({ error: `mounting a volume needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
+    }
+    if ((await templateVolumeSupport(sbx.templateId)) === false) {
+      return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built with an in-VM agent that cannot mount volumes; rebuild the template", { template_id: sbx.templateId });
     }
     const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: body.read_only === true, subdir: normalizeSubdir(body.subdir) }], { subimageWaitMs: MOUNT_WAIT_MS });
     if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
