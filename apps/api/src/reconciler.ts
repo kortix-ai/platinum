@@ -248,7 +248,7 @@ export const BACKUP_FAILURE_BACKOFF_MAX_MIN = 360;
 //               5 sandbox.backup commands unfinished at once, oldest 1,179 s
 //   16:44 UTC   6 unfinished at once — still climbing while this was written
 //
-// The host runs 2 of those; the rest are goroutines parked on archiveGate. They
+// The host ran 2 of those; the rest were goroutines parked on archiveGate. They
 // cost no disk, but the CP counts them as in-flight work and every consumer of
 // that count (offered load, cordons, stuck-command reapers) reads a host that
 // looks 3x busier than it is.
@@ -282,7 +282,13 @@ export const BACKUP_FAILURE_BACKOFF_MAX_MIN = 360;
 //
 // NOTE ams-1 is ALREADY behind at 23.5/h vs 28/h of demand. This cap does not
 // fix that and is not meant to; see the throughput note on the query below.
-export const BACKUP_INFLIGHT_PER_HOST = 2;
+//
+// WHY 4 SINCE 2026-09-24. Demand doubled and the gate did not. That evening
+// hosts ran 49-60 sandboxes (demand 49-60/h) and achieved 22.7-26.0/h, and 12
+// running sandboxes crossed the 6 h backup_stale line at once. archiveGate went
+// to 4 in the same change (buildio.go has the measurement); this stays equal to
+// it for the reason above.
+export const BACKUP_INFLIGHT_PER_HOST = 4;
 
 /**
  * When staleness beats novelty.
@@ -323,8 +329,8 @@ export const BACKUP_CRITICAL_INTERVAL_MULTIPLE = 6;
  *     consecutive claims was 117-137 s on EVERY host regardless of its load (49
  *     running sandboxes and 23 got claims at the same rate), i.e. one per
  *     reconciler cycle, ~30/host/h. The NIC guard the old rule cited is
- *     BACKUP_INFLIGHT_PER_HOST itself — 2, archiveGate's real capacity — so
- *     filling to it cannot start 25 at once; it starts at most 2.
+ *     BACKUP_INFLIGHT_PER_HOST itself — archiveGate's real capacity — so
+ *     filling to it cannot start 25 at once; it starts at most that many.
  *   • this SANDBOX has no backup in flight. That exclusion used to read
  *     backup_state, which is cleared only by the host's completion callback, so
  *     one lost completion removed a running customer sandbox from backup FOR
@@ -8203,8 +8209,8 @@ export async function recreateHostManagedReaped(): Promise<void> {
 // that matters here is a SQL predicate (the per-host cap), and a source-only
 // check can't verify it. See reconciler.archivebackpressure.int.test.ts.
 export async function enforceAutoArchive(): Promise<void> {
-  // Bounded per host. The host executes at most 2 archives concurrently
-  // (archiveGate, the 2026-07-21 archive-storm fix), so an unbounded sweep just
+  // Bounded per host. The host executes at most archiveGate's width of archives
+  // concurrently (the 2026-07-21 archive-storm fix), so an unbounded sweep just
   // builds a queue the host can't drain: enqueue 250 and the tail waits ~2.5 h,
   // blows sandbox.archive's 1800 s visibility timeout, gets re-enqueued by the
   // stuck-command reaper, and burns max_attempts until it's marked failed. Every

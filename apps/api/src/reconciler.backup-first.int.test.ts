@@ -312,10 +312,10 @@ describe('the per-host IN-FLIGHT cap (not just one claim per cycle)', () => {
   });
 
   dbTest('the cap matches what the host can actually run at once', () => {
-    // hosts/host-agent/cmd/host-agent/buildio.go: archiveGate = make(chan struct{}, 2)
+    // hosts/host-agent/cmd/host-agent/buildio.go: archiveGate = make(chan struct{}, N)
     // covers sandbox.archive AND sandbox.backup end-to-end (clone+tar+upload).
     // Enqueuing beyond it does not start work, it only grows a queue the CP then
-    // reports as in-flight. Above 2 is pointless; below 2 costs throughput.
+    // reports as in-flight. Above N is pointless; below N costs throughput.
     const goSrc = readFileSync(
       join(import.meta.dir, '../../../hosts/host-agent/cmd/host-agent/buildio.go'), 'utf8');
     const m = goSrc.match(/var archiveGate = make\(chan struct\{\}, (\d+)\)/);
