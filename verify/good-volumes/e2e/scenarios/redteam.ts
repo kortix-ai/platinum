@@ -51,6 +51,9 @@ async function hostAgentPids(alias: string): Promise<string> {
   return (await hostctl.sh(alias, `echo "$(systemctl show -p MainPID --value platinum-host-agent) $(pgrep -f -- '[_]_vold' | head -1)"`)).trim();
 }
 
+/** A path map in the order snapshot() returns, so equal trees compare equal. */
+const sorted = (m: Record<string, string>) => Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1)));
+
 const readSha = async (api: Api, v: string, path: string, at?: string) => sha256((await api.read(v, path, { at })).body);
 
 // ------------------------------------------------------------------ poisoned merge job
@@ -65,34 +68,40 @@ const poisonedMerge: Scenario = {
     const w = (g + 1) % ctx.rig.hosts.length;
     const gw = ctx.rig.hosts[g].alias, wr = ctx.rig.hosts[w].alias;
     ctx.log(`   gateway ${gw}, writers on ${wr}`);
-    const s = await Promise.all([1, 2, 3, 4].map(() => ctx.sandbox({ host: w, volumes: { [D]: { volume: v.name } } })));
-    for (let i = 0; i < 4; i++) await guestWrite(s[i], `${D}/w${i + 1}`, `w${i + 1}-v1`);
+    const N = 5, P = 3; // five writers; the fourth one's side commit is poisoned
+    const s = await Promise.all(Array.from({ length: N }, () => ctx.sandbox({ host: w, volumes: { [D]: { volume: v.name } } })));
+    for (let i = 0; i < N; i++) await guestWrite(s[i], `${D}/w${i + 1}`, `w${i + 1}-v1`);
+    const mounts = await Promise.all(s.map(async (x) => (await ctx.api.sandboxMount(x.id, D)).id));
 
-    // The gateway cannot read S3 while the side commits queue up, so none
-    // is merged before one of them is corrupted. Three short outage
-    // failures leave the batch at 8 jobs.
+    // The gateway loses S3 while the side commits queue up: the first merge
+    // stalls on its reads, and the ones behind it wait for it, so the
+    // poisoned side commit is corrupted before anything reads it. Once S3
+    // is back, the rest go as one batch with the poisoned job inside it.
     let blocked!: () => void;
     const installed = new Promise<void>((r) => { blocked = r; });
-    const outage = hostctl.blockS3(gw, 30_000, blocked);
+    const outage = hostctl.blockS3(gw, 45_000, blocked);
     await installed;
-    const res = [];
-    for (let i = 0; i < 4; i++) res.push(await s[i].sh(`sync ${D}`).then(() => ctx.api.mountCommit(s[i].id, D, false)));
-    ctx.log(`   commits: ${res.map((r) => `${r.outcome}:${r.commit_id}`).join(' ')}`);
-    ctx.eq(res[0].outcome, 'fast', 'the first writer commits on the fast path');
-    const poisonId = res[2].commit_id;
+    for (let i = 0; i < N; i++) await s[i].sh(`sync ${D}`).then(() => ctx.api.mountCommit(s[i].id, D, false));
+    const side = await ctx.until('every side commit is recorded', async () => {
+      const rows = await db()`SELECT j.id, j.side_commit_id, c.mount_id FROM volume_merge_jobs j JOIN volume_commits c ON c.id = j.side_commit_id
+        WHERE j.volume_id = ${v.id} ORDER BY j.seq`;
+      return rows.length >= N - 1 ? rows : null;
+    }, 40_000, 500);
+    const job = side.find((r: any) => r.mount_id === mounts[P]);
+    ctx.check(job, `the fourth writer's commit is a queued side commit (${side.map((r: any) => r.mount_id).join(',')})`);
+    ctx.log(`   ${side.length} side commits queued; poisoning ${job.side_commit_id} (job ${job.id})`);
     const client = s3(ctx.rig);
-    const key = commitKey(ctx, v.id, poisonId, 'index.bin');
-    await ctx.until('the poisoned side commit is in S3', () => client.exists(key), 30_000, 500);
+    const key = commitKey(ctx, v.id, job.side_commit_id, 'index.bin');
     const original = new Uint8Array(await client.file(key).arrayBuffer());
     await client.write(key, original.subarray(0, 12));
+    const [st] = await db()`SELECT state, attempts FROM volume_merge_jobs WHERE id = ${job.id}`;
+    ctx.check(st.state !== 'done', `the poisoned job had not merged yet (${st.state})`);
     await outage;
-    const [job] = await db()`SELECT id FROM volume_merge_jobs WHERE side_commit_id = ${poisonId}`;
-    ctx.check(job?.id, 'the poisoned side commit has a merge job');
 
-    // Its neighbour ahead of it lands at once; then the FIFO waits on the
-    // poisoned job alone. The writers' host loses S3 before it parks, so
-    // the mount cannot resubmit (and supersede it) until the admin retry.
-    await ctx.until('the job ahead of the poisoned one merges', async () => (await snapshot(ctx.api, v.id))['/w2'] === 'w2-v1', 120_000, 2000);
+    // The jobs ahead of it land; then the FIFO waits on the poisoned job
+    // alone. The writers' host loses S3 before it parks, so the mount cannot
+    // resubmit (and supersede it) until the admin retry.
+    await ctx.until('the jobs ahead of the poisoned one merge', async () => (await snapshot(ctx.api, v.id))[`/w${P}`] === `w${P}-v1`, 180_000, 2000);
     let wBlocked!: () => void;
     const wInstalled = new Promise<void>((r) => { wBlocked = r; });
     const writerOutage = hostctl.blockS3(wr, 420_000, wBlocked);
@@ -101,23 +110,24 @@ const poisonedMerge: Scenario = {
       const [r] = await db()`SELECT state, attempts, error FROM volume_merge_jobs WHERE id = ${job.id}`;
       return r?.state === 'failed' ? r : null;
     }, 360_000, 3000);
-    ctx.log(`   parked after ${parked.attempts} attempts: ${String(parked.error).slice(0, 160)}`);
+    ctx.log(`   parked after ${parked.attempts} attempts: ${String(parked.error).slice(0, 200)}`);
     ctx.check(/merge job vj_/.test(String(parked.error)), 'the gateway blamed the job itself');
     ctx.eq(await alertingJobs(v.id), [job.id], 'vol_merge_failed fires for exactly the poisoned job');
     ctx.check(await metric(ctx, 'aec_vol_merge_failed') >= 1, 'aec_vol_merge_failed counts it');
-    await ctx.until('the job behind the poisoned one merges', async () => (await snapshot(ctx.api, v.id))['/w4'] === 'w4-v1', 120_000, 2000);
-    ctx.check(!(await snapshot(ctx.api, v.id))['/w3'], 'the poisoned changes are not on the head yet');
+    await ctx.until('the job behind the poisoned one merges', async () => (await snapshot(ctx.api, v.id))[`/w${N}`] === `w${N}-v1`, 180_000, 2000);
+    ctx.check(!(await snapshot(ctx.api, v.id))[`/w${P + 1}`], 'the poisoned changes are not on the head yet');
 
     // Repair the object, then the admin retry merges the parked job.
     await client.write(key, original);
     const r = await ctx.admin.http.json('POST', `/internal/admin/vol/merge-jobs/${job.id}/retry`, { body: {} });
     ctx.eq(r.state, 'pending', 'admin retry requeues the job');
-    await ctx.until('the retried job merges', async () => (await snapshot(ctx.api, v.id))['/w3'] === 'w3-v1', 120_000, 2000);
+    await ctx.until('the retried job merges', async () => (await snapshot(ctx.api, v.id))[`/w${P + 1}`] === `w${P + 1}-v1`, 120_000, 2000);
     ctx.eq(await alertingJobs(v.id), [], 'the alert clears');
     await writerOutage;
-    const want = { '/seed': 'seed', '/w1': 'w1-v1', '/w2': 'w2-v1', '/w3': 'w3-v1', '/w4': 'w4-v1' };
+    const want: Record<string, string> = { '/seed': 'seed' };
+    for (let i = 1; i <= N; i++) want[`/w${i}`] = `w${i}-v1`;
     await ctx.until('every mount is clean again', async () => (await ctx.api.volumeMounts(v.id)).mounts.every((m) => m.state === 'mounted'), 180_000, 3000);
-    ctx.eq(await snapshot(ctx.api, v.id), want, 'nothing lost, nothing mixed');
+    ctx.eq(await snapshot(ctx.api, v.id), sorted(want), 'nothing lost, nothing mixed');
     const [{ n }] = await db()`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state IN ('pending','running')`;
     ctx.eq(n, 0, 'the merge queue is empty');
   },
@@ -153,9 +163,9 @@ const s3BlipMerges: Scenario = {
     }
     await ctx.until('every commit merged', async () => {
       const [{ n }] = await db()`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state IN ('pending','running')`;
-      return n === 0 && JSON.stringify(await snapshot(ctx.api, v.id)) === JSON.stringify(want);
+      return n === 0 && JSON.stringify(await snapshot(ctx.api, v.id)) === JSON.stringify(sorted(want));
     }, 300_000, 3000).catch(() => null);
-    ctx.eq(await snapshot(ctx.api, v.id), want, 'every write of every round is on the head');
+    ctx.eq(await snapshot(ctx.api, v.id), sorted(want), 'every write of every round is on the head');
     const failed = await db()`SELECT id, error FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state = 'failed'`;
     ctx.eq(failed.map((f: any) => `${f.id}: ${String(f.error).slice(0, 120)}`), [], 'no merge job was charged for the outage');
   },
@@ -299,6 +309,12 @@ const pauseFreezeFails: Scenario = {
     await s.sh(`(fsfreeze -f ${D} || python3 -c "import fcntl,os;fcntl.ioctl(os.open('${D}',os.O_RDONLY),0xC0045877,0)") 2>&1`);
     await ctx.api.lifecycle(s.id, 'pause');
     await ctx.waitState(s.id, 'stopped', 180_000);
+    // The final commit landed; only the memory image is unusable. The mount
+    // must not read unflushed (that refused the volume's delete for good).
+    await Bun.sleep(5000);
+    const parked = await ctx.api.sandboxMount(s.id, D);
+    ctx.eq(parked.state, 'parked', 'the paused mount is parked, not unflushed');
+    ctx.eq((await snapshot(ctx.api, v.id))['/before'], 'before', 'the pause committed the data');
     await ctx.api.lifecycle(s.id, 'resume');
     await ctx.waitState(s.id, 'running', 180_000);
     ctx.check((await s.out('cat /proc/sys/kernel/random/boot_id')) !== boot, 'resume cold-booted instead of resuming the memory image');
@@ -333,7 +349,7 @@ const rebootUnflushed: Scenario = {
     ctx.log(`   ${m.id} unflushed at generation ${m.generation}`);
     await hostctl.cleanReboot(alias);
     await ctx.until('the overlay drains after the reboot', async () => (await snapshot(ctx.api, v.id))['/dirty'] === 'kept', 300_000, 3000);
-    ctx.eq(await snapshot(ctx.api, v.id), { '/committed': 'yes', '/dirty': 'kept' }, 'the unflushed write landed');
+    ctx.eq(await snapshot(ctx.api, v.id), sorted({ '/committed': 'yes', '/dirty': 'kept' }), 'the unflushed write landed');
     await ctx.until('the mount row ends', async () => !(await ctx.api.volumeMounts(v.id)).mounts.some((x) => x.id === m.id), 120_000, 2000);
   },
 };
@@ -373,17 +389,23 @@ const staleGeneration: Scenario = {
     await commitRetry(ctx, a);
     await ctx.until('A drains', async () => { const s = await snapshot(ctx.api, v.id); return s['/a2'] && s['/a3'] ? s : null; }, 180_000, 3000);
     const head = await snapshot(ctx.api, v.id);
-    ctx.eq(head, { '/shared': 'v1', '/a1': 'a1', '/a2': 'a2', '/a3': 'a3' }, "B's newer /shared survives A's stale generation");
+    ctx.eq(head, sorted({ '/shared': 'v1', '/a1': 'a1', '/a2': 'a2', '/a3': 'a3' }), "B's newer /shared survives A's stale generation");
     await a.pull(D);
     ctx.eq(await a.out(`cat ${D}/shared`), 'v1', 'A sees it after a pull');
 
     // Phase 2: the report that ended the generation never reached the CP
     // (simulated), and the row still points at an old commit. vold no longer
     // holds that generation, so it must open the fallback at head, never a
-    // device built from the stale commit.
+    // device built from the stale commit. The volume is frozen first, so the
+    // stop keeps no usable memory image and the start is a cold boot.
+    await a.sh(`printf pre > ${D}/pre && sync ${D} && fsfreeze -f ${D}`);
     await ctx.api.lifecycle(a.id, 'stop');
     await ctx.waitState(a.id, 'stopped', 180_000);
+    // The generation drains after the VM is gone; once its data is on the
+    // head and the row parked, vold has retired it.
+    await ctx.until('the generation drains', async () => (await snapshot(ctx.api, v.id))['/pre'] === 'pre', 120_000, 2000);
     const row = await ctx.until('A parks', async () => { const m = await ctx.api.sandboxMount(a.id, D); return m.state === 'parked' ? m : null; }, 120_000, 2000);
+    await Bun.sleep(5000);
     const [old] = await db()`SELECT id FROM volume_commits WHERE volume_id = ${v.id} AND on_head ORDER BY seq ASC LIMIT 1 OFFSET 1`;
     await db()`UPDATE volume_mounts SET state = 'unflushed', base_commit_id = ${old.id}, mounted_commit_id = ${old.id}, last_commit_id = NULL,
       updated_at = now() WHERE id = ${row.id} AND unmounted_at IS NULL`;
@@ -393,7 +415,7 @@ const staleGeneration: Scenario = {
     const m3 = await ctx.waitMount(a.id, D, 'mounted', 60_000);
     ctx.log(`   stale reopen: generation ${row.generation} -> ${m3.generation}, mounted ${m3.mounted_commit_id}`);
     ctx.check(m3.generation > row.generation, 'the gone generation was replaced by the fallback');
-    ctx.eq(await a.out(`cat ${D}/shared; cat ${D}/a3`), 'v2a3', 'A boots on the head, not on the stale commit');
+    ctx.eq(await a.out(`cat ${D}/shared ${D}/a3 ${D}/pre`), 'v2a3pre', 'A boots on the head, not on the stale commit');
     await guestWrite(a, `${D}/a4`, 'a4'); await a.commit(D);
     const final = await snapshot(ctx.api, v.id);
     ctx.eq([final['/shared'], final['/a4']], ['v2', 'a4'], 'the newest /shared is kept');
