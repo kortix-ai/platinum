@@ -589,6 +589,12 @@ export const hosts = pgTable('hosts', {
   // storage_config_fingerprint.
   volConfigFingerprint: text('vol_config_fingerprint'),
   volL1Bytes: bigint('vol_l1_bytes', { mode: 'number' }),
+  // The L1 block cache's limit and the bytes in read/write mount overlays,
+  // from every beat (NULL = an agent that does not report them). Placement
+  // counts both as committed disk (scheduler.ts diskOverProvisionGate): the
+  // cache may still grow to its limit, and overlays grow while S3 is away.
+  volL1MaxBytes: bigint('vol_l1_max_bytes', { mode: 'number' }),
+  volOverlayBytes: bigint('vol_overlay_bytes', { mode: 'number' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),
@@ -744,6 +750,9 @@ export const templates = pgTable('templates', {
   // refuses a template whose observed caps lack 'vol1' up front instead of
   // booting a sandbox whose volume is never mounted.
   guestCaps:        jsonb('guest_caps').$type<string[]>(),
+  // When guest_caps was observed. A negative observation (no 'vol1') expires
+  // (vol/mounts.ts GUEST_CAPS_NEGATIVE_TTL_MS) so a false one heals.
+  guestCapsAt:      timestamp('guest_caps_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).
@@ -1313,6 +1322,10 @@ export const volumeCommits = pgTable('volume_commits', {
   authorId: text('author_id'),
   sandboxId: text('sandbox_id'),
   mountId: text('mount_id'),
+  // Non-empty for a sub_path mount's side commit: its image is that
+  // subdirectory re-rooted, never the whole volume. Restore, fork and tag
+  // refuse (or redirect) such a commit on this alone.
+  subPath: text('sub_path').notNull().default(''),
   imageSha: text('image_sha').notNull(),
   indexSha: text('index_sha').notNull(),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
@@ -1341,7 +1354,11 @@ export const volumeTags = pgTable('volume_tags', {
   name: text('name').notNull(),
   commitId: text('commit_id').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-}, (t) => ({ pk: primaryKey({ columns: [t.volumeId, t.name] }) }));
+}, (t) => ({
+  pk: primaryKey({ columns: [t.volumeId, t.name] }),
+  // The row reaper's NOT EXISTS and tag lookups by commit.
+  commitIdx: index('volume_tags_commit_idx').on(t.commitId),
+}));
 
 // One row per (sandbox, mount path) attachment. sandbox_id has no FK on
 // purpose: a mount whose final commit has not landed outlives its sandbox row.
@@ -1373,6 +1390,8 @@ export const volumeMounts = pgTable('volume_mounts', {
   volStateIdx: index('volume_mounts_volume_state_idx').on(t.volumeId, t.state),
   hostIdx: index('volume_mounts_host_idx').on(t.hostId).where(sql`${t.unmountedAt} is null`),
   endedIdx: index('volume_mounts_ended_idx').on(t.unmountedAt).where(sql`${t.unmountedAt} is not null`),
+  // The unflushed gauge and alert, on every scrape.
+  unflushedIdx: index('volume_mounts_unflushed_idx').on(t.updatedAt).where(sql`${t.state} = 'unflushed' and ${t.unmountedAt} is null`),
   stateCk: check('volume_mounts_state_ck', sql`${t.state} in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')`),
 }));
 
@@ -1388,10 +1407,19 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   commitId: text('commit_id').notNull(),
   baseCommitId: text('base_commit_id'),
   state: text('state').notNull().default('active'), // active|done|released|expired
+  // Bytes an upload plan will add, reserved against the stored-bytes budget
+  // while the intent is active (the blocks sit in S3 before any commit).
+  pendingBytes: bigint('pending_bytes', { mode: 'number' }).notNull().default(0),
+  // The gateway's upload id for an upload plan: its block PUTs and commit go
+  // to host_id, the gateway that holds the plan.
+  uploadId: text('upload_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }).notNull(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
 }, (t) => ({
+  uploadIdx: index('volume_commit_intents_upload_idx').on(t.uploadId).where(sql`${t.uploadId} is not null`),
+  // The stored-bytes budget sums the bytes plans and writes have reserved.
+  pendingIdx: index('volume_commit_intents_pending_idx').on(t.orgId, t.volumeId).where(sql`${t.pendingBytes} > 0`),
   orgActiveIdx: index('volume_commit_intents_org_active_idx').on(t.orgId, t.createdAt).where(sql`${t.state} = 'active'`),
   commitIdx: index('volume_commit_intents_commit_idx').on(t.commitId),
   finishedIdx: index('volume_commit_intents_finished_idx').on(t.finishedAt).where(sql`${t.state} <> 'active'`),
@@ -1417,12 +1445,17 @@ export const volumeMergeJobs = pgTable('volume_merge_jobs', {
   // Not dispatched before this (retry backoff). Persisted so a CP restart or
   // the minute reaper cannot retry early.
   notBefore: timestamp('not_before', { withTimezone: true }),
+  // A parked job whose mount committed the same changes again: not data at
+  // risk any more (no alert, no pin), and never retried.
+  supersededAt: timestamp('superseded_at', { withTimezone: true }),
   error: text('error'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
 }, (t) => ({
   volPendingIdx: index('volume_merge_jobs_volume_pending_idx').on(t.volumeId, t.seq).where(sql`${t.state} in ('pending','running')`),
   finishedIdx: index('volume_merge_jobs_finished_idx').on(t.finishedAt).where(sql`${t.state} in ('done','failed')`),
+  // Parked jobs still at risk: the gauge, the alert and the supersede update.
+  failedIdx: index('volume_merge_jobs_failed_idx').on(t.volumeId).where(sql`${t.state} = 'failed' and ${t.supersededAt} is null`),
 }));
 
 // Derived sub_path images, one per (commit, sub_path), built by the gateway.
