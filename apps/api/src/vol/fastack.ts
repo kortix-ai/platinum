@@ -244,6 +244,35 @@ export async function fastAckLost(volumeId: string, fromHostId: string, missing:
   return { rewoundTo };
 }
 
+/** A pending row this old is checked against S3 directly (see healStalePending). */
+export const FAST_ACK_HEAL_AFTER_MS = 120_000;
+
+/**
+ * Pending rows whose block is in S3 already: the writer's flushed report was
+ * lost (it crashed between its PUT and the report, or reported before the
+ * commit recorded the row). Checked by HEAD, a bounded batch per tick; the
+ * rows go the way a report would take them.
+ */
+export async function healStalePending(): Promise<number> {
+  const rows = await db.execute(sql`
+    SELECT DISTINCT org_id, sha, host_id FROM volume_pending_blocks
+     WHERE lost_at IS NULL AND created_at < now() - make_interval(secs => ${FAST_ACK_HEAL_AFTER_MS / 1000})
+     ORDER BY org_id, sha LIMIT 200
+  `) as Array<{ org_id: string; sha: string; host_id: string }>;
+  if (!rows.length) return 0;
+  const { volS3, statObject, objKey } = await import('./s3');
+  const s3 = volS3();
+  if (!s3) return 0;
+  const byHost = new Map<string, string[]>();
+  for (const r of rows) {
+    if (!(await statObject(s3, objKey(s3.cfg, r.org_id, 'blocks', r.sha)).catch(() => null))) continue;
+    byHost.set(r.host_id, [...(byHost.get(r.host_id) ?? []), r.sha]);
+  }
+  let n = 0;
+  for (const [host, shas] of byHost) n += await blocksFlushed(host, shas);
+  return n;
+}
+
 /** Lost rows are kept a week for the alert and forensics. */
 export async function reapLostPendingBlocks(): Promise<void> {
   await db.execute(sql`DELETE FROM volume_pending_blocks WHERE lost_at IS NOT NULL AND lost_at < now() - interval '7 days'`);

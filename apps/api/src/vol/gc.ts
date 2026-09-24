@@ -25,7 +25,7 @@ import { notifyVol, subimageKey } from './events';
 import { markHostMountsLost } from './mounts';
 import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
-import { pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
+import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -715,6 +715,7 @@ export function startVolumeLoops(isLeader: () => boolean): void {
   every(10_000, 'fast-commit', async () => {
     await flushPendingMeta().catch((e) => console.warn(`[vol] metadata flush: ${e?.message ?? e}`));
     await reconcileFastAck().catch((e) => console.warn(`[vol] fast-ack reconcile: ${e?.message ?? e}`));
+    await healStalePending().catch((e) => console.warn(`[vol] fast-ack heal: ${e?.message ?? e}`));
   });
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
