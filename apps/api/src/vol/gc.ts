@@ -16,7 +16,7 @@ import { hostname } from 'node:os';
 import { db, sql as rawSql } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
-import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, listObjects, statObject, copyObject, deleteObject, type ObjKind, type VolS3 } from './s3';
+import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, listObjects, statObject, copyObject, deleteObject, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { VolConflict, type CommitRecord } from './commits';
 import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
@@ -411,21 +411,29 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       });
       // 5. Empty the trash of what has sat there a full window, and put back
       //    anything that became live again (trashAction).
+      //    A page of the listing at a time, GC_PARALLEL objects at once: one
+      //    at a time, a large trash took hours from a CP far from its bucket.
       for (const kind of ['blocks', 'maps', 'idx'] as const) {
-        for await (const o of listObjects(s3, `${orgPrefix(s3.cfg, org)}trash/${kind}/`)) {
+        const handle = async (o: ListedObject) => {
           const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
           const act = trashAction({ sha, mtimeMs: o.mtimeMs }, live, now, trashMs);
-          if (act === 'keep') continue;
+          if (act === 'keep') return;
           if (act === 'restore') {
             const orig = objKey(s3.cfg, org, kind, sha);
             if (!(await statObject(s3, orig))) await copyObject(s3, o.key, orig);
             await deleteObject(s3, o.key);
             res.trashRestored++;
-            continue;
+            return;
           }
           await deleteObject(s3, o.key);
           res.trashDeleted++;
+        };
+        let page: ListedObject[] = [];
+        for await (const o of listObjects(s3, `${orgPrefix(s3.cfg, org)}trash/${kind}/`)) {
+          page.push(o);
+          if (page.length >= 1000) { await eachLimit(page, GC_PARALLEL, handle); page = []; }
         }
+        await eachLimit(page, GC_PARALLEL, handle);
       }
       // 7. Billed bytes, for live volumes only.
       const bill = attributeUniqueBytes(vols.filter((v) => !v.deletedAt).map((v) => ({ id: v.id, shas: perVolume.get(v.id)! })), sizes);
