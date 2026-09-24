@@ -17,6 +17,10 @@ export interface HostCtl {
   blockS3(hostAlias: string, durationMs: number, onBlocked?: () => void): Promise<void>;
   /** Hard reset (no clean shutdown); resolves when the host heartbeats again. */
   hardReset(hostAlias: string): Promise<void>;
+  /** Clean reboot (systemctl reboot); resolves when the host heartbeats again. GV_CHAOS_REBOOT=1 only. */
+  cleanReboot(hostAlias: string): Promise<void>;
+  /** Runs a root shell script on the host; resolves with stdout. */
+  sh(hostAlias: string, script: string, timeoutMs?: number): Promise<string>;
   /** SIGKILL only the ublk server side of vold for one mount (UBLK user recovery path). */
   killVoldBackend(hostAlias: string, mountId: string): Promise<void>;
   /** Wait until a log line matching re appears in the agent journal (e.g. mid-upload). */
@@ -99,9 +103,19 @@ class Ssh implements HostCtl {
   }
 
   async hardReset(h: string) {
-    if (process.env.GV_CHAOS_REBOOT !== '1') throw new Skip(`hard reset reboots ${h}; run with GV_CHAOS_REBOOT=1`);
+    return this.reboot(h, 'nohup sh -c "sleep 1; echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger" >/dev/null 2>&1 &');
+  }
+
+  async cleanReboot(h: string) {
+    return this.reboot(h, 'nohup sh -c "sleep 1; systemctl reboot" >/dev/null 2>&1 &');
+  }
+
+  sh(h: string, script: string, timeoutMs?: number) { return ssh(h, script, timeoutMs); }
+
+  private async reboot(h: string, how: string) {
+    if (process.env.GV_CHAOS_REBOOT !== '1') throw new Skip(`this reboots ${h}; run with GV_CHAOS_REBOOT=1`);
     const boot = (await ssh(h, 'cat /proc/sys/kernel/random/boot_id')).trim();
-    await ssh(h, 'nohup sh -c "sleep 1; echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger" >/dev/null 2>&1 &').catch(() => {});
+    await ssh(h, how).catch(() => {});
     const end = Date.now() + 15 * 60_000;
     while (Date.now() < end) {
       await Bun.sleep(10_000);

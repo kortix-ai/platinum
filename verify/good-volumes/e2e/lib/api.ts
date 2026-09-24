@@ -47,7 +47,8 @@ export class Http {
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}`, ...(r.headers ?? {}) };
     let body: BodyInit | undefined = r.raw;
     if (r.body !== undefined) { body = JSON.stringify(r.body); headers['content-type'] = 'application/json'; }
-    return fetch(url, { method, headers, body, signal: AbortSignal.timeout(r.timeoutMs ?? 120_000) });
+    // timeout:false turns off Bun's own 5 min fetch cap; the signal is the limit.
+    return fetch(url, { method, headers, body, signal: AbortSignal.timeout(r.timeoutMs ?? 120_000), timeout: false } as RequestInit);
   }
 
   async json<T = any>(method: string, path: string, r: Req = {}): Promise<T> {

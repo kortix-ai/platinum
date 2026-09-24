@@ -3,10 +3,11 @@ import { chaosScenarios } from './scenarios/chaos';
 import { contractScenarios } from './scenarios/contract';
 import { perfScenarios } from './scenarios/perf';
 import { realWorldScenarios } from './scenarios/realworld';
+import { redteamScenarios } from './scenarios/redteam';
 import { rebuildScenarios } from './scenarios/rebuild';
 import { runScenarios } from './lib/harness';
 
-const all = [...contractScenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios]
+const all = [...contractScenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios]
   .sort((a, b) => (a.id < b.id ? -1 : 1));
 
 const args = process.argv.slice(2);
