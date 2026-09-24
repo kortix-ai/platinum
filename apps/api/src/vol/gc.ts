@@ -167,8 +167,8 @@ async function purgeExpired(before: number): Promise<number> {
   const rows = await db.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId, orgId: volumeCommits.orgId })
     .from(volumeCommits).innerJoin(volumes, eq(volumes.id, volumeCommits.volumeId))
     .where(and(isNull(volumeCommits.purgedAt), sql`(
-      (${volumeCommits.expiredAt} IS NOT NULL AND ${volumeCommits.expiredAt} < ${new Date(before)})
-      OR (${volumes.deletedAt} IS NOT NULL AND ${volumes.deletedAt} < ${new Date(before)}))`)).limit(2000);
+      (${volumeCommits.expiredAt} IS NOT NULL AND ${volumeCommits.expiredAt} < ${new Date(before).toISOString()}::timestamptz)
+      OR (${volumes.deletedAt} IS NOT NULL AND ${volumes.deletedAt} < ${new Date(before).toISOString()}::timestamptz))`)).limit(2000);
   let n = 0;
   for (const r of rows) {
     const dir = commitDir(s3.cfg, r.orgId, r.volumeId, r.id);
@@ -216,21 +216,40 @@ async function reachable(s3: VolS3, org: string, roots: Array<{ imageKey: string
     if (!body) throw new SweepAbort(`${kind}/${sha} is referenced but missing`);
     return body;
   };
-  for (const r of roots) {
-    const img = await getObject(s3, r.imageKey);
-    const idx = await getObject(s3, r.indexKey);
+  // Roots are read GC_PARALLEL at a time: a sweep walks every retained
+  // commit, and one GET after another made it minutes long.
+  await eachLimit(roots, GC_PARALLEL, async (r) => {
+    const [img, idx] = await Promise.all([getObject(s3, r.imageKey), getObject(s3, r.indexKey)]);
     if (!img || !idx) throw new SweepAbort(`commit root missing: ${img ? r.indexKey : r.imageKey}`);
+    const root = parseIndexRoot(idx);
+    for (const p of [...root.pages, ...root.inoPages]) live.add(p);
+    const segs: string[] = [];
     for (const seg of parseImageJson(img).segments) {
       if (!seg) continue;
       live.add(seg);
       if (seenMaps.has(seg)) continue;
       seenMaps.add(seg);
-      for (const b of parseMapSegment(await readObj('maps', seg))) live.add(b);
+      segs.push(seg);
     }
-    const root = parseIndexRoot(idx);
-    for (const p of [...root.pages, ...root.inoPages]) live.add(p);
-  }
+    await Promise.all(segs.map(async (seg) => { for (const b of parseMapSegment(await readObj('maps', seg))) live.add(b); }));
+  });
   return live;
+}
+
+const GC_PARALLEL = 32;
+
+/** Runs fn over items, at most `limit` at a time; the first failure rejects. */
+async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failed: unknown = null;
+  const worker = async () => {
+    while (failed === null && next < items.length) {
+      const x = items[next++]!;
+      try { await fn(x); } catch (e) { failed ??= e; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failed !== null) throw failed;
 }
 
 export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number };
@@ -246,14 +265,15 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
     // 1. Roots: retained commits of live volumes and of volumes deleted within
     //    the trash window, plus their derived sub_path images.
     const vols = await db.select().from(volumes).where(and(eq(volumes.orgId, org), eq(volumes.driver, 'vold'),
-      sql`(${volumes.deletedAt} IS NULL OR ${volumes.deletedAt} > ${new Date(now - trashMs)})`)).orderBy(volumes.createdAt);
+      // A raw fragment binds as text: postgres.js refuses a Date here.
+      sql`(${volumes.deletedAt} IS NULL OR ${volumes.deletedAt} > ${new Date(now - trashMs).toISOString()}::timestamptz)`)).orderBy(volumes.createdAt);
     const volIds = vols.map((v) => v.id);
     const commits = volIds.length ? await db.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId }).from(volumeCommits)
       .where(and(inArray(volumeCommits.volumeId, volIds), isNull(volumeCommits.expiredAt), isNull(volumeCommits.purgedAt))) : [];
     const subs = volIds.length ? await db.select().from(volumeSubimages).where(inArray(volumeSubimages.volumeId, volIds)) : [];
     const perVolume = new Map<string, Set<string>>(volIds.map((id) => [id, new Set<string>()]));
     const live = new Set<string>();
-    for (const v of vols) {
+    await eachLimit(vols, 4, async (v) => {
       const roots = commits.filter((c) => c.volumeId === v.id).map((c) => {
         const dir = commitDir(s3.cfg, org, v.id, c.id);
         return { imageKey: `${dir}image.json`, indexKey: `${dir}index.bin` };
@@ -265,7 +285,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       const shas = await reachable(s3, org, roots);
       perVolume.set(v.id, shas);
       for (const s of shas) live.add(s);
-    }
+    });
     res.live = live.size;
     if (!live.size && commits.length) throw new SweepAbort('empty live set while retained commits exist');
 
@@ -289,7 +309,9 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
     // 4. Quarantine the candidates.
     const candidates = sweepCandidates(listed, live, now, { trashMs, oldestIntentMs });
     if (!opts.dryRun) {
-      for (const c of candidates) {
+      // Each candidate is copied, re-read and deleted on its own, so they go
+      // in parallel; the claim-on-dedup check is per object either way.
+      await eachLimit(candidates, GC_PARALLEL, async (c) => {
         const tk = trashKey(s3.cfg, org, c.kind, c.sha);
         await copyObject(s3, c.key, tk);
         const st = await statObject(s3, c.key);
@@ -297,11 +319,11 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
           // Claimed by a deduping writer since it was listed: withdraw the copy.
           await deleteObject(s3, tk);
           res.skippedRelive++;
-          continue;
+          return;
         }
         if (st) await deleteObject(s3, c.key);
         res.quarantined++;
-      }
+      });
       // 5. Empty the trash of what has sat there a full window.
       for (const kind of ['blocks', 'maps', 'idx'] as const) {
         for await (const o of listObjects(s3, `${orgPrefix(s3.cfg, org)}trash/${kind}/`)) {

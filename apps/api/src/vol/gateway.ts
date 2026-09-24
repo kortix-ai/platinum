@@ -117,6 +117,14 @@ type CallOpts = {
   raw?: boolean;
 };
 
+const CONNECT_RETRY_MS = 10_000;
+
+/** The connection was refused or never opened: the request did not reach the gateway. */
+function isConnectRefused(e: any): boolean {
+  const code = String(e?.code ?? '');
+  return code === 'ConnectionRefused' || code === 'ECONNREFUSED' || /Unable to connect|ConnectionRefused|ECONNREFUSED/i.test(String(e?.message ?? ''));
+}
+
 /** One gateway request. Non-2xx answers become a GatewayError carrying the gateway's code. */
 export async function gatewayCall(vol: GatewayVolume, method: string, path: string, opts: CallOpts = {}): Promise<any> {
   const gw = await ensureGateway(vol);
@@ -134,17 +142,29 @@ export async function gatewayCall(vol: GatewayVolume, method: string, path: stri
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 120_000);
   let res: Response;
-  try {
-    res = await fetch(url, {
-      method, headers, body, signal: ctl.signal,
-      // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
-      tls: await vsockProxyTLSOpts(),
-      // A streamed request body needs half-duplex.
-      ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
-    } as any);
-  } catch (e: any) {
-    clearTimeout(timer);
-    throw new GatewayError(503, 'unavailable', `volume gateway unreachable: ${e?.name === 'AbortError' ? 'timed out' : e?.message ?? e}`);
+  // A gateway whose agent is restarting refuses the connection for a second
+  // or two. Nothing reached it, so the call is sent again (for up to
+  // CONNECT_RETRY_MS) unless its body is a stream that cannot be replayed.
+  const replayable = !(body instanceof ReadableStream);
+  const started = Date.now();
+  for (;;) {
+    try {
+      res = await fetch(url, {
+        method, headers, body, signal: ctl.signal,
+        // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
+        tls: await vsockProxyTLSOpts(),
+        // A streamed request body needs half-duplex.
+        ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
+      } as any);
+      break;
+    } catch (e: any) {
+      if (replayable && e?.name !== 'AbortError' && isConnectRefused(e) && Date.now() - started < CONNECT_RETRY_MS) {
+        await Bun.sleep(250);
+        continue;
+      }
+      clearTimeout(timer);
+      throw new GatewayError(503, 'unavailable', `volume gateway unreachable: ${e?.name === 'AbortError' ? 'timed out' : e?.message ?? e}`);
+    }
   }
   if (!opts.raw) clearTimeout(timer);
   if (!res.ok) {

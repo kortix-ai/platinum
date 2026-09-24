@@ -175,6 +175,33 @@ export function shouldProbeHost(args: {
   return nowMs - lastHeartbeatMs < PROBE_GIVE_UP_AFTER_MS;
 }
 
+// A failed probe is re-tried a few times at a short interval. The exclusion
+// it writes is immediate, and a host roll is down for seconds, not a probe
+// cycle: without this a roll that met one probe kept the host out of
+// scheduling for the rest of that ~33 s cycle. Only proxy_reachable moves
+// here; the alerting count above still advances once per full cycle.
+const REPROBE_EVERY_MS = 5_000;
+const REPROBE_TRIES = 5;
+const reprobing = new Set<string>();
+function reprobeSoon(h: { id: string; public_ip: string; internal_ip: string | null }): void {
+  if (reprobing.has(h.id)) return;
+  reprobing.add(h.id);
+  (async () => {
+    try {
+      for (let i = 0; i < REPROBE_TRIES; i++) {
+        await Bun.sleep(REPROBE_EVERY_MS);
+        if (!(await probeHostProxy(h.public_ip, 4000, h.internal_ip))) continue;
+        await db.execute(sql`UPDATE ${hosts} SET proxy_reachable = true, proxy_checked_at = now() WHERE id = ${h.id}`);
+        return;
+      }
+    } catch (e: any) {
+      console.warn(`[host-health] re-probe ${h.id}: ${e?.message ?? e}`);
+    } finally {
+      reprobing.delete(h.id);
+    }
+  })();
+}
+
 export function startHostReachabilityProbe(): void {
   if (started) return;
   started = true;
@@ -378,6 +405,7 @@ async function probeAllHosts(): Promise<void> {
     await db.execute(sql`
       UPDATE ${hosts} SET proxy_reachable = ${reachable}, proxy_checked_at = now() WHERE id = ${h.id}
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
+    if (!reachable) reprobeSoon(h);
     // Loud on a CONFIRMED outage, and on its recovery — not on a single missed
     // probe, which is all a planned host roll ever produces. See
     // UNREACHABLE_PROBES_TO_ALERT above for the measurements behind N=2.
