@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -66,7 +68,7 @@ type S3Store struct {
 	mc     *minio.Client
 	bucket string
 	root   string
-	sem    chan struct{}
+	sem    *fairSem
 
 	knownMu sync.Mutex
 	known   map[knownKey]time.Time
@@ -128,7 +130,7 @@ func NewS3Store(cfg S3Config) *S3Store {
 		mc:     cfg.Client,
 		bucket: cfg.Bucket,
 		root:   cfg.Root,
-		sem:    make(chan struct{}, cfg.Parallelism),
+		sem:    newFairSem(cfg.Parallelism),
 		known:  map[knownKey]time.Time{},
 		meta:   newLRU(cfg.CacheBytes),
 	}
@@ -145,15 +147,16 @@ func (s *S3Store) key(rel string) string {
 	return s.root + "/" + rel
 }
 
-func (s *S3Store) acquire(ctx context.Context) error {
-	select {
-	case s.sem <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-func (s *S3Store) release() { <-s.sem }
+func (s *S3Store) acquire(ctx context.Context) error { return s.sem.acquire(ctx) }
+func (s *S3Store) release()                          { s.sem.release() }
+
+// SetShare caps the requests this store keeps in flight at n (at most its
+// Parallelism). The host lowers it while deadline-bound snapshot and archive
+// uploads share the bucket's request budget, and restores it after.
+func (s *S3Store) SetShare(n int) { s.sem.setLimit(n) }
+
+// Parallelism is the store's full request budget.
+func (s *S3Store) Parallelism() int { return s.sem.size }
 
 func isNoSuchKey(err error) bool {
 	if err == nil {
@@ -600,11 +603,109 @@ func (s *S3Store) Has(ctx context.Context, org, shaHex string) (bool, error) {
 	if s.isKnown(org, sha) {
 		return true, nil
 	}
-	_, ok, err := s.stat(ctx, s.key(ObjectKey(org, KindBlocks, shaHex)))
-	if ok {
+	oi, ok, err := s.stat(ctx, s.key(ObjectKey(org, KindBlocks, shaHex)))
+	// A HEAD only reads. The known set means "referenced recently enough
+	// that the sweep cannot take it", which an old object is not: marking
+	// it would make a later Claim skip the refresh that protects it.
+	if ok && time.Since(oi.LastModified) <= dedupRefreshAge {
 		s.markKnown(org, sha)
 	}
 	return ok, err
+}
+
+// BlockLen reports the raw length of the org's block sha (ok=false when the
+// org namespace lacks it), in one request: a ranged GET of the object's first
+// bytes, whose Content-Range carries the stored size and whose envelope
+// header carries the raw size of a compressed block. The upload plan uses it
+// so a dedup hit is a block of the length the plan says, not merely one that
+// hashes to the name the client gave.
+func (s *S3Store) BlockLen(ctx context.Context, org, shaHex string) (int64, bool, error) {
+	sha, err := ParseSHA(shaHex)
+	if err != nil {
+		return 0, false, err
+	}
+	key := s.key(ObjectKey(org, KindBlocks, shaHex))
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		head, total, mod, ok, err := s.headBytes(ctx, key, 32)
+		if err == nil {
+			if !ok {
+				return 0, false, nil
+			}
+			if time.Since(mod) <= dedupRefreshAge {
+				s.markKnown(org, sha)
+			}
+			n, err := rawLen(head, total)
+			if err != nil {
+				// An envelope without a size: read it whole.
+				raw, gerr := s.getObject(ctx, KindBlocks, org, sha)
+				if gerr != nil {
+					return 0, false, gerr
+				}
+				return int64(len(raw)), true, nil
+			}
+			return n, true, nil
+		}
+		if ctx.Err() != nil {
+			return 0, false, err
+		}
+		lastErr = err
+		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+	}
+	return 0, false, lastErr
+}
+
+// rawLen is the raw size of a stored object from its first bytes and its
+// stored size.
+func rawLen(head []byte, total int64) (int64, error) {
+	if len(head) < 4 || !bytes.Equal(head[:4], envelope[:]) {
+		return total, nil
+	}
+	var h zstd.Header
+	if err := h.Decode(head[4:]); err != nil || !h.HasFCS {
+		return 0, fmt.Errorf("volimg: envelope without a content size")
+	}
+	return int64(h.FrameContentSize), nil
+}
+
+// headBytes GETs the first n bytes of key and the object's total size.
+func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, int64, time.Time, bool, error) {
+	if err := s.acquire(ctx); err != nil {
+		return nil, 0, time.Time{}, false, err
+	}
+	defer s.release()
+	cctx, cancel := context.WithTimeout(ctx, statTimeout)
+	defer cancel()
+	opts := minio.GetObjectOptions{}
+	if err := opts.SetRange(0, n-1); err != nil {
+		return nil, 0, time.Time{}, false, err
+	}
+	body, oi, hdr, err := minio.Core{Client: s.mc}.GetObject(cctx, s.bucket, key, opts)
+	if err != nil {
+		if isNoSuchKey(err) {
+			return nil, 0, time.Time{}, false, nil
+		}
+		if minio.ToErrorResponse(err).Code == "InvalidRange" {
+			return nil, 0, time.Time{}, true, nil // an empty object
+		}
+		return nil, 0, time.Time{}, false, err
+	}
+	defer body.Close()
+	b, err := io.ReadAll(io.LimitReader(body, n))
+	if err != nil {
+		return nil, 0, time.Time{}, false, err
+	}
+	total := int64(len(b))
+	if cr := hdr.Get("Content-Range"); cr != "" {
+		if i := strings.LastIndexByte(cr, '/'); i >= 0 {
+			if v, perr := strconv.ParseInt(cr[i+1:], 10, 64); perr == nil {
+				total = v
+			}
+		}
+	} else if oi.Size > total {
+		total = oi.Size
+	}
+	return b, total, oi.LastModified, true, nil
 }
 
 func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {

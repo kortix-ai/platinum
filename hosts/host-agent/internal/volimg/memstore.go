@@ -95,3 +95,9 @@ func (m *MemStore) PutFile(_ context.Context, key string, body []byte) error {
 	m.set("file:"+key, body)
 	return nil
 }
+
+// BlockLen reports the raw length of the org's block sha (ok=false: absent).
+func (m *MemStore) BlockLen(_ context.Context, org, sha string) (int64, bool, error) {
+	b, ok := m.get(ObjectKey(org, KindBlocks, sha))
+	return int64(len(b)), ok, nil
+}

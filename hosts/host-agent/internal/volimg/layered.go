@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // Layered is a writable scratch image over an immutable ImageMap. Writes copy
@@ -55,7 +56,16 @@ func (l *Layered) Store() BlockStore { return l.st }
 
 func (l *Layered) fetch(sha SHA) ([]byte, error) {
 	l.Fetched.Add(1)
-	return l.st.Get(l.ctx, l.org, sha.String())
+	raw, err := l.st.Get(l.ctx, l.org, sha.String())
+	if err != nil {
+		return nil, err
+	}
+	// The sha names the bytes, not their length: an upload tail stored
+	// under the same namespace is short, and an image block never is.
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("volimg: block %s is %d bytes, not an image block: %w", sha, len(raw), syscall.EIO)
+	}
+	return raw, nil
 }
 
 // blockSource returns the current content source of block i without copying:

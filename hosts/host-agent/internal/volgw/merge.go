@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/minio/minio-go/v7"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -25,7 +28,10 @@ type MergeJob struct {
 	// commit of that mount is already re-rooted and has no SubPath.
 	Base    volimg.CommitRef `json:"base"`
 	SubPath string           `json:"subPath"`
-	Author  json.RawMessage  `json:"author,omitempty"`
+	// BaseSide, when the CP sends it, says whether Base is a side commit of
+	// the same sub_path mount (already re-rooted) or a full-volume commit.
+	BaseSide *bool           `json:"baseSide,omitempty"`
+	Author   json.RawMessage `json:"author,omitempty"`
 }
 
 // MergeReq is the volume.gateway.merge payload.
@@ -103,17 +109,17 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	s.steps.mark("load")
 	for i, job := range r.Jobs {
 		if ins[i].err != nil {
-			return nil, fmt.Errorf("volgw: merge job %s: %w", job.JobID, ins[i].err)
+			return nil, jobFailed(job.JobID, ins[i].err)
 		}
-		res, err := g.mergeJob(ctx, s, view, job, subs[i], ins[i])
+		res, err := g.mergeJobSafe(ctx, s, view, job, subs[i], ins[i])
 		if err != nil {
-			return nil, fmt.Errorf("volgw: merge job %s: %w", job.JobID, err)
+			return nil, jobFailed(job.JobID, err)
 		}
 		out.Jobs = append(out.Jobs, *res)
 	}
 	co, err := s.finish(volimg.CommitDir(r.OrgID, r.VolumeID, r.NewCommitID), true)
 	if err != nil {
-		return nil, err
+		return nil, batchFailed(err)
 	}
 	out.ImageSha, out.IndexSha, out.SizeBytes = co.Commit.ImageSha, co.Commit.IndexSha, co.Commit.SizeBytes
 	out.LogicalBytes, out.FileCount = co.LogicalBytes, co.FileCount
@@ -122,10 +128,58 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	out.Stats["duration_ms"] = time.Since(start).Milliseconds()
 	if g.cfg.CP != nil {
 		if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {
-			return nil, fmt.Errorf("volgw: merge complete: %w", err)
+			return nil, batchFailed(fmt.Errorf("volgw: merge complete: %w", err))
 		}
 	}
 	return out, nil
+}
+
+// jobFailed blames one job of a batch, so the CP retries (and, if it keeps
+// failing, parks) that job alone instead of the whole batch. An error that
+// says nothing about the job's own bytes (the store or the network) blames
+// no one and is marked retryable.
+func jobFailed(jobID string, err error) error {
+	if transientErr(err) {
+		return batchFailed(fmt.Errorf("volgw: merge job %s: %w", jobID, err))
+	}
+	extra := map[string]any{"failedJobId": jobID, "retryable": false}
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, volimg.ErrScratchFull) {
+		extra["reason"] = "no_space"
+	}
+	return apiErr(500, "merge_job_failed", fmt.Sprintf("merge job %s: %v", jobID, err), extra)
+}
+
+// batchFailed is a failure of the batch as a whole.
+func batchFailed(err error) error {
+	var ae *Error
+	if errors.As(err, &ae) {
+		return err
+	}
+	if transientErr(err) {
+		return apiErr(503, "unavailable", err.Error(), map[string]any{"retryable": true})
+	}
+	return err
+}
+
+// transientErr reports an infrastructure failure: a cancelled or timed-out
+// call, the network, or the object store refusing or failing a request.
+func transientErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	var me minio.ErrorResponse
+	if errors.As(err, &me) {
+		switch me.Code {
+		case "SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable", "RequestTimeTooSkewed":
+			return true
+		}
+		return me.StatusCode >= 500 || me.StatusCode == 429
+	}
+	return false
 }
 
 // jobInput is what one merge job needs before it touches the head.
@@ -229,6 +283,17 @@ func (g *Gateway) prefetchSideBlocks(ctx context.Context, org string, in jobInpu
 	wg.Wait()
 }
 
+// mergeJobSafe is mergeJob with a bug it trips (the side image is guest
+// written) turned into that job's failure, never the host-agent's crash.
+func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (res *JobResult, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			res, err = nil, fmt.Errorf("volgw: panic: %v", p)
+		}
+	}()
+	return g.mergeJob(ctx, s, view, job, sub, in)
+}
+
 func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (*JobResult, error) {
 	st := g.cfg.Store
 	b, m, sideMap := in.b, in.m, in.sideMap
@@ -263,22 +328,99 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount}, nil
 }
 
-// jobBaseIndex is B of contract 8.1. For a sub_path job B must be re-rooted.
-// A base named with its SubPath loads the derived index. A base without one
-// is either the full-volume commit the mount started from (whose derived
-// image exists, since the mount served it) or a previous side commit of the
-// same mount (already re-rooted, with no derived image of its own).
+// jobBaseIndex is B of contract 8.1. For a sub_path job B must be re-rooted
+// at the job's subPath:
+//   - a base named with its SubPath is the derived image the mount opened;
+//   - a base the CP marks as a side commit of the mount is re-rooted already;
+//   - a full-volume base loads its derived index, and when that derived
+//     image is gone (evicted, or never cached) B is re-derived from the full
+//     index. Using the full index as B would make every path of the side
+//     commit a write and every delete a no-op: the mount's deletes would be
+//     lost and its unchanged files would overwrite other writers' edits.
+//
+// Without the CP's word (an older CP), a base with no derived image is told
+// apart by its content: a full-volume commit holds subPath (the CP creates
+// the chain before the mount's first derivation), and a side commit of the
+// mount shares most of its entries (same path, vid and inode) with the side
+// commit being merged, where a full-volume index matches one only by chance.
 func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, sub string) (*volimg.Index, error) {
 	st := g.cfg.Store
-	if sub != "" && job.Base.SubPath == "" {
-		dir := volimg.SubDir(s.org, s.vol, job.Base.CommitID, sub)
-		if x, err := volimg.LoadIndexAt(ctx, st, s.org, dir, ""); err == nil {
-			return x, nil
-		} else if !errors.Is(err, volimg.ErrNotFound) {
+	if sub == "" || job.Base.SubPath != "" || (job.BaseSide != nil && *job.BaseSide) {
+		return volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
+	}
+	dir := volimg.SubDir(s.org, s.vol, job.Base.CommitID, sub)
+	if x, err := volimg.LoadIndexAt(ctx, st, s.org, dir, ""); err == nil {
+		return x, nil
+	} else if !errors.Is(err, volimg.ErrNotFound) {
+		return nil, err
+	}
+	plain, err := volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
+	if err != nil {
+		return nil, err
+	}
+	if job.BaseSide == nil {
+		side, err := g.looksLikeSideBase(ctx, s, job, sub, plain)
+		if err != nil {
 			return nil, err
 		}
+		if side {
+			return plain, nil
+		}
 	}
-	return volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
+	return rerootIndex(ctx, st, s.org, plain, sub)
+}
+
+// looksLikeSideBase decides, from content, whether a base with no derived
+// image is a re-rooted side commit of the job's own mount.
+func (g *Gateway) looksLikeSideBase(ctx context.Context, s *session, job MergeJob, sub string, plain *volimg.Index) (bool, error) {
+	e, ok, err := plain.Lookup(ctx, sub)
+	if err != nil {
+		return false, err
+	}
+	if !ok || e.Type != volimg.TypeDir {
+		return true, nil // a full-volume base always holds the subdir
+	}
+	m, err := volimg.LoadIndex(ctx, g.cfg.Store, s.org, s.vol, job.Side)
+	if err != nil {
+		return false, err
+	}
+	const sample = 4096
+	checked, matched := 0, 0
+	it := m.Seek(ctx, "")
+	for x := it.Next(); x != nil && checked < sample; x = it.Next() {
+		if x.Path == "" {
+			continue
+		}
+		checked++
+		b, ok, err := plain.Lookup(ctx, x.Path)
+		if err != nil {
+			return false, err
+		}
+		if ok && b.Vid == x.Vid && b.Ino == x.Ino && b.Type == x.Type {
+			matched++
+		}
+	}
+	if err := it.Err(); err != nil {
+		return false, err
+	}
+	return matched > 0 && matched*2 > checked, nil
+}
+
+// rerootIndex builds the index of the subtree at sub of x, re-rooted (the
+// same entries a derived image's index holds, vids kept), and stores its
+// pages so the merge can read it like any other index.
+func rerootIndex(ctx context.Context, st volimg.BlockStore, org string, x *volimg.Index, sub string) (*volimg.Index, error) {
+	var ops []volimg.EntryOp
+	err := x.Walk(ctx, sub, func(e *volimg.Entry) bool {
+		cp := *e
+		cp.Path = trimSub(e.Path, sub)
+		ops = append(ops, volimg.EntryOp{Entry: &cp})
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return volimg.WriteIndex(ctx, st, org, nil, ops)
 }
 
 func nonNil(r []volimg.Report) []volimg.Report {

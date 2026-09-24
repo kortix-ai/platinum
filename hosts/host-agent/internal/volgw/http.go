@@ -200,7 +200,7 @@ func parseMode(v string) (uint32, error) {
 		base = 8
 	}
 	m, err := strconv.ParseUint(v, base, 32)
-	return uint32(m) & 0o7777, err
+	return uploadMode(uint32(m)), err
 }
 
 // refFromQuery reads a CommitRef: the id from idKey, the shas and size from
@@ -326,7 +326,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case r.Method == http.MethodPost && rest == "uploads":
 		var req PlanReq
-		if err = decodeBody(r, &req); err != nil {
+		if err = decodeBodyMax(r, &req, maxPlanBody); err != nil {
 			break
 		}
 		if req.Org, req.Volume, err = g.authorize(r, req.Org, req.Volume, "write"); err != nil {
@@ -370,9 +370,17 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	writeErr(w, err)
 }
 
-func decodeBody(r *http.Request, v any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, 256<<20))
+func decodeBody(r *http.Request, v any) error { return decodeBodyMax(r, v, 256<<20) }
+
+// decodeBodyMax decodes a JSON body of at most max bytes; a longer one is
+// refused rather than cut short.
+func decodeBodyMax(r *http.Request, v any, max int64) error {
+	lr := &io.LimitedReader{R: r.Body, N: max + 1}
+	dec := json.NewDecoder(lr)
 	if err := dec.Decode(v); err != nil {
+		if lr.N <= 0 {
+			return apiErr(413, "payload_too_large", fmt.Sprintf("the request body is over %d bytes", max), nil)
+		}
 		return badRequest("bad JSON body: " + err.Error())
 	}
 	return nil

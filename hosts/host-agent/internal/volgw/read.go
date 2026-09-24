@@ -2,6 +2,7 @@ package volgw
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strings"
 
@@ -210,6 +211,11 @@ func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e 
 			continue
 		}
 		imo := int64(found.ImageOff) + pos - int64(found.FileOff)
+		if found.ImageOff >= uint64(img.Desc.SizeBytes) || imo < 0 || imo >= img.Desc.SizeBytes {
+			// The index describes a guest-written image: never trust an
+			// extent to lie inside it.
+			return fmt.Errorf("volgw: extent of %s outside the image", e.Path)
+		}
 		take := min(end, int64(found.FileOff+found.Len)) - pos
 		take = min(take, volimg.BlockSize-imo%volimg.BlockSize)
 		pieces = append(pieces, piece{img: imo, n: take, blk: imo / volimg.BlockSize, boff: imo % volimg.BlockSize})
@@ -233,6 +239,10 @@ func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e 
 		}
 		go func() {
 			b, err := g.cfg.Store.Get(ctx, org, sha.String())
+			if err == nil && len(b) != volimg.BlockSize {
+				// A sha names bytes, not a length: never slice past them.
+				err = fmt.Errorf("volgw: block %s is %d bytes, not an image block", sha, len(b))
+			}
 			ch <- fetched{b, err}
 		}()
 		return ch
