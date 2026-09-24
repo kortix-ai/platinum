@@ -124,6 +124,10 @@ if [ "$(awk '$2 == "/tmp" {t = $3} END {print t}' "$pt_mounts")" = tmpfs ]; then
     setsid sh -c "$sweep"'
       exec 9>/run/pt-tmp-sweep.lock && flock -n 9 || exit 0
       while sleep 3600; do pt_tmp_sweep /tmp; done' </dev/null >/dev/null 2>&1 &
+    # Let setsid land before this exec returns and its group is killed (the
+    # race startGuestNetKeepalive documents: an un-slept launch dies ~half
+    # the time).
+    sleep 0.2
     echo "sweeper: swept now, and hourly until the next cold boot"
   else
     echo "sweeper: needs GNU find, flock and setsid; not started"

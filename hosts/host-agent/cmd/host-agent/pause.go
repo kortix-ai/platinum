@@ -2313,6 +2313,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// readiness. Launch it and let the resume return (same shape as the sweep at
 	// the bottom of snapshot.go, which has always started it in a goroutine).
 	go startGuestNetKeepalive(sandboxID)
+	// A guest booted before the disk-backed /tmp moves onto it (guest_tmp.go).
+	go migrateGuestTmp(sandboxID)
 	// Re-attach the virtio-fs share we dropped from the restore config. Async +
 	// best-effort (attachShareHotplug self-waits for guest readiness); the
 	// sandbox is already fully usable — a hot-plug against a broken backend

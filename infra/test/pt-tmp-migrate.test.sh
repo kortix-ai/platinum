@@ -54,4 +54,11 @@ before=$(cksum < "$WORK/pt-init")
 migrate >/dev/null
 [ "$(cksum < "$WORK/pt-init")" = "$before" ] && pass "an ambiguous pt-init is left alone" || bad "an ambiguous pt-init was changed"
 
+# The host agent runs this script after every restore and resume, from a copy
+# go:embed can reach (it cannot leave the host-agent module).
+if cmp -s scripts/pt-tmp-migrate.sh ../hosts/host-agent/cmd/host-agent/pt-tmp-migrate.sh; then pass "the host agent embeds this script byte for byte"
+else bad "hosts/host-agent/cmd/host-agent/pt-tmp-migrate.sh differs from infra/scripts/pt-tmp-migrate.sh"; fi
+if grep -q 'sleep 0.2' scripts/pt-tmp-migrate.sh; then pass "the sweeper launch lingers so setsid lands before exec kills the group"
+else bad "the sweeper launch returns before setsid can land"; fi
+
 exit $fail
