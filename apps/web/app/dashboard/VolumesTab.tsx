@@ -134,7 +134,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search volumes…' }),
       ),
       limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums px-1', title: 'volumes this organization can keep' },
-        `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes}`),
+        `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes} volumes`),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
       h('button', {
         className: 'btn-primary', onClick: create, disabled: atCap,
@@ -151,17 +151,19 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
             h(SortTh, { sort, onSort, k: 'name', label: 'volume' }),
             h(SortTh, { sort, onSort, k: 'logical_bytes', label: 'used' }),
             h(SortTh, { sort, onSort, k: 'live_mounts', label: 'mounts', align: 'right' }),
-            h(SortTh, { sort, onSort, k: 'last_commit_at', label: 'last commit' }),
-            h(SortTh, { sort, onSort, k: 'created_at', label: 'created' }),
+            h(SortTh, { sort, onSort, k: 'last_commit_at', label: 'last commit', className: 'hidden sm:table-cell' }),
+            h(SortTh, { sort, onSort, k: 'created_at', label: 'created', className: 'hidden md:table-cell' }),
             h('th', { className: 'text-right' }, ''),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           vols === null
-            ? SkelRows([{ w: 160 }, { w: 120 }, { type: 'badge', w: 40, cls: 'text-right' }, { w: 70 }, { w: 70 }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('vol', 3))
+            ? SkelRows([{ w: 160 }, { w: 120 }, { type: 'badge', w: 40, cls: 'text-right' }, { w: 70, cls: 'hidden sm:table-cell' }, { w: 70, cls: 'hidden md:table-cell' }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('vol', 3))
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 6, className: 'py-10 text-center' },
-                  vols.length === 0
+                  err
+                    ? h('span', { className: 'text-zinc-500 text-[13px]' }, 'Volumes could not be loaded. Refresh to try again.')
+                    : vols.length === 0
                     ? h(EmptyState, {
                         art: h(VolumeArt), delay: -1.1,
                         title: 'No volumes yet.',
@@ -174,18 +176,18 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                   return h('tr', { key: v.id, onClick: () => setOpen(v.id), className: 'cursor-pointer hover:bg-zinc-900/40' },
                     h('td', { className: 'text-[13px] max-w-[280px]' },
                       h('div', { className: 'truncate text-zinc-100', title: v.name }, v.name),
-                      h('div', { className: 'truncate text-zinc-600 font-mono text-[11px]', title: v.id }, v.id)),
+                      h('div', { className: 'hidden sm:block truncate text-zinc-600 font-mono text-[11px]', title: v.id }, v.id)),
                     h('td', { className: 'whitespace-nowrap' },
                       h('div', { className: 'flex items-center gap-2.5' },
                         h('span', { className: 'tabular-nums text-zinc-300 text-[13px] min-w-[64px]' }, fmtVolBytes(v.logical_bytes ?? 0)),
-                        v.size_limit_bytes ? h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes }) : null)),
+                        v.size_limit_bytes ? h('span', { className: 'hidden sm:inline-flex' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes })) : null)),
                     h('td', { className: 'text-right whitespace-nowrap' },
                       mounts > 0
                         ? h('span', { className: 'badge b-run', title: 'sandboxes that have it mounted now' }, plural(mounts, 'mount'))
                         : h('span', { className: 'text-zinc-600 text-[13px]' }, '0')),
-                    h('td', { className: 'text-zinc-400 text-[13px] whitespace-nowrap', title: absTime(v.last_commit_at) },
+                    h('td', { className: 'hidden sm:table-cell text-zinc-400 text-[13px] whitespace-nowrap', title: absTime(v.last_commit_at) },
                       v.last_commit_at ? fmtDate(v.last_commit_at) : h('span', { className: 'text-zinc-600' }, 'never')),
-                    h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap', title: absTime(v.created_at) }, fmtDate(v.created_at)),
+                    h('td', { className: 'hidden md:table-cell text-zinc-500 text-[13px] whitespace-nowrap', title: absTime(v.created_at) }, fmtDate(v.created_at)),
                     h('td', { className: 'text-right whitespace-nowrap', onClick: (e: any) => e.stopPropagation() },
                       h(IconBtn, { icon: 'trash', label: mounts > 0 ? 'unmount it from every sandbox first' : 'delete', danger: true, disabled: mounts > 0, onClick: () => del(v) })),
                   );
@@ -195,19 +197,20 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     ),
     vols && vols.length > 0 && h(TablePager, { ...pg, noun: 'volume', nounPlural: 'volumes' }),
 
-    open ? h(VolumeDetail, { api, ui, volume: open, onClose: () => setOpen(null), onChanged: load }) : null,
+    open ? h(VolumeDetail, { key: open, api, ui, volume: open, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
   );
 }
 
 // ── detail drawer ────────────────────────────────────────────────────────────
 
-function VolumeDetail({ api, ui, volume, onClose, onChanged }: any) {
+function VolumeDetail({ api, ui, volume, onClose, onChanged, onOpen }: any) {
   const { Drawer, fmtDate } = ui;
   const mobile = useIsMobile();
   const [v, setV] = useState<any | null>(null);
   const [err, setErr] = useState('');
   const [tabState, setTab] = useState<string | null>(null);
-  const tab = tabState ?? (mobile ? 'overview' : 'files');
+  // Files first everywhere: the browser is what a volume is opened for.
+  const tab = tabState ?? 'files';
   const [at, setAt] = useState<string | null>(null);     // a commit the file browser is pinned to; null = head
   const [nonce, setNonce] = useState(0);                   // bumps after every commit this drawer makes
 
@@ -216,7 +219,14 @@ function VolumeDetail({ api, ui, volume, onClose, onChanged }: any) {
     catch (e: any) { setErr(volErrorText(e)); }
   }, [api, volume]);
   useEffect(() => { load(); }, [load, nonce]);
-  const committed = useCallback(() => { setNonce(n => n + 1); onChanged?.(); }, [onChanged]);
+  // A mounted sandbox commits on its own; follow the head while the page is
+  // visible so the files and history show its writes without a manual refresh.
+  useEffect(() => {
+    const t = setInterval(() => { if (document.visibilityState === 'visible') load(); }, 5000);
+    return () => clearInterval(t);
+  }, [load]);
+  const head = v?.head_commit_id ?? null;
+  const committed = useCallback(() => { setAt(null); setNonce(n => n + 1); onChanged?.(); }, [onChanged]);
   const vid = v?.id || volume;
 
   const kv = (label: string, val: any, title?: string) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
@@ -255,8 +265,8 @@ function VolumeDetail({ api, ui, volume, onClose, onChanged }: any) {
     tab === 'overview'
       ? details
       : tab === 'files'
-        ? h(FileBrowser, { key: 'files-' + vid + (at || ''), api, ui, vol: vid, at, onLatest: () => setAt(null), onCommitted: committed })
-        : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head: v?.head_commit_id, nonce, onCommitted: committed,
+        ? h(FileBrowser, { key: 'files-' + vid + (at || ''), api, ui, vol: vid, at, head, onLatest: () => setAt(null), onCommitted: committed })
+        : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onForked: onOpen,
             onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } }),
   );
 
@@ -317,7 +327,7 @@ function MountsSection({ api, ui, vol, nonce, onChanged }: any) {
                 h('button', { className: 'btn-ghost danger text-[11px] ml-auto shrink-0', onClick: () => unmount(m), disabled: m.state === 'detaching' }, 'Unmount')),
               h('div', { className: 'flex items-center gap-2 mt-0.5 text-[11px] text-zinc-500 min-w-0' },
                 h('span', { className: 'font-mono truncate', title: m.sandbox_id }, m.sandbox_id),
-                m.subdir && m.subdir !== '/' && h('span', { className: 'font-mono truncate', title: 'the part of the volume this mount sees' }, m.subdir),
+                m.subdir && m.subdir !== '/' && h('span', { className: 'truncate', title: 'the part of the volume this mount sees' }, 'sees ', h('span', { className: 'font-mono text-zinc-400' }, m.subdir)),
                 m.unflushed
                   ? h('span', { className: 'text-amber-300 shrink-0', title: 'writes the sandbox committed that have not reached storage yet' }, 'unflushed')
                   : m.dirty_bytes > 0
@@ -342,7 +352,7 @@ const phaseLine = (p: UploadPhase) =>
   : p.phase === 'uploading' ? (p.total === 0 ? 'Every block is already stored' : `Sending ${p.done.toLocaleString()} of ${plural(p.total, 'block')} · ${fmtVolBytes(p.bytes ?? 0)}`)
   : 'Committing';
 
-function FileBrowser({ api, ui, vol, at, onLatest, onCommitted }: any) {
+function FileBrowser({ api, ui, vol, at, head, onLatest, onCommitted }: any) {
   const { SkelRows, IconBtn, Ico, confirm, toast, fmtDate } = ui;
   const [cwd, setCwd] = useState('/');
   const [rows, setRows] = useState<any[] | null>(null);
@@ -373,12 +383,23 @@ function FileBrowser({ api, ui, vol, at, onLatest, onCommitted }: any) {
     }
   }, [fetchPage, cwd]);
   useEffect(() => { setRows(null); load(); }, [load]);
+  // The head moved (a sandbox commit, another tab): re-read in place, no skeleton.
+  const seenHead = useRef(head);
+  useEffect(() => {
+    if (at || !head || head === seenHead.current) return;
+    const first = seenHead.current === null;   // the volume's first read, not a move
+    seenHead.current = head;
+    if (first) return;
+    if (!prog) load();
+  }, [head, at, prog, load]);
   const more = async () => {
     try { const r = await fetchPage(cwd, cursor); setRows(rs => [...(rs || []), ...(r?.entries || [])]); setCursor(r?.next_cursor || null); }
     catch (e: any) { toast.error(volErrorText(e)); }
   };
 
-  const sorted = useMemo(() => (rows || []).slice().sort((a, b) =>
+  // The volume is an ext4 image, so its root carries lost+found. It is not a
+  // user file; listing it only invites a delete the filesystem needs.
+  const sorted = useMemo(() => (rows || []).filter(e => !(e.path === '/lost+found' && e.type === 'dir')).sort((a, b) =>
     (Number(b.type === 'dir') - Number(a.type === 'dir')) || volBase(a.path).localeCompare(volBase(b.path), undefined, { numeric: true })), [rows]);
 
   const afterCommit = (verb: string, r: any) => { toast.success(commitResultLine(verb, r)); load(); onCommitted?.(); };
@@ -457,6 +478,11 @@ function FileBrowser({ api, ui, vol, at, onLatest, onCommitted }: any) {
       subtitle: entry.path,
       input: {
         label: 'New path', defaultValue: entry.path,
+        selection: (() => {
+          const start = entry.path.length - volBase(entry.path).length;
+          const dot = entry.type === 'dir' ? -1 : entry.path.lastIndexOf('.');
+          return [start, dot > start ? dot : entry.path.length];
+        })(),
         validate: (s: string) => !s.trim().startsWith('/') ? 'Use an absolute path, like /docs/a.txt.' : normalizeVolPath(s) === '/' ? 'Pick a path below /.' : null,
       },
       confirmLabel: 'Move',
@@ -495,7 +521,7 @@ function FileBrowser({ api, ui, vol, at, onLatest, onCommitted }: any) {
       h('span', { className: 'text-zinc-400' }, 'Viewing commit ', h('span', { className: 'font-mono text-zinc-200' }, shortCommit(at)), '. Files are read-only here.'),
       h('button', { className: 'btn-ghost text-[12px] ml-auto', onClick: onLatest }, 'Back to latest')),
     h('div', { className: 'flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-zinc-900' },
-      h('nav', { className: 'flex items-center gap-0.5 text-[12px] font-mono flex-wrap min-w-0 flex-1', 'aria-label': 'folder path' },
+      h('nav', { className: 'flex items-center gap-0.5 text-[12px] font-mono flex-wrap min-w-0 flex-1 ' + (readOnly ? '' : 'basis-full sm:basis-0'), 'aria-label': 'folder path' },
         crumbs.map((c, i) => {
           const last = i === crumbs.length - 1;
           return h(React.Fragment, { key: c.path },
@@ -505,11 +531,12 @@ function FileBrowser({ api, ui, vol, at, onLatest, onCommitted }: any) {
               className: 'px-1 py-0.5 ' + (last ? 'text-zinc-100 cursor-default' : 'text-zinc-500 hover:text-zinc-200'),
             }, c.label));
         })),
-      !readOnly && h('div', { className: 'flex items-center gap-1 shrink-0' },
-        h('button', { className: 'btn-ghost text-[12px]', onClick: newFolder, disabled: busy }, 'New folder'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => dirInput.current?.click(), disabled: busy }, 'Upload folder'),
-        h('button', { className: 'btn-secondary text-[12px]', onClick: () => fileInput.current?.click(), disabled: busy }, 'Upload files')),
-      h(IconBtn, { icon: 'refresh', label: 'refresh', onClick: load, disabled: busy }),
+      h('div', { className: 'flex items-center gap-1 shrink-0 ml-auto' },
+        !readOnly && h(React.Fragment, null,
+          h('button', { className: 'btn-ghost text-[12px]', onClick: newFolder, disabled: busy }, 'New folder'),
+          h('button', { className: 'btn-ghost text-[12px]', onClick: () => dirInput.current?.click(), disabled: busy }, 'Upload folder'),
+          h('button', { className: 'btn-secondary text-[12px]', onClick: () => fileInput.current?.click(), disabled: busy }, 'Upload files')),
+        h(IconBtn, { icon: 'refresh', label: 'refresh', onClick: load, disabled: busy })),
     ),
     prog && h('div', { className: 'px-4 py-2 border-b border-zinc-900 text-[12px] text-zinc-400', role: 'status', 'aria-live': 'polite' },
       h('div', { className: 'flex items-center justify-between gap-3 mb-1.5' },
@@ -523,24 +550,24 @@ function FileBrowser({ api, ui, vol, at, onLatest, onCommitted }: any) {
     err && h('div', { className: 'mx-4 mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
 
     h('div', { className: 'flex-1 min-h-0 overflow-y-auto' },
-      h('table', { className: 'w-full data-table' },
+      h('table', { className: 'w-full data-table table-fixed' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500 sticky top-0 z-[1]' },
-          h('tr', null, th('name'), th('size', 'text-right'), th('modified', 'hidden sm:table-cell'), th('', 'text-right'))),
+          h('tr', null, th('name'), th('size', 'text-right w-[92px]'), th('modified', 'hidden sm:table-cell w-[124px]'), th('', 'text-right w-[108px]'))),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows === null
             ? SkelRows([{ w: 200 }, { w: 60, num: true }, { w: 80, cls: 'hidden sm:table-cell' }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 4, className: 'py-14 text-center text-[12px] text-zinc-500' },
+              ? (err ? null : h('tr', null, h('td', { colSpan: 4, className: 'py-14 text-center text-[12px] text-zinc-500' },
                   readOnly ? 'This folder was empty at that commit.'
                   : h(React.Fragment, null,
                       h('div', { className: 'text-zinc-300 text-[13px] mb-1' }, cwd === '/' ? 'This volume is empty.' : 'This folder is empty.'),
-                      'Drop files or folders here, or use Upload files.')))
+                      'Drop files or folders here, or use Upload files.'))))
               : sorted.map((e: any) => {
                   const name = volBase(e.path);
                   const isDir = e.type === 'dir';
                   const open = () => isDir ? setCwd(e.path) : e.type === 'file' ? setPreview(e) : null;
                   return h('tr', { key: e.path, className: 'group hover:bg-zinc-900/40' },
-                    h('td', { className: 'text-[13px] max-w-[420px]' },
+                    h('td', { className: 'text-[13px] min-w-0' },
                       h('button', {
                         type: 'button', onClick: open, disabled: e.type !== 'file' && !isDir,
                         className: 'flex items-center gap-2 min-w-0 max-w-full text-left ' + (isDir ? 'text-zinc-100 hover:text-white' : 'text-zinc-300 hover:text-zinc-100'),
@@ -551,10 +578,13 @@ function FileBrowser({ api, ui, vol, at, onLatest, onCommitted }: any) {
                     h('td', { className: 'text-right text-zinc-500 text-[12px] tabular-nums whitespace-nowrap' }, isDir ? '' : fmtVolBytes(e.size)),
                     h('td', { className: 'hidden sm:table-cell text-zinc-500 text-[12px] whitespace-nowrap', title: e.mtime ? absTime(e.mtime) : '' }, e.mtime ? fmtDate(e.mtime) : ''),
                     h('td', { className: 'text-right whitespace-nowrap' },
-                      e.type === 'file' && h('a', {
-                        className: 'icon-btn', href: volFileUrl(vol, e.path, at), download: name,
-                        title: `download (${fmtVolBytes(e.size)})`, 'aria-label': `download ${name}`,
-                      }, Ico.download()),
+                      e.type === 'file'
+                        ? h('a', {
+                            className: 'icon-btn', href: volFileUrl(vol, e.path, at), download: name,
+                            title: `download (${fmtVolBytes(e.size)})`, 'aria-label': `download ${name}`,
+                          }, Ico.download())
+                        // Holds the download's slot so every row's actions line up.
+                        : h('span', { className: 'icon-btn invisible', 'aria-hidden': true }, Ico.download()),
                       !readOnly && h(IconBtn, { icon: 'edit', label: 'rename or move', onClick: () => rename(e), disabled: busy }),
                       !readOnly && h(IconBtn, { icon: 'trash', label: 'delete', danger: true, onClick: () => remove(e), disabled: busy })),
                   );
@@ -562,6 +592,8 @@ function FileBrowser({ api, ui, vol, at, onLatest, onCommitted }: any) {
         ),
       ),
       cursor && h('div', { className: 'p-3 text-center' }, h('button', { className: 'btn-secondary text-[12px]', onClick: more }, 'Load more')),
+      !readOnly && sorted.length > 0 && h('div', { className: 'px-4 py-3 text-[11px] text-zinc-600 [@media(hover:none)]:hidden' },
+        'Drop files or folders anywhere here to upload them into ', h('span', { className: 'font-mono' }, cwd), '.'),
     ),
 
     drag && h('div', { className: 'absolute inset-2 z-10 border border-dashed border-zinc-400 bg-zinc-950/85 flex flex-col items-center justify-center gap-1 pointer-events-none' },
@@ -637,12 +669,16 @@ function CommitNode({ kind, head }: { kind: string; head: boolean }) {
   );
 }
 
-function History({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
+/** A commit by its first tag when it has one, else its short id. */
+const commitName = (c: any) => (c?.tags?.[0] as string | undefined) ?? shortCommit(c?.id);
+
+function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }: any) {
   const { confirm, toast, fmtDate } = ui;
   const [commits, setCommits] = useState<any[] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [err, setErr] = useState('');
   const [open, setOpen] = useState<Record<string, any>>({});   // commit id → its overwritten list (or 'loading')
+  const byId = useMemo(() => new Map((commits || []).map((c: any) => [c.id, c])), [commits]);
 
   const load = useCallback(async () => {
     try {
@@ -650,7 +686,7 @@ function History({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
       setCommits(r?.commits || []); setCursor(r?.next_cursor || null); setErr('');
     } catch (e: any) { setErr(volErrorText(e)); setCommits(c => c ?? []); }
   }, [api, vol]);
-  useEffect(() => { load(); }, [load, nonce]);
+  useEffect(() => { load(); }, [load, nonce, head]);
   const more = async () => {
     try {
       const r = await api.get(volPath(vol, '/commits') + volQuery({ limit: 50, before: cursor }), { quiet: true });
@@ -686,23 +722,25 @@ function History({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
   const restore = async (c: any) => {
     let result: any = null;
     const ok = await confirm({
-      title: `Restore to ${shortCommit(c.id)}?`,
+      title: `Restore to ${commitName(c)}?`,
       subtitle: absTime(c.created_at),
       body: 'The volume goes back to its files as of this commit, as a new commit on top. Nothing is lost: the current files stay in history. Mounted sandboxes see the change when they pull.',
       confirmLabel: 'Restore',
       action: async () => { result = await api.post(volPath(vol, '/restore'), { to: c.id }, { quiet: true }).catch(rethrow); },
     });
-    if (ok) { toast.success(`Restored to ${shortCommit(c.id)}${result?.id ? ' · ' + shortCommit(result.id) : ''}`); onCommitted?.(); }
+    if (ok) { toast.success(`Restored to ${commitName(c)}`); onCommitted?.(); }
   };
   const fork = async (c: any) => {
     const name = await confirm({
-      title: 'Fork into a new volume', subtitle: `from ${shortCommit(c.id)}`,
+      title: 'Fork into a new volume', subtitle: `from ${commitName(c)}`,
       body: 'The new volume starts with these files and its own history. No data is copied, so it is ready at once.',
       input: { label: 'New volume name', placeholder: 'data-copy', validate: (s: string) => (s.trim() ? volumeNameError(s) : 'Enter a name.') },
       confirmLabel: 'Fork',
       action: (n: string) => api.post(volPath(vol, '/fork'), { name: n, at: c.id }, { quiet: true }).catch(rethrow),
     });
-    if (name) { toast.success(`Forked into ${name}`); onCommitted?.(); }
+    if (!name) return;
+    toast.success(`Forked into ${name}`);
+    if (onForked) onForked(name); else onCommitted?.();
   };
 
   if (commits === null) return h('div', { className: 'p-5 space-y-5' },
@@ -719,6 +757,8 @@ function History({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
             const isHead = c.id === head;
             const who = commitAuthor(c.author);
             const s = c.stats || {};
+            // A restore records its target as base_id.
+            const target = c.kind === 'restore' && c.base_id ? byId.get(c.base_id) ?? { id: c.base_id } : null;
             const changed = Number(s.changed_paths ?? 0), deleted = Number(s.deleted_paths ?? 0);
             const replaced = Number(c.overwritten_count ?? 0);
             const sup = open[c.id];
@@ -729,21 +769,24 @@ function History({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
               h('span', { className: 'absolute left-0 top-[3px]' }, h(CommitNode, { kind: c.kind, head: isHead })),
               h('div', { className: 'flex flex-wrap items-center gap-x-2 gap-y-1' },
                 h('span', { className: 'text-[13px] ' + (isHead ? 'text-zinc-100' : 'text-zinc-300') }, commitKindLabel(c.kind)),
-                h('span', { className: 'text-[12px] text-zinc-500' }, 'by'),
-                h('span', { className: 'text-[12px] text-zinc-300', title: who.detail || undefined }, who.label),
-                who.detail && who.kind === 'sandbox' && h('span', { className: 'font-mono text-[11px] text-zinc-500 truncate max-w-[180px]', title: who.detail }, who.detail),
+                target && h('span', { className: 'text-[12px] text-zinc-500' }, 'to ',
+                  h('button', { type: 'button', className: 'font-mono text-zinc-300 hover:text-zinc-100', onClick: () => onBrowse(target.id), title: `browse ${target.id}` }, commitName(target))),
+                who.via && h('span', { className: 'text-[12px] text-zinc-500' }, who.via),
+                who.detail && who.kind === 'sandbox' && h('span', { className: 'font-mono text-[11px] text-zinc-400 truncate max-w-[180px]', title: who.detail }, who.detail),
                 isHead && h('span', { className: 'badge b-run', title: 'the files the volume serves now' }, 'current'),
-                (c.tags || []).map((t: string) => h('span', { key: t, className: 'badge b-arch inline-flex items-center gap-1' },
+                (c.tags || []).map((t: string) => h('span', { key: t, className: 'badge b-arch inline-flex items-center gap-1', style: { textTransform: 'none' }, title: `tag ${t}` },
                   t, h('button', { type: 'button', className: 'text-zinc-500 hover:text-zinc-100 leading-none', onClick: () => untag(t), 'aria-label': `remove tag ${t}`, title: 'remove tag' }, '×'))),
                 h('span', { className: 'text-[12px] text-zinc-500 ml-auto whitespace-nowrap', title: absTime(c.created_at) }, fmtDate(c.created_at)),
               ),
               h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[12px] text-zinc-500' },
                 h('span', { className: 'font-mono text-zinc-600', title: c.id }, shortCommit(c.id)),
-                c.kind !== 'init' && h('span', { className: 'tabular-nums' },
+                // Path counts for commits that edit files; a restore, fork or
+                // create swaps the whole tree and records none.
+                !['init', 'fork', 'restore'].includes(c.kind) && h('span', { className: 'tabular-nums' },
                   changed || deleted
-                    ? [changed ? plural(changed, 'file') + ' changed' : null, deleted ? `${deleted.toLocaleString()} deleted` : null].filter(Boolean).join(', ')
-                    : 'no file changes'),
-                s.uploaded_bytes > 0 && h('span', { className: 'tabular-nums' }, `${fmtVolBytes(s.uploaded_bytes)} sent`),
+                    ? [changed ? plural(changed, 'path') + ' changed' : null, deleted ? `${deleted.toLocaleString()} deleted` : null].filter(Boolean).join(', ')
+                    : 'no changes'),
+                h('span', { className: 'tabular-nums', title: 'space the volume used after this commit' }, fmtVolBytes(c.logical_bytes ?? 0)),
               ),
               replaced > 0 && h('div', { className: 'mt-1.5 text-[12px]' },
                 h('button', { type: 'button', className: 'text-amber-300/90 hover:text-amber-200', onClick: () => toggleSuperseded(c), 'aria-expanded': !!sup },
@@ -759,7 +802,8 @@ function History({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
                             h('span', { className: 'text-zinc-500 shrink-0' },
                               o.reason === 'resurrected' ? 'brought back' : o.reason === 'type_change' ? 'file/folder swap' : 'newer version replaced'))),
                           replaced > (sup as any[]).length && h('li', { className: 'px-2.5 py-1.5 text-zinc-500' }, `…and ${(replaced - (sup as any[]).length).toLocaleString()} more`)))),
-              h('div', { className: 'flex flex-wrap items-center gap-1 mt-1.5 -ml-2' },
+              // Actions show on hover or focus with a pointer, and always on touch.
+              h('div', { className: 'flex flex-wrap items-center gap-1 mt-1.5 -ml-2 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:focus-within:opacity-100' },
                 h('button', { className: 'btn-ghost text-[12px]', onClick: () => onBrowse(c.id) }, 'Browse files'),
                 h('button', { className: 'btn-ghost text-[12px]', onClick: () => tag(c) }, 'Tag'),
                 !isHead && h('button', { className: 'btn-ghost text-[12px]', onClick: () => restore(c) }, 'Restore'),

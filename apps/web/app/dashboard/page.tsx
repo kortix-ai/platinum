@@ -322,7 +322,9 @@ function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
     setTimeout(() => onClose?.(), 480);   // matches the .drawer-* transition
   }, [onClose]);
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    // Escape belongs to the topmost layer: with a Modal open over the drawer
+    // (a confirm or preview), it closes the Modal only.
+    const onKey = (e) => { if (e.key === 'Escape' && !document.querySelector('.modal-shell')) close(); };
     document.addEventListener('keydown', onKey);
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -492,11 +494,16 @@ function ConfirmHost() {
             placeholder: opts.input.placeholder,
             maxLength: opts.input.maxLength,
             onChange: e => setTyped(e.target.value),
+            // opts.input.selection = [start, end]: preselect part of the default
+            // (a rename selects the name, not the folder or the extension).
+            onFocus: opts.input.selection ? e => { try { e.target.setSelectionRange(...opts.input.selection); } catch {} } : undefined,
             onKeyDown: e => { if (e.key === 'Enter' && inputOk && !busy) onConfirm(); },
             className: 'input',
           }),
-      inputErr && h('span', { className: 'text-[11px] text-red-400' }, inputErr),
-      opts.input.hint && !inputErr && h('span', { className: 'text-[11px] text-zinc-600' }, opts.input.hint),
+      // An empty field keeps the button disabled but is not an error yet:
+      // nobody has typed anything to be wrong about.
+      inputErr && typed !== '' && h('span', { className: 'text-[11px] text-red-400' }, inputErr),
+      opts.input.hint && (!inputErr || typed === '') && h('span', { className: 'text-[11px] text-zinc-600' }, opts.input.hint),
     ),
     opts.confirmWord && h('div', { className: 'mt-4 flex flex-col gap-1' },
       h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },

@@ -123,20 +123,20 @@ export function fmtVolBytes(n: any): string {
 /** `vc_01J…XYZ` → `vc_…XYZ12`: enough to tell commits apart in a timeline. */
 export const shortCommit = (id: any) => typeof id === 'string' && id.length > 12 ? `${id.slice(0, 3)}…${id.slice(-6).toLowerCase()}` : String(id ?? '');
 
-/** Who wrote a commit, in words. */
-export function commitAuthor(author: any): { label: string; detail: string | null; kind: 'sandbox' | 'api' | 'system' } {
+/** Who wrote a commit, as the tail of its title: "in the dashboard", "from sandbox …". */
+export function commitAuthor(author: any): { via: string; detail: string | null; kind: 'sandbox' | 'api' | 'system' } {
   const k = author?.kind;
-  if (k === 'sandbox') return { label: 'Sandbox', detail: author?.id ?? null, kind: 'sandbox' };
-  if (k === 'api_key') return { label: 'API', detail: author?.id ?? null, kind: 'api' };
-  if (k === 'user') return { label: 'Dashboard', detail: author?.email ?? author?.id ?? null, kind: 'api' };
-  return { label: 'Platform', detail: null, kind: 'system' };
+  if (k === 'sandbox') return { via: 'from sandbox', detail: author?.id ?? null, kind: 'sandbox' };
+  if (k === 'api_key') return { via: 'with an API key', detail: author?.id ?? null, kind: 'api' };
+  if (k === 'user') return { via: 'in the dashboard', detail: author?.email ?? null, kind: 'api' };
+  return { via: 'by the platform', detail: null, kind: 'system' };
 }
 
 const KIND_LABEL: Record<string, string> = {
-  init: 'Created', fork: 'Forked', fast: 'Commit', merge: 'Merged commit', side: 'Side commit', api: 'Changed via API',
-  restore: 'Restored', import: 'Imported', orphan: 'Recovered commit',
+  init: 'Created', fork: 'Forked', fast: 'Committed', merge: 'Merged', side: 'Side commit', api: 'Edited',
+  restore: 'Restored', import: 'Imported', orphan: 'Recovered',
 };
-export const commitKindLabel = (kind: any) => KIND_LABEL[String(kind)] ?? 'Commit';
+export const commitKindLabel = (kind: any) => KIND_LABEL[String(kind)] ?? 'Committed';
 
 /** Toast line for a CommitResult. Names overwritten paths when a merge replaced newer work. */
 export function commitResultLine(verb: string, r: any): string {

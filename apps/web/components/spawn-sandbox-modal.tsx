@@ -256,6 +256,15 @@ export function SpawnSandboxModal({
     return pick ? [...curr, { volume: pick.id, mountPath: suggestMountPath(pick.name, taken), readOnly: false, subdir: '' }] : curr;
   });
   const updateMount = (i: number, patch: Partial<MountRow>) => setMounts(curr => curr.map((m, j) => j === i ? { ...m, ...patch } : m));
+  // Picking another volume moves the mount path with it, unless the user typed
+  // their own path (anything other than the suggestion for the old volume).
+  const pickVolume = (i: number, id: string) => setMounts(curr => curr.map((m, j) => {
+    if (j !== i) return m;
+    const taken = curr.filter((_, k) => k !== i).map(x => x.mountPath);
+    const name = (vid: string) => volumes.find(v => v.id === vid)?.name ?? '';
+    const auto = m.mountPath === suggestMountPath(name(m.volume), taken);
+    return { ...m, volume: id, ...(auto ? { mountPath: suggestMountPath(name(id), taken) } : {}) };
+  }));
   const removeMount = (i: number) => setMounts(curr => curr.filter((_, j) => j !== i));
 
   // ── Secrets ────────────────────────────────────────────────────────────
@@ -601,7 +610,7 @@ export function SpawnSandboxModal({
             h('div', { className: 'flex items-center gap-1.5' },
               h('div', { className: 'flex-1 min-w-0' },
                 h(PlatinumSelect, {
-                  value: m.volume, onChange: (e: any) => updateMount(i, { volume: e.target.value }),
+                  value: m.volume, onChange: (e: any) => pickVolume(i, e.target.value),
                   className: fieldCls, 'aria-label': `volume for mount ${i + 1}`,
                 }, volumes.map(v => h('option', { key: v.id, value: v.id }, v.name)))),
               h('button', {
@@ -623,7 +632,7 @@ export function SpawnSandboxModal({
               }),
               h('input', {
                 value: m.subdir, onChange: (e: any) => updateMount(i, { subdir: e.target.value }),
-                placeholder: 'subdir (whole volume)', spellCheck: false, autoComplete: 'off',
+                placeholder: 'subdir (optional)', title: 'A folder inside the volume to mount instead of all of it', spellCheck: false, autoComplete: 'off',
                 className: fieldCls + ' font-mono', 'aria-label': `subdir for mount ${i + 1}`,
               }),
             ),
@@ -632,7 +641,9 @@ export function SpawnSandboxModal({
         mountPlan.error
           ? h('span', { className: hintWarnCls }, mountPlan.error)
           : mounts.length > 0 && h('span', { className: hintCls },
-              'Writes reach the volume when the sandbox commits: every few seconds, on sync, and on stop. A missing subdir is created.'),
+              mounts.every(m => m.readOnly)
+                ? 'A read-only mount shows the volume as it was when mounted. Run pt vol pull inside the sandbox for newer commits. A missing subdir is created.'
+                : 'Writes reach the volume when the sandbox commits: every few seconds, on sync, and on stop. A missing subdir is created.'),
       ),
 
       // ── 5. Secrets (only when the org has any) ──────────────────────────
