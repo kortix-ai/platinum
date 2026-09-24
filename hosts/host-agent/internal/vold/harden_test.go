@@ -3,10 +3,12 @@
 package vold
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -457,5 +459,39 @@ func TestResubmitRefusesADamagedCopy(t *testing.T) {
 	}
 	if len(objs.puts) != 0 {
 		t.Fatalf("wrote %v; nothing of a damaged side commit may be copied", objs.puts)
+	}
+}
+
+// A demand read that joins a readahead's fetch of the same block must not
+// inherit the readahead's failure: readahead reads S3 only, and a fast-acked
+// block is on the L2 before it is in S3.
+func TestL1JoinerRefetchesAfterSharedFailure(t *testing.T) {
+	l1, err := NewL1(t.TempDir(), 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := bytes.Repeat([]byte{7}, BlockSize)
+	sha := sum(raw).String()
+	started, release := make(chan struct{}), make(chan struct{})
+	narrow := func(context.Context) ([]byte, error) {
+		close(started)
+		<-release
+		return nil, fs.ErrNotExist
+	}
+	go func() { _, _ = l1.Ensure(context.Background(), "org", sha, narrow) }()
+	<-started
+	done := make(chan error, 1)
+	go func() {
+		p := make([]byte, 4096)
+		_, err := l1.ReadAt(context.Background(), "org", sha, p, 0, func(context.Context) ([]byte, error) { return raw, nil })
+		if err == nil && !bytes.Equal(p, raw[:4096]) {
+			err = errors.New("wrong bytes")
+		}
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // the reader is waiting on the readahead's flight
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("demand read after a failed shared readahead: %v", err)
 	}
 }

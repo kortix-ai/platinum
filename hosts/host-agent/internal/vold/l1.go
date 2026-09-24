@@ -311,22 +311,32 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 // fetched it).
 func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
 	key := l1Key(org, sha)
-	if l.lookup(key) != nil {
-		return nil, nil
-	}
-	l.mu.Lock()
-	if c := l.flight[key]; c != nil {
-		l.mu.Unlock()
-		select {
-		case <-c.done:
-			return nil, c.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	var c *l1Call
+	// A caller that joined another's fetch and saw it fail fetches for
+	// itself: the other may have used a narrower fetch (a readahead reads S3
+	// only, and a fast-acked block is not there yet).
+	for joined := 0; ; joined++ {
+		if l.lookup(key) != nil {
+			return nil, nil
 		}
+		l.mu.Lock()
+		if other := l.flight[key]; other != nil {
+			l.mu.Unlock()
+			select {
+			case <-other.done:
+				if other.err == nil || joined >= 2 {
+					return nil, other.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		c = &l1Call{done: make(chan struct{})}
+		l.flight[key] = c
+		l.mu.Unlock()
+		break
 	}
-	c := &l1Call{done: make(chan struct{})}
-	l.flight[key] = c
-	l.mu.Unlock()
 
 	// The fetch outlives a cancelled first waiter, so others can still use it.
 	raw, err := fetch(context.WithoutCancel(ctx))

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -495,6 +496,9 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 			// yet: the control plane still holds it.
 			if b, ferr := d.metaFallback(ctx, MetaImage, org, volumeID, ref.ImageSha); ferr == nil {
 				raw, err = b, nil
+			} else {
+				// The flush landed between the two reads: S3 has it now.
+				raw, err = d.cfg.Objects.GetRefFile(ctx, org, volumeID, ref, "image.json")
 			}
 		}
 		if err != nil {
@@ -579,6 +583,9 @@ func (d *Daemon) getSegment(ctx context.Context, org, volumeID, sha string) ([]b
 	if err != nil && ctx.Err() == nil {
 		if fb, ferr := d.metaFallback(ctx, MetaMaps, org, volumeID, sha); ferr == nil {
 			b, err = fb, nil
+		} else {
+			// The flush landed between the two reads: S3 has it now.
+			b, err = d.cfg.Objects.GetMap(ctx, org, sha)
 		}
 	}
 	if err != nil {
@@ -616,7 +623,14 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 	go func() {
 		defer func() { <-d.raSem }()
 		_ = safely(func() error {
-			_, err := d.l1.Ensure(d.ctx, org, h, func(c context.Context) ([]byte, error) { return d.fetch(c, org, h, false) })
+			_, err := d.l1.Ensure(d.ctx, org, h, func(c context.Context) ([]byte, error) {
+				b, err := d.fetch(c, org, h, false)
+				if errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
+					// A fast-acked block is on the L2 before it is in S3.
+					return d.l2.get(c, org, h)
+				}
+				return b, err
+			})
 			return err
 		})
 	}()
