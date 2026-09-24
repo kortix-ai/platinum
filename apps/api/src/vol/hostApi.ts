@@ -119,6 +119,12 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     if (!row) return deny('this host does not own that mount');
     const out: Record<string, unknown> = {};
     if (q.afterJob) {
+      // The job must be this mount's own: another volume's (or another
+      // mount's) job result lists paths this host has no business seeing.
+      const own = await mergeJobState(q.afterJob);
+      if (!own) return { status: 404, body: { error: 'merge job not found', code: 'not_found' } };
+      const side = own.job.volumeId === row.v.id ? await commitById(own.job.sideCommitId) : null;
+      if (!side || side.mountId !== mountId) return deny('that merge job is not this mount\'s');
       const st = await waitUntil(headKey(row.v.id), waitMs, async () => {
         const s = await mergeJobState(q.afterJob!);
         return s && s.state !== 'pending' ? s : null;
@@ -176,9 +182,14 @@ type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: stri
 export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completion, appliedSandboxState: { sandboxId: string; state: string } | null): Promise<void> {
   try {
     if (appliedSandboxState) await onSandboxState(appliedSandboxState.sandboxId, appliedSandboxState.state);
+    const r = (body.result ?? {}) as any;
+    // A boot op (or a failed mount) reports the caps of the guest it booted:
+    // that is how the CP learns which templates can mount volumes at all.
+    // A refusal for lack of support is itself the observation: no vol1.
+    const caps = Array.isArray(r.guestCaps) ? r.guestCaps : r.code === 'template_lacks_volume_support' ? [] : null;
+    if (cmd?.sandboxId && caps) await recordSandboxGuestCaps(cmd.sandboxId, caps);
     if (!cmd || !cmd.op.startsWith('volume.')) return;
     const p = (cmd.payload ?? {}) as any;
-    const r = (body.result ?? {}) as any;
     const now = new Date();
     switch (cmd.op) {
       case 'volume.mount': {

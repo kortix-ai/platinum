@@ -17,11 +17,11 @@ import { commitJson, type CommitRef, type CommitRow } from './format';
 import { volS3, commitDir, putObject } from './s3';
 import { headKey, notifyVol, mountKey } from './events';
 import { ensureGateway, GatewayError } from './gateway';
+import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
+import { captureMessage } from '../observability';
 
-export const MERGE_BATCH_MAX = 64;
+export { MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS };
 export const OVERWRITTEN_CAP = 1000;
-/** A job whose merge command failed this many times is parked as failed. */
-export const MERGE_MAX_ATTEMPTS = 5;
 
 type Tx = any;
 export type CommitRecord = typeof volumeCommits.$inferSelect;
@@ -220,13 +220,19 @@ export async function writeCommitJson(c: CommitRecord): Promise<boolean> {
   }
 }
 
-/** Retry commit.json for rows whose write did not land. Also rewrites after a merge set `overwritten_count`. */
-export async function flushPendingCommitJson(limit = 200): Promise<number> {
+/**
+ * Retry commit.json for rows whose write did not land. Also rewrites after a
+ * merge set `overwritten_count`. Reads the partial index on s3_written=false
+ * (0112) and writes 16 at a time, so a merge storm drains in minutes.
+ */
+export async function flushPendingCommitJson(limit = 2000): Promise<number> {
   const rows = await db.select().from(volumeCommits)
     .where(and(eq(volumeCommits.s3Written, false), sql`${volumeCommits.createdAt} < now() - interval '10 seconds'`))
     .orderBy(asc(volumeCommits.createdAt)).limit(limit);
   let n = 0;
-  for (const r of rows) if (await writeCommitJson(r)) n++;
+  let next = 0;
+  const worker = async () => { while (next < rows.length) if (await writeCommitJson(rows[next++]!)) n++; };
+  await Promise.all(Array.from({ length: Math.min(16, rows.length) }, worker));
   return n;
 }
 
@@ -243,6 +249,15 @@ type JobAuthor = { kind: string; id: string | null; mountId?: string | null };
 export async function dispatchMerge(volumeId: string): Promise<string | null> {
   const [volPeek] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
   if (!volPeek || volPeek.driver !== 'vold') return null;
+  // Nothing to send (or the FIFO head is backing off): skip the gateway pick.
+  const [head] = await db.select({ notBefore: volumeMergeJobs.notBefore }).from(volumeMergeJobs)
+    .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
+    .orderBy(asc(volumeMergeJobs.seq)).limit(1);
+  if (!head) return null;
+  if (head.notBefore && new Date(head.notBefore).getTime() > Date.now()) {
+    scheduleRedispatch(volumeId, new Date(head.notBefore).getTime());
+    return null;
+  }
   let gw: { id: string };
   try { gw = await ensureGateway(volPeek); }
   catch (e) {
@@ -250,15 +265,25 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     throw e;
   }
   let hostToWake: string | null = null;
+  let retryAt: number | null = null;
+  const parked: Array<{ jobId: string; error: string }> = [];
   const commandId = await db.transaction(async (tx: Tx) => {
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('update');
     if (!vol || !vol.headCommitId) return null;
     const running = await tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
       .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1);
     if (running.length) return null;
-    const jobs = await tx.select().from(volumeMergeJobs)
+    const pending = await tx.select().from(volumeMergeJobs)
       .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
       .orderBy(asc(volumeMergeJobs.seq)).limit(MERGE_BATCH_MAX);
+    const now = Date.now();
+    const pick = selectMergeBatch(pending.map((j: any) => ({
+      id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures),
+      notBefore: j.notBefore ? new Date(j.notBefore).getTime() : null,
+    })), now);
+    if (pick.retryAt !== null) { retryAt = pick.retryAt; return null; }
+    const picked = new Set(pick.batch.map((b) => b.id));
+    const jobs = pending.filter((j: any) => picked.has(j.id));
     if (!jobs.length) return null;
     const head = await commitById(vol.headCommitId, tx);
     if (!head) throw new Error(`volume ${volumeId} head ${vol.headCommitId} has no commit row`);
@@ -274,9 +299,10 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       const base = side?.baseId ? baseById.get(side.baseId) : undefined;
       if (!side || !base) {
         // A side commit without a resolvable base cannot be diffed. Park it
-        // rather than wedge the FIFO behind it.
+        // rather than wedge the FIFO behind it, and say so loudly.
         await tx.update(volumeMergeJobs).set({ state: 'failed', error: 'side commit or its base is missing', finishedAt: new Date() })
           .where(eq(volumeMergeJobs.id, j.id));
+        parked.push({ jobId: j.id, error: 'side commit or its base is missing' });
         continue;
       }
       const author: JobAuthor = { kind: side.authorKind, id: side.authorId ?? side.sandboxId, mountId: side.mountId };
@@ -288,13 +314,40 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.merge',
       payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs },
     }, tx);
-    await tx.update(volumeMergeJobs).set({ state: 'running', commandId: cmd, attempts: sql`${volumeMergeJobs.attempts} + 1` })
+    // Attempts are charged on failure, and only to the job at fault
+    // (onMergeCommandFailed), never to every job that rode along.
+    await tx.update(volumeMergeJobs).set({ state: 'running', commandId: cmd, notBefore: null })
       .where(inArray(volumeMergeJobs.id, payloadJobs.map((j) => j.jobId)));
     hostToWake = gw.id;
     return cmd;
   });
+  for (const p of parked) alertParkedJob(volumeId, p.jobId, p.error);
+  if (retryAt !== null) scheduleRedispatch(volumeId, retryAt);
   if (hostToWake) wakeHost(hostToWake);
   return commandId;
+}
+
+/** A parked job is committed data that is not on the head: page on it, never just log. */
+function alertParkedJob(volumeId: string, jobId: string, error: string): void {
+  console.error(`[vol] ALERT merge job ${jobId} of ${volumeId} parked as failed: ${error}. Its side commit stays pinned; `
+    + 'the writing mount reports unflushed and resubmits, and POST /internal/admin/vol/merge-jobs/<id>/retry requeues it.');
+  captureMessage('volume merge job parked as failed', 'error', { alertKey: 'vol_merge_job_failed', volumeId, jobId, error });
+}
+
+// One pending timer per volume: a job backing off is redispatched when its
+// backoff ends. The minute reaper covers a CP that restarted meanwhile, and
+// dispatchMerge itself refuses anything early, so a stray timer is harmless.
+const redispatchTimers = new Map<string, { at: number; t: ReturnType<typeof setTimeout> }>();
+function scheduleRedispatch(volumeId: string, at: number): void {
+  const cur = redispatchTimers.get(volumeId);
+  if (cur && cur.at <= at) return;
+  if (cur) clearTimeout(cur.t);
+  const t = setTimeout(() => {
+    redispatchTimers.delete(volumeId);
+    void dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
+  }, Math.max(0, at - Date.now()) + 50);
+  (t as any).unref?.();
+  redispatchTimers.set(volumeId, { at, t });
 }
 
 export type MergeCompleteBody = {
@@ -373,31 +426,46 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
 
 /**
  * A merge command reached a terminal state without a hand-off (the host failed
- * it, or the reaper timed it out). Its still-running jobs go back to pending;
- * a job that has failed MERGE_MAX_ATTEMPTS times is parked as failed so one
- * poisoned side commit cannot wedge the FIFO. Then the next batch goes out.
+ * it, the reaper timed it out, or its gateway host was lost). Only the job the
+ * gateway blamed is charged an attempt (mergeQueue.ts); an outage charges no
+ * one. Every job backs off before its retry, and a job blamed
+ * MERGE_MAX_ATTEMPTS times is parked as failed: its side commit stays pinned,
+ * the writing mount's AwaitHead sees `failed` and resubmits, and an alert
+ * fires. The FIFO then moves on instead of wedging behind it.
  */
-export async function onMergeCommandFailed(commandId: string, error: string | null): Promise<void> {
+export async function onMergeCommandFailed(commandId: string, error: string | null, result?: unknown): Promise<void> {
   const jobs = await db.select().from(volumeMergeJobs)
-    .where(and(eq(volumeMergeJobs.commandId, commandId), eq(volumeMergeJobs.state, 'running')));
+    .where(and(eq(volumeMergeJobs.commandId, commandId), eq(volumeMergeJobs.state, 'running')))
+    .orderBy(asc(volumeMergeJobs.seq));
   if (!jobs.length) return;
   const now = new Date();
-  for (const j of jobs) {
-    const give = Number(j.attempts) >= MERGE_MAX_ATTEMPTS;
-    await db.update(volumeMergeJobs).set(give
-      ? { state: 'failed', error: error ?? 'merge failed', finishedAt: now }
-      : { state: 'pending', commandId: null, error: error ?? null })
-      .where(and(eq(volumeMergeJobs.id, j.id), eq(volumeMergeJobs.state, 'running')));
-  }
-  notifyVol(headKey(jobs[0]!.volumeId));
-  // Back off before the retry: dispatching at once let a two-second DNS or
-  // S3 blip on the gateway burn every attempt and park the jobs as failed.
-  // The minute reaper redispatches pending jobs if this process goes away.
-  const tries = Math.max(...jobs.map((j: any) => Number(j.attempts)));
+  const msg = error ?? 'merge failed';
+  const plan = planMergeFailure(jobs.map((j) => ({ id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures) })),
+    classifyMergeFailure(error, result), msg, now.getTime());
   const volumeId = jobs[0]!.volumeId;
-  const redispatch = () => dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
-  if (tries <= 1) await redispatch();
-  else setTimeout(redispatch, Math.min(8_000, 500 * 2 ** (tries - 2))).unref?.();
+  for (const u of plan) {
+    const set = u.state === 'failed'
+      ? { state: 'failed', attempts: u.attempts, failures: u.failures, error: u.error, finishedAt: now, commandId: null }
+      : { state: 'pending', attempts: u.attempts, failures: u.failures, error: u.error, commandId: null,
+          notBefore: u.notBefore === null ? null : new Date(u.notBefore) };
+    const done = await db.update(volumeMergeJobs).set(set)
+      .where(and(eq(volumeMergeJobs.id, u.id), eq(volumeMergeJobs.state, 'running'), eq(volumeMergeJobs.commandId, commandId)))
+      .returning({ id: volumeMergeJobs.id });
+    if (u.state === 'failed' && done.length) alertParkedJob(volumeId, u.id, u.error);
+  }
+  notifyVol(headKey(volumeId));
+  await dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
+}
+
+/** Put a parked job back in the FIFO (admin). Its attempts start over. */
+export async function retryFailedMergeJob(jobId: string): Promise<boolean> {
+  const rows = await db.update(volumeMergeJobs)
+    .set({ state: 'pending', attempts: 0, failures: 0, notBefore: null, error: null, finishedAt: null, commandId: null })
+    .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed')))
+    .returning({ volumeId: volumeMergeJobs.volumeId });
+  if (!rows.length) return false;
+  void dispatchMerge(rows[0]!.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${rows[0]!.volumeId}: ${e?.message ?? e}`));
+  return true;
 }
 
 /** Job state for a waiter: `done` with the side commit's outcome, `pending`, or `failed`. */
