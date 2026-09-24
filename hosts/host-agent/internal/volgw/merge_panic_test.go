@@ -3,6 +3,7 @@ package volgw
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"testing"
@@ -64,5 +65,14 @@ func TestMergeHeadOutageIsRetryable(t *testing.T) {
 	r, ok := ErrorResult(err)
 	if !ok || r["code"] != "unavailable" || r["retryable"] != true || r["failedJobId"] != nil {
 		t.Fatalf("result = %v (err %v), want a retryable outage that blames no job", r, err)
+	}
+}
+
+// A read that fails because the store is unreachable answers 503, which
+// clients retry, not a 500.
+func TestStoreOutageIsUnavailable(t *testing.T) {
+	_, err := dnsDownStore{volimg.NewMemStore()}.GetFile(context.Background(), "k")
+	if st := statusOf(fmt.Errorf("volimg: load x/index.bin: %w", err)); st != 503 {
+		t.Fatalf("status = %d, want 503", st)
 	}
 }

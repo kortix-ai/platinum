@@ -510,7 +510,9 @@ func statusOf(err error) int {
 	if errors.As(err, &ae) {
 		return ae.Status
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	// The store or the network failing (a DNS or S3 outage) is a retryable
+	// 503, not a 500 that reads like a bug in the request.
+	if transientErr(err) {
 		return http.StatusServiceUnavailable
 	}
 	return http.StatusInternalServerError
