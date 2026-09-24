@@ -523,7 +523,8 @@ func volBeatFields(body map[string]any) {
 	body["volL1Bytes"] = volL1Bytes.Load()
 	body["volL1MaxBytes"] = volL1MaxBytes.Load()
 	body["volOverlayBytes"] = volOverlay.Load()
-	if u := volUnflushedWire.Load(); u != nil {
+	// Never a JSON null: a nil list (nothing unflushed) is an empty array.
+	if u := volUnflushedWire.Load(); u != nil && *u != nil {
 		body["volUnflushed"] = *u
 	} else {
 		body["volUnflushed"] = []volUnflushedMount{}

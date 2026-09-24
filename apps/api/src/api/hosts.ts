@@ -506,8 +506,9 @@ const HeartbeatBody = z.object({
   // The host's own list of mount generations holding data not yet on their
   // volume. Kept for operators and the unflushed gauge; the mount rows stay
   // driven by mount reports. Unknown, never validated: a malformed entry
-  // must not fail the beat (volUnflushedList drops it).
-  volUnflushed: z.array(z.unknown()).max(10_000).optional(),
+  // must not fail the beat (volUnflushedList drops it), and neither may a
+  // null list: a 400 here stops the whole heartbeat and ages the host out.
+  volUnflushed: z.array(z.unknown()).max(10_000).nullable().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
@@ -1646,7 +1647,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
       if (body.volUnflushed !== undefined) {
         const { volUnflushedList } = await import('../vol/hostApi');
-        md.volUnflushed = volUnflushedList(body.volUnflushed);
+        md.volUnflushed = volUnflushedList(body.volUnflushed ?? []);
       }
       if (body.peering !== undefined) {
         md.peering = body.peering;
