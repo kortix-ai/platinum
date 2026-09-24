@@ -99,9 +99,11 @@ func (g *Gateway) storeChunks(ctx context.Context, org string, data []byte) (map
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem }()
-			sha, _, err := g.cfg.Store.Put(ctx, org, data[k*volimg.BlockSize:(k+1)*volimg.BlockSize])
-			shas[k] = sha
-			errs <- err
+			errs <- volimg.Safely(func() error {
+				sha, _, err := g.cfg.Store.Put(ctx, org, data[k*volimg.BlockSize:(k+1)*volimg.BlockSize])
+				shas[k] = sha
+				return err
+			})
 		}()
 	}
 	for k := int64(0); k < n; k++ {

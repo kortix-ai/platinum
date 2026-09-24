@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -182,6 +184,14 @@ func transientErr(err error) bool {
 	return false
 }
 
+// logPanic records a panic caught in gateway work, with its stack.
+func logPanic(where string, err error) {
+	var pe *volimg.PanicError
+	if errors.As(err, &pe) {
+		log.Printf("[volgw] %s: %v\n%s", where, pe.Value, pe.Stack)
+	}
+}
+
 // jobInput is what one merge job needs before it touches the head.
 type jobInput struct {
 	b, m    *volimg.Index
@@ -201,6 +211,17 @@ func (g *Gateway) loadJobs(ctx context.Context, s *session, jobs []MergeJob, sub
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
+			// The inputs are parsed from guest-derived images and indexes,
+			// on a goroutine outside every recover: a bug they trip fails
+			// this job (blamed, not retried as an outage), never the agent.
+			var err error
+			defer func() {
+				if err != nil {
+					logPanic("merge load "+jobs[i].JobID, err)
+					ins[i] = jobInput{err: err}
+				}
+			}()
+			defer volimg.Catch(&err)
 			ins[i] = g.loadJob(ctx, s, jobs[i], subs[i])
 		}()
 	}
@@ -214,9 +235,21 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 	var bErr, mErr, iErr error
 	var wg sync.WaitGroup
 	wg.Add(3)
-	go func() { defer wg.Done(); in.b, bErr = g.jobBaseIndex(ctx, s, job, sub) }()
-	go func() { defer wg.Done(); in.m, mErr = volimg.LoadIndex(ctx, st, s.org, s.vol, job.Side) }()
-	go func() { defer wg.Done(); in.sideMap, iErr = volimg.LoadImage(ctx, st, s.org, s.vol, job.Side) }()
+	go func() {
+		defer wg.Done()
+		defer volimg.Catch(&bErr)
+		in.b, bErr = g.jobBaseIndex(ctx, s, job, sub)
+	}()
+	go func() {
+		defer wg.Done()
+		defer volimg.Catch(&mErr)
+		in.m, mErr = volimg.LoadIndex(ctx, st, s.org, s.vol, job.Side)
+	}()
+	go func() {
+		defer wg.Done()
+		defer volimg.Catch(&iErr)
+		in.sideMap, iErr = volimg.LoadImage(ctx, st, s.org, s.vol, job.Side)
+	}()
 	wg.Wait()
 	switch {
 	case bErr != nil:
@@ -277,7 +310,10 @@ func (g *Gateway) prefetchSideBlocks(ctx context.Context, org string, in jobInpu
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = g.cfg.Store.Get(ctx, org, sha.String())
+			_ = volimg.Safely(func() error {
+				_, err := g.cfg.Store.Get(ctx, org, sha.String())
+				return err
+			})
 		}()
 	}
 	wg.Wait()
@@ -289,6 +325,7 @@ func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.Hea
 	defer func() {
 		if p := recover(); p != nil {
 			res, err = nil, fmt.Errorf("volgw: panic: %v", p)
+			logPanic("merge apply "+job.JobID, &volimg.PanicError{Value: p, Stack: debug.Stack()})
 		}
 	}()
 	return g.mergeJob(ctx, s, view, job, sub, in)
@@ -359,6 +396,9 @@ func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, su
 		return nil, err
 	}
 	if job.BaseSide == nil {
+		// Only a CP that predates baseSide gets here; the heuristic can
+		// misread a subtree holding a nested dir named like subPath.
+		log.Printf("[volgw] merge job %s: no baseSide from the control plane; telling base %s apart by content", job.JobID, job.Base.CommitID)
 		side, err := g.looksLikeSideBase(ctx, s, job, sub, plain)
 		if err != nil {
 			return nil, err

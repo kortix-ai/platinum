@@ -91,3 +91,75 @@ func TestFairSemCancelAndLimit(t *testing.T) {
 		t.Fatalf("leaked: inflight=%d ring=%v queues=%v", s.inflight, s.ring, s.queues)
 	}
 }
+
+// A lowered share (a snapshot upload running) or a store full of commits
+// must not starve a guest's cold read: demand lanes keep a reserve above
+// the limit that nothing else can take.
+func TestDemandLanesKeepAReserve(t *testing.T) {
+	s := newFairSem(8)
+	s.setLimit(2)
+	ctx := context.Background()
+	commit := WithLane(ctx, "c/m")
+	for i := 0; i < 2; i++ {
+		if err := s.acquire(commit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := make(chan struct{})
+	go func() {
+		if err := s.acquire(commit); err == nil {
+			close(got)
+		}
+	}()
+	demand := WithLane(ctx, DemandLanePrefix+"m")
+	for i := 0; i < s.reserve; i++ {
+		done := make(chan error, 1)
+		go func() { done <- s.acquire(demand) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("demand read %d waited behind the limit", i)
+		}
+	}
+	select {
+	case <-got:
+		t.Fatal("a commit took a reserved slot")
+	case <-time.After(50 * time.Millisecond):
+	}
+	// A slot freed while a commit waits and the reserve is full goes to the
+	// commit once the store is under its limit again.
+	for i := 0; i < s.reserve+1; i++ {
+		s.release()
+	}
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the waiting commit never got a slot")
+	}
+}
+
+// A hedge is optional: it takes a slot only when the store has room to
+// spare, never while anything waits or the share is lowered.
+func TestHedgesOnlyUseSpareSlots(t *testing.T) {
+	s := newFairSem(8)
+	if !s.tryAcquireSpare() {
+		t.Fatal("no hedge on an idle store")
+	}
+	s.release()
+	for i := 0; i < 6; i++ {
+		_ = s.acquire(context.Background())
+	}
+	if s.tryAcquireSpare() {
+		t.Fatal("hedge with three quarters of the slots in use")
+	}
+	for i := 0; i < 6; i++ {
+		s.release()
+	}
+	s.setLimit(4)
+	if s.tryAcquireSpare() {
+		t.Fatal("hedge while the share is lowered")
+	}
+}

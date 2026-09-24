@@ -2,11 +2,38 @@ package volimg
 
 import (
 	"context"
+	"fmt"
+	"runtime/debug"
 	"sync"
 )
 
+// PanicError is a panic caught in work that parses stored data. Images and
+// indexes are derived from guest-written filesystems, so a bug they trip
+// fails that work, never the process (and every sandbox it serves).
+type PanicError struct {
+	Value any
+	Stack []byte
+}
+
+func (e *PanicError) Error() string { return fmt.Sprintf("panic: %v", e.Value) }
+
+// Catch, deferred directly (defer volimg.Catch(&err)), turns a panic in the
+// calling function into *err.
+func Catch(err *error) {
+	if p := recover(); p != nil {
+		*err = &PanicError{Value: p, Stack: debug.Stack()}
+	}
+}
+
+// Safely runs fn, turning a panic into an error.
+func Safely(fn func() error) (err error) {
+	defer Catch(&err)
+	return fn()
+}
+
 // group runs bounded concurrent work and keeps the first error, cancelling
-// the shared context on failure (errgroup without the extra module).
+// the shared context on failure (errgroup without the extra module). A panic
+// in the work is its error: the goroutine is outside every caller's recover.
 type group struct {
 	wg     sync.WaitGroup
 	sem    chan struct{}
@@ -25,7 +52,7 @@ func (g *group) Go(fn func() error) {
 	g.wg.Add(1)
 	go func() {
 		defer func() { <-g.sem; g.wg.Done() }()
-		if err := fn(); err != nil {
+		if err := Safely(fn); err != nil {
 			g.once.Do(func() { g.err = err; g.cancel() })
 		}
 	}()

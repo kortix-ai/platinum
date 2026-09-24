@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
@@ -94,17 +95,75 @@ func TestUploadPlansAreBounded(t *testing.T) {
 	if !errors.As(err, &ae) || ae.Code != "rate_limited" || ae.Extra["retryable"] != true {
 		t.Fatalf("plan over the org cap: %v", err)
 	}
-	// Other orgs still get theirs, up to the gateway's cap.
-	for i := 0; len(g.uploads.m) < maxUploadsTotal; i++ {
+	g.uploads = newUploadTable("")
+	// Every org holds one plan: the gateway is full and fairly shared, so
+	// a new org waits (retryable) instead of taking anyone's.
+	for i := 0; i < maxUploadsTotal; i++ {
 		p := planFor(f)
-		p.Org = "org" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		p.Org = orgName(i)
 		if _, err := g.UploadPlan(ctx, p); err != nil {
 			t.Fatalf("org plan %d: %v", i, err)
 		}
 	}
 	p := planFor(f)
 	p.Org = "another"
-	if _, err := g.UploadPlan(ctx, p); codeOf(err) != "unavailable" {
-		t.Fatalf("plan over the gateway cap: %v", err)
+	if _, err := g.UploadPlan(ctx, p); !errors.As(err, &ae) || ae.Code != "unavailable" || ae.Extra["retryable"] != true {
+		t.Fatalf("plan over a fairly shared gateway cap: %v", err)
 	}
 }
+
+// A few orgs holding every slot cannot keep another org out: its plan takes
+// the room of the least recently used plan of the org holding the most.
+func TestUploadSlotsAreShared(t *testing.T) {
+	g, err := New(Config{Store: volimg.NewMemStore()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	f := UploadFile{Path: "/a", Size: 1, Blocks: []string{volimg.Sum([]byte("x")).String()}}
+	var first string
+	for i := 0; len(g.uploads.m) < maxUploadsTotal; i++ {
+		p := planFor(f)
+		p.Org = orgName(i / maxUploadsPerOrg)
+		resp, err := g.UploadPlan(ctx, p)
+		if err != nil {
+			t.Fatalf("plan %d: %v", i, err)
+		}
+		if i == 0 {
+			first = resp.UploadID
+		}
+	}
+	for i := 0; i < 3; i++ {
+		p := planFor(f)
+		p.Org = "newcomer" + orgName(i)
+		if _, err := g.UploadPlan(ctx, p); err != nil {
+			t.Fatalf("newcomer %d refused at a gateway held by %d orgs: %v", i, maxUploadsTotal/maxUploadsPerOrg, err)
+		}
+	}
+	if _, err := g.uploads.get(first, orgName(0), "vol"); codeOf(err) != "not_found" {
+		t.Fatalf("the least recently used plan of the heaviest org was kept: %v", err)
+	}
+	// The org that gave a plan up cannot take it back from an org holding
+	// no more than it would.
+	p := planFor(f)
+	p.Org = orgName(0)
+	if _, err := g.UploadPlan(ctx, p); codeOf(err) != "unavailable" {
+		t.Fatalf("re-plan over an even share: %v", err)
+	}
+}
+
+// However often a plan is touched, it ends at its lifetime.
+func TestUploadLifetimeIsBounded(t *testing.T) {
+	tb := newUploadTable("")
+	st := &uploadState{id: "vu_1", org: "org", vol: "vol", expires: time.Now().Add(uploadTTL)}
+	if err := tb.add(st); err != nil {
+		t.Fatal(err)
+	}
+	st.deadline = time.Now().Add(time.Minute)
+	u, err := tb.get("vu_1", "org", "vol")
+	if err != nil || u.expires.After(st.deadline) {
+		t.Fatalf("touch moved expiry past the lifetime: %v %v", u, err)
+	}
+}
+
+func orgName(i int) string { return "org" + string(rune('a'+i%26)) + string(rune('a'+i/26)) }

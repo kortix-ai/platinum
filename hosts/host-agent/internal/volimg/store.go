@@ -76,7 +76,8 @@ type S3Store struct {
 	meta   *lru
 	blocks *lru
 
-	puts atomic.Int64 // PUTs in flight
+	puts   atomic.Int64 // PUTs in flight
+	hedges atomic.Int64 // hedge requests in flight
 }
 
 type knownKey struct {
@@ -150,6 +151,32 @@ func (s *S3Store) key(rel string) string {
 func (s *S3Store) acquire(ctx context.Context) error { return s.sem.acquire(ctx) }
 func (s *S3Store) release()                          { s.sem.release() }
 
+// startHedge admits one hedge request, or says no. A hedge is optional: it
+// never waits for a slot, never runs while the store's share is lowered or
+// its slots are short (the host is near its request ceiling, and a twin
+// would take a slot a guest read or a commit needs), and at most
+// maxHedges(size) run at once. endHedge gives the slot back.
+func (s *S3Store) startHedge() bool {
+	if s.hedges.Add(1) > int64(maxHedges(s.sem.size)) {
+		s.hedges.Add(-1)
+		return false
+	}
+	if !s.sem.tryAcquireSpare() {
+		s.hedges.Add(-1)
+		return false
+	}
+	return true
+}
+
+func (s *S3Store) endHedge() {
+	s.sem.release()
+	s.hedges.Add(-1)
+}
+
+// maxHedges bounds the hedge requests in flight across the store: an eighth
+// of its request budget, and never fewer than 2.
+func maxHedges(size int) int { return max(2, size/8) }
+
 // SetShare caps the requests this store keeps in flight at n (at most its
 // Parallelism). The host lowers it while deadline-bound snapshot and archive
 // uploads share the bucket's request budget, and restores it after.
@@ -185,12 +212,16 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 	ch := make(chan res, 2)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	fetch := func() {
-		if err := s.acquire(cctx); err != nil {
-			ch <- res{nil, err}
-			return
+	fetch := func(hedge bool) {
+		if hedge {
+			defer s.endHedge()
+		} else {
+			if err := s.acquire(cctx); err != nil {
+				ch <- res{nil, err}
+				return
+			}
+			defer s.release()
 		}
-		defer s.release()
 		obj, err := s.mc.GetObject(cctx, s.bucket, key, minio.GetObjectOptions{})
 		if err != nil {
 			ch <- res{nil, err}
@@ -200,7 +231,7 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 		b, err := io.ReadAll(io.LimitReader(obj, limit))
 		ch <- res{b, err}
 	}
-	go fetch()
+	go fetch(false)
 	timer := time.NewTimer(hedge)
 	defer timer.Stop()
 	pending := 1
@@ -208,9 +239,9 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 	for {
 		select {
 		case <-timer.C:
-			if pending == 1 {
+			if pending == 1 && s.startHedge() {
 				pending++
-				go fetch()
+				go fetch(true)
 			}
 		case r := <-ch:
 			pending--
@@ -273,24 +304,32 @@ func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
 // all write the same bytes to the same key. A large body gets one twin after
 // hedgePutAfter and only while few PUTs are in flight (a bulk upload is
 // bandwidth bound, and twins would only slow it); a small one gets up to two,
-// sooner, since its twins cost requests, not bandwidth.
+// sooner, since its twins cost requests, not bandwidth. Every twin is also
+// under startHedge: bounded store-wide, and skipped outright while the host
+// is near its request ceiling, where it would cost the requests it hedges.
 func (s *S3Store) putHedged(ctx context.Context, key string, body []byte) error {
 	cctx, cancel := context.WithTimeout(ctx, putTimeout)
 	defer cancel()
 	ch := make(chan error, 3)
-	one := func() {
-		if err := s.acquire(cctx); err != nil {
-			ch <- err
-			return
+	one := func(hedge bool) {
+		if !hedge {
+			if err := s.acquire(cctx); err != nil {
+				ch <- err
+				return
+			}
 		}
 		s.puts.Add(1)
 		_, err := s.mc.PutObject(cctx, s.bucket, key, bytes.NewReader(body), int64(len(body)),
 			minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
 		s.puts.Add(-1)
-		s.release()
+		if hedge {
+			s.endHedge()
+		} else {
+			s.release()
+		}
 		ch <- err
 	}
-	go one()
+	go one(false)
 	hedges := []time.Duration{hedgePutAfter}
 	maxInFlight := int64(hedgePutMaxInFlight)
 	if len(body) <= smallObject {
@@ -308,10 +347,10 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte) error 
 	for {
 		select {
 		case <-tick.C:
-			if next < len(hedges) && time.Since(start) >= hedges[next] && s.puts.Load() <= maxInFlight {
+			if next < len(hedges) && time.Since(start) >= hedges[next] && s.puts.Load() <= maxInFlight && s.startHedge() {
 				next++
 				pending++
-				go one()
+				go one(true)
 			}
 		case err := <-ch:
 			pending--
@@ -351,12 +390,16 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 	cctx, cancel := context.WithTimeout(ctx, statTimeout)
 	defer cancel()
 	ch := make(chan res, 2)
-	one := func() {
-		if err := s.acquire(cctx); err != nil {
-			ch <- res{err: err}
-			return
+	one := func(hedge bool) {
+		if hedge {
+			defer s.endHedge()
+		} else {
+			if err := s.acquire(cctx); err != nil {
+				ch <- res{err: err}
+				return
+			}
+			defer s.release()
 		}
-		defer s.release()
 		oi, err := s.mc.StatObject(cctx, s.bucket, key, minio.StatObjectOptions{})
 		switch {
 		case err == nil:
@@ -367,7 +410,7 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 			ch <- res{err: err}
 		}
 	}
-	go one()
+	go one(false)
 	timer := time.NewTimer(hedgeAfter)
 	defer timer.Stop()
 	pending := 1
@@ -375,9 +418,9 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 	for {
 		select {
 		case <-timer.C:
-			if pending == 1 {
+			if pending == 1 && s.startHedge() {
 				pending++
-				go one()
+				go one(true)
 			}
 		case r := <-ch:
 			pending--

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -19,11 +20,16 @@ const (
 	MaxPlanBlocks = 1000000
 	// A plan stays alive this long after its last use (the plan itself, a
 	// block, the commit): a stalled client gives its memory back promptly,
-	// and a slow one that keeps sending blocks keeps it.
-	uploadTTL = 15 * time.Minute
+	// and a slow one that keeps sending blocks keeps it, up to
+	// maxUploadLifetime from its plan however often it is touched.
+	uploadTTL         = 15 * time.Minute
+	maxUploadLifetime = 2 * time.Hour
 	// Live plans are held in memory until their commit, so they are capped
-	// per org and per gateway, and by the blocks they name in total. Past a
-	// cap a new plan is refused with a retryable error.
+	// per org and per gateway, and by the blocks they name in total. The
+	// gateway caps are shared fairly: when one is full, a plan from an org
+	// holding less takes the room of the least recently used plan of the org
+	// holding the most, so a few orgs cannot keep every other one out. Past
+	// the caps a new plan is refused with a retryable error.
 	maxUploadsPerOrg  = 4
 	maxUploadsTotal   = 64
 	maxLiveBlocks     = MaxPlanBlocks
@@ -81,6 +87,8 @@ type uploadState struct {
 	mu           sync.Mutex
 	missing      map[volimg.SHA]bool
 	expires      time.Time
+	deadline     time.Time // expires never passes it
+	used         time.Time // last use, for fair eviction
 }
 
 type uploadTable struct {
@@ -105,23 +113,89 @@ func (t *uploadTable) sweepLocked(now time.Time) {
 func (t *uploadTable) add(st *uploadState) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.sweepLocked(time.Now())
+	now := time.Now()
+	t.sweepLocked(now)
 	perOrg := 0
 	for _, u := range t.m {
 		if u.org == st.org {
 			perOrg++
 		}
 	}
-	retry := map[string]any{"retryable": true}
-	switch {
-	case perOrg >= maxUploadsPerOrg:
-		return apiErr(429, "rate_limited", fmt.Sprintf("at most %d uploads in progress per organization; commit or let one expire first", maxUploadsPerOrg), retry)
-	case len(t.m) >= maxUploadsTotal || t.blocks+st.nblocks > maxLiveBlocks:
-		return apiErr(503, "unavailable", "the volume gateway is at its limit of uploads in progress; retry shortly", retry)
+	if perOrg >= maxUploadsPerOrg {
+		return apiErr(429, "rate_limited", fmt.Sprintf("at most %d uploads in progress per organization; commit or let one expire first", maxUploadsPerOrg),
+			map[string]any{"retryable": true, "reason": "org_uploads", "retryAfterSeconds": 30})
+	}
+	for len(t.m) >= maxUploadsTotal || t.blocks+st.nblocks > maxLiveBlocks {
+		v := t.fairVictimLocked(st)
+		if v == nil {
+			return apiErr(503, "unavailable", "the volume gateway is at its limit of uploads in progress; retry shortly",
+				map[string]any{"retryable": true, "reason": "gateway_busy", "retryAfterSeconds": 5})
+		}
+		delete(t.m, v.id)
+		t.blocks -= v.nblocks
+	}
+	st.used = now
+	if st.deadline.IsZero() {
+		st.deadline = now.Add(maxUploadLifetime)
 	}
 	t.m[st.id] = st
 	t.blocks += st.nblocks
 	return nil
+}
+
+// fairVictimLocked picks the plan to give up for st when a gateway cap is
+// full: the least recently used plan of the org holding the most (plans when
+// the plan cap is full, blocks when the block cap is), and only while that
+// org would still hold more than st's org once st is in. Nil when the room
+// is held fairly already.
+func (t *uploadTable) fairVictimLocked(st *uploadState) *uploadState {
+	byBlocks := len(t.m) < maxUploadsTotal
+	type share struct {
+		plans, blocks int
+		lru           *uploadState
+	}
+	orgs := map[string]*share{}
+	for _, u := range t.m {
+		s := orgs[u.org]
+		if s == nil {
+			s = &share{}
+			orgs[u.org] = s
+		}
+		s.plans++
+		s.blocks += u.nblocks
+		if s.lru == nil || u.used.Before(s.lru.used) {
+			s.lru = u
+		}
+	}
+	mine := orgs[st.org]
+	if mine == nil {
+		mine = &share{}
+	}
+	weight := func(s *share) int {
+		if byBlocks {
+			return s.blocks
+		}
+		return s.plans
+	}
+	after := weight(mine) + 1
+	if byBlocks {
+		after = mine.blocks + st.nblocks
+	}
+	var top *share
+	var topOrg string
+	for org, s := range orgs {
+		if org == st.org {
+			continue
+		}
+		if top == nil || weight(s) > weight(top) || (weight(s) == weight(top) && s.lru.used.Before(top.lru.used)) {
+			top, topOrg = s, org
+		}
+	}
+	if top == nil || weight(top) <= after {
+		return nil
+	}
+	log.Printf("[volgw] upload %s of org %s gives way to a plan of org %s (fair share of the gateway's uploads)", top.lru.id, topOrg, st.org)
+	return top.lru
 }
 
 func (t *uploadTable) remove(id string) {
@@ -143,6 +217,10 @@ func (t *uploadTable) get(id, org, vol string) (*uploadState, error) {
 		return nil, apiErr(404, "not_found", "upload not found or expired", nil)
 	}
 	u.expires = now.Add(uploadTTL)
+	if !u.deadline.IsZero() && u.expires.After(u.deadline) {
+		u.expires = u.deadline
+	}
+	u.used = now
 	return u, nil
 }
 
@@ -289,7 +367,12 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 		wg.Add(1)
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			n, ok, err := g.storedLen(ctx, r.Org, s)
+			var n int64
+			var ok bool
+			err := volimg.Safely(func() (err error) {
+				n, ok, err = g.storedLen(ctx, r.Org, s)
+				return err
+			})
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -496,7 +579,11 @@ func (g *Gateway) prefetchTails(ctx context.Context, org string, files []planFil
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem }()
-			b, err := g.cfg.Store.Get(ctx, org, t.sha.String())
+			var b []byte
+			err := volimg.Safely(func() (err error) {
+				b, err = g.cfg.Store.Get(ctx, org, t.sha.String())
+				return err
+			})
 			if err == nil && len(b) != t.n {
 				err = badRequest(fmt.Sprintf("block %s is %d bytes; the plan lists it with %d", t.sha, len(b), t.n))
 			}

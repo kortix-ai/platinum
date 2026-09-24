@@ -238,7 +238,11 @@ func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e 
 			return ch
 		}
 		go func() {
-			b, err := g.cfg.Store.Get(ctx, org, sha.String())
+			var b []byte
+			err := volimg.Safely(func() (err error) {
+				b, err = g.cfg.Store.Get(ctx, org, sha.String())
+				return err
+			})
 			if err == nil && len(b) != volimg.BlockSize {
 				// A sha names bytes, not a length: never slice past them.
 				err = fmt.Errorf("volgw: block %s is %d bytes, not an image block", sha, len(b))
