@@ -52,7 +52,7 @@ async function ssh(alias: string, script: string, timeoutMs = 120_000): Promise<
 }
 
 /** Waits until the control plane would place on the host again: ready, volume-capable, reachable, beating since `since`. */
-async function waitSchedulable(alias: string, since: number, timeoutMs = 90_000) {
+async function waitSchedulable(alias: string, since: number, timeoutMs = 300_000) {
   const rig = loadRig();
   const ip = ipOf(alias);
   const end = Date.now() + timeoutMs;
@@ -62,8 +62,11 @@ async function waitSchedulable(alias: string, since: number, timeoutMs = 90_000)
       const r = await fetch(`${rig.cp}/v1/admin/hosts`, { headers: { authorization: `Bearer ${rig.adminToken}` } });
       const body: any = await r.json();
       const h = (Array.isArray(body) ? body : body.hosts ?? []).find((x: any) => x.internal_ip === ip);
-      last = JSON.stringify({ state: h?.state, vol_v: h?.vol_v, proxy_reachable: h?.proxy_reachable, last_heartbeat: h?.last_heartbeat });
-      if (h && h.state === 'ready' && Number(h.vol_v) >= 1 && h.proxy_reachable === true && Date.parse(h.last_heartbeat) > since) return;
+      // Cordoned hosts take no placements: after a reboot the edge proxy
+      // comes up a minute or two after the agent, cordoned edge_down meanwhile.
+      const cordoned = String(h?.metadata?.cordoned ?? '') === 'true';
+      last = JSON.stringify({ state: h?.state, vol_v: h?.vol_v, proxy_reachable: h?.proxy_reachable, cordoned: cordoned ? h?.metadata?.cordonReason ?? true : false, last_heartbeat: h?.last_heartbeat });
+      if (h && h.state === 'ready' && Number(h.vol_v) >= 1 && h.proxy_reachable === true && !cordoned && Date.parse(h.last_heartbeat) > since) return;
     } catch { /* retry */ }
     await Bun.sleep(1000);
   }

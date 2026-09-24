@@ -4,7 +4,7 @@
 // they read from the rig database; the only writes to it simulate a lost
 // host report and insert a rig template row.
 import { SQL } from 'bun';
-import { expectError, type Api } from '../lib/api';
+import { ApiError, expectError, type Api } from '../lib/api';
 import { hostctl } from '../lib/hostctl';
 import { Skip, type Ctx, type Sandbox, type Scenario } from '../lib/harness';
 import { bytes, chunks, guestWrite, MiB, s3, sha256, snapshot } from '../lib/util';
@@ -117,11 +117,21 @@ const poisonedMerge: Scenario = {
     await ctx.until('the job behind the poisoned one merges', async () => (await snapshot(ctx.api, v.id))[`/w${N}`] === `w${N}-v1`, 180_000, 2000);
     ctx.check(!(await snapshot(ctx.api, v.id))[`/w${P + 1}`], 'the poisoned changes are not on the head yet');
 
-    // Repair the object, then the admin retry merges the parked job.
+    // Repair the object, then the admin retry merges the parked job. If the
+    // mount got its resubmission through first, the job is superseded and
+    // the retry must refuse (it would re-apply stale bytes); either way the
+    // changes land exactly once.
     await client.write(key, original);
-    const r = await ctx.admin.http.json('POST', `/internal/admin/vol/merge-jobs/${job.id}/retry`, { body: {} });
-    ctx.eq(r.state, 'pending', 'admin retry requeues the job');
-    await ctx.until('the retried job merges', async () => (await snapshot(ctx.api, v.id))[`/w${P + 1}`] === `w${P + 1}-v1`, 120_000, 2000);
+    const r = await ctx.admin.http.json('POST', `/internal/admin/vol/merge-jobs/${job.id}/retry`, { body: {} }).catch((e) => e);
+    if (r instanceof ApiError) {
+      ctx.eq([r.status, r.code], [409, 'conflict'], 'a retry of a superseded job is refused');
+      const [sup] = await db()`SELECT superseded_at FROM volume_merge_jobs WHERE id = ${job.id}`;
+      ctx.check(sup?.superseded_at, 'the job was superseded by the mount committing its changes again');
+      ctx.log('   the mount resubmitted before the admin retry; retry refused as superseded');
+    } else {
+      ctx.eq(r.state, 'pending', 'admin retry requeues the job');
+    }
+    await ctx.until('the poisoned changes land', async () => (await snapshot(ctx.api, v.id))[`/w${P + 1}`] === `w${P + 1}-v1`, 180_000, 2000);
     ctx.eq(await alertingJobs(v.id), [], 'the alert clears');
     await writerOutage;
     const want: Record<string, string> = { '/seed': 'seed' };
@@ -201,6 +211,15 @@ const expiredAfterSweep: Scenario = {
     // instant); then this org's sweep with its clock 3 days ahead, so the
     // fresh objects count as older than the 48 h trash window.
     await db()`UPDATE volume_commits SET created_at = created_at - interval '10 days' WHERE volume_id = ${v.id}`;
+    // The sweep never takes an object newer than the org's oldest active
+    // intent (an upload in flight may reference it). An intent an earlier
+    // scenario's fault left behind holds until its lease runs out.
+    const [{ t0 }] = await db()`SELECT min(created_at) AS t0 FROM volume_commits WHERE volume_id = ${v.id} AND id = ${ids[0]}`;
+    await ctx.until('no older upload intent is active in the org', async () => {
+      const [{ n }] = await db()`SELECT count(*)::int AS n FROM volume_commit_intents WHERE org_id = ${ctx.rig.orgId} AND state = 'active'
+        AND created_at < ${t0}::timestamptz + interval '10 days'`;
+      return n === 0;
+    }, 900_000, 5000);
     const gc0 = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { org_id: 'org_rt_retention_only' }, timeoutMs: 600_000 });
     ctx.log(`   retention: ${JSON.stringify(gc0.retention)}`);
     const expired = await db()`SELECT id FROM volume_commits WHERE volume_id = ${v.id} AND expired_at IS NOT NULL AND purged_at IS NULL`;
