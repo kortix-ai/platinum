@@ -79,7 +79,7 @@ func decoder() *zstd.Decoder {
 // Encode wraps raw bytes in the wire envelope used for blocks, maps and index
 // pages. It returns raw unchanged when compression is off or does not pay.
 func Encode(raw []byte) []byte {
-	if !compress {
+	if !compress || incompressible(raw) {
 		return raw
 	}
 	out := make([]byte, 0, len(envelope)+len(raw)/2)
@@ -101,4 +101,19 @@ func Decode(blob []byte) ([]byte, error) {
 		return raw, nil
 	}
 	return blob, nil
+}
+
+// incompressible samples 32 KiB from the middle of a large object and
+// reports whether zstd saves under 3% on it. Random or already compressed
+// data (model weights, archives, media) then skips a full 1 MiB compression
+// that would be thrown away: a large commit of such blocks spent its CPU
+// there, enough to trip the host's CPU placement gate.
+func incompressible(raw []byte) bool {
+	const sample = 32 << 10
+	if len(raw) < 4*sample {
+		return false
+	}
+	mid := raw[len(raw)/2-sample/2 : len(raw)/2+sample/2]
+	out := encoder().EncodeAll(mid, make([]byte, 0, sample))
+	return len(out) > sample*97/100
 }

@@ -60,7 +60,12 @@ import (
 // blast radius — a cell-capable host stops being offered isolate work — and it
 // shipped past the first version of this guard because the list below only
 // named the two columns that had already burned us.
-var beatCapabilityFields = []string{"casTrashV", "secretsV", "runnerKinds"}
+//
+// The volume columns (hosts.vol_v, vol_config_fingerprint, vol_l1_bytes) are
+// the fourth: absent volV reads as 0, and a minimal beat took the host out of
+// volume placement and gateway duty until the next full beat. Every sender
+// adds them through volBeatFields.
+var beatCapabilityFields = []string{"casTrashV", "secretsV", "runnerKinds", "volBeatFields"}
 
 // heartbeatPost is how a beat is sent; both spellings appear in the tree
 // (fmt.Sprintf in the main loop, string concat elsewhere).

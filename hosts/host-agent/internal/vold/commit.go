@@ -308,6 +308,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}
 	tReplay := time.Since(t0)
 	dirty := e.bm.dirtyBlocks()
+	if len(dirty) >= 16 {
+		log.Printf("[vold] %s commit %s: uploading %d dirty blocks", m.key(), e.commitID, len(dirty))
+	}
 	stats := CommitStats{DirtyBlocks: len(dirty), PauseMs: e.pause.Milliseconds(), CrashConsistent: e.crash}
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil
 

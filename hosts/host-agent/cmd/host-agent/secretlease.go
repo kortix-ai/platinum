@@ -2162,6 +2162,7 @@ func publishSecretsCapability() error {
 		// the next 5 s beat.
 		"runnerKinds": advertisedRunnerKinds(),
 	}
+	volBeatFields(body)
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		return err
 	}

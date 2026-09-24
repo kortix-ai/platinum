@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -56,6 +57,37 @@ func volGatewayInit() {
 	}
 	volGW.Store(gw)
 	log.Printf("[host-agent] volume gateway ready (store root %s)", root)
+	volLoadGrantKeys()
+}
+
+// volGrantKeysFile keeps the last grant keyring the control plane sent (public
+// keys only), so a restarted agent serves the gateway at once instead of
+// answering 403 until its first heartbeat reply.
+func volGrantKeysFile() string { return filepath.Join(volDataDir(), "gw", "grant-keys.json") }
+
+type volSavedGrantKeys struct {
+	HostID string `json:"hostId"`
+	Ring   string `json:"ring"`
+}
+
+func volLoadGrantKeys() {
+	b, err := os.ReadFile(volGrantKeysFile())
+	if err != nil {
+		return
+	}
+	var saved volSavedGrantKeys
+	if json.Unmarshal(b, &saved) != nil || saved.HostID == "" || saved.HostID != hostID {
+		return
+	}
+	keys, _, err := regionalcache.DecodeGrantPublicKeyRing(saved.Ring)
+	if err != nil {
+		return
+	}
+	if gw := volGW.Load(); gw != nil && gw.SetGrantKeys(keys, hostID) == nil {
+		sig := hostID + "\x00" + saved.Ring
+		volGrantKeysSeen.Store(&sig)
+		log.Printf("[host-agent] volume gateway: %d saved grant key(s) installed", len(keys))
+	}
 }
 
 // volGWCP is the gateway's one host->CP call.
@@ -105,6 +137,12 @@ func volNoteGrantKeys(ring *volGrantKeyring) {
 	}
 	volGrantKeysSeen.Store(&sig)
 	log.Printf("[host-agent] volume gateway: %d grant key(s) installed (active %s)", len(keys), ring.ActiveKeyID)
+	if b, err := json.Marshal(volSavedGrantKeys{HostID: hostID, Ring: string(canonical)}); err == nil {
+		_ = os.MkdirAll(filepath.Dir(volGrantKeysFile()), 0o700)
+		if err := os.WriteFile(volGrantKeysFile(), b, 0o600); err != nil {
+			log.Printf("[host-agent] volume gateway: save grant keys: %v", err)
+		}
+	}
 }
 
 // volGatewayHTTP is the /v1/vol-gw/ handler on the :18048 listener. The

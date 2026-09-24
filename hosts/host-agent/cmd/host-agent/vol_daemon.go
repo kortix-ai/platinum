@@ -47,6 +47,7 @@ var (
 
 	volCapable    atomic.Bool  // heartbeat volV
 	volL1Bytes    atomic.Int64 // heartbeat volL1Bytes, refreshed by the supervisor
+	volDaemonPid  atomic.Int64 // the daemon the client talks to, watched for exit
 	volLastL2Wire atomic.Pointer[regionalCacheHeartbeatConfig]
 )
 
@@ -219,14 +220,26 @@ func startVolSupervisor(ctx context.Context) {
 	volRefreshCapability()
 	go func() {
 		defer guard("volSupervisor")
-		t := time.NewTicker(2 * time.Second)
+		// Every volume device stalls while no daemon serves it, so a dead
+		// daemon is noticed from its pid within a tick, not from three failed
+		// health checks six seconds later. The health check still catches a
+		// daemon that is alive but wedged.
+		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
-		fails, tick := 0, 0
+		fails, tick, checks := 0, 0, 0
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			}
+			if pid := volDaemonPid.Load(); pid > 0 && volClient() != nil && syscall.Kill(int(pid), 0) == syscall.ESRCH {
+				log.Printf("[host-agent] volumes: daemon pid=%d exited; restarting it", pid)
+				volSetClient(nil)
+				volDaemonPid.Store(0)
+			}
+			if checks++; checks%8 != 0 && volClient() != nil {
+				continue
 			}
 			c := volClient()
 			if c == nil {
@@ -273,6 +286,7 @@ func volEnsureDaemon(ctx context.Context) error {
 	cancel()
 	if err == nil && ver == agentVersion && !voldBinaryReplaced(pid) {
 		log.Printf("[host-agent] volumes: adopted running daemon pid=%d", pid)
+		volDaemonPid.Store(int64(pid))
 		volSetClient(c)
 		return volPushConfig(ctx)
 	}
@@ -304,6 +318,7 @@ func volEnsureDaemon(ctx context.Context) error {
 		cancel()
 		if err == nil && v == agentVersion {
 			log.Printf("[host-agent] volumes: daemon pid=%d up", cmd.Process.Pid)
+			volDaemonPid.Store(int64(cmd.Process.Pid))
 			volSetClient(c)
 			return volPushConfig(ctx)
 		}
@@ -408,6 +423,21 @@ func volCapabilityOK() bool {
 
 func volRefreshCapability() {
 	volCapable.Store(volClient() != nil && volCapabilityOK())
+}
+
+// volBeatFields adds the volume capability to a heartbeat body. Every beat
+// needs them, the minimal ones too (secret republish, snapshot orphan sweep):
+// the CP reads an absent volV as 0 and an absent fingerprint as none, and a
+// beat without them took the host out of volume placement and gateway duty
+// until the next full beat.
+func volBeatFields(body map[string]any) {
+	body["volV"] = volAdvertisedV()
+	if fp := volConfigFingerprint(); fp != "" {
+		body["volConfigFingerprint"] = fp
+	} else {
+		body["volConfigFingerprint"] = nil
+	}
+	body["volL1Bytes"] = volL1Bytes.Load()
 }
 
 // volAdvertisedV is the heartbeat's volV.

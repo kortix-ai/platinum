@@ -1699,13 +1699,7 @@ func heartbeatLoop(ctx context.Context) {
 			// Volumes: unconditional, a missing field reads as 0 (same discipline
 			// as casTrashV). The CP places mounts and gateways only on volV>=1
 			// hosts whose fingerprint matches the volume's storage.
-			body["volV"] = volAdvertisedV()
-			if fp := volConfigFingerprint(); fp != "" {
-				body["volConfigFingerprint"] = fp
-			} else {
-				body["volConfigFingerprint"] = nil
-			}
-			body["volL1Bytes"] = volL1Bytes.Load()
+			volBeatFields(body)
 			body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
 			// Which executors this host can run, for the CP's placement gate.
 			// Unconditional, same discipline as secretsV and casTrashV above: a
@@ -7213,9 +7207,16 @@ func readCPUStat() (total, idle, steal int64, ok bool) {
 			return 0, 0, 0, false
 		}
 		sum += v
-		if i == 4 {
-			idleVal = v
-		} // /proc/stat columns 1..N; field 4 (1-indexed) = idle
+		// /proc/stat columns 1..N; field 4 (1-indexed) = idle, 5 = iowait.
+		// iowait is idle time too: the CPU was free to run anything. It is
+		// not a load signal on this kernel line either, where a thread
+		// parked in io_uring_enter with requests outstanding counts as
+		// iowait: every volume device's server queues sit there, so one
+		// mount read as 66% busy on an idle 6-core host and the scheduler
+		// refused it as cpu_saturated.
+		if i == 4 || i == 5 {
+			idleVal += v
+		}
 		if i == 8 {
 			stealVal = v
 		} // field 8 = steal

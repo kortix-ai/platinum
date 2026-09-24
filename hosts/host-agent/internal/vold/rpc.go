@@ -321,25 +321,50 @@ func NewClient(path string) *Client {
 	return &Client{path: path, hc: &http.Client{Transport: tr}}
 }
 
+// daemonRestartWait bounds how long a call waits out a daemon that is being
+// restarted (killed, crashed, or handing off to a new build).
+const daemonRestartWait = 15 * time.Second
+
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
-	var rd io.Reader
+	var raw []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return err
 		}
-		rd = bytes.NewReader(b)
+		raw = b
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://vold/v1/"+path, rd)
-	if err != nil {
-		return err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return err
+	// A call that could not even connect never reached the daemon, so it is
+	// safe to send again once the supervisor has a daemon back: a sandbox
+	// create or a commit then sees latency instead of failing. The liveness
+	// probes (version, stats) answer at once: that failure is their signal.
+	probe := path == "version" || path == "stats"
+	start := time.Now()
+	var resp *http.Response
+	for {
+		var rd io.Reader
+		if raw != nil {
+			rd = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, "http://vold/v1/"+path, rd)
+		if err != nil {
+			return err
+		}
+		if raw != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err = c.hc.Do(req)
+		if err == nil {
+			break
+		}
+		if probe || !isDialFailure(err) || ctx.Err() != nil || time.Since(start) > daemonRestartWait {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -469,4 +494,11 @@ func (c *Client) EvictL1(ctx context.Context, target int64) (int64, error) {
 	}
 	err := c.do(ctx, http.MethodPost, "l1/evict", map[string]any{"target": target}, &out)
 	return out.Freed, err
+}
+
+// isDialFailure reports whether err is a failure to connect to the daemon's
+// socket (absent, or nobody listening), as opposed to one mid-request.
+func isDialFailure(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
