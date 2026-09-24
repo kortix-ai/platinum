@@ -189,7 +189,11 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 	}
 	ch := make(chan res, 2)
 	go func() {
-		raw, err := t.get(ctx, org, sha)
+		var raw []byte
+		err := safely(func() (err error) {
+			raw, err = t.get(ctx, org, sha)
+			return err
+		})
 		ch <- res{raw, err, true}
 	}()
 	timer := time.NewTimer(t.hedge)
@@ -199,7 +203,11 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 		s3Started = true
 		pending++
 		go func() {
-			raw, err := s3(ctx)
+			var raw []byte
+			err := safely(func() (err error) {
+				raw, err = s3(ctx)
+				return err
+			})
 			ch <- res{raw, err, false}
 		}()
 	}

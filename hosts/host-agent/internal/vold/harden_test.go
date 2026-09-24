@@ -258,3 +258,89 @@ func TestL1KeepsPinnedBlocks(t *testing.T) {
 		t.Fatal("unpin did not release, or a pin taken at startup was dropped")
 	}
 }
+
+// A generation that is reopened for a new VM gets written into again: its
+// overlays stop being durable as of the close. Synced must go with the
+// reopen, or a reboot before the next close finishes makeDurable adopts
+// torn overlays as a durable closed mount.
+func TestReopenClearsSynced(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.BootID = "before"
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeAt(context.Background(), []byte("first stop"), 3*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	m.st.Closed = true
+	if err := m.makeDurable(); err != nil {
+		t.Fatal(err)
+	}
+	m.stMu.Lock()
+	err := m.reopenLocked(MountSpec{SandboxID: "sbx", JailDir: t.TempDir()})
+	m.stMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := readState(t, m.dir); st.Synced || st.Closed {
+		t.Fatalf("state after reopen: closed=%v synced=%v", st.Closed, st.Synced)
+	}
+	// The next stop records the close before makeDurable runs (or fails).
+	m.stMu.Lock()
+	m.markClosedLocked()
+	m.stMu.Unlock()
+	if st := readState(t, m.dir); !st.Closed || st.Synced {
+		t.Fatalf("state after close: closed=%v synced=%v", st.Closed, st.Synced)
+	}
+	m.closeFiles()
+	m.d.bootID = "after"
+	if got, err := m.d.recoverOne(m.dir); err != nil || got != nil {
+		t.Fatalf("a reboot adopted overlays never made durable after the reopen: %v %v", got, err)
+	}
+}
+
+// A clean closed mount whose side commits are still queued is not settled:
+// it must survive a reboot to keep following them to head.
+func TestCleanClosedMountWithPendingJobsIsDurable(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.PendingJobs = []pendingJob{{JobID: "vj_1", CommitID: "vc_1", BaseID: "vc_0"}}
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(context.Background(), CloseOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if st := readState(t, m.dir); !st.Closed || !st.Synced || len(st.PendingJobs) != 1 {
+		t.Fatalf("state after close: %+v", st)
+	}
+}
+
+// Reopening an unflushed generation that is gone never builds a fresh
+// device from the ref it first opened at (older than its own writes).
+func TestReopenOfAGoneGenerationIsRefused(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	spec := MountSpec{VolMount: VolMount{MountID: "vm_gone", Generation: 3, Reopen: true,
+		Commit: CommitRef{CommitID: "vc_stale"}}, SandboxID: "sbx", JailDir: t.TempDir()}
+	if _, err := m.d.Open(context.Background(), spec); !errors.Is(err, ErrGenerationGone) {
+		t.Fatalf("open = %v, want generation_gone", err)
+	}
+	// A fallback that is not a later generation of the same mount is not
+	// taken either.
+	spec.Fallback = &VolMount{MountID: "vm_other", Generation: 4}
+	if _, err := m.d.Open(context.Background(), spec); !errors.Is(err, ErrGenerationGone) {
+		t.Fatalf("open with a foreign fallback = %v", err)
+	}
+}
+
+func readState(t *testing.T, dir string) mountState {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st mountState
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}

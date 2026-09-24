@@ -2693,7 +2693,18 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
-			volAfterBoot(ctx, p.SandboxID)
+			if refused := volAfterBoot(ctx, p.SandboxID); refused != nil {
+				// The template's agent cannot mount volumes: a sandbox created
+				// with volumes must not run without them (writes would land on
+				// its rootfs). The result carries the code and the caps the CP
+				// records on the template, so the next create is refused up front.
+				stopVM(p.SandboxID)
+				refused.closeDisks()
+				errMsg = refused.Error()
+				result = map[string]any{"code": refused.Code, "guestCaps": refused.GuestCaps}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				break
+			}
 			// Finish a create-time transform policy: the nft half was in force
 			// before the guest booted, but importing the MITM authority into
 			// its trust store needs an agent to talk to. Synchronous on purpose
@@ -4695,6 +4706,9 @@ func handle(ctx context.Context, c hostCommand) {
 		errMsg = "unknown op: " + c.Op
 	}
 
+	if errMsg == "" {
+		result = volBootResult(c.Op, result, stateUpdate)
+	}
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
@@ -4751,7 +4765,8 @@ func handle(ctx context.Context, c hostCommand) {
 		// it warn. See isDataDiskHeadroomDeferral.
 		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
-			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) {
+			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) &&
+			!isTemplateVolumeRefusal(result) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {

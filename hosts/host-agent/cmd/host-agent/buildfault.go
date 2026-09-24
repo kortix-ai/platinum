@@ -106,3 +106,11 @@ func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	}
 	return tenantInputUnusable.MatchString(errMsg + "\n" + logs)
 }
+
+// isTemplateVolumeRefusal: a create refused because the tenant's template
+// predates volume support. The CP answers the tenant with 409 and refuses the
+// next create up front; nothing on the host is broken, so it does not page.
+func isTemplateVolumeRefusal(result any) bool {
+	r, ok := result.(map[string]any)
+	return ok && r["code"] == volTemplateLacksSupport
+}

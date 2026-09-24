@@ -325,7 +325,9 @@ func (m *Mount) readAt(ctx context.Context, p []byte, off int64) error {
 	return ls.readAt(ctx, m, p, off, false)
 }
 
-// readBase implements blockReader for the mount's own reads.
+// readBase implements blockReader for the mount's own reads. Their lane is
+// "r/" (volimg.DemandLanePrefix): the store keeps slots for it that hedges,
+// commits and a lowered share cannot take.
 func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
 	miss, err := m.d.readBlock(m.d.lane(ctx, "r/"+m.key()), m.org(), sha, p, off, m.st.Policy.L2)
 	if miss {

@@ -236,7 +236,17 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 	dir := d.mountDir(spec.MountID, spec.Generation)
 	var m *Mount
 	var err error
-	if _, serr := os.Stat(filepath.Join(dir, "state.json")); serr == nil {
+	_, serr := os.Stat(filepath.Join(dir, "state.json"))
+	if serr != nil && spec.Reopen {
+		if spec.Fallback == nil || spec.Fallback.Reopen || spec.Fallback.MountID != spec.MountID || spec.Fallback.Generation <= spec.Generation {
+			return nil, ErrGenerationGone
+		}
+		log.Printf("[vold] %s: the unflushed generation is gone; opening generation %d at %s", key, spec.Fallback.Generation, spec.Fallback.Commit.CommitID)
+		next := spec
+		next.VolMount = *spec.Fallback
+		return d.Open(ctx, next)
+	}
+	if serr == nil {
 		m, err = d.load(dir)
 		if err == nil && spec.Restore && !m.restorable() {
 			m.closeFiles()
@@ -248,12 +258,15 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		}
 		if err == nil {
 			m.stMu.Lock()
-			m.st.Closed = false
-			m.st.SandboxID = spec.SandboxID
-			m.st.JailDir = spec.JailDir
-			m.st.MountPath = spec.MountPath
-			m.st.Policy = spec.Policy
+			rerr := m.reopenLocked(spec)
 			m.stMu.Unlock()
+			if rerr != nil {
+				m.closeFiles()
+				if rm, lerr := d.recoverOne(dir); lerr != nil || rm == nil {
+					log.Printf("[vold] %s: reload after a failed reopen: %v", key, lerr)
+				}
+				return nil, fmt.Errorf("vold: reopen %s: %w", key, rerr)
+			}
 		}
 	} else {
 		m, err = d.create(ctx, dir, spec)
@@ -443,22 +456,26 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			body, err := d.getSegment(ctx, org, sha)
-			if err != nil {
+			// Outside the caller's recover: a segment that trips a decoder
+			// bug fails this open, never the daemon.
+			if err := safely(func() error {
+				body, err := d.getSegment(ctx, org, sha)
+				if err != nil {
+					return err
+				}
+				shas, err := DecodeSegment(body)
+				if err != nil {
+					return fmt.Errorf("segment %s: %w", sha, err)
+				}
+				lo := int64(i) * SegmentBlocks
+				if lo+int64(len(shas)) > nb {
+					return fmt.Errorf("segment %s overruns the image", sha)
+				}
+				copy(m.Blocks[lo:], shas)
+				return nil
+			}); err != nil {
 				errs <- err
-				return
 			}
-			shas, err := DecodeSegment(body)
-			if err != nil {
-				errs <- fmt.Errorf("segment %s: %w", sha, err)
-				return
-			}
-			lo := int64(i) * SegmentBlocks
-			if lo+int64(len(shas)) > nb {
-				errs <- fmt.Errorf("segment %s overruns the image", sha)
-				return
-			}
-			copy(m.Blocks[lo:], shas)
 		}(i, *s)
 	}
 	wg.Wait()
@@ -519,7 +536,10 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 	}
 	go func() {
 		defer func() { <-d.raSem }()
-		_, _ = d.l1.Ensure(d.ctx, org, h, func(c context.Context) ([]byte, error) { return d.fetch(c, org, h, false) })
+		_ = safely(func() error {
+			_, err := d.l1.Ensure(d.ctx, org, h, func(c context.Context) ([]byte, error) { return d.fetch(c, org, h, false) })
+			return err
+		})
 	}()
 }
 

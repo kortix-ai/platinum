@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -70,7 +71,16 @@ func (volGuest) Caps(ctx context.Context, sandboxID string) ([]string, error) {
 		return nil, err
 	}
 	if !r.OK {
-		return nil, nil // an agent too old for agent_info has no vol verbs
+		// Only an agent too old for agent_info is evidence of no vol verbs.
+		// Any other refusal says nothing about the template, and a negative
+		// recorded from it would refuse volumes on it for every sandbox.
+		if strings.HasPrefix(r.Error, "unknown op") {
+			return []string{}, nil
+		}
+		return nil, fmt.Errorf("guest agent_info: %s", r.Error)
+	}
+	if r.Caps == nil {
+		return []string{}, nil
 	}
 	return r.Caps, nil
 }

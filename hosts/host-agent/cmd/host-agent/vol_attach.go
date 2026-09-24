@@ -88,6 +88,11 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 			}
 			return fmt.Errorf("open volume mount %s: %w", m.MountID, err)
 		}
+		if m.Reopen && m.Fallback != nil && mi.Generation == m.Fallback.Generation {
+			// The unflushed generation was gone: the daemon opened the next
+			// one at head, and that is what the mount report must name.
+			m = *m.Fallback
+		}
 		disks = append(disks, volBootDisk{Mount: m, Device: mi.Device})
 	}
 	volBootMu.Lock()
@@ -167,17 +172,87 @@ func volGuestSupport(ctx context.Context, sandboxID string) (bool, []string, err
 	return false, caps, nil
 }
 
-func volUnsupportedErr() error {
+func volUnsupportedErr() *vold.CodedError {
 	return &vold.CodedError{Code: volTemplateLacksSupport,
 		Msg: "the sandbox's template predates volume support (its agent cannot mount volumes); rebuild the template"}
+}
+
+// volBootOps are the ops that boot a guest; their result carries the guest's
+// caps (templates.guest_caps on the CP) whenever the probe got an answer.
+var volBootOps = map[string]bool{
+	"sandbox.create":              true,
+	"sandbox.start":               true,
+	"sandbox.restore_from_backup": true,
+	"sandbox.resize_boot":         true,
+}
+
+// volBootResult adds guestCaps to the result of a boot op that left the
+// guest running, so the CP knows the template's volume support before the
+// first mount. sandbox.resize_boot reports before its guest is up, so its
+// result has none: the mount reports of that boot carry the caps instead.
+// A probe that gets no answer adds nothing (no evidence either way).
+func volBootResult(op string, result any, stateUpdate map[string]any) any {
+	if !volBootOps[op] || op == "sandbox.resize_boot" || stateUpdate == nil || stateUpdate["state"] != "running" {
+		return result
+	}
+	id, _ := stateUpdate["sandboxId"].(string)
+	if id == "" {
+		return result
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	caps, err := (volGuest{}).Caps(ctx, id)
+	cancel()
+	if err != nil {
+		log.Printf("[host-agent] %s: guest caps after %s: %v", id, op, err)
+		return result
+	}
+	return volWithCaps(result, caps)
+}
+
+// volWithCaps sets guestCaps on a command result (a nil result becomes one).
+func volWithCaps(result any, caps []string) any {
+	if caps == nil {
+		caps = []string{}
+	}
+	switch r := result.(type) {
+	case nil:
+		return map[string]any{"guestCaps": caps}
+	case map[string]any:
+		r["guestCaps"] = caps
+		return r
+	}
+	return result
+}
+
+// volBootRefused is volAfterBoot's answer when the guest's agent has no
+// volume verbs: the boot's disks are still attached, so the caller that fails
+// the boot stops the VM first and then closes them.
+type volBootRefused struct {
+	*vold.CodedError
+	disks []volBootDisk
+}
+
+// closeDisks drops the refused boot's devices. The VM must already be down.
+func (r *volBootRefused) closeDisks() {
+	c := volClient()
+	if c == nil {
+		return
+	}
+	for _, d := range r.disks {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = c.Close(ctx, d.Mount.MountID, d.Mount.Generation, true, false)
+		cancel()
+	}
 }
 
 // volAfterBoot mounts every prepared disk in the guest and reports it. A
 // mount that fails is reported with its error. A guest whose agent has no
 // volume verbs (a template built before volumes) is reported failed with
-// template_lacks_volume_support, so the CP fails the sandbox instead of
-// letting it run with an empty directory where the volume should be.
-func volAfterBoot(ctx context.Context, sandboxID string) {
+// template_lacks_volume_support and the refusal is returned: sandbox.create
+// fails on it rather than run with an empty directory where the volume should
+// be. A later boot of an existing sandbox keeps running (the CP refuses new
+// attaches for that template up front).
+func volAfterBoot(ctx context.Context, sandboxID string) *volBootRefused {
 	volBootMu.Lock()
 	disks := volBootDisks[sandboxID]
 	delete(volBootDisks, sandboxID)
@@ -189,15 +264,24 @@ func volAfterBoot(ctx context.Context, sandboxID string) {
 		}
 	}()
 	if len(disks) == 0 {
-		return
+		return nil
 	}
 	supported, caps, cerr := volGuestSupport(ctx, sandboxID)
 	steps.mark("caps")
+	var refused *volBootRefused
+	if cerr == nil && !supported {
+		ce := volUnsupportedErr()
+		ce.GuestCaps = caps
+		if ce.GuestCaps == nil {
+			ce.GuestCaps = []string{}
+		}
+		refused = &volBootRefused{CodedError: ce, disks: disks}
+	}
 	for _, d := range disks {
-		if cerr == nil && !supported {
+		if refused != nil {
 			log.Printf("[host-agent] %s: guest agent has no %s capability; volume %s at %s is not mounted", sandboxID, vold.GuestCap, d.Mount.MountID, d.Mount.MountPath)
 			volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, Generation: d.Mount.Generation,
-				GuestCaps: caps, Error: volUnsupportedErr().(*vold.CodedError).Msg})
+				GuestCaps: caps, Error: volUnsupportedErr().Msg})
 			continue
 		}
 		_, err := volGuest{}.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: d.Device.Serial, MountPath: d.Mount.MountPath, ReadOnly: d.Mount.ReadOnly})
@@ -211,9 +295,16 @@ func volAfterBoot(ctx context.Context, sandboxID string) {
 				r.State, r.Code = "failed", volTemplateLacksSupport
 			}
 		}
+		if cerr == nil {
+			// Every report of a boot carries the caps the probe saw, so the
+			// CP learns them even from a boot op that answers before the
+			// guest is up (sandbox.resize_boot).
+			r.GuestCaps = caps
+		}
 		volReport(sandboxID, d.Mount.MountID, r)
 		steps.mark("report")
 	}
+	return refused
 }
 
 // volAbortBoot drops the devices of a boot that failed.
@@ -290,6 +381,9 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 			if ce.Holders != nil {
 				r["holders"] = ce.Holders
 			}
+			if ce.GuestCaps != nil {
+				r["guestCaps"] = ce.GuestCaps
+			}
 			return r, err.Error(), true
 		}
 		return map[string]any{"code": "commit_failed", "retryable": true}, err.Error(), true
@@ -353,9 +447,15 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	rollback := func() {
 		_, _ = c.Close(context.Background(), p.Mount.MountID, p.Mount.Generation, true, false)
 	}
-	if ok, _, cerr := volGuestSupport(ctx, p.SandboxID); cerr == nil && !ok {
+	ok, caps, cerr := volGuestSupport(ctx, p.SandboxID)
+	if cerr == nil && !ok {
 		rollback()
-		return nil, volUnsupportedErr()
+		ue := volUnsupportedErr()
+		ue.GuestCaps = caps
+		if ue.GuestCaps == nil {
+			ue.GuestCaps = []string{}
+		}
+		return nil, ue
 	}
 	steps.mark("caps")
 	volEnsureHelperListener(p.SandboxID)
@@ -373,10 +473,14 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	volReport(p.SandboxID, p.Mount.MountID, vold.MountReport{State: "mounted", Generation: p.Mount.Generation,
 		MountedCommitID: p.Mount.Commit.CommitID, BaseCommitID: p.Mount.BaseCommitID, DeviceID: d.CHID, Serial: d.Serial})
-	return map[string]any{
+	res := map[string]any{
 		"mountId": p.Mount.MountID, "deviceId": d.CHID, "serial": d.Serial, "guestDevice": guestDev,
 		"generation": p.Mount.Generation, "mountedCommitId": p.Mount.Commit.CommitID,
-	}, nil
+	}
+	if cerr == nil {
+		res["guestCaps"] = caps
+	}
+	return res, nil
 }
 
 func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {

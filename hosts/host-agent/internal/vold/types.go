@@ -54,6 +54,14 @@ type VolMount struct {
 	BaseCommitID string    `json:"baseCommitId"`
 	S3Prefix     string    `json:"s3Prefix"`
 	Policy       Policy    `json:"policy"`
+	// Reopen marks a generation left unflushed on this host: Open reattaches
+	// its overlays. Commit is then the ref the generation first opened at,
+	// older than its own writes, so a fresh device is never built from it.
+	// When the generation is gone (drained and retired before the control
+	// plane heard), Open opens Fallback instead (the next generation, at
+	// head), or fails with generation_gone when there is none.
+	Reopen   bool      `json:"reopen,omitempty"`
+	Fallback *VolMount `json:"fallback,omitempty"`
 }
 
 // MountSpec is what Daemon.Open needs: the mount plus where its sandbox lives.
@@ -297,6 +305,9 @@ type CodedError struct {
 	Msg       string
 	Retryable bool
 	Holders   []Holder
+	// GuestCaps go with template_lacks_volume_support: what the guest's
+	// agent said it can do.
+	GuestCaps []string
 }
 
 func (e *CodedError) Error() string { return e.Code + ": " + e.Msg }
@@ -304,9 +315,10 @@ func (e *CodedError) Error() string { return e.Code + ": " + e.Msg }
 func coded(code, msg string) error { return &CodedError{Code: code, Msg: msg} }
 
 var (
-	ErrReadOnly      = coded("read_only_mount", "the mount is read-only")
-	ErrNotFound      = errors.New("vold: mount not found")
-	ErrClosed        = errors.New("vold: mount closed")
-	ErrNoIndexer     = errors.New("vold: no index builder configured")
-	ErrStoreDisabled = errors.New("vold: object storage is not configured")
+	ErrReadOnly       = coded("read_only_mount", "the mount is read-only")
+	ErrNotFound       = errors.New("vold: mount not found")
+	ErrGenerationGone = coded("generation_gone", "the unflushed generation to reopen is no longer on this host")
+	ErrClosed         = errors.New("vold: mount closed")
+	ErrNoIndexer      = errors.New("vold: no index builder configured")
+	ErrStoreDisabled  = errors.New("vold: object storage is not configured")
 )

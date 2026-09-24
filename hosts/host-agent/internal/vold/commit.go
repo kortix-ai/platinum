@@ -1325,22 +1325,53 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 		_ = os.Remove(m.device.NodePath)
 	}
 	m.stMu.Lock()
-	m.st.Closed = true
-	m.st.DevID = -1
-	_ = m.saveStateLocked()
+	m.markClosedLocked()
 	m.stMu.Unlock()
 	if o.Discard || m.st.ReadOnly || m.settled() {
 		m.stopLoop()
 		m.d.retire(m)
 		return err
 	}
+	// Dirty, or clean with side commits still to follow to head: either way
+	// the mount outlives its VM, so its state must outlive a reboot too.
+	if serr := m.makeDurable(); serr != nil {
+		log.Printf("[vold] %s make overlays durable: %v (a host reboot would lose them)", m.key(), serr)
+	}
 	if !m.isClean() {
-		if serr := m.makeDurable(); serr != nil {
-			log.Printf("[vold] %s make overlays durable: %v (a host reboot would lose them)", m.key(), serr)
-		}
 		log.Printf("[vold] %s closed with uncommitted data; it keeps retrying its commit", m.key())
 	}
 	return err
+}
+
+// markClosedLocked records the close. Synced is cleared first: the overlays
+// hold whatever the guest wrote since they were last made durable, and a
+// reboot must not adopt them as durable until makeDurable says so again.
+// Callers hold stMu.
+func (m *Mount) markClosedLocked() {
+	m.st.Closed = true
+	m.st.Synced = false
+	m.st.DevID = -1
+	_ = m.saveStateLocked()
+}
+
+// reopenLocked reattaches a closed generation to a new VM. From here on the
+// guest writes into the overlays again, so they are no longer durable as of
+// the close: Synced goes, and the state says so before any write lands.
+// Callers hold stMu.
+func (m *Mount) reopenLocked(spec MountSpec) error {
+	m.st.Closed = false
+	m.st.Synced = false
+	m.st.SandboxID = spec.SandboxID
+	m.st.JailDir = spec.JailDir
+	m.st.MountPath = spec.MountPath
+	m.st.Policy = spec.Policy
+	// Synced, not the usual rename: a crash must not find the old state
+	// (closed, synced) over overlays the new guest has written into.
+	b, err := json.MarshalIndent(&m.st, "", " ")
+	if err != nil {
+		return err
+	}
+	return writeFileSynced(filepath.Join(m.dir, "state.json"), b)
 }
 
 // retire forgets a mount and removes its state once no reader can reach it.
