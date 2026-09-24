@@ -152,13 +152,18 @@ func (l *L1) scan() {
 		mtime time.Time
 	}
 	var all []found
+	start := time.Now()
 	_ = filepath.WalkDir(l.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
 		name := d.Name()
 		if strings.Contains(name, ".tmp") {
-			_ = os.Remove(p)
+			// Only a previous process's leftovers: an insert running beside
+			// this scan owns its temp file until it renames it.
+			if info, err := d.Info(); err == nil && info.ModTime().Before(start) {
+				_ = os.Remove(p)
+			}
 			return nil
 		}
 		if len(name) != 64 {
