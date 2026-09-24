@@ -474,6 +474,8 @@ func handle(c net.Conn) {
 			out = doVolUnmount(r)
 		case "vol_busy":
 			out = doVolBusy(r)
+		case "vol_sync":
+			out = doVolSync(r)
 		case "vol_freeze":
 			out = doVolFreeze(r)
 		case "vol_thaw":

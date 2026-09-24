@@ -639,6 +639,29 @@ func volMountPointForSerial(serial string) (string, resp, bool) {
 	return mps[0], resp{}, true
 }
 
+// doVolSync writes one volume's dirty data back (syncfs), without freezing
+// it. The host calls it before a commit's freeze: when the sync leaves
+// nothing new on the device, the commit is a no-op and the guest is never
+// paused; otherwise the freeze that follows has little left to write.
+func doVolSync(r req) resp {
+	if !isVolSerial(r.Serial) {
+		return volFail(volErrBadRequest, "invalid serial")
+	}
+	mp, fail, ok := volMountPointForSerial(r.Serial)
+	if !ok {
+		return fail
+	}
+	f, err := os.Open(mp)
+	if err != nil {
+		return volFail(volErrFreezeFailed, "open "+mp+": "+err.Error())
+	}
+	defer f.Close()
+	if err := unix.Syncfs(int(f.Fd())); err != nil {
+		return volFail(volErrFreezeFailed, "syncfs "+mp+": "+err.Error())
+	}
+	return resp{OK: true}
+}
+
 func doVolFreeze(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
