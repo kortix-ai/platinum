@@ -535,7 +535,7 @@ export function startVisibilityTimeoutS(diskGb: number | null | undefined): numb
 // sandbox.stop in 35 minutes) even 2 GiB backups fell to 4.5-7.3 MiB/s.
 //
 // THE CAP IS LOAD-BEARING, and it is bounded by the backup interval rather than
-// by politeness. A backup occupies one of the host's two archiveGate slots
+// by politeness. A backup occupies one of the host's archiveGate slots
 // (buildio.go) and one of BACKUP_INFLIGHT_PER_HOST for its whole life, so a
 // deadline longer than backup_interval_min lets one sandbox's stuck upload push
 // the host's other sandboxes past the staleBackups alert window

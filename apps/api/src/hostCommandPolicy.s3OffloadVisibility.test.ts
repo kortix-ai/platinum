@@ -114,7 +114,7 @@ describe('backup visibility timeout vs the host upload budget', () => {
   });
 
   test('it stays inside the backup interval so one stuck upload cannot starve a host', () => {
-    // A backup holds one of archiveGate's two host-wide slots and one of
+    // A backup holds one of archiveGate's host-wide slots and one of
     // BACKUP_INFLIGHT_PER_HOST for its whole life. A deadline past
     // backup_interval_min (3600 s by default) would let one sandbox's stuck
     // upload push the host's others past the staleBackups window.

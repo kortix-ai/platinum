@@ -617,12 +617,28 @@ func releaseBuildSlot() { <-buildGate }
 // STILL MORE archives: a self-reinforcing storm that pegged all 48 cores and
 // starved guest boots into runtime_not_ready_timeout (the 2026-07-21 incident).
 //
-// Cap = 2 (shared across archive AND backup, since both hit the same disk+NIC):
-// enough that two tenants' captures make progress, few enough that concurrent
-// uploads each get real NIC bandwidth and finish within their deadline. Excess
-// ops queue on the channel — each runs in its own command goroutine (handle()),
-// so nothing user-facing blocks; the capture just completes a little later.
-var archiveGate = make(chan struct{}, 2)
+// Cap = 4 (shared across archive AND backup, since both hit the same disk+NIC).
+// Excess ops queue on the channel — each runs in its own command goroutine
+// (handle()), so nothing user-facing blocks; the capture just completes later.
+//
+// It was 2 until 2026-09-24, and 2 had stopped covering demand. Every running
+// sandbox is backed up hourly, so a host needs one backup per running sandbox
+// per hour. Measured on prod that evening (host_commands, 90 min):
+//
+//	host   running   achieved/h   backup p50   p90
+//	.121      60        22.7        4.1 min   5.1 min
+//	.124      58        22.7
+//	.125      49        26.0
+//	.126      60        24.7
+//
+// 2 slots x ~4 min is ~29/h at best against 49-60/h of demand, so copies aged
+// to the 6 h backup_stale line on every busy host (12 sandboxes at once). The
+// 4 minutes are not NIC: ~2 GB in 4 min is ~8 MB/s. They are `zstd -T2` plus
+// the verify pass, both at nice 19 on hosts idling at 35-55% of 240 vCPU, so a
+// wider gate buys throughput instead of contention. The NIC bound below still
+// holds at 8, far under the ~21 that stormed, and each backup's reflink still
+// waits on reflinkGate, which this does not widen.
+var archiveGate = make(chan struct{}, 4)
 
 func acquireArchiveSlot() { archiveGate <- struct{}{} }
 func releaseArchiveSlot() { <-archiveGate }
@@ -636,7 +652,7 @@ func releaseArchiveSlot() { <-archiveGate }
 // one deadlines and RECOVERY ITSELF fails, the same shape as the 2026-07-21
 // archive storm. Kept SEPARATE from archiveGate so a background archive burst
 // can't block a foreground user resume (and vice-versa); max concurrent NIC
-// byte-movers is now archiveGate(2) + heavyOpsGate(2) + buildGate(2) = 6, far
+// byte-movers is now archiveGate(4) + heavyOpsGate(2) + buildGate(2) = 8, far
 // under the ~21 that stormed. Excess ops queue on the channel — each runs in its
 // own command goroutine (handle()), so nothing user-facing blocks.
 // PRIORITY, added 2026-08-09. The comment above ends "nothing user-facing
@@ -667,8 +683,8 @@ func releaseArchiveSlot() { <-archiveGate }
 // moved and re-runs the whole thing later, which is worse for the disk this is
 // protecting. Rule 1 is what makes preemption unnecessary.
 //
-// Total NIC byte-movers is unchanged at archiveGate(2) + heavyOpsGate(2) +
-// buildGate(2) = 6, so the 2026-07-21 storm bound still holds.
+// Total NIC byte-movers is archiveGate(4) + heavyOpsGate(2) + buildGate(2) = 8
+// (archiveGate widened 2026-09-24), so the 2026-07-21 storm bound still holds.
 //
 // THAT SENTENCE IS A NIC BUDGET AND IT IS ONLY A NIC BUDGET. It was read on
 // 2026-08-13 as if it were the host's whole I/O budget, and read that way it
@@ -1522,7 +1538,8 @@ var backupPauseGate = make(chan struct{}, 1)
 // clone, n=161. A create must never wait on one of those, and now it cannot.
 //
 // This does NOT raise any per-class cap. cloneGate stays 4, backupPauseGate
-// stays 1, archiveGate/heavyOpsGate/buildGate stay 2 each. Those still bound
+// stays 1, heavyOpsGate/buildGate stay 2 each, and archiveGate (4 since
+// 2026-09-24, for backup throughput) still sends its reflink step through here. Those still bound
 // their class, still carry the fg/bg priority the class needs, and now funnel
 // into one bound on the disk.
 //

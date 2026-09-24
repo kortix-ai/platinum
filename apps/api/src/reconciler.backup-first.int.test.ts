@@ -211,11 +211,14 @@ describe('priority: the sandbox with NO copy goes first', () => {
   dbTest('the cap is per host — every host fills in the same cycle', async () => {
     // The cap is per host, not global, so a big fleet is not serialised behind
     // one machine. What changed is how much each host gets: archiveGate's free
-    // slots, not one. 3 hosts x 2 due = 6 claimed, evenly.
+    // slots, not one. 3 hosts x a full gate's worth due = 3 x the cap, evenly.
     const hs = [await host(), await host(), await host()];
     const made: string[] = [];
-    for (const h of hs) { made.push(await sbx(h, { createdMinAgo: 20, lastBackupMin: null }));
-                          made.push(await sbx(h, { createdMinAgo: 15, lastBackupMin: null })); }
+    for (const h of hs) {
+      for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST; i++) {
+        made.push(await sbx(h, { createdMinAgo: 20 - i, lastBackupMin: null }));
+      }
+    }
     // Scoped to the hosts this test owns: other suites' fixtures are legitimately
     // claimed in the same cycle, and counting them would assert about the machine
     // rather than about the cap.
@@ -312,10 +315,10 @@ describe('the per-host IN-FLIGHT cap (not just one claim per cycle)', () => {
   });
 
   dbTest('the cap matches what the host can actually run at once', () => {
-    // hosts/host-agent/cmd/host-agent/buildio.go: archiveGate = make(chan struct{}, 2)
+    // hosts/host-agent/cmd/host-agent/buildio.go: archiveGate = make(chan struct{}, N)
     // covers sandbox.archive AND sandbox.backup end-to-end (clone+tar+upload).
     // Enqueuing beyond it does not start work, it only grows a queue the CP then
-    // reports as in-flight. Above 2 is pointless; below 2 costs throughput.
+    // reports as in-flight. Above N is pointless; below N costs throughput.
     const goSrc = readFileSync(
       join(import.meta.dir, '../../../hosts/host-agent/cmd/host-agent/buildio.go'), 'utf8');
     const m = goSrc.match(/var archiveGate = make\(chan struct\{\}, (\d+)\)/);
@@ -439,11 +442,14 @@ describe('the claim FILLS archiveGate, it does not top up by one', () => {
     // DISTINCT ON carried that order for free. The rank has to keep it, or
     // filling the host just starves a different sandbox faster.
     const h = await host();
-    const oldest = await sbx(h, { createdMinAgo: 900, lastBackupMin: 800 });
-    const middle = await sbx(h, { createdMinAgo: 900, lastBackupMin: 700 });
+    // One gate's worth of old copies, then three newer ones that must wait.
+    const oldest: string[] = [];
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST; i++) {
+      oldest.push(await sbx(h, { createdMinAgo: 900, lastBackupMin: 800 - 10 * i }));
+    }
     for (let i = 0; i < 3; i++) await sbx(h, { createdMinAgo: 900, lastBackupMin: 100 + i });
     const ids = (await claimRows()).filter((r) => r.host_id === h).map((r) => r.id);
-    expect(ids.sort()).toEqual([oldest, middle].sort());
+    expect(ids.sort()).toEqual([...oldest].sort());
   });
 
   dbTest('a NEVER-backed-up sandbox still outranks every aged copy', async () => {

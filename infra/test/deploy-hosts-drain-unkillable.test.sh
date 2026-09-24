@@ -25,6 +25,8 @@
 #   4. let the 300s escape fire while stuck>0          -> stuck_never_rolls fails
 #   5. drop the unreadable-probe gate                  -> probe_cannot_be_blind fails
 #   6. drop stuck from the break condition             -> stuck_blocks_break fails
+#   7. drop the bounded /proc gate                     -> proc_gate_first fails
+#   8. run a drain probe without `timeout`             -> proc_probes_bounded fails
 
 set -euo pipefail
 
@@ -132,6 +134,31 @@ grep -qF 'if [ "$drain_i" -eq 180 ]' <<<"$code" ||
 drain_at="$(grep -n 'unkillable()' <<<"$code" | head -1 | cut -d: -f1)"
 restart_at="$(grep -n 'systemctl restart platinum-host-agent' <<<"$code" | head -1 | cut -d: -f1)"
 [ "$drain_at" -lt "$restart_at" ] || fail 'the drain runs after the restart it is supposed to precede'
+
+# proc_gate_first: ps and pgrep block for good behind a task in uninterruptible
+# I/O. On 2026-09-24 that held the Production roll on 51.158.248.122 for
+# 2h20m, and the next host was never reached. One bounded /proc read must come
+# before every other probe, and its timeout must fail the host.
+gate_at="$(grep -nF 'timeout 20 pgrep -f pt-roll-proc-probe' <<<"$code" | head -1 | cut -d: -f1 || true)"
+[ -n "$gate_at" ] || fail 'no bounded /proc read before the drain - a wedged host holds the roll until the job times out'
+probe_at="$(grep -nE 'ps -L|pgrep -f .\[t\]ar' <<<"$code" | head -1 | cut -d: -f1)"
+[ "$gate_at" -lt "$probe_at" ] || fail 'a /proc probe runs before the bounded gate'
+gate="$(sed -n '/^ *proc_rc=0$/,/^ *fi$/p' <<<"$code")"
+mkdir -p "$fixture/hung" "$fixture/idle"
+printf '#!/bin/sh\nexit 124\n' > "$fixture/hung/timeout"
+printf '#!/bin/sh\nexit 1\n' > "$fixture/idle/timeout"
+chmod +x "$fixture/hung/timeout" "$fixture/idle/timeout"
+rc=0; out="$(PATH="$fixture/hung:$PATH" bash -c "set -e; $gate; echo rolled-on" 2>&1)" || rc=$?
+[ "$rc" = 32 ] && grep -qF 'GATE FAIL: reading /proc' <<<"$out" ||
+  fail "a hung /proc read did not fail the host (rc=$rc): $out"
+rc=0; out="$(PATH="$fixture/idle:$PATH" bash -c "set -e; $gate; echo rolled-on" 2>&1)" || rc=$?
+[ "$rc" = 0 ] && grep -qx rolled-on <<<"$out" ||
+  fail "a readable /proc with no probe match stopped the roll (rc=$rc): $out"
+
+# proc_probes_bounded: every later /proc read in the drain has its own timeout.
+if grep -E 'ps -L|pgrep -f .\[t\]ar' <<<"$code" | grep -vqF 'timeout 10'; then
+  fail 'a /proc probe in the drain has no timeout'
+fi
 
 # The unit must stay KillMode=process. control-group would not have helped (the
 # survivor was the MAIN pid, already SIGKILLed and already ignoring it) and on a

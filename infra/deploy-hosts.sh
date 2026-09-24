@@ -579,6 +579,18 @@ for H in "${HOSTS[@]}"; do
       sudo /opt/platinum/infra/scripts/ensure-host-netfilter.sh
     fi
 
+    # -- a host whose /proc cannot be read cannot be rolled ---------------
+    # ps and pgrep read /proc/<pid>/cmdline, which blocks for good behind a
+    # task stuck in uninterruptible I/O. On 2026-09-24 51.158.248.122 had one:
+    # the drain's first probe hung, the Production roll sat on that host for
+    # 2h20m until it was cancelled, and 51.158.248.126 was never reached. A
+    # restart cannot stop such a task either. So ask the blocking question
+    # once, bounded, before anything below reads /proc, and fail this host.
+    proc_rc=0
+    timeout 20 pgrep -f pt-roll-proc-probe >/dev/null 2>&1 || proc_rc=\$?
+    if [ \"\$proc_rc\" = 124 ]; then
+      echo \"    GATE FAIL: reading /proc did not finish in 20s - a task here is stuck in uninterruptible I/O; recover the host, then roll it\"; exit 32
+    fi
     # -- drain long ops BEFORE the restart --------------------------------
     # Restarting the agent kills its child processes, and archive / backup /
     # template-build run for MINUTES: a multi-GB tar + S3 upload three minutes
@@ -618,14 +630,14 @@ for H in "${HOSTS[@]}"; do
     # box would hold the roll for 30 min and then abort it -- on exactly the host
     # you roll to REPAIR a dead agent. If the agent is not running there is
     # nothing to drain and nothing holding the singleton lock, so score 0.
-    unkillable() { [ -n \"\$agent_cg\" ] || { echo 0; return; }; ps -L -o stat= -p \"\$(paste -sd, /sys/fs/cgroup\$agent_cg/cgroup.procs)\" 2>/dev/null | grep -c '^D' || true; }
+    unkillable() { [ -n \"\$agent_cg\" ] || { echo 0; return; }; timeout 10 ps -L -o stat= -p \"\$(paste -sd, /sys/fs/cgroup\$agent_cg/cgroup.procs)\" 2>/dev/null | grep -c '^D' || true; }
     # A probe that cannot read anything reports 0 and looks exactly like a host
     # with nothing stuck -- which is the failure this whole block exists to stop
     # being invisible. A RUNNING agent is always in its own cgroup, so at least
     # one thread state must come back; zero lines means the path or the
     # permissions moved, and we must say so rather than roll on a probe that
     # measures air.
-    if [ -n \"\$agent_cg\" ] && [ \"\$(ps -L -o stat= -p \"\$(paste -sd, /sys/fs/cgroup\$agent_cg/cgroup.procs)\" 2>/dev/null | wc -l)\" -eq 0 ]; then
+    if [ -n \"\$agent_cg\" ] && [ \"\$(timeout 10 ps -L -o stat= -p \"\$(paste -sd, /sys/fs/cgroup\$agent_cg/cgroup.procs)\" 2>/dev/null | wc -l)\" -eq 0 ]; then
       echo \"    GATE FAIL: no thread states readable for host-agent cgroup \$agent_cg - the unkillable-thread drain would silently score 0\"; exit 26
     fi
     [ -n \"\$agent_cg\" ] || echo \"    drain: host-agent is not running - nothing to drain\"
@@ -650,7 +662,7 @@ for H in "${HOSTS[@]}"; do
         # is expanded in the parent while constructing \$(...), it equals the
         # main shell pid and leaves this subshell as one phantom match.
         drain_subshell=\$BASHPID
-        pgrep -f '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null \
+        timeout 10 pgrep -f '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null \
           | awk -v main=\"\$\$\" -v child=\"\$drain_subshell\" '\$1 != main && \$1 != child { n++ } END { print n + 0 }'
       )
       [ -z \"\$busy\" ] && busy=0
