@@ -323,6 +323,35 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
     const status: number = c.res?.status ?? 0;
     if (status >= 300 && status < 400) return;
     if (status === 405) return;
+    // A REFUSAL IS NOT AN UNAUDITED MUTATION.
+    //
+    // This net exists so a new endpoint cannot silently skip auditing. 409 and
+    // 429 are the two statuses that categorically mean the opposite: the
+    // request was turned away and nothing changed. 429 never reaches a handler
+    // at all (the limiter answers first); 409 is a guard-clause refusal that
+    // returns before any write.
+    //
+    // MEASURED ON PROD, 24 h to 2026-09-23 — 1,846 rows under this action:
+    //
+    //     429  1,012  54.8%   rate limited / org_template_quota_exceeded
+    //     409    785  42.5%   state conflict (archive an archiving box, …)
+    //     404     22          202      6      400/422/503/504  17
+    //
+    // Not one of them mutated anything, and the six 202s were the template
+    // admission dedup returning an EXISTING template early. So the action's own
+    // name was wrong for 100% of what it recorded, while the thing it is for —
+    // a handler that writes and forgets to audit — would have been one row in a
+    // thousand.
+    //
+    // This is the second time this net has drowned itself: the NET_SKIP comment
+    // below records the last round at "~88% of the audit log", which "crushed
+    // real retention to ~90 min". Retention is the reason to care. An audit log
+    // that rolls over in 90 minutes cannot answer a question asked tomorrow.
+    //
+    // 401/402/403 stay — the docstring above promises the spend gate's 402s land
+    // here as 'denied', and an authorization refusal on a mutating path is a
+    // security signal even though it, too, changed nothing.
+    if (status === 409 || status === 429) return;
     // A 404 from a route MISS (app.notFound sets route_miss) is path noise; a
     // 404 from a matched handler is a real outcome — often a cross-tenant probe
     // disguised as not-found by org-scoping — which we DO want to capture.

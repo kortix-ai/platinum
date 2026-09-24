@@ -269,6 +269,33 @@ async function admitBaseTemplateBuild(
   });
 }
 
+/**
+ * Audit an early admission return, then hand the response back.
+ *
+ * Both branches of baseTemplateAdmissionResponse return BEFORE the handler
+ * reaches its own audit(), so on prod every one of them landed as a generic
+ * `unaudited_mutation` row: no action, no resource, no metadata — a tombstone.
+ * Measured 24 h to 2026-09-23: six dedup 202s, plus the quota 429s inside the
+ * 1,012 the safety net no longer records at all.
+ *
+ * A dedup is not nothing. "Your build was folded into an in-flight one" and
+ * "you are at your template quota" are both answers an operator will be asked
+ * to reconstruct, and neither was recoverable from the log.
+ */
+async function auditTemplateAdmission(c: any, admission: BaseTemplateAdmission): Promise<void> {
+  if (admission.kind === 'existing') {
+    await audit(c, 'template.build_deduped', {
+      resourceType: 'template', resourceId: admission.template.id,
+      metadata: { state: admission.template.state, existing: true },
+    });
+  } else if (admission.kind === 'quota_exceeded') {
+    await audit(c, 'template.build_refused', {
+      resourceType: 'template', resourceId: null, status: 'denied',
+      metadata: { reason: 'org_template_quota_exceeded', used: admission.used, cap: admission.cap },
+    });
+  }
+}
+
 function baseTemplateAdmissionResponse(admission: BaseTemplateAdmission): Response | null {
   if (admission.kind === 'existing') {
     const existing = admission.template;
@@ -820,7 +847,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
 
     await enqueueHostCommand({
       hostId: host.id,
@@ -925,7 +952,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_spec',
@@ -1034,7 +1061,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_context',
@@ -1107,7 +1134,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_git',
@@ -1195,7 +1222,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.patch',
