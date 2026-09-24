@@ -426,7 +426,10 @@ const staleGeneration: Scenario = {
     await ctx.waitState(a.id, 'running', 180_000);
     const m2 = await ctx.api.sandboxMount(a.id, D);
     ctx.log(`   generation ${m1.generation} -> ${m2.generation} (${m2.state})`);
-    ctx.eq(m2.generation, m1.generation, 'the same generation was reopened');
+    // The same generation comes back with its overlays, unless it finished
+    // draining just before the start (the stop's final commit waits out most
+    // of the outage); then the start cold-boots on the head, which has it.
+    ctx.check(m2.generation >= m1.generation, `the generation was reopened or replaced at head (${m1.generation} -> ${m2.generation})`);
     ctx.eq(await a.out(`cat ${D}/a2`), 'a2', "A's unflushed write is back in its guest");
     await guestWrite(a, `${D}/a3`, 'a3');
     await outage;

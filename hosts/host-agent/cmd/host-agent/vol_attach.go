@@ -1021,12 +1021,19 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 				closeOpened()
 				return true, nil
 			}
+			// And they must still be there when the daemon opens it: the
+			// generation may finish draining and retire in between. Opened
+			// afresh from vol-meta's commit (the one from before the failed
+			// final commit) the device would lack the writes the guest's RAM
+			// holds, and its next commit writes that mix back (a file whose
+			// inode survived but whose data reads as zeros, seen on the rig).
+			spec.Reopen = true
 		}
 		mi, err := c.Open(ctx, spec)
 		if err != nil {
 			closeOpened()
 			var ce *vold.CodedError
-			if errors.As(err, &ce) && ce.Code == vold.ErrNotRestorable.Code {
+			if errors.As(err, &ce) && (ce.Code == vold.ErrNotRestorable.Code || ce.Code == "generation_gone") {
 				return true, nil
 			}
 			return false, fmt.Errorf("reopen volume mount %s: %w", m.Mount.MountID, err)
