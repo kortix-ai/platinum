@@ -171,15 +171,22 @@ func volGatewayHTTP(expectedHeader []byte) http.HandlerFunc {
 // volGatewayCommand runs a volume.gateway.* host command. An API error (for
 // example sub_path_too_large with its byte count) lands in the result as
 // {code, error, ...extra} so the CP answers with the same code.
-func volGatewayCommand(ctx context.Context, c hostCommand) (any, string, bool) {
+func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string, ok bool) {
 	if !strings.HasPrefix(c.Op, "volume.gateway.") {
 		return nil, "", false
 	}
+	// The gateway parses guest-written images: a bug one trips fails this
+	// command, never the host-agent (and every sandbox it serves).
+	defer func() {
+		if p := recover(); p != nil {
+			captureErr(fmt.Errorf("%s: panic: %v", c.Op, p), "vol.gateway_panic", map[string]string{"op": c.Op, "commandId": c.ID})
+			res, msg, ok = map[string]any{"code": "internal"}, fmt.Sprintf("%s: internal error", c.Op), true
+		}
+	}()
 	gw := volGW.Load()
 	if gw == nil {
 		return map[string]any{"code": "unavailable", "retryable": true}, "this host serves no volume gateway", true
 	}
-	var res any
 	var err error
 	switch c.Op {
 	case "volume.gateway.merge":

@@ -19,8 +19,8 @@ type epoch struct {
 	ovl      *os.File
 	bm       *epochBitmap
 	commitID string
-	crash    bool // switched without a guest freeze: publish after journal replay
-	replay   map[int64][]byte
+	crash    bool          // switched without a guest freeze: publish after journal replay
+	replay   *Scratch      // the journal replay of a crash epoch, once done
 	pause    time.Duration // how long the guest was frozen for it
 }
 
@@ -51,6 +51,11 @@ func openEpoch(dir string, id int, size int64) (*epoch, error) {
 func (e *epoch) close() {
 	e.bm.close()
 	e.ovl.Close()
+	e.replay.Close()
+}
+
+func replayPath(dir string, id int) string {
+	return filepath.Join(dir, fmt.Sprintf("epoch-%d.replay", id))
 }
 
 // remove deletes the epoch's files, but only while the paths still name
@@ -67,6 +72,9 @@ func (e *epoch) remove(dir string) {
 				_ = os.Remove(pf.path)
 			}
 		}
+	}
+	if e.replay != nil {
+		e.replay.Remove()
 	}
 	e.close()
 }
@@ -97,7 +105,7 @@ func (ls *layerSet) unitSource(u int64, skipActive bool) unitSrc {
 		}
 	}
 	for _, e := range ls.frozen {
-		if rp, ok := e.replay[u]; ok && rp != nil {
+		if e.replay.Has(u) {
 			return unitSrc{ep: e}
 		}
 		switch e.bm.state(u) {
@@ -117,6 +125,9 @@ type blockReader interface {
 
 // readAt reads p at off through the layer stack.
 func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off int64, skipActive bool) error {
+	if !inImage(off, int64(len(p)), ls.base.SizeBytes) {
+		return errOutside
+	}
 	for len(p) > 0 {
 		u := off / UnitSize
 		src := ls.unitSource(u, skipActive)
@@ -167,7 +178,7 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 
 // readUnits reads epoch data, honouring journal-replay overrides.
 func (e *epoch) readUnits(p []byte, off int64) error {
-	if len(e.replay) == 0 {
+	if e.replay == nil {
 		_, err := e.ovl.ReadAt(p, off)
 		return err
 	}
@@ -175,8 +186,10 @@ func (e *epoch) readUnits(p []byte, off int64) error {
 		u := off / UnitSize
 		in := off % UnitSize
 		n := min(int64(len(p)), UnitSize-in)
-		if rp, ok := e.replay[u]; ok && rp != nil {
-			copy(p[:n], rp[in:in+n])
+		if e.replay.Has(u) {
+			if err := e.replay.readUnit(u, in, p[:n]); err != nil {
+				return err
+			}
 		} else if _, err := e.ovl.ReadAt(p[:n], off); err != nil {
 			return err
 		}

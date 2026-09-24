@@ -32,6 +32,8 @@ type MountInfo struct {
 	Mounted   CommitRef `json:"mountedCommit"`
 	Policy    Policy    `json:"policy"`
 	Orphan    bool      `json:"orphan,omitempty"`
+	// PendingJobIDs are the merge jobs of side commits not yet seen on head.
+	PendingJobIDs []string `json:"pendingJobIds,omitempty"`
 }
 
 // Info describes a mount for the RPC.
@@ -39,8 +41,12 @@ func (m *Mount) Info() MountInfo {
 	s := m.Stats()
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
-	return MountInfo{MountStats: s, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID, MountPath: m.st.MountPath,
+	mi := MountInfo{MountStats: s, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID, MountPath: m.st.MountPath,
 		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan}
+	for _, j := range m.st.PendingJobs {
+		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
+	}
+	return mi
 }
 
 // ServerHooks lets the process that embeds the server react to control calls.
@@ -180,10 +186,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case p == "stats":
 		var ms []MountInfo
+		var overlay int64
 		for _, m := range s.d.All() {
-			ms = append(ms, m.Info())
+			mi := m.Info()
+			overlay += mi.DirtyBytes
+			ms = append(ms, mi)
 		}
-		writeJSON(w, 200, map[string]any{"l1Bytes": s.d.l1.Bytes(), "mounts": ms})
+		writeJSON(w, 200, map[string]any{"l1Bytes": s.d.l1.Bytes(), "l1MaxBytes": s.d.l1.Max(), "l1PinnedBytes": s.d.l1.PinnedBytes(),
+			"overlayBytes": overlay, "mounts": ms})
+	case p == "s3share" && r.Method == http.MethodPost:
+		// The host-agent lowers the daemon's share of the host's S3 request
+		// budget while deadline-bound snapshot and archive uploads run.
+		var req struct {
+			Fraction float64 `json:"fraction"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		s.d.SetS3Share(req.Fraction)
+		writeJSON(w, 200, map[string]any{})
 	case p == "l1/evict" && r.Method == http.MethodPost:
 		var req struct {
 			Target int64 `json:"target"`
@@ -248,9 +270,13 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		}
 		writeJSON(w, 200, res)
 	case "freeze":
-		thaw, err := m.FreezeForPause(r.Context(), s.d.guest())
+		thaw, frozen, err := m.FreezeForPause(r.Context(), s.d.guest())
 		if err != nil {
 			writeErr(w, err)
+			return
+		}
+		if !frozen {
+			writeJSON(w, 200, map[string]any{"frozen": false})
 			return
 		}
 		k := m.key()
@@ -262,7 +288,7 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		// Never hold a freeze past the guest's own watchdog.
 		s.timers[k] = time.AfterFunc(PauseFreezeHold+5*time.Second, func() { s.thaw(k, true) })
 		s.mu.Unlock()
-		writeJSON(w, 200, map[string]any{})
+		writeJSON(w, 200, map[string]any{"frozen": true})
 	case "thaw":
 		s.thaw(m.key(), !req.NoGuest)
 		writeJSON(w, 200, map[string]any{})
@@ -439,8 +465,16 @@ func (c *Client) Commit(ctx context.Context, id string, gen int, o CommitOpts) (
 }
 
 // Freeze freezes the guest filesystem and switches the epoch for a pause.
-func (c *Client) Freeze(ctx context.Context, id string, gen int) error {
-	return c.do(ctx, http.MethodPost, "mounts/"+id+"/freeze", genReq{Gen: gen}, nil)
+// frozen=false: the guest could not freeze and no epoch was taken (see
+// Mount.FreezeForPause).
+func (c *Client) Freeze(ctx context.Context, id string, gen int) (frozen bool, err error) {
+	out := struct {
+		Frozen *bool `json:"frozen"`
+	}{}
+	if err := c.do(ctx, http.MethodPost, "mounts/"+id+"/freeze", genReq{Gen: gen}, &out); err != nil {
+		return false, err
+	}
+	return out.Frozen == nil || *out.Frozen, nil
 }
 
 // Thaw ends a pause freeze.
@@ -476,8 +510,11 @@ func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error)
 
 // Stats is the daemon's overview.
 type Stats struct {
-	L1Bytes int64       `json:"l1Bytes"`
-	Mounts  []MountInfo `json:"mounts"`
+	L1Bytes       int64       `json:"l1Bytes"`
+	L1MaxBytes    int64       `json:"l1MaxBytes"`
+	L1PinnedBytes int64       `json:"l1PinnedBytes"`
+	OverlayBytes  int64       `json:"overlayBytes"`
+	Mounts        []MountInfo `json:"mounts"`
 }
 
 // Stats reports the L1 size and every mount.
@@ -485,6 +522,12 @@ func (c *Client) Stats(ctx context.Context) (Stats, error) {
 	var s Stats
 	err := c.do(ctx, http.MethodGet, "stats", nil, &s)
 	return s, err
+}
+
+// SetS3Share sets the fraction (0 to 1] of its S3 request budget the daemon
+// may use; 1 restores it.
+func (c *Client) SetS3Share(ctx context.Context, fraction float64) error {
+	return c.do(ctx, http.MethodPost, "s3share", map[string]any{"fraction": fraction}, nil)
 }
 
 // EvictL1 shrinks the block cache to target bytes.

@@ -147,8 +147,36 @@ func volEnsureNode(d vold.Device) error {
 	return unix.Mknod(d.NodePath, unix.S_IFBLK|0o600, int(want))
 }
 
+// volTemplateLacksSupport is the code of a mount refused because the guest's
+// agent (baked into its template) has no volume verbs.
+const volTemplateLacksSupport = "template_lacks_volume_support"
+
+// volGuestSupport reports whether the guest can mount volumes: its agent
+// answers with the vol1 capability. An agent that cannot answer the caps
+// probe at all is no evidence either way (err != nil); the mount is tried.
+func volGuestSupport(ctx context.Context, sandboxID string) (bool, []string, error) {
+	caps, err := (volGuest{}).Caps(ctx, sandboxID)
+	if err != nil {
+		return false, nil, err
+	}
+	for _, c := range caps {
+		if c == vold.GuestCap {
+			return true, caps, nil
+		}
+	}
+	return false, caps, nil
+}
+
+func volUnsupportedErr() error {
+	return &vold.CodedError{Code: volTemplateLacksSupport,
+		Msg: "the sandbox's template predates volume support (its agent cannot mount volumes); rebuild the template"}
+}
+
 // volAfterBoot mounts every prepared disk in the guest and reports it. A
-// mount that fails is reported with its error; the sandbox still runs.
+// mount that fails is reported with its error. A guest whose agent has no
+// volume verbs (a template built before volumes) is reported failed with
+// template_lacks_volume_support, so the CP fails the sandbox instead of
+// letting it run with an empty directory where the volume should be.
 func volAfterBoot(ctx context.Context, sandboxID string) {
 	volBootMu.Lock()
 	disks := volBootDisks[sandboxID]
@@ -160,14 +188,28 @@ func volAfterBoot(ctx context.Context, sandboxID string) {
 			log.Printf("[perf] %s volAfterBoot mounts=%d%s", sandboxID, len(disks), steps)
 		}
 	}()
+	if len(disks) == 0 {
+		return
+	}
+	supported, caps, cerr := volGuestSupport(ctx, sandboxID)
+	steps.mark("caps")
 	for _, d := range disks {
+		if cerr == nil && !supported {
+			log.Printf("[host-agent] %s: guest agent has no %s capability; volume %s at %s is not mounted", sandboxID, vold.GuestCap, d.Mount.MountID, d.Mount.MountPath)
+			volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, Generation: d.Mount.Generation,
+				GuestCaps: caps, Error: volUnsupportedErr().(*vold.CodedError).Msg})
+			continue
+		}
 		_, err := volGuest{}.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: d.Device.Serial, MountPath: d.Mount.MountPath, ReadOnly: d.Mount.ReadOnly})
 		steps.mark("guestMount")
 		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
 			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
 		if err != nil {
 			log.Printf("[host-agent] %s: guest mount of %s at %s: %v", sandboxID, d.Mount.MountID, d.Mount.MountPath, err)
-			r = vold.MountReport{State: "unmounted", Error: "guest mount failed: " + err.Error()}
+			r = vold.MountReport{State: "unmounted", Generation: d.Mount.Generation, Error: "guest mount failed: " + err.Error()}
+			if strings.Contains(err.Error(), "unknown op") {
+				r.State, r.Code = "failed", volTemplateLacksSupport
+			}
 		}
 		volReport(sandboxID, d.Mount.MountID, r)
 		steps.mark("report")
@@ -311,6 +353,11 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	rollback := func() {
 		_, _ = c.Close(context.Background(), p.Mount.MountID, p.Mount.Generation, true, false)
 	}
+	if ok, _, cerr := volGuestSupport(ctx, p.SandboxID); cerr == nil && !ok {
+		rollback()
+		return nil, volUnsupportedErr()
+	}
+	steps.mark("caps")
 	volEnsureHelperListener(p.SandboxID)
 	if err := volAddDisk(apiSock, d); err != nil {
 		rollback()
@@ -618,6 +665,9 @@ type volMeta struct {
 	Commit   vold.CommitRef `json:"commit"`
 	ReadOnly bool           `json:"readOnly"`
 	Portable bool           `json:"portable"`
+	// NotFrozen: the stop could not freeze this mount's guest filesystem, so
+	// the memory image is never resumed (cold boot).
+	NotFrozen bool `json:"notFrozen,omitempty"`
 }
 
 const volMetaFile = "vol-meta.json"
@@ -628,6 +678,9 @@ type volPauseState struct {
 	sandboxID string
 	mounts    []vold.MountInfo
 	frozen    []vold.MountInfo
+	// notFrozen are read/write mounts whose guest could not be frozen: no
+	// commit holds what the memory image expects of them.
+	notFrozen map[string]bool
 }
 
 func volSandboxMounts(sandboxID string) []vold.MountInfo {
@@ -655,17 +708,22 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 // volQuiesceForPause freezes every read/write mount's filesystem and switches
 // its epoch, holding the freeze through the CH pause and snapshot.
 func volQuiesceForPause(sandboxID string) *volPauseState {
-	s := &volPauseState{sandboxID: sandboxID, mounts: volSandboxMounts(sandboxID)}
+	s := &volPauseState{sandboxID: sandboxID, mounts: volSandboxMounts(sandboxID), notFrozen: map[string]bool{}}
 	c := volClient()
 	for _, m := range s.mounts {
-		if m.ReadOnly || c == nil {
+		if m.ReadOnly {
+			continue
+		}
+		if c == nil {
+			s.notFrozen[m.MountID] = true
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err := c.Freeze(ctx, m.MountID, m.Generation)
+		frozen, err := c.Freeze(ctx, m.MountID, m.Generation)
 		cancel()
-		if err != nil {
-			log.Printf("[host-agent] %s: freeze volume %s for stop: %v", sandboxID, m.MountID, err)
+		if err != nil || !frozen {
+			log.Printf("[host-agent] %s: volume %s could not be frozen for stop (%v); its memory image will not be resumed", sandboxID, m.MountID, err)
+			s.notFrozen[m.MountID] = true
 			continue
 		}
 		s.frozen = append(s.frozen, m)
@@ -728,11 +786,22 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		vm := vold.VolMount{MountID: m.MountID, VolumeID: m.VolumeID, OrgID: m.OrgID, MountPath: m.MountPath,
 			ReadOnly: m.ReadOnly, SubPath: m.SubPath, Generation: m.Generation, Commit: ref, BaseCommitID: ref.CommitID,
 			Policy: m.Policy}
+		// A mount the pause could not freeze took writes up to the CH pause
+		// that no commit holds: the memory image cannot be paired with any
+		// commit of it, here or anywhere (resume cold-boots).
+		notFrozen := s.notFrozen[m.MountID]
+		if notFrozen {
+			portable = false
+		}
 		metas = append(metas, volMeta{Mount: vm, DeviceID: m.Device.CHID, Serial: m.Device.Serial, Node: m.Device.NodePath,
-			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable})
+			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable, NotFrozen: notFrozen})
 		report = append(report, map[string]any{"mountId": m.MountID, "flushed": portable, "commitId": ref.CommitID})
 		if !portable {
-			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Error: "final commit at stop failed; retrying"})
+			why := "final commit at stop failed; retrying"
+			if notFrozen {
+				why = "the guest filesystem could not be frozen at stop; the overlay commits without it, and the sandbox resumes with a cold boot"
+			}
+			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: why})
 		}
 	}
 	if b, err := json.MarshalIndent(metas, "", " "); err == nil {
@@ -822,21 +891,33 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 		return false, errVolUnavailable
 	}
 	var opened []vold.VolMount
+	// Mounts reopened before one refused are closed again, never discarded:
+	// a reopened generation may carry overlays still waiting for S3.
+	closeOpened := func() {
+		for _, o := range opened {
+			_, _ = c.CloseStopped(context.Background(), o.MountID, o.Generation, false)
+		}
+	}
 	for _, m := range metas {
+		if m.NotFrozen && !m.ReadOnly {
+			closeOpened()
+			return true, nil
+		}
 		spec := volSpec(sandboxID, m.Mount)
+		spec.Restore = true
 		if !m.Portable {
 			// Only this host's overlays can restore it.
 			if _, err := os.Stat(filepath.Join(volDataDir(), "mounts", m.Mount.MountID, fmt.Sprintf("g%d", m.Mount.Generation), "state.json")); err != nil {
-				for _, o := range opened {
-					_, _ = c.Close(context.Background(), o.MountID, o.Generation, true, false)
-				}
+				closeOpened()
 				return true, nil
 			}
 		}
 		mi, err := c.Open(ctx, spec)
 		if err != nil {
-			for _, o := range opened {
-				_, _ = c.Close(context.Background(), o.MountID, o.Generation, true, false)
+			closeOpened()
+			var ce *vold.CodedError
+			if errors.As(err, &ce) && ce.Code == vold.ErrNotRestorable.Code {
+				return true, nil
 			}
 			return false, fmt.Errorf("reopen volume mount %s: %w", m.Mount.MountID, err)
 		}

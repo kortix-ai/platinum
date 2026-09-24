@@ -149,6 +149,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	if s3Client == nil {
 		return refs, fmt.Errorf("s3 not configured")
 	}
+	// A stop's snapshot upload has a deadline; the volume daemon yields most
+	// of the bucket's request budget to it meanwhile.
+	defer volUploadPressure()()
 	refs.S3Bucket = s3Client.Bucket()
 	generation, err := newResumeGeneration()
 	if err != nil {

@@ -33,6 +33,9 @@ type L1 struct {
 	bytes   int64
 	flight  map[string]*l1Call
 	scanned atomic.Bool
+	// pinned blocks are never evicted: fast-acked blocks whose S3 PUT has
+	// not landed, for which this cache is one of only two copies.
+	pinned map[string]int
 
 	Hits, Misses, Fetches, Evictions atomic.Int64
 }
@@ -53,13 +56,79 @@ type l1Call struct {
 
 // NewL1 opens the cache at dir. The existing contents are indexed in the
 // background; until that finishes a lookup miss falls back to a stat.
-func NewL1(dir string, maxBytes int64) (*L1, error) {
+func NewL1(dir string, maxBytes int64) (*L1, error) { return newL1(dir, maxBytes, nil) }
+
+// newL1 is NewL1 with blocks pinned before the first eviction can run.
+func newL1(dir string, maxBytes int64, pins [][2]string) (*L1, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	l := &L1{dir: dir, max: maxBytes, maxFDs: 4096, entries: map[string]*l1Entry{}, lru: list.New(), fdLRU: list.New(), flight: map[string]*l1Call{}}
+	l := &L1{dir: dir, max: maxBytes, maxFDs: 4096, entries: map[string]*l1Entry{}, lru: list.New(), fdLRU: list.New(),
+		flight: map[string]*l1Call{}, pinned: map[string]int{}}
+	for _, p := range pins {
+		l.pinned[l1Key(p[0], p[1])]++
+	}
 	go l.scan()
 	return l, nil
+}
+
+// Pin keeps a block from eviction until Unpin.
+func (l *L1) Pin(org, sha string) {
+	l.mu.Lock()
+	l.pinned[l1Key(org, sha)]++
+	l.mu.Unlock()
+}
+
+// Unpin releases one Pin.
+func (l *L1) Unpin(org, sha string) {
+	k := l1Key(org, sha)
+	l.mu.Lock()
+	if l.pinned[k] <= 1 {
+		delete(l.pinned, k)
+	} else {
+		l.pinned[k]--
+	}
+	l.mu.Unlock()
+}
+
+// PinnedBytes is the size of the pinned blocks present.
+func (l *L1) PinnedBytes() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var n int64
+	for k := range l.pinned {
+		if e := l.entries[k]; e != nil {
+			n += e.size
+		}
+	}
+	return n
+}
+
+// Max is the cache's size limit (0: unbounded).
+func (l *L1) Max() int64 { return l.max }
+
+// InsertDurable stores a block (or keeps the stored one) and makes it
+// durable across a host crash.
+func (l *L1) InsertDurable(org, sha string, raw []byte) error {
+	key := l1Key(org, sha)
+	if l.lookup(key) == nil {
+		p := l.path(key)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			return err
+		}
+		if err := writeFileSynced(p, raw); err != nil {
+			return err
+		}
+		l.adopt(key, int64(len(raw)))
+		l.maybeEvict()
+		return nil
+	}
+	f, err := os.Open(l.path(key))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 func l1Key(org, sha string) string { return org + "/" + sha }
@@ -346,8 +415,12 @@ func (l *L1) EvictTo(target int64) int64 {
 	var victims []string
 	l.mu.Lock()
 	var freed int64
-	for l.bytes > target && l.lru.Len() > 0 {
-		e := l.lru.Back().Value.(*l1Entry)
+	for el := l.lru.Back(); l.bytes > target && el != nil; {
+		e := el.Value.(*l1Entry)
+		el = el.Prev()
+		if l.pinned[e.key] > 0 {
+			continue
+		}
 		l.removeLocked(e.key)
 		victims = append(victims, e.key)
 		freed += e.size
@@ -360,4 +433,38 @@ func (l *L1) EvictTo(target int64) int64 {
 	}
 	l.Evictions.Add(int64(len(victims)))
 	return freed
+}
+
+// writeFileSynced replaces p atomically and durably across a host crash:
+// for the state of a closed mount, which outlives a reboot.
+func writeFileSynced(p string, b []byte) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", p, time.Now().UnixNano())
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	d, err := os.Open(filepath.Dir(p))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

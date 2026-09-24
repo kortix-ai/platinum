@@ -61,7 +61,15 @@ type MountSpec struct {
 	VolMount
 	SandboxID string `json:"sandboxId"`
 	JailDir   string `json:"jailDir"`
+	// Restore opens the mount under a guest restored from a memory image:
+	// the device must hold exactly the bytes that guest last saw.
+	Restore bool `json:"restore,omitempty"`
 }
+
+// ErrNotRestorable refuses a memory resume on a mount whose device no longer
+// holds what the paused guest saw (a crash epoch's journal replay went into
+// its base). The resume cold-boots instead.
+var ErrNotRestorable = &CodedError{Code: "not_restorable", Msg: "the volume device changed under the paused guest; a cold boot is needed"}
 
 // Device is what CH and the guest need to know about a mount's disk.
 type Device struct {
@@ -164,14 +172,20 @@ type HeadResp struct {
 	Head      CommitRef     `json:"head"`
 	JobState  string        `json:"jobState,omitempty"`
 	JobResult *CommitResult `json:"jobResult,omitempty"`
+	JobError  string        `json:"jobError,omitempty"`
 }
 
 type MountReport struct {
-	State        string `json:"state"` // mounted | unflushed | unmounted | lost
-	DirtyBytes   int64  `json:"dirtyBytes"`
-	LastCommitID string `json:"lastCommitId,omitempty"`
-	LastCommitAt string `json:"lastCommitAt,omitempty"`
-	Error        string `json:"error,omitempty"`
+	State string `json:"state"` // mounted | unflushed | unmounted | lost | failed
+	// Code classifies a failure ("template_lacks_volume_support").
+	Code string `json:"code,omitempty"`
+	// GuestCaps are the guest agent's capabilities, sent with a refusal for
+	// lack of support so the CP can mark the template.
+	GuestCaps    []string `json:"guestCaps,omitempty"`
+	DirtyBytes   int64    `json:"dirtyBytes"`
+	LastCommitID string   `json:"lastCommitId,omitempty"`
+	LastCommitAt string   `json:"lastCommitAt,omitempty"`
+	Error        string   `json:"error,omitempty"`
 	// What the device now serves, sent with "mounted". A memory resume
 	// reopens the generation its snapshot recorded, which is not the one the
 	// start command asked for, so the host is the authority here.
@@ -272,9 +286,9 @@ type IndexBuilder interface {
 }
 
 // JournalReplayer replays the ext4 journal of a crash-consistent epoch into a
-// scratch overlay, returning the 4 KiB units it rewrote as extents with data.
+// scratch overlay (the image it reads is the scratch's own).
 type JournalReplayer interface {
-	Replay(ctx context.Context, img ImageView, helper string) (map[int64][]byte, error)
+	Replay(ctx context.Context, into *Scratch, helper string) error
 }
 
 // Errors with a code the control plane maps to an API error.

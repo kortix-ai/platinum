@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,9 +48,62 @@ var (
 
 	volCapable    atomic.Bool  // heartbeat volV
 	volL1Bytes    atomic.Int64 // heartbeat volL1Bytes, refreshed by the supervisor
+	volL1MaxBytes atomic.Int64 // the L1 limit: disk the cache may still take
+	volOverlay    atomic.Int64 // bytes in the overlays of read/write mounts
 	volDaemonPid  atomic.Int64 // the daemon the client talks to, watched for exit
 	volLastL2Wire atomic.Pointer[regionalCacheHeartbeatConfig]
+	// volUnflushedWire is the heartbeat's volUnflushed list, refreshed by the
+	// supervisor: every generation on this host that holds data not yet on
+	// the volume.
+	volUnflushedWire atomic.Pointer[[]volUnflushedMount]
 )
+
+// volUnflushedMount is one entry of the heartbeat's volUnflushed: a mount
+// generation whose overlays or queued side commits are not yet on the
+// volume's head. The CP keeps a mount's state from its mount reports; this
+// list is the host's own view, for operators reading the heartbeat.
+type volUnflushedMount struct {
+	MountID     string `json:"mountId"`
+	Generation  int    `json:"generation"`
+	SandboxID   string `json:"sandboxId,omitempty"`
+	DirtyBytes  int64  `json:"dirtyBytes"`
+	PendingJobs int    `json:"pendingJobs"`
+	Closed      bool   `json:"closed"`
+	Error       string `json:"error,omitempty"`
+}
+
+// voldEnvKey carries the spawning agent's env fingerprint into the daemon,
+// which reports it back with its version.
+const voldEnvKey = "PT_VOLD_ENV_FP"
+
+// voldEnvFingerprint hashes the environment the daemon runs with: the object
+// store credentials and endpoints, the volume and cache settings, anything
+// host.env sets. A daemon adopted across an agent restart keeps the env it
+// was spawned with, so a change (rotated S3 keys) must hand off to a new one.
+func voldEnvFingerprint(env []string) string {
+	var keep []string
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == voldEnvKey {
+			continue
+		}
+		if strings.HasPrefix(k, "PT_") || strings.HasPrefix(k, "AWS_") || k == "REGION" || k == "ZONE" || k == "HOST_ID" {
+			keep = append(keep, kv)
+		}
+	}
+	sort.Strings(keep)
+	sum := sha256.Sum256([]byte(strings.Join(keep, "\x00")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// voldBuildID is what the daemon answers to a version probe: the agent build
+// plus the env fingerprint it was spawned with.
+func voldBuildID(version, envFP string) string {
+	if envFP == "" {
+		return version
+	}
+	return version + "+env." + envFP
+}
 
 func volDataDir() string    { return filepath.Join(dataRoot, "vol") }
 func volSocketPath() string { return filepath.Join(volDataDir(), "vold.sock") }
@@ -93,6 +147,10 @@ func runVoldChild() {
 	if k := loadHostKey(); k != "" {
 		adminToken = k
 	}
+	// The daemon's alerts (a mount unflushed for 15 minutes, a merged side
+	// commit abandoned, a fast-acked block lost) page through the same error
+	// tracking as the agent's.
+	initObservability(agentVersion, hostID, region)
 	if err := exec.Command("modprobe", "ublk_drv").Run(); err != nil && !ublk.Available() {
 		log.Printf("[vold] modprobe ublk_drv: %v", err)
 	}
@@ -106,8 +164,13 @@ func runVoldChild() {
 		Parallelism: parseEnvInt("PT_VOL_PARALLELISM", 64),
 		Helper:      volHelperPath,
 		Alert: func(err error, tags map[string]string) {
-			log.Printf("[vold] ALERT %v %v", err, tags)
+			where := tags["where"]
+			if where == "" {
+				where = "vold"
+			}
+			captureErr(err, where, tags)
 		},
+		Lane: volimg.WithLane,
 	}
 	if s3cfg := s3.FromEnv(); s3cfg.Enabled() {
 		c, err := s3.New(s3cfg)
@@ -148,7 +211,7 @@ func runVoldChild() {
 	}
 	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
 	srv := vold.NewServer(d, vold.ServerHooks{
-		Version: agentVersion,
+		Version: voldBuildID(agentVersion, os.Getenv(voldEnvKey)),
 		Configure: func(raw json.RawMessage) error {
 			var c voldConfig
 			if err := json.Unmarshal(raw, &c); err != nil {
@@ -264,6 +327,20 @@ func startVolSupervisor(ctx context.Context) {
 			}
 			fails = 0
 			volL1Bytes.Store(st.L1Bytes)
+			volL1MaxBytes.Store(st.L1MaxBytes)
+			volOverlay.Store(st.OverlayBytes)
+			var unflushed []volUnflushedMount
+			for _, m := range st.Mounts {
+				if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
+					continue
+				}
+				if !m.Unflushed && !m.Closed && len(m.PendingJobIDs) == 0 {
+					continue // a live mount with fresh writes: its commit is on its way
+				}
+				unflushed = append(unflushed, volUnflushedMount{MountID: m.MountID, Generation: m.Generation, SandboxID: m.SandboxID,
+					DirtyBytes: m.DirtyBytes, PendingJobs: len(m.PendingJobIDs), Closed: m.Closed, Error: m.LastError})
+			}
+			volUnflushedWire.Store(&unflushed)
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
 			}
@@ -282,17 +359,19 @@ func volSetClient(c *vold.Client) {
 // another build, or starts one.
 func volEnsureDaemon(ctx context.Context) error {
 	c := vold.NewClient(volSocketPath())
+	envFP := voldEnvFingerprint(os.Environ())
+	want := voldBuildID(agentVersion, envFP)
 	vctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	ver, pid, err := c.Version(vctx)
 	cancel()
-	if err == nil && ver == agentVersion && !voldBinaryReplaced(pid) {
+	if err == nil && ver == want && !voldBinaryReplaced(pid) {
 		log.Printf("[host-agent] volumes: adopted running daemon pid=%d", pid)
 		volDaemonPid.Store(int64(pid))
 		volSetClient(c)
 		return volPushConfig(ctx)
 	}
 	if err == nil {
-		log.Printf("[host-agent] volumes: daemon pid=%d runs build %s from an older binary, this agent is %s; handing off", pid, ver, agentVersion)
+		log.Printf("[host-agent] volumes: daemon pid=%d runs %s, this agent wants %s (another build, or host.env changed); handing off", pid, ver, want)
 		hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		_ = c.Handoff(hctx)
 		cancel()
@@ -304,7 +383,7 @@ func volEnsureDaemon(ctx context.Context) error {
 	}
 	cmd := exec.Command(exe, voldSubcommand)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	cmd.Env = os.Environ()
+	cmd.Env = append(os.Environ(), voldEnvKey+"="+envFP)
 	// Its own session: nothing aimed at the agent's process group reaches it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -317,7 +396,7 @@ func volEnsureDaemon(ctx context.Context) error {
 		vctx, cancel := context.WithTimeout(ctx, time.Second)
 		v, _, err := c.Version(vctx)
 		cancel()
-		if err == nil && v == agentVersion {
+		if err == nil && v == want {
 			log.Printf("[host-agent] volumes: daemon pid=%d up", cmd.Process.Pid)
 			volDaemonPid.Store(int64(cmd.Process.Pid))
 			volSetClient(c)
@@ -365,6 +444,9 @@ func volPushConfig(ctx context.Context) error {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if volS3Pressure.Load() > 0 {
+		go volPushS3Share() // a restarted daemon starts with its whole share
+	}
 	return c.Configure(cctx, voldConfig{HostID: hostID, Bearer: bearerToken(), CPURL: cpURL, Region: region, L2: volLastL2Wire.Load()})
 }
 
@@ -439,6 +521,64 @@ func volBeatFields(body map[string]any) {
 		body["volConfigFingerprint"] = nil
 	}
 	body["volL1Bytes"] = volL1Bytes.Load()
+	body["volL1MaxBytes"] = volL1MaxBytes.Load()
+	body["volOverlayBytes"] = volOverlay.Load()
+	if u := volUnflushedWire.Load(); u != nil {
+		body["volUnflushed"] = *u
+	} else {
+		body["volUnflushed"] = []volUnflushedMount{}
+	}
+}
+
+// volDiskReserveBytes is data-disk space the volume daemon holds or may take
+// that the filesystem's free count does not yet show as used: the rest of the
+// L1 block cache up to its limit. Heartbeats subtract it from the free space
+// they report, so placement never counts on disk the cache is entitled to.
+// The overlays of read/write mounts are already on disk (and reported as
+// volOverlayBytes); the cache headroom is not.
+func volDiskReserveBytes() int64 {
+	return max(volL1MaxBytes.Load()-volL1Bytes.Load(), 0)
+}
+
+// volS3Pressure counts the deadline-bound snapshot and archive uploads in
+// flight. While any runs, the volume daemon keeps to a quarter of its S3
+// request budget: it shares the bucket's request rate with them, and they
+// have a deadline where a volume commit only has latency.
+var volS3Pressure atomic.Int64
+
+const volS3PressureShare = 0.25
+
+// volUploadPressure marks a deadline-bound upload; call the returned func
+// when it ends.
+func volUploadPressure() func() {
+	if volS3Pressure.Add(1) == 1 {
+		go volPushS3Share()
+	}
+	return func() {
+		if volS3Pressure.Add(-1) == 0 {
+			go volPushS3Share()
+		}
+	}
+}
+
+var volS3ShareMu sync.Mutex
+
+func volPushS3Share() {
+	volS3ShareMu.Lock()
+	defer volS3ShareMu.Unlock()
+	c := volClient()
+	if c == nil {
+		return
+	}
+	share := 1.0
+	if volS3Pressure.Load() > 0 {
+		share = volS3PressureShare
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.SetS3Share(ctx, share); err != nil {
+		log.Printf("[host-agent] volumes: set the daemon's S3 share to %.2f: %v", share, err)
+	}
 }
 
 // volAdvertisedV is the heartbeat's volV.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"syscall"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -54,11 +55,16 @@ func (v volImageIO) ReadAt(p []byte, off int64) (int, error) {
 
 func (v volImageIO) WriteAt(p []byte, off int64) (int, error) { return 0, syscall.EROFS }
 
+// Size bounds every frame pt-volfs sends to the image.
+func (v volImageIO) Size() int64 { return v.img.Size() }
+
 // volScratchIO lets pt-volfs replay a journal into a scratch overlay.
 type volScratchIO struct {
 	ctx context.Context
 	sc  *vold.Scratch
 }
+
+func (v volScratchIO) Size() int64 { return v.sc.Size() }
 
 func (v volScratchIO) ReadAt(p []byte, off int64) (int, error) {
 	if err := v.sc.ReadAt(v.ctx, p, off); err != nil {
@@ -140,17 +146,22 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 }
 
 // volJournal replays the ext4 journal of an epoch taken without a guest
-// freeze, into a scratch overlay the commit publishes with it.
+// freeze, into a scratch overlay the commit publishes with it. The journal is
+// guest-written: the replay is bounded in what it may rewrite (the scratch),
+// in CPU and in wall time.
 type volJournal struct{}
 
-func (volJournal) Replay(ctx context.Context, img vold.ImageView, helper string) (map[int64][]byte, error) {
-	sc := vold.NewScratch(img)
-	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true}, volScratchIO{ctx: ctx, sc: sc})
+const (
+	volReplayCPU  = 120 // seconds
+	volReplayWall = 5 * time.Minute
+)
+
+func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) error {
+	ctx, cancel := context.WithTimeout(ctx, volReplayWall)
+	defer cancel()
+	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU}, volScratchIO{ctx: ctx, sc: sc})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := fs.Close(); err != nil {
-		return nil, err
-	}
-	return sc.Units(), nil
+	return fs.Close()
 }

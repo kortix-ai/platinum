@@ -60,6 +60,31 @@ type mountState struct {
 	LastCommitID  string     `json:"lastCommitId,omitempty"`
 	LastCommitAt  time.Time  `json:"lastCommitAt,omitempty"`
 	UnflushedAt   time.Time  `json:"unflushedAt,omitempty"`
+	// LastLogical and LastFiles are the base image's usage, sent again when
+	// the base is resubmitted.
+	LastLogical int64 `json:"lastLogical,omitempty"`
+	LastFiles   int64 `json:"lastFiles,omitempty"`
+	// PendingJobs are this mount's side commits not yet seen merged, oldest
+	// first. Kept here, not only in memory, so a pull after a daemon restart
+	// still waits for the mount's own queued writes to reach head.
+	PendingJobs []pendingJob `json:"pendingJobs,omitempty"`
+	// Replayed is set once a crash epoch's journal replay became part of the
+	// base: the device no longer holds the bytes a paused guest's memory
+	// expects, so the mount can never back a memory resume again.
+	Replayed bool `json:"replayed,omitempty"`
+	// Synced is set when a closed mount's overlays were made durable: they
+	// survive a host reboot and keep retrying their commit after it.
+	Synced bool `json:"synced,omitempty"`
+}
+
+// pendingJob is one queued side commit of the mount.
+type pendingJob struct {
+	JobID    string `json:"jobId"`
+	CommitID string `json:"commitId"`
+	// BaseID is the commit the side commit was submitted against: a
+	// resubmission diffs from there, so it carries the same changes.
+	BaseID    string `json:"baseId"`
+	Resubmits int    `json:"resubmits,omitempty"`
 }
 
 // MountStats is a mount's live counters.
@@ -117,9 +142,8 @@ type Mount struct {
 	lastThaw atomic.Int64 // unix nanos
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
-	// pendingJob is the merge job of this mount's last side commit until a
-	// wait sees it done.
-	pendingJob atomic.Pointer[string]
+	// lastAlert throttles this mount's unflushed alert (unix nanos).
+	lastAlert atomic.Int64
 
 	ra readahead
 
@@ -156,6 +180,24 @@ func (m *Mount) BaseRef() CommitRef {
 }
 
 func (m *Mount) org() string { return m.st.OrgID }
+
+// restorable reports whether the device still holds exactly what the guest
+// last saw: no journal replay went into the base, and no epoch taken without
+// a freeze waits to be committed (committing it would replay its journal
+// under the resumed guest).
+func (m *Mount) restorable() bool {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	if m.st.Replayed {
+		return false
+	}
+	for _, r := range m.st.Epochs {
+		if r.Crash {
+			return false
+		}
+	}
+	return true
+}
 
 // Stats reports the mount's counters.
 func (m *Mount) Stats() MountStats {
@@ -223,8 +265,15 @@ func writeFileDurable(p string, b []byte) error { return writeFile(p, b) }
 
 // ---- block I/O ----
 
-// handle serves one ublk request.
-func (m *Mount) handle(r *ublk.Request) int32 {
+// handle serves one ublk request. A request that trips a bug fails with EIO
+// and leaves the daemon, and every other mount on the host, serving.
+func (m *Mount) handle(r *ublk.Request) (res int32) {
+	defer func() {
+		if p := recover(); p != nil {
+			m.ioErr("request", r.Off, r.Len, fmt.Errorf("panic: %v", p))
+			res = -int32(syscall.EIO)
+		}
+	}()
 	ctx := r.Ctx
 	switch r.Op {
 	case ublk.OpRead:
@@ -278,7 +327,7 @@ func (m *Mount) readAt(ctx context.Context, p []byte, off int64) error {
 
 // readBase implements blockReader for the mount's own reads.
 func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
-	miss, err := m.d.readBlock(ctx, m.org(), sha, p, off, m.st.Policy.L2)
+	miss, err := m.d.readBlock(m.d.lane(ctx, "r/"+m.key()), m.org(), sha, p, off, m.st.Policy.L2)
 	if miss {
 		m.coldReads.Add(1)
 	}

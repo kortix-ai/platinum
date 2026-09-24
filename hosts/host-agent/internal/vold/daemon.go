@@ -42,6 +42,17 @@ type Config struct {
 	// Alert reports a condition an operator must see (a mount unflushed for
 	// 15 minutes). Optional.
 	Alert func(err error, tags map[string]string)
+	// Lane tags a context so the store queues its requests fairly per lane
+	// (volimg.WithLane). Optional.
+	Lane func(ctx context.Context, lane string) context.Context
+}
+
+// lane tags ctx with a store lane.
+func (d *Daemon) lane(ctx context.Context, lane string) context.Context {
+	if d.cfg.Lane == nil {
+		return ctx
+	}
+	return d.cfg.Lane(ctx, lane)
 }
 
 // Daemon owns every mount on the host.
@@ -92,7 +103,16 @@ func New(cfg Config) (*Daemon, error) {
 			return nil, err
 		}
 	}
-	l1, err := NewL1(cfg.L1Dir, cfg.L1MaxBytes)
+	// Blocks a fast-ack commit acknowledged before their S3 PUT are pinned
+	// in L1 before the cache's first eviction can run.
+	var pins [][2]string
+	ents, _ := os.ReadDir(filepath.Join(cfg.DataDir, "s3pending"))
+	for _, e := range ents {
+		if org, sha, ok := strings.Cut(e.Name(), "."); ok && validSha(sha) == nil {
+			pins = append(pins, [2]string{org, sha})
+		}
+	}
+	l1, err := newL1(cfg.L1Dir, cfg.L1MaxBytes, pins)
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +135,23 @@ func BootID() string {
 
 // L1 exposes the block cache (disk-pressure reclaim, heartbeat size).
 func (d *Daemon) L1() *L1 { return d.l1 }
+
+// SetS3Share caps the store's requests in flight at a fraction of its
+// budget (at least one). The daemon and the host-agent's snapshot uploads
+// share one bucket request budget, and the snapshot uploads have deadlines.
+func (d *Daemon) SetS3Share(fraction float64) {
+	st, ok := d.cfg.Store.(interface {
+		SetShare(n int)
+		Parallelism() int
+	})
+	if !ok {
+		return
+	}
+	if fraction <= 0 || fraction > 1 {
+		fraction = 1
+	}
+	st.SetShare(max(1, int(float64(st.Parallelism())*fraction)))
+}
 
 // Get returns the newest open generation of a mount.
 func (d *Daemon) Get(mountID string) (*Mount, bool) {
@@ -185,6 +222,10 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		return m, nil
 	}
 	if m := d.mounts[key]; m != nil && m.closed.Load() {
+		if spec.Restore && !m.restorable() {
+			d.mu.Unlock()
+			return nil, ErrNotRestorable
+		}
 		// A closed-but-unflushed generation is reopened with its overlays.
 		delete(d.mounts, key)
 		d.mu.Unlock()
@@ -197,6 +238,14 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 	var err error
 	if _, serr := os.Stat(filepath.Join(dir, "state.json")); serr == nil {
 		m, err = d.load(dir)
+		if err == nil && spec.Restore && !m.restorable() {
+			m.closeFiles()
+			// Put the mount back as it was: it keeps retrying its commit.
+			if rm, rerr := d.recoverOne(dir); rerr != nil || rm == nil {
+				log.Printf("[vold] %s: reload after a refused restore: %v", key, rerr)
+			}
+			return nil, ErrNotRestorable
+		}
 		if err == nil {
 			m.stMu.Lock()
 			m.st.Closed = false
@@ -489,6 +538,7 @@ func (d *Daemon) fastAckLoop() {
 				cancel()
 				if err == nil {
 					_ = os.Remove(d.pendingPath(p.org, p.sha))
+					d.l1.Unpin(p.org, p.sha)
 					break
 				}
 				if d.ctx.Err() != nil {
@@ -507,8 +557,18 @@ func (d *Daemon) pendingPath(org, sha string) string {
 
 // queueFastAck records and queues a fast-acked block's S3 PUT. It reports
 // false when the queue is full (the caller PUTs synchronously instead).
+//
+// Until the PUT lands, L1 and the L2 hold the only copies, so the block is
+// pinned in L1 (eviction and disk-pressure reclaim skip it) and both the L1
+// file and the marker are made durable before the commit is acknowledged.
 func (d *Daemon) queueFastAck(org, sha string, raw []byte) bool {
-	if err := os.WriteFile(d.pendingPath(org, sha), nil, 0o600); err != nil {
+	d.l1.Pin(org, sha)
+	if err := d.l1.InsertDurable(org, sha, raw); err != nil {
+		d.l1.Unpin(org, sha)
+		return false
+	}
+	if err := writeFileSynced(d.pendingPath(org, sha), nil); err != nil {
+		d.l1.Unpin(org, sha)
 		return false
 	}
 	select {
@@ -516,6 +576,7 @@ func (d *Daemon) queueFastAck(org, sha string, raw []byte) bool {
 		return true
 	default:
 		_ = os.Remove(d.pendingPath(org, sha))
+		d.l1.Unpin(org, sha)
 		return false
 	}
 }
@@ -534,7 +595,11 @@ func (d *Daemon) requeueFastAck() {
 			return d.l2.get(c, org, sha)
 		})
 		if err != nil {
-			log.Printf("[vold] fast-ack block %s/%s is on neither L1 nor L2: %v", org, sha, err)
+			// A head commit references this block and no durable copy of
+			// it exists. The marker stays (a later restart tries again), and
+			// an operator must know now.
+			d.alert("vold.fast_ack_block_lost", fmt.Errorf("a fast-acked volume block is on neither L1 nor L2 and never reached S3: %w", err),
+				map[string]string{"org": org, "sha": sha})
 			continue
 		}
 		select {
@@ -674,7 +739,8 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
 	}
-	if st.BootID != d.bootID {
+	rebooted := st.BootID != d.bootID
+	if rebooted && !(st.Closed && st.Synced) {
 		// The VM died with the host; the volume is its last commit, and the
 		// control plane settles the mount with the sandbox.
 		log.Printf("[vold] %s/g%d: state from an earlier boot; uncommitted data is gone", st.MountID, st.Generation)
@@ -685,6 +751,17 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 	m, err := d.load(dir)
 	if err != nil {
 		return nil, err
+	}
+	if rebooted {
+		// A closed mount whose overlays were made durable when it closed:
+		// its VM was already down, its epochs need only the object store,
+		// and a reboot (a kernel update during an S3 incident) must not
+		// throw away a stop's final commit.
+		log.Printf("[vold] %s/g%d: kept across a host restart; its commit keeps retrying", st.MountID, st.Generation)
+		m.stMu.Lock()
+		m.st.BootID, m.st.DevID = d.bootID, -1
+		_ = m.saveStateLocked()
+		m.stMu.Unlock()
 	}
 	if !m.st.Closed {
 		if err := m.startDevice(true); err != nil {

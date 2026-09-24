@@ -1635,7 +1635,9 @@ func heartbeatLoop(ctx context.Context) {
 			// it cannot be measured, so the control plane sees stale/absent
 			// telemetry and fails closed.
 			if freeGiB, totalGiB, ok := dataDiskGiB(); ok {
-				body["dataDiskFreeGb"] = freeGiB
+				// The volume block cache may still grow to its limit on this
+				// disk; that headroom is not free for placement.
+				body["dataDiskFreeGb"] = max(freeGiB-volDiskReserveBytes()/(1<<30), 0)
 				body["dataDiskTotalGb"] = totalGiB
 			}
 			// Stamp the snapshot-compatibility family on every heartbeat. The
@@ -6524,6 +6526,9 @@ type httpStatusError struct {
 }
 
 func (e *httpStatusError) Error() string { return fmt.Sprintf("status=%d body=%s", e.status, e.body) }
+
+// HTTPStatus lets packages that cannot name this type read the status.
+func (e *httpStatusError) HTTPStatus() int { return e.status }
 
 func isHTTPStatus(err error, want int) bool {
 	var statusErr *httpStatusError
