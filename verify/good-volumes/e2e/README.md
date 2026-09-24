@@ -31,6 +31,7 @@ The harness reads `../.rig.env` (CP port, API key, admin token, org, S3) and `..
 | c13 | 15.13 | org override off gives a 404 |
 | c14 | 15.14 | commit.json for every commit, and the S3 head rule equals the API head |
 | rw-* | design Test plan | model store, checkpoint+resume across hosts, shared dataset, 4-agent swarm, SQLite |
+| rt-* | red-team findings | poisoned merge job in a batch, S3 blip during merges, restore/fork/tag of swept commits, crafted dirents, pause with a failed freeze, clean reboot with an unflushed mount (`GV_CHAOS_REBOOT=1`), stale and gone generations, a template without volume support. Some read or simulate rows in the rig database (`GV_DB_URL`) |
 
 Concurrency bars (API mix 50 to 500 VUs, commit storm, mount storm) are in `../k6`.
 
