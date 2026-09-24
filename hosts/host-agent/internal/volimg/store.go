@@ -197,7 +197,8 @@ func GetFileSha(ctx context.Context, st BlockStore, key, kind, org, sha string) 
 	}
 	raw, ferr := fb.metaFallback(ctx, kind, org, sha)
 	if ferr != nil {
-		return nil, err
+		// The flush may have landed after the first read.
+		return st.GetFile(ctx, key)
 	}
 	return raw, nil
 }
@@ -756,9 +757,13 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 		return b, nil
 	}
 	raw, err := s.getObject(ctx, kind, org, sha)
-	if errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrNotFound) && s.fallback.Load() != nil {
 		if fb, ferr := s.metaFallback(ctx, string(kind), org, shaHex); ferr == nil {
 			raw, err = fb, nil
+		} else {
+			// The control plane dropped its copy once the flush landed,
+			// which was after the first read: S3 has it now.
+			raw, err = s.getObject(ctx, kind, org, sha)
 		}
 	}
 	if err != nil {
