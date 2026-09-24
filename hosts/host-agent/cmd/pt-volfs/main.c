@@ -1767,14 +1767,31 @@ static errcode_t cmd_create(struct in *r, struct out *o)
 		err = ext2fs_inode_size_set(fs, (struct ext2_inode *)&inode, size);
 	if (!err)
 		err = write_large(ino, &inode);
+	/* Read every run first: a file that cannot fit fails at once with
+	 * ENOSPC, instead of after the allocator has scattered it over every
+	 * leftover fragment of a nearly full image, one small extent at a time
+	 * (minutes for a 10 GiB file on a 10 GiB volume). */
+	struct run { uint64_t lblk, nblk; uint32_t phase; } *runs = NULL;
+	if (!err && nruns) {
+		runs = calloc(nruns, sizeof *runs);
+		if (!runs)
+			err = EXT2_ET_NO_MEMORY;
+	}
+	uint64_t want = 0;
+	for (uint32_t i = 0; !err && i < nruns; i++) {
+		runs[i].lblk = in_u64(r);
+		runs[i].nblk = in_u64(r);
+		runs[i].phase = in_u32(r);
+		if (r->bad)
+			err = EXT2_ET_INVALID_ARGUMENT;
+		want += runs[i].nblk;
+	}
+	if (!err && want > ext2fs_free_blocks_count(fs->super))
+		err = EXT2_ET_BLOCK_ALLOC_FAIL;
 	blk64_t hint = 0;
 	for (uint32_t i = 0; !err && i < nruns; i++) {
-		uint64_t lblk = in_u64(r), nblk = in_u64(r);
-		uint32_t phase = in_u32(r);
-		if (r->bad) {
-			err = EXT2_ET_INVALID_ARGUMENT;
-			break;
-		}
+		uint64_t lblk = runs[i].lblk, nblk = runs[i].nblk;
+		uint32_t phase = runs[i].phase;
 		if (nblk == 0)
 			continue;
 		blk64_t goal = phase == UINT32_MAX ? 0 : aligned_goal(nblk, phase, hint);
@@ -1808,6 +1825,7 @@ static errcode_t cmd_create(struct in *r, struct out *o)
 		if (goal)
 			hint = goal + nblk;
 	}
+	free(runs);
 	if (!err && ino) {
 		/* fallocate rewrote the inode; the times must still be ours. */
 		err = read_large(ino, &inode);
