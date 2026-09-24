@@ -219,9 +219,36 @@ jobs:
           done
       - name: Start MinIO (a real S3 for the suites that write object storage)
         run: |
-          docker run -d --name minio -p 19000:9000 -e MINIO_ROOT_USER=platinum -e MINIO_ROOT_PASSWORD=platinum-int-secret quay.io/minio/minio server /data >/dev/null
+          # 2026-09-24 15:14 UTC: quay.io began answering anonymous pulls with
+          # "unauthorized: access to the requested resource is not authorized".
+          # api-int died at exit 125 BEFORE running a single test, on every PR in
+          # the repo, for hours — a blocking lane taken out by someone else's
+          # registry. A re-run reproduced it exactly, so it was not a blip.
+          #
+          # One registry with no fallback is the whole bug: the image is public
+          # and mirrored, we just only ever asked one host for it. Try each in
+          # turn and keep the first that answers. docker.io is listed first
+          # because minio/minio is the upstream-published home of this image and
+          # was serving while quay was not; quay.io stays as the fallback rather
+          # than being deleted, because the failure was transient-looking and may
+          # well reverse.
+          pull_first() {
+            for ref in "$@"; do
+              if docker pull -q "$ref" >/dev/null 2>&1; then echo "$ref"; return 0; fi
+              echo "::warning::registry pull failed for $ref — trying the next mirror" >&2
+            done
+            echo "::error::every mirror refused this image: $*" >&2
+            return 1
+          }
+          MINIO_IMG=$(pull_first minio/minio quay.io/minio/minio) || exit 1
+          MC_IMG=$(pull_first minio/mc quay.io/minio/mc) || exit 1
+          echo "minio: server=$MINIO_IMG client=$MC_IMG"
+          docker run -d --name minio -p 19000:9000 -e MINIO_ROOT_USER=platinum -e MINIO_ROOT_PASSWORD=platinum-int-secret "$MINIO_IMG" server /data >/dev/null
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:19000/minio/health/live >/dev/null && break; sleep 1; done
-          docker run --rm --network host --entrypoint sh quay.io/minio/mc -c "mc alias set m http://127.0.0.1:19000 platinum platinum-int-secret >/dev/null && mc mb --ignore-existing m/pt-int >/dev/null && echo 'minio: bucket pt-int ready'"
+          # Fail loudly if the server never came up, rather than letting the
+          # bucket step produce a confusing mc error.
+          curl -sf http://127.0.0.1:19000/minio/health/live >/dev/null || { echo "::error::MinIO never became live on :19000"; docker logs minio 2>&1 | tail -20; exit 1; }
+          docker run --rm --network host --entrypoint sh "$MC_IMG" -c "mc alias set m http://127.0.0.1:19000 platinum platinum-int-secret >/dev/null && mc mb --ignore-existing m/pt-int >/dev/null && echo 'minio: bucket pt-int ready'"
       - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
         run: |
