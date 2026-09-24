@@ -6595,6 +6595,10 @@ func drainClose(b io.ReadCloser) {
 var cpTransport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConnsPerHost = 32
+	// Below the CP's 60 s server idle timeout (limits.ts), so the agent drops
+	// an idle connection before the CP does. Otherwise a POST reused at the
+	// moment the CP closes it fails with a bare EOF.
+	t.IdleConnTimeout = 30 * time.Second
 	return t
 }()
 

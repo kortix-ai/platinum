@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,7 +32,42 @@ func volPost(ctx context.Context, path string, body, out any, timeout time.Durat
 	if timeout <= 0 {
 		return context.DeadlineExceeded
 	}
-	return postJSONTimeout(path, body, out, timeout)
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cpURL+path, &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken())
+	req.Header.Set("Content-Type", "application/json")
+	// Every /vol call is idempotent on its ids (intent and commit by
+	// commitId, reports by mount and generation). Marked so, the transport
+	// resends a request that died on a kept-alive connection the CP had just
+	// closed ("EOF" before any response), instead of failing a user's commit.
+	req.Header.Set("X-Idempotency-Key", volIdemKey(path, buf.Bytes()))
+	resp, err := (&http.Client{Transport: cpTransport, Timeout: timeout}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer drainClose(resp.Body)
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		return &httpStatusError{status: resp.StatusCode, body: string(b)}
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
+}
+
+// volIdemKey names one request: the path and its body.
+func volIdemKey(path string, body []byte) string {
+	h := sha256.New()
+	h.Write([]byte(path))
+	h.Write(body)
+	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
 func (volCP) BeginIntent(ctx context.Context, r vold.IntentReq) (vold.Intent, error) {
