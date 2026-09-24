@@ -26,6 +26,9 @@ type fakeS3 struct {
 	objs   map[string][]byte
 	mod    map[string]time.Time
 	copies atomic.Int64
+	// stallGets holds this many GETs open without a byte, like a bucket
+	// stall, until the client gives up.
+	stallGets atomic.Int64
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -35,6 +38,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := parts[1]
+	if r.Method == http.MethodGet && f.stallGets.Add(-1) >= 0 {
+		<-r.Context().Done()
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch r.Method {
@@ -203,5 +210,25 @@ func TestBlockLen(t *testing.T) {
 	}
 	if _, ok, err := st.BlockLen(ctx, "org", Sum([]byte("absent")).String()); ok || err != nil {
 		t.Fatalf("absent block: ok=%v err=%v", ok, err)
+	}
+}
+
+// A GET the bucket holds open is cut and resent, not waited out: every
+// request of the first attempt stalls, and the file still arrives in about
+// getStallAfter rather than getTimeout.
+func TestGetFileResendsAStalledGet(t *testing.T) {
+	st, fake := newFakeStore(t)
+	ctx := context.Background()
+	if err := st.PutFile(ctx, "idx/page", []byte("page")); err != nil {
+		t.Fatal(err)
+	}
+	fake.stallGets.Store(2) // the request and its hedge
+	start := time.Now()
+	b, err := st.GetFile(ctx, "idx/page")
+	if err != nil || string(b) != "page" {
+		t.Fatalf("GetFile = %q, %v", b, err)
+	}
+	if d := time.Since(start); d > getStallAfter(0)+2*time.Second {
+		t.Fatalf("stalled GET took %s", d)
 	}
 }

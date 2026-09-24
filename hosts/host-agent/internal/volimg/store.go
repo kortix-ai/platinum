@@ -236,7 +236,35 @@ const (
 	getTimeout          = 20 * time.Second
 	putTimeout          = 60 * time.Second
 	statTimeout         = 5 * time.Second
+	// putStallBase and putStallRate bound one PUT request once it holds a
+	// slot: putStallBase plus the body at putStallRate. A request past that
+	// is stalled, not slow (a 1 MiB block PUTs in ~0.3 s at p99), and is
+	// abandoned and sent again. On 2026-09-24 a bucket slowdown held single
+	// block PUTs for 15-23 s, inside minio's own retries, with every hedge
+	// off (the share was lowered, or more than 16 PUTs were in flight): the
+	// commits waited out the stall. The last attempt keeps putTimeout, so a
+	// link that is truly this slow still finishes.
+	putStallBase = 2 * time.Second
+	putStallRate = 4 << 20 // bytes per second
 )
+
+// putStallAfter is how long one PUT request of n bytes may run.
+func putStallAfter(n int) time.Duration {
+	return min(putStallBase+time.Duration(n)*time.Second/putStallRate, putTimeout)
+}
+
+// errPutStalled is a PUT request cut at putStallAfter.
+var errPutStalled = errors.New("volimg: S3 PUT stalled")
+
+// getStallAfter is how long one GET request may have run once it has
+// received n bytes: the same budget as a PUT of n bytes, so a response still
+// streaming at putStallRate is never cut. A commit building its index on a
+// cold host reads base index pages from S3, and one GET held by a bucket
+// stall held the commit for the whole getTimeout.
+func getStallAfter(n int) time.Duration { return putStallAfter(n) }
+
+// errGetStalled is a GET request cut at getStallAfter.
+var errGetStalled = errors.New("volimg: S3 GET stalled")
 
 // NewS3Store builds a store over an existing minio client.
 func NewS3Store(cfg S3Config) *S3Store {
@@ -319,11 +347,15 @@ func isNoSuchKey(err error) bool {
 // getOnce fetches one key with a per-request timeout and a single hedge after
 // hedgeAfter: a stalled S3 GET (4 to 17 s measured) costs one extra request
 // instead of the whole read.
-func (s *S3Store) getOnce(ctx context.Context, key string, timeout time.Duration) ([]byte, error) {
-	return s.getHedged(ctx, key, timeout, maxObject+64)
+func (s *S3Store) getOnce(ctx context.Context, key string, timeout time.Duration, cut bool) ([]byte, error) {
+	return s.getHedged(ctx, key, timeout, maxObject+64, cut)
 }
 
-func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Duration, limit int64) ([]byte, error) {
+// getHedged is one GET with a hedge. With cut, each request that stops
+// making progress past getStallAfter (counted once it holds its slot) is
+// abandoned and reports errGetStalled, so the caller resends at once rather
+// than wait out timeout; a caller's last attempt passes cut=false.
+func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Duration, limit int64, cut bool) ([]byte, error) {
 	hedge := hedgeAfter
 	if !strings.Contains(key, "/"+string(KindBlocks)+"/") {
 		hedge = smallGetHedge
@@ -345,13 +377,43 @@ func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Durati
 			}
 			defer s.release()
 		}
-		obj, err := s.mc.GetObject(cctx, s.bucket, key, minio.GetObjectOptions{})
-		if err != nil {
-			ch <- res{nil, err}
-			return
+		rctx, rcancel := context.WithCancel(cctx)
+		defer rcancel()
+		var stalled atomic.Bool
+		var wd *time.Timer
+		start := time.Now()
+		if cut {
+			wd = time.AfterFunc(getStallAfter(0), func() { stalled.Store(true); rcancel() })
+			defer wd.Stop()
 		}
-		defer obj.Close()
-		b, err := io.ReadAll(io.LimitReader(obj, limit))
+		b, err := func() ([]byte, error) {
+			obj, err := s.mc.GetObject(rctx, s.bucket, key, minio.GetObjectOptions{})
+			if err != nil {
+				return nil, err
+			}
+			defer obj.Close()
+			var out bytes.Buffer
+			buf := make([]byte, 256<<10)
+			lr := io.LimitReader(obj, limit)
+			for {
+				n, rerr := lr.Read(buf)
+				out.Write(buf[:n])
+				if n > 0 && wd != nil {
+					// The budget grows with what has arrived: a response
+					// still streaming is slow, not stalled.
+					wd.Reset(time.Until(start.Add(getStallAfter(out.Len()))))
+				}
+				if rerr == io.EOF {
+					return out.Bytes(), nil
+				}
+				if rerr != nil {
+					return nil, rerr
+				}
+			}
+		}()
+		if err != nil && stalled.Load() && cctx.Err() == nil {
+			err = fmt.Errorf("%w after %s: %v", errGetStalled, time.Since(start).Round(time.Millisecond), err)
+		}
 		ch <- res{b, err}
 	}
 	go fetch(false)
@@ -394,7 +456,7 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 		// provider while every other GET is fast (measured on the rig: 117 s
 		// for one block, 1.3 s for the same GET minutes later); a fixed
 		// 20 s cut turned that stall into EIO in every guest reading it.
-		blob, err = s.getOnce(ctx, key, getTimeout<<(2*attempt))
+		blob, err = s.getOnce(ctx, key, getTimeout<<(2*attempt), attempt < 2)
 		if err == nil {
 			raw, derr := Decode(blob)
 			if derr == nil && Sum(raw) == want {
@@ -405,6 +467,9 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 		if errors.Is(err, ErrNotFound) || ctx.Err() != nil {
 			return nil, err
 		}
+		if errors.Is(err, errGetStalled) {
+			continue // the stall already cost the wait; ask again now
+		}
 		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
 	}
 	return nil, err
@@ -412,9 +477,17 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 
 func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
 	var err error
-	for attempt := 0; attempt < 4; attempt++ {
-		if err = s.putHedged(ctx, key, body); err == nil || ctx.Err() != nil {
+	const attempts = 4
+	for attempt := 0; attempt < attempts; attempt++ {
+		stall := putStallAfter(len(body))
+		if attempt == attempts-1 {
+			stall = putTimeout
+		}
+		if err = s.putHedged(ctx, key, body, stall); err == nil || ctx.Err() != nil {
 			return err
+		}
+		if errors.Is(err, errPutStalled) {
+			continue // the stall already cost the wait; send it again now
 		}
 		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
 	}
@@ -430,7 +503,9 @@ func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
 // sooner, since its twins cost requests, not bandwidth. Every twin is also
 // under startHedge: bounded store-wide, and skipped outright while the host
 // is near its request ceiling, where it would cost the requests it hedges.
-func (s *S3Store) putHedged(ctx context.Context, key string, body []byte) error {
+// Each request is cut after stall, counted from when it holds its slot (a
+// wait in the queue is not a stall), and reports errPutStalled.
+func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall time.Duration) error {
 	cctx, cancel := context.WithTimeout(ctx, putTimeout)
 	defer cancel()
 	ch := make(chan error, 3)
@@ -442,8 +517,13 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte) error 
 			}
 		}
 		s.puts.Add(1)
-		_, err := s.mc.PutObject(cctx, s.bucket, key, bytes.NewReader(body), int64(len(body)),
+		rctx, rcancel := context.WithTimeout(cctx, stall)
+		_, err := s.mc.PutObject(rctx, s.bucket, key, bytes.NewReader(body), int64(len(body)),
 			minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
+		if err != nil && cctx.Err() == nil && errors.Is(rctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("%w after %s: %v", errPutStalled, stall, err)
+		}
+		rcancel()
 		s.puts.Add(-1)
 		if hedge {
 			s.endHedge()
@@ -931,11 +1011,14 @@ func (s *S3Store) GetFile(ctx context.Context, key string) ([]byte, error) {
 		var b []byte
 		// Retried like getVerified: a DNS or connection blip of a second
 		// or two otherwise fails a merge or a pull outright.
-		if b, err = s.getHedged(ctx, s.key(key), getTimeout<<(2*attempt), 64<<20); err == nil {
+		if b, err = s.getHedged(ctx, s.key(key), getTimeout<<(2*attempt), 64<<20, attempt < 2); err == nil {
 			return b, nil
 		}
 		if errors.Is(err, ErrNotFound) || ctx.Err() != nil {
 			return nil, err
+		}
+		if errors.Is(err, errGetStalled) {
+			continue
 		}
 		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
 	}
