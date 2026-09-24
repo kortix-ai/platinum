@@ -63,10 +63,19 @@ func New(cfg Config) (*Client, error) {
 	if !cfg.Enabled() {
 		return nil, errors.New("s3: not configured (PT_S3_ENDPOINT/BUCKET/ACCESS_KEY required)")
 	}
+	// minio's default transport keeps 16 idle connections per host, but the
+	// volume stores run 64 requests at once: after every wave most of those
+	// connections were closed and the next wave paid a TLS handshake each.
+	tr, err := minio.DefaultTransport(cfg.UseSSL)
+	if err != nil {
+		return nil, fmt.Errorf("s3: transport: %w", err)
+	}
+	tr.MaxIdleConnsPerHost = 256
 	mc, err := minio.New(cfg.Endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
-		Secure: cfg.UseSSL,
-		Region: cfg.Region,
+		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
+		Secure:    cfg.UseSSL,
+		Region:    cfg.Region,
+		Transport: tr,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("s3: minio client: %w", err)

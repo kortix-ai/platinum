@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,6 +88,19 @@ const (
 	knownMax        = 2 << 20
 	hedgeAfter      = 250 * time.Millisecond
 	hedgePutAfter   = 200 * time.Millisecond
+	// A small object (a map segment, an index page, image.json, index.bin,
+	// or a block that compresses to a few KiB) PUTs in ~50 ms at p50 from
+	// the hosts but has a long tail (p90 ~140 ms, p99 ~270 ms, measured
+	// 2026-09-24), and a commit waits for the slowest of its ~10 objects.
+	// Those get a first twin after smallHedgeAfter and a second after
+	// smallHedgeAgain: on a wave of ten 2 KiB PUTs this took the slowest
+	// object from 235 to 171 ms at p50 and from 393 to 284 ms at p99.
+	smallObject     = 256 << 10
+	smallHedgeAfter = 70 * time.Millisecond
+	smallHedgeAgain = 150 * time.Millisecond
+	// smallGetHedge is the GET twin delay for maps, index pages and commit
+	// files, which are small; a block GET keeps hedgeAfter.
+	smallGetHedge = 100 * time.Millisecond
 	// metaPutWithoutHead: maps and index pages up to this size skip the
 	// dedup HEAD.
 	metaPutWithoutHead = 256 << 10
@@ -153,6 +167,14 @@ func isNoSuchKey(err error) bool {
 // hedgeAfter: a stalled S3 GET (4 to 17 s measured) costs one extra request
 // instead of the whole read.
 func (s *S3Store) getOnce(ctx context.Context, key string, timeout time.Duration) ([]byte, error) {
+	return s.getHedged(ctx, key, timeout, maxObject+64)
+}
+
+func (s *S3Store) getHedged(ctx context.Context, key string, timeout time.Duration, limit int64) ([]byte, error) {
+	hedge := hedgeAfter
+	if !strings.Contains(key, "/"+string(KindBlocks)+"/") {
+		hedge = smallGetHedge
+	}
 	type res struct {
 		b   []byte
 		err error
@@ -172,11 +194,11 @@ func (s *S3Store) getOnce(ctx context.Context, key string, timeout time.Duration
 			return
 		}
 		defer obj.Close()
-		b, err := io.ReadAll(io.LimitReader(obj, maxObject+64))
+		b, err := io.ReadAll(io.LimitReader(obj, limit))
 		ch <- res{b, err}
 	}
 	go fetch()
-	timer := time.NewTimer(hedgeAfter)
+	timer := time.NewTimer(hedge)
 	defer timer.Stop()
 	pending := 1
 	var lastErr error
@@ -242,15 +264,17 @@ func (s *S3Store) put(ctx context.Context, key string, body []byte) error {
 	return err
 }
 
-// putHedged is one PUT with a single hedge: a commit waits on its slowest
-// object, and one S3 PUT in a few stalls for 0.5 to several seconds. A PUT
-// still running after hedgePutAfter gets a twin, and the first to finish
-// wins; both write the same bytes to the same key. Only while few PUTs are in
-// flight: a bulk upload is bandwidth bound, and twins would only slow it.
+// putHedged is one PUT with hedges: a commit waits on its slowest object,
+// and one S3 PUT in a few stalls for 0.5 to several seconds. A PUT still
+// running after the hedge delay gets a twin, and the first to finish wins;
+// all write the same bytes to the same key. A large body gets one twin after
+// hedgePutAfter and only while few PUTs are in flight (a bulk upload is
+// bandwidth bound, and twins would only slow it); a small one gets up to two,
+// sooner, since its twins cost requests, not bandwidth.
 func (s *S3Store) putHedged(ctx context.Context, key string, body []byte) error {
 	cctx, cancel := context.WithTimeout(ctx, putTimeout)
 	defer cancel()
-	ch := make(chan error, 2)
+	ch := make(chan error, 3)
 	one := func() {
 		if err := s.acquire(cctx); err != nil {
 			ch <- err
@@ -264,19 +288,25 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte) error 
 		ch <- err
 	}
 	go one()
+	hedges := []time.Duration{hedgePutAfter}
+	maxInFlight := int64(hedgePutMaxInFlight)
+	if len(body) <= smallObject {
+		hedges = []time.Duration{smallHedgeAfter, smallHedgeAgain}
+		maxInFlight = 4 * hedgePutMaxInFlight
+	}
 	// Rechecked every tick rather than once: in a bulk upload the stragglers
 	// are hedged as soon as the rest have finished and the host is no longer
 	// bandwidth bound.
-	tick := time.NewTicker(hedgePutAfter / 2)
+	tick := time.NewTicker(hedges[0] / 2)
 	defer tick.Stop()
 	start := time.Now()
-	pending, hedged := 1, false
+	pending, next := 1, 0
 	var lastErr error
 	for {
 		select {
 		case <-tick.C:
-			if !hedged && pending == 1 && time.Since(start) >= hedgePutAfter && s.puts.Load() <= hedgePutMaxInFlight {
-				hedged = true
+			if next < len(hedges) && time.Since(start) >= hedges[next] && s.puts.Load() <= maxInFlight {
+				next++
 				pending++
 				go one()
 			}
@@ -617,25 +647,7 @@ func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
 }
 
 func (s *S3Store) GetFile(ctx context.Context, key string) ([]byte, error) {
-	if err := s.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer s.release()
-	cctx, cancel := context.WithTimeout(ctx, getTimeout)
-	defer cancel()
-	obj, err := s.mc.GetObject(cctx, s.bucket, s.key(key), minio.GetObjectOptions{})
-	if err != nil {
-		if isNoSuchKey(err) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	defer obj.Close()
-	b, err := io.ReadAll(io.LimitReader(obj, 64<<20))
-	if isNoSuchKey(err) {
-		return nil, ErrNotFound
-	}
-	return b, err
+	return s.getHedged(ctx, s.key(key), getTimeout, 64<<20)
 }
 
 func (s *S3Store) PutFile(ctx context.Context, key string, body []byte) error {
