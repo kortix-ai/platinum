@@ -33,7 +33,15 @@ export function loadRig(): Rig {
   const f = parseEnvFile(join(GV_DIR, '.rig.env'));
   const pick = (k: string, d = '') => process.env[k] ?? f[k] ?? d;
   const hostsPath = join(STATE_DIR, 'hosts.json');
-  const hosts: RigHost[] = existsSync(hostsPath) ? JSON.parse(readFileSync(hostsPath, 'utf8')) : [];
+  let hosts: RigHost[] = existsSync(hostsPath) ? JSON.parse(readFileSync(hostsPath, 'utf8')) : [];
+  // GV_ONLY_HOST=h2 puts every host slot on that one host (the slot count is
+  // kept, so multi-host scenarios still run, just without crossing hosts).
+  const only = process.env.GV_ONLY_HOST;
+  if (only) {
+    const h = hosts.find((x) => x.alias === only || x.id === only);
+    if (!h) throw new Error(`GV_ONLY_HOST=${only}: no such host in ${hostsPath}`);
+    hosts = hosts.map(() => h);
+  }
   const port = pick('PORT', '3092');
   const rig: Rig = {
     cp: pick('GV_CP', `http://localhost:${port}`).replace(/\/+$/, ''),

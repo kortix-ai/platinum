@@ -10,7 +10,7 @@ GV_SLOW=1 bun verify/good-volumes/e2e/run.ts             # include slow scenario
 bun verify/good-volumes/e2e/run.ts --skip chaos,perf --bail
 ```
 
-The harness reads `../.rig.env` (CP port, API key, admin token, org, S3) and `../.state/hosts.json` (the host-pinned templates `seed.sh` writes). Any value can be overridden by env (`GV_CP`, `GV_API_KEY`, ...). Each run writes a JSON report with every metric sample to `../.state/e2e/`.
+The harness reads `../.rig.env` (CP port, API key, admin token, org, S3) and `../.state/hosts.json` (the host-pinned templates `seed.sh` writes). Any value can be overridden by env (`GV_CP`, `GV_API_KEY`, ...). `GV_ONLY_HOST=h2` puts every host slot on that one host. Each run writes a JSON report with every metric sample to `../.state/e2e/`.
 
 ## Map
 
