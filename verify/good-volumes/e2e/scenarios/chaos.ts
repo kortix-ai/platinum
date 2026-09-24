@@ -1,7 +1,7 @@
 // Contract section 15, item 11. Each case needs a fault on a host (lib/hostctl);
 // until that is wired they report SKIP naming the fault, never PASS.
 import { hostctl } from '../lib/hostctl';
-import type { Scenario } from '../lib/harness';
+import { Skip, type Scenario } from '../lib/harness';
 import { replayAndCompare } from '../lib/replay';
 import { bytes, guestWrite, MiB, snapshot } from '../lib/util';
 
@@ -76,6 +76,9 @@ export const chaosScenarios: Scenario[] = [
   {
     id: 'c11d-hard-reset', title: 'hard-reset a host with dirty data: volume = last commit, mount lost', tags: ['chaos', 'guest', 'slow'],
     async run(ctx) {
+      // Skip before any fault: a skip after the S3 drop left it in place for
+      // ten minutes and failed the scenarios that followed on that host.
+      if (process.env.GV_CHAOS_REBOOT !== '1') throw new Skip(`hard reset reboots ${ctx.rig.hosts[0].alias}; run with GV_CHAOS_REBOOT=1`);
       const v = await ctx.volume();
       const s = await ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } }, keep: true });
       await guestWrite(s, `${D}/committed`, 'yes'); await s.commit(D);

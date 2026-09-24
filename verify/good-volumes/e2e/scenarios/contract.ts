@@ -4,7 +4,7 @@ import { expectError, type CommitResult } from '../lib/api';
 import { q, Skip, type Ctx, type Sandbox, type Scenario } from '../lib/harness';
 import type { Change } from '../lib/model';
 import { awaitFolded, replayAndCompare, type Authored } from '../lib/replay';
-import { bytes, guestTree, guestWrite, MiB, snapshot, upload } from '../lib/util';
+import { bytes, guestTree, guestWrite, MiB, snapshot, upload, uploadGenerated } from '../lib/util';
 
 const D = '/data';
 const env = (k: string, d: number) => Number(process.env[k] ?? d);
@@ -226,15 +226,19 @@ const outside: Scenario = {
     ctx.eq(up.files, nFiles, `${nFiles}-file upload commits every file`);
     ctx.eq((await ctx.api.lsAll(v.id, '/many')).filter((e) => e.type === 'file').length, nFiles, 'listing shows every file');
 
-    const gib = env('GV_BIG_GIB', process.env.GV_SLOW ? 5 : 0);
+    // Generated block by block: a 5 GiB buffer is past what one typed array
+    // holds. Every byte crosses the driver's uplink, so from a laptop keep it
+    // at 1 GiB (the default under GV_SLOW) and run 5 from the load box.
+    const gib = env('GV_BIG_GIB', process.env.GV_SLOW ? 1 : 0);
     if (gib > 0) {
-      const big = bytes(42, gib * 1024 * MiB);
-      const first = await ctx.timed('upload_big_ms', () => upload(ctx.api, v.id, [{ path: '/big.bin', data: big }]));
+      const n = gib * 1024;
+      const first = await ctx.timed('upload_big_ms', () => uploadGenerated(ctx.api, v.id, '/big.bin', 42_000, n));
       ctx.check(first.missing > 0, 'first upload sends blocks');
-      const again = await upload(ctx.api, v.id, [{ path: '/big2.bin', data: big }]);
+      const again = await ctx.timed('reupload_big_ms', () => uploadGenerated(ctx.api, v.id, '/big2.bin', 42_000, n));
       ctx.eq(again.missing, 0, 're-upload of the same bytes is fully deduped');
-      const tail = await ctx.api.read(v.id, '/big.bin', { range: `bytes=${big.length - 16}-${big.length - 1}` });
-      ctx.eq([...tail.body], [...big.subarray(big.length - 16)], 'tail bytes round-trip');
+      const size = n * MiB;
+      const tail = await ctx.api.read(v.id, '/big.bin', { range: `bytes=${size - 16}-${size - 1}` });
+      ctx.eq([...tail.body], [...first.lastBlock.subarray(MiB - 16)], 'tail bytes round-trip');
     }
   },
 };
@@ -372,12 +376,11 @@ const errors: Scenario = {
       ctx.eq(e.body?.limit, 'volumes', 'quota_exceeded limit=volumes');
     } finally { for (const id of extra) await ctx.api.deleteVolume(id, true); }
 
-    // bytes: a file one block larger than the cap, built from one repeated block (one PUT).
+    // bytes: a file one block larger than the cap. The plan itself is
+    // refused (contract 18), before any block is sent or held.
     const block = bytes(9, MiB), n = Math.floor(lim.max_bytes_per_volume / MiB) + 1;
     const sha = new Bun.CryptoHasher('sha256').update(block).digest('hex');
-    const plan = await ctx.api.uploadPlan(v.id, { overwrite: true, files: [{ path: '/huge', size: n * MiB, blocks: Array(n).fill(sha) }] });
-    for (const s of plan.missing) await ctx.api.uploadBlock(v.id, plan.upload_id, s, block);
-    const eb = await expectError(() => ctx.api.uploadCommit(v.id, plan.upload_id), 403, 'quota_exceeded');
+    const eb = await expectError(() => ctx.api.uploadPlan(v.id, { overwrite: true, files: [{ path: '/huge', size: n * MiB, blocks: Array(n).fill(sha) }] }), 403, 'quota_exceeded');
     ctx.eq(eb.body?.limit, 'bytes', 'quota_exceeded limit=bytes');
 
     const tooMany = Object.fromEntries(Array.from({ length: lim.max_mounts_per_sandbox + 1 }, (_, i) => [`/m${i}`, { volume: v.name, read_only: true }]));

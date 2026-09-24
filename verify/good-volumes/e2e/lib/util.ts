@@ -68,6 +68,25 @@ export async function upload(api: Api, v: string, files: UploadFile[], o: { over
   return { ...res, missing: p.missing.length, uploadId: p.upload_id };
 }
 
+/**
+ * The upload protocol for a file too big to hold in memory: block i is
+ * bytes(seed + i, 1 MiB), generated when it is hashed and again when it is
+ * sent, so any size costs a few MiB of driver memory.
+ */
+export async function uploadGenerated(api: Api, v: string, path: string, seed: number, blocks: number, o: { parallel?: number } = {}) {
+  const block = (i: number) => bytes(seed + i, MiB);
+  const shas: string[] = [];
+  const index = new Map<string, number>();
+  for (let i = 0; i < blocks; i++) { const s = sha256(block(i)); shas.push(s); if (!index.has(s)) index.set(s, i); }
+  const p = await api.uploadPlan(v, { overwrite: false, files: [{ path, size: blocks * MiB, mode: 0o644, mtime: Date.now(), blocks: shas }], dirs: [] });
+  const missing = [...p.missing];
+  await Promise.all(Array.from({ length: o.parallel ?? 16 }, async () => {
+    for (let s = missing.pop(); s; s = missing.pop()) await api.uploadBlock(v, p.upload_id, s, block(index.get(s)!));
+  }));
+  const res = await api.uploadCommit(v, p.upload_id);
+  return { ...res, missing: p.missing.length, uploadId: p.upload_id, lastBlock: block(blocks - 1) };
+}
+
 export function s3(rig: Rig) {
   const ep = rig.s3.endpoint;
   return new S3Client({
