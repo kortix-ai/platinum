@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -389,6 +390,9 @@ func (e *endpointState) failure(now time.Time, openAfter int, openFor time.Durat
 type fillRequest struct {
 	sha  string
 	blob []byte
+	// pinUntil (unix seconds, 0: none) asks the node to keep the object from
+	// eviction until then.
+	pinUntil int64
 }
 
 // Metrics is a lock-free snapshot suitable for host heartbeat metadata and
@@ -839,6 +843,71 @@ func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) er
 	return err
 }
 
+// PutPinned is PutProducer for a volume block acknowledged before its S3
+// copy exists: the node keeps it from eviction until until (or Unpin). It
+// returns the node written to.
+func (c *Client) PutPinned(ctx context.Context, sha string, encoded []byte, until time.Time) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return "", ErrUnavailable
+	}
+	if !validSHA(sha) {
+		return "", fmt.Errorf("invalid chunk sha")
+	}
+	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
+		return "", fmt.Errorf("invalid encoded chunk size %d", len(encoded))
+	}
+	order := c.order(sha)
+	if len(order) == 0 {
+		return "", ErrUnavailable
+	}
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded, pinUntil: until.Unix()}, c.fillTimeout)
+	c.recordFillOutcome(err)
+	if err != nil {
+		return "", err
+	}
+	return order[0].base.String(), nil
+}
+
+// Unpin releases a PutPinned object on the node that holds it.
+func (c *Client) Unpin(ctx context.Context, sha string) error {
+	if !validSHA(sha) {
+		return fmt.Errorf("invalid chunk sha")
+	}
+	order := c.order(sha)
+	if len(order) == 0 {
+		return ErrUnavailable
+	}
+	ep := order[0]
+	u := *ep.base
+	u.Path = strings.TrimRight(u.Path, "/") + "/v1/pins/" + sha
+	ctx, cancel := context.WithTimeout(ctx, c.fillTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
+	}
+	resp, err := ep.client(c.http).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("cache unpin returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // recordFillOutcome is the single place both fill paths account for a write, so
 // a suppressed fill can never be double-counted as an endpoint failure.
 func (c *Client) recordFillOutcome(err error) {
@@ -939,6 +1008,9 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	}
 	if c.class != "" {
 		req.Header.Set(cacheClassHeader, c.class)
+	}
+	if fill.pinUntil > 0 {
+		req.Header.Set(PinUntilHeader, strconv.FormatInt(fill.pinUntil, 10))
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = int64(len(fill.blob))

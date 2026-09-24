@@ -312,6 +312,37 @@ func (m *Manager) PutProducer(ctx context.Context, sha string, blob []byte) erro
 	m.noteProducerOutcome(err)
 	return err
 }
+
+// PutPinned writes a volume block the node keeps from eviction until until.
+func (m *Manager) PutPinned(ctx context.Context, sha string, blob []byte, until time.Time) (string, error) {
+	if m == nil {
+		return "", ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return "", ErrDisabled
+	}
+	node, err := c.PutPinned(ctx, sha, blob, until)
+	m.noteProducerOutcome(err)
+	return node, err
+}
+
+// Unpin releases a PutPinned object.
+func (m *Manager) Unpin(ctx context.Context, sha string) error {
+	if m == nil {
+		return ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return ErrDisabled
+	}
+	return c.Unpin(ctx, sha)
+}
+
 func (m *Manager) Snapshot() Metrics {
 	if m == nil {
 		return Metrics{}

@@ -250,6 +250,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/readyz", s.ready)
 	mux.HandleFunc("/metrics", loopbackOnly(s.metrics))
 	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
+	mux.HandleFunc("/v1/pins/", s.requireDataAuth(s.unpin))
 	return securityHeaders(mux)
 }
 
@@ -433,6 +434,31 @@ func (s *Server) chunk(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// PinUntilHeader on a volume-class PUT keeps the object from eviction until
+// the given unix time (at most MaxPinFor ahead).
+const PinUntilHeader = "X-Platinum-Pin-Until"
+
+// unpin serves DELETE /v1/pins/<sha>: the writer's S3 copy exists, so the
+// object may be evicted like any other.
+func (s *Server) unpin(w http.ResponseWriter, r *http.Request) {
+	sha := strings.TrimPrefix(r.URL.Path, "/v1/pins/")
+	if !ValidSHA256(sha) || strings.Contains(sha, "/") {
+		http.Error(w, "invalid chunk id", http.StatusBadRequest)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "DELETE")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isVolClass(r) {
+		http.Error(w, "only volume blocks are pinned", http.StatusBadRequest)
+		return
+	}
+	s.store.Unpin(sha)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func isVolClass(r *http.Request) bool { return r.Header.Get(cacheClassHeader) == VolCacheClass }
 
 // countVol bumps a volume-class counter for a volume-class request.
@@ -504,6 +530,25 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "content type must be application/octet-stream", http.StatusUnsupportedMediaType)
 		return
+	}
+	// A fast-acked volume commit pins what it writes until its S3 copy
+	// exists. Taken before the write, so no eviction can slip in between.
+	if v := r.Header.Get(PinUntilHeader); v != "" {
+		if !isVolClass(r) {
+			http.Error(w, "only volume blocks can be pinned", http.StatusBadRequest)
+			return
+		}
+		sec, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || sec <= 0 {
+			http.Error(w, "bad pin time", http.StatusBadRequest)
+			return
+		}
+		if err := s.store.Pin(sha, time.Unix(sec, 0)); err != nil {
+			s.rejectPut(&s.rejectedVolPuts)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if r.ContentLength > s.store.maxObjectBytes {
 		s.rejectPut(&s.rejectedPutMedia)
