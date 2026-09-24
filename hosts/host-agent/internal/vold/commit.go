@@ -609,6 +609,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			}
 		} else {
 			req.PendingBlocks, req.L2Node = shas, node
+			// The PUTs start once SubmitCommit has answered (or this commit
+			// gave up), never before the control plane recorded the rows.
+			defer m.d.trackFastAck(e.commitID, org, shas)
 		}
 	}
 	if len(meta) > 0 {

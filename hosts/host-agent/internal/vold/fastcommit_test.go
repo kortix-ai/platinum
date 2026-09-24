@@ -26,6 +26,7 @@ type fastCP struct {
 	flushed []string          // commit ids reported meta-flushed
 	blocks  map[string][]string
 	head    string
+	early   []string // blocks reported flushed before their commit was submitted
 }
 
 func newFastCP() *fastCP {
@@ -77,6 +78,13 @@ func (c *fastCP) GetMeta(_ context.Context, kind, _, _, sha string) ([]byte, err
 func (c *fastCP) BlocksFlushed(_ context.Context, commitID string, shas []string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	submitted := false
+	for _, r := range c.reqs {
+		submitted = submitted || r.CommitID == commitID
+	}
+	if !submitted {
+		c.early = append(c.early, shas...)
+	}
 	c.blocks[commitID] = append(c.blocks[commitID], shas...)
 	return nil
 }
@@ -659,5 +667,50 @@ func TestFlushL2(t *testing.T) {
 	}
 	if b, err := d.cfg.Store.Get(ctx, "org", shaL2); err != nil || !bytes.Equal(b, inL2) {
 		t.Fatalf("the L2 block did not reach the store: %v", err)
+	}
+}
+
+// A fast-acked block whose S3 copy already exists lands at once. Its flushed
+// report must not reach the control plane before the commit that records it
+// pending, or the pending row is never deleted and durable_seq stays behind.
+func TestFastAckFlushedAfterSubmit(t *testing.T) {
+	m, cp, _ := newFastMount(t, 8*BlockSize, true)
+	l2 := &memL2{m: map[string][]byte{}}
+	m.d.cfg.L2 = l2
+	m.d.l2 = newL2Tier(m.d.ctx, l2)
+	m.st.Policy.L2, m.st.Policy.FastAck = true, true
+	go m.d.fastAckLoop()
+	go m.d.flushedLoop()
+	ctx := context.Background()
+	raw := bytes.Repeat([]byte{9}, BlockSize)
+	sha := sum(raw).String()
+	if _, _, err := m.d.cfg.Store.Put(ctx, m.org(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeAt(ctx, raw, 2*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.commitEpoch(ctx, takeEpoch(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.reqs) != 1 || len(cp.reqs[0].PendingBlocks) == 0 {
+		t.Fatalf("not a fast-acked commit: %+v", res)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		cp.mu.Lock()
+		got, early := fmt.Sprint(cp.blocks[res.Ref.CommitID]), len(cp.early)
+		cp.mu.Unlock()
+		if early > 0 {
+			t.Fatalf("%d blocks reported flushed before their commit was submitted", early)
+		}
+		if bytes.Contains([]byte(got), []byte(sha)) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("block %s never reported flushed (got %s)", sha, got)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

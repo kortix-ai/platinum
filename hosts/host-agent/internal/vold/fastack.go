@@ -119,18 +119,17 @@ func (d *Daemon) fastAckBlock(ctx context.Context, org, sha string, raw []byte) 
 	return node, true
 }
 
-// recordFastAck makes a commit's fast-acked blocks durable as pending and
-// queues their S3 PUTs.
+// recordFastAck makes a commit's fast-acked blocks durable as pending. The
+// caller queues their S3 PUTs (trackFastAck) once the control plane has
+// answered the commit: a PUT that landed (a block already in S3 answers at
+// once) and was reported flushed before the commit recorded its pending rows
+// would leave those rows behind for good.
 func (d *Daemon) recordFastAck(commitID, org string, shas []string) error {
 	b, err := json.Marshal(fastAckMarker{Org: org, Shas: shas})
 	if err != nil {
 		return err
 	}
-	if err := writeFileSynced(d.markerPath(commitID), b); err != nil {
-		return err
-	}
-	d.trackFastAck(commitID, org, shas)
-	return nil
+	return writeFileSynced(d.markerPath(commitID), b)
 }
 
 func (d *Daemon) trackFastAck(commitID, org string, shas []string) {
