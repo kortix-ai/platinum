@@ -60,7 +60,10 @@ export const chaosScenarios: Scenario[] = [
     async run(ctx) {
       const v = await ctx.volume();
       const s = await ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } } });
-      const outage = hostctl.blockS3(ctx.rig.hosts[0].alias, 60_000);
+      let blocked!: () => void;
+      const installed = new Promise<void>((r) => { blocked = r; });
+      const outage = hostctl.blockS3(ctx.rig.hosts[0].alias, 60_000, blocked);
+      await installed;
       const t = performance.now();
       await s.sh(`dd if=/dev/zero of=${D}/during bs=1M count=64 conv=fsync status=none`);
       ctx.check(performance.now() - t < 10_000, 'guest writes do not block on S3');

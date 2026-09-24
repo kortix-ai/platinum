@@ -10,8 +10,11 @@ import { loadRig } from './rig';
 export interface HostCtl {
   /** SIGKILL the host-agent (systemd restarts it); resolves when it is active again. */
   killAgent(hostAlias: string): Promise<void>;
-  /** Drop egress to the S3 endpoint for durationMs (nft), then restore it. */
-  blockS3(hostAlias: string, durationMs: number): Promise<void>;
+  /**
+   * Drop egress to the S3 endpoint for durationMs (nft), then restore it.
+   * onBlocked runs once the drop is in place (installing it takes seconds).
+   */
+  blockS3(hostAlias: string, durationMs: number, onBlocked?: () => void): Promise<void>;
   /** Hard reset (no clean shutdown); resolves when the host heartbeats again. */
   hardReset(hostAlias: string): Promise<void>;
   /** SIGKILL only the ublk server side of vold for one mount (UBLK user recovery path). */
@@ -80,13 +83,16 @@ class Ssh implements HostCtl {
     await waitSchedulable(h, since);
   }
 
-  async blockS3(h: string, durationMs: number) {
+  async blockS3(h: string, durationMs: number, onBlocked?: () => void) {
     await ssh(h, `set -e
-      ips=$(getent ahostsv4 s3.fr-par.scw.cloud | awk '{print $1}' | sort -u | paste -sd, -)
+      # All outbound HTTPS: the endpoint rotates over more v4 and v6 prefixes
+      # than a handful of lookups finds, and the host makes no other HTTPS
+      # calls that matter here (the control plane and the tailnet are not 443).
       nft add table inet gv_chaos
       nft add chain inet gv_chaos out '{ type filter hook output priority 0 ; }'
-      nft add rule inet gv_chaos out ip daddr "{ $ips }" tcp dport 443 drop
+      nft add rule inet gv_chaos out tcp dport 443 drop
       ( sleep ${Math.ceil(durationMs / 1000)}; nft delete table inet gv_chaos ) >/dev/null 2>&1 < /dev/null &`);
+    onBlocked?.();
     await Bun.sleep(durationMs);
     // The host drops the table itself; make sure it is gone before returning.
     await ssh(h, 'for i in $(seq 1 20); do nft list table inet gv_chaos >/dev/null 2>&1 || exit 0; sleep 0.5; done; nft delete table inet gv_chaos');

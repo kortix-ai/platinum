@@ -57,7 +57,7 @@ export const perfScenarios: Scenario[] = [
       const haveFio = await ensureGuestTool(s, 'fio');
       if (haveFio) {
         const fio = async (name: string, args: string) => {
-          const r = await s.sh(`cd ${D} && fio --name=${name} --output-format=json ${args}`, { timeoutMs: 600_000 });
+          const r = await s.sh(`cd ${D} && fio --name=${name} --output-format=json ${args}`, { timeoutMs: 300_000 });
           return JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))).jobs[0];
         };
         const w = await fio('seqw', '--rw=write --bs=1M --size=2G --iodepth=16 --ioengine=libaio --direct=1 --end_fsync=1');
@@ -72,13 +72,13 @@ export const perfScenarios: Scenario[] = [
         await s.commit(D);
         const cold = await ctx.sandbox({ host: 1, volumes: { [D]: { volume: v.name, read_only: true } } });
         if (await ensureGuestTool(cold, 'fio')) {
-          const c = await cold.sh(`cd ${D} && fio --name=seqw --output-format=json --rw=read --bs=1M --size=2G --iodepth=16 --ioengine=libaio --direct=1 --readonly`, { timeoutMs: 600_000 });
+          const c = await cold.sh(`cd ${D} && fio --name=seqw --output-format=json --rw=read --bs=1M --size=2G --iodepth=16 --ioengine=libaio --direct=1 --readonly`, { timeoutMs: 300_000 });
           const cbw = JSON.parse(c.stdout.slice(c.stdout.indexOf('{'))).jobs[0].read.bw_bytes / 1e6;
           ctx.log(`   cold seq read ${cbw.toFixed(0)} MB/s`); ctx.check(cbw >= 300, 'cold seq read >= 300 MB/s');
         }
       } else ctx.log('   fio unavailable in the guest (no egress?); bake it into gv-base');
       // Untar 19k small files (~380 MB), then commit it.
-      await s.sh(`mkdir -p /tmp/src && cd /tmp/src && for d in $(seq 1 19); do mkdir -p d$d; for f in $(seq 1 1000); do head -c 20000 /dev/urandom > d$d/f$f; done; done && tar cf /tmp/src.tar -C /tmp/src .`, { timeoutMs: 600_000 });
+      await s.sh(`mkdir -p /tmp/src && cd /tmp/src && for d in $(seq 1 19); do mkdir -p d$d; for f in $(seq 1 1000); do head -c 20000 /dev/urandom > d$d/f$f; done; done && tar cf /tmp/src.tar -C /tmp/src .`, { timeoutMs: 300_000 });
       const t = await s.out(`s=$(date +%s%N); mkdir -p ${D}/untar && tar xf /tmp/src.tar -C ${D}/untar && sync ${D}; e=$(date +%s%N); echo $(( (e-s)/1000000 ))`);
       ctx.metric('untar_19k_ms', Number(t)); ctx.bar('untar_19k_ms', 50, 1500);
       await ctx.timed('commit_19k_ms', () => s.commit(D)); ctx.bar('commit_19k_ms', 50, 2000);

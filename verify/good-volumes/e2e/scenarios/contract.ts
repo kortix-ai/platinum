@@ -276,7 +276,7 @@ const commitPull: Scenario = {
 
 // ---------------------------------------------------------------- item 8
 const lifecycle: Scenario = {
-  id: 'c08-lifecycle', title: 'pause/resume, stop/start, archive/unarchive, delete refusal, clone sees writes', tags: ['guest', 'slow'],
+  id: 'c08-lifecycle', title: 'pause/resume, stop/start, archive/unarchive, delete refusal, clone/fork refused while mounted', tags: ['guest', 'slow'],
   async run(ctx) {
     const v = await ctx.volume();
     const s = await ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } } });
@@ -294,19 +294,25 @@ const lifecycle: Scenario = {
     await expectError(() => ctx.api.deleteVolume(v.id), 409, 'volume_busy');
     await ctx.api.write(v.id, '/while-stopped.txt', 'api');
     await ctx.api.lifecycle(s.id, 'start'); await ctx.waitState(s.id, 'running', 120_000);
-    ctx.eq(await s.out(`cat ${D}/while-stopped.txt`), 'api', 'start mounts the head');
+    // A start that restores the memory image keeps the device the guest had
+    // (contract 16, "Start and generation"): its page cache describes that
+    // disk. The head written while stopped arrives by pull; a cold boot would
+    // have mounted it directly.
+    ctx.eq(await s.out(`cat ${D}/s.txt`), 'before-stop', 'start keeps the mount and its data');
+    await s.pull(D);
+    ctx.eq(await s.out(`cat ${D}/while-stopped.txt`), 'api', 'the head written while stopped arrives by pull');
 
     await ctx.api.lifecycle(s.id, 'stop'); await ctx.waitState(s.id, 'stopped', 120_000);
     await ctx.api.lifecycle(s.id, 'archive'); await ctx.waitState(s.id, 'archived', 300_000);
     await ctx.api.lifecycle(s.id, 'start'); await ctx.waitState(s.id, 'running', 300_000);
     ctx.eq(await s.out(`cat ${D}/s.txt`), 'before-stop', 'unarchive mounts the head');
 
-    await guestWrite(s, `${D}/c.txt`, 'for-clone');
-    const clone = await ctx.api.cloneSandbox(s.id);
-    ctx.defer(() => ctx.api.deleteSandbox(clone.id));
-    await ctx.waitState(clone.id, 'running', 120_000);
-    const r = await ctx.api.exec(clone.id, ['/bin/sh', '-c', `cat ${D}/c.txt`]);
-    ctx.eq(r.stdout, 'for-clone', 'the clone sees the source\'s uncommitted writes (the CP commits the source first)');
+    // A memory clone or fork cannot carry block volumes (contract 17): both
+    // are refused with the mounts named, before any snapshot is taken.
+    const cl = await expectError(() => ctx.api.cloneSandbox(s.id), 409, 'volume_busy');
+    ctx.check(Array.isArray(cl.body?.mounts) && cl.body.mounts.length === 1, 'clone refusal names the mount');
+    const fk = await expectError(() => ctx.api.http.json('POST', `/v1/sandboxes/${s.id}/fork`, { body: {} }), 409, 'volume_busy');
+    ctx.check(Array.isArray(fk.body?.mounts) && fk.body.mounts.length === 1, 'fork refusal names the mount');
 
     ctx.log('   cross-host portable resume and delete-with-unreachable-S3 need host control: see c11-chaos');
   },
