@@ -179,3 +179,19 @@ dbTest('guest caps: only a template\'s own boot counts, and a negative expires',
   await recordGuestCaps(tpl, ['exec', 'vol1']);
   expect(await templateVolumeSupport(tpl)).toBe(true);
 });
+
+dbTest('a lost host ends its live mounts but keeps the unflushed ones', async () => {
+  const { markHostMountsLost } = await import('./mounts');
+  const v = await volume();
+  const live = newMountId(), unflushed = newMountId();
+  for (const [id, state] of [[live, 'mounted'], [unflushed, 'unflushed']] as const) {
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${id}, ${v.id}, ${orgId}, ${`sbx_lost_${id}`}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, ${state})`;
+  }
+  await markHostMountsLost(hostId);
+  const rows = await pg`SELECT id, state FROM volume_mounts WHERE id IN (${live}, ${unflushed})`;
+  const st = new Map(rows.map((r: any) => [r.id, r.state]));
+  expect(st.get(live)).toBe('lost');
+  // Its overlays are durable on that host: a reboot brings them back.
+  expect(st.get(unflushed)).toBe('unflushed');
+});

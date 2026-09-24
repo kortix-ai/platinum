@@ -532,7 +532,7 @@ export async function runReapers(): Promise<void> {
     const lost = await db.execute(sql`
       SELECT DISTINCT m.host_id FROM volume_mounts m JOIN hosts h ON h.id = m.host_id
        WHERE m.unmounted_at IS NULL AND h.state = 'lost'
-         AND m.state IN ('pending','mounted','pulling','unmounting','unflushed','parked')
+         AND m.state IN ('pending','mounted','pulling','unmounting','parked')
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
   });

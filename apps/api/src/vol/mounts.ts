@@ -546,11 +546,20 @@ async function unflushedByDetach(m: MountRow, ex: Tx = db): Promise<boolean> {
   return cmd?.op === 'volume.unmount';
 }
 
-/** Mounts on a host that was declared lost: uncommitted data is gone; the volume is its last commit. */
+/**
+ * Mounts on a host that was declared lost: uncommitted data is gone; the
+ * volume is its last commit. Not an unflushed mount: its VM is already down
+ * and its overlays were made durable when it closed, so a host that is only
+ * rebooting (and silent meanwhile) brings them back and drains them. Marked
+ * lost, the row ended while the data still existed and the volume could be
+ * deleted under it. If the host never returns the row stays unflushed and
+ * vol_unflushed pages; if its overlays did not survive, the host reports the
+ * mount lost itself.
+ */
 export async function markHostMountsLost(hostId: string): Promise<number> {
   const rows = await db.update(volumeMounts).set({ state: 'lost', updatedAt: new Date() })
     .where(and(eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt),
-      inArray(volumeMounts.state, [...LIVE_MOUNT_STATES, 'parked'])))
+      inArray(volumeMounts.state, [...LIVE_MOUNT_STATES.filter((st) => st !== 'unflushed'), 'parked'])))
     .returning({ id: volumeMounts.id });
   for (const r of rows) notifyVol(mountKey(r.id));
   return rows.length;
