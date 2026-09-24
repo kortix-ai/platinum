@@ -54,16 +54,11 @@ type Daemon struct {
 	mounts map[string]*Mount // mountId/gN
 
 	raSem   chan struct{}
-	l2Fill  chan l2FillReq
+	l2      *l2Tier
 	s3Queue chan fastAckPut
 
 	ctx    context.Context
 	cancel context.CancelFunc
-}
-
-type l2FillReq struct {
-	sha string
-	raw []byte
 }
 
 type fastAckPut struct {
@@ -102,11 +97,9 @@ func New(cfg Config) (*Daemon, error) {
 		return nil, err
 	}
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
-		raSem: make(chan struct{}, 128), l2Fill: make(chan l2FillReq, 1024), s3Queue: make(chan fastAckPut, 4096)}
+		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096)}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
-	for i := 0; i < 8; i++ {
-		go d.l2FillLoop()
-	}
+	d.l2 = newL2Tier(d.ctx, cfg.L2)
 	for i := 0; i < 16; i++ {
 		go d.fastAckLoop()
 	}
@@ -464,33 +457,6 @@ func (d *Daemon) readBlock(ctx context.Context, org string, sha Sha, p []byte, o
 	})
 }
 
-func (d *Daemon) fetch(ctx context.Context, org, sha string, useL2 bool) ([]byte, error) {
-	if useL2 && d.cfg.L2 != nil {
-		lctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-		blob, err := d.cfg.L2.Get(lctx, sha)
-		cancel()
-		if err == nil {
-			if raw, derr := DecodeVerify(sha, blob); derr == nil {
-				return raw, nil
-			}
-		}
-	}
-	if d.cfg.Store == nil {
-		return nil, ErrStoreDisabled
-	}
-	raw, err := d.cfg.Store.Get(ctx, org, sha)
-	if err != nil {
-		return nil, err
-	}
-	if useL2 && d.cfg.L2 != nil {
-		select {
-		case d.l2Fill <- l2FillReq{sha: sha, raw: raw}:
-		default:
-		}
-	}
-	return raw, nil
-}
-
 // prefetch warms one block from S3 in the background, bounded.
 func (d *Daemon) prefetch(org string, sha Sha) {
 	h := sha.String()
@@ -506,22 +472,6 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 		defer func() { <-d.raSem }()
 		_, _ = d.l1.Ensure(d.ctx, org, h, func(c context.Context) ([]byte, error) { return d.fetch(c, org, h, false) })
 	}()
-}
-
-func (d *Daemon) l2FillLoop() {
-	for {
-		select {
-		case <-d.ctx.Done():
-			return
-		case r := <-d.l2Fill:
-			if d.cfg.L2 == nil {
-				continue
-			}
-			ctx, cancel := context.WithTimeout(d.ctx, 10*time.Second)
-			_ = d.cfg.L2.Put(ctx, r.sha, EncodeEnvelope(r.raw))
-			cancel()
-		}
-	}
 }
 
 // fastAckLoop finishes the S3 PUTs of blocks a fast-ack commit acknowledged
@@ -581,14 +531,7 @@ func (d *Daemon) requeueFastAck() {
 		}
 		buf := make([]byte, BlockSize)
 		_, err := d.l1.ReadAt(d.ctx, org, sha, buf, 0, func(c context.Context) ([]byte, error) {
-			if d.cfg.L2 == nil {
-				return nil, ErrStoreDisabled
-			}
-			blob, err := d.cfg.L2.Get(c, sha)
-			if err != nil {
-				return nil, err
-			}
-			return DecodeVerify(sha, blob)
+			return d.l2.get(c, org, sha)
 		})
 		if err != nil {
 			log.Printf("[vold] fast-ack block %s/%s is on neither L1 nor L2: %v", org, sha, err)

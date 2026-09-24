@@ -212,6 +212,9 @@ type Config struct {
 	OpenFor       time.Duration
 	SlowThreshold time.Duration
 	HTTPClient    *http.Client
+	// Class is sent as X-Platinum-Cache-Class on every request ("" for
+	// template chunks, VolCacheClass for volume blocks).
+	Class string
 }
 
 type endpointState struct {
@@ -435,6 +438,7 @@ type Client struct {
 	token          string
 	tokenMu        sync.RWMutex
 	hostID         string
+	class          string
 	http           *http.Client
 	requestTimeout time.Duration
 	fillTimeout    time.Duration
@@ -565,6 +569,7 @@ func NewClient(cfg Config) (*Client, error) {
 		endpoints:      states,
 		token:          cfg.BearerToken,
 		hostID:         strings.TrimSpace(cfg.HostID),
+		class:          cfg.Class,
 		http:           cfg.HTTPClient,
 		requestTimeout: cfg.RequestTimeout,
 		fillTimeout:    cfg.FillTimeout,
@@ -734,6 +739,9 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
 	}
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
@@ -928,6 +936,9 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = int64(len(fill.blob))

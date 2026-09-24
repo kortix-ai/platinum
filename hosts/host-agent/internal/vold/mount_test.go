@@ -54,7 +54,7 @@ func newTestMount(t *testing.T, size int64) *Mount {
 		t.Fatal(err)
 	}
 	d := &Daemon{cfg: Config{Store: &memStore{m: map[string][]byte{}}, Parallelism: 4, DataDir: dir}, l1: l1,
-		mounts: map[string]*Mount{}, raSem: make(chan struct{}, 8), l2Fill: make(chan l2FillReq, 8), s3Queue: make(chan fastAckPut, 8)}
+		mounts: map[string]*Mount{}, raSem: make(chan struct{}, 8), l2: newL2Tier(context.Background(), nil), s3Queue: make(chan fastAckPut, 8)}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	t.Cleanup(d.cancel)
 	mdir := filepath.Join(dir, "m")

@@ -565,11 +565,13 @@ func (m *Mount) uploadBlock(ctx context.Context, e *epoch, base *ImageMap, blk i
 	}
 	if fastAck {
 		lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := m.d.cfg.L2.PutProducer(lctx, h, EncodeEnvelope(buf))
+		err := m.d.l2.putSync(lctx, org, h, buf)
 		cancel()
 		if err == nil && m.d.queueFastAck(org, h, append([]byte(nil), buf...)) {
 			return true, nil
 		}
+	} else if m.st.Policy.L2 {
+		m.d.l2.fill(org, h, buf) // fill-on-commit, queued; never waited for
 	}
 	if fs, ok := m.d.cfg.Store.(freshPutter); ok {
 		_, up, err := fs.PutFresh(ctx, org, buf)

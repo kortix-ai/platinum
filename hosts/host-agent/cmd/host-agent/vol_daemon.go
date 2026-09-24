@@ -129,9 +129,10 @@ func runVoldChild() {
 	if err != nil {
 		log.Printf("[vold] regional cache disabled: %v", err)
 	} else {
-		l2.SetVerifier(vold.DecodeVerify)
+		l2.SetVerifier(vold.L2Verify)
 		cfg.L2 = l2
 		if hc, err := regionalcache.DynamicHTTPConfig(os.Getenv); err == nil {
+			hc.Class = regionalcache.VolCacheClass
 			regionalCacheHTTPConfig = hc
 		}
 	}
