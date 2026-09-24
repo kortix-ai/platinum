@@ -167,6 +167,22 @@ func CleanPath(p string) (string, error) {
 	return strings.Join(parts, "/"), nil
 }
 
+// ValidName reports whether a directory entry name can be one component of
+// an index path. The image is written by the guest, so a dirent can carry
+// any bytes: a name with a '/', a NUL, or one that is "." or "..", would
+// walk out of its directory once joined into a path (and out of a sub_path
+// mount's subtree once the merge prefixes it).
+func ValidName(name string) bool {
+	return name != "" && name != "." && name != ".." && len(name) <= 255 && !strings.ContainsAny(name, "/\x00")
+}
+
+// ValidIndexPath reports whether p is already a clean index path: what
+// CleanPath would return for it, unchanged.
+func ValidIndexPath(p string) bool {
+	c, err := CleanPath(p)
+	return err == nil && c == p
+}
+
 // ParentOf returns the parent of an index path ("" for top-level entries).
 func ParentOf(p string) string {
 	if i := strings.LastIndexByte(p, '/'); i >= 0 {

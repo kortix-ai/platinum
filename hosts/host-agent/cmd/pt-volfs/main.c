@@ -118,6 +118,16 @@ static void die(const char *msg)
  */
 static void sandbox(void)
 {
+	/*
+	 * The host-agent starts this as nobody (uid 65534) with no
+	 * supplementary groups; a uid change from root drops every capability.
+	 * Refuse to parse a guest-written image with any privilege left, and
+	 * clear the ambient set so nothing is regained across an exec (which the
+	 * filter below forbids anyway).
+	 */
+	if (getuid() == 0 || geteuid() == 0 || getgid() == 0 || getegid() == 0)
+		die("refusing to serve as root");
+	(void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
 	struct sock_filter filter[] = {
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PT_AUDIT_ARCH, 1, 0),
@@ -266,6 +276,25 @@ static uint8_t *cache_slot(struct img_private *p, uint64_t blk)
 	return p->cache + (size_t)(blk % CACHE_SLOTS) * (size_t)p->blksize;
 }
 
+static ext2_filsys fs;
+
+/*
+ * Once the filesystem is open, every block the library asks for must lie
+ * inside it. libext2fs trusts block numbers it reads from a guest-written
+ * image (a directory's block map, a journal's extent tree), so a crafted one
+ * must stop here, not become a frame far past the image. The host checks
+ * every frame against the image size as well.
+ */
+static int blocks_inside(struct img_private *p, unsigned long long block, uint64_t size)
+{
+	uint64_t n, total;
+	if (!fs || !fs->super || (uint64_t)p->blksize != fs->blocksize)
+		return 1;
+	n = (size + (uint64_t)p->blksize - 1) / (uint64_t)p->blksize;
+	total = ext2fs_blocks_count(fs->super);
+	return block < total && n <= total - block;
+}
+
 static errcode_t img_read_blk64(io_channel io, unsigned long long block, int count, void *data)
 {
 	struct img_private *p = io->private_data;
@@ -273,6 +302,8 @@ static errcode_t img_read_blk64(io_channel io, unsigned long long block, int cou
 	uint64_t off = block * (uint64_t)p->blksize;
 	errcode_t err;
 
+	if (!blocks_inside(p, block, size))
+		return EXT2_ET_BAD_BLOCK_NUM;
 	if (p->cache && count == 1 && p->cache_tag[block % CACHE_SLOTS] == block + 1) {
 		memcpy(data, cache_slot(p, block), p->blksize);
 		return 0;
@@ -296,6 +327,8 @@ static errcode_t img_write_blk64(io_channel io, unsigned long long block, int co
 	uint64_t size = count < 0 ? (uint64_t)(-count) : (uint64_t)count * (uint64_t)p->blksize;
 	uint64_t off = block * (uint64_t)p->blksize;
 
+	if (!blocks_inside(p, block, size))
+		return EXT2_ET_BAD_BLOCK_NUM;
 	if (p->cache) {
 		uint64_t nblk = (size + p->blksize - 1) / p->blksize;
 		for (uint64_t i = 0; i < nblk; i++) {
@@ -494,7 +527,6 @@ static void out_str(struct out *o, const char *s, size_t n) { out_u16(o, (uint16
 /* ------------------------------------------------------------------ */
 /* filesystem helpers                                                   */
 
-static ext2_filsys fs;
 static const char *errmsg;
 
 static int to_errno(errcode_t err)
@@ -606,6 +638,22 @@ static uint32_t new_generation(void)
 	return g;
 }
 
+/*
+ * A directory entry name that can be one component of an index path. The
+ * image is written by the guest, so a dirent may hold any bytes: a '/' or a
+ * NUL in it, or a name that is empty, "." or "..", would once joined into a
+ * path name some other place than this entry (for a sub_path mount, one
+ * outside the subtree it may touch).
+ */
+static int name_ok(const char *name, size_t n)
+{
+	if (n == 0 || n > 255)
+		return 0;
+	if ((n == 1 && name[0] == '.') || (n == 2 && name[0] == '.' && name[1] == '.'))
+		return 0;
+	return !memchr(name, '/', n) && !memchr(name, 0, n);
+}
+
 /* Resolve an index path ("" is the root) without ever following a symlink. */
 static errcode_t resolve(const char *path, ext2_ino_t *ino_out)
 {
@@ -620,14 +668,16 @@ static errcode_t resolve(const char *path, ext2_ino_t *ino_out)
 			return err;
 		if (!LINUX_S_ISDIR(inode.i_mode))
 			return EXT2_ET_NO_DIRECTORY;
-		if (n == 0 || n > 255)
+		/* Never walk "." or "..": a path names a place below the root
+		 * only by its own components. */
+		if (!name_ok(p, n))
 			return EXT2_ET_INVALID_ARGUMENT;
 		err = ext2fs_lookup(fs, cur, p, (int)n, NULL, &cur);
 		if (err)
 			return err;
 		p += n;
-		if (*p == '/')
-			p++;
+		if (*p == '/' && !*++p)
+			return EXT2_ET_INVALID_ARGUMENT; /* a trailing slash: an empty component */
 	}
 	*ino_out = cur;
 	return 0;
@@ -654,7 +704,7 @@ static errcode_t resolve_parent(char *path, ext2_ino_t *parent, const char **nam
 	}
 	if (err)
 		return err;
-	if (!**name || strlen(*name) > 255)
+	if (!name_ok(*name, strlen(*name)))
 		return EXT2_ET_INVALID_ARGUMENT;
 	err = ext2fs_read_inode(fs, *parent, &inode);
 	if (err)
@@ -1071,6 +1121,7 @@ struct kid {
 	char *name;
 	ext2_ino_t ino;
 	int ft;
+	int bad; /* the name cannot be a path component (see name_ok) */
 };
 
 struct kids {
@@ -1078,7 +1129,9 @@ struct kids {
 	size_t n, cap;
 	ext2_ino_t dotdot;
 	int oom;
+	int strict; /* leave out entries whose name is not name_ok */
 };
+
 
 static int kids_cb(ext2_ino_t dir, int entry, struct ext2_dir_entry *d, int offset,
 		   int blocksize, char *buf, void *priv)
@@ -1098,6 +1151,9 @@ static int kids_cb(ext2_ino_t dir, int entry, struct ext2_dir_entry *d, int offs
 		k->dotdot = d->inode;
 		return 0;
 	}
+	int bad = !name_ok(d->name, (size_t)nl);
+	if (bad && k->strict)
+		return 0;
 	if (k->n == k->cap) {
 		size_t cap = k->cap ? k->cap * 2 : 32;
 		struct kid *nv = realloc(k->v, cap * sizeof(*nv));
@@ -1115,6 +1171,7 @@ static int kids_cb(ext2_ino_t dir, int entry, struct ext2_dir_entry *d, int offs
 	}
 	k->v[k->n].ino = d->inode;
 	k->v[k->n].ft = ext2fs_dirent_file_type(d);
+	k->v[k->n].bad = bad;
 	k->n++;
 	return 0;
 }
@@ -1127,9 +1184,10 @@ static void kids_free(struct kids *k)
 	memset(k, 0, sizeof(*k));
 }
 
-static errcode_t list_kids(ext2_ino_t dir, struct kids *k)
+static errcode_t list_kids(ext2_ino_t dir, struct kids *k, int strict)
 {
 	memset(k, 0, sizeof(*k));
+	k->strict = strict;
 	errcode_t err = ext2fs_dir_iterate2(fs, dir, 0, NULL, kids_cb, k);
 	if (!err && k->oom)
 		err = EXT2_ET_NO_MEMORY;
@@ -1158,15 +1216,16 @@ static errcode_t remove_at(ext2_ino_t parent, const char *name, ext2_ino_t ino, 
 		return EXT2_ET_INVALID_ARGUMENT;
 	if (LINUX_S_ISDIR(inode.i_mode)) {
 		struct kids k;
-		err = list_kids(ino, &k);
+		err = list_kids(ino, &k, 0);
 		if (err)
 			return err;
 		if (k.n && !recursive) {
 			kids_free(&k);
 			return ENOTEMPTY;
 		}
+		/* An entry with a name no path can hold is unlinked by inode. */
 		for (size_t i = 0; !err && i < k.n; i++)
-			err = remove_at(ino, k.v[i].name, k.v[i].ino, 1, depth + 1);
+			err = remove_at(ino, k.v[i].bad ? NULL : k.v[i].name, k.v[i].ino, 1, depth + 1);
 		kids_free(&k);
 		if (err)
 			return err;
@@ -1264,40 +1323,76 @@ static size_t tag_size(uint32_t incompat)
 	return (incompat & JBD2_INCOMPAT_64BIT) ? 12 : 8;
 }
 
+/*
+ * The revoke table: journal block -> latest revoking sequence, an
+ * open-addressing hash. A guest writes the journal, and a revoke-heavy one
+ * made the old linear table quadratic.
+ */
 struct revoke {
-	uint64_t *blk;
+	uint64_t *blk; /* block + 1; 0 = empty slot */
 	uint32_t *seq;
-	size_t n, cap;
+	size_t n, cap; /* cap is a power of two */
 };
+
+static size_t revoke_slot(const struct revoke *r, uint64_t blk)
+{
+	uint64_t h = blk * 0x9E3779B97F4A7C15ull;
+	return (size_t)(h >> 17) & (r->cap - 1);
+}
+
+static void revoke_grow(struct revoke *r)
+{
+	struct revoke nr = {0};
+	nr.cap = r->cap ? r->cap * 2 : 1024;
+	nr.blk = calloc(nr.cap, sizeof(uint64_t));
+	nr.seq = calloc(nr.cap, sizeof(uint32_t));
+	if (!nr.blk || !nr.seq)
+		die("oom");
+	for (size_t i = 0; i < r->cap; i++) {
+		if (!r->blk[i])
+			continue;
+		size_t j = revoke_slot(&nr, r->blk[i] - 1);
+		while (nr.blk[j])
+			j = (j + 1) & (nr.cap - 1);
+		nr.blk[j] = r->blk[i];
+		nr.seq[j] = r->seq[i];
+		nr.n++;
+	}
+	free(r->blk);
+	free(r->seq);
+	*r = nr;
+}
 
 static void revoke_add(struct revoke *r, uint64_t blk, uint32_t seq)
 {
-	for (size_t i = 0; i < r->n; i++)
-		if (r->blk[i] == blk) {
+	if (blk == UINT64_MAX)
+		return; /* no such block; the key is blk + 1 */
+	if ((r->n + 1) * 2 > r->cap)
+		revoke_grow(r);
+	size_t i = revoke_slot(r, blk);
+	while (r->blk[i]) {
+		if (r->blk[i] == blk + 1) {
 			if ((int32_t)(seq - r->seq[i]) > 0)
 				r->seq[i] = seq;
 			return;
 		}
-	if (r->n == r->cap) {
-		size_t cap = r->cap ? r->cap * 2 : 64;
-		uint64_t *nb = realloc(r->blk, cap * sizeof(uint64_t));
-		uint32_t *ns = realloc(r->seq, cap * sizeof(uint32_t));
-		if (!nb || !ns)
-			die("oom");
-		r->blk = nb;
-		r->seq = ns;
-		r->cap = cap;
+		i = (i + 1) & (r->cap - 1);
 	}
-	r->blk[r->n] = blk;
-	r->seq[r->n] = seq;
+	r->blk[i] = blk + 1;
+	r->seq[i] = seq;
 	r->n++;
 }
 
 static int revoked(struct revoke *r, uint64_t blk, uint32_t seq)
 {
-	for (size_t i = 0; i < r->n; i++)
-		if (r->blk[i] == blk)
+	if (!r->cap)
+		return 0;
+	size_t i = revoke_slot(r, blk);
+	while (r->blk[i]) {
+		if (r->blk[i] == blk + 1)
 			return (int32_t)(r->seq[i] - seq) >= 0;
+		i = (i + 1) & (r->cap - 1);
+	}
 	return 0;
 }
 
@@ -1640,7 +1735,7 @@ static errcode_t cmd_readdir(struct in *r, struct out *o)
 		return err;
 	if (!LINUX_S_ISDIR(inode.i_mode))
 		return EXT2_ET_NO_DIRECTORY;
-	err = list_kids(ino, &k);
+	err = list_kids(ino, &k, 1);
 	if (err)
 		return err;
 	out_u32(o, (uint32_t)k.n);
@@ -2041,7 +2136,7 @@ static errcode_t cmd_rename(struct in *r)
 				err = EXT2_ET_INVALID_ARGUMENT;
 				break;
 			}
-			err = list_kids(x, &k);
+			err = list_kids(x, &k, 0);
 			ext2_ino_t up = k.dotdot;
 			kids_free(&k);
 			if (err || !up)

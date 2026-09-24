@@ -384,6 +384,16 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 	if base == nil {
 		base = EmptyIndex(st, org)
 	}
+	// An entry is only ever written at a clean path: every path the merge
+	// and the gateway later act on comes from here, and one with a ".." or
+	// an empty component would walk out of its directory there.
+	kept := ops[:0:0]
+	for _, op := range ops {
+		if op.Del || ValidIndexPath(op.Entry.Path) {
+			kept = append(kept, op)
+		}
+	}
+	ops = kept
 	// Last op per path wins.
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].key() < ops[j].key() })
 	dedup := ops[:0:0]

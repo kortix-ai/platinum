@@ -207,6 +207,12 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 
 	var dels, writes []Change
 	for _, c := range changes {
+		// Paths come from guest-written images. One that is not clean, or
+		// that leaves the job's subtree once prefixed, is never applied:
+		// for a sub_path mount that subtree is the isolation boundary.
+		if !ValidIndexPath(c.Path) || !IsUnder(pre(c.Path), subPath) {
+			continue
+		}
 		if c.Del {
 			dels = append(dels, c)
 		} else {

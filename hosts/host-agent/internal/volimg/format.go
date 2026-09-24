@@ -284,7 +284,7 @@ func readEntry(r *reader) Entry {
 		e.Xattrs = append([]byte(nil), r.take(n)...)
 	}
 	n := r.u32()
-	if n > 1<<24 {
+	if n > 1<<24 || uint64(n)*24 > uint64(len(r.b)) {
 		r.err = true
 		return e
 	}

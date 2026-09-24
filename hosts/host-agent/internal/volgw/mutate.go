@@ -73,7 +73,7 @@ func (g *Gateway) Write(ctx context.Context, r WriteReq, body io.Reader) (*Write
 	if err := s.clear(r.Path, r.Overwrite, false); err != nil {
 		return nil, err
 	}
-	e, err := volimg.WriteFile(s.fs, s.img, r.Path, s.attrs(r.Mode&0o7777), &volimg.BytesFile{Data: data, Stored: stored}, &s.ws)
+	e, err := volimg.WriteFile(s.fs, s.img, r.Path, s.attrs(uploadMode(r.Mode)), &volimg.BytesFile{Data: data, Stored: stored}, &s.ws)
 	if err != nil {
 		return nil, fsErr(err, r.Path)
 	}

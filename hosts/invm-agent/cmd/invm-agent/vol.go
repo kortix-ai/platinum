@@ -351,9 +351,10 @@ func doVolMount(r req) resp {
 		return volFail(volErrMountFailed, "mkdir: "+err.Error())
 	}
 
-	// nodev: a volume is shared across sandboxes, so a device node another
-	// writer put on it must not open anything here.
-	flags := uintptr(unix.MS_NOATIME | unix.MS_NODEV)
+	// nodev and nosuid: a volume is shared across sandboxes, so a device
+	// node or a setuid binary another writer put on it must not open
+	// anything, or grant anything, here.
+	flags := volMountFlags(r.ReadOnly)
 	// discard: freed blocks reach the host as discards, which it turns into
 	// holes, so deleted data stops being uploaded and stored. The kernel drops
 	// the option on its own when the disk does not advertise discard.
@@ -361,13 +362,21 @@ func doVolMount(r req) resp {
 	if r.ReadOnly {
 		// noload: a read-only view must never replay a journal, which would be
 		// a write to a disk the host serves with readonly=on.
-		flags |= unix.MS_RDONLY
 		data = "noload"
 	}
 	if err := unix.Mount(d.node(), r.MountPath, "ext4", flags, data); err != nil {
 		return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), r.MountPath, err))
 	}
 	return resp{OK: true, Device: d.node()}
+}
+
+// volMountFlags are the mount flags of a volume.
+func volMountFlags(readOnly bool) uintptr {
+	f := uintptr(unix.MS_NOATIME | unix.MS_NODEV | unix.MS_NOSUID)
+	if readOnly {
+		f |= unix.MS_RDONLY
+	}
+	return f
 }
 
 // ───────────────────── vol_unmount ─────────────────────

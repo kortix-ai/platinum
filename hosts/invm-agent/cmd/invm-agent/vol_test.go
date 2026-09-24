@@ -67,3 +67,17 @@ func TestVolMountinfoAndPaths(t *testing.T) {
 		}
 	}
 }
+
+// A volume is written by other sandboxes: a device node or setuid binary on
+// it must never take effect here, read-only or not.
+func TestVolMountFlags(t *testing.T) {
+	for _, ro := range []bool{false, true} {
+		f := volMountFlags(ro)
+		if f&unix.MS_NODEV == 0 || f&unix.MS_NOSUID == 0 {
+			t.Errorf("readOnly=%v: flags %#x lack nodev or nosuid", ro, f)
+		}
+		if (f&unix.MS_RDONLY != 0) != ro {
+			t.Errorf("readOnly=%v: flags %#x", ro, f)
+		}
+	}
+}

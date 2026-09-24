@@ -125,6 +125,15 @@ type VolfsOptions struct {
 	// ReplayJournal replays a dirty journal before opening (crash-consistent
 	// epochs). The replayed blocks land in the image through ImageIO.
 	ReplayJournal bool
+	// CPUSeconds caps the helper's CPU time (RLIMIT_CPU); 0 leaves it
+	// unbounded. The journal it replays is guest-written.
+	CPUSeconds uint64
+}
+
+// sizedIO is an ImageIO that knows its size: every frame the helper sends is
+// checked against it before it reaches the image.
+type sizedIO interface {
+	Size() int64
 }
 
 // Volfs is one running pt-volfs helper bound to one image.
@@ -206,6 +215,9 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	theirs.Close()
 	// Bound the helper's memory: a hostile image must not balloon it.
 	_ = unix.Prlimit(cmd.Process.Pid, unix.RLIMIT_AS, &unix.Rlimit{Cur: 2 << 30, Max: 2 << 30}, nil)
+	if opts.CPUSeconds > 0 {
+		_ = unix.Prlimit(cmd.Process.Pid, unix.RLIMIT_CPU, &unix.Rlimit{Cur: opts.CPUSeconds, Max: opts.CPUSeconds + 1}, nil)
+	}
 	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{})}
 	go v.serveImage()
 	go func() {
@@ -247,9 +259,25 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	return v, nil
 }
 
-// serveImage answers the helper's image frames.
+// serveImage answers the helper's image frames. The helper parses a
+// guest-written filesystem, so a frame can name any offset: one outside the
+// image is refused with EIO, and a failure below (a bug the frame reached)
+// fails this helper's work, never the process serving it.
 func (v *Volfs) serveImage() {
 	defer close(v.done)
+	defer func() {
+		if r := recover(); r != nil {
+			v.setIOErr(fmt.Errorf("volfs: image frame: %v", r))
+			_ = v.sock.Close()
+		}
+	}()
+	size := int64(-1)
+	if s, ok := v.img.(sizedIO); ok {
+		size = s.Size()
+	}
+	inside := func(off int64, n int) bool {
+		return off >= 0 && (size < 0 || (off <= size && int64(n) <= size-off))
+	}
 	br := bufio.NewReaderSize(v.sock, 1<<20)
 	bw := bufio.NewWriterSize(v.sock, 1<<20)
 	var hdr [13]byte
@@ -271,7 +299,11 @@ func (v *Volfs) serveImage() {
 		var status [4]byte
 		switch op {
 		case 1:
-			if _, err := v.img.ReadAt(b, off); err != nil {
+			if !inside(off, n) {
+				v.setIOErr(fmt.Errorf("volfs: read [%d,+%d) outside the image: %w", off, n, syscall.EIO))
+				binary.LittleEndian.PutUint32(status[:], 5)
+				bw.Write(status[:])
+			} else if _, err := v.img.ReadAt(b, off); err != nil {
 				v.setIOErr(err)
 				binary.LittleEndian.PutUint32(status[:], 5)
 				bw.Write(status[:])
@@ -286,7 +318,9 @@ func (v *Volfs) serveImage() {
 			if _, err := io.ReadFull(br, b); err != nil {
 				return
 			}
-			if _, err := v.img.WriteAt(b, off); err != nil {
+			if !inside(off, n) {
+				v.setIOErr(fmt.Errorf("volfs: write [%d,+%d) outside the image: %w", off, n, syscall.EIO))
+			} else if _, err := v.img.WriteAt(b, off); err != nil {
 				v.setIOErr(err)
 			}
 		case 3:
@@ -482,7 +516,14 @@ func (v *Volfs) ReadDir(ino uint32) ([]DirEnt, error) {
 	for i := uint32(0); i < n; i++ {
 		ino := r.u32()
 		ft := r.u8()
-		out = append(out, DirEnt{Ino: ino, FT: ft, Name: r.str16()})
+		name := r.str16()
+		// The helper drops these too; this is the second fence. A guest can
+		// write any bytes into a dirent, and an index path built from one of
+		// these would name a place outside its directory.
+		if !ValidName(name) {
+			continue
+		}
+		out = append(out, DirEnt{Ino: ino, FT: ft, Name: name})
 	}
 	if r.err {
 		return nil, errors.New("volfs: malformed READDIR reply")
