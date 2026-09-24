@@ -96,7 +96,7 @@ if grep -qE -- '-xdev' <<<"$DOCKER"; then pass "the sweep never leaves the /tmp 
 # fresh (an archive just extracted with its original mtimes) must survive.
 S="$WORK/sweep"; mkdir -p "$S/pkg"
 touch "$S/new"; touch -a -m -t 202001010000 "$S/extracted" "$S/pkg/lib.py"
-sweepfn=$(sed -n '/^pt_tmp_sweep() {/,/^}/p' <<<"$DOCKER")
+sweepfn=$(sed -n '/^pt_tmp_used() {/p; /^pt_tmp_sweep() {/,/^}/p' <<<"$DOCKER")
 if find --version 2>/dev/null | grep -q 'GNU findutils'; then
   bash -c "$sweepfn; pt_tmp_sweep '$S'" 2>/dev/null
   if [ -e "$S/new" ] && [ -e "$S/extracted" ] && [ -e "$S/pkg/lib.py" ]; then pass "GNU find: a fresh file and a just-extracted old-mtime file both survive"
@@ -110,5 +110,38 @@ printf '#!/bin/sh\ncase "$1" in --version) echo "find: unrecognized: --version";
 chmod +x "$B/bin/find"; ln -s "$(command -v grep)" "$B/bin/grep"
 PATH="$B/bin" /bin/sh -c "$sweepfn; pt_tmp_sweep '$B/t'"
 if [ -s "$B/calls" ]; then bad "the sweep ran a non-GNU find: $(cat "$B/calls")"; else pass "a non-GNU find (busybox) never sweeps"; fi
+
+# PRESSURE EVICTION. Age alone lets one busy session fill the cap in a day.
+if grep -qE -- '-amin \+60 -mmin \+60 -cmin \+60' <<<"$DOCKER"; then pass "eviction never takes a file read, written or changed in the last hour"
+else bad "eviction does not exclude files used in the last hour"; fi
+if xargs -d x -r true </dev/null >/dev/null 2>&1; then
+  # A stub find lists fixture files (atime = file number, 2 blocks = 1 KiB
+  # each); a stub df reports a 1000 KiB /tmp with 1 KiB used per file. From
+  # 100% full, exactly the 400 least recently read files must go.
+  P="$WORK/pressure"; mkdir -p "$P/bin" "$P/t"
+  for i in $(seq 1000); do : > "$P/t/f$i"; done
+  printf '#!/bin/sh\ncase "$1" in --version) echo "find (GNU findutils) 4.9.0"; exit 0;; esac\necho "$*" >> "%s/find-args"\ncase "$*" in *-printf*) for f in "%s"/t/f*; do [ -e "$f" ] && printf "%%s\\t2\\t%%s\\n" "${f##*/f}" "$f"; done;; esac\nexit 0\n' "$P" "$P" > "$P/bin/find"
+  printf '#!/bin/sh\nn=$(ls "%s/t" | wc -l); echo "Filesystem 1024-blocks Used Available Capacity Mounted"; echo "loop 1000 $n $((1000 - n)) $((n / 10))%% /tmp"\n' "$P" > "$P/bin/df"
+  chmod +x "$P/bin/find" "$P/bin/df"
+  PATH="$P/bin:$PATH" bash -c "$sweepfn; pt_tmp_sweep '$P/t'"
+  left=$(ls "$P/t" | wc -l | tr -d ' ')
+  if [ "$left" = 600 ]; then pass "a 100%-full /tmp is evicted to exactly 60% by disk blocks"; else bad "expected 600 files left, got $left"; fi
+  if [ ! -e "$P/t/f1" ] && [ ! -e "$P/t/f400" ] && [ -e "$P/t/f401" ] && [ -e "$P/t/f1000" ]; then pass "the least recently read files go first"
+  else bad "eviction order is wrong: f1=$([ -e "$P/t/f1" ] && echo kept) f400=$([ -e "$P/t/f400" ] && echo kept) f401=$([ -e "$P/t/f401" ] || echo gone)"; fi
+  # Nothing eligible (every file used in the last hour): the loop must end.
+  Q="$WORK/stuck"; mkdir -p "$Q/bin" "$Q/t"; for i in $(seq 1000); do : > "$Q/t/f$i"; done
+  printf '#!/bin/sh\ncase "$1" in --version) echo "find (GNU findutils) 4.9.0";; esac\nexit 0\n' > "$Q/bin/find"
+  cp "$P/bin/df" "$Q/bin/df"; sed -i.bak "s#$P/t#$Q/t#" "$Q/bin/df"; chmod +x "$Q/bin/find"
+  if PATH="$Q/bin:$PATH" timeout 20 bash -c "$sweepfn; pt_tmp_sweep '$Q/t'"; then pass "a full /tmp with nothing eligible ends the sweep"
+  else bad "the sweep did not end when nothing was eligible"; fi
+  [ "$(ls "$Q/t" | wc -l | tr -d ' ')" = 1000 ] && pass "and deletes nothing" || bad "it deleted files that were not eligible"
+  # Below 80% the eviction never starts.
+  R="$WORK/calm"; mkdir -p "$R/bin" "$R/t"; for i in $(seq 750); do : > "$R/t/f$i"; done
+  cp "$P/bin/find" "$R/bin/find"; cp "$P/bin/df" "$R/bin/df"; sed -i.bak "s#$P#$R#g" "$R/bin/find" "$R/bin/df"; chmod +x "$R/bin/"*
+  PATH="$R/bin:$PATH" bash -c "$sweepfn; pt_tmp_sweep '$R/t'"
+  [ "$(ls "$R/t" | wc -l | tr -d ' ')" = 750 ] && pass "a 75%-full /tmp is left alone" || bad "eviction ran below the 80% trigger"
+else
+  echo "  NOTE host xargs has no -d (not GNU findutils); the eviction cases run in CI (ubuntu)"
+fi
 
 exit $fail

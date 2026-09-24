@@ -614,6 +614,11 @@ mkdir -p /tmp /run /var/log
 # busybox 1.36 matches `-ctime +10` on a file changed today (Alpine 3.20,
 # 2026-09-24), which would delete a just-extracted archive that keeps its
 # original mtimes. Without GNU find the sweep does nothing.
+#
+# Age alone lets one busy session fill the cap in a day. Above 80% full, the
+# sweep also deletes the least recently read files until their disk blocks
+# bring /tmp down to 60%. It never touches a file read, written or changed in
+# the last hour, nor a name with a newline (the list is newline-separated).
 pt_tmp_img=${PT_TMP_IMG:-/var/lib/pt-tmp.ext4}
 pt_tmp_dev=${PT_TMP_DEV:-/dev}
 pt_tmp_on_disk() {
@@ -634,11 +639,20 @@ pt_tmp_on_disk() {
   rm -f "$pt_tmp_img"
   return 1
 }
+pt_tmp_used() { df -Pk "$1" 2>/dev/null | awk 'NR==2 && $2 > 0 {print int($3 * 100 / $2)}'; }
 pt_tmp_sweep() {
   find --version 2>/dev/null | grep -q 'GNU findutils' || return 0
   find "$1" -xdev -mindepth 1 \( -type f -o -type l \) \
     -atime +10 -mtime +10 -ctime +10 -delete
   find "$1" -xdev -mindepth 1 -type d -empty -mtime +10 -ctime +10 -delete
+  [ "$(pt_tmp_used "$1")" -gt 80 ] 2>/dev/null || return 0
+  pt_tmp_need=$(df -Pk "$1" | awk 'NR==2 {print int(($3 - $2 * 0.6) * 1024)}')
+  find "$1" -xdev -mindepth 1 -type f -amin +60 -mmin +60 -cmin +60 \
+      ! -name "$(printf '*\n*')" -printf '%A@\t%b\t%p\n' \
+    | sort -n \
+    | awk -F '\t' -v need="$pt_tmp_need" 'freed >= need {exit}
+        {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \
+    | xargs -d '\n' -r rm -f --
 }
 pt_tmp_on_disk >/dev/null 2>&1 \
   || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
