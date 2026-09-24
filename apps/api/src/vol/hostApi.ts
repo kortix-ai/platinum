@@ -14,12 +14,15 @@ import { capsEvidenceTemplate, ensureSubimage, onSandboxState, recordGuestCaps, 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { headKey, mountKey, notifyVol, waitUntil } from './events';
+import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
+import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
 const deny = (msg: string): HostReply => ({ status: 403, body: { error: msg, code: 'forbidden' } });
 const fail = (e: unknown): HostReply => {
   if (e instanceof VolConflict) return { status: e.status, body: { error: e.message, code: e.code, ...e.extra } };
+  if (e instanceof MetaRejected) return { status: 400, body: { error: e.message, code: 'bad_request' } };
   if (e instanceof z.ZodError) return { status: 400, body: { error: e.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' } };
   throw e;
 };
@@ -34,6 +37,15 @@ const CommitBody = IntentBody.extend({
   imageSha: sha, indexSha: sha, sizeBytes: z.number().int().nonnegative(),
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   stats: z.record(z.unknown()).default({}),
+  // Inline metadata (hosts with vol_v >= VOL_V_INLINE_META): raw bodies,
+  // base64. Rehashed and parsed before anything is stored (meta.ts).
+  meta: z.array(z.object({
+    kind: z.enum(META_KINDS as [MetaKind, ...MetaKind[]]), sha,
+    body: z.string().max(Math.ceil(META_INLINE_MAX_BYTES / 3) * 4 + 4),
+  })).max(META_INLINE_MAX_ENTRIES).default([]),
+  // A fast-acked commit: blocks on this host's NVMe and the L2 node, not in S3 yet.
+  pendingBlocks: z.array(sha).max(PENDING_BLOCKS_MAX).default([]),
+  l2Node: z.string().max(256).nullish(),
 });
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
@@ -98,18 +110,87 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
     if (!auth) return deny('this host does not own that mount or volume');
     if (auth.kind === 'mount' && auth.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
     const subPath = auth.kind === 'mount' ? auth.mount.subPath : (b.subPath ?? '');
+    const meta = verifyInlineMeta(b.meta, b);
     const r = await submitCommit({
       volumeId: b.volumeId, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null, intentId: b.intentId ?? null,
       mountId: b.mountId ?? null, sandboxId: auth.kind === 'mount' ? auth.mount.sandboxId : null, subPath,
       imageSha: b.imageSha, indexSha: b.indexSha, sizeBytes: b.sizeBytes, logicalBytes: b.logicalBytes, fileCount: b.fileCount, stats: b.stats,
       authorKind: auth.kind === 'mount' ? 'sandbox' : 'system', authorId: auth.kind === 'mount' ? auth.mount.sandboxId : null,
       sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' : 'side',
+      meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
     });
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
     return ok(body);
   } catch (e) { return fail(e); }
+}
+
+/**
+ * The caller wrote this commit: it holds its intent, owns the mount that made
+ * it, or is the volume's gateway.
+ */
+async function commitAuthority(hostId: string, commitId: string) {
+  const c = await commitById(commitId);
+  if (!c) return { commit: null, ok: false };
+  const [intent] = await db.select({ h: volumeCommitIntents.hostId }).from(volumeCommitIntents)
+    .where(and(eq(volumeCommitIntents.commitId, commitId), eq(volumeCommitIntents.volumeId, c.volumeId))).limit(1);
+  if (intent?.h === hostId) return { commit: c, ok: true };
+  if (c.mountId) {
+    const [m] = await db.select({ h: volumeMounts.hostId }).from(volumeMounts).where(eq(volumeMounts.id, c.mountId)).limit(1);
+    if (m?.h === hostId) return { commit: c, ok: true };
+  }
+  const [v] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, c.volumeId)).limit(1);
+  return { commit: c, ok: v?.gw === hostId };
+}
+
+/**
+ * POST /vol/commits/:id/meta-flushed: the host put the commit's inline
+ * metadata in S3. The CP checks every object is there before it drops the
+ * Postgres copy; `flushed:false` means it is not (the CP's own flush follows).
+ */
+export async function hostMetaFlushed(hostId: string, commitId: string): Promise<HostReply> {
+  try {
+    const { commit, ok: allowed } = await commitAuthority(hostId, commitId);
+    if (!commit) return { status: 404, body: { error: 'commit not found', code: 'not_found' } };
+    if (!allowed) return deny('this host did not write that commit');
+    if (commit.metaFlushed) return ok({ flushed: true });
+    return ok({ flushed: await hostReportedMetaFlushed({ id: commit.id, volumeId: commit.volumeId, orgId: commit.orgId }) });
+  } catch (e) { return fail(e); }
+}
+
+const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
+
+/** POST /vol/blocks/flushed: fast-acked blocks this host wrote are in S3 now. Only its own rows go. */
+export async function hostBlocksFlushed(hostId: string, raw: unknown): Promise<HostReply> {
+  try {
+    const b = BlocksFlushedBody.parse(raw);
+    return ok({ deleted: await blocksFlushed(hostId, b.shas, b.commitId ?? null) });
+  } catch (e) { return fail(e); }
+}
+
+export type MetaReply = { status: number; body: Record<string, unknown> } | { status: 200; bytes: Uint8Array };
+
+/**
+ * GET /vol/meta/:kind/:sha?volumeId=: a metadata body still held in Postgres,
+ * for a reader whose S3 GET missed. The caller must mount the volume or be
+ * its gateway; the body is looked up in that volume's org only. 404 when it
+ * is not held (flushed meanwhile: read S3 again). The reader verifies the sha.
+ */
+export async function hostGetMeta(hostId: string, kind: string, shaHex: string, q: { volumeId?: string; commitId?: string }): Promise<MetaReply> {
+  if (!META_KINDS.includes(kind as MetaKind) || !/^[0-9a-f]{64}$/.test(shaHex) || !q.volumeId) {
+    return { status: 400, body: { error: 'kind must be image|index|maps|idx, sha 64 hex, and volumeId is required', code: 'bad_request' } };
+  }
+  const [vol] = await db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, q.volumeId)).limit(1);
+  if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
+  if (vol.gw !== hostId) {
+    const [m] = await db.select({ id: volumeMounts.id }).from(volumeMounts)
+      .where(and(eq(volumeMounts.volumeId, q.volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
+    if (!m) return deny('this host neither mounts that volume nor is its gateway');
+  }
+  const body = await loadMetaBody(vol.orgId, kind as MetaKind, shaHex, q.commitId ?? null);
+  if (!body) return { status: 404, body: { error: 'not held; read object storage', code: 'not_found' } };
+  return { status: 200, bytes: body };
 }
 
 /**
@@ -301,6 +382,9 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         } else if (p.volumeId) {
           notifyVol(`vol-sub:${p.volumeId}`);
         }
+        return;
+      case 'volume.flush_l2':
+        await onFlushL2Complete(cmd, body.status, r);
         return;
       case 'volume.gateway.mkempty':
         if (body.status === 'done' && r.imageSha && r.indexSha && Number(p.sizeGiB) > 0) {

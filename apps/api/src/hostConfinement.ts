@@ -20,7 +20,7 @@
 // The list is exhaustive against the host-agent as of this commit: every
 // host→CP call is a POST under /internal/ (hosts/host-agent/cmd/host-agent,
 // via postJSON/postJSONTimeout, plus one raw request for the vsock cert),
-// except the volume head long-poll, which is a GET. If you add a host→CP call, add it
+// except the volume head long-poll and metadata fallback, which are GETs. If you add a host→CP call, add it
 // here in the same PR or the agent will 403 in production.
 
 // A pattern segment starting with ':' matches exactly one non-empty path
@@ -89,6 +89,11 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
   'POST /internal/hosts/:hostId/vol/merges/complete',
+  // Fast commits (vol_v >= 2): inline metadata flushed, fast-acked blocks
+  // flushed, and the metadata read fallback (a GET).
+  'POST /internal/hosts/:hostId/vol/commits/:commitId/meta-flushed',
+  'POST /internal/hosts/:hostId/vol/blocks/flushed',
+  'GET /internal/hosts/:hostId/vol/meta/:kind/:sha',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

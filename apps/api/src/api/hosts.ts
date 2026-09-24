@@ -53,7 +53,7 @@ import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostReportMount, hostCompleteMerge, onVolCommandComplete } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete } from '../vol/hostApi';
 
 // Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -2689,6 +2689,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostCompleteMerge(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // Fast commits: the inline metadata of a commit reached S3; fast-acked
+  // blocks reached S3; and a reader's fallback for metadata still held in
+  // Postgres (raw bytes, sha verified by the reader).
+  .post('/:id/vol/commits/:commitId/meta-flushed', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostMetaFlushed(id, c.req.param('commitId'));
+    return c.json(r.body, r.status as any);
+  })
+  .post('/:id/vol/blocks/flushed', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostBlocksFlushed(id, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .get('/:id/vol/meta/:kind/:sha', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostGetMeta(id, c.req.param('kind'), c.req.param('sha'), { volumeId: c.req.query('volumeId'), commitId: c.req.query('commitId') });
+    if ('bytes' in r) return c.body(r.bytes as any, 200, { 'content-type': 'application/octet-stream', 'x-pt-sha256': c.req.param('sha') });
     return c.json(r.body, r.status as any);
   })
 

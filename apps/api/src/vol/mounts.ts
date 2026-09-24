@@ -14,6 +14,8 @@ import { resolveVolume, LIVE_MOUNT_STATES } from './service';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { notifyVol, mountKey, subimageKey, waitUntil } from './events';
+import { VOL_V_INLINE_META } from './meta';
+import { hostVolV } from './fastack';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -219,7 +221,7 @@ export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, 
 export type VolMount = {
   mountId: string; volumeId: string; orgId: string; mountPath: string; readOnly: boolean; subPath: string;
   generation: number; commit: CommitRef; baseCommitId: string; s3Prefix: string;
-  policy: { backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean };
+  policy: VolPolicy;
   /**
    * A generation left unflushed on this host: vold reattaches it, overlays
    * and all. When it is gone (drained and retired before the CP heard), vold
@@ -235,22 +237,44 @@ export function s3PrefixFor(orgId: string): string {
   return `${p ? `${p}/` : ''}vol/${orgId}/`;
 }
 
-export function mountPolicy(orgId: string): VolMount['policy'] {
+export type VolPolicy = {
+  backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean;
+  /** Only to hosts with vol_v >= VOL_V_INLINE_META; older hosts keep today's commit path. */
+  inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
+};
+
+/** How long vold lets a guest sync settle before it commits (was 200 ms; minIntervalMs still bounds the rate). */
+export const VOL_FLUSH_DEBOUNCE_MS = 25;
+
+/**
+ * The commit policy for a mount on a host of capability `hostVolV`. The fast
+ * commit path (inline metadata, write-behind uploads, the short debounce) is
+ * simply how commits work on a host that has it; nothing turns it on or off
+ * but the host's own capability. Fast ack stays the one operator flag.
+ */
+export function mountPolicy(orgId: string, hostVolV = 0): VolPolicy {
   const l2 = cfgBool(K.VOL_L2_ENABLED);
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
-  return {
+  const minIntervalMs = Math.floor(60_000 / perMinute);
+  const policy: VolPolicy = {
     backgroundMs: cfgNumber(K.VOL_BACKGROUND_COMMIT_MS) || 5000,
-    minIntervalMs: Math.floor(60_000 / perMinute),
+    minIntervalMs,
     l2,
     fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
   };
+  if (hostVolV >= VOL_V_INLINE_META) {
+    policy.inlineMeta = true;
+    policy.writeBehind = true;
+    policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
+  }
+  return policy;
 }
 
-export function volMountPayload(row: MountRow, commit: CommitRef): VolMount {
+export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0): VolMount {
   return {
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
-    s3Prefix: s3PrefixFor(row.orgId), policy: mountPolicy(row.orgId),
+    s3Prefix: s3PrefixFor(row.orgId), policy: mountPolicy(row.orgId, hostVolV),
   };
 }
 
@@ -275,6 +299,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   if (!boot) return { volMounts: null, hasRw };
   const rows: MountRow[] = await ex.select().from(volumeMounts)
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
+  const volV = await hostVolV(hostId, ex);
   const out: VolMount[] = [];
   for (const row of rows) {
     // An unflushed overlay lives on the host that has it. Only that host can
@@ -297,11 +322,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       // exactly what it boots on.
       const [updated] = await ex.update(volumeMounts).set({ state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() })
         .where(eq(volumeMounts.id, row.id)).returning();
-      const vm = volMountPayload(updated, ref);
+      const vm = volMountPayload(updated, ref, volV);
       const fb = await headRefFor(updated, ex);
       if (fb) {
         vm.reopen = true;
-        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref);
+        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV);
       }
       out.push(vm);
       continue;
@@ -310,7 +335,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       const c = row.mountedCommitId ? await commitById(row.mountedCommitId, ex) : null;
       if (!c) continue;
       const ref = row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
-      if (ref) out.push(volMountPayload(row, ref));
+      if (ref) out.push(volMountPayload(row, ref, volV));
       continue;
     }
     const at = await headRefFor(row, ex);
@@ -319,7 +344,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning();
-    out.push(volMountPayload(updated, at.ref));
+    out.push(volMountPayload(updated, at.ref, volV));
   }
   return { volMounts: out, hasRw };
 }

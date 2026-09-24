@@ -19,6 +19,8 @@ import { headKey, notifyVol, mountKey } from './events';
 import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
 import { captureMessage } from '../observability';
+import { insertCommitMeta, type MetaEntry } from './meta';
+import { durableSeqOnAdvance, insertPendingBlocks, mergeWaitUntil } from './fastack';
 
 export { MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS };
 export const OVERWRITTEN_CAP = 1000;
@@ -101,6 +103,12 @@ export type SubmitArgs = {
   headKind?: 'fast' | 'api' | 'import';
   /** Kind recorded when it has to be merged. */
   sideKind?: 'side' | 'orphan';
+  /** Metadata the host sent inline, already verified (meta.ts verifyInlineMeta). */
+  meta?: MetaEntry[];
+  /** Blocks of a fast-acked commit not in S3 yet, on `hostId`'s NVMe and `l2Node`. */
+  pendingBlocks?: string[];
+  l2Node?: string | null;
+  hostId?: string | null;
 };
 
 export type SubmitResult = { outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string };
@@ -145,11 +153,14 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     const [busy] = await tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
       .where(and(eq(volumeMergeJobs.volumeId, vol.id), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1);
     const now = new Date();
+    const meta = args.meta ?? [];
+    const pending = args.hostId ? (args.pendingBlocks ?? []) : [];
     const common = {
       id: args.commitId, volumeId: vol.id, orgId: vol.orgId, baseId: args.baseCommitId,
       authorKind: args.authorKind, authorId: args.authorId ?? null, sandboxId: args.sandboxId ?? null, mountId: args.mountId ?? null,
       subPath, imageSha: args.imageSha, indexSha: args.indexSha, sizeBytes: args.sizeBytes,
       logicalBytes: args.logicalBytes, fileCount: args.fileCount, stats: args.stats ?? {}, createdAt: now,
+      metaFlushed: meta.length === 0,
     };
     let out: SubmitResult;
     if (vol.headCommitId === args.baseCommitId && !busy && subPath === '') {
@@ -159,7 +170,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       }).returning();
       await tx.update(volumes).set({
         headCommitId: args.commitId, commitSeq: seq, logicalBytes: args.logicalBytes, fileCount: args.fileCount,
-        lastCommitAt: now, updatedAt: now,
+        lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(vol.id, seq, pending.length > 0),
       }).where(eq(volumes.id, vol.id));
       out = { outcome: 'fast', headCommitId: args.commitId, seq, commitId: args.commitId };
     } else {
@@ -169,6 +180,12 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       const jobId = newMergeJobId();
       await tx.insert(volumeMergeJobs).values({ id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath });
       out = { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: jobId, commitId: args.commitId };
+    }
+    // Held with the commit, in the same transaction: a commit row never
+    // exists without the metadata and pending-block records it depends on.
+    await insertCommitMeta(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId }, meta);
+    if (pending.length) {
+      await insertPendingBlocks(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending);
     }
     if (args.intentId) await finishIntent(args.intentId, 'done', tx);
     // A mount whose job was parked rebases onto that side commit's own base
@@ -216,16 +233,23 @@ export async function appendHead(tx: Tx, vol: VolumeRecord, c: {
   }).returning();
   await tx.update(volumes).set({
     headCommitId: c.id, commitSeq: seq, logicalBytes: c.logicalBytes, fileCount: c.fileCount, lastCommitAt: now, updatedAt: now,
+    durableSeq: durableSeqOnAdvance(vol.id, seq, false),
   }).where(eq(volumes.id, vol.id));
   return row;
 }
 
 // ── commit.json mirror ────────────────────────────────────────────────────
 
-/** Write commit.json and flip s3_written. Failures are left for the reconciler loop. */
+/**
+ * Write commit.json and flip s3_written. Failures are left for the reconciler
+ * loop. A commit whose inline metadata is not in S3 yet waits: commit.json is
+ * what a rebuild from the bucket trusts, so it never names an image.json or
+ * index.bin the bucket does not hold. The metadata flush writes it.
+ */
 export async function writeCommitJson(c: CommitRecord): Promise<boolean> {
   const s3 = volS3();
   if (!s3) return false;
+  if (c.metaFlushed === false) return false;
   try {
     await putObject(s3, `${commitDir(s3.cfg, c.orgId, c.volumeId, c.id)}commit.json`, commitJson(c as unknown as CommitRow), 'application/json');
     await db.update(volumeCommits).set({ s3Written: true }).where(eq(volumeCommits.id, c.id));
@@ -243,7 +267,7 @@ export async function writeCommitJson(c: CommitRecord): Promise<boolean> {
  */
 export async function flushPendingCommitJson(limit = 2000): Promise<number> {
   const rows = await db.select().from(volumeCommits)
-    .where(and(eq(volumeCommits.s3Written, false), sql`${volumeCommits.createdAt} < now() - interval '10 seconds'`))
+    .where(and(eq(volumeCommits.s3Written, false), eq(volumeCommits.metaFlushed, true), sql`${volumeCommits.createdAt} < now() - interval '10 seconds'`))
     .orderBy(asc(volumeCommits.createdAt)).limit(limit);
   let n = 0;
   let next = 0;
@@ -272,6 +296,15 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   if (!head) return null;
   if (head.notBefore && new Date(head.notBefore).getTime() > Date.now()) {
     scheduleRedispatch(volumeId, new Date(head.notBefore).getTime());
+    return null;
+  }
+  // A fast-acked side commit whose blocks are still only on its writer and
+  // L2: give them up to MERGE_PENDING_WAIT_MS to reach S3 (blocksFlushed
+  // redispatches the moment they do), then merge anyway and let the gateway
+  // read through L2.
+  const waitUntil = await mergeWaitUntil(volumeId);
+  if (waitUntil !== null) {
+    scheduleRedispatch(volumeId, waitUntil);
     return null;
   }
   let gw: { id: string };
@@ -431,7 +464,7 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     }
     await tx.update(volumes).set({
       headCommitId: body.commitId, commitSeq: seq, logicalBytes: body.logicalBytes, fileCount: body.fileCount,
-      lastCommitAt: now, updatedAt: now,
+      lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(volumeId, seq, false),
     }).where(eq(volumes.id, volumeId));
     return { headCommitId: body.commitId, seq, moved: false };
   });

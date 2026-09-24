@@ -152,6 +152,9 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
+  // Copies a silent writer's fast-acked blocks from L2 to S3; the reconciler
+  // sends another if this one never finishes.
+  'volume.flush_l2':              { visibilityTimeoutS: 600,  maxAttempts: 1 },
 };
 
 export function policyFor(op: string): OpPolicy {
@@ -719,6 +722,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.gateway.merge':         'no-tap',
   'volume.gateway.subimage':      'no-tap',
   'volume.gateway.mkempty':       'no-tap',
+  'volume.flush_l2':              'no-tap',
 };
 
 // ── volume mounts ─────────────────────────────────────────────────────────

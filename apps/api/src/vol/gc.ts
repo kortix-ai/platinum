@@ -24,6 +24,8 @@ import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './c
 import { notifyVol, subimageKey } from './events';
 import { markHostMountsLost } from './mounts';
 import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
+import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
+import { pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -229,13 +231,15 @@ async function purgeExpired(before: number): Promise<number> {
   const failed = new Set<string>();
   while (Date.now() - started < PURGE_BUDGET_MS) {
     // Two index-driven legs (0112's expired index, and deleted volumes)
-    // instead of one OR over a join, which the planner can only scan.
+    // instead of one OR over a join, which the planner can only scan. A
+    // commit whose inline metadata is still on its way to S3 waits: deleting
+    // its dir now would race the flush writing it back.
     const rows = await db.execute(sql`
       (SELECT c.id, c.volume_id, c.org_id FROM volume_commits c
-        WHERE c.purged_at IS NULL AND c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz LIMIT 2000)
+        WHERE c.purged_at IS NULL AND c.expired_at IS NOT NULL AND c.expired_at < ${cut}::timestamptz AND c.meta_flushed LIMIT 2000)
       UNION
       (SELECT c.id, c.volume_id, c.org_id FROM volumes v JOIN volume_commits c ON c.volume_id = v.id
-        WHERE v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz AND c.purged_at IS NULL LIMIT 2000)
+        WHERE v.deleted_at IS NOT NULL AND v.deleted_at < ${cut}::timestamptz AND c.purged_at IS NULL AND c.meta_flushed LIMIT 2000)
     `) as Array<{ id: string; volume_id: string; org_id: string }>;
     const todo = rows.filter((r) => !failed.has(r.id));
     if (!todo.length) break;
@@ -285,13 +289,16 @@ class SweepAbort extends Error {}
  * on them, and one of them missing must not stop the org's reclamation for
  * that whole window. Those are counted in `lenient.missing` and skipped.
  */
-async function reachable(s3: VolS3, org: string, roots: Array<{ imageKey: string; indexKey: string }>, lenient?: { missing: number }): Promise<Set<string>> {
+type Root = { imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string };
+async function reachable(s3: VolS3, org: string, roots: Root[], lenient?: { missing: number }): Promise<Set<string>> {
   const live = new Set<string>();
   const seenMaps = new Set<string>();
   const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array | null> => {
     const body = await getObject(s3, objKey(s3.cfg, org, kind, sha))
       ?? await getObject(s3, platformObjKey(s3.cfg, kind, sha))
-      ?? await getObject(s3, trashKey(s3.cfg, org, kind, sha));
+      ?? await getObject(s3, trashKey(s3.cfg, org, kind, sha))
+      // Inline metadata not flushed yet (meta.ts): held in Postgres.
+      ?? (kind === 'maps' ? await loadMetaBody(org, 'maps', sha) : null);
     if (!body && !lenient) throw new SweepAbort(`${kind}/${sha} is referenced but missing`);
     if (!body) lenient!.missing++;
     return body;
@@ -309,8 +316,12 @@ async function reachable(s3: VolS3, org: string, roots: Array<{ imageKey: string
   });
   return live;
 
-  async function walkRoot(r: { imageKey: string; indexKey: string }) {
-    const [img, idx] = await Promise.all([getObject(s3, r.imageKey), getObject(s3, r.indexKey)]);
+  async function walkRoot(r: Root) {
+    // A commit's root may still be held in Postgres (inline metadata).
+    const [img, idx] = await Promise.all([
+      r.imageSha ? readWithMetaFallback(s3, r.imageKey, org, 'image', r.imageSha, r.commitId) : getObject(s3, r.imageKey),
+      r.indexSha ? readWithMetaFallback(s3, r.indexKey, org, 'index', r.indexSha, r.commitId) : getObject(s3, r.indexKey),
+    ]);
     if (!img || !idx) throw new SweepAbort(`commit root missing: ${img ? r.indexKey : r.imageKey}`);
     const root = parseIndexRoot(idx);
     for (const p of [...root.pages, ...root.inoPages]) live.add(p);
@@ -374,16 +385,22 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       // A raw fragment binds as text: postgres.js refuses a Date here.
       sql`(${volumes.deletedAt} IS NULL OR ${volumes.deletedAt} > ${new Date(now - trashMs).toISOString()}::timestamptz)`)).orderBy(volumes.createdAt);
     const volIds = vols.map((v) => v.id);
-    const commits = volIds.length ? await db.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId }).from(volumeCommits)
+    const commits = volIds.length ? await db.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId, imageSha: volumeCommits.imageSha, indexSha: volumeCommits.indexSha }).from(volumeCommits)
       .where(and(inArray(volumeCommits.volumeId, volIds), isNull(volumeCommits.expiredAt), isNull(volumeCommits.purgedAt))) : [];
     const subs = volIds.length ? await db.select().from(volumeSubimages).where(inArray(volumeSubimages.volumeId, volIds)) : [];
+    // Inline metadata that should have reached S3 long ago: something is
+    // wrong with the flush, and what those commits reach is not certain.
+    const [stuck] = await db.execute(sql`
+      SELECT count(*)::int AS n FROM volume_commits WHERE org_id = ${org} AND meta_flushed = false
+         AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`) as any[];
+    if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
     const perVolume = new Map<string, Set<string>>(volIds.map((id) => [id, new Set<string>()]));
     const deletedMissing = { missing: 0 };
     const live = new Set<string>();
     await eachLimit(vols, 4, async (v) => {
       const roots = commits.filter((c) => c.volumeId === v.id).map((c) => {
         const dir = commitDir(s3.cfg, org, v.id, c.id);
-        return { imageKey: `${dir}image.json`, indexKey: `${dir}index.bin` };
+        return { imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.imageSha, indexSha: c.indexSha } as Root;
       });
       for (const sub of subs.filter((x) => x.volumeId === v.id)) {
         const dir = `${orgPrefix(s3.cfg, org)}${v.id}/sub/${sub.commitId}/${createHash('sha256').update(sub.subPath).digest('hex')}/`;
@@ -393,6 +410,12 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       perVolume.set(v.id, shas);
       for (const s of shas) live.add(s);
     });
+    // Held metadata and fast-acked blocks not in S3 yet are live whatever
+    // the walk above saw: a commit may reference them before they land.
+    const held = await heldMetaShas(org);
+    for (const x of held.shas) live.add(x);
+    for (const m of held.maps) for (const b of parseMapSegment(m)) live.add(b);
+    for (const x of await pendingBlockShas(org)) live.add(x);
     res.live = live.size;
     if (deletedMissing.missing) {
       res.deletedMissing = deletedMissing.missing;
@@ -580,6 +603,7 @@ export async function runReapers(): Promise<void> {
   });
   await step('merge-fifo', reapMergeJobs);
   await step('commit-json', () => flushPendingCommitJson());
+  await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
 }
 
@@ -613,7 +637,7 @@ async function reapDeadGatewayCommands(): Promise<void> {
            error_message = 'gateway host lost before the command finished; requeued on another gateway'
       FROM hosts h
      WHERE h.id = c.host_id
-       AND c.op IN ('volume.gateway.merge', 'volume.gateway.subimage', 'volume.gateway.mkempty')
+       AND c.op IN ('volume.gateway.merge', 'volume.gateway.subimage', 'volume.gateway.mkempty', 'volume.flush_l2')
        AND c.status IN ('pending', 'in_progress')
        AND c.created_at < now() - interval '30 seconds'
        AND (h.state = 'lost' OR h.vol_v < 1 OR h.last_heartbeat IS NULL OR h.last_heartbeat < now() - interval '60 seconds')
@@ -622,7 +646,8 @@ async function reapDeadGatewayCommands(): Promise<void> {
   for (const c of dead) {
     console.warn(`[vol] ${c.op} ${c.id} was on a dead gateway host; failed and requeued`);
     if (c.op === 'volume.gateway.merge') await onMergeCommandFailed(c.id, 'gateway host lost before the merge finished');
-    else if (c.volume_id) notifyVol(subimageKey(c.volume_id));
+    // A flush_l2 needs nothing: the fast-ack reconciler sends another.
+    else if (c.op !== 'volume.flush_l2' && c.volume_id) notifyVol(subimageKey(c.volume_id));
   }
 }
 
@@ -684,6 +709,13 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     t.unref?.();
   };
   every(60_000, 'reapers', runReapers);
+  // Inline metadata the host has not reported flushed 30 s after its commit,
+  // and fast-acked blocks whose writer went silent. A short tick: each is
+  // data held in only one or two places until it runs.
+  every(10_000, 'fast-commit', async () => {
+    await flushPendingMeta().catch((e) => console.warn(`[vol] metadata flush: ${e?.message ?? e}`));
+    await reconcileFastAck().catch((e) => console.warn(`[vol] fast-ack reconcile: ${e?.message ?? e}`));
+  });
   every(5 * 60_000, 'retention', async () => {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();
@@ -732,7 +764,11 @@ export async function claimCommitObjects(vol: { id: string; orgId: string }, com
     throw new VolConflict(404, 'not_found', `commit ${commit.id} can no longer be restored: its data was reclaimed`);
   };
   try {
-    const [img, idx] = await Promise.all([getObject(s3, `${dir}image.json`), getObject(s3, `${dir}index.bin`)]);
+    const c = commit as Partial<CommitRecord>;
+    const [img, idx] = await Promise.all([
+      c.imageSha ? readWithMetaFallback(s3, `${dir}image.json`, vol.orgId, 'image', c.imageSha, commit.id) : getObject(s3, `${dir}image.json`),
+      c.indexSha ? readWithMetaFallback(s3, `${dir}index.bin`, vol.orgId, 'index', c.indexSha, commit.id) : getObject(s3, `${dir}index.bin`),
+    ]);
     if (!img || !idx) throw new VolConflict(404, 'not_found', `commit ${commit.id} was purged`);
     const root = parseIndexRoot(idx);
     const segs = parseImageJson(img).segments.filter((x): x is string => !!x);
@@ -781,7 +817,9 @@ export async function volumeMetricsLines(): Promise<string[]> {
       (SELECT count(*)::int FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL) AS volumes,
       (SELECT COALESCE(sum(jsonb_array_length(metadata->'volUnflushed')), 0)::int FROM hosts
         WHERE state <> 'gone' AND jsonb_typeof(metadata->'volUnflushed') = 'array') AS host_unflushed,
-      (SELECT COALESCE(sum(vol_overlay_bytes), 0)::bigint FROM hosts WHERE state <> 'gone') AS overlay_bytes
+      (SELECT COALESCE(sum(vol_overlay_bytes), 0)::bigint FROM hosts WHERE state <> 'gone') AS overlay_bytes,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_commits WHERE meta_flushed = false) AS meta_oldest_s,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_pending_blocks WHERE lost_at IS NULL) AS pending_oldest_s
   `) as any[];
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
   const age = (t?: number) => (t === undefined ? -1 : Math.max(0, Math.round((Date.now() - t) / 1000)));
@@ -796,6 +834,8 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...g('aec_vol_merge_backlog', 'Merge jobs pending or running', Number(r?.merge_backlog ?? 0)),
     ...g('aec_vol_merge_oldest_age_s', 'Age of the oldest merge job not yet merged', Number(r?.merge_oldest_s ?? 0)),
     ...g('aec_vol_merge_failed', 'Merge jobs parked as failed and not yet committed again by their mount: data not on its head', Number(r?.merge_failed ?? 0)),
+    ...g('aec_vol_meta_unflushed_oldest_age_s', 'Age of the oldest commit whose inline metadata is only in Postgres', Number(r?.meta_oldest_s ?? 0)),
+    ...g('aec_vol_fast_ack_pending_oldest_age_s', 'Age of the oldest fast-acked block not yet in S3 (only on its writer and L2)', Number(r?.pending_oldest_s ?? 0)),
     ...g('aec_vol_commit_json_lag', 'Commits whose commit.json has not reached S3 after 10 minutes', Number(r?.json_lag ?? 0)),
     ...g('aec_vol_sweep_last_success_age_s', 'Seconds since the block sweep (billing and reclaim) last completed; -1 = never', age(sweep.lastSuccessAt)),
     ...g('aec_vol_sweep_aborted_orgs', 'Orgs whose last block sweep aborted (nothing reclaimed or billed for them)', Number(sweep.abortedCount ?? 0)),
