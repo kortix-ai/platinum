@@ -722,6 +722,13 @@
       "when": 1790198763833,
       "tag": "0111_vol_v1",
       "breakpoints": true
+    },
+    {
+      "idx": 112,
+      "version": "7",
+      "when": 1790228027802,
+      "tag": "0112_vol_v1_hardening",
+      "breakpoints": true
     }
   ]
 }

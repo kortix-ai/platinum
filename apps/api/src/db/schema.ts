@@ -739,6 +739,11 @@ export const templates = pgTable('templates', {
   // never guess "newest by created_at" (which silently diverged from the gen
   // comp boots → permanent cold-boot, caught 2026-06-13). Bumped on every spawn.
   lastUsedAt:       timestamp('last_used_at', { withTimezone: true }),
+  // The in-VM agent capability tags a sandbox booted from this template last
+  // reported (agent_info caps). NULL = never observed. The volume mount path
+  // refuses a template whose observed caps lack 'vol1' up front instead of
+  // booting a sandbox whose volume is never mounted.
+  guestCaps:        jsonb('guest_caps').$type<string[]>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).
@@ -1257,9 +1262,14 @@ export const volumes = pgTable('volumes', {
   updatedAt: timestamp('updated_at', { withTimezone: true }),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
+  // v1 names and legacy names are separate namespaces: a legacy row the v1 API
+  // cannot show or delete must not take a name away from a v1 volume.
   orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
     .on(t.orgId, sql`lower(${t.name})`)
-    .where(sql`${t.deletedAt} is null`),
+    .where(sql`${t.deletedAt} is null and ${t.driver} = 'vold'`),
+  legacyOrgLiveNameCiUq: uniqueIndex('volumes_legacy_org_live_name_ci_uq')
+    .on(t.orgId, sql`lower(${t.name})`)
+    .where(sql`${t.deletedAt} is null and ${t.driver} is distinct from 'vold'`),
   volOrgLiveIdx: index('volumes_vold_org_live_idx').on(t.orgId, t.createdAt).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared', 'vol')`),
   driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs')) or (${t.type} = 'vol' and ${t.driver} = 'vold')`),
@@ -1318,6 +1328,11 @@ export const volumeCommits = pgTable('volume_commits', {
 }, (t) => ({
   seqUq: uniqueIndex('volume_commits_volume_seq_uq').on(t.volumeId, t.seq).where(sql`${t.seq} is not null`),
   volCreatedIdx: index('volume_commits_volume_created_idx').on(t.volumeId, t.createdAt),
+  // The commit.json retry scan, the purge scan and the row reaper each read a
+  // small slice of an ever-growing table; without these they seq-scan it.
+  jsonPendingIdx: index('volume_commits_json_pending_idx').on(t.createdAt).where(sql`${t.s3Written} = false`),
+  expiredIdx: index('volume_commits_expired_idx').on(t.expiredAt).where(sql`${t.expiredAt} is not null and ${t.purgedAt} is null`),
+  purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
 }));
 
@@ -1357,6 +1372,7 @@ export const volumeMounts = pgTable('volume_mounts', {
   liveSbxPathUq: uniqueIndex('volume_mounts_live_sandbox_path_uq').on(t.sandboxId, t.mountPath).where(sql`${t.unmountedAt} is null`),
   volStateIdx: index('volume_mounts_volume_state_idx').on(t.volumeId, t.state),
   hostIdx: index('volume_mounts_host_idx').on(t.hostId).where(sql`${t.unmountedAt} is null`),
+  endedIdx: index('volume_mounts_ended_idx').on(t.unmountedAt).where(sql`${t.unmountedAt} is not null`),
   stateCk: check('volume_mounts_state_ck', sql`${t.state} in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')`),
 }));
 
@@ -1378,6 +1394,7 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
 }, (t) => ({
   orgActiveIdx: index('volume_commit_intents_org_active_idx').on(t.orgId, t.createdAt).where(sql`${t.state} = 'active'`),
   commitIdx: index('volume_commit_intents_commit_idx').on(t.commitId),
+  finishedIdx: index('volume_commit_intents_finished_idx').on(t.finishedAt).where(sql`${t.state} <> 'active'`),
 }));
 
 // FIFO of side commits waiting to be folded into the head, one actor per volume.
@@ -1390,12 +1407,22 @@ export const volumeMergeJobs = pgTable('volume_merge_jobs', {
   state: text('state').notNull().default('pending'), // pending|running|done|failed
   commandId: text('command_id'),
   resultCommitId: text('result_commit_id'),
+  // Failures the gateway attributed to THIS job. At MERGE_MAX_ATTEMPTS the job
+  // is parked as failed (kept pinned, alerted on, retryable by an admin).
   attempts: integer('attempts').notNull().default(0),
+  // Failed dispatches this job took part in without being blamed (an outage,
+  // a lost gateway, a batch-wide error). Drives the backoff and the batch
+  // size: a batch that keeps failing is halved until the culprit runs alone.
+  failures: integer('failures').notNull().default(0),
+  // Not dispatched before this (retry backoff). Persisted so a CP restart or
+  // the minute reaper cannot retry early.
+  notBefore: timestamp('not_before', { withTimezone: true }),
   error: text('error'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
 }, (t) => ({
   volPendingIdx: index('volume_merge_jobs_volume_pending_idx').on(t.volumeId, t.seq).where(sql`${t.state} in ('pending','running')`),
+  finishedIdx: index('volume_merge_jobs_finished_idx').on(t.finishedAt).where(sql`${t.state} in ('done','failed')`),
 }));
 
 // Derived sub_path images, one per (commit, sub_path), built by the gateway.
