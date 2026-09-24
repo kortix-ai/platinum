@@ -2208,9 +2208,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
   .get('/overview.json', async (c) => {
     const [hostRows, sbxRows, statsRows, tplRows, cmdRows] = await Promise.all([
-      // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler).
-      // The dashboard should show the live cluster, not historical dev runs.
-      // Opt-in via ?include_lost=true if anyone really wants to audit the graveyard.
+      // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler)
+      // that own nothing: the dashboard should show the live cluster, not
+      // historical dev runs. Opt-in via ?include_lost=true for the graveyard.
+      //
+      // A lost host that still OWNS sandboxes is not graveyard, it is an
+      // incident. On 2026-09-24 51.158.248.122 was lost from 15:41 to 20:01
+      // holding 104 sandboxes, and the fleet page listed four healthy hosts:
+      // the operator asked where the node was. So it stays listed, with its
+      // lost badge, until nothing is left on it.
       // Stable ordering: region, zone, then host id (immutable). Previously
       // ordered by last_heartbeat DESC which shuffled every refresh — each
       // host heartbeats at its own 5-s offset, so whichever ticked most
@@ -2219,7 +2225,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // in each row's hb_age field; row position now stays put.
       (c.req.query('include_lost') === 'true'
         ? db.execute(sql`SELECT * FROM hosts ORDER BY region, zone, id`)
-        : db.execute(sql`SELECT * FROM hosts WHERE state != 'lost' ORDER BY region, zone, id`)),
+        : db.execute(sql`SELECT * FROM hosts h
+                          WHERE h.state != 'lost'
+                             OR EXISTS (SELECT 1 FROM sandboxes s
+                                         WHERE s.host_id = h.id AND s.deleted_at IS NULL)
+                          ORDER BY region, zone, id`)),
       db.execute(sql`
         SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes
          WHERE deleted_at IS NULL
