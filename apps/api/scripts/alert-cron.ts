@@ -105,8 +105,16 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // 1, on purpose. This counts requests a CUSTOMER was refused, so the first
     // one already matters — the 2026-07-27 incident produced exactly two.
     denialCountThreshold: num('PT_ALERT_DENIAL_COUNT', 1),
-    // Mirrors overcommit.ram_alloc_ratio. Kept as its own knob because the cron
-    // runs out-of-process from the API and must not import the config registry.
+    // FALLBACK ONLY. This used to be the value, "mirroring"
+    // overcommit.ram_alloc_ratio -- and mirrors drift. The API placed at 0.95
+    // while this said 0.8, so every host allocated between 302 and 358 GiB
+    // looked FULL to the alert and placeable to the scheduler. Measured on prod
+    // 2026-09-24: real headroom 6 slots, fleetSlots reported 0, and the page
+    // said "add a host NOW" while 51 sandboxes were created that same hour
+    // against 3 refusals. The fleetSlots query now reads the live value out of
+    // app_config in SQL -- no config-registry import, so the out-of-process
+    // constraint that justified the mirror still holds -- and this number is
+    // used only when that row is absent.
     ramAllocRatio: Number(env.PT_ALERT_RAM_ALLOC_RATIO ?? 0.8) || 0.8,
     // One typical sandbox (4096m is 472 of the last 521 creates). The SLOT the
     // fleet-capacity check counts in.
@@ -625,8 +633,20 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // refusals is THIS number walking to zero — on 2026-07-28 it did exactly
     // that and 71 customers were refused with no earlier page. Counts only
     // hosts placement would consider: ready, not cordoned, fresh heartbeat.
+    // The ratio comes from app_config, the SAME row scheduler.ts places against
+    // (config.ts RAM_ALLOC_RATIO -> 'overcommit.ram_alloc_ratio'), with the cfg
+    // value as a fallback when the row is absent. One number, one source: an
+    // operator who widens the reserve must not have to remember a second knob
+    // in a second process, because the cost of forgetting is a page that says
+    // "add a host NOW" about a fleet that is placing fine.
     ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(
-            GREATEST(ram_total_mb::float8 * ${cfg.ramAllocRatio}::float8 - ram_allocated_mb::float8, 0)
+            GREATEST(ram_total_mb::float8 * (
+              SELECT COALESCE(
+                (SELECT (value #>> '{}')::float8 FROM app_config
+                  WHERE key = 'overcommit.ram_alloc_ratio'
+                    AND jsonb_typeof(value) = 'number'),
+                ${cfg.ramAllocRatio}::float8)
+            ) - ram_allocated_mb::float8, 0)
             / ${cfg.ramTightFreeMb}::float8)), 0)::int AS n
         FROM hosts
         WHERE state = 'ready' AND ram_total_mb > 0

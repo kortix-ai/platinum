@@ -75,6 +75,29 @@ describe('evaluate', () => {
     expect(a[0].count).toBe(1);
   });
 
+  // THE DRIFT, measured on prod 2026-09-24. alert-cron carried its own
+  // ramAllocRatio "mirroring" overcommit.ram_alloc_ratio. The API had been moved
+  // to 0.95; the mirror still said 0.8. Every host allocated between 302 and 358
+  // GiB therefore read as FULL here and placeable to scheduler.ts, so fleetSlots
+  // reported 0 and paged "add a host NOW" during an hour that created 51
+  // sandboxes and refused 3. Patched, the same instant read 12.
+  //
+  // A value test cannot catch this — 0.8 is a perfectly good number, it is just
+  // not the one placement uses. What must hold is that the query reads the SAME
+  // ROW scheduler.ts places against, so this guards the source rather than the
+  // arithmetic. Comments are stripped first so the rationale above cannot
+  // satisfy the assertion it exists to enforce.
+  test('fleetSlots reads the scheduler\'s own RAM ratio, not a local mirror', () => {
+    const src = readFileSync(new URL('./alert-cron.ts', import.meta.url), 'utf8')
+      .replace(/^\s*\/\/.*$/gm, '');
+    const q = src.slice(src.indexOf("['fleetSlots'"), src.indexOf("['hostErrorSpike'"));
+    expect(q).toContain('overcommit.ram_alloc_ratio');
+    expect(q).toContain('app_config');
+    // And it must still degrade to the cfg value when the row is absent, rather
+    // than multiplying by NULL and reporting 0 slots on every host.
+    expect(q).toContain('COALESCE');
+  });
+
   test('failed_commands only fires at/above the threshold', () => {
     expect(evaluate({ ...zero, failedCommands: 4 }, cfg)).toHaveLength(0); // below 5
     expect(evaluate({ ...zero, failedCommands: 5 }, cfg)).toHaveLength(1); // at 5
