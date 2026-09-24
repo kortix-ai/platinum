@@ -232,10 +232,15 @@ jobs:
           # was serving while quay was not; quay.io stays as the fallback rather
           # than being deleted, because the failure was transient-looking and may
           # well reverse.
+          # NEVER swallow the daemon's reason. The first cut of this fallback
+          # did (`>/dev/null 2>&1`) and the run told us only that both mirrors
+          # "failed" — in 0.4 s, which is far too fast to be a network pull and
+          # was the actual clue. What docker says here is the whole diagnosis.
           pull_first() {
             for ref in "$@"; do
-              if docker pull -q "$ref" >/dev/null 2>&1; then echo "$ref"; return 0; fi
-              echo "::warning::registry pull failed for $ref — trying the next mirror" >&2
+              err=$(docker pull "$ref" 2>&1) && { echo "$ref"; return 0; }
+              echo "::warning::registry pull failed for $ref:" >&2
+              echo "$err" | tail -3 >&2
             done
             echo "::error::every mirror refused this image: $*" >&2
             return 1
