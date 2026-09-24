@@ -334,7 +334,7 @@ const pauseFreezeFails: Scenario = {
     await s.sh(`printf before > ${D}/before && sync && echo m > /dev/shm/marker`);
     const boot = (await s.out('cat /proc/sys/kernel/random/boot_id'));
     // Frozen already: the stop's own freeze of this mount fails (EBUSY).
-    await s.sh(`(fsfreeze -f ${D} || python3 -c "import fcntl,os;fcntl.ioctl(os.open('${D}',os.O_RDONLY),0xC0045877,0)") 2>&1`);
+    await s.sh(`(for i in $(seq 1 50); do fsfreeze -f ${D} 2>/dev/null && exit 0; sleep 0.2; done; python3 -c "import fcntl,os;fcntl.ioctl(os.open('${D}',os.O_RDONLY),0xC0045877,0)") 2>&1`);
     await ctx.api.lifecycle(s.id, 'pause');
     await ctx.waitState(s.id, 'stopped', 180_000);
     // The final commit landed; only the memory image is unusable. The mount
@@ -442,7 +442,8 @@ const staleGeneration: Scenario = {
     // holds that generation, so it must open the fallback at head, never a
     // device built from the stale commit. The volume is frozen first, so the
     // stop keeps no usable memory image and the start is a cold boot.
-    await a.sh(`printf pre > ${D}/pre && sync ${D} && fsfreeze -f ${D}`);
+    // (A background commit holds its own short freeze; retry past it.)
+    await a.sh(`printf pre > ${D}/pre && sync ${D} && for i in $(seq 1 50); do fsfreeze -f ${D} 2>/dev/null && exit 0; sleep 0.2; done; exit 1`);
     await ctx.api.lifecycle(a.id, 'stop');
     await ctx.waitState(a.id, 'stopped', 180_000);
     // The generation drains after the VM is gone; once its data is on the

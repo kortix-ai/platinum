@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -415,5 +416,46 @@ func TestReopenedMountReportsNothing(t *testing.T) {
 	defer cp.mu.Unlock()
 	if len(cp.got) != 1 || cp.got[0] != "vm_test g1 unmounted" {
 		t.Fatalf("reports = %v, want only the one before the reopen", cp.got)
+	}
+}
+
+// damagedObjects serves a side commit whose stored index.bin was truncated
+// and records what gets written.
+type damagedObjects struct {
+	ObjectStore
+	image, index []byte
+	puts         []string
+}
+
+func (o *damagedObjects) GetRefFile(_ context.Context, _, _ string, _ CommitRef, name string) ([]byte, error) {
+	if name == "image.json" {
+		return o.image, nil
+	}
+	return o.index[:12], nil
+}
+
+func (o *damagedObjects) PutCommitFile(_ context.Context, _, _, commitID, name string, _ []byte) error {
+	o.puts = append(o.puts, commitID+"/"+name)
+	return nil
+}
+
+// A merge job parks because its side commit's stored index is damaged. The
+// resubmission used to copy that damage into a new commit (which then
+// superseded the parked job, so no repair plus admin retry could land it).
+// It must refuse instead, and write nothing.
+func TestResubmitRefusesADamagedCopy(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	img, idx := []byte(`{"v":1}`), []byte("PTVI index bytes of the side commit")
+	objs := &damagedObjects{image: img, index: idx}
+	m.d.cfg.Objects = objs
+	m.d.cfg.CP = &lostCP{}
+	m.st.OrgID, m.st.VolumeID = "org", "vol_x"
+	m.st.BaseRef = CommitRef{CommitID: "vc_side", ImageSha: sum(img).String(), IndexSha: sum(idx).String(), SizeBytes: 4 * BlockSize}
+	_, err := m.resubmit(context.Background(), pendingJob{JobID: "vj_x", CommitID: "vc_side", BaseID: "vc_base"}, "merge_job_failed")
+	if err == nil || !strings.Contains(err.Error(), "damaged copy") {
+		t.Fatalf("resubmit err = %v, want a refusal", err)
+	}
+	if len(objs.puts) != 0 {
+		t.Fatalf("wrote %v; nothing of a damaged side commit may be copied", objs.puts)
 	}
 }

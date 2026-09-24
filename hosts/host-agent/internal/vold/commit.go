@@ -872,12 +872,29 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	}
 	cp := m.d.cfg.CP
 	newID := NewID("vc")
+	// A job is often parked because one of these very objects is damaged.
+	// Copied as is, the resubmission would be a second broken commit (and
+	// supersede the parked one, so no repair plus admin retry could land
+	// it). Both are read and checked first; on a mismatch nothing is
+	// written and the job waits, parked and alerting on the CP, until the
+	// object is repaired or the job is retried by hand.
+	files := map[string][]byte{}
 	for _, name := range []string{"image.json", "index.bin"} {
 		b, err := m.d.cfg.Objects.GetRefFile(ctx, st.OrgID, st.VolumeID, ref, name)
 		if err != nil {
 			return "", fmt.Errorf("resubmit %s: read %s: %w", failed.CommitID, name, err)
 		}
-		if err := m.d.cfg.Objects.PutCommitFile(ctx, st.OrgID, st.VolumeID, newID, name, b); err != nil {
+		want := ref.ImageSha
+		if name == "index.bin" {
+			want = ref.IndexSha
+		}
+		if got := sum(b).String(); got != want {
+			return "", fmt.Errorf("resubmit %s: stored %s hashes to %s, want %s; not resending a damaged copy", failed.CommitID, name, got, want)
+		}
+		files[name] = b
+	}
+	for _, name := range []string{"image.json", "index.bin"} {
+		if err := m.d.cfg.Objects.PutCommitFile(ctx, st.OrgID, st.VolumeID, newID, name, files[name]); err != nil {
 			return "", fmt.Errorf("resubmit %s: write %s: %w", failed.CommitID, name, err)
 		}
 	}
