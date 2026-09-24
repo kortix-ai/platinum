@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1209,7 +1210,25 @@ func (m *Mount) loop() {
 			m.d.retire(m)
 			return
 		}
+		if err != nil && m.closed.Load() && volumeGone(err) {
+			// The control plane deleted the volume: this closed mount's data
+			// has nowhere to land, ever. Retrying kept its overlays on disk,
+			// its intent open (which holds back the org's block sweep) and
+			// paged every hour.
+			st := m.snapshotState()
+			m.d.alert("vold.mount_dropped", fmt.Errorf("volume %s was deleted; the unflushed data of mount %s generation %d is dropped: %w", st.VolumeID, st.MountID, st.Generation, err),
+				map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+			m.closeStop()
+			m.d.retire(m)
+			return
+		}
 	}
+}
+
+// volumeGone reports a control plane answer that the mount's volume no
+// longer exists (404 volume_not_found).
+func volumeGone(err error) bool {
+	return strings.Contains(err.Error(), `"volume_not_found"`)
 }
 
 // explicit reports whether a caller asked for this commit (API, helper, pull,

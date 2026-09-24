@@ -74,7 +74,10 @@ export async function hostBeginIntent(hostId: string, raw: unknown): Promise<Hos
     const b = IntentBody.parse(raw);
     const auth = await authority(hostId, b.volumeId, b.mountId);
     if (!auth) return deny('this host does not own that mount or volume');
-    const [vol] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
+    const [vol] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
+    // A deleted volume takes no commit, and an open intent on it would hold
+    // back the org's block sweep for as long as the host keeps retrying.
+    if (!vol || vol.deletedAt) return { status: 404, body: { error: 'volume was deleted', code: 'volume_not_found' } };
     const r = await beginIntent({ volumeId: b.volumeId, orgId: vol!.orgId, hostId, mountId: b.mountId ?? null, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null });
     return ok({ intentId: r.intentId, leaseExpiresAt: r.leaseExpiresAt.toISOString() });
   } catch (e) { return fail(e); }

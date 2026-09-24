@@ -195,3 +195,13 @@ dbTest('a lost host ends its live mounts but keeps the unflushed ones', async ()
   // Its overlays are durable on that host: a reboot brings them back.
   expect(st.get(unflushed)).toBe('unflushed');
 });
+
+dbTest('a deleted volume opens no upload intent', async () => {
+  const { hostBeginIntent } = await import('./hostApi');
+  const v = await volume();
+  await pg`UPDATE volumes SET gateway_host_id = ${hostId}, deleted_at = now() WHERE id = ${v.id}`;
+  const r = await hostBeginIntent(hostId, { volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head });
+  expect([r.status, (r.body as any).code]).toEqual([404, 'volume_not_found']);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_commit_intents WHERE volume_id = ${v.id}`;
+  expect(n).toBe(0);
+});

@@ -527,6 +527,12 @@ export async function runReapers(): Promise<void> {
   };
   await step('intents', () => db.update(volumeCommitIntents).set({ state: 'expired', finishedAt: new Date() })
     .where(and(eq(volumeCommitIntents.state, 'active'), lt(volumeCommitIntents.leaseExpiresAt, new Date()))));
+  // An intent on a deleted volume can never commit; a host still retrying
+  // would otherwise renew it forever, and the sweep keeps every object
+  // newer than the org's oldest active intent.
+  await step('intents-of-deleted-volumes', () => db.execute(sql`
+    UPDATE volume_commit_intents i SET state = 'expired', finished_at = now()
+      FROM volumes v WHERE v.id = i.volume_id AND i.state = 'active' AND v.deleted_at IS NOT NULL`));
   await step('temp-volumes', reapTemporaryVolumes);
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`
