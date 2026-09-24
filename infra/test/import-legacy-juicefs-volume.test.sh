@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# The legacy JuiceFS import is dry-run by default, never writes the legacy
+# tree, and refuses to report success unless every file read back from the v1
+# volume matches the source's sha256.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT="$ROOT/infra/scripts/import-legacy-juicefs-volume.sh"
+bash -n "$SCRIPT"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+SRC="$TMP/legacy"          # what the legacy volume holds
+REMOTE="$TMP/remote"       # what the fake v1 volume holds
+mkdir -p "$SRC/dir/sub" "$REMOTE"
+printf 'alpha\n' > "$SRC/a.txt"
+printf 'beta\n' > "$SRC/dir/b.txt"
+printf 'gamma gamma\n' > "$SRC/dir/sub/c d.txt"
+printf 'hidden\n' > "$SRC/.dot"
+
+# Fake juicefs: "mounts" by copying the fixture into the mountpoint (last arg).
+cat > "$TMP/juicefs" <<FAKE
+#!/usr/bin/env bash
+case "\$1" in
+  mount) for a in "\$@"; do mnt="\$a"; done; cp -R "$SRC/." "\$mnt/"; echo "\$*" > "$TMP/mount-args" ;;
+  umount) exit 0 ;;
+esac
+FAKE
+# Fake pt: a v1 volume is the directory \$REMOTE. CORRUPT=1 flips one file.
+cat > "$TMP/pt" <<FAKE
+#!/usr/bin/env bash
+set -e
+[ "\$1" = vol ] || exit 2
+case "\$2" in
+  info) [ -f "$TMP/exists" ] ;;
+  cp) src="\$4"; cp -R "\$src" "$REMOTE/"; [ "\${CORRUPT:-0}" = 1 ] && [ -f "$REMOTE/a.txt" ] && printf 'tampered\n' > "$REMOTE/a.txt"; exit 0 ;;
+  ls) python3 -c 'import json,os,sys
+r=sys.argv[1]; out=[]
+for d,ds,fs in os.walk(r):
+    for f in fs: out.append({"path": "/"+os.path.relpath(os.path.join(d,f), r), "type": "file"})
+    for x in ds: out.append({"path": "/"+os.path.relpath(os.path.join(d,x), r), "type": "dir"})
+print(json.dumps(out))' "$REMOTE" ;;
+  cat) cat "$REMOTE/\${3#*:/}" ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "$TMP/juicefs" "$TMP/pt"
+export JUICEFS="$TMP/juicefs" PT="$TMP/pt" PT_JUICEFS_META_URL='postgres://jfs@db.invalid/juicefs_prod'
+args=(--org org_1 --volume vol_legacy1 --to imported)
+before="$(cd "$SRC" && find . -type f -exec cat {} + | cksum)"
+
+# --- dry run: hashes the source, uploads nothing ------------------------------
+out="$(bash "$SCRIPT" "${args[@]}")"
+printf '%s\n' "$out" | grep -q 'DRY RUN: would copy 4 files' || { echo "dry run did not report 4 files: $out" >&2; exit 1; }
+[ -z "$(ls -A "$REMOTE")" ] || { echo 'dry run uploaded something' >&2; exit 1; }
+grep -q -- '--read-only' "$TMP/mount-args" || { echo 'the legacy volume was not mounted read-only' >&2; exit 1; }
+grep -q -- '--subdir orgs/org_1/volumes/vol_legacy1/live' "$TMP/mount-args" || { echo 'mounted the wrong subdir' >&2; exit 1; }
+
+# --- a path that could walk out of the volume dir is refused --------------------
+if bash "$SCRIPT" --org org_1 --volume '../x' --to imported >/dev/null 2>&1; then echo 'accepted a traversal volume id' >&2; exit 1; fi
+
+# --- execute + a copy that does not match: must fail, loudly ------------------
+if CORRUPT=1 bash "$SCRIPT" "${args[@]}" --execute >"$TMP/o" 2>&1; then
+  echo 'a corrupted copy was reported as verified' >&2; cat "$TMP/o" >&2; exit 1
+fi
+grep -q 'VERIFY FAILED' "$TMP/o" || { echo 'no VERIFY FAILED on a corrupted copy' >&2; cat "$TMP/o" >&2; exit 1; }
+
+# --- execute + a faithful copy: verified ---------------------------------------
+rm -rf "$REMOTE"; mkdir -p "$REMOTE"
+bash "$SCRIPT" "${args[@]}" --execute >"$TMP/o" 2>&1 || { echo 'a faithful import failed' >&2; cat "$TMP/o" >&2; exit 1; }
+grep -q 'verified: 4 files' "$TMP/o" || { echo 'the import did not verify 4 files' >&2; cat "$TMP/o" >&2; exit 1; }
+
+# --- an existing v1 volume is not written unless asked --------------------------
+touch "$TMP/exists"
+if bash "$SCRIPT" "${args[@]}" --execute >/dev/null 2>&1; then echo 'copied into an existing volume without --allow-existing' >&2; exit 1; fi
+
+# --- the legacy tree itself is never modified -----------------------------------
+[ "$before" = "$(cd "$SRC" && find . -type f -exec cat {} + | cksum)" ] || { echo 'the legacy tree changed' >&2; exit 1; }
+
+echo "ok   legacy JuiceFS import is dry-run by default, read-only, and verifies every sha256"
