@@ -733,6 +733,63 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 	return nil, nil, lastErr
 }
 
+// GetVerifiedAt reads a block from every node of the ring, starting with
+// node (the one a fast ack wrote it to; "" when not known), whatever
+// MaxReadNodes says. It answers ErrMiss only when node (or, with node "",
+// every node) answered a definite 404; an unreachable, unknown or failing
+// node is ErrUnavailable or its error, never a miss. volume.flush_l2 uses it:
+// a miss there rewinds a volume, so it must be proven.
+func (c *Client) GetVerifiedAt(ctx context.Context, sha, node string) ([]byte, []byte, error) {
+	if !validSHA(sha) {
+		return nil, nil, fmt.Errorf("invalid chunk sha")
+	}
+	order := c.order(sha)
+	if node != "" {
+		for i, ep := range order {
+			if ep.base.String() == node {
+				order = append([]*endpointState{ep}, append(append([]*endpointState(nil), order[:i]...), order[i+1:]...)...)
+				break
+			}
+		}
+	}
+	namedMiss, allMiss := false, len(order) > 0
+	var lastErr error
+	for _, ep := range order {
+		isNamed := node != "" && ep.base.String() == node
+		blob, status, err := c.getOne(ctx, ep, sha)
+		switch {
+		case err == nil && status == http.StatusOK:
+			plain, verr := c.verifyBlob(sha, blob)
+			if verr != nil {
+				c.metrics.corruptions.Add(1)
+				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
+				allMiss = false
+				continue
+			}
+			c.metrics.hits.Add(1)
+			return blob, plain, nil
+		case err == nil && status == http.StatusNotFound:
+			if isNamed {
+				namedMiss = true
+			}
+		default:
+			allMiss = false
+			if err != nil {
+				lastErr = err
+			} else {
+				lastErr = fmt.Errorf("cache endpoint returned status %d", status)
+			}
+		}
+	}
+	if (node != "" && namedMiss) || (node == "" && allMiss) {
+		return nil, nil, ErrMiss
+	}
+	if lastErr == nil {
+		lastErr = ErrUnavailable // the named node is not in this host's ring
+	}
+	return nil, nil, lastErr
+}
+
 func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) ([]byte, int, error) {
 	ctx, cancel := context.WithTimeout(parent, c.requestTimeout)
 	defer cancel()

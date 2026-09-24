@@ -1267,6 +1267,17 @@ const MaxPinFor = 2 * time.Hour
 // then waits for its S3 copy instead of acknowledging early).
 const maxPins = 1 << 20
 
+// pinShare is the share of the node's capacity pins may hold (counted as
+// 1 MiB blocks), so fast-acking writers cannot pin the node full while S3
+// is slow: past it a pin is refused and the writer stores in S3 first.
+const pinShare = 4 // one quarter
+
+// pinLimit is how many objects may be pinned at once.
+func (s *Store) pinLimit() int {
+	n := int(s.capacityBytes / pinShare / (1 << 20))
+	return max(1, min(n, maxPins))
+}
+
 // ErrTooManyPins refuses a pin while the table is full.
 var ErrTooManyPins = errors.New("regional cache: too many pinned objects")
 
@@ -1278,13 +1289,13 @@ func (s *Store) Pin(sha string, until time.Time) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.pins[sha]; !ok && len(s.pins) >= maxPins {
+	if _, ok := s.pins[sha]; !ok && len(s.pins) >= s.pinLimit() {
 		for k, u := range s.pins {
 			if !now.Before(u) {
 				delete(s.pins, k)
 			}
 		}
-		if len(s.pins) >= maxPins {
+		if len(s.pins) >= s.pinLimit() {
 			return ErrTooManyPins
 		}
 	}

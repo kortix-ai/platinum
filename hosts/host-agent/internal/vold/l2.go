@@ -150,6 +150,42 @@ type verifiedGetter interface {
 	GetVerified(ctx context.Context, sha string) ([]byte, []byte, error)
 }
 
+type verifiedAtGetter interface {
+	GetVerifiedAt(ctx context.Context, sha, node string) ([]byte, []byte, error)
+}
+
+// getAt reads one block for volume.flush_l2: from node first (where a fast
+// ack wrote it), then from the whole ring. fs.ErrNotExist only when node
+// answered a definite 404 (see regionalcache.Client.GetVerifiedAt).
+func (t *l2Tier) getAt(ctx context.Context, org, sha, node string) ([]byte, error) {
+	if t.c == nil {
+		return nil, ErrStoreDisabled
+	}
+	vg, ok := t.c.(verifiedAtGetter)
+	if !ok {
+		// A cache that cannot name its nodes cannot prove a miss.
+		b, err := t.get(ctx, org, sha)
+		if errors.Is(err, fs.ErrNotExist) {
+			err = fmt.Errorf("l2 miss on an unnamed node: %w", errors.ErrUnsupported)
+		}
+		return b, err
+	}
+	key := regionalcache.VolKey(org, sha)
+	blob, raw, err := vg.GetVerifiedAt(ctx, key, node)
+	if err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		if raw, err = L2Verify(key, blob); err != nil {
+			return nil, err
+		}
+	}
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
+	}
+	return raw, nil
+}
+
 // get reads one block from the L2 and returns its verified raw bytes.
 func (t *l2Tier) get(ctx context.Context, org, sha string) ([]byte, error) {
 	if t.c == nil {

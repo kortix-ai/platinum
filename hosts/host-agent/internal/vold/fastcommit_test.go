@@ -617,6 +617,15 @@ func (l *memL2) Get(_ context.Context, key string) ([]byte, error) {
 	}
 	return b, nil
 }
+// GetVerifiedAt: the one node is "mem"; any other name is not in the ring,
+// so its answer can never be a miss.
+func (l *memL2) GetVerifiedAt(ctx context.Context, key, node string) ([]byte, []byte, error) {
+	b, err := l.Get(ctx, key)
+	if err != nil && node != "mem" && node != "" {
+		return nil, nil, errors.New("node not in this ring")
+	}
+	return b, nil, err
+}
 func (l *memL2) Put(ctx context.Context, key string, b []byte) error {
 	return l.PutProducer(ctx, key, b)
 }
@@ -654,7 +663,12 @@ func TestFlushL2(t *testing.T) {
 	if _, err := d.l2.putPinned(ctx, "org_other", shaOther, other, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	res, err := d.FlushL2(ctx, "org", []string{shaL2, shaS3, shaGone, shaOther})
+	// Read from a node this host does not know: nothing may be called missing.
+	res, err := d.FlushL2(ctx, "org", "https://elsewhere:8082", []string{shaGone})
+	if err != nil || len(res.Missing) != 0 || len(res.Failed) != 1 {
+		t.Fatalf("a miss on an unknown node: %+v %v", res, err)
+	}
+	res, err = d.FlushL2(ctx, "org", "mem", []string{shaL2, shaS3, shaGone, shaOther})
 	if err != nil {
 		t.Fatal(err)
 	}

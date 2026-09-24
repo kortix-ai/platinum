@@ -283,6 +283,20 @@ func (m *Manager) GetVerified(ctx context.Context, sha string) ([]byte, []byte, 
 	}
 	return c.GetVerified(ctx, sha)
 }
+// GetVerifiedAt is Client.GetVerifiedAt on the selected client.
+func (m *Manager) GetVerifiedAt(ctx context.Context, sha, node string) ([]byte, []byte, error) {
+	if m == nil {
+		return nil, nil, ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return nil, nil, ErrDisabled
+	}
+	return c.GetVerifiedAt(ctx, sha, node)
+}
+
 func (m *Manager) Put(ctx context.Context, sha string, blob []byte) error {
 	if m == nil {
 		return ErrDisabled

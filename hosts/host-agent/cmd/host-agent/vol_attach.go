@@ -394,7 +394,7 @@ func volCmdFlushL2(ctx context.Context, payload json.RawMessage) (any, error) {
 	if c == nil {
 		return nil, errVolUnavailable
 	}
-	return c.FlushL2(ctx, p.OrgID, shas)
+	return c.FlushL2(ctx, p.OrgID, p.L2Node, shas)
 }
 
 // handleVolCommand runs a volume.* command. A coded failure puts its code in

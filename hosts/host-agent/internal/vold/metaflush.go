@@ -75,6 +75,10 @@ func (d *Daemon) requeueMetaFlush() {
 	}
 }
 
+// metaFlushMaxAttempts bounds the retries of one commit's flush (about
+// 20 minutes with the backoff below).
+const metaFlushMaxAttempts = 60
+
 // metaFlushLoop uploads saved commits' metadata and reports it flushed.
 func (d *Daemon) metaFlushLoop() {
 	for {
@@ -92,6 +96,14 @@ func (d *Daemon) metaFlushLoop() {
 				}
 				if attempt == 3 || attempt%30 == 29 {
 					log.Printf("[vold] metadata flush of %s: %v (still retrying)", id, err)
+				}
+				if attempt >= metaFlushMaxAttempts {
+					// Past this the control plane's backstop owns the flush
+					// (it holds the bodies until they are in S3); a worker
+					// stuck on one commit would starve the others.
+					log.Printf("[vold] metadata flush of %s: giving up after %d attempts: %v", id, attempt+1, err)
+					d.dropMetaPending(id)
+					break
 				}
 				select {
 				case <-d.ctx.Done():
@@ -139,6 +151,10 @@ func (d *Daemon) flushMeta(commitID string) error {
 			switch httpStatus(err) {
 			case 404, 409, 410:
 				// Unknown or ended commit: the S3 copy was all that was left.
+			case 400, 401, 403:
+				// Refused for good: the objects are in S3, and the control
+				// plane's own flush (30 s after the commit) finds them there.
+				log.Printf("[vold] metadata of %s is in S3; the report was refused (%v), the control plane's flush takes over", commitID, err)
 			default:
 				return fmt.Errorf("report meta-flushed: %w", err)
 			}

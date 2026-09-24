@@ -35,25 +35,32 @@ import (
 const fastAckPinFor = time.Hour
 
 // fastAckSet collects the blocks one commit fast-acked.
+// Each block records the node it was written to: on a multi-node L2 the
+// blocks of one commit land on different nodes.
 type fastAckSet struct {
-	mu   sync.Mutex
-	shas []string
-	node string
+	mu    sync.Mutex
+	shas  []string
+	nodes []string
 }
 
 func (f *fastAckSet) add(sha, node string) {
 	f.mu.Lock()
 	f.shas = append(f.shas, sha)
-	if f.node == "" {
-		f.node = node
-	}
+	f.nodes = append(f.nodes, node)
 	f.mu.Unlock()
 }
 
-func (f *fastAckSet) list() ([]string, string) {
+// list returns the blocks, the node of each, and the most common node.
+func (f *fastAckSet) list() ([]string, []string, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]string(nil), f.shas...), f.node
+	count, top := map[string]int{}, ""
+	for _, n := range f.nodes {
+		if count[n]++; count[n] > count[top] {
+			top = n
+		}
+	}
+	return append([]string(nil), f.shas...), append([]string(nil), f.nodes...), top
 }
 
 type fastAckPut struct {
@@ -447,8 +454,13 @@ type FlushL2Result struct {
 
 // FlushL2 copies blocks another host fast-acked (and died before storing in
 // S3) from the L2 to S3: each is read back verified (the frame must name
-// this org and decode to the sha), stored, and reported flushed.
-func (d *Daemon) FlushL2(ctx context.Context, org string, shas []string) (FlushL2Result, error) {
+// this org and decode to the sha) from node, where the writer put it, or any
+// node of the ring, then stored and reported flushed. A block is Missing
+// only when node answered a definite 404 and S3 answered that it does not
+// have it: the control plane rewinds the volume on a missing block, so
+// anything short of that proof (a node down or not in this host's ring, a
+// failed HEAD) is Failed and sent again.
+func (d *Daemon) FlushL2(ctx context.Context, org, node string, shas []string) (FlushL2Result, error) {
 	res := FlushL2Result{Flushed: []string{}, Missing: []string{}, Failed: []string{}}
 	if d.cfg.Store == nil {
 		return res, ErrStoreDisabled
@@ -460,6 +472,14 @@ func (d *Daemon) FlushL2(ctx context.Context, org string, shas []string) (FlushL
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 16)
 	var firstErr error
+	fail := func(s string, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		res.Failed = append(res.Failed, s)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	for _, s := range shas {
 		if validSha(s) != nil {
 			continue
@@ -469,29 +489,28 @@ func (d *Daemon) FlushL2(ctx context.Context, org string, shas []string) (FlushL
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			raw, err := d.l2.get(ctx, org, s)
+			raw, err := d.l2.getAt(ctx, org, s, node)
 			if err == nil && sum(raw).String() != s {
 				err = fmt.Errorf("l2 copy of %s hashes to %s", s, sum(raw).String())
 			}
 			if err != nil {
 				// The writer may have stored it and died before it said so:
 				// a block already in S3 is flushed, never missing.
-				if ok, herr := d.cfg.Store.Has(ctx, org, s); herr == nil && ok {
+				ok, herr := d.cfg.Store.Has(ctx, org, s)
+				switch {
+				case herr == nil && ok:
 					mu.Lock()
 					res.Flushed = append(res.Flushed, s)
 					mu.Unlock()
-					return
-				}
-				mu.Lock()
-				if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "hashes to") {
+				case herr == nil && errors.Is(err, os.ErrNotExist):
+					mu.Lock()
 					res.Missing = append(res.Missing, s)
-				} else {
-					res.Failed = append(res.Failed, s)
-					if firstErr == nil {
-						firstErr = err
-					}
+					mu.Unlock()
+				case herr != nil:
+					fail(s, herr)
+				default:
+					fail(s, err)
 				}
-				mu.Unlock()
 				return
 			}
 			if fs, ok := d.cfg.Store.(freshPutter); ok {
@@ -499,16 +518,13 @@ func (d *Daemon) FlushL2(ctx context.Context, org string, shas []string) (FlushL
 			} else {
 				_, _, err = d.cfg.Store.Put(ctx, org, raw)
 			}
-			mu.Lock()
-			defer mu.Unlock()
 			if err != nil {
-				res.Failed = append(res.Failed, s)
-				if firstErr == nil {
-					firstErr = err
-				}
+				fail(s, err)
 				return
 			}
+			mu.Lock()
 			res.Flushed = append(res.Flushed, s)
+			mu.Unlock()
 		}(s)
 	}
 	wg.Wait()

@@ -601,14 +601,14 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
 	// durable marker before the control plane hears of the commit.
-	if shas, node := fa.list(); len(shas) > 0 {
+	if shas, nodes, node := fa.list(); len(shas) > 0 {
 		if err := m.d.recordFastAck(e.commitID, org, shas); err != nil {
 			log.Printf("[vold] %s commit %s: fast-ack marker: %v; storing its %d blocks in S3 first", m.key(), e.commitID, err, len(shas))
 			if err := m.d.putPendingNow(ctx, org, shas); err != nil {
 				return failIntent(err)
 			}
 		} else {
-			req.PendingBlocks, req.L2Node = shas, node
+			req.PendingBlocks, req.PendingNodes, req.L2Node = shas, nodes, node
 			// The PUTs start once SubmitCommit has answered (or this commit
 			// gave up), never before the control plane recorded the rows.
 			defer m.d.trackFastAck(e.commitID, org, shas)

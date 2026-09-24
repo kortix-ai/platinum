@@ -229,13 +229,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// volume.flush_l2: blocks another host fast-acked and never stored.
 		var req struct {
 			OrgID  string   `json:"orgId"`
+			L2Node string   `json:"l2Node"`
 			Blocks []string `json:"blocks"`
 		}
 		if err := decode(r, &req); err != nil {
 			writeErr(w, err)
 			return
 		}
-		res, err := s.d.FlushL2(r.Context(), req.OrgID, req.Blocks)
+		res, err := s.d.FlushL2(r.Context(), req.OrgID, req.L2Node, req.Blocks)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -576,9 +577,9 @@ func (c *Client) Block(ctx context.Context, org, sha string) ([]byte, error) {
 }
 
 // FlushL2 copies fast-acked blocks from the L2 to S3 (volume.flush_l2).
-func (c *Client) FlushL2(ctx context.Context, orgID string, blocks []string) (FlushL2Result, error) {
+func (c *Client) FlushL2(ctx context.Context, orgID, l2Node string, blocks []string) (FlushL2Result, error) {
 	var out FlushL2Result
-	err := c.do(ctx, http.MethodPost, "l2/flush", map[string]any{"orgId": orgID, "blocks": blocks}, &out)
+	err := c.do(ctx, http.MethodPost, "l2/flush", map[string]any{"orgId": orgID, "l2Node": l2Node, "blocks": blocks}, &out)
 	return out, err
 }
 
