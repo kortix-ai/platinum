@@ -1078,12 +1078,12 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
  * the unknown-size deadline, which is the most generous one — never a short one
  * that could reap a live host.
  */
-async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string): Promise<number> {
+async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string): Promise<{ s: number; row?: any }> {
   const forStart = STAGE_FENCED_OPS.has(op);
   const forOffload = S3_OFFLOAD_OPS.has(op);
   try {
     const rows = await dbOrTx.execute(sql`
-      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb",
+      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
              backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes"
         FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
     `);
@@ -1095,10 +1095,10 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
       // An archive of a stopped sandbox also carries its memory image, so its
       // ceiling includes ram_mb; a live backup tars the rootfs alone.
       const measured = op === 'sandbox.archive' ? row?.archivedSizeBytes : row?.backupSizeBytes;
-      return s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb,
-        op === 'sandbox.archive' ? row?.ramMb : null);
+      return { s: s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb,
+        op === 'sandbox.archive' ? row?.ramMb : null) };
     }
-    return forStart ? startVisibilityTimeoutS(row?.diskGb) : stopVisibilityTimeoutS(row?.ramMb);
+    return forStart ? { s: startVisibilityTimeoutS(row?.diskGb), row } : { s: stopVisibilityTimeoutS(row?.ramMb) };
   } catch (e: any) {
     // Say so. A degrade that is silent is a degrade nobody fixes: if this query
     // ever breaks outright (renamed column, permissions) every stop would quietly
@@ -1106,9 +1106,31 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
     // a single symptom.
     console.warn(`[enqueue] ram_mb/disk_gb lookup failed for ${sandboxId}, using the unknown-size ${op} deadline: ${e?.message ?? e}`);
     // Unknown size → the ceiling-based deadline on whichever side we are on.
-    if (forOffload) return s3OffloadVisibilityTimeoutS(null, null);
-    return forStart ? startVisibilityTimeoutS(null) : stopVisibilityTimeoutS(null);
+    if (forOffload) return { s: s3OffloadVisibilityTimeoutS(null, null) };
+    return { s: forStart ? startVisibilityTimeoutS(null) : stopVisibilityTimeoutS(null) };
   }
+}
+
+/**
+ * Splice the sandbox's shape (cpu, ramMb, vsockCid) into a sandbox.start payload.
+ *
+ * The host needs it when a jail has a kept rootfs but no stop-meta — a stop
+ * whose hypervisor wedged, taken by an agent from before the disk-only fix. The
+ * VM entry that held the shape is gone, so without it the start hard-fails on
+ * "read stop-meta" and the sandbox can only come back from a backup. Six call
+ * sites enqueue sandbox.start; done here so none can forget it.
+ *
+ * The row is the one sizeAwareVisibilityS already read for the start deadline,
+ * so this costs no query. No row (explicit deadline, or a failed read) sends the
+ * payload unchanged, which is the pre-fix behaviour. Caller values win.
+ */
+function withStartShape(payload: unknown, row: any): unknown {
+  if (!row || payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const shape: Record<string, number> = {};
+  if (Number(row.cpu) > 0) shape.cpu = Number(row.cpu);
+  if (Number(row.ramMb) > 0) shape.ramMb = Number(row.ramMb);
+  if (Number(row.vsockCid) > 0) shape.vsockCid = Number(row.vsockCid);
+  return { ...shape, ...(payload as Record<string, unknown>) };
 }
 
 export async function enqueueHostCommand<O extends string>(
@@ -1119,13 +1141,15 @@ export async function enqueueHostCommand<O extends string>(
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
-  const payload = await withEgressReplay(dbOrTx, args);
+  let payload = await withEgressReplay(dbOrTx, args);
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
   if (args.visibilityTimeoutS === undefined && args.sandboxId
       && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op)
           || S3_OFFLOAD_OPS.has(args.op))) {
-    visibilityTimeoutS = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
+    const sized = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
+    visibilityTimeoutS = sized.s;
+    if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
   }
   const command = {
     id,

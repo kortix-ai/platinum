@@ -5,6 +5,8 @@
 
 import { describe, test, expect, afterEach } from 'bun:test';
 import { Hono } from 'hono';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { audit, auditRaw, auditSafetyNet, actorTypeOf, sourceOf, _test } from './audit';
 import { canReadAudit } from './api/audit';
 import type { AuthCtx } from './auth';
@@ -126,6 +128,38 @@ describe('auditSafetyNet', () => {
     expect(rows[0].action).toBe('unaudited_mutation');
     expect(rows[0].status).toBe('ok');
     expect(rows[0].resourceId).toBe('POST /v1/widgets');
+  });
+
+  // A REFUSAL IS NOT AN UNAUDITED MUTATION.
+  //
+  // Prod, 24 h to 2026-09-23: 1,846 rows under this action, of which 1,012 were
+  // 429 and 785 were 409 — 97.3% turned-away requests that changed nothing. The
+  // action's own name was wrong for every one of them, and the thing the net is
+  // FOR (a handler that writes and forgets to audit) would have been one row in
+  // a thousand. The NET_SKIP comment records the previous round of the same
+  // defect at "~88% of the audit log", crushing retention to ~90 minutes.
+  test('a 429 is not recorded — the limiter answered, no handler ran', async () => {
+    const app = makeApp(org({ apiKeyId: 'key_1' }));
+    app.post('/v1/widgets', (c) => c.json({ error: 'slow down' }, 429));
+    await app.request('/v1/widgets', { method: 'POST' });
+    expect(_test.drain().length).toBe(0);
+  });
+
+  test('a 409 is not recorded — the handler refused before writing', async () => {
+    const app = makeApp(org({ apiKeyId: 'key_1' }));
+    app.post('/v1/sandboxes/sbx_1/archive', (c) => c.json({ error: 'already archiving' }, 409));
+    await app.request('/v1/sandboxes/sbx_1/archive', { method: 'POST' });
+    expect(_test.drain().length).toBe(0);
+  });
+
+  test('but an AUTHORIZATION refusal still is — 401/402/403 are security signal', () => {
+    // The docstring promises the spend gate's 402s land here as 'denied'. A
+    // blanket "skip every 4xx" would have taken those with it.
+    const src = readFileSync(join(import.meta.dir, 'audit.ts'), 'utf8');
+    const net = src.slice(src.indexOf('export async function auditSafetyNet'));
+    const body = net.slice(0, net.indexOf('\n}\n') + 3);
+    expect(body).toContain('status === 409 || status === 429');
+    expect(body).not.toMatch(/status\s*>=\s*400\s*\)\s*return/);
   });
 
   test('records 402/403 as denied', async () => {
