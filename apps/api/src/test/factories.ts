@@ -184,6 +184,31 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // period accumulators above already caused once.
   await pg`DELETE FROM billing_usage_segments    WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_usage_period_org  WHERE org_id = ${orgId}`;
+  // Sandboxes carry the same NO ACTION key as the accumulators above, and for
+  // eighteen files this function was the ONLY teardown they called — so every
+  // one of them leaked. Measured on a local platinum_test: 122 fixture orgs and
+  // 5 sandboxes still resident, because the org DELETE below raised 23503 and
+  // the caller's `.catch(() => {})` ate it. Silent, cumulative, and it changes
+  // RESULTS: admin.capacity-shape reads the WHOLE fleet inside a 24 h window,
+  // so two rows left by sandboxes.logs (which sorts after it) moved
+  // demand_mb_per_vcpu from 2048 to 1365.33 on the NEXT run — a suite that
+  // passed or failed depending on what the previous suite forgot to delete.
+  //
+  // Deleting the sandboxes here is what makes that impossible for every caller
+  // at once, present and future, instead of asking eighteen teardowns to each
+  // remember. Order matters below: juicefs_git_workspaces is ON DELETE RESTRICT
+  // and would block the row outright; sandbox_billing_watermark has no FK at
+  // all, so nothing would ever complain about the orphans it leaves behind.
+  // (sandbox_replicas, snapshots and volume_attachments are ON DELETE CASCADE,
+  // and volumes.attached_to / sandboxes.parent_id are ON DELETE SET NULL, so
+  // those need nothing here.)
+  const orgSandboxes = await pg`SELECT id FROM sandboxes WHERE org_id = ${orgId}`;
+  if (orgSandboxes.length > 0) {
+    const ids = orgSandboxes.map((r: any) => r.id as string);
+    await pg`DELETE FROM juicefs_git_workspaces    WHERE sandbox_id = ANY(${ids})`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${ids})`;
+    await pg`DELETE FROM sandboxes                 WHERE id         = ANY(${ids})`;
+  }
   // AGAIN, immediately before the org row. The first delete above runs before
   // fifteen others, and an in-process audit writer flushing a late event for
   // this org — the org-delete audit itself — can land in that window. Measured
