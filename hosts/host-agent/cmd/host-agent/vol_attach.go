@@ -867,13 +867,14 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 	var report []map[string]any
 	for _, m := range s.mounts {
 		portable := true
+		flushed := true
 		ref := m.BaseRef
 		if !m.ReadOnly && c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			res, err := c.Flush(ctx, m.MountID, m.Generation)
 			cancel()
 			if err != nil {
-				portable = false
+				portable, flushed = false, false
 				log.Printf("[host-agent] %s: final commit of %s at stop: %v", s.sandboxID, m.MountID, err)
 			} else if res.Ref != nil {
 				ref = *res.Ref
@@ -899,11 +900,16 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		}
 		metas = append(metas, volMeta{Mount: vm, DeviceID: m.Device.CHID, Serial: m.Device.Serial, Node: m.Device.NodePath,
 			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable, NotFrozen: notFrozen})
-		report = append(report, map[string]any{"mountId": m.MountID, "flushed": portable, "commitId": ref.CommitID})
-		if !portable {
+		report = append(report, map[string]any{"mountId": m.MountID, "flushed": flushed, "commitId": ref.CommitID})
+		// Unflushed only when data is still waiting: a mount that could not
+		// be frozen but whose final commit landed is clean (its generation is
+		// already retired), and only the memory image is unusable, which
+		// vol-meta's NotFrozen says. Reported unflushed, the row stayed so
+		// for good, refusing the volume's delete and paging.
+		if !flushed {
 			why := "final commit at stop failed; retrying"
 			if notFrozen {
-				why = "the guest filesystem could not be frozen at stop; the overlay commits without it, and the sandbox resumes with a cold boot"
+				why = "final commit at stop failed (the guest filesystem could not be frozen either); retrying, and the sandbox resumes with a cold boot"
 			}
 			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: why})
 		}
