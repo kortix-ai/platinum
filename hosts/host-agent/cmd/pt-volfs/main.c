@@ -1186,15 +1186,22 @@ static errcode_t remove_at(ext2_ino_t parent, const char *name, ext2_ino_t ino, 
 }
 
 /* Pick a goal block whose position mod 256 (1 MiB) equals phase, inside a
- * free run long enough for nblk blocks. 0 means "anywhere". */
-static blk64_t aligned_goal(uint64_t nblk, uint32_t phase)
+ * free run long enough for nblk blocks, searching from hint (the end of the
+ * previous piece) so a long file does not rescan the bitmap from the start
+ * for every piece. 0 means "anywhere". */
+static blk64_t aligned_goal(uint64_t nblk, uint32_t phase, blk64_t hint)
 {
 	blk64_t per = (1u << 20) / fs->blocksize;
 	blk64_t pblk = 0, plen = 0;
+	blk64_t start = fs->super->s_first_data_block;
 	if (nblk == 0)
 		return 0;
-	if (ext2fs_new_range(fs, EXT2_NEWRANGE_MIN_LENGTH, fs->super->s_first_data_block,
-			     nblk + per - 1, NULL, &pblk, &plen) != 0)
+	if (hint > start && hint < ext2fs_blocks_count(fs->super))
+		start = hint;
+	if (ext2fs_new_range(fs, EXT2_NEWRANGE_MIN_LENGTH, start, nblk + per - 1, NULL, &pblk, &plen) != 0 &&
+	    (start == fs->super->s_first_data_block ||
+	     ext2fs_new_range(fs, EXT2_NEWRANGE_MIN_LENGTH, fs->super->s_first_data_block,
+			      nblk + per - 1, NULL, &pblk, &plen) != 0))
 		return 0;
 	blk64_t shift = ((blk64_t)phase + per - (pblk % per)) % per;
 	return pblk + shift;
@@ -1760,6 +1767,7 @@ static errcode_t cmd_create(struct in *r, struct out *o)
 		err = ext2fs_inode_size_set(fs, (struct ext2_inode *)&inode, size);
 	if (!err)
 		err = write_large(ino, &inode);
+	blk64_t hint = 0;
 	for (uint32_t i = 0; !err && i < nruns; i++) {
 		uint64_t lblk = in_u64(r), nblk = in_u64(r);
 		uint32_t phase = in_u32(r);
@@ -1769,8 +1777,36 @@ static errcode_t cmd_create(struct in *r, struct out *o)
 		}
 		if (nblk == 0)
 			continue;
-		blk64_t goal = phase == UINT32_MAX ? 0 : aligned_goal(nblk, phase);
+		blk64_t goal = phase == UINT32_MAX ? 0 : aligned_goal(nblk, phase, hint);
+		/* ext2fs_fallocate ignores the goal when the file already has an
+		 * extent to the left: it continues right after that extent's last
+		 * block. Past a stretch of group metadata that lands off the 1 MiB
+		 * grid, and nothing after it can share a block. So the free blocks
+		 * between the left extent's end and the aligned goal are fenced off
+		 * in the in-memory bitmap for the call, and released after. */
+		blk64_t fence[512];
+		unsigned nfence = 0;
+		if (goal && lblk > 0) {
+			blk64_t left = 0;
+			/* The gap may span group metadata; only its free blocks are
+			 * fenced: a run too short for the piece before the metadata and
+			 * the part of the next run before the aligned goal, each under
+			 * 1 MiB. */
+			if (ext2fs_bmap2(fs, ino, NULL, NULL, 0, lblk - 1, NULL, &left) == 0 && left &&
+			    goal > left + 1 && goal - (left + 1) < (1u << 16)) {
+				for (blk64_t b = left + 1; b < goal && nfence < 512; b++) {
+					if (!ext2fs_test_block_bitmap2(fs->block_map, b)) {
+						ext2fs_mark_block_bitmap2(fs->block_map, b);
+						fence[nfence++] = b;
+					}
+				}
+			}
+		}
 		err = ext2fs_fallocate(fs, EXT2_FALLOCATE_FORCE_INIT, ino, NULL, goal, lblk, nblk);
+		for (unsigned k = 0; k < nfence; k++)
+			ext2fs_unmark_block_bitmap2(fs->block_map, fence[k]);
+		if (goal)
+			hint = goal + nblk;
 	}
 	if (!err && ino) {
 		/* fallocate rewrote the inode; the times must still be ours. */

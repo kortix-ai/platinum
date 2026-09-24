@@ -183,11 +183,15 @@ type WriteStats struct {
 // stores are assigned (no bytes move), everything else is copied.
 func WriteFile(fs *Volfs, img *Layered, path string, a Attrs, src FileSource, ws *WriteStats) (*Entry, error) {
 	size := src.Size()
-	// Runs go to pt-volfs in pieces of at most 64 MiB: a flex group's
-	// metadata interrupts free space every 2 GiB, and an aligned goal needs
-	// a free run a little longer than the piece. 64 MiB is a multiple of
-	// 1 MiB, so every piece keeps the run's phase.
-	const piece = (64 << 20) / FSBlockSize
+	// A phased run goes to pt-volfs one 1 MiB piece at a time, each with its
+	// own aligned goal. ext2fs_fallocate fills a longer piece from its goal
+	// and, where group metadata cuts the free space, carries on at the next
+	// free block, off the 1 MiB grid: the rest of that piece could then share
+	// no block, and every one of its chunks was copied (measured: 89 of 256
+	// shared for a 256 MiB upload, 58 s of serial S3 reads for 1 GiB).
+	// Contiguous pieces still merge into one extent. Unphased runs keep
+	// 64 MiB pieces.
+	piece := uint64((64 << 20) / FSBlockSize)
 	var runs []AllocRun
 	for _, r := range src.Runs() {
 		if r.Len <= 0 {
@@ -199,8 +203,12 @@ func WriteFile(fs *Volfs, img *Layered, path string, a Attrs, src FileSource, ws
 		if size < BlockSize {
 			phase = NoPhase // nothing to share; do not spend alignment slack
 		}
+		step := piece
+		if phase != NoPhase {
+			step = BlockSize / FSBlockSize
+		}
 		for lb < end {
-			nb := min(end-lb, piece)
+			nb := min(end-lb, step)
 			runs = append(runs, AllocRun{LBlk: lb, NBlk: nb, Phase: phase})
 			lb += nb
 		}

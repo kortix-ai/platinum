@@ -152,13 +152,13 @@ func isNoSuchKey(err error) bool {
 // getOnce fetches one key with a per-request timeout and a single hedge after
 // hedgeAfter: a stalled S3 GET (4 to 17 s measured) costs one extra request
 // instead of the whole read.
-func (s *S3Store) getOnce(ctx context.Context, key string) ([]byte, error) {
+func (s *S3Store) getOnce(ctx context.Context, key string, timeout time.Duration) ([]byte, error) {
 	type res struct {
 		b   []byte
 		err error
 	}
 	ch := make(chan res, 2)
-	cctx, cancel := context.WithTimeout(ctx, getTimeout)
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	fetch := func() {
 		if err := s.acquire(cctx); err != nil {
@@ -211,7 +211,11 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		var blob []byte
-		blob, err = s.getOnce(ctx, key)
+		// Each round waits longer. One object can stall for minutes at the
+		// provider while every other GET is fast (measured on the rig: 117 s
+		// for one block, 1.3 s for the same GET minutes later); a fixed
+		// 20 s cut turned that stall into EIO in every guest reading it.
+		blob, err = s.getOnce(ctx, key, getTimeout<<(2*attempt))
 		if err == nil {
 			raw, derr := Decode(blob)
 			if derr == nil && Sum(raw) == want {
