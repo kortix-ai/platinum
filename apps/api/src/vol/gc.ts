@@ -299,8 +299,18 @@ async function reachable(s3: VolS3, org: string, roots: Array<{ imageKey: string
   // Roots are read GC_PARALLEL at a time: a sweep walks every retained
   // commit, and one GET after another made it minutes long.
   await eachLimit(roots, GC_PARALLEL, async (r) => {
+    if (lenient) {
+      // Unreadable counts as missing too (a torn or truncated object). What
+      // a live volume shares with it is protected by that volume's own walk.
+      try { await walkRoot(r); } catch { lenient.missing++; }
+      return;
+    }
+    await walkRoot(r);
+  });
+  return live;
+
+  async function walkRoot(r: { imageKey: string; indexKey: string }) {
     const [img, idx] = await Promise.all([getObject(s3, r.imageKey), getObject(s3, r.indexKey)]);
-    if ((!img || !idx) && lenient) { lenient.missing++; return; }
     if (!img || !idx) throw new SweepAbort(`commit root missing: ${img ? r.indexKey : r.imageKey}`);
     const root = parseIndexRoot(idx);
     for (const p of [...root.pages, ...root.inoPages]) live.add(p);
@@ -316,8 +326,7 @@ async function reachable(s3: VolS3, org: string, roots: Array<{ imageKey: string
       const body = await readObj('maps', seg);
       if (body) for (const b of parseMapSegment(body)) live.add(b);
     }));
-  });
-  return live;
+  }
 }
 
 const GC_PARALLEL = 32;
