@@ -276,7 +276,7 @@ for H in "${HOSTS[@]}"; do
     if [ \"\$legacy_volume_cleanup\" = 1 ]; then
       # Opt-in only (PT_LEGACY_VOLUME_CLEANUP=1): best-effort, idempotent
       # stop+disable of retired volume units this host may still carry.
-      sudo bash /opt/platinum/infra/scripts/cleanup-legacy-volume-units.sh | sed 's/^/    /'
+      { sudo bash /opt/platinum/infra/scripts/cleanup-legacy-volume-units.sh 2>&1 || echo 'legacy volume cleanup skipped on this host (see above)'; } | sed 's/^/    /'
     fi
 
     # The same rsync above updates apps/edge source. Keep its lockfile-pinned

@@ -26,6 +26,14 @@ esac
 FAKE
 chmod +x "$TMP/systemctl"
 export SYSTEMCTL="$TMP/systemctl"
+# Fake pgrep: prints the pids in $TMP/vms (running cloud-hypervisors).
+cat > "$TMP/pgrep" <<FAKE
+#!/usr/bin/env bash
+[ -s "$TMP/vms" ] && cat "$TMP/vms" && exit 0
+exit 1
+FAKE
+chmod +x "$TMP/pgrep"
+export PGREP="$TMP/pgrep"
 
 # --- a host that never ran a retired stack: no-op, exit 0 -------------------
 : > "$LOG"
@@ -47,6 +55,22 @@ grep -qx 'disable platinum-juicefs-health.timer' "$LOG" || { echo 'timer was not
 grep -qx 'disable platinum-storage-agent.service' "$LOG" || { echo 'service was not disabled' >&2; exit 1; }
 if grep -q '^disable pt-sv' "$LOG"; then echo 'a transient scope was disabled' >&2; exit 1; fi
 [ "$(grep -c '^stop platinum-juicefs-health.timer$' "$LOG")" -eq 1 ] || { echo 'a unit listed twice was stopped twice' >&2; exit 1; }
+
+# --- a legacy share still served to a running VM: refuse, stop nothing --------
+printf '%s\n' pt-svfuse-abc-1.scope platinum-juicefs-mount.service > "$TMP/units"
+: > "$TMP/unit-files"; : > "$TMP/stuck"
+echo 4242 > "$TMP/vms"
+: > "$LOG"
+if bash "$SCRIPT" >/dev/null 2>&1; then echo 'cleanup stopped units under a running VM with a live legacy share' >&2; exit 1; fi
+if grep -q '^stop ' "$LOG"; then echo 'a refused cleanup still stopped something:' >&2; cat "$LOG" >&2; exit 1; fi
+# ... --force is the operator's explicit override
+: > "$LOG"
+bash "$SCRIPT" --force >/dev/null 2>&1 || { echo 'cleanup --force failed' >&2; exit 1; }
+grep -qx 'stop pt-svfuse-abc-1.scope' "$LOG" || { echo '--force did not stop the live scope' >&2; exit 1; }
+# ... and no VM running means nothing can be wedged
+: > "$TMP/vms"; : > "$LOG"
+bash "$SCRIPT" >/dev/null 2>&1 || { echo 'cleanup refused with no VM running' >&2; exit 1; }
+grep -qx 'stop pt-svfuse-abc-1.scope' "$LOG" || { echo 'the idle scope was not stopped' >&2; exit 1; }
 
 # --- only these families are ever touched -----------------------------------
 if grep -Eq '^(stop|disable) platinum-(host-agent|cache-agent|edge-proxy)' "$LOG"; then
