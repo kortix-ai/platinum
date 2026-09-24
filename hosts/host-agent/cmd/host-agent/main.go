@@ -6947,9 +6947,9 @@ func reserveIPsFromLiveCH() {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		b, err := procCmdline(e.Name())
 		if err != nil {
-			continue // exited mid-scan
+			continue // exited mid-scan, or wedged inside its own exit (procread.go)
 		}
 		raw := string(b)
 		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")

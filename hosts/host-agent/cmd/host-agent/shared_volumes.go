@@ -1984,9 +1984,9 @@ func sharedVolumeSystemdScopeRegistrars(scope string) ([]sharedVolumeScopeRegist
 		if err != nil || pid <= 0 {
 			continue
 		}
-		cmdline, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
-		if os.IsNotExist(err) {
-			continue
+		cmdline, err := procCmdline(entry.Name())
+		if os.IsNotExist(err) || errors.Is(err, errProcWedged) {
+			continue // exited, or wedged inside its own exit (procread.go)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("inspect shared-volume scope registrar pid=%d: %w", pid, err)

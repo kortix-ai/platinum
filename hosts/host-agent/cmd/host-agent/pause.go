@@ -1759,7 +1759,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 	//   --cmdline  console=… pt_ip=10.42.X.Y …
 	var tap, ip string
 	if pid := findCHPidForSock(apiSock); pid > 0 {
-		if b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
+		if b, err := procCmdline(strconv.Itoa(pid)); err == nil {
 			tap, ip = recovery.ParseCHArgvTapIP(string(b))
 		}
 	}
