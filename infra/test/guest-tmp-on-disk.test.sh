@@ -89,7 +89,7 @@ else pass "failmount: removes the unused image"; fi
 # atime, mtime AND ctime are all older than 10 days.
 if grep -qE 'while sleep 3600; do pt_tmp_sweep /tmp; done' <<<"$DOCKER"; then pass "the sweeper runs hourly over /tmp"
 else bad "no hourly pt_tmp_sweep /tmp loop in the block"; fi
-if grep -qE -- '-atime \+10 -mtime \+10 -ctime \+10 -delete' <<<"$DOCKER"; then pass "files go only when atime, mtime and ctime are all 10+ days old"
+if grep -qE -- '-atime \+10 -mtime \+10 -ctime \+10' <<<"$DOCKER"; then pass "files go only when atime, mtime and ctime are all 10+ days old"
 else bad "the file sweep does not require atime, mtime and ctime all older than 10 days"; fi
 if grep -qE -- '-xdev' <<<"$DOCKER"; then pass "the sweep never leaves the /tmp filesystem"; else bad "the sweep can cross into other mounts"; fi
 # Run the real function with the host's find: an old-looking file whose ctime is
@@ -97,10 +97,24 @@ if grep -qE -- '-xdev' <<<"$DOCKER"; then pass "the sweep never leaves the /tmp 
 S="$WORK/sweep"; mkdir -p "$S/pkg"
 touch "$S/new"; touch -a -m -t 202001010000 "$S/extracted" "$S/pkg/lib.py"
 sweepfn=$(sed -n '/^pt_tmp_used() {/p; /^pt_tmp_sweep() {/,/^}/p' <<<"$DOCKER")
+# hold <file>: keep a flock on it until `kill "$holder"`.
+hold() {
+  ( exec 9<"$1"; flock 9 && exec sleep 30 ) & holder=$!
+  for _ in $(seq 50); do flock -n "$1" true || break; sleep 0.1; done
+}
 if find --version 2>/dev/null | grep -q 'GNU findutils'; then
   bash -c "$sweepfn; pt_tmp_sweep '$S'" 2>/dev/null
   if [ -e "$S/new" ] && [ -e "$S/extracted" ] && [ -e "$S/pkg/lib.py" ]; then pass "GNU find: a fresh file and a just-extracted old-mtime file both survive"
   else bad "the sweep deleted a file changed today: $(ls -R "$S" | tr '\n' ' ')"; fi
+  # These files are seconds old, so drop the age tests to reach the lock probe:
+  # a locked file stays, an unlocked one goes, and a dangling symlink goes
+  # without the probe creating its target.
+  L="$WORK/locks"; mkdir -p "$L"; : > "$L/held"; : > "$L/free"; ln -s "$L/gone" "$L/dangling"
+  hold "$L/held"
+  bash -c "$(sed 's/ -atime +10 -mtime +10 -ctime +10//' <<<"$sweepfn"); pt_tmp_sweep '$L'" 2>/dev/null
+  kill "$holder"
+  if [ -e "$L/held" ] && [ ! -e "$L/free" ] && [ ! -L "$L/dangling" ] && [ ! -e "$L/gone" ]; then pass "GNU find: a locked file stays; an unlocked file and a dangling symlink go"
+  else bad "the age sweep kept or deleted the wrong entries: $(ls -A "$L" | tr '\n' ' ')"; fi
 else
   echo "  NOTE host find is not GNU findutils; the live-find case runs in CI (ubuntu)"
 fi
@@ -114,7 +128,7 @@ if [ -s "$B/calls" ]; then bad "the sweep ran a non-GNU find: $(cat "$B/calls")"
 # PRESSURE EVICTION. Age alone lets one busy session fill the cap in a day.
 if grep -qE -- '-amin \+60 -mmin \+60 -cmin \+60' <<<"$DOCKER"; then pass "eviction never takes a file read, written or changed in the last hour"
 else bad "eviction does not exclude files used in the last hour"; fi
-if xargs -d x -r true </dev/null >/dev/null 2>&1; then
+if command -v flock >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
   # A stub find lists fixture files (atime = file number, 2 blocks = 1 KiB
   # each); a stub df reports a 1000 KiB /tmp with 1 KiB used per file. From
   # 100% full, exactly the 400 least recently read files must go.
@@ -140,8 +154,15 @@ if xargs -d x -r true </dev/null >/dev/null 2>&1; then
   cp "$P/bin/find" "$R/bin/find"; cp "$P/bin/df" "$R/bin/df"; sed -i.bak "s#$P#$R#g" "$R/bin/find" "$R/bin/df"; chmod +x "$R/bin/"*
   PATH="$R/bin:$PATH" bash -c "$sweepfn; pt_tmp_sweep '$R/t'"
   [ "$(ls "$R/t" | wc -l | tr -d ' ')" = 750 ] && pass "a 75%-full /tmp is left alone" || bad "eviction ran below the 80% trigger"
+  # A locked file stays even when it is the least recently read.
+  K="$WORK/locked"; mkdir -p "$K/bin" "$K/t"; for i in $(seq 1000); do : > "$K/t/f$i"; done
+  cp "$P/bin/find" "$K/bin/find"; cp "$P/bin/df" "$K/bin/df"; sed -i.bak "s#$P#$K#g" "$K/bin/find" "$K/bin/df"; chmod +x "$K/bin/"*
+  hold "$K/t/f1"
+  PATH="$K/bin:$PATH" bash -c "$sweepfn; pt_tmp_sweep '$K/t'"
+  kill "$holder"
+  [ -e "$K/t/f1" ] && [ ! -e "$K/t/f2" ] && pass "eviction keeps a locked file" || bad "eviction deleted a locked file"
 else
-  echo "  NOTE host xargs has no -d (not GNU findutils); the eviction cases run in CI (ubuntu)"
+  echo "  NOTE host has no flock or timeout (util-linux, coreutils); the eviction cases run in CI (ubuntu)"
 fi
 
 exit $fail
