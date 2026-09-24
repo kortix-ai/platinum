@@ -161,7 +161,9 @@ func (l *L1) scan() {
 		if strings.Contains(name, ".tmp") {
 			// Only a previous process's leftovers: an insert running beside
 			// this scan owns its temp file until it renames it.
-			if info, err := d.Info(); err == nil && info.ModTime().Before(start) {
+			// File times come from the kernel's coarse clock, so leave a
+			// margin; a younger leftover goes at the next start.
+			if info, err := d.Info(); err == nil && info.ModTime().Before(start.Add(-10*time.Second)) {
 				_ = os.Remove(p)
 			}
 			return nil
