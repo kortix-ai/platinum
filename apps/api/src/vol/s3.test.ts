@@ -13,4 +13,9 @@ test('withS3Retry retries throttling and network failures, not refusals', async 
   n = 0;
   await expect(withS3Retry(async () => { n++; throw Object.assign(new Error('socket connection was closed'), { code: 'ECONNRESET' }); }, { baseMs: 1, attempts: 3 })).rejects.toThrow('socket');
   expect(n).toBe(3);
+  // The provider's rate-limit answer (its text, no code) is throttling, and
+  // throttling is retried longer than a blip before the sweep gives up.
+  n = 0;
+  await expect(withS3Retry(async () => { n++; throw new Error("You're being rate limited! Please try again later."); }, { baseMs: 1 })).rejects.toThrow('rate limited');
+  expect(n).toBe(8);
 });

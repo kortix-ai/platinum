@@ -71,9 +71,13 @@ export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: numbe
     try {
       return await fn();
     } catch (e: any) {
-      const transient = e instanceof S3Transient || (!isNotFound(e) && /SlowDown|ServiceUnavailable|InternalError|RequestTimeout|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b|\b429\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`));
-      if (!transient || i >= attempts) throw e;
-      await Bun.sleep((o.baseMs ?? 250) * 2 ** (i - 1));
+      const text = `${e?.code ?? ''} ${e?.message ?? ''}`;
+      // Throttling gets more patience than a blip: the provider asks for it
+      // back off, and a sweep that gives up aborts the whole org's pass.
+      const throttled = !isNotFound(e) && /SlowDown|rate ?limit|too many requests|\b429\b/i.test(text);
+      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
+      if (!transient || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
+      await Bun.sleep(Math.min((o.baseMs ?? 250) * 2 ** (i - 1), 8_000));
     }
   }
 }
