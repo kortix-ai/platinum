@@ -28,7 +28,7 @@ import { join } from 'node:path';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY, parkAmbientBackups } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, makeHostCommand, cleanupOrg } from './test/factories';
-import { BACKUP_INFLIGHT_PER_HOST, FIRST_BACKUP_AFTER_MIN, claimDueBackups } from './reconciler';
+import { BACKUP_INFLIGHT_PER_HOST, FIRST_BACKUP_AFTER_MIN, BACKUP_CRITICAL_INTERVAL_MULTIPLE, claimDueBackups } from './reconciler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -169,11 +169,27 @@ describe('steady state still obeys backup_interval_min', () => {
 });
 
 describe('priority: the sandbox with NO copy goes first', () => {
+  /** Occupy one archiveGate slot on `hostId` with an unfinished backup command.
+   *  Deliberately not attached to a sandbox row — these exist to consume the
+   *  HOST's slots, and a real sandbox would join the ORDER BY and make the
+   *  priority assertions below depend on a tie-break instead of the rule. */
+  const inflight = (hostId: string, ageS = 60) =>
+    makeHostCommand(pg!, { hostId }, {
+      op: 'sandbox.backup', status: 'in_progress',
+      createdAt: new Date(Date.now() - ageS * 1000), finishedAt: null,
+    });
+
   dbTest('THE INVERSION: never-backed-up beats a stale-but-backed-up peer', async () => {
-    // Same host ⇒ only one can be claimed this cycle. The old ordering picked
-    // `staleButSafe` (older COALESCE value) and left the sandbox that would
-    // actually be destroyed by a host loss waiting.
+    // The old ordering picked staleButSafe (older COALESCE value) and left the
+    // sandbox that would actually be destroyed by a host loss waiting.
+    //
+    // ONE FREE SLOT, STATED RATHER THAN ASSUMED. This used to rely on the claim
+    // taking exactly one row per host per cycle; it now fills archiveGate, so
+    // with two free slots both peers are claimed and the ordering is no longer
+    // observable. Occupying all but one slot restores the choice the assertion
+    // is about, and says out loud which property it depends on.
     const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST - 1; i++) await inflight(h);
     const staleButSafe = await sbx(h, { createdMinAgo: 600, lastBackupMin: 300, intervalMin: 60 });
     const noCopyAtAll  = await sbx(h, { createdMinAgo: 10,  lastBackupMin: null, intervalMin: 60 });
     const got = await claim();
@@ -182,7 +198,9 @@ describe('priority: the sandbox with NO copy goes first', () => {
   });
 
   dbTest('among never-backed-up peers, the oldest goes first', async () => {
+    // Same single-free-slot setup as above, and for the same reason.
     const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST - 1; i++) await inflight(h);
     const newer = await sbx(h, { createdMinAgo: 5,  lastBackupMin: null });
     const older = await sbx(h, { createdMinAgo: 30, lastBackupMin: null });
     const got = await claim();
@@ -190,20 +208,21 @@ describe('priority: the sandbox with NO copy goes first', () => {
     expect(got).not.toContain(newer);
   });
 
-  dbTest('one per host — but every host progresses in the same cycle', async () => {
-    // The cap is per host, not global: 3 hosts ⇒ 3 backups start, so a big fleet
-    // isn't serialised behind one machine.
+  dbTest('the cap is per host — every host fills in the same cycle', async () => {
+    // The cap is per host, not global, so a big fleet is not serialised behind
+    // one machine. What changed is how much each host gets: archiveGate's free
+    // slots, not one. 3 hosts x 2 due = 6 claimed, evenly.
     const hs = [await host(), await host(), await host()];
     const made: string[] = [];
     for (const h of hs) { made.push(await sbx(h, { createdMinAgo: 20, lastBackupMin: null }));
-                          await sbx(h, { createdMinAgo: 15, lastBackupMin: null }); }
+                          made.push(await sbx(h, { createdMinAgo: 15, lastBackupMin: null })); }
     // Scoped to the hosts this test owns: other suites' fixtures are legitimately
     // claimed in the same cycle, and counting them would assert about the machine
     // rather than about the cap.
     const mine = (await claimRows()).filter((r) => hs.includes(r.host_id));
     for (const id of made) expect(mine.map((r) => r.id)).toContain(id);
-    expect(mine.length).toBe(3);                            // 6 due, 3 claimed
-    expect(new Set(mine.map((r) => r.host_id)).size).toBe(3); // one each, not 3 from one host
+    expect(mine.length).toBe(3 * BACKUP_INFLIGHT_PER_HOST);
+    for (const h of hs) expect(mine.filter((r) => r.host_id === h).length).toBe(BACKUP_INFLIGHT_PER_HOST);
   });
 });
 
@@ -360,6 +379,158 @@ describe('every pre-existing exclusion survives the change', () => {
 // Structural. Nothing FAILS when the predicate reverts — sandboxes just quietly
 // stop having a copy for their first hour, and nobody finds out until a host
 // dies. So the broken shape has to fail here.
+describe('the claim FILLS archiveGate, it does not top up by one', () => {
+  // THE DEFECT. The claim selected DISTINCT ON (host_id) — exactly one new
+  // backup per host per reconciler cycle — while BACKUP_INFLIGHT_PER_HOST said
+  // the host can run 2. Two bounds, and the weaker one bound.
+  //
+  // Measured on prod 2026-09-23, gap between consecutive backup claims:
+  //
+  //   host            claims/h   avg gap   running sandboxes
+  //   SW2ZMSRPPY…         30      117.0 s         49
+  //   12592VNS…           29      119.5 s         36
+  //   TEGMFJ2D…           25      136.5 s         23
+  //
+  // The gap is the same on every host regardless of its load — a host with 49
+  // sandboxes and one with 23 were fed at one claim per cycle each. That is the
+  // cycle showing through, not the hosts saturating (min gap was 9-19 s). Fleet
+  // supply capped near 150/h against 221/h of demand, and the tail of the queue
+  // aged past the 6 h backup_stale line.
+
+  const live = (hostId: string, sandboxId: string) =>
+    makeHostCommand(pg!, { hostId, sandboxId }, { op: 'sandbox.backup', status: 'in_progress', finishedAt: null });
+
+  /** Occupy one archiveGate slot, unattached to any sandbox so it cannot
+   *  enter the ordering the tests below are asserting about. */
+  const inflight = (hostId: string) =>
+    makeHostCommand(pg!, { hostId }, { op: 'sandbox.backup', status: 'in_progress', finishedAt: null });
+
+  dbTest('an idle host is filled to the cap in ONE cycle, not over it', async () => {
+    const h = await host();
+    for (let i = 0; i < 5; i++) await sbx(h, { createdMinAgo: 600, lastBackupMin: 300 + i });
+    const rows = (await claimRows()).filter((r) => r.host_id === h);
+    expect(rows.length).toBe(BACKUP_INFLIGHT_PER_HOST);
+  });
+
+  dbTest('a host already working gets only its FREE slots', async () => {
+    const h = await host();
+    const busy = await sbx(h, { createdMinAgo: 600, lastBackupMin: 999 });
+    await live(h, busy);                       // one archiveGate slot taken
+    for (let i = 0; i < 4; i++) await sbx(h, { createdMinAgo: 600, lastBackupMin: 300 + i });
+    const rows = (await claimRows()).filter((r) => r.host_id === h);
+    expect(rows.length).toBe(BACKUP_INFLIGHT_PER_HOST - 1);
+    expect(rows.map((r) => r.id)).not.toContain(busy);
+  });
+
+  dbTest('a host at the cap is still claimed for NOTHING', async () => {
+    // The pileup guard this replaces must survive the change: the whole point
+    // of BACKUP_INFLIGHT_PER_HOST is that beyond it the CP is only growing a
+    // queue it then reads back as load (prod 2026-08-13, 9 pending on one host).
+    const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST; i++) {
+      const b = await sbx(h, { createdMinAgo: 600, lastBackupMin: 900 + i });
+      await live(h, b);
+    }
+    for (let i = 0; i < 3; i++) await sbx(h, { createdMinAgo: 600, lastBackupMin: 300 + i });
+    expect((await claimRows()).filter((r) => r.host_id === h).length).toBe(0);
+  });
+
+  dbTest('it still claims OLDEST COPY FIRST within the host', async () => {
+    // DISTINCT ON carried that order for free. The rank has to keep it, or
+    // filling the host just starves a different sandbox faster.
+    const h = await host();
+    const oldest = await sbx(h, { createdMinAgo: 900, lastBackupMin: 800 });
+    const middle = await sbx(h, { createdMinAgo: 900, lastBackupMin: 700 });
+    for (let i = 0; i < 3; i++) await sbx(h, { createdMinAgo: 900, lastBackupMin: 100 + i });
+    const ids = (await claimRows()).filter((r) => r.host_id === h).map((r) => r.id);
+    expect(ids.sort()).toEqual([oldest, middle].sort());
+  });
+
+  dbTest('a NEVER-backed-up sandbox still outranks every aged copy', async () => {
+    // FIRST_BACKUP_AFTER_MIN exists because the newest sandboxes are the ones
+    // most likely to be lost with their host (node-2). Filling must not let a
+    // pile of merely-stale boxes push the unprotected one out of the cycle.
+    const h = await host();
+    // Stale but BELOW the critical line: above it they outrank the virgin on
+    // purpose, which is the starvation fix and has its own tests.
+    for (let i = 0; i < 5; i++) await sbx(h, { createdMinAgo: 900, lastBackupMin: 120 + i });
+    const virgin = await sbx(h, { createdMinAgo: FIRST_BACKUP_AFTER_MIN + 1, lastBackupMin: null });
+    const ids = (await claimRows()).filter((r) => r.host_id === h).map((r) => r.id);
+    expect(ids).toContain(virgin);
+  });
+
+  dbTest('hosts are filled independently of one another', async () => {
+    const a = await host(), b = await host();
+    for (let i = 0; i < 4; i++) await sbx(a, { createdMinAgo: 600, lastBackupMin: 300 + i });
+    for (let i = 0; i < 4; i++) await sbx(b, { createdMinAgo: 600, lastBackupMin: 300 + i });
+    const rows = await claimRows();
+    expect(rows.filter((r) => r.host_id === a).length).toBe(BACKUP_INFLIGHT_PER_HOST);
+    expect(rows.filter((r) => r.host_id === b).length).toBe(BACKUP_INFLIGHT_PER_HOST);
+  });
+
+  // STARVATION: novelty must not win forever.
+  //
+  // "Never backed up first" is the node-2 durability floor and it is right. It
+  // was also UNCONDITIONAL, and on a host taking new work faster than it can
+  // back up, that starves every box that already has a copy.
+  //
+  // PROD 2026-09-23, host_SW2ZMSRPPY: 63 new sandboxes/h against 31 claims/h,
+  // and 42% of claims (26 of 62 over 2 h) were a new box's FIRST backup.
+  // Arrivals exceeded the whole claim rate, so the never-backed-up queue never
+  // drained and seven boxes with copies crossed the 6 h backup_stale line,
+  // oldest 8.5 h, while the host appeared to rotate every 2 h.
+  dbTest('a CRITICALLY stale copy outranks a brand-new sandbox', async () => {
+    const h = await host();
+    // Fill every free slot but one so the ordering is what decides.
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST - 1; i++) await inflight(h);
+    const critical = await sbx(h, { createdMinAgo: 900, lastBackupMin: 60 * BACKUP_CRITICAL_INTERVAL_MULTIPLE + 30 });
+    const brandNew = await sbx(h, { createdMinAgo: FIRST_BACKUP_AFTER_MIN + 1, lastBackupMin: null });
+    const got = (await claimRows()).filter((r) => r.host_id === h).map((r) => r.id);
+    expect(got).toContain(critical);
+    expect(got).not.toContain(brandNew);
+  });
+
+  dbTest('below the critical line the node-2 floor still holds', async () => {
+    // A merely-stale copy must NOT outrank a new box, or the fix would undo the
+    // incident it was built for: the newest sandboxes are the ones a host loss
+    // destroys, because they have no copy at all.
+    const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST - 1; i++) await inflight(h);
+    const merelyStale = await sbx(h, { createdMinAgo: 900, lastBackupMin: 120 });
+    const brandNew = await sbx(h, { createdMinAgo: FIRST_BACKUP_AFTER_MIN + 1, lastBackupMin: null });
+    const got = (await claimRows()).filter((r) => r.host_id === h).map((r) => r.id);
+    expect(got).toContain(brandNew);
+    expect(got).not.toContain(merelyStale);
+  });
+
+  dbTest('among critical boxes the oldest copy still goes first', async () => {
+    const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST - 1; i++) await inflight(h);
+    const older = await sbx(h, { createdMinAgo: 900, lastBackupMin: 900 });
+    await sbx(h, { createdMinAgo: 900, lastBackupMin: 60 * BACKUP_CRITICAL_INTERVAL_MULTIPLE + 10 });
+    const got = (await claimRows()).filter((r) => r.host_id === h).map((r) => r.id);
+    expect(got).toEqual([older]);
+  });
+
+  dbTest('THE STARVATION SHAPE: arrivals outrunning the claim rate cannot bury a critical box', async () => {
+    // The prod ratio, scaled down: more brand-new boxes than there are slots,
+    // plus one box that has gone critical. Before the fix the new ones took
+    // every slot, every cycle, for ever.
+    const h = await host();
+    const critical = await sbx(h, { createdMinAgo: 900, lastBackupMin: 60 * BACKUP_CRITICAL_INTERVAL_MULTIPLE + 45 });
+    for (let i = 0; i < 10; i++) await sbx(h, { createdMinAgo: FIRST_BACKUP_AFTER_MIN + 1, lastBackupMin: null });
+    expect((await claimRows()).filter((r) => r.host_id === h).map((r) => r.id)).toContain(critical);
+  });
+
+  dbTest('the source no longer carries the one-per-cycle bound', () => {
+    const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+    const fn = src.slice(src.indexOf('export async function claimDueBackups'));
+    const body = fn.slice(0, fn.indexOf('\n}\n') + 3);
+    expect(body).not.toContain('DISTINCT ON (host_id)');
+    expect(body).toContain('BACKUP_INFLIGHT_PER_HOST} - busy');
+  });
+});
+
 dbTest('the due-predicate does not regress to the bare COALESCE form', () => {
   const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const claimFn = src.slice(src.indexOf('export async function claimDueBackups'));
@@ -369,9 +540,19 @@ dbTest('the due-predicate does not regress to the bare COALESCE form', () => {
   expect(body).not.toMatch(/COALESCE\(last_backup_at,\s*created_at\)\s*<\s*NOW\(\)/);
   // The first-backup floor and the no-copy-first ordering must both be present.
   expect(body).toContain('FIRST_BACKUP_AFTER_MIN');
-  expect(body).toMatch(/ORDER BY host_id,\s*\(last_backup_at IS NOT NULL\)/);
-  // And the cap that keeps this from becoming an archive storm.
-  expect(body).toContain('DISTINCT ON (host_id)');
+  expect(body).toMatch(/PARTITION BY s\.host_id/);
+  // Three tiers, in this order: critical staleness, then the node-2
+  // never-backed-up floor, then oldest copy. Collapsing them back to two is the
+  // starvation that let seven boxes pass the 6 h line on 2026-09-23.
+  expect(body).toContain('BACKUP_CRITICAL_INTERVAL_MULTIPLE');
+  expect(body).toMatch(/ORDER BY \(s\.last_backup_at IS NULL[\s\S]*\(s\.last_backup_at IS NOT NULL\)/);
+  // And the cap that keeps this from becoming an archive storm. It is now the
+  // ONLY per-host bound: DISTINCT ON used to sit in front of it at one claim
+  // per cycle, which is a tighter number than archiveGate's capacity and was
+  // the one that actually bound (prod 2026-09-23: 117-137 s between claims on
+  // every host irrespective of load).
+  expect(body).toContain('BACKUP_INFLIGHT_PER_HOST} - busy');
+  expect(body).not.toContain('DISTINCT ON (host_id)');
 });
 
 dbTest('the claim rechecks a tombstone after its candidate scan', () => {

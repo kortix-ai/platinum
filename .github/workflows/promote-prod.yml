@@ -108,7 +108,36 @@ jobs:
             exit 1
           }
 
-          gh run watch "$run_id" --exit-status
+          # Wait on the run's OWN status and conclusion, not on `gh run watch`.
+          # `gh run watch` also requests ANNOTATIONS, which needs `checks:read` —
+          # a permission a fine-grained token cannot be granted — and it exits
+          # non-zero when that request 403s even though every job in the run
+          # passed. That is exactly how the 2026-09-23T12:50Z staging promotion
+          # went red: the log shows every job ticked green, then
+          # `requesting annotations returned 403 Forbidden`, then exit 1, over a
+          # deployment that had already succeeded. It is intermittent, so the
+          # same landmine sits under this lane whether or not it has fired here.
+          #
+          # This keeps the blocking semantics exactly: a deploy that fails, is
+          # cancelled, or times out still fails this step and leaves the branch
+          # promoted-but-unverified, which is the state the operator must see.
+          status=""
+          last=""
+          for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
+            status="$(gh run view "$run_id" --json status --jq .status)"
+            [ "$status" != "$last" ] && { echo "deploy production run $run_id: $status"; last="$status"; }
+            [ "$status" = completed ] && break
+            sleep 15
+          done
+          [ "$status" = completed ] || {
+            echo "::error::production deploy run $run_id did not complete within 60 minutes (status=$status)"
+            exit 1
+          }
+          conclusion="$(gh run view "$run_id" --json conclusion --jq .conclusion)"
+          [ "$conclusion" = success ] || {
+            echo "::error::production deploy run $run_id concluded '$conclusion' — production is promoted but NOT verified"
+            exit 1
+          }
           deploy_url="$(gh run view "$run_id" --json url --jq .url)"
           {
             echo "### Promoted and verified production"

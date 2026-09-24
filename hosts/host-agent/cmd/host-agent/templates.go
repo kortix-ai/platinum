@@ -535,6 +535,9 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
+		if d := buildFailureDetail(logs); d != "" {
+			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
+		}
 		return logs, fmt.Errorf("podman build: %w", berr)
 	}
 
@@ -657,6 +660,9 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if berr != nil {
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
+		}
+		if d := buildFailureDetail(logs); d != "" {
+			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
 		}
 		return logs, fmt.Errorf("podman build: %w", berr)
 	}
@@ -825,6 +831,9 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if berr != nil {
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
+		}
+		if d := buildFailureDetail(logs); d != "" {
+			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
 		}
 		return logs, fmt.Errorf("podman build: %w", berr)
 	}

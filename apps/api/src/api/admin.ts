@@ -7,6 +7,8 @@ import { juicefsNamespace, juicefsEnvironmentEnabled } from '../juicefsEnvironme
 // SQL + Tailwind <table> markup.
 
 import { Hono } from 'hono';
+import { writeHeapSnapshot, heapSnapshotDir } from '../memoryWatch';
+import { hostname } from 'node:os';
 import { db } from '../db/client';
 import { hostCommands, hosts, sandboxes, juicefsFilesystemBootstraps } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
@@ -362,11 +364,59 @@ export function redactedJuicefsEvidence(
 // (which zod never sees, since headers aren't part of the parsed body).
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
 
+// One heap walk at a time per colour: two concurrent walks double an
+// event-loop pause that is already the expensive part of this endpoint.
+let heapSnapshotInFlight = false;
+
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
+
+  // POST /internal/admin/heap-snapshot — take one NOW, on this colour.
+  //
+  // WHY THIS EXISTS. memoryWatch takes a snapshot on its own thresholds, and on
+  // 2026-09-23 those thresholds were wrong for the leak prod actually had: the
+  // gate reads external bytes, external sat at roughly half of RSS, and the
+  // process handed itself over ~62 times a day without ever writing one. The
+  // only way to get a snapshot off a live control plane was to change a
+  // constant and ship it through three lanes. That is too long a loop for a
+  // question an operator can ask in one request, so this endpoint is the loop.
+  //
+  // COST, stated because the caller is paying it: generateHeapSnapshot walks
+  // the whole heap and BLOCKS the event loop while it does. On a 3.5 GB process
+  // that is seconds, not milliseconds — every in-flight request on this colour
+  // waits. One at a time (the flag below), and never on a schedule: that is
+  // what the memoryWatch trigger is for.
+  //
+  // It lands in HEAP_SNAPSHOT_DIR under the same retention as the automatic
+  // ones, so this cannot fill the disk: writeHeapSnapshot prunes to
+  // HEAP_SNAPSHOT_KEEP. Analyse with `bun scripts/heap-holders.ts <path>`.
+  .post('/heap-snapshot', async (c) => {
+    if (heapSnapshotInFlight) {
+      return c.json({ error: 'a heap snapshot is already being written on this colour', code: 'conflict' }, 409);
+    }
+    heapSnapshotInFlight = true;
+    const t0 = performance.now();
+    try {
+      const dir = heapSnapshotDir();
+      const path = await writeHeapSnapshot(dir);
+      const ms = Math.round(performance.now() - t0);
+      // Audited on BOTH outcomes, and deliberately not only the success: this
+      // call blocks the event loop of a serving control plane for seconds, so
+      // "who paused prod at 16:46, and did they get anything for it" has to be
+      // answerable afterwards. A failed walk costs the same pause as a good one.
+      await audit(c, 'cp.heap_snapshot', {
+        resourceType: 'process', resourceId: hostname(),
+        metadata: { dir, ms, written: path !== null },
+      });
+      if (!path) return c.json({ error: 'the runtime did not produce a heap snapshot', dir, ms }, 503);
+      return c.json({ path, ms, analyse: `bun scripts/heap-holders.ts ${path}` });
+    } finally {
+      heapSnapshotInFlight = false;
+    }
+  })
 
   // Lane-specific JuiceFS operator projection. This endpoint intentionally
   // has no metadata URL, database role/credentials, object storage coordinate,
