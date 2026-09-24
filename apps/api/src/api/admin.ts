@@ -2110,21 +2110,53 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ legacy: await legacyVolumeInventory() });
   })
 
-  // POST /internal/admin/vol/legacy/:id/retire: mark one legacy row retired
-  // (after import-legacy-juicefs-volume.sh copied it into a v1 volume). It
-  // stays listed read-only as retired and bills nothing. Idempotent.
+  // POST /internal/admin/vol/legacy/:id/import {name, adopt?}: the v1 volume
+  // a legacy volume's data is copied into (import-legacy-juicefs-volume.sh
+  // calls it before copying). Created with the billing hand-off: the legacy
+  // row's billing ends at the instant the v1 volume's starts, and the audit
+  // event links the two. `adopt` takes over an existing v1 volume of that name.
+  .post('/vol/legacy/:id/import', async (c) => {
+    const { importLegacyVolume, serializeVolume } = await import('../vol/service');
+    const { VolConflict } = await import('../vol/commits');
+    const body = await c.req.json().catch(() => ({})) as { name?: unknown; adopt?: unknown };
+    if (typeof body.name !== 'string' || !body.name) return c.json({ error: 'name is required', code: 'bad_request' }, 400);
+    const auth = c.get('auth');
+    let r;
+    try {
+      r = await importLegacyVolume(c.req.param('id'), body.name, { adopt: body.adopt === true, author: { kind: 'system', id: null } });
+    } catch (e) {
+      if (e instanceof VolConflict) return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
+      throw e;
+    }
+    await auditRaw({
+      orgId: r.legacy.orgId, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.legacy.import', resourceType: 'volume', resourceId: r.volume.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { legacy_volume_id: r.legacy.id, legacy_driver: r.legacy.driver, v1_volume_id: r.volume.id, created: r.created,
+        billing_handoff_at: r.at.toISOString(), actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ volume: serializeVolume(r.volume), legacy_volume_id: r.legacy.id, created: r.created, billing_handoff_at: r.at.toISOString() }, r.created ? 201 : 200);
+  })
+
+  // POST /internal/admin/vol/legacy/:id/retire {v1_volume_id?}: mark one
+  // legacy row retired (after import-legacy-juicefs-volume.sh copied it into
+  // a v1 volume). It stays listed read-only as retired and bills nothing; any
+  // billing interval it still had ends at that instant. Idempotent.
   .post('/vol/legacy/:id/retire', async (c) => {
     const { retireLegacyVolume } = await import('../vol/service');
-    const row = await retireLegacyVolume(c.req.param('id'));
-    if (!row) return c.json({ error: 'no live legacy volume with that id', code: 'volume_not_found' }, 404);
+    const body = await c.req.json().catch(() => ({})) as { v1_volume_id?: unknown };
+    const r = await retireLegacyVolume(c.req.param('id'));
+    if (!r) return c.json({ error: 'no live legacy volume with that id', code: 'volume_not_found' }, 404);
+    const { row, at } = r;
     const auth = c.get('auth');
     await auditRaw({
       orgId: row.orgId, apiKeyId: auth?.apiKeyId ?? null,
       action: 'volume.legacy.retire', resourceType: 'volume', resourceId: row.id,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { driver: row.driver, type: row.type, name: row.name, actor_role: auth?.role ?? 'unknown' },
+      metadata: { driver: row.driver, type: row.type, name: row.name, billing_ended_at: at.toISOString(),
+        v1_volume_id: typeof body.v1_volume_id === 'string' ? body.v1_volume_id.slice(0, 64) : null, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ id: row.id, state: row.state });
+    return c.json({ id: row.id, state: row.state, billing_ended_at: at.toISOString() });
   })
 
   // POST /internal/admin/vol/templates/:id/guest-caps/reset: forget what was

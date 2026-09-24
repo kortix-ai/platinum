@@ -16,6 +16,7 @@ import { COMMIT_ID_RE, VOLUME_ID_RE, newCommitId, newVolumeId, tempVolumeName, v
 import { tagsJson, type CommitRef } from './format';
 import { volS3, commitDir, platformEmptyDir, tagsKey, copyObject, putObject, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
+import { ensureMetaFlushed } from './meta';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { headKey, notifyVol } from './events';
 
@@ -191,7 +192,11 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  * — no block is written. 503 until that empty image exists on the chosen
  * object store (the first create on a fresh deployment kicks off its build).
  */
-export async function createVolume(orgId: string, opts: { name?: string | null; temporary?: boolean; author: Author }): Promise<VolumeRecord> {
+export async function createVolume(orgId: string, opts: {
+  name?: string | null; temporary?: boolean; author: Author;
+  /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
+  legacyHandoff?: LegacyHandoff;
+}): Promise<VolumeRecord> {
   const temporary = opts.temporary === true;
   const name = temporary ? tempVolumeName() : opts.name;
   if (!temporary && !validVolumeName(name)) {
@@ -214,6 +219,9 @@ export async function createVolume(orgId: string, opts: { name?: string | null; 
   try {
     row = await db.transaction(async (tx: Tx) => {
       await assertCountQuota(tx, orgId);
+      // Before the insert: the new row's billing interval starts at the
+      // instant pinned here, the one the legacy row's ends at.
+      if (opts.legacyHandoff) opts.legacyHandoff.done = { at: await handoffLegacyBilling(tx, opts.legacyHandoff.legacyId, orgId, opts.legacyHandoff.at ?? null) };
       const now = new Date();
       const [v] = await tx.insert(volumes).values({
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
@@ -242,6 +250,9 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   const s3 = requireS3();
   const id = newVolumeId();
   const commitId = newCommitId();
+  // A just-made commit's image.json and index.bin may still be held in
+  // Postgres (inline metadata): put them in S3 before copying them.
+  await ensureMetaFlushed(at);
   await copyCommitFiles(s3, commitDir(s3.cfg, src.orgId, src.id, at.id), commitDir(s3.cfg, src.orgId, id, commitId));
   let head: CommitRecord | null = null;
   let row: VolumeRecord;
@@ -275,6 +286,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
 export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author: Author): Promise<CommitRecord> {
   const s3 = requireS3();
   const commitId = newCommitId();
+  await ensureMetaFlushed(to);
   await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId));
   const row = await db.transaction(async (tx: Tx) => {
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
@@ -528,12 +540,87 @@ export function serializeLegacyVolume(v: VolumeRecord) {
   };
 }
 
-/** Mark a legacy row retired (admin, after its data was imported or given up on). Idempotent. */
-export async function retireLegacyVolume(id: string): Promise<VolumeRecord | null> {
-  const [row] = await db.update(volumes).set({ state: 'retired', updatedAt: new Date() }).where(and(
-    eq(volumes.id, id), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`,
-  )).returning();
-  return row ?? null;
+/**
+ * Mark a legacy row retired (admin, after its data was imported or given up
+ * on). Idempotent. Any billing interval it still has ends at `at` (the clock
+ * hook; default now), the same instant the audit event records.
+ */
+export async function retireLegacyVolume(id: string, opts: { at?: Date | null } = {}): Promise<{ row: VolumeRecord; at: Date } | null> {
+  return db.transaction(async (tx: Tx) => {
+    const [live] = await tx.select({ id: volumes.id }).from(volumes).where(and(
+      eq(volumes.id, id), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`)).limit(1).for('update');
+    if (!live) return null;
+    const at = await pinBillingInstant(tx, opts.at ?? null);
+    const [row] = await tx.update(volumes).set({ state: 'retired', updatedAt: at }).where(eq(volumes.id, id)).returning();
+    return { row, at };
+  });
+}
+
+// ── legacy billing hand-off ───────────────────────────────────────────────
+//
+// When a legacy volume's data moves into a v1 volume, the bill moves with it
+// at ONE instant: the legacy row's open interval (if it has one) ends at T and
+// the v1 volume's starts at T. Both happen in one transaction that pins T for
+// the billing trigger (platinum.billing_at, migration 0114), so there is no
+// gap and no overlap to the millisecond. The link (legacy id, v1 id, T) is
+// recorded in the audit metadata by the admin route.
+
+export type LegacyHandoff = { legacyId: string; at?: Date | null; done?: { at: Date } };
+
+/**
+ * Pin the instant every billing interval this transaction ends or starts
+ * records. `at` is the clock hook (tests, a deliberate past instant); by
+ * default it is the database's now, to the millisecond, as the trigger uses.
+ */
+export async function pinBillingInstant(tx: Tx, at: Date | null): Promise<Date> {
+  const [r] = await tx.execute(sql`
+    WITH t AS (SELECT date_trunc('milliseconds', COALESCE(${at ? at.toISOString() : null}::timestamptz, clock_timestamp())) AS at)
+    SELECT set_config('platinum.billing_at', to_char(t.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), true) AS at FROM t`) as any[];
+  return new Date(r.at);
+}
+
+/** End a live legacy row's billing at the pinned instant (the caller's transaction starts the v1 side). */
+async function handoffLegacyBilling(tx: Tx, legacyId: string, orgId: string, at: Date | null): Promise<Date> {
+  const [legacy] = await tx.select().from(volumes).where(and(
+    eq(volumes.id, legacyId), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`)).limit(1).for('update');
+  if (!legacy) throw new VolConflict(404, 'volume_not_found', 'no live legacy volume with that id');
+  if (legacy.orgId !== orgId) throw new VolConflict(409, 'conflict', 'the legacy volume belongs to another organization');
+  const t = await pinBillingInstant(tx, at);
+  // Any update runs the trigger; for a legacy row it ends the open interval.
+  await tx.update(volumes).set({ updatedAt: t }).where(eq(volumes.id, legacyId));
+  return t;
+}
+
+/**
+ * Import target for a legacy volume (admin; infra/scripts/import-legacy-juicefs-volume.sh).
+ * A new v1 volume named `name` in the legacy volume's org, created with the
+ * billing hand-off. `adopt` takes over an existing v1 volume of that name
+ * instead (a rerun, or a volume made by hand): it has billed since it was
+ * created, so the legacy interval ends then (or where it was already
+ * settled through, which cannot be unbilled), never later.
+ */
+export async function importLegacyVolume(legacyId: string, name: string, opts: { adopt?: boolean; at?: Date | null; author: Author }): Promise<{ volume: VolumeRecord; legacy: VolumeRecord; at: Date; created: boolean }> {
+  const [legacy] = await db.select().from(volumes).where(and(
+    eq(volumes.id, legacyId), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`)).limit(1);
+  if (!legacy) throw new VolConflict(404, 'volume_not_found', 'no live legacy volume with that id');
+  const existing = await resolveVolume(legacy.orgId, name);
+  if (existing) {
+    if (!opts.adopt) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name, volume_id: existing.id });
+    const at = await db.transaction(async (tx: Tx) => {
+      let t = opts.at ?? null;
+      if (!t) {
+        const [r] = await tx.execute(sql`
+          SELECT GREATEST(${existing.createdAt.toISOString()}::timestamptz, i.started_at, i.settled_through) AS at
+            FROM volume_billing_intervals i WHERE i.source_kind = 'volumes' AND i.resource_id = ${legacyId} AND i.ended_at IS NULL`) as any[];
+        if (r?.at && new Date(r.at).getTime() < Date.now()) t = new Date(r.at);
+      }
+      return handoffLegacyBilling(tx, legacyId, legacy.orgId, t);
+    });
+    return { volume: existing, legacy, at, created: false };
+  }
+  const handoff: LegacyHandoff = { legacyId, at: opts.at ?? null };
+  const volume = await createVolume(legacy.orgId, { name, author: opts.author, legacyHandoff: handoff });
+  return { volume, legacy, at: handoff.done!.at, created: true };
 }
 
 /** Fleet inventory of legacy rows, for the operator gating the prod roll. */

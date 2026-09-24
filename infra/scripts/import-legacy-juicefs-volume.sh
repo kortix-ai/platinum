@@ -28,12 +28,18 @@
 #   PT_JUICEFS_S3_BUCKET       optional bucket endpoint override (juicefs --bucket)
 #   PT_JUICEFS_S3_ACCESS_KEY / PT_JUICEFS_S3_SECRET_KEY   optional object-store keys
 #   pt must be logged in (or PT_API_KEY set) as a key of the volume's org.
+#   PT_API_URL, PT_ADMIN_TOKEN   (--execute only) the control plane and its admin
+#                                token: the v1 volume is created through
+#                                POST /internal/admin/vol/legacy/<VOL_ID>/import,
+#                                which moves the legacy volume's billing onto it
+#                                at one instant (no gap, no double charge) and
+#                                records the link in the audit log.
 #
 # Usage:
 #   import-legacy-juicefs-volume.sh --org ORG --volume VOL_ID --to V1_NAME [--execute] [--allow-existing]
 #
 # After a verified import, retire the legacy row so it stops being listed:
-#   POST /internal/admin/vol/legacy/<VOL_ID>/retire   (admin token)
+#   POST /internal/admin/vol/legacy/<VOL_ID>/retire {"v1_volume_id": ...}   (admin token)
 set -euo pipefail
 
 JUICEFS_VERSION=1.4.1
@@ -41,6 +47,7 @@ JUICEFS_VERSION=1.4.1
 JUICEFS_SHA256_AMD64=01ee09a21a9351a465e09906f113845e1c6a19bea70f530e5e2b2125b2dd3b82
 JUICEFS_SHA256_ARM64=1015ade83a7a93180a29f6c93ee5780a3eda52522331934ef2ef0cc0921995fd
 PT="${PT:-pt}"
+CURL="${CURL:-curl}"
 JUICEFS="${JUICEFS:-}"
 PARALLEL="${PT_IMPORT_PARALLEL:-8}"
 
@@ -55,7 +62,7 @@ while [ "$#" -gt 0 ]; do
     --to) to="${2:-}"; shift 2 ;;
     --execute) execute=1; shift ;;
     --allow-existing) allow_existing=1; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
 done
@@ -64,7 +71,7 @@ done
 [[ "$org" =~ ^[A-Za-z0-9_-]{1,128}$ ]] || die "bad --org"
 [[ "$vol" =~ ^[A-Za-z0-9_-]{1,128}$ ]] || die "bad --volume"
 [[ "$to" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] && [[ "$to" != vol_* ]] && [[ "$to" != tmp-* ]] || die "bad --to (a v1 volume name)"
-: "${PT_JUICEFS_META_URL:?PT_JUICEFS_META_URL (the legacy metadata URL) is required}"
+[ -n "${PT_JUICEFS_META_URL:-}" ] || die "PT_JUICEFS_META_URL (the legacy metadata URL) is required"
 command -v "$PT" >/dev/null 2>&1 || die "the pt CLI is not on PATH"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
@@ -172,10 +179,27 @@ if [ "$execute" != 1 ]; then
   exit 0
 fi
 
-# ── copy ──────────────────────────────────────────────────────────────────
+# ── the v1 volume, and the billing hand-off ─────────────────────────────────
+[ -n "${PT_API_URL:-}" ] || die "PT_API_URL (the control plane) is required with --execute"
+[ -n "${PT_ADMIN_TOKEN:-}" ] || die "PT_ADMIN_TOKEN is required with --execute (the import target is created by an admin route)"
+adopt=false
 if "$PT" vol info "$to" >/dev/null 2>&1; then
   [ "$allow_existing" = 1 ] || die "v1 volume $to already exists; pass --allow-existing to copy into it"
+  adopt=true
 fi
+# The token goes in a header file in this run's private dir, never on a
+# command line another user could read.
+printf 'Authorization: Bearer %s\n' "$PT_ADMIN_TOKEN" >"$work/auth-header"
+"$CURL" --fail-with-body --silent --show-error --retry 3 -X POST \
+  -H @"$work/auth-header" -H 'content-type: application/json' \
+  --data "{\"name\":\"$to\",\"adopt\":$adopt}" \
+  "${PT_API_URL%/}/internal/admin/vol/legacy/$vol/import" >"$work/import.json" \
+  || { cat "$work/import.json" >&2 2>/dev/null || true; die "could not create the import target $to (see above)"; }
+v1_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["volume"]["id"])' "$work/import.json") \
+  || die "unexpected answer from the import route: $(cat "$work/import.json")"
+say "import target $to is $v1_id; legacy billing handed off at $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["billing_handoff_at"])' "$work/import.json")"
+
+# ── copy ──────────────────────────────────────────────────────────────────
 # Each top-level entry lands at the volume root under its own name (a
 # destination ending in / keeps the basename). Only real directories and
 # regular files are handed to pt: `pt vol cp` follows the path it is given, so
@@ -222,4 +246,4 @@ if ! diff -u "$work/source.sha256" "$work/remote.sha256" >"$work/diff" 2>&1; the
   die "VERIFY FAILED: the sha256 manifests differ (see above); the legacy volume is untouched"
 fi
 say "verified: $files files, $bytes bytes, every sha256 matches."
-say "retire the legacy row: POST /internal/admin/vol/legacy/$vol/retire"
+say "retire the legacy row: POST /internal/admin/vol/legacy/$vol/retire {\"v1_volume_id\":\"$v1_id\"}"
