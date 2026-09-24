@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"syscall"
 	"time"
 
@@ -87,12 +88,24 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	defer s.abort()
 	view := volimg.NewHeadView(s.baseIdx)
 	out := &MergeComplete{CommandID: r.CommandID, VolumeID: r.VolumeID, HeadCommitID: r.Head.CommitID, CommitID: r.NewCommitID}
-	for _, job := range r.Jobs {
+	subs := make([]string, len(r.Jobs))
+	for i, job := range r.Jobs {
 		sub, err := volimg.CleanPath(job.SubPath)
 		if err != nil {
 			return nil, badRequest("bad subPath")
 		}
-		res, err := g.mergeJob(ctx, s, view, job, sub)
+		subs[i] = sub
+	}
+	// Each job's inputs (B, M, the side image and Δ) depend on nothing but
+	// the job, so they load for the whole batch at once; only the apply,
+	// which reads the head as earlier jobs left it, runs in FIFO order.
+	ins := g.loadJobs(ctx, s, r.Jobs, subs)
+	s.steps.mark("load")
+	for i, job := range r.Jobs {
+		if ins[i].err != nil {
+			return nil, fmt.Errorf("volgw: merge job %s: %w", job.JobID, ins[i].err)
+		}
+		res, err := g.mergeJob(ctx, s, view, job, subs[i], ins[i])
 		if err != nil {
 			return nil, fmt.Errorf("volgw: merge job %s: %w", job.JobID, err)
 		}
@@ -115,25 +128,111 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	return out, nil
 }
 
-func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string) (*JobResult, error) {
+// jobInput is what one merge job needs before it touches the head.
+type jobInput struct {
+	b, m    *volimg.Index
+	sideMap *volimg.ImageMap
+	changes []volimg.Change
+	err     error
+}
+
+// loadJobs loads every job's inputs concurrently: its base and side indexes
+// and side image in parallel, then the index pages the diff reads.
+func (g *Gateway) loadJobs(ctx context.Context, s *session, jobs []MergeJob, subs []string) []jobInput {
+	ins := make([]jobInput, len(jobs))
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	for i := range jobs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			ins[i] = g.loadJob(ctx, s, jobs[i], subs[i])
+		}()
+	}
+	wg.Wait()
+	return ins
+}
+
+func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub string) jobInput {
 	st := g.cfg.Store
-	b, err := g.jobBaseIndex(ctx, s, job, sub)
-	if err != nil {
-		return nil, fmt.Errorf("base index: %w", err)
+	var in jobInput
+	var bErr, mErr, iErr error
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() { defer wg.Done(); in.b, bErr = g.jobBaseIndex(ctx, s, job, sub) }()
+	go func() { defer wg.Done(); in.m, mErr = volimg.LoadIndex(ctx, st, s.org, s.vol, job.Side) }()
+	go func() { defer wg.Done(); in.sideMap, iErr = volimg.LoadImage(ctx, st, s.org, s.vol, job.Side) }()
+	wg.Wait()
+	switch {
+	case bErr != nil:
+		in.err = fmt.Errorf("base index: %w", bErr)
+	case mErr != nil:
+		in.err = fmt.Errorf("side index: %w", mErr)
+	case iErr != nil:
+		in.err = fmt.Errorf("side image: %w", iErr)
 	}
-	m, err := volimg.LoadIndex(ctx, st, s.org, s.vol, job.Side)
-	if err != nil {
-		return nil, fmt.Errorf("side index: %w", err)
+	if in.err != nil {
+		return in
 	}
-	sideMap, err := volimg.LoadImage(ctx, st, s.org, s.vol, job.Side)
-	if err != nil {
-		return nil, fmt.Errorf("side image: %w", err)
+	if err := volimg.PrefetchDiff(ctx, in.b, in.m); err != nil {
+		in.err = err
+		return in
 	}
-	changes, err := volimg.Diff(ctx, b, m)
-	if err != nil {
-		return nil, err
+	if in.changes, in.err = volimg.Diff(ctx, in.b, in.m); in.err == nil {
+		g.prefetchSideBlocks(ctx, s.org, in)
 	}
-	plan, err := volimg.PlanJob(ctx, view, b, m, changes, sub)
+	return in
+}
+
+// maxPrefetchBlocks bounds the side blocks one job warms ahead of its apply.
+const maxPrefetchBlocks = 64
+
+// prefetchSideBlocks warms the side blocks the apply is going to read: the
+// partial blocks at the edges of each written file's extents (a whole
+// aligned block is shared by sha and never read). The apply otherwise reads
+// them one file at a time. A failure here is left for the apply to report.
+func (g *Gateway) prefetchSideBlocks(ctx context.Context, org string, in jobInput) {
+	seen := map[volimg.SHA]bool{}
+	var shas []volimg.SHA
+	add := func(off uint64) {
+		sha, _ := in.sideMap.BlockSHA(int64(off / volimg.BlockSize))
+		if !sha.IsZero() && !seen[sha] && len(shas) < maxPrefetchBlocks {
+			seen[sha] = true
+			shas = append(shas, sha)
+		}
+	}
+	for _, c := range in.changes {
+		if c.M == nil || c.M.Type != volimg.TypeFile {
+			continue
+		}
+		for _, x := range c.M.Extents {
+			if x.Len == 0 {
+				continue
+			}
+			if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
+				add(x.ImageOff)
+			}
+			if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
+				add(end - 1)
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	for _, sha := range shas {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = g.cfg.Store.Get(ctx, org, sha.String())
+		}()
+	}
+	wg.Wait()
+}
+
+func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (*JobResult, error) {
+	st := g.cfg.Store
+	b, m, sideMap := in.b, in.m, in.sideMap
+	plan, err := volimg.PlanJob(ctx, view, b, m, in.changes, sub)
 	if err != nil {
 		return nil, err
 	}

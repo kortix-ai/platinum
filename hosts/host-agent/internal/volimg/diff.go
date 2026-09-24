@@ -69,3 +69,33 @@ func Diff(ctx context.Context, b, m *Index) ([]Change, error) {
 		}
 	}
 }
+
+// PrefetchDiff loads, in parallel, the pages Diff(b, m) is going to read:
+// every path page of either index whose sha the other index does not hold.
+// Diff walks its pages one at a time, so on a cold cache it would otherwise
+// pay one object GET after another.
+func PrefetchDiff(ctx context.Context, b, m *Index) error {
+	inB := make(map[SHA]bool, len(b.Root.Pages))
+	for _, p := range b.Root.Pages {
+		inB[p.Sha] = true
+	}
+	inM := make(map[SHA]bool, len(m.Root.Pages))
+	for _, p := range m.Root.Pages {
+		inM[p.Sha] = true
+	}
+	g, gctx := newGroup(ctx, 16)
+	want := func(x *Index, other map[SHA]bool) {
+		for i, p := range x.Root.Pages {
+			if other[p.Sha] {
+				continue
+			}
+			g.Go(func() error {
+				_, err := x.loadPage(gctx, i)
+				return err
+			})
+		}
+	}
+	want(b, inM)
+	want(m, inB)
+	return g.Wait()
+}
