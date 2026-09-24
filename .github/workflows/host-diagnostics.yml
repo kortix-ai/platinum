@@ -12,6 +12,12 @@ on:
       hosts:
         description: Optional space-separated public IPs; blank uses the selected environment HOSTS variable
         required: false
+      since:
+        description: 'Optional start of the previous-boot window, e.g. "2026-09-24 15:25" (UTC)'
+        required: false
+      until:
+        description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC)'
+        required: false
 
 concurrency:
   group: host-diagnostics-${{ inputs.environment }}
@@ -59,11 +65,21 @@ jobs:
       - name: Inspect host capability state
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
+          SINCE_INPUT: ${{ inputs.since }}
+          UNTIL_INPUT: ${{ inputs.until }}
         run: |
+          # The window reaches a remote shell, so it must be a plain timestamp.
+          for w in "$SINCE_INPUT" "$UNTIL_INPUT"; do
+            [ -z "$w" ] || [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(\ [0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$ ]] || {
+              echo "::error::since/until must look like 2026-09-24 15:25"; exit 1; }
+          done
           for host in $HOSTS_INPUT; do
             echo "::group::host $host"
-            ssh -o ConnectTimeout=10 "$host" 'bash -s' <<'REMOTE'
+            ssh -o ConnectTimeout=10 "$host" "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' bash -s" <<'REMOTE'
           set -uo pipefail
+          window=()
+          [ -n "${PT_SINCE:-}" ] && window+=(--since "$PT_SINCE")
+          [ -n "${PT_UNTIL:-}" ] && window+=(--until "$PT_UNTIL")
 
           echo "host_agent_active=$(systemctl is-active platinum-host-agent 2>/dev/null || true)"
           echo "host_agent_main_pid=$(systemctl show platinum-host-agent -p MainPID --value 2>/dev/null || true)"
@@ -100,16 +116,21 @@ jobs:
           # and what the agent logged before it went silent.
           echo "boots:"
           sudo timeout 20 journalctl --list-boots --no-pager 2>/dev/null | tail -n 3 || true
+          # Audit records are dropped first: on 51.158.248.122 they were every
+          # line of the kernel log, and the filter matched a unit named
+          # *juicefs-health* on "fuse", so the tail was nine days of noise.
+          echo "hung_task_timeout_secs=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null)"
           echo "previous_boot_kernel:"
-          sudo timeout 30 journalctl -k -b -1 -o short-iso --no-pager 2>/dev/null \
-            | grep -Ei -A8 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|Buffer I/O|reset controller|fuse|out of memory|oom-kill' \
-            | tail -n 160 || true
+          sudo timeout 30 journalctl -k -b -1 "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+            | grep -vE 'kernel: (audit|kauditd)' \
+            | grep -Ei -A12 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|XFS|Buffer I/O|reset controller|fuse:|out of memory|oom-kill|soft lockup|rcu.*stall' \
+            | tail -n 200 || true
           echo "previous_boot_host_agent_errors:"
           sudo timeout 30 journalctl -u platinum-host-agent -b -1 -o short-iso --no-pager 2>/dev/null \
             | grep -Ei 'panic|fatal|error|timeout|timed out|stuck|blocked|deadline|refused|lost' \
             | tail -n 60 || true
           echo "previous_boot_host_agent_last_lines:"
-          sudo timeout 30 journalctl -u platinum-host-agent -b -1 -o short-iso --no-pager 2>/dev/null | tail -n 40 || true
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 "${window[@]}" -o short-iso --no-pager 2>/dev/null | tail -n 60 || true
           echo "juicefs_mount_log_tail:"
           sudo timeout 10 sh -c 'tail -n 40 /var/lib/platinum/juicefs/log/*/mount.log' 2>/dev/null || true
 
