@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,8 +59,20 @@ func (f *fastAckSet) list() ([]string, string) {
 type fastAckPut struct {
 	org    string
 	sha    string
-	commit string // "" for a marker of the per-block format
+	commit string    // "" for a marker of the per-block format
+	at     time.Time // when it was queued (the test delay counts from here)
 }
+
+// fastAckS3Delay holds each fast-acked block's S3 PUT back this long after
+// it was queued. Tests only (PT_VOL_FAST_ACK_S3_DELAY_MS): it widens the
+// window in which L1 and L2 are the only copies.
+var fastAckS3Delay = func() time.Duration {
+	v, err := strconv.Atoi(os.Getenv("PT_VOL_FAST_ACK_S3_DELAY_MS"))
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return time.Duration(v) * time.Millisecond
+}()
 
 // faCommit is one commit's blocks still waiting for S3.
 type faCommit struct {
@@ -142,7 +155,7 @@ func (d *Daemon) trackFastAck(commitID, org string, shas []string) {
 	go func() {
 		for _, s := range shas {
 			select {
-			case d.s3Queue <- fastAckPut{org: org, sha: s, commit: commitID}:
+			case d.s3Queue <- fastAckPut{org: org, sha: s, commit: commitID, at: time.Now()}:
 			case <-d.ctx.Done():
 				return
 			}
@@ -207,6 +220,13 @@ func (d *Daemon) fastAckLoop() {
 		case <-d.ctx.Done():
 			return
 		case p := <-d.s3Queue:
+			if wait := time.Until(p.at.Add(fastAckS3Delay)); fastAckS3Delay > 0 && wait > 0 {
+				select {
+				case <-d.ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
 			for attempt := 0; ; attempt++ {
 				ctx, cancel := context.WithTimeout(d.lane(d.ctx, "fastack"), time.Minute)
 				err := d.putFromL1(ctx, p.org, p.sha)
@@ -331,7 +351,7 @@ func (d *Daemon) requeueFastAck() {
 			continue
 		}
 		select {
-		case d.s3Queue <- fastAckPut{org: org, sha: sha}:
+		case d.s3Queue <- fastAckPut{org: org, sha: sha, at: time.Now()}:
 		case <-d.ctx.Done():
 			return
 		}
