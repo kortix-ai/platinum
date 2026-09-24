@@ -211,22 +211,72 @@ dbTest('a silent writer\'s pending blocks are copied from L2 by another host, on
   const blocks = [fakeSha('7'), fakeSha('8')];
   await submitCommit({ volumeId: v.id, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('a'), indexSha: fakeSha('b'), sizeBytes: 1073741824,
     logicalBytes: 0, fileCount: 0, authorKind: 'system', hostId: writer, pendingBlocks: blocks, l2Node: 'l2-1' });
-  await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '1 minute' WHERE commit_id = ${c2}`;
-  await pg`UPDATE hosts SET last_heartbeat = now() - interval '5 minutes' WHERE id = ${writer}`;
+  // The same bytes pending for another volume of the same writer: the copy
+  // for this volume must not clear them.
+  const v2 = await volume();
+  const c9 = newCommitId();
+  await submitCommit({ volumeId: v2.id, commitId: c9, baseCommitId: v2.head, imageSha: fakeSha('a'), indexSha: fakeSha('b'), sizeBytes: 1073741824,
+    logicalBytes: 0, fileCount: 0, authorKind: 'system', hostId: writer, pendingBlocks: [blocks[0]!], l2Node: 'l2-1' });
+  await pg`UPDATE volume_pending_blocks SET created_at = now() - interval '1 minute' WHERE commit_id IN (${c2}, ${c9})`;
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '5 minutes', region = 'gv-test' WHERE id = ${writer}`;
+  // Only hosts in the writer's L2 ring (regional cache on, same region) copy.
+  await pg`UPDATE hosts SET regional_cache_enabled = true, region = 'gv-test' WHERE id IN (${hostId}, ${otherHost})`;
   try {
     await reconcileFastAck();
     await reconcileFastAck(); // one in flight per (volume, writer, L2 node)
-    const cmds = await pg`SELECT id, host_id, payload FROM host_commands WHERE op = 'volume.flush_l2' AND payload->>'fromHostId' = ${writer}`;
+    const cmds = await pg`SELECT id, host_id, payload FROM host_commands WHERE op = 'volume.flush_l2' AND payload->>'fromHostId' = ${writer} AND payload->>'volumeId' = ${v.id}`;
     expect(cmds.length).toBe(1);
     expect([hostId, otherHost]).toContain(cmds[0]!.host_id);
     expect(cmds[0]!.payload.l2Node).toBe('l2-1');
     expect([...cmds[0]!.payload.blocks].sort()).toEqual([...blocks].sort());
     await onFlushL2Complete({ id: cmds[0]!.id, hostId: cmds[0]!.host_id, payload: cmds[0]!.payload }, 'done', { flushed: blocks, missing: [] });
     expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2}`)[0]!.n).toBe(0);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c9}`)[0]!.n).toBe(1);
     expect((await vrow(v.id)).durable).toBe(2);
   } finally {
+    await pg`UPDATE hosts SET regional_cache_enabled = false WHERE id IN (${hostId}, ${otherHost})`;
     await pg`DELETE FROM host_commands WHERE payload->>'fromHostId' = ${writer}`;
     await pg`DELETE FROM volume_pending_blocks WHERE host_id = ${writer}`;
     await pg`DELETE FROM hosts WHERE id = ${writer}`;
   }
+});
+
+dbTest('a lost fast ack rewinds once: a second report of the same loss keeps the commits made since', async () => {
+  const { submitCommit } = await import('./commits');
+  const { fastAckLost } = await import('./fastack');
+  const v = await volume();
+  const common = { volumeId: v.id, sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const, mountId: v.mount, hostId };
+  const c2 = newCommitId();
+  await submitCommit({ ...common, commitId: c2, baseCommitId: v.head, imageSha: fakeSha('6'), indexSha: fakeSha('7'), pendingBlocks: [fakeSha('a'), fakeSha('b')], l2Node: 'l2-1' });
+  // The first report names one of the two blocks: every row of the commit goes.
+  expect((await fastAckLost(v.id, hostId, [fakeSha('a')])).rewoundTo).toBe(v.head);
+  expect((await pg`SELECT count(*)::int AS n FROM volume_pending_blocks WHERE commit_id = ${c2} AND lost_at IS NULL`)[0]!.n).toBe(0);
+  // A healthy commit on the rewound head, then the other block reported missing.
+  const head = (await vrow(v.id)).head_commit_id;
+  const c4 = newCommitId();
+  await submitCommit({ ...common, mountId: undefined, commitId: c4, baseCommitId: head, imageSha: fakeSha('8'), indexSha: fakeSha('9') });
+  expect((await vrow(v.id)).head_commit_id).toBe(c4);
+  expect((await fastAckLost(v.id, hostId, [fakeSha('b')])).rewoundTo).toBeNull();
+  expect((await vrow(v.id)).head_commit_id).toBe(c4);
+});
+
+dbTest('the writer reports its metadata flushed after its mount moved away', async () => {
+  const { hostMetaFlushed, hostSubmitCommit } = await import('./hostApi');
+  const v = await volume();
+  const m = metaFor([fakeSha('c')], 7);
+  const c2 = newCommitId();
+  const r0 = await hostSubmitCommit(hostId, { volumeId: v.id, mountId: v.mount, baseCommitId: v.head, imageSha: m.imageSha, indexSha: m.indexSha,
+    sizeBytes: 1073741824, commitId: c2, meta: m.meta });
+  expect(r0.status).toBe(200);
+  await pg`UPDATE volume_mounts SET host_id = ${otherHost} WHERE id = ${v.mount}`;
+  // Past the authority check it HEADs S3, which is unreachable here: any
+  // answer but a 403 (including that S3 error) means the report was let in.
+  const r = await hostMetaFlushed(hostId, c2).then((x) => x.status, (e) => String(e?.code ?? e));
+  expect(r).not.toBe(403);
+  const stranger = await makeHost(pg, { state: 'ready' });
+  try {
+    await pg`UPDATE hosts SET vol_v = 2, vol_config_fingerprint = ${'e'.repeat(64)} WHERE id = ${stranger}`;
+    expect((await hostMetaFlushed(stranger, c2)).status).toBe(403);
+  } finally { await pg`DELETE FROM hosts WHERE id = ${stranger}`; }
+  await pg`UPDATE volume_commits SET meta_flushed = true WHERE id = ${c2}`;
 });

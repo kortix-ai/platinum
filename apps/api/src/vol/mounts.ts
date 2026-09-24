@@ -243,6 +243,13 @@ export type VolPolicy = {
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
 };
 
+/**
+ * The operator's off switch for the fast commit path (inline metadata,
+ * write-behind, the short debounce), for an incident: PT_VOL_INLINE_META=0 in
+ * the CP environment and a restart. Not a product setting.
+ */
+const INLINE_META_ON = process.env.PT_VOL_INLINE_META !== '0';
+
 /** How long vold lets a guest sync settle before it commits (was 200 ms; minIntervalMs still bounds the rate). */
 export const VOL_FLUSH_DEBOUNCE_MS = 25;
 
@@ -262,7 +269,7 @@ export function mountPolicy(orgId: string, hostVolV = 0): VolPolicy {
     l2,
     fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
   };
-  if (hostVolV >= VOL_V_INLINE_META) {
+  if (hostVolV >= VOL_V_INLINE_META && INLINE_META_ON) {
     policy.inlineMeta = true;
     policy.writeBehind = true;
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
@@ -300,6 +307,11 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   const rows: MountRow[] = await ex.select().from(volumeMounts)
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
   const volV = await hostVolV(hostId, ex);
+  if (volV < VOL_V_INLINE_META) {
+    // A host from before inline metadata reads commit metadata from S3 only.
+    const { flushVolumeMeta } = await import('./meta');
+    for (const v of new Set(rows.map((r) => r.volumeId))) await flushVolumeMeta(v);
+  }
   const out: VolMount[] = [];
   for (const row of rows) {
     // An unflushed overlay lives on the host that has it. Only that host can

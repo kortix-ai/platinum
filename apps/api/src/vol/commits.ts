@@ -19,8 +19,8 @@ import { headKey, notifyVol, mountKey } from './events';
 import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
 import { captureMessage } from '../observability';
-import { insertCommitMeta, type MetaEntry } from './meta';
-import { durableSeqOnAdvance, insertPendingBlocks, mergeWaitUntil } from './fastack';
+import { insertCommitMeta, VOL_V_INLINE_META, type MetaEntry } from './meta';
+import { durableSeqOnAdvance, hostVolV, insertPendingBlocks, mergeWaitUntil } from './fastack';
 
 export { MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS };
 export const OVERWRITTEN_CAP = 1000;
@@ -108,6 +108,8 @@ export type SubmitArgs = {
   /** Blocks of a fast-acked commit not in S3 yet, on `hostId`'s NVMe and `l2Node`. */
   pendingBlocks?: string[];
   l2Node?: string | null;
+  /** The L2 node of each pending block (same order), when the host names them. */
+  pendingNodes?: string[];
   hostId?: string | null;
 };
 
@@ -185,7 +187,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     // exists without the metadata and pending-block records it depends on.
     await insertCommitMeta(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId }, meta);
     if (pending.length) {
-      await insertPendingBlocks(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending);
+      await insertPendingBlocks(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending, args.pendingNodes);
     }
     if (args.intentId) await finishIntent(args.intentId, 'done', tx);
     // A mount whose job was parked rebases onto that side commit's own base
@@ -312,6 +314,11 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   catch (e) {
     if (e instanceof GatewayError) return null; // no gateway right now; the reaper loop retries
     throw e;
+  }
+  if (await hostVolV(gw.id) < VOL_V_INLINE_META) {
+    // A gateway from before inline metadata reads commit metadata from S3 only.
+    const { flushVolumeMeta } = await import('./meta');
+    await flushVolumeMeta(volumeId);
   }
   let hostToWake: string | null = null;
   let retryAt: number | null = null;

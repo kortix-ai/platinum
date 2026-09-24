@@ -221,6 +221,19 @@ export async function ensureMetaFlushed(c: CommitMetaRef & { metaFlushed?: boole
   await flushCommitMeta(c);
 }
 
+/**
+ * Flush every commit of a volume whose metadata is still only in Postgres,
+ * oldest first. Before a host that cannot read the fallback (vol_v below
+ * VOL_V_INLINE_META, mid-rollout) is handed the volume: a later commit's
+ * image may name segments and pages an earlier unflushed commit holds.
+ */
+export async function flushVolumeMeta(volumeId: string): Promise<void> {
+  const rows = await db.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId, orgId: volumeCommits.orgId })
+    .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), eq(volumeCommits.metaFlushed, false)))
+    .orderBy(asc(volumeCommits.createdAt));
+  for (const c of rows) await flushCommitMeta(c);
+}
+
 /** Shas of map segments and index pages still held in Postgres for an org (the sweep's live set). */
 export async function heldMetaShas(orgId: string): Promise<{ shas: Set<string>; maps: Uint8Array[] }> {
   const rows = await db.select({ kind: volumeCommitMeta.kind, sha: volumeCommitMeta.sha }).from(volumeCommitMeta)

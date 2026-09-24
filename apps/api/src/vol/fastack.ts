@@ -38,11 +38,13 @@ const FLUSH_L2_BATCH = 4096;
 type Tx = any;
 
 /** Record a commit's not-yet-in-S3 blocks, inside the commit's transaction. */
-export async function insertPendingBlocks(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[]): Promise<void> {
-  const uniq = [...new Set(shas)];
+export async function insertPendingBlocks(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]): Promise<void> {
+  const node = new Map<string, string | null>();
+  shas.forEach((sha, i) => { if (!node.has(sha)) node.set(sha, nodes?.[i] || c.l2Node); });
+  const uniq = [...node.keys()];
   for (let i = 0; i < uniq.length; i += 5000) {
     await tx.insert(volumePendingBlocks).values(uniq.slice(i, i + 5000).map((sha) => ({
-      commitId: c.commitId, sha, orgId: c.orgId, volumeId: c.volumeId, hostId: c.hostId, l2Node: c.l2Node,
+      commitId: c.commitId, sha, orgId: c.orgId, volumeId: c.volumeId, hostId: c.hostId, l2Node: node.get(sha) ?? null,
     }))).onConflictDoNothing();
   }
 }
@@ -61,8 +63,16 @@ export const DURABLE_SEQ_SQL = (volumeId: string) => sql`LEAST(commit_seq, COALE
    WHERE b.volume_id = ${volumeId} AND b.lost_at IS NULL AND COALESCE(c.seq, mc.seq) IS NOT NULL), commit_seq))`;
 
 export async function recomputeDurableSeq(volumeId: string, ex: Tx = db): Promise<void> {
-  await ex.execute(sql`UPDATE volumes SET durable_seq = ${DURABLE_SEQ_SQL(volumeId)}
-    WHERE id = ${volumeId} AND durable_seq IS DISTINCT FROM ${DURABLE_SEQ_SQL(volumeId)}`);
+  // The row lock first: a commit that is inserting its own pending rows holds
+  // it, so the pending-rows read below sees them once that commit is done
+  // (otherwise the recompute could count its seq as durable).
+  const run = async (tx: Tx) => {
+    await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId} FOR UPDATE`);
+    await tx.execute(sql`UPDATE volumes SET durable_seq = ${DURABLE_SEQ_SQL(volumeId)}
+      WHERE id = ${volumeId} AND durable_seq IS DISTINCT FROM ${DURABLE_SEQ_SQL(volumeId)}`);
+  };
+  if (ex === db) await db.transaction(run);
+  else await run(ex);
 }
 
 /**
@@ -79,7 +89,8 @@ export const durableSeqOnAdvance = (volumeId: string, seq: number, ownPending: b
  * rows a volume.flush_l2 on it was asked to copy); durable_seq advances and a
  * merge that was waiting on them is dispatched.
  */
-export async function blocksFlushed(hostId: string, shas: string[], commitId?: string | null, fromHostId?: string | null): Promise<number> {
+export async function blocksFlushed(hostId: string, shas: string[], commitId?: string | null, fromHostId?: string | null,
+  scope?: { volumeId: string; orgId: string }): Promise<number> {
   if (!shas.length) return 0;
   const owner = fromHostId ?? hostId;
   const deleted: Array<{ volumeId: string }> = [];
@@ -87,6 +98,9 @@ export async function blocksFlushed(hostId: string, shas: string[], commitId?: s
     const part = shas.slice(i, i + 5000);
     const where = [eq(volumePendingBlocks.hostId, owner), inArray(volumePendingBlocks.sha, part), isNull(volumePendingBlocks.lostAt)];
     if (commitId) where.push(eq(volumePendingBlocks.commitId, commitId));
+    // A volume.flush_l2 speaks for one volume of one org: the same bytes
+    // pending for another org (or volume) of that writer are not its to clear.
+    if (scope) where.push(eq(volumePendingBlocks.volumeId, scope.volumeId), eq(volumePendingBlocks.orgId, scope.orgId));
     deleted.push(...await db.delete(volumePendingBlocks).where(and(...where)).returning({ volumeId: volumePendingBlocks.volumeId }));
   }
   const vols = [...new Set(deleted.map((d) => d.volumeId))];
@@ -142,9 +156,15 @@ export async function reconcileFastAck(): Promise<{ dispatched: number }> {
     if (busy) continue;
     const [vol] = await db.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, g.volume_id)).limit(1);
     if (!vol) continue;
+    // The copy must come from the writer's own L2 ring: a host with the
+    // regional cache on, in the writer's region (the host's own node list is
+    // checked on the host, which fails the command retryably if the node is
+    // not in it).
     const [target] = await db.execute(sql`
       SELECT id FROM hosts WHERE state = 'ready' AND vol_v >= ${VOL_V_INLINE_META} AND id <> ${g.host_id}
          AND last_heartbeat > now() - interval '30 seconds'
+         AND regional_cache_enabled
+         AND region IS NOT DISTINCT FROM (SELECT region FROM hosts WHERE id = ${g.host_id})
          AND (${vol.fp}::text IS NULL OR vol_config_fingerprint = ${vol.fp})
        ORDER BY random() LIMIT 1
     `) as Array<{ id: string }>;
@@ -172,12 +192,14 @@ export async function reconcileFastAck(): Promise<{ dispatched: number }> {
  * the next reconciler tick sends another.
  */
 export async function onFlushL2Complete(cmd: { id: string; hostId: string; payload: unknown }, status: 'done' | 'failed', result: any): Promise<void> {
-  const p = (cmd.payload ?? {}) as { volumeId?: string; fromHostId?: string };
-  if (!p.volumeId || !p.fromHostId) return;
-  const sha = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x);
+  const p = (cmd.payload ?? {}) as { volumeId?: string; orgId?: string; fromHostId?: string; blocks?: unknown[] };
+  if (!p.volumeId || !p.orgId || !p.fromHostId) return;
+  // Only the blocks this command asked for count, whatever the host answered.
+  const asked = new Set((p.blocks ?? []).map((b: any) => (typeof b === 'string' ? b : b?.sha)));
+  const sha = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x) && asked.has(x);
   const flushed = Array.isArray(result?.flushed) ? result.flushed.filter(sha) : [];
   const missing = Array.isArray(result?.missing) ? result.missing.filter(sha) : [];
-  if (flushed.length) await blocksFlushed(cmd.hostId, flushed, null, p.fromHostId);
+  if (flushed.length) await blocksFlushed(cmd.hostId, flushed, null, p.fromHostId, { volumeId: p.volumeId, orgId: p.orgId });
   if (missing.length) await fastAckLost(p.volumeId, p.fromHostId, missing);
   else if (status === 'failed') console.warn(`[vol] volume.flush_l2 ${cmd.id} for ${p.volumeId} failed without naming lost blocks; retried`);
 }
@@ -194,8 +216,30 @@ export async function fastAckLost(volumeId: string, fromHostId: string, missing:
   const rows = await db.select({ commitId: volumePendingBlocks.commitId, sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
     .where(and(eq(volumePendingBlocks.volumeId, volumeId), eq(volumePendingBlocks.hostId, fromHostId),
       inArray(volumePendingBlocks.sha, missing), isNull(volumePendingBlocks.lostAt)));
-  const commitIds = [...new Set(rows.map((l) => l.commitId))];
+  let commitIds = [...new Set(rows.map((l) => l.commitId))];
   if (!commitIds.length) return { rewoundTo: null };
+  // Claim the loss: every pending row of those commits is marked lost at one
+  // instant, and only the caller that marked some goes on to rewind. A second
+  // report for the same commits (another command, another node's group, a
+  // retried completion) finds nothing left and rewinds nothing, so commits
+  // acknowledged after the first rewind are never thrown away by a later one.
+  const claimAt = new Date();
+  const claimed = await db.update(volumePendingBlocks).set({ lostAt: claimAt })
+    .where(and(eq(volumePendingBlocks.volumeId, volumeId), inArray(volumePendingBlocks.commitId, commitIds), isNull(volumePendingBlocks.lostAt)))
+    .returning({ commitId: volumePendingBlocks.commitId });
+  commitIds = [...new Set(claimed.map((c) => c.commitId))];
+  if (!commitIds.length) return { rewoundTo: null };
+  try {
+    return await rewindLost(volumeId, fromHostId, commitIds, claimed.length);
+  } catch (e) {
+    // The rewind failed (S3 down): give the rows back so the next report retries it.
+    await db.update(volumePendingBlocks).set({ lostAt: null })
+      .where(and(inArray(volumePendingBlocks.commitId, commitIds), eq(volumePendingBlocks.lostAt, claimAt)));
+    throw e;
+  }
+}
+
+async function rewindLost(volumeId: string, fromHostId: string, commitIds: string[], lostRows: number): Promise<{ rewoundTo: string | null }> {
   const commits = await db.select().from(volumeCommits).where(inArray(volumeCommits.id, commitIds));
   const jobs = await db.select().from(volumeMergeJobs).where(inArray(volumeMergeJobs.sideCommitId, commitIds));
   const seqs: number[] = [];
@@ -214,6 +258,8 @@ export async function fastAckLost(volumeId: string, fromHostId: string, missing:
     }
   }
   let rewoundTo: string | null = null;
+  let restoreId: string | null = null;
+  const lostFrom = new Date(Math.min(...commits.map((c) => new Date(c.createdAt as any).getTime())));
   const [vol] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
   if (vol && !vol.deletedAt && seqs.length) {
     const bad = Math.min(...seqs);
@@ -224,18 +270,22 @@ export async function fastAckLost(volumeId: string, fromHostId: string, missing:
       const { restoreVolume } = await import('./service');
       const row = await restoreVolume(vol, target, { kind: 'system', id: null });
       rewoundTo = target.id;
+      restoreId = row.id;
       console.error(`[vol] ALERT fast-acked commit(s) ${commitIds.join(',')} of ${volumeId} lost with host ${fromHostId} and L2; head rewound to ${target.id} (seq ${target.seq}) as ${row.id}`);
     }
   }
-  const mounts = await db.update(volumeMounts).set({ state: 'lost', error: 'a fast-acked commit was lost with this host and the L2 node', updatedAt: new Date() })
-    .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, fromHostId), isNull(volumeMounts.unmountedAt),
-      sql`${volumeMounts.state} NOT IN ('lost','failed','unmounted')`))
+  // The writer's mounts hold a head that no longer exists; so does any other
+  // mount whose base (or mounted commit) was made from the lost commits on:
+  // their next commit would bring the lost blocks' references back.
+  const mounts = await db.update(volumeMounts).set({ state: 'lost', error: 'a fast-acked commit was lost with its writer and the L2 node', updatedAt: new Date() })
+    .where(and(eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt),
+      sql`${volumeMounts.state} NOT IN ('lost','failed','unmounted')`,
+      sql`(${volumeMounts.hostId} = ${fromHostId} OR EXISTS (
+        SELECT 1 FROM volume_commits c WHERE c.id IN (${volumeMounts.baseCommitId}, ${volumeMounts.mountedCommitId})
+           AND c.created_at >= ${lostFrom.toISOString()}::timestamptz AND c.id IS DISTINCT FROM ${restoreId}))`))
     .returning({ id: volumeMounts.id });
   for (const m of mounts) notifyVol(mountKey(m.id));
-  const lost = await db.update(volumePendingBlocks).set({ lostAt: new Date() })
-    .where(and(eq(volumePendingBlocks.volumeId, volumeId), eq(volumePendingBlocks.hostId, fromHostId),
-      inArray(volumePendingBlocks.sha, missing), isNull(volumePendingBlocks.lostAt)))
-    .returning({ commitId: volumePendingBlocks.commitId });
+  const lost = { length: lostRows };
   await recomputeDurableSeq(volumeId);
   notifyVol(headKey(volumeId));
   captureMessage('volume fast-acked commit lost', 'error', {

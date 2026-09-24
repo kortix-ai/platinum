@@ -46,6 +46,9 @@ const CommitBody = IntentBody.extend({
   // A fast-acked commit: blocks on this host's NVMe and the L2 node, not in S3 yet.
   pendingBlocks: z.array(sha).max(PENDING_BLOCKS_MAX).default([]),
   l2Node: z.string().max(256).nullish(),
+  // pendingNodes[i]: the L2 node pendingBlocks[i] was written to (a multi-node
+  // L2 spreads one commit's blocks); l2Node when absent.
+  pendingNodes: z.array(z.string().max(256)).max(PENDING_BLOCKS_MAX).optional(),
 });
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
@@ -118,6 +121,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       authorKind: auth.kind === 'mount' ? 'sandbox' : 'system', authorId: auth.kind === 'mount' ? auth.mount.sandboxId : null,
       sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' : 'side',
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
+      pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
     });
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
@@ -151,10 +155,21 @@ async function commitAuthority(hostId: string, commitId: string) {
  */
 export async function hostMetaFlushed(hostId: string, commitId: string): Promise<HostReply> {
   try {
-    const { commit, ok: allowed } = await commitAuthority(hostId, commitId);
+    const commit = await commitById(commitId);
     if (!commit) return { status: 404, body: { error: 'commit not found', code: 'not_found' } };
-    if (!allowed) return deny('this host did not write that commit');
     if (commit.metaFlushed) return ok({ flushed: true });
+    // The report carries no data: the CP HEADs every object in S3 itself
+    // before it drops its copy. So any host on the volume's object store may
+    // report it; the one that wrote the commit may have lost the mount (moved,
+    // detached) by the time its flush lands, and a 403 would leave it retrying.
+    const [[h], [v]] = await Promise.all([
+      db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1),
+      db.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, commit.volumeId)).limit(1),
+    ]);
+    if (!h || (v?.fp && h.fp !== v.fp)) {
+      const { ok: allowed } = await commitAuthority(hostId, commitId);
+      if (!allowed) return deny('this host is not on the volume\'s object store');
+    }
     return ok({ flushed: await hostReportedMetaFlushed({ id: commit.id, volumeId: commit.volumeId, orgId: commit.orgId }) });
   } catch (e) { return fail(e); }
 }
