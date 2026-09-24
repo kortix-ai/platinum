@@ -6,9 +6,11 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, type AnyPgColumn } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, customType, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
+
+const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({ dataType: () => 'bytea' });
 
 export const apiKeys = pgTable('api_keys', {
   id: text('id').primaryKey(),
@@ -1254,6 +1256,10 @@ export const volumes = pgTable('volumes', {
   // never read for driver='vold'.
   headCommitId: text('head_commit_id'),
   commitSeq: bigint('commit_seq', { mode: 'number' }).notNull().default(0),
+  // The highest head seq whose blocks are all in S3. Equal to commit_seq
+  // unless a fast-acked commit's blocks are still only on host and L2 NVMe
+  // (volume_pending_blocks); a lost fast ack rewinds the head to it.
+  durableSeq: bigint('durable_seq', { mode: 'number' }).notNull().default(0),
   maxBytes: bigint('max_bytes', { mode: 'number' }),
   logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
   fileCount: bigint('file_count', { mode: 'number' }).notNull().default(0),
@@ -1335,6 +1341,9 @@ export const volumeCommits = pgTable('volume_commits', {
   overwritten: jsonb('overwritten').$type<Array<{ path: string; reason: string }>>().notNull().default([]),
   overwrittenCount: integer('overwritten_count').notNull().default(0),
   s3Written: boolean('s3_written').notNull().default(false),
+  // False while metadata the host sent inline (volume_commit_meta) has not
+  // reached S3. commit.json waits for it; purge skips it.
+  metaFlushed: boolean('meta_flushed').notNull().default(true),
   expiredAt: timestamp('expired_at', { withTimezone: true }),
   purgedAt: timestamp('purged_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -1346,7 +1355,47 @@ export const volumeCommits = pgTable('volume_commits', {
   jsonPendingIdx: index('volume_commits_json_pending_idx').on(t.createdAt).where(sql`${t.s3Written} = false`),
   expiredIdx: index('volume_commits_expired_idx').on(t.expiredAt).where(sql`${t.expiredAt} is not null and ${t.purgedAt} is null`),
   purgedIdx: index('volume_commits_purged_idx').on(t.purgedAt).where(sql`${t.purgedAt} is not null`),
+  metaPendingIdx: index('volume_commits_meta_pending_idx').on(t.createdAt).where(sql`${t.metaFlushed} = false`),
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
+}));
+
+// Commit metadata the host sent inline with the commit (image.json, index.bin,
+// map segments, index and ino pages), held until the same bytes are in S3.
+// Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
+// rows are deleted once flushed. Bodies are raw (never the codec envelope)
+// and sha256(body) = sha, checked on the way in.
+export const volumeCommitMeta = pgTable('volume_commit_meta', {
+  commitId: text('commit_id').notNull().references(() => volumeCommits.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').notNull(),
+  orgId: text('org_id').notNull(),
+  kind: text('kind').notNull(), // image|index|maps|idx
+  sha: text('sha').notNull(),
+  body: bytea('body').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.commitId, t.kind, t.sha] }),
+  orgKindShaIdx: index('volume_commit_meta_org_kind_sha_idx').on(t.orgId, t.kind, t.sha),
+  kindCk: check('volume_commit_meta_kind_ck', sql`${t.kind} in ('image','index','maps','idx')`),
+}));
+
+// Blocks of a fast-acked commit that are on the writer's NVMe and the L2 node
+// but not yet in S3. Deleted when the host reports them flushed; lost_at is
+// set when neither copy survived (the head was rewound to durable_seq).
+export const volumePendingBlocks = pgTable('volume_pending_blocks', {
+  commitId: text('commit_id').notNull(),
+  sha: text('sha').notNull(),
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull(),
+  hostId: text('host_id').notNull(),
+  l2Node: text('l2_node'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lostAt: timestamp('lost_at', { withTimezone: true }),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.commitId, t.sha] }),
+  volumeIdx: index('volume_pending_blocks_volume_idx').on(t.volumeId).where(sql`${t.lostAt} is null`),
+  hostShaIdx: index('volume_pending_blocks_host_sha_idx').on(t.hostId, t.sha),
+  orgShaIdx: index('volume_pending_blocks_org_sha_idx').on(t.orgId, t.sha),
+  lostIdx: index('volume_pending_blocks_lost_idx').on(t.lostAt).where(sql`${t.lostAt} is not null`),
 }));
 
 export const volumeTags = pgTable('volume_tags', {
