@@ -38,11 +38,10 @@ Concurrency bars (API mix 50 to 500 VUs, commit storm, mount storm) are in `../k
 
 `lib/model.ts` re-implements section 8.2 for regular files, and `lib/replay.ts` replays the server's head chain through it. Fast commits are applied as authored, and merges fold their `merged_from` in order. The result must equal the gateway listing. Writers record exactly what they changed per commit id. If the server folds a commit the harness did not author, or leaves out one it did, the run fails.
 
-## Not wired yet (the proving phase fills these in)
+## Host faults, and what still needs a hand
 
-- `lib/hostctl.ts` is an interface. Every chaos call raises Skip with the fault it needs (kill the agent, block S3 with nft, hard reset, kill the vold backend, wait for a log line). The implementation needs root on the dev hosts.
-- c11f posts to `/internal/admin/vol/gc/run` (`{org_id?, retention?, dry_run?, now_ms?}`), which runs the retention pass and the block sweep on demand.
-- Retention thinning and the 48 h trash in c09 can use `now_ms` on that route to run one GC pass at a later clock.
+- `lib/hostctl.ts` runs each fault over ssh with sudo on the dev hosts (`GV_SSH_KEY`, default `~/.ssh/id_ed25519`): SIGKILL of the agent (it returns once the CP would place on the host again), a 60-90 s drop of all outbound HTTPS (the S3 endpoint rotates over more v4 and v6 prefixes than lookups find), SIGKILL of the volume daemon, and journal matching by time. A hard reset is a real `sysrq b` and runs only with `GV_CHAOS_REBOOT=1`.
+- c11f posts to `/internal/admin/vol/gc/run` (`{org_id?, retention?, dry_run?, now_ms?}`), which runs retention and the block sweep on demand.
 - The destructive half of c14 (drop PG rows in a scratch DB, rebuild, compare) needs a rebuild tool. Set `GV_REBUILD_CMD` once one exists.
 - Cross-host portable RAM resume (c08) needs a way to force the resume host.
-- The `gv-base` template (Ubuntu, from seqtest-ubuntu) has no `fio`, `sqlite3` or `python3`. `ensureGuestTool` tries apt, and the scenario skips if it cannot install them. Bake them into a template for perf runs.
+- Big uploads go through the driver's uplink: keep `GV_BIG_GIB` small from a laptop, or run from the load box.

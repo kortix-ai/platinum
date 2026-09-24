@@ -68,10 +68,11 @@ const dataset: Scenario = {
     const files = Array.from({ length: nFiles }, (_, i) => ({ path: `/shards/${String(Math.floor(i / 500)).padStart(3, '0')}/item-${i}.bin`, data: bytes(i + 1, kb * 1024) }));
     const up = await ctx.timed('dataset_upload_ms', () => upload(ctx.api, v.id, files, { parallel: 32 }));
     ctx.eq(up.files, nFiles, 'dataset uploaded');
-    const want = sha256(files.map((f) => `${sha256(f.data)}  .${f.path}`).sort().join('\n') + '\n');
+    // Ordered by path, as `LC_ALL=C sort -k2` orders the guest's sha256sum lines.
+    const want = sha256([...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)).map((f) => `${sha256(f.data)}  .${f.path}`).join('\n') + '\n');
     const readers = await Promise.all(Array.from({ length: nReaders }, (_, i) => ctx.sandbox({ host: i, volumes: { [D]: { volume: v.name, read_only: true } } })));
     const curator = await ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } } });
-    const treeSum = (s: Sandbox) => s.out(`cd ${D} && find ./shards -type f -exec sha256sum {} + | sort -k2 | sha256sum | cut -c1-64`);
+    const treeSum = (s: Sandbox) => s.out(`cd ${D} && find ./shards -type f -exec sha256sum {} + | LC_ALL=C sort -k2 | sha256sum | cut -c1-64`);
     await Promise.all(readers.map(async (r) => {
       const t = performance.now(); ctx.eq(await treeSum(r), want, `reader ${r.id} reads the whole dataset intact`); ctx.metric('read_all_ms', performance.now() - t);
     }));
