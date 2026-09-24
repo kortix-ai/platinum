@@ -24,6 +24,7 @@ import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './c
 import { notifyVol, subimageKey } from './events';
 import { markHostMountsLost } from './mounts';
 import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
+import { eachLimit, sweepSharded, SweepAbort, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 
@@ -279,222 +280,141 @@ async function leaseRequest(holder: string): Promise<boolean> {
   return rows.length > 0 && rows[0]!.holder === holder;
 }
 
-class SweepAbort extends Error {}
+const GC_PARALLEL = 32;
 
-/** Everything a set of roots reaches, reading each map segment and index root once. */
-/**
- * Every object the roots reach. A missing object aborts the sweep (the live
- * set would be unknown), except under `lenient`, for the roots of a deleted
- * volume: they are kept only through the trash window, nothing live depends
- * on them, and one of them missing must not stop the org's reclamation for
- * that whole window. Those are counted in `lenient.missing` and skipped.
- */
-type Root = { imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string };
-async function reachable(s3: VolS3, org: string, roots: Root[], lenient?: { missing: number }): Promise<Set<string>> {
-  const live = new Set<string>();
-  const seenMaps = new Set<string>();
-  const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array | null> => {
-    const body = await getObject(s3, objKey(s3.cfg, org, kind, sha))
+export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean };
+
+export { trashAction };
+
+/** Per-org sweep progress, so a sweep stopped by a restart or a lost lease resumes its shards. */
+export const sweepProgressKey = (org: string) => `vol.gc.block_sweep.org.${org}`;
+const VOLUME_PAGE = 500;
+
+/** The sweep engine's IO for one org: Postgres for roots and held state, the bucket for objects. */
+function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): SweepIO {
+  const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array | null> =>
+    await getObject(s3, objKey(s3.cfg, org, kind, sha))
       ?? await getObject(s3, platformObjKey(s3.cfg, kind, sha))
       ?? await getObject(s3, trashKey(s3.cfg, org, kind, sha))
       // Inline metadata not flushed yet (meta.ts): held in Postgres.
       ?? (kind === 'maps' ? await loadMetaBody(org, 'maps', sha) : null);
-    if (!body && !lenient) throw new SweepAbort(`${kind}/${sha} is referenced but missing`);
-    if (!body) lenient!.missing++;
-    return body;
+  const list = async function* (prefix: string): AsyncGenerator<SweepListed> { yield* listObjects(s3, prefix); };
+  const progressKey = sweepProgressKey(org);
+  return {
+    // Retained commits of live volumes and of volumes deleted within the
+    // trash window, a page of volumes at a time, oldest first.
+    async *volumes() {
+      let after: { at: Date; id: string } | null = null;
+      for (;;) {
+        const page: Array<typeof volumes.$inferSelect> = await db.select().from(volumes).where(and(eq(volumes.orgId, org), eq(volumes.driver, 'vold'),
+          // A raw fragment binds as text: postgres.js refuses a Date here.
+          sql`(${volumes.deletedAt} IS NULL OR ${volumes.deletedAt} > ${new Date(now - trashMs).toISOString()}::timestamptz)`,
+          after ? sql`(${volumes.createdAt}, ${volumes.id}) > (${after.at.toISOString()}::timestamptz, ${after.id})` : undefined))
+          .orderBy(volumes.createdAt, volumes.id).limit(VOLUME_PAGE);
+        if (!page.length) return;
+        yield page.map((v) => ({ id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt }));
+        if (page.length < VOLUME_PAGE) return;
+        const last = page[page.length - 1]!;
+        after = { at: last.createdAt, id: last.id };
+      }
+    },
+    async roots(v) {
+      const commits = await db.select({ id: volumeCommits.id, imageSha: volumeCommits.imageSha, indexSha: volumeCommits.indexSha }).from(volumeCommits)
+        .where(and(eq(volumeCommits.volumeId, v.id), isNull(volumeCommits.expiredAt), isNull(volumeCommits.purgedAt)));
+      const roots: SweepRoot[] = commits.map((c) => {
+        const dir = commitDir(s3.cfg, org, v.id, c.id);
+        return { imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.imageSha, indexSha: c.indexSha };
+      });
+      for (const sub of await db.select().from(volumeSubimages).where(eq(volumeSubimages.volumeId, v.id))) {
+        const dir = `${orgPrefix(s3.cfg, org)}${v.id}/sub/${sub.commitId}/${createHash('sha256').update(sub.subPath).digest('hex')}/`;
+        roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin` });
+      }
+      return roots;
+    },
+    async readRoot(r) {
+      // A commit's root may still be held in Postgres (inline metadata).
+      const [img, idx] = await Promise.all([
+        r.imageSha ? readWithMetaFallback(s3, r.imageKey, org, 'image', r.imageSha, r.commitId) : getObject(s3, r.imageKey),
+        r.indexSha ? readWithMetaFallback(s3, r.indexKey, org, 'index', r.indexSha, r.commitId) : getObject(s3, r.indexKey),
+      ]);
+      if (!img || !idx) return null;
+      const root = parseIndexRoot(idx);
+      return { segments: parseImageJson(img).segments, pages: [...root.pages, ...root.inoPages] };
+    },
+    async readMap(sha) {
+      const body = await readObj('maps', sha);
+      return body ? parseMapSegment(body) : null;
+    },
+    // Held metadata and fast-acked blocks not in S3 yet are live whatever
+    // the walk saw: a commit may reference them before they land.
+    async held() {
+      const out = new Set<string>();
+      const h = await heldMetaShas(org);
+      for (const x of h.shas) out.add(x);
+      for (const m of h.maps) for (const b of parseMapSegment(m)) out.add(b);
+      for (const x of await pendingBlockShas(org)) out.add(x);
+      return out;
+    },
+    async oldestIntentMs() {
+      const [oi] = await db.select({ t: sql<Date | null>`min(${volumeCommitIntents.createdAt})` }).from(volumeCommitIntents)
+        .where(and(eq(volumeCommitIntents.orgId, org), eq(volumeCommitIntents.state, 'active')));
+      return oi?.t ? new Date(oi.t).getTime() : null;
+    },
+    listObjects: (kind, shard) => list(`${orgPrefix(s3.cfg, org)}${kind}/${shard}`),
+    listTrash: (kind, shard) => list(`${orgPrefix(s3.cfg, org)}trash/${kind}/${shard}`),
+    objKey: (kind, sha) => objKey(s3.cfg, org, kind, sha),
+    trashKey: (kind, sha) => trashKey(s3.cfg, org, kind, sha),
+    stat: (key) => statObject(s3, key),
+    copy: async (src, dst) => { await copyObject(s3, src, dst); },
+    del: async (key) => { await deleteObject(s3, key); },
+    async loadProgress() {
+      const [row] = await db.select().from(regionState).where(eq(regionState.key, progressKey)).limit(1);
+      return (row?.value as SweepProgress | undefined) ?? null;
+    },
+    async saveProgress(p) {
+      await db.insert(regionState).values({ key: progressKey, value: p, updatedBy: hostname() })
+        .onConflictDoUpdate({ target: regionState.key, set: { value: p, updatedBy: hostname(), updatedAt: new Date() } });
+    },
   };
-  // Roots are read GC_PARALLEL at a time: a sweep walks every retained
-  // commit, and one GET after another made it minutes long.
-  await eachLimit(roots, GC_PARALLEL, async (r) => {
-    if (lenient) {
-      // Unreadable counts as missing too (a torn or truncated object). What
-      // a live volume shares with it is protected by that volume's own walk.
-      try { await walkRoot(r); } catch { lenient.missing++; }
-      return;
-    }
-    await walkRoot(r);
-  });
-  return live;
-
-  async function walkRoot(r: Root) {
-    // A commit's root may still be held in Postgres (inline metadata).
-    const [img, idx] = await Promise.all([
-      r.imageSha ? readWithMetaFallback(s3, r.imageKey, org, 'image', r.imageSha, r.commitId) : getObject(s3, r.imageKey),
-      r.indexSha ? readWithMetaFallback(s3, r.indexKey, org, 'index', r.indexSha, r.commitId) : getObject(s3, r.indexKey),
-    ]);
-    if (!img || !idx) throw new SweepAbort(`commit root missing: ${img ? r.indexKey : r.imageKey}`);
-    const root = parseIndexRoot(idx);
-    for (const p of [...root.pages, ...root.inoPages]) live.add(p);
-    const segs: string[] = [];
-    for (const seg of parseImageJson(img).segments) {
-      if (!seg) continue;
-      live.add(seg);
-      if (seenMaps.has(seg)) continue;
-      seenMaps.add(seg);
-      segs.push(seg);
-    }
-    await Promise.all(segs.map(async (seg) => {
-      const body = await readObj('maps', seg);
-      if (body) for (const b of parseMapSegment(body)) live.add(b);
-    }));
-  }
 }
-
-const GC_PARALLEL = 32;
-
-/** Runs fn over items, at most `limit` at a time; the first failure rejects. */
-async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  let failed: unknown = null;
-  const worker = async () => {
-    while (failed === null && next < items.length) {
-      const x = items[next++]!;
-      try { await fn(x); } catch (e) { failed ??= e; }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  if (failed !== null) throw failed;
-}
-
-export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number };
 
 /**
- * What the trash pass does with one trash object. A live sha is restored
- * (copied back unless its original exists) and its trash copy dropped: a
- * restore, fork or tag of an expired-but-unpurged commit makes blocks live
- * again after the sweep quarantined them, and deleting them here would leave
- * that head pointing at nothing. Anything else is deleted once it has sat a
- * full window, and kept until then.
+ * One org's sweep, a sha-prefix shard at a time (sweep.ts), so the org's
+ * listing and live set are never held whole. Fails closed per shard: an abort
+ * deletes nothing in the shards it had not finished, keeps what finished for
+ * the next run to resume from, and leaves unique_bytes untouched.
  */
-export function trashAction(o: { sha: string; mtimeMs: number }, live: Set<string>, now: number, trashMs: number): 'restore' | 'delete' | 'keep' {
-  if (live.has(o.sha)) return 'restore';
-  return Number.isFinite(o.mtimeMs) && o.mtimeMs < now - trashMs ? 'delete' : 'keep';
-}
-
-/** One org's sweep. Fails closed: an abort deletes nothing and leaves unique_bytes untouched. */
-export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number } = {}): Promise<OrgSweepResult> {
+export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number } = {}): Promise<OrgSweepResult> {
   const now = opts.now ?? Date.now();
   const res: OrgSweepResult = { org, ran: false, live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0 };
   const s3 = volS3();
   if (!s3) return { ...res, reason: 'object storage not configured' };
   const trashMs = Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+  const io = orgSweepIO(s3, org, trashMs, now);
   try {
-    // 1. Roots: retained commits of live volumes and of volumes deleted within
-    //    the trash window, plus their derived sub_path images.
-    const vols = await db.select().from(volumes).where(and(eq(volumes.orgId, org), eq(volumes.driver, 'vold'),
-      // A raw fragment binds as text: postgres.js refuses a Date here.
-      sql`(${volumes.deletedAt} IS NULL OR ${volumes.deletedAt} > ${new Date(now - trashMs).toISOString()}::timestamptz)`)).orderBy(volumes.createdAt);
-    const volIds = vols.map((v) => v.id);
-    const commits = volIds.length ? await db.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId, imageSha: volumeCommits.imageSha, indexSha: volumeCommits.indexSha }).from(volumeCommits)
-      .where(and(inArray(volumeCommits.volumeId, volIds), isNull(volumeCommits.expiredAt), isNull(volumeCommits.purgedAt))) : [];
-    const subs = volIds.length ? await db.select().from(volumeSubimages).where(inArray(volumeSubimages.volumeId, volIds)) : [];
     // Inline metadata that should have reached S3 long ago: something is
     // wrong with the flush, and what those commits reach is not certain.
     const [stuck] = await db.execute(sql`
       SELECT count(*)::int AS n FROM volume_commits WHERE org_id = ${org} AND meta_flushed = false
          AND created_at < ${new Date(now - META_UNFLUSHED_SWEEP_BLOCK_MS).toISOString()}::timestamptz`) as any[];
     if (Number(stuck?.n ?? 0) > 0) throw new SweepAbort(`${stuck.n} commit(s) have held inline metadata unflushed for over an hour`);
-    const perVolume = new Map<string, Set<string>>(volIds.map((id) => [id, new Set<string>()]));
-    const deletedMissing = { missing: 0 };
-    const live = new Set<string>();
-    await eachLimit(vols, 4, async (v) => {
-      const roots = commits.filter((c) => c.volumeId === v.id).map((c) => {
-        const dir = commitDir(s3.cfg, org, v.id, c.id);
-        return { imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.imageSha, indexSha: c.indexSha } as Root;
-      });
-      for (const sub of subs.filter((x) => x.volumeId === v.id)) {
-        const dir = `${orgPrefix(s3.cfg, org)}${v.id}/sub/${sub.commitId}/${createHash('sha256').update(sub.subPath).digest('hex')}/`;
-        roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin` });
-      }
-      const shas = await reachable(s3, org, roots, v.deletedAt ? deletedMissing : undefined);
-      perVolume.set(v.id, shas);
-      for (const s of shas) live.add(s);
-    });
-    // Held metadata and fast-acked blocks not in S3 yet are live whatever
-    // the walk above saw: a commit may reference them before they land.
-    const held = await heldMetaShas(org);
-    for (const x of held.shas) live.add(x);
-    for (const m of held.maps) for (const b of parseMapSegment(m)) live.add(b);
-    for (const x of await pendingBlockShas(org)) live.add(x);
-    res.live = live.size;
-    if (deletedMissing.missing) {
-      res.deletedMissing = deletedMissing.missing;
-      console.warn(`[vol-gc] sweep ${org}: ${deletedMissing.missing} object(s) of recently deleted volumes are already gone; skipped`);
+    const out = await sweepSharded(io, { now, trashMs, dryRun: opts.dryRun, parallel: GC_PARALLEL, shards: opts.shards, shardsPerPass: opts.shardsPerPass });
+    Object.assign(res, { live: out.live, listed: out.listed, quarantined: out.quarantined, skippedRelive: out.skippedRelive, trashDeleted: out.trashDeleted, trashRestored: out.trashRestored });
+    if (out.resumed) res.resumed = true;
+    if (out.deletedMissing) {
+      res.deletedMissing = out.deletedMissing;
+      console.warn(`[vol-gc] sweep ${org}: ${out.deletedMissing} object(s) of recently deleted volumes are already gone; skipped`);
     }
-    if (!live.size && commits.length) throw new SweepAbort('empty live set while retained commits exist');
-
-    // 2. The oldest active intent bounds what may be old enough to reclaim.
-    const [oi] = await db.select({ t: sql<Date | null>`min(${volumeCommitIntents.createdAt})` }).from(volumeCommitIntents)
-      .where(and(eq(volumeCommitIntents.orgId, org), eq(volumeCommitIntents.state, 'active')));
-    const oldestIntentMs = oi?.t ? new Date(oi.t).getTime() : null;
-
-    // 3. List the org's objects.
-    const listed: Listed[] = [];
-    const sizes = new Map<string, number>();
-    for (const kind of ['blocks', 'maps', 'idx'] as const) {
-      for await (const o of listObjects(s3, `${orgPrefix(s3.cfg, org)}${kind}/`)) {
-        const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
-        listed.push({ key: o.key, sha, kind, size: o.size, mtimeMs: o.mtimeMs });
-        sizes.set(sha, o.size);
-      }
-    }
-    res.listed = listed.length;
-
-    // 4. Quarantine the candidates.
-    const justQuarantined = new Set<string>();
-    const candidates = sweepCandidates(listed, live, now, { trashMs, oldestIntentMs });
-    if (!opts.dryRun) {
-      // Each candidate is copied, re-read and deleted on its own, so they go
-      // in parallel; the claim-on-dedup check is per object either way.
-      await eachLimit(candidates, GC_PARALLEL, async (c) => {
-        const tk = trashKey(s3.cfg, org, c.kind, c.sha);
-        await copyObject(s3, c.key, tk);
-        const st = await statObject(s3, c.key);
-        if (st && st.mtimeMs !== c.mtimeMs) {
-          // Claimed by a deduping writer since it was listed: withdraw the copy.
-          await deleteObject(s3, tk);
-          res.skippedRelive++;
-          return;
+    if (!opts.dryRun && out.bill) {
+      // Billed bytes, for live volumes only, a page at a time.
+      for await (const page of io.volumes()) {
+        for (const v of page) {
+          if (v.deleted) continue;
+          const bytes = out.bill.get(v.id) ?? 0;
+          await db.update(volumes).set({ uniqueBytes: bytes }).where(and(eq(volumes.id, v.id), sql`${volumes.uniqueBytes} IS DISTINCT FROM ${bytes}`));
         }
-        if (st) await deleteObject(s3, c.key);
-        justQuarantined.add(tk);
-        res.quarantined++;
-      });
-      // 5. Empty the trash of what has sat there a full window, and put back
-      //    anything that became live again (trashAction).
-      //    A page of the listing at a time, GC_PARALLEL objects at once: one
-      //    at a time, a large trash took hours from a CP far from its bucket.
-      for (const kind of ['blocks', 'maps', 'idx'] as const) {
-        const handle = async (o: ListedObject) => {
-          const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
-          // What this pass moved to the trash sits there a full window
-          // whatever the clocks say: judged by its copy's mtime against
-          // `now`, a CP clock ahead of the store's (or a pass run at another
-          // clock) would delete it in the same pass that quarantined it.
-          const act = justQuarantined.has(o.key) && !live.has(sha) ? 'keep' : trashAction({ sha, mtimeMs: o.mtimeMs }, live, now, trashMs);
-          if (act === 'keep') return;
-          if (act === 'restore') {
-            const orig = objKey(s3.cfg, org, kind, sha);
-            if (!(await statObject(s3, orig))) await copyObject(s3, o.key, orig);
-            await deleteObject(s3, o.key);
-            res.trashRestored++;
-            return;
-          }
-          await deleteObject(s3, o.key);
-          res.trashDeleted++;
-        };
-        let page: ListedObject[] = [];
-        for await (const o of listObjects(s3, `${orgPrefix(s3.cfg, org)}trash/${kind}/`)) {
-          page.push(o);
-          if (page.length >= 1000) { await eachLimit(page, GC_PARALLEL, handle); page = []; }
-        }
-        await eachLimit(page, GC_PARALLEL, handle);
       }
-      // 7. Billed bytes, for live volumes only.
-      const bill = attributeUniqueBytes(vols.filter((v) => !v.deletedAt).map((v) => ({ id: v.id, shas: perVolume.get(v.id)! })), sizes);
-      for (const [id, bytes] of bill) {
-        await db.update(volumes).set({ uniqueBytes: bytes }).where(and(eq(volumes.id, id), sql`${volumes.uniqueBytes} IS DISTINCT FROM ${bytes}`));
-      }
+      await db.delete(regionState).where(eq(regionState.key, sweepProgressKey(org)));
     }
     res.ran = true;
     return res;
