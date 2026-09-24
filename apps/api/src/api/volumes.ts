@@ -37,6 +37,7 @@ import { mountKey, waitUntil } from '../vol/events';
 type Env = { Variables: { auth: AuthCtx } };
 
 export const SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024;
+const BUFFERED_WRITE_MAX_BYTES = 4 * 1024 * 1024;
 const BLOCK_MAX_BYTES = 1024 * 1024;
 const MOUNT_WAIT_MS = 30_000;
 const COMMIT_WAIT_MS = 60_000;
@@ -297,8 +298,10 @@ export const volumesRoute = new Hono<Env>()
     const mode = modeRaw === undefined ? 0o644 : Number.parseInt(modeRaw, modeRaw.startsWith('0') ? 8 : 10);
     if (!Number.isFinite(mode) || mode < 0 || mode > 0o7777) return err(c, 400, 'bad_request', 'mode must be an octal permission like 0644');
     // Without a declared length the body is buffered here, bounded by the cap.
+    // A small body is buffered too: the gateway call can then be sent again
+    // when its host is restarting, which a consumed stream cannot.
     let body: ReadableStream<Uint8Array> | Uint8Array;
-    if (len === undefined) {
+    if (len === undefined || len <= BUFFERED_WRITE_MAX_BYTES) {
       const buf = new Uint8Array(await c.req.arrayBuffer());
       if (buf.byteLength > SINGLE_PUT_MAX_BYTES) return err(c, 413, 'payload_too_large', 'use the upload protocol', { max_bytes: SINGLE_PUT_MAX_BYTES });
       body = buf;
