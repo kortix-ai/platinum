@@ -589,19 +589,81 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
-# /tmp on tmpfs (image-agnostic): the rootfs is a fixed-size ext4 (the
-# template image's natural size + whatever disk_gb the sandbox requested).
-# Long-running guest services that leak temp files (bun PTY mmap detritus,
-# browser caches, opencode logs, etc) used to fill that ext4 to 100% and
-# cascade-wedge every other service via SQLite ENOSPC. Mounting /tmp as
-# tmpfs caps the blast radius: a leaking app eventually ENOSPC's its own
-# tmpfs and fails, while the rootfs (and /workspace, /var) stay healthy.
-# Size = 50% of RAM (e.g. 4 GiB on an 8 GiB VM). nosuid+nodev hardening.
-# This applies to EVERY template built via this wrapper, regardless of
-# image (kortix-computer, suna, custom — all benefit by virtue of
-# pt-init being our PID 1). The image's init can re-mount if it wants
-# different sizing; the 2>/dev/null silences the EBUSY in that case.
-mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
+# >>> pt-tmp — keep byte-identical in build-guest-rootfs.sh and
+# template-from-docker.sh (infra/test/guest-tmp-on-disk.test.sh enforces it).
+#
+# /tmp on a size-capped DISK image, not on RAM. The rootfs is a fixed-size
+# ext4; guest services that leak temp files (bun PTY mmap detritus, browser
+# caches, opencode logs) used to fill it and wedge every SQLite user with
+# ENOSPC, so /tmp needs its own cap. It used to get that cap from a tmpfs at
+# 50% of RAM, and that cost RAM: a VM has no swap and a memory snapshot keeps
+# tmpfs across stop/start, so every byte an agent writes to /tmp (virtualenvs,
+# pip caches, uploads) is RAM the workload can never use again. Prod
+# 2026-09-24: 2 of 17 active 4 GiB sandboxes had /tmp at 100% (1.96 GiB) and
+# ran their agents out of memory.
+#
+# The image is capped at 25% of the rootfs (at least 1 GiB, never within
+# 1 GiB of a full disk), recreated empty on every boot like a tmpfs, and
+# mounted with `discard` so deleting a file returns its blocks to the rootfs.
+# An image without mkfs.ext4, truncate or a loop device keeps the old tmpfs.
+#
+# A memory snapshot means a long-lived guest may never boot again, so an
+# empty /tmp at boot is not a cleanup. Every hour, the sweeper deletes what
+# nobody read, wrote or changed in 10 days (systemd-tmpfiles' /tmp default).
+# `relatime` keeps atime current for files in use. The sweep needs GNU find:
+# busybox 1.36 matches `-ctime +10` on a file changed today (Alpine 3.20,
+# 2026-09-24), which would delete a just-extracted archive that keeps its
+# original mtimes. Without GNU find or flock the sweep does nothing.
+#
+# Age alone lets one busy session fill the cap in a day. Above 80% full, the
+# sweep also deletes the least recently read files until their disk blocks
+# bring /tmp down to 60%. It never touches a file read, written or changed in
+# the last hour, nor a name with a newline (the list is newline-separated).
+#
+# Either way a file goes only if `flock -n` can take it: a lock means someone
+# is using it, whatever its timestamps say (the net keepalive holds
+# /tmp/pt-ka.lock for its whole life and never touches it). Symlinks are not
+# probed, since flock on a dangling one would create its target.
+pt_tmp_img=${PT_TMP_IMG:-/var/lib/pt-tmp.ext4}
+pt_tmp_dev=${PT_TMP_DEV:-/dev}
+pt_tmp_on_disk() {
+  command -v mkfs.ext4 >/dev/null 2>&1 || return 1
+  command -v truncate >/dev/null 2>&1 || return 1
+  [ -e "$pt_tmp_dev/loop-control" ] || [ -e "$pt_tmp_dev/loop0" ] || return 1
+  set -- $(df -Pk / 2>/dev/null | awk 'NR==2 {print $2, $4}')
+  [ -n "${2:-}" ] || return 1
+  pt_tmp_cap=$(( $1 / 4 ))
+  [ "$pt_tmp_cap" -ge 1048576 ] || pt_tmp_cap=1048576
+  [ "$pt_tmp_cap" -le $(( $2 - 1048576 )) ] || pt_tmp_cap=$(( $2 - 1048576 ))
+  [ "$pt_tmp_cap" -ge 262144 ] || return 1
+  mkdir -p "${pt_tmp_img%/*}" && rm -f "$pt_tmp_img" \
+    && truncate -s "$(( pt_tmp_cap * 1024 ))" "$pt_tmp_img" \
+    && mkfs.ext4 -q -F -m 0 -O ^has_journal -E lazy_itable_init=1,nodiscard "$pt_tmp_img" \
+    && mount -t ext4 -o loop,discard,relatime,nosuid,nodev "$pt_tmp_img" /tmp \
+    && chmod 1777 /tmp && return 0
+  rm -f "$pt_tmp_img"
+  return 1
+}
+pt_tmp_used() { df -Pk "$1" 2>/dev/null | awk 'NR==2 && $2 > 0 {print int($3 * 100 / $2)}'; }
+pt_tmp_sweep() {
+  find --version 2>/dev/null | grep -q 'GNU findutils' || return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  find "$1" -xdev -mindepth 1 -atime +10 -mtime +10 -ctime +10 \
+    \( -type l -delete -o -type f -exec flock -n {} rm -f -- {} \; \)
+  find "$1" -xdev -mindepth 1 -type d -empty -mtime +10 -ctime +10 -delete
+  [ "$(pt_tmp_used "$1")" -gt 80 ] 2>/dev/null || return 0
+  pt_tmp_need=$(df -Pk "$1" | awk 'NR==2 {print int(($3 - $2 * 0.6) * 1024)}')
+  find "$1" -xdev -mindepth 1 -type f -amin +60 -mmin +60 -cmin +60 \
+      ! -name "$(printf '*\n*')" -printf '%A@\t%b\t%p\n' \
+    | sort -n \
+    | awk -F '\t' -v need="$pt_tmp_need" 'freed >= need {exit}
+        {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \
+    | while IFS= read -r f; do flock -n "$f" rm -f -- "$f"; done
+}
+pt_tmp_on_disk >/dev/null 2>&1 \
+  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
+( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
+# <<< pt-tmp
 
 # cgroups v2 unified hierarchy. Required by dockerd-in-dockerd (devices
 # controller lives here) and by systemd-as-payload images. Idempotent —
