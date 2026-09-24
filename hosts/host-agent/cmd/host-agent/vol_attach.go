@@ -586,11 +586,19 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 	}
 	steps.mark("guestMount")
 	// The old generation is committed and unmounted: nothing in it is kept.
-	if _, err := c.Close(ctx, mountID, mi.Generation, true, false); err != nil {
-		log.Printf("[host-agent] %s: close %s g%d after pull: %v", sandboxID, mountID, mi.Generation, err)
-	}
+	// Closing it and reporting the new one touch different things, so they
+	// run side by side.
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		if _, err := c.Close(ctx, mountID, mi.Generation, true, false); err != nil {
+			log.Printf("[host-agent] %s: close %s g%d after pull: %v", sandboxID, mountID, mi.Generation, err)
+		}
+	}()
 	volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: next.Generation, MountedCommitID: h.CommitID,
 		BaseCommitID: h.CommitID, DeviceID: nmi.Device.CHID, Serial: nmi.Device.Serial})
+	<-closed
+	steps.mark("closeAndReport")
 	out["mountedCommitId"] = h.CommitID
 	out["generation"] = next.Generation
 	out["deviceId"] = nmi.Device.CHID
