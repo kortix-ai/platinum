@@ -744,6 +744,30 @@ func (m *Mount) noteFailure(err error) {
 	}
 }
 
+// reportLost tells the control plane that a host restart took a mount's
+// uncommitted data (the volume is its last commit), retrying for a while:
+// the daemon recovers before the network or the control plane may be up.
+func (d *Daemon) reportLost(mountID string, gen int) {
+	if d.cfg.CP == nil {
+		return
+	}
+	r := MountReport{State: "lost", Generation: gen, Error: "the host restarted; uncommitted data is gone"}
+	for i := 0; i < 60; i++ {
+		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+		err := d.cfg.CP.ReportMount(ctx, mountID, r)
+		cancel()
+		if err == nil || d.ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+	log.Printf("[vold] %s/g%d: could not report the mount lost", mountID, gen)
+}
+
 // report tells the control plane where the mount stands.
 func (m *Mount) report(ctx context.Context) {
 	if m.d.cfg.CP == nil {

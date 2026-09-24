@@ -409,7 +409,7 @@ export async function markHostMountsLost(hostId: string): Promise<number> {
  * or pause parks the mount instead, so the next start remounts it at head.
  */
 export async function reportMount(hostId: string, mountId: string, r: {
-  state: 'mounted' | 'unflushed' | 'unmounted'; dirtyBytes?: number; lastCommitId?: string | null; lastCommitAt?: string | null; error?: string | null;
+  state: 'mounted' | 'unflushed' | 'unmounted' | 'lost'; dirtyBytes?: number; lastCommitId?: string | null; lastCommitAt?: string | null; error?: string | null;
   generation?: number; mountedCommitId?: string; baseCommitId?: string; deviceId?: string; serial?: string;
 }): Promise<boolean> {
   const [row] = await db.select({ m: volumeMounts, sbxDeleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)` })
@@ -425,6 +425,10 @@ export async function reportMount(hostId: string, mountId: string, r: {
   const now = new Date();
   let state: string = r.state;
   if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted) state = 'parked';
+  // A host that restarted reports the mounts whose uncommitted data went
+  // with it: the volume is its last commit (contract 2.3). A gone sandbox
+  // ends the row; a live one keeps it for the next start to remount at head.
+  if (r.state === 'lost' && row.sbxDeleted) state = 'unmounted';
   const set: Record<string, unknown> = { state, dirtyBytes: Math.max(0, Number(r.dirtyBytes ?? 0)), updatedAt: now, error: r.error ?? null };
   if (r.lastCommitId) set.lastCommitId = r.lastCommitId;
   if (r.lastCommitAt) set.lastCommitAt = new Date(r.lastCommitAt);

@@ -736,6 +736,7 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 		// control plane settles the mount with the sandbox.
 		log.Printf("[vold] %s/g%d: state from an earlier boot; uncommitted data is gone", st.MountID, st.Generation)
 		_ = os.RemoveAll(dir)
+		go d.reportLost(st.MountID, st.Generation)
 		return nil, nil
 	}
 	m, err := d.load(dir)

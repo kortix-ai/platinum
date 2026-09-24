@@ -34,7 +34,8 @@ const CommitBody = IntentBody.extend({
   stats: z.record(z.unknown()).default({}),
 });
 const ReportBody = z.object({
-  state: z.enum(['mounted', 'unflushed', 'unmounted']), dirtyBytes: z.number().nonnegative().default(0),
+  // lost: the host restarted and dropped the mount's uncommitted data.
+  state: z.enum(['mounted', 'unflushed', 'unmounted', 'lost']), dirtyBytes: z.number().nonnegative().default(0),
   lastCommitId: z.string().max(64).nullish(), lastCommitAt: z.string().max(64).nullish(), error: z.string().max(4000).nullish(),
   // What the device serves (sent with "mounted"). A memory resume reopens the
   // generation its snapshot recorded, not the one the start re-pointed.

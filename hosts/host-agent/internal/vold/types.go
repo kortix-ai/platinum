@@ -167,7 +167,7 @@ type HeadResp struct {
 }
 
 type MountReport struct {
-	State        string `json:"state"` // mounted | unflushed | unmounted
+	State        string `json:"state"` // mounted | unflushed | unmounted | lost
 	DirtyBytes   int64  `json:"dirtyBytes"`
 	LastCommitID string `json:"lastCommitId,omitempty"`
 	LastCommitAt string `json:"lastCommitAt,omitempty"`

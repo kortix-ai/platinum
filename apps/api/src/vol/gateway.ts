@@ -28,9 +28,10 @@ export class GatewayError extends Error {
 export type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null };
 type GatewayHost = { id: string; url: string };
 
-/** Healthy vol-capable hosts: ready, beating within 60 s, not cordoned. */
+/** Healthy vol-capable hosts: ready, beating within 60 s, not cordoned, and reachable from this CP on :18048 (a host that beats but cannot be dialled would take every file call down with it). */
 const HEALTHY = sql`h.state = 'ready' AND h.vol_v >= 1 AND h.last_heartbeat > now() - interval '60 seconds'
-  AND COALESCE(h.metadata->>'cordoned', '') <> 'true' AND h.vol_config_fingerprint IS NOT NULL`;
+  AND COALESCE(h.metadata->>'cordoned', '') <> 'true' AND h.vol_config_fingerprint IS NOT NULL
+  AND COALESCE(h.proxy_reachable, true)`;
 
 /**
  * A random healthy gateway candidate. With a fingerprint, only hosts on that
