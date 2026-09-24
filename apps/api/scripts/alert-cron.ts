@@ -187,6 +187,8 @@ export interface Metrics {
   /** ready-host population, for the all-silent-at-once discrimination above */
   readyHosts: number;
   queueBacklog: number;
+  /** Backlog on hosts that have picked up NOTHING recently — a wedge, not a throttle. */
+  queueStalled: number;
   failedCommands: number;
   fullHosts: number;
   ourDbConns: number;
@@ -550,6 +552,35 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
         LEFT JOIN hosts h ON h.id = c.host_id
         WHERE c.status = 'pending' AND c.created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})
           AND (h.id IS NULL OR h.last_heartbeat > now() - make_interval(mins => ${cfg.hostSilentMin}))`],
+    // DEPTH IS NOT A FAULT, and pretending it is cost us a 5:31 PM page on
+    // 2026-09-24 for a fleet that was working perfectly.
+    //
+    // sandbox.archive is capped at 4 in flight PER HOST on purpose — an archive
+    // is a multi-GB S3 upload and an uncapped wave saturates the host's uplink.
+    // So a bulk archive legitimately parks commands in 'pending': that day all
+    // four hosts sat at exactly 4 in flight, completed 5/13/10/15/16/17 archives
+    // per 5 min with ZERO failures, heartbeated every 3-24 s, and the queue still
+    // grew because Kortix enqueued faster (30/5 min) than the cap drains
+    // (~17/5 min). queueBacklog > 0 fired on all of it. Every field an operator
+    // checks said healthy; the only thing wrong was the threshold.
+    //
+    // The real fault is a host that is UP and picking up NOTHING. That is the
+    // wedge this alert was written for — and it is invisible in a depth count,
+    // because a throttled host and a wedged host both have deep queues. So ask
+    // the question that separates them: has this host claimed ANY command in the
+    // backlog window? A throttled host has (it is finishing 4 at a time); a
+    // wedged one has not.
+    //
+    // Orphans keep counting: a command whose host row is gone has nobody to pick
+    // it up, which is stalled by definition and never merely throttled.
+    ['queueStalled', sql`SELECT count(*)::int AS n FROM host_commands c
+        LEFT JOIN hosts h ON h.id = c.host_id
+        WHERE c.status = 'pending' AND c.created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})
+          AND (h.id IS NULL OR h.last_heartbeat > now() - make_interval(mins => ${cfg.hostSilentMin}))
+          AND (h.id IS NULL OR NOT EXISTS (
+                SELECT 1 FROM host_commands p
+                 WHERE p.host_id = c.host_id
+                   AND p.picked_at > now() - make_interval(mins => ${cfg.queueBacklogMin})))`],
     // Only NON-benign failures may page.
     //
     // isBenignCommandFailure() already classifies expected races (a backup whose
@@ -1331,7 +1362,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1431,9 +1462,14 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.cpSamplerStaleSec >= 180)
     alerts.push({ key: 'cp_sampler_stale', severity: 'critical', count: Math.round(m.cpSamplerStaleSec),
       message: `the control plane has not written a status sample for ${Math.round(m.cpSamplerStaleSec)}s — the CP process itself is wedged or dead, NOT the fleet. Hosts will look healthy because they are. Check the CP: pool saturation ([pool:req]/[pool:ctl] SATURATED), memory pressure ([mem] rss= on the CP journal), then systemctl status platinum-control-plane@*` });
-  if (m.queueBacklog > 0)
-    alerts.push({ key: 'queue_backlog', severity: 'warning', count: m.queueBacklog,
-      message: `${m.queueBacklog} command(s) pending >${cfg.queueBacklogMin}m unpicked (queue backing up)` });
+  // Fire on the WEDGE, not the depth. See the queueStalled query for the
+  // 2026-09-24 page this replaces. The depth still rides along in the message,
+  // because it is the first thing an operator wants once the alert is real.
+  if (m.queueStalled > 0)
+    alerts.push({ key: 'queue_backlog', severity: 'warning', count: m.queueStalled,
+      message: `${m.queueStalled} command(s) pending >${cfg.queueBacklogMin}m on host(s) that are UP but have claimed nothing in that window `
+        + `(total backlog ${m.queueBacklog}). This is a wedged or orphaned queue, not a throttle — a host draining a capped `
+        + `op (sandbox.archive is 4 in flight per host) keeps claiming work and does not appear here.` });
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
