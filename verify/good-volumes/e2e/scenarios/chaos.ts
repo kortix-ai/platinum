@@ -13,14 +13,28 @@ export const chaosScenarios: Scenario[] = [
     async run(ctx) {
       const v = await ctx.volume();
       const s = await ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } } });
+      // Whichever commit uploads the data (a flush commit during the write or
+      // the explicit one after it), the agent dies while it is uploading.
+      const uploading = hostctl.awaitLog(ctx.rig.hosts[0].alias, /uploading [0-9]+ dirty blocks/, 60_000);
+      await Bun.sleep(1500); // the journal follower is attached
       await s.sh(`dd if=/dev/urandom of=${D}/big bs=1M count=512 status=none`);
-      const commit = s.commit(D).catch((e) => e);
-      await hostctl.awaitLog(ctx.rig.hosts[0].alias, /vold.*upload/i, 10_000);
+      const want = await s.out(`sha256sum ${D}/big | cut -c1-64`);
+      await uploading;
       await hostctl.killAgent(ctx.rig.hosts[0].alias);
-      const r = await commit;
+      const r = await s.commit(D).catch((e) => e);
+      ctx.log(`   commit across the agent kill: ${r instanceof Error ? String(r).slice(0, 160) : `${r.outcome} ${r.commit_id}`}`);
+      // The upload runs in the volume daemon, which the agent kill leaves
+      // alone: the same epoch finishes under its own commit id.
+      await ctx.until('the interrupted commit lands', async () => (await ctx.api.stat(v.id, '/big').catch(() => null))?.size === 512 * MiB, 120_000, 1000);
+      // Checked from a reader on the other host: 512 MiB through the driver's
+      // link would take minutes on the rig.
+      const reader = await ctx.sandbox({ host: 1, volumes: { [D]: { volume: v.name, read_only: true } } });
+      ctx.eq(await reader.out(`sha256sum ${D}/big | cut -c1-64`), want, 'the committed file is complete');
       const hist = await ctx.api.history(v.id, { limit: 50, include_side: true });
-      ctx.eq(hist.commits.filter((c) => c.author.mount_id && c.kind !== 'init').length, 1, 'exactly one commit row for the interrupted commit');
-      ctx.check(!(r instanceof Error) || (await ctx.api.stat(v.id, '/big')).size === 512 * MiB, 'the commit finished after the agent came back');
+      const ids = hist.commits.map((c) => c.id);
+      ctx.eq(new Set(ids).size, ids.length, 'no commit recorded twice');
+      if (!(r instanceof Error)) ctx.check(ids.includes(r.commit_id), 'the answered commit is in the history');
+      ctx.eq((await ctx.api.sandboxMount(s.id, D)).state, 'mounted', 'the mount is not left unflushed');
     },
   },
   {
@@ -30,9 +44,11 @@ export const chaosScenarios: Scenario[] = [
       const [a, b] = await Promise.all([0, 1].map((h) => ctx.sandbox({ host: h, volumes: { [D]: { volume: v.name } } })));
       await guestWrite(b, `${D}/b`, 'b'); const rb = await b.commit(D);
       await guestWrite(a, `${D}/a`, 'a');
+      // The merge runs on the volume's gateway host, whichever that is.
+      const gw = Promise.any(ctx.rig.hosts.slice(0, 2).map((h) => hostctl.awaitLog(h.alias, /op=volume\.gateway\.merge/, 15_000).then(() => h.alias)));
+      await Bun.sleep(1500); // the journal followers are attached
       const pending = a.commit(D);
-      await hostctl.awaitLog(ctx.rig.hosts[0].alias, /merge/i, 10_000);
-      await hostctl.killAgent(ctx.rig.hosts[0].alias);
+      await hostctl.killAgent(await gw);
       const ra = await pending;
       const authored = new Map([[rb.commit_id, { writes: new Map([['/b', 'b']]), deletes: new Set<string>() }], [ra.commit_id, { writes: new Map([['/a', 'a']]), deletes: new Set<string>() }]]);
       const r = await replayAndCompare(ctx.api, v.id, authored);
@@ -90,10 +106,13 @@ export const chaosScenarios: Scenario[] = [
       const data = bytes(3, 32 * MiB);
       await ctx.api.write(v.id, '/seed.bin', data);
       await s.pull(D);
-      await s.sh(`cp ${D}/seed.bin ${D}/copy.bin`);
+      const uploading = hostctl.awaitLog(ctx.rig.hosts[0].alias, /uploading [0-9]+ dirty blocks/, 30_000);
+      await Bun.sleep(1500); // the journal follower is attached
+      await s.sh(`cp ${D}/seed.bin ${D}/copy.bin && sync ${D}/copy.bin`);
       const commit = s.commit(D);
-      await hostctl.awaitLog(ctx.rig.hosts[0].alias, /PutBlock|upload/i, 10_000);
-      await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { org_id: ctx.rig.orgId } });
+      await uploading;
+      const gc = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { org_id: ctx.rig.orgId }, timeoutMs: 600_000 });
+      ctx.log(`   gc during the commit: ${JSON.stringify(gc).slice(0, 300)}`);
       await commit;
       const back = await ctx.api.read(v.id, '/copy.bin');
       ctx.eq(back.body.length, data.length, 'read-back after GC is complete');

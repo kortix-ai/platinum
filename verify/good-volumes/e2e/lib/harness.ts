@@ -181,7 +181,12 @@ export async function runScenarios(list: Scenario[], o: { only?: string[]; skipT
       await s.run(ctx);
     } catch (e) {
       if (e instanceof Skip) { status = 'skip'; error = e.message; }
-      else { status = 'fail'; error = e instanceof ApiError ? e.message : String((e as Error)?.stack ?? e); }
+      else {
+        status = 'fail';
+        // A DOMException (a fetch timeout) has an empty stack; name it then.
+        const err = e as Error;
+        error = e instanceof ApiError ? e.message : (err?.stack || `${err?.name ?? 'Error'}: ${err?.message ?? String(e)}`);
+      }
     } finally {
       await ctx.runCleanups();
     }
