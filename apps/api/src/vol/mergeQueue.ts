@@ -58,7 +58,7 @@ const OUTAGE = new RegExp([
 // classification of its own, and only for a while (MERGE_MAX_UNATTRIBUTED).
 const TRANSIENT = new RegExp([
   'timeout', 'timed out', 'deadline exceeded', 'connection (refused|reset|closed)', 'broken pipe', '\\bEOF\\b',
-  'no such host', 'tls handshake', 'temporar', 'throttl', 'slow ?down', 'service ?unavailable', 'internal ?error',
+  'no such host', 'server misbehaving', 'dial tcp', 'i/o timeout', 'network is unreachable', 'no route to host', 'tls handshake', 'temporar', 'throttl', 'slow ?down', 'service ?unavailable', 'internal ?error',
   'request ?timeout', '\\b50[0234]\\b', 'unavailable', 'merge complete', 'context canceled',
 ].join('|'), 'i');
 

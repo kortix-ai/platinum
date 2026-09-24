@@ -26,6 +26,10 @@ describe('classifyMergeFailure', () => {
     ['the reaper timed the command out', 'command exceeded its visibility timeout', null, { failedJobId: null, transient: true }],
     ['the gateway host was lost', 'gateway host lost before the merge finished', null, { failedJobId: null, transient: true }],
     ['an unnamed content error', 'fsck-ro: image is corrupt', null, { failedJobId: null, transient: false }],
+    // A broken host resolver, from a gateway that did not classify it: a
+    // lone job was parked for this on the rig.
+    ['the host resolver is down', 'volgw: base image: volimg: load x/image.json: Get "https://s3/x": dial tcp: lookup s3 on [fd7a::53]:53: server misbehaving',
+      null, { failedJobId: null, transient: true, guessed: true }],
   ];
   for (const [name, err, result, want] of cases) test(name, () => expect(classifyMergeFailure(err, result)).toEqual(want));
 });

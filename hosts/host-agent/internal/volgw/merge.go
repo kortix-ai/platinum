@@ -91,7 +91,10 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	start := time.Now()
 	s, err := g.open(ctx, r.OrgID, r.VolumeID, r.Head, r.NewCommitID)
 	if err != nil {
-		return nil, err
+		// The head is no job's bytes: a store or DNS outage here must come
+		// back as one (retryable), or the CP charges a lone job for it and
+		// parks it after a few minutes of outage.
+		return nil, batchFailed(err)
 	}
 	defer s.abort()
 	view := volimg.NewHeadView(s.baseIdx)

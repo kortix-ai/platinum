@@ -3,6 +3,8 @@ package volgw
 import (
 	"context"
 	"errors"
+	"net"
+	"net/url"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -37,5 +39,30 @@ func TestMergeLoadPanicFailsTheJob(t *testing.T) {
 		if !errors.As(jobFailed(jobs[i].JobID, in.err), &ae) || ae.Code != "merge_job_failed" || ae.Extra["failedJobId"] != jobs[i].JobID || ae.Extra["retryable"] != false {
 			t.Fatalf("job %d: blame = %v", i, ae)
 		}
+	}
+}
+
+// dnsDownStore fails every read the way the object store client does when
+// the host's resolver is broken.
+type dnsDownStore struct{ *volimg.MemStore }
+
+func (dnsDownStore) GetFile(context.Context, string) ([]byte, error) {
+	return nil, &url.Error{Op: "Get", URL: "https://s3.example/k", Err: &net.OpError{Op: "dial", Net: "tcp",
+		Err: &net.DNSError{Err: "server misbehaving", Name: "s3.example", Server: "[fd7a::53]:53"}}}
+}
+
+// A merge whose head cannot be read for an outage names it as one: the CP
+// charges nobody, instead of parking a lone job for the resolver's fault.
+func TestMergeHeadOutageIsRetryable(t *testing.T) {
+	g, err := New(Config{Store: dnsDownStore{volimg.NewMemStore()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := volimg.CommitRef{CommitID: "vc_x", ImageSha: volimg.Sum([]byte("i")).String(), IndexSha: volimg.Sum([]byte("x")).String(), SizeBytes: 1 << 30}
+	_, err = g.Merge(context.Background(), MergeReq{VolumeID: "vol", OrgID: "org", Head: ref, NewCommitID: "vc_new",
+		Jobs: []MergeJob{{JobID: "vj_1", Side: ref, Base: ref}}})
+	r, ok := ErrorResult(err)
+	if !ok || r["code"] != "unavailable" || r["retryable"] != true || r["failedJobId"] != nil {
+		t.Fatalf("result = %v (err %v), want a retryable outage that blames no job", r, err)
 	}
 }
