@@ -185,7 +185,10 @@ const subPath: Scenario = {
     ctx.eq(await ctx.api.readText(v.id, '/outside.txt'), 'keep', 'files outside the prefix untouched');
     await expectError(() => ctx.api.read(v.id, '/users/42/root-link'), 409, 'not_a_file');
     await expectError(() => ctx.api.attach(s.id, '/esc', { volume: v.name, subdir: '/../x' }), 400, 'bad_request');
-    if (process.env.GV_SLOW) {
+    const lim = await ctx.api.limits();
+    if (process.env.GV_SLOW && lim.max_bytes_per_volume <= lim.subdir_max_bytes) {
+      ctx.log(`   (>${lim.subdir_max_bytes} B sub_path refusal needs a volume larger than that; this org's cap is ${lim.max_bytes_per_volume} B)`);
+    } else if (process.env.GV_SLOW) {
       // A >10 GiB subtree made of ONE repeated block: the upload dedupes to a single PUT.
       const block = bytes(7, MiB), n = 10 * 1024 + 1;
       const plan = { overwrite: true, files: [{ path: '/big/f', size: n * MiB, blocks: Array(n).fill(new Bun.CryptoHasher('sha256').update(block).digest('hex')) }] };
@@ -279,7 +282,8 @@ const lifecycle: Scenario = {
     const s = await ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } } });
 
     await guestWrite(s, `${D}/p.txt`, 'dirty-before-pause');
-    await ctx.api.lifecycle(s.id, 'pause'); await ctx.waitState(s.id, 'paused', 60_000);
+    // /pause is /stop with the memory image kept: the state it lands in is 'stopped'.
+    await ctx.api.lifecycle(s.id, 'pause'); await ctx.waitState(s.id, 'stopped', 60_000);
     ctx.eq(await ctx.api.readText(v.id, '/p.txt'), 'dirty-before-pause', 'pause runs a final commit');
     await ctx.api.lifecycle(s.id, 'resume'); await ctx.waitState(s.id, 'running', 60_000);
     ctx.eq(await s.out(`cat ${D}/p.txt`), 'dirty-before-pause', 'resume keeps the mount');
