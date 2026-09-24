@@ -139,6 +139,10 @@ type Mount struct {
 	stopOnce *sync.Once
 	loopDone chan struct{}
 	closed   atomic.Bool
+	// reopened: a later Open took this closed generation over with a new
+	// Mount. This one's reports are stale from then on (an "unmounted" from
+	// its drain would park the live mount the reopen just reported).
+	reopened atomic.Bool
 	lastThaw atomic.Int64 // unix nanos
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]

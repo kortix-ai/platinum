@@ -397,3 +397,23 @@ func TestTornStateIsReportedLost(t *testing.T) {
 		t.Fatalf("reports = %v, want one lost report for g3", cp.got)
 	}
 }
+
+// A closed generation's drain can finish while a start reopens it. The old
+// Mount's "unmounted" report would then land after the new one's "mounted"
+// and park a live mount (every commit refused until the next start). Once
+// reopened, the old Mount reports nothing.
+func TestReopenedMountReportsNothing(t *testing.T) {
+	cp := &lostCP{}
+	m := newTestMount(t, 4*BlockSize)
+	m.d.cfg.CP = cp
+	m.closed.Store(true)
+	m.st.Closed = true
+	m.report(context.Background())
+	m.reopened.Store(true)
+	m.report(context.Background())
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if len(cp.got) != 1 || cp.got[0] != "vm_test g1 unmounted" {
+		t.Fatalf("reports = %v, want only the one before the reopen", cp.got)
+	}
+}

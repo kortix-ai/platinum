@@ -1014,7 +1014,7 @@ func (d *Daemon) reportLost(mountID string, gen int) {
 
 // report tells the control plane where the mount stands.
 func (m *Mount) report(ctx context.Context) {
-	if m.d.cfg.CP == nil {
+	if m.d.cfg.CP == nil || m.reopened.Load() {
 		return
 	}
 	s := m.Stats()
