@@ -57,10 +57,13 @@ type Policy struct {
 // sync before a freeze.
 const VolCapability = 2
 
-// Inline metadata bounds: a commit whose metadata is larger (or has more
-// objects) uploads it in the commit's own wave, as before.
+// Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
+// whose metadata is larger (or has more objects) uploads it in the commit's
+// own wave, as before. A map segment is 128 KiB raw and a small ext4 change
+// touches two or three (journal and data), so 1 MiB covers those plus the
+// image and the index pages.
 const (
-	InlineMetaMaxBytes   = 256 << 10
+	InlineMetaMaxBytes   = 1 << 20
 	InlineMetaMaxObjects = 64
 )
 

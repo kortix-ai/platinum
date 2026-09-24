@@ -22,8 +22,13 @@ import { captureMessage } from '../observability';
 
 /** The host vol capability version that sends inline metadata, pending blocks and serves volume.flush_l2. */
 export const VOL_V_INLINE_META = 2;
-/** Most metadata bytes one commit may carry inline (decoded). */
-export const META_INLINE_MAX_BYTES = 256 * 1024;
+/**
+ * Most metadata bytes one commit may carry inline (decoded). A map segment is
+ * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
+ * three of them (the journal and the data), so this leaves room for those
+ * plus image.json and the index pages.
+ */
+export const META_INLINE_MAX_BYTES = 1024 * 1024;
 /** Most metadata objects one commit may carry inline. */
 export const META_INLINE_MAX_ENTRIES = 64;
 /** The CP flushes what the host has not reported flushed after this long. */
