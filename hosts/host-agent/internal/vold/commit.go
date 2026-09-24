@@ -1386,6 +1386,11 @@ func (m *Mount) loop() {
 			if !flushAt.IsZero() && !activeDirty {
 				flushAt = time.Time{}
 			}
+			if len(waiters) > 0 && flushWake == nil {
+				// A caller held back only by the minimum interval: wake when
+				// it lapses, not on the next tick.
+				flushWake = time.After(time.Until(lastStart.Add(minInterval())))
+			}
 			if now.After(jobsAt) {
 				// A side commit the control plane parked is resubmitted here
 				// even when nobody waits for it.
@@ -1403,6 +1408,7 @@ func (m *Mount) loop() {
 			continue
 		}
 		o.Reason = reason
+		prevStart := lastStart
 		lastStart = now
 		dirtySince = time.Time{}
 		flushAt = time.Time{}
@@ -1420,6 +1426,11 @@ func (m *Mount) loop() {
 		}
 		if err == nil && res.Outcome != "noop" {
 			lastRes, lastResAt = res, time.Now()
+		}
+		if err == nil && res.Outcome == "noop" {
+			// The minimum interval paces commits that store something; a
+			// noop stored nothing, so the next caller need not wait for it.
+			lastStart = prevStart
 		}
 		for _, w := range batch {
 			r := res
