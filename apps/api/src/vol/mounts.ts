@@ -416,10 +416,12 @@ export async function reportMount(hostId: string, mountId: string, r: {
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1);
   if (!row) return false;
-  // A report from an older device generation (the one a pull just replaced
-  // closing behind it) says nothing about the mount as it now stands; taken
-  // as current it parked a live mount, and its next commit was refused.
-  if (r.generation && r.generation < row.m.generation) return true;
+  // An unmounted or unflushed report from an older device generation (the
+  // one a pull just replaced, closing behind it) says nothing about the mount
+  // as it now stands; taken as current it parked a live mount, and its next
+  // commit was refused. A mounted report stays authoritative whatever its
+  // generation: a memory resume serves the snapshot's.
+  if (r.state !== 'mounted' && r.generation && r.generation < row.m.generation) return true;
   const now = new Date();
   let state: string = r.state;
   if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted) state = 'parked';

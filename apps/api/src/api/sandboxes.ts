@@ -5971,6 +5971,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const throttledClone = await spawnThrottled(c, auth);
     if (throttledClone) return throttledClone;
 
+    // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
+    // Checked first, as fork does: the refusal holds whatever snapshot exists.
+    const blocking = await mountsBlockingMemoryClone(id);
+    if (blocking.length) {
+      return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be cloned from memory; detach its volumes first', { mounts: blocking });
+    }
     let snapId = body.snapshot_id;
     if (!snapId) {
       const [latest] = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1);
@@ -5984,11 +5990,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!own) return c.json({ error: 'snapshot not found for this sandbox' }, 404);
     }
 
-    // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
-    const blocking = await mountsBlockingMemoryClone(id);
-    if (blocking.length) {
-      return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be cloned from memory; detach its volumes first', { mounts: blocking });
-    }
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
     // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
