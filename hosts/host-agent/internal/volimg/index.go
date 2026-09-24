@@ -13,6 +13,7 @@ import (
 type Index struct {
 	st   BlockStore
 	org  string
+	vol  string // the volume it was loaded for (the metadata fallback's authority)
 	Root *Root
 	Sha  string
 	Raw  []byte
@@ -34,7 +35,7 @@ func LoadIndexAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (
 			return &Index{st: st, org: org, Root: x.Root, Sha: x.Sha, Raw: x.Raw}, nil
 		}
 	}
-	raw, err := st.GetFile(ctx, dir+"/index.bin")
+	raw, err := GetFileSha(ctx, st, dir+"/index.bin", "index", org, wantSha)
 	if err != nil {
 		return nil, fmt.Errorf("volimg: load %s/index.bin: %w", dir, err)
 	}
@@ -53,7 +54,12 @@ func LoadIndexAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (
 
 // LoadIndex loads the index a CommitRef names.
 func LoadIndex(ctx context.Context, st BlockStore, org, volumeID string, ref CommitRef) (*Index, error) {
-	return LoadIndexAt(ctx, st, org, RefDir(org, volumeID, ref), ref.IndexSha)
+	x, err := LoadIndexAt(WithVolume(ctx, volumeID), st, org, RefDir(org, volumeID, ref), ref.IndexSha)
+	if err != nil {
+		return nil, err
+	}
+	x.vol = volumeID
+	return x, nil
 }
 
 // ---- decoded caches ----
@@ -111,7 +117,7 @@ func (x *Index) loadPage(ctx context.Context, i int) ([]Entry, error) {
 	if p, ok := pageCache.get(sha); ok {
 		return p, nil
 	}
-	raw, err := x.st.GetMeta(ctx, KindIdx, x.org, sha)
+	raw, err := x.st.GetMeta(WithVolume(ctx, x.vol), KindIdx, x.org, sha)
 	if err != nil {
 		return nil, fmt.Errorf("volimg: index page: %w", err)
 	}
@@ -128,7 +134,7 @@ func (x *Index) loadInoPage(ctx context.Context, i int) ([]InoRow, error) {
 	if p, ok := inoPageCache.get(sha); ok {
 		return p, nil
 	}
-	raw, err := x.st.GetMeta(ctx, KindIdx, x.org, sha)
+	raw, err := x.st.GetMeta(WithVolume(ctx, x.vol), KindIdx, x.org, sha)
 	if err != nil {
 		return nil, fmt.Errorf("volimg: ino page: %w", err)
 	}
@@ -457,7 +463,7 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 		uploads = append(uploads, Upload{Kind: KindIdx, Raw: u.raw})
 	}
 	raw := root.Encode()
-	x := &Index{st: st, org: org, Root: root, Raw: raw, Sha: Sum(raw).String()}
+	x := &Index{st: st, org: org, vol: base.vol, Root: root, Raw: raw, Sha: Sum(raw).String()}
 	rootCache.put(x.Sha, x)
 	return x, uploads, nil
 }

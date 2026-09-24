@@ -190,7 +190,7 @@ func LoadImageAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (
 			return m, nil
 		}
 	}
-	raw, err := st.GetFile(ctx, dir+"/image.json")
+	raw, err := GetFileSha(ctx, st, dir+"/image.json", "image", org, wantSha)
 	if err != nil {
 		return nil, fmt.Errorf("volimg: load %s/image.json: %w", dir, err)
 	}
@@ -249,7 +249,7 @@ func rememberImage(sha string, m *ImageMap) {
 
 // LoadImage loads the image a CommitRef names.
 func LoadImage(ctx context.Context, st BlockStore, org, volumeID string, ref CommitRef) (*ImageMap, error) {
-	return LoadImageAt(ctx, st, org, RefDir(org, volumeID, ref), ref.ImageSha)
+	return LoadImageAt(WithVolume(ctx, volumeID), st, org, RefDir(org, volumeID, ref), ref.ImageSha)
 }
 
 // SaveImage uploads the rewritten segments and then image.json into dir.

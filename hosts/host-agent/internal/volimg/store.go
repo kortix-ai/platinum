@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,7 +28,9 @@ const (
 )
 
 // ErrNotFound is returned when an object is in none of org, trash, _platform.
-var ErrNotFound = errors.New("volimg: object not found")
+// It is an fs.ErrNotExist, so callers that only know the standard library
+// can tell a missing object from a failed read.
+var ErrNotFound = fmt.Errorf("volimg: object not found: %w", fs.ErrNotExist)
 
 // BlockStore is the storage surface vold and the gateway share. Get, Put and
 // Has address image blocks; the Meta calls address map segments and index
@@ -78,6 +81,125 @@ type S3Store struct {
 
 	puts   atomic.Int64 // PUTs in flight
 	hedges atomic.Int64 // hedge requests in flight
+
+	fallback atomic.Pointer[MetaFallback]
+	blockFB  atomic.Pointer[BlockFallback]
+}
+
+// BlockFallback reads a block S3 does not have yet: one a fast-acked commit
+// holds on its writer and the regional L2 until its PUT lands. The store
+// verifies the bytes against sha.
+type BlockFallback func(ctx context.Context, org, sha string) ([]byte, error)
+
+// blockWait is how long a block read waits for a fast-acked block to reach
+// S3 (or the L2) before it reports the block missing.
+const blockWait = 30 * time.Second
+
+// SetBlockFallback installs the fallback for blocks S3 does not have. With
+// one installed, a missing block is retried (fallback, then S3) for up to
+// blockWait before the read fails.
+func (s *S3Store) SetBlockFallback(f BlockFallback) {
+	if f == nil {
+		s.blockFB.Store(nil)
+		return
+	}
+	s.blockFB.Store(&f)
+}
+
+// waitBlock retries a missing block through the fallback and S3.
+func (s *S3Store) waitBlock(ctx context.Context, org string, sha SHA) ([]byte, error) {
+	f := s.blockFB.Load()
+	if f == nil {
+		return nil, ErrNotFound
+	}
+	deadline := time.Now().Add(blockWait)
+	for i := 0; ; i++ {
+		if b, err := (*f)(ctx, org, sha.String()); err == nil && Sum(b) == sha {
+			return b, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, ErrNotFound
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(min(time.Duration(i+1)*250*time.Millisecond, 2*time.Second)):
+		}
+		raw, err := s.getObject(ctx, KindBlocks, org, sha)
+		if err == nil || !errors.Is(err, ErrNotFound) {
+			return raw, err
+		}
+	}
+}
+
+// MetaFallback reads a metadata object the control plane still holds: a
+// commit acknowledged with its metadata inline whose flush to S3 has not
+// landed yet. kind is "image" (image.json), "index" (index.bin), "maps" or
+// "idx". The store verifies the bytes against sha.
+type MetaFallback func(ctx context.Context, kind, org, sha string) ([]byte, error)
+
+// SetMetaFallback installs the fallback for metadata S3 does not have.
+func (s *S3Store) SetMetaFallback(f MetaFallback) {
+	if f == nil {
+		s.fallback.Store(nil)
+		return
+	}
+	s.fallback.Store(&f)
+}
+
+// metaFallback asks the fallback for kind/sha and verifies what it returns.
+func (s *S3Store) metaFallback(ctx context.Context, kind, org, sha string) ([]byte, error) {
+	f := s.fallback.Load()
+	if f == nil {
+		return nil, ErrNotFound
+	}
+	b, err := (*f)(ctx, kind, org, sha)
+	if err != nil {
+		return nil, err
+	}
+	if got := Sum(b).String(); got != sha {
+		return nil, fmt.Errorf("volimg: %s %s from the control plane hashes to %s", kind, sha, got)
+	}
+	return b, nil
+}
+
+type volumeCtxKey struct{}
+
+// WithVolume names the volume whose metadata reads under ctx are for: the
+// control plane serves its metadata fallback only to hosts that mount the
+// volume or are its gateway, so the fallback needs the volume.
+func WithVolume(ctx context.Context, volumeID string) context.Context {
+	if volumeID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, volumeCtxKey{}, volumeID)
+}
+
+// VolumeOf is the volume WithVolume named, or "".
+func VolumeOf(ctx context.Context) string {
+	v, _ := ctx.Value(volumeCtxKey{}).(string)
+	return v
+}
+
+// GetFileSha reads a commit file (image.json or index.bin, kind "image" or
+// "index") whose bytes hash to sha. When S3 has no such object yet, a store
+// with a metadata fallback asks the control plane.
+func GetFileSha(ctx context.Context, st BlockStore, key, kind, org, sha string) ([]byte, error) {
+	b, err := st.GetFile(ctx, key)
+	if err == nil || sha == "" || !errors.Is(err, ErrNotFound) {
+		return b, err
+	}
+	fb, ok := st.(interface {
+		metaFallback(ctx context.Context, kind, org, sha string) ([]byte, error)
+	})
+	if !ok {
+		return nil, err
+	}
+	raw, ferr := fb.metaFallback(ctx, kind, org, sha)
+	if ferr != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 type knownKey struct {
@@ -612,6 +734,9 @@ func (s *S3Store) Get(ctx context.Context, org, shaHex string) ([]byte, error) {
 		}
 	}
 	raw, err := s.getObject(ctx, KindBlocks, org, sha)
+	if errors.Is(err, ErrNotFound) {
+		raw, err = s.waitBlock(ctx, org, sha)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -631,6 +756,11 @@ func (s *S3Store) GetMeta(ctx context.Context, kind Kind, org, shaHex string) ([
 		return b, nil
 	}
 	raw, err := s.getObject(ctx, kind, org, sha)
+	if errors.Is(err, ErrNotFound) {
+		if fb, ferr := s.metaFallback(ctx, string(kind), org, shaHex); ferr == nil {
+			raw, err = fb, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
