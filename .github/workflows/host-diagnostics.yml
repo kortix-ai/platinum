@@ -70,8 +70,35 @@ jobs:
           echo "host_agent_unit_state:"
           systemctl show platinum-host-agent \
             -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts 2>/dev/null || true
-          echo "cloud_hypervisor_processes=$(ps -eo comm= | grep -cx 'cloud-hypervisor' || true)"
+          # ps and pgrep read /proc/<pid>/cmdline, which blocks for good behind a
+          # task stuck in uninterruptible I/O (51.158.248.122, 2026-09-24: this
+          # line hung until the job died). stat, comm, wchan and stack never
+          # block, and every probe below is bounded, so one wedged task cannot
+          # take the diagnosis down with it.
+          echo "cloud_hypervisor_processes=$(timeout 20 sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' | grep -cx 'cloud-hypervisor' || true)"
           echo "bridge_ports=$(find /sys/class/net/ptbr0/brif -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
+
+          echo "uninterruptible_tasks:"
+          sudo timeout 30 sh -c 'for t in /proc/[0-9]*/task/[0-9]*; do
+            [ "$(sed "s/.*) //" "$t/stat" 2>/dev/null | cut -d" " -f1)" = D ] || continue
+            p=${t%/task/*}
+            echo "--- pid=${p#/proc/} tid=${t##*/} comm=$(cat "$t/comm") wchan=$(cat "$t/wchan")"
+            head -n 12 "$t/stack"
+          done' 2>/dev/null | head -n 240 || true
+
+          echo "kernel_hung_task_and_io_errors:"
+          sudo timeout 15 dmesg -T 2>/dev/null \
+            | grep -Ei 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|Buffer I/O|reset controller|fuse' \
+            | tail -n 60 || true
+
+          echo "fuse:"
+          grep -E ' fuse(\.[a-z0-9_-]+)? ' /proc/mounts || true
+          sudo timeout 10 sh -c 'for c in /sys/fs/fuse/connections/*; do [ -e "$c/waiting" ] && echo "connection ${c##*/} waiting=$(cat "$c/waiting")"; done' || true
+
+          echo "io_pressure:"
+          cat /proc/pressure/io 2>/dev/null || true
+          echo "disk_usage:"
+          timeout 15 df -hP -x tmpfs -x devtmpfs -x overlay 2>/dev/null || echo "df did not answer within 15s: a mount is hung"
 
           antispoof_rules=$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null | grep -c 'drop' || true)
           echo "antispoof_drop_rules=$antispoof_rules"
