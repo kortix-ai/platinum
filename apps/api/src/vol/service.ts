@@ -411,33 +411,48 @@ export function enqueueNow(hostId: string, op: string, payload: unknown, sandbox
 export async function restorableCommit(vol: VolumeRecord, c: CommitRecord): Promise<CommitRecord> {
   if (c.onHead) return c;
   const [job] = await db.select().from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, c.id)).limit(1);
-  if (!job || job.subPath === '') return c;
-  if (job.state === 'done' && job.resultCommitId) {
+  // The commit row says so itself; the job row is the fallback for side
+  // commits recorded before volume_commits.sub_path existed.
+  const subPath = c.subPath || job?.subPath || '';
+  if (!subPath) return c;
+  if (job?.state === 'done' && job.resultCommitId) {
     const merged = await commitById(job.resultCommitId);
     if (merged && merged.volumeId === vol.id && !merged.purgedAt) return merged;
   }
   throw new VolConflict(409, 'conflict',
-    `commit ${c.id} holds only the sub_path mount's subdirectory and is not merged into the volume yet; use its merge commit once it lands`,
-    { commit_id: c.id, merge_state: job.state });
+    `commit ${c.id} holds only the sub_path mount's subdirectory; restore, fork or tag the merge commit that folded it into the volume instead`,
+    { commit_id: c.id, merge_state: job?.state ?? 'unknown' });
 }
 
 // ── stored-bytes budget ───────────────────────────────────────────────────
 
 /**
+ * Bytes reserved by open file writes and upload plans, and by upload plans
+ * that ended without a commit in the last 48 h: their blocks were staged in
+ * the org's namespace before any commit existed and stay there until the
+ * sweep reclaims them. A plan that did commit is counted by its commit.
+ */
+const PENDING_RESERVED = sql`pending_bytes > 0 AND (
+      (state = 'active' AND lease_expires_at > now())
+   OR (upload_id IS NOT NULL AND state <> 'done' AND COALESCE(finished_at, lease_expires_at) > now() - interval '48 hours'))`;
+
+/**
  * What a volume holds in object storage, as far as the control plane can
  * tell without listing it: the unique bytes the last sweep measured, plus
  * every byte commits uploaded since (dedup ignored, so this over-counts,
- * never under-counts), plus what is being added now.
+ * never under-counts), plus what writes and uploads have reserved.
  */
-export async function storedBytesEstimate(vol: VolumeRecord): Promise<number> {
-  const [r] = await db.execute(sql`
-    SELECT COALESCE(sum(COALESCE((stats->>'uploadedBytes')::bigint, (stats->>'uploaded_bytes')::bigint, 0)), 0)::bigint AS b
-      FROM volume_commits
-     WHERE volume_id = ${vol.id}
-       AND created_at > COALESCE((SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0)
-                                    FROM region_state WHERE key = 'vol.gc.block_sweep'), now() - interval '1 day')
+export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promise<number> {
+  const [r] = await ex.execute(sql`
+    SELECT (SELECT COALESCE(sum(COALESCE((stats->>'uploadedBytes')::bigint, (stats->>'uploaded_bytes')::bigint, 0)), 0)::bigint
+              FROM volume_commits
+             WHERE volume_id = ${vol.id}
+               AND created_at > COALESCE((SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0)
+                                            FROM region_state WHERE key = 'vol.gc.block_sweep'), now() - interval '1 day')) AS b,
+           (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
+             WHERE org_id = ${vol.orgId} AND volume_id = ${vol.id} AND ${PENDING_RESERVED}) AS p
   `) as any[];
-  return Number(vol.uniqueBytes ?? 0) + Number(r?.b ?? 0);
+  return Number(vol.uniqueBytes ?? 0) + Number(r?.b ?? 0) + Number(r?.p ?? 0);
 }
 
 /**
@@ -447,10 +462,10 @@ export async function storedBytesEstimate(vol: VolumeRecord): Promise<number> {
  * count, which is what keeps a small volume from holding terabytes of
  * history. Mount commits are never refused here: they carry a guest's writes.
  */
-export async function assertStoredBudget(vol: VolumeRecord, adding: number): Promise<void> {
+export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: Tx = db): Promise<void> {
   const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
   const cap = Number(vol.maxBytes ?? vol.sizeGb * GIB) * factor;
-  const est = await storedBytesEstimate(vol);
+  const est = await storedBytesEstimate(vol, ex);
   if (est + Math.max(0, adding) > cap) {
     throw new VolConflict(403, 'quota_exceeded',
       `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`,
@@ -458,14 +473,35 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number): Pro
   }
   const l = volLimits(vol.orgId);
   const orgCap = l.volMaxCount * l.volMaxGiB * GIB * factor;
-  const [o] = await db.execute(sql`
-    SELECT COALESCE(sum(unique_bytes), 0)::bigint AS b FROM volumes WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL
+  const [o] = await ex.execute(sql`
+    SELECT (SELECT COALESCE(sum(unique_bytes), 0)::bigint FROM volumes
+             WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL) AS b,
+           (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
+             WHERE org_id = ${vol.orgId} AND volume_id <> ${vol.id} AND ${PENDING_RESERVED}) AS p
   `) as any[];
-  const orgEst = Number(o?.b ?? 0) - Number(vol.uniqueBytes ?? 0) + est;
+  const orgEst = Number(o?.b ?? 0) + Number(o?.p ?? 0) - Number(vol.uniqueBytes ?? 0) + est;
   if (orgEst + Math.max(0, adding) > orgCap) {
     throw new VolConflict(403, 'quota_exceeded', `the organization stores about ${orgEst} bytes in volumes; its budget is ${orgCap}`,
       { limit: 'stored_bytes', max: orgCap, bytes: orgEst });
   }
+}
+
+/**
+ * Check the budget and reserve `adding` bytes in one step: the check and the
+ * intent that holds the reservation commit together under a per-org lock, so
+ * concurrent writes and plans cannot each pass a check that only one of them
+ * fits. Returns the open intent.
+ */
+export async function reserveStoredBytes(vol: VolumeRecord, adding: number, intent: {
+  hostId: string; commitId: string; baseCommitId: string;
+}): Promise<{ intentId: string }> {
+  const { beginIntent } = await import('./commits');
+  return db.transaction(async (tx: Tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
+    await assertStoredBudget(vol, adding, tx);
+    const r = await beginIntent({ volumeId: vol.id, orgId: vol.orgId, ...intent, pendingBytes: adding }, tx);
+    return { intentId: r.intentId };
+  });
 }
 
 // ── legacy volumes (the retired engines) ──────────────────────────────────

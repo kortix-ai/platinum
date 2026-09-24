@@ -282,7 +282,7 @@ const CHECK_KEYS = [
   'usageExportUnprunedAgeSec',
   'stuckStopping',
   // Volumes v1: committed data not where it should be.
-  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volCommitJsonLag',
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -1002,6 +1002,7 @@ describe('volumes v1 alerts', () => {
     [{ volSweepStaleSec: 37 * 3600 }, 'vol_sweep_stale'],
     [{ volSweepStaleSec: 25 * 3600 }, null],
     [{ volCommitJsonLag: 3 }, 'vol_commit_json_lag'],
+    [{ volSweepAborted: 2 }, 'vol_sweep_aborted'],
   ];
   for (const [delta, key] of cases) {
     test(`${JSON.stringify(delta)} -> ${key ?? 'nothing'}`, () => {

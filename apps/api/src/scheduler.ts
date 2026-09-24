@@ -376,9 +376,14 @@ export function incomingRootfsCeiling(diskGb: number, templateSizeBytes?: number
   return Math.max(requested, tpl);
 }
 
+// The volume daemon's share of the disk counts as committed too: the L1
+// block cache may grow to its limit (vol_l1_max_bytes) at any time, and the
+// overlays of read/write mounts (vol_overlay_bytes) grow for as long as S3 is
+// unreachable. Both are NULL on a host without volumes, and count as 0.
 export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_BYTES) => sql`
     COALESCE(
       (
+        COALESCE(vol_l1_max_bytes, 0) + COALESCE(vol_overlay_bytes, 0) +
         (SELECT COALESCE(SUM(GREATEST(
                   COALESCE(t.total_size_bytes, ${WORST_CASE_ROOTFS_BYTES}),
                   s.disk_gb::bigint * 1073741824

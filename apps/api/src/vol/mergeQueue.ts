@@ -43,25 +43,58 @@ export function selectMergeBatch(pending: QueuedJob[], now: number): { batch: Qu
 }
 
 const JOB_IN_ERROR = /merge job (vj_[0-9A-HJKMNP-TV-Z]{26})/;
-// Errors that say nothing about the job's own bytes: the store, the network,
-// the gateway host coming or going, the hand-off to this control plane.
+// Failures the control plane itself reports for a merge command that never
+// ran to the end: the gateway host went away, the reaper timed it out, the CP
+// was shutting down. None says anything about a job's bytes, so none is ever
+// charged, however long it lasts.
+const OUTAGE = new RegExp([
+  'serves no volume gateway', 'not the volume gateway', 'gateway host (lost|went away)', 'visibility', 'host lost',
+  'shutting down', 'without a hand-off',
+].join('|'), 'i');
+// Error text that usually means the store or the network. Only a guess: a
+// deterministic fault can read the same ('unexpected EOF' from a truncated
+// side object, a helper that times out on one crafted image, a panic turned
+// into 'internal error'). It is trusted only when the gateway gave no
+// classification of its own, and only for a while (MERGE_MAX_UNATTRIBUTED).
 const TRANSIENT = new RegExp([
   'timeout', 'timed out', 'deadline exceeded', 'connection (refused|reset|closed)', 'broken pipe', '\\bEOF\\b',
   'no such host', 'tls handshake', 'temporar', 'throttl', 'slow ?down', 'service ?unavailable', 'internal ?error',
-  'request ?timeout', '\\b50[0234]\\b', 'unavailable', 'serves no volume gateway', 'merge complete', 'not the volume gateway',
-  'gateway host (lost|went away)', 'visibility', 'host lost', 'shutting down', 'context canceled', 'without a hand-off',
+  'request ?timeout', '\\b50[0234]\\b', 'unavailable', 'merge complete', 'context canceled',
 ].join('|'), 'i');
 
-export type MergeFailure = { failedJobId: string | null; transient: boolean };
+/**
+ * Unattributed failures a job may take while running alone before the text
+ * guess stops protecting it: 16 is a little under an hour of backoff. From
+ * then on each such failure is charged to it like a blamed one, so a
+ * deterministic fault that only reads like an outage still parks (and pages)
+ * instead of holding the FIFO forever. An outage the gateway or the CP
+ * names as one is never charged.
+ */
+export const MERGE_MAX_UNATTRIBUTED = 16;
 
-/** What a failed merge command says: which job (if the gateway named one), and whether the cause is infrastructure. */
+/**
+ * failedJobId: the job at fault, when known. transient: nobody is charged for
+ * this failure now. guessed: `transient` rests only on the error text (no
+ * structured classification), so it is bounded by MERGE_MAX_UNATTRIBUTED.
+ */
+export type MergeFailure = { failedJobId: string | null; transient: boolean; guessed?: boolean };
+
+/**
+ * What a failed merge command says. The gateway's own classification wins:
+ * `retryable:true` or code `unavailable` is an outage, and `retryable:false`
+ * (with the job it blames) is that job's fault whatever its message says.
+ * Only an unclassified failure falls back to reading the text.
+ */
 export function classifyMergeFailure(error: string | null | undefined, result: unknown): MergeFailure {
   const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
   const named = typeof r.failedJobId === 'string' ? r.failedJobId : typeof r.jobId === 'string' ? r.jobId : null;
   const msg = `${error ?? ''} ${typeof r.error === 'string' ? r.error : ''}`;
   const failedJobId = named ?? msg.match(JOB_IN_ERROR)?.[1] ?? null;
-  const transient = r.retryable === true || r.code === 'unavailable' || TRANSIENT.test(msg);
-  return { failedJobId, transient };
+  if (r.retryable === true || r.code === 'unavailable') return { failedJobId, transient: true };
+  if (r.retryable === false || r.code === 'merge_job_failed') return { failedJobId, transient: false };
+  if (OUTAGE.test(msg)) return { failedJobId, transient: true };
+  if (TRANSIENT.test(msg)) return { failedJobId, transient: true, guessed: true };
+  return { failedJobId, transient: false };
 }
 
 export type JobUpdate =
@@ -77,9 +110,14 @@ export type JobUpdate =
  */
 export function planMergeFailure(jobs: Array<Omit<QueuedJob, 'notBefore'>>, f: MergeFailure, error: string, now: number): JobUpdate[] {
   const ids = new Set(jobs.map((j) => j.id));
-  const culprit = f.transient ? null
-    : f.failedJobId && ids.has(f.failedJobId) ? f.failedJobId
-      : jobs.length === 1 ? jobs[0]!.id : null;
+  const lone = jobs.length === 1 ? jobs[0]! : null;
+  // A job that keeps failing alone on errors that only read like an outage
+  // has had its hour: from now on those failures are its own.
+  const exhausted = f.transient && f.guessed === true && lone !== null && lone.failures + 1 >= MERGE_MAX_UNATTRIBUTED;
+  const culprit = exhausted ? lone!.id
+    : f.transient ? null
+      : f.failedJobId && ids.has(f.failedJobId) ? f.failedJobId
+        : lone ? lone.id : null;
   return jobs.map((j): JobUpdate => {
     if (j.id === culprit) {
       const attempts = j.attempts + 1;

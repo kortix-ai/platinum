@@ -6,7 +6,7 @@
 // so every writer — a mount commit from vold, a gateway mutation, a merge, a
 // restore — is serialized per volume by Postgres and nothing else.
 
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts } from '../db/schema';
 import { cfgNumber, K } from '../config';
@@ -55,6 +55,8 @@ export function intentLeaseMs(): number {
  */
 export async function beginIntent(args: {
   volumeId: string; orgId: string; hostId: string; mountId?: string | null; commitId: string; baseCommitId?: string | null;
+  /** Bytes reserved against the stored-bytes budget while the intent is open (file writes and upload plans). */
+  pendingBytes?: number;
 }, ex: Tx = db): Promise<{ intentId: string; leaseExpiresAt: Date }> {
   const leaseExpiresAt = new Date(Date.now() + intentLeaseMs());
   const [existing] = await ex.select().from(volumeCommitIntents)
@@ -70,6 +72,7 @@ export async function beginIntent(args: {
   await ex.insert(volumeCommitIntents).values({
     id, volumeId: args.volumeId, orgId: args.orgId, hostId: args.hostId, mountId: args.mountId ?? null,
     commitId: args.commitId, baseCommitId: args.baseCommitId ?? null, leaseExpiresAt,
+    pendingBytes: Math.max(0, Math.floor(args.pendingBytes ?? 0)),
   });
   return { intentId: id, leaseExpiresAt };
 }
@@ -145,7 +148,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     const common = {
       id: args.commitId, volumeId: vol.id, orgId: vol.orgId, baseId: args.baseCommitId,
       authorKind: args.authorKind, authorId: args.authorId ?? null, sandboxId: args.sandboxId ?? null, mountId: args.mountId ?? null,
-      imageSha: args.imageSha, indexSha: args.indexSha, sizeBytes: args.sizeBytes,
+      subPath, imageSha: args.imageSha, indexSha: args.indexSha, sizeBytes: args.sizeBytes,
       logicalBytes: args.logicalBytes, fileCount: args.fileCount, stats: args.stats ?? {}, createdAt: now,
     };
     let out: SubmitResult;
@@ -168,6 +171,19 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       out = { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: jobId, commitId: args.commitId };
     }
     if (args.intentId) await finishIntent(args.intentId, 'done', tx);
+    // A mount whose job was parked rebases onto that side commit's own base
+    // and commits the same changes again (contract section 18). Once that
+    // commit exists the parked job is superseded: its data is on its way to
+    // the head again, the alert stops counting it, and an admin retry (which
+    // would re-apply stale changes over newer ones) refuses it.
+    if (args.mountId && args.baseCommitId) {
+      await tx.execute(sql`
+        UPDATE volume_merge_jobs j SET superseded_at = now()
+          FROM volume_commits s
+         WHERE j.volume_id = ${vol.id} AND j.state = 'failed' AND j.superseded_at IS NULL
+           AND s.id = j.side_commit_id AND s.mount_id = ${args.mountId} AND s.base_id = ${args.baseCommitId}
+           AND s.id <> ${args.commitId}`);
+    }
     if (args.mountId) {
       await tx.update(volumeMounts).set({ baseCommitId: args.commitId, lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
         .where(and(eq(volumeMounts.id, args.mountId), eq(volumeMounts.volumeId, vol.id)));
@@ -306,7 +322,11 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         continue;
       }
       const author: JobAuthor = { kind: side.authorKind, id: side.authorId ?? side.sandboxId, mountId: side.mountId };
-      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), subPath: j.subPath, author });
+      // The base is this writer's own earlier side commit (a sub_path mount's
+      // second and later commits): its image is the derived subtree, not the
+      // whole volume. Said here so the gateway never has to guess from content.
+      const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
+      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author });
     }
     if (!payloadJobs.length) return null;
     const newId = newCommitId();
@@ -457,15 +477,25 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
   await dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
 }
 
-/** Put a parked job back in the FIFO (admin). Its attempts start over. */
-export async function retryFailedMergeJob(jobId: string): Promise<boolean> {
+/**
+ * Put a parked job back in the FIFO (admin). Its attempts start over, and it
+ * keeps its seq: it goes ahead of every job still pending and merges onto the
+ * head as it is now, so the files it changed overwrite whatever newer
+ * versions landed since it was parked. A job its mount already committed
+ * again (superseded) is refused: re-applying it could only bring old bytes back.
+ */
+export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_found' | 'superseded'> {
   const rows = await db.update(volumeMergeJobs)
     .set({ state: 'pending', attempts: 0, failures: 0, notBefore: null, error: null, finishedAt: null, commandId: null })
-    .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed')))
+    .where(and(eq(volumeMergeJobs.id, jobId), eq(volumeMergeJobs.state, 'failed'), isNull(volumeMergeJobs.supersededAt)))
     .returning({ volumeId: volumeMergeJobs.volumeId });
-  if (!rows.length) return false;
+  if (!rows.length) {
+    const [job] = await db.select({ state: volumeMergeJobs.state, supersededAt: volumeMergeJobs.supersededAt })
+      .from(volumeMergeJobs).where(eq(volumeMergeJobs.id, jobId)).limit(1);
+    return job?.state === 'failed' && job.supersededAt ? 'superseded' : 'not_found';
+  }
   void dispatchMerge(rows[0]!.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${rows[0]!.volumeId}: ${e?.message ?? e}`));
-  return true;
+  return 'ok';
 }
 
 /** Job state for a waiter: `done` with the side commit's outcome, `pending`, or `failed`. */

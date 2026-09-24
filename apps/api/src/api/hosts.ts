@@ -499,6 +499,15 @@ const HeartbeatBody = z.object({
   // host that cannot beat is declared lost). It is only ever compared for equality.
   volConfigFingerprint: z.string().max(128).optional(),
   volL1Bytes: z.number().min(0).optional(),
+  // The L1 cache's limit and the bytes in read/write overlays; placement
+  // counts both as committed disk (scheduler.ts diskOverProvisionGate).
+  volL1MaxBytes: z.number().min(0).optional(),
+  volOverlayBytes: z.number().min(0).optional(),
+  // The host's own list of mount generations holding data not yet on their
+  // volume. Kept for operators and the unflushed gauge; the mount rows stay
+  // driven by mount reports. Unknown, never validated: a malformed entry
+  // must not fail the beat (volUnflushedList drops it).
+  volUnflushed: z.array(z.unknown()).max(10_000).optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
@@ -1600,6 +1609,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     upd.volV = body.volV ?? 0;
     upd.volConfigFingerprint = body.volConfigFingerprint ?? null;
     upd.volL1Bytes = body.volL1Bytes === undefined ? null : Math.floor(body.volL1Bytes);
+    upd.volL1MaxBytes = body.volL1MaxBytes === undefined ? null : Math.floor(body.volL1MaxBytes);
+    upd.volOverlayBytes = body.volOverlayBytes === undefined ? null : Math.floor(body.volOverlayBytes);
 
     if (body.agentVersion !== undefined) upd.agentVersion = body.agentVersion;
 
@@ -1616,7 +1627,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1633,6 +1644,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Host can re-push a stopped sandbox's memory image on request (snapRepush.ts).
       if (body.snapRepushV !== undefined) md.snapRepushV = body.snapRepushV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
+      if (body.volUnflushed !== undefined) {
+        const { volUnflushedList } = await import('../vol/hostApi');
+        md.volUnflushed = volUnflushedList(body.volUnflushed);
+      }
       if (body.peering !== undefined) {
         md.peering = body.peering;
         md.peeringAt = new Date().toISOString();
@@ -3456,7 +3471,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Volume mounts follow the sandbox (parked on stop, ended on delete), and
     // volume.* commands update their rows. After the commit, never blocking it.
     // A boot op's result may carry the guest's caps (template volume support).
-    if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)) {
+    if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
+        || (body.result as any)?.code === 'template_lacks_volume_support') {
       void onVolCommandComplete(origCmd, body,
         appliedStateRow && body.sandboxStateUpdate ? { sandboxId: body.sandboxStateUpdate.sandboxId, state: appliedStateRow.state } : null);
     }

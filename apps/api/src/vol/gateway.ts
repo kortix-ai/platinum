@@ -37,13 +37,14 @@ const HEALTHY = sql`h.state = 'ready' AND h.vol_v >= 1 AND h.last_heartbeat > no
  * A random healthy gateway candidate. With a fingerprint, only hosts on that
  * object store; without one (a brand-new volume), any host this CP serves.
  */
-export async function pickGatewayHost(fingerprint: string | null, exclude: string | null = null, ex: any = db): Promise<{ id: string; fingerprint: string; region: string | null } | null> {
+export async function pickGatewayHost(fingerprint: string | null, exclude: string | string[] | null = null, ex: any = db): Promise<{ id: string; fingerprint: string; region: string | null } | null> {
   const dcs = myDatacenters();
+  const skip = (Array.isArray(exclude) ? exclude : exclude ? [exclude] : []).filter(Boolean);
   const rows = await ex.execute(sql`
     SELECT h.id, h.vol_config_fingerprint AS fp, h.region FROM hosts h
      WHERE ${HEALTHY}
        AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`}
-       AND ${exclude ? sql`h.id <> ${exclude}` : sql`true`}
+       AND ${skip.length ? sql`h.id <> ALL(ARRAY[${sql.join(skip.map((x) => sql`${x}`), sql`, `)}]::text[])` : sql`true`}
        AND ${dcs ? sql`h.region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
      ORDER BY random() LIMIT 1
   `) as any[];
@@ -116,7 +117,19 @@ type CallOpts = {
   timeoutMs?: number;
   /** Return the raw Response on success instead of parsing JSON (reads). */
   raw?: boolean;
+  /**
+   * Send to this host rather than the volume's gateway: an upload plan lives
+   * on the host that accepted it. Refused (503) when that host is unhealthy.
+   */
+  hostId?: string;
 };
+
+async function targetHost(vol: GatewayVolume, hostId: string | undefined): Promise<GatewayHost> {
+  if (!hostId || hostId === vol.gatewayHostId) return ensureGateway(vol);
+  const st = await hostState(hostId, vol.storageConfigFingerprint);
+  if (!st?.healthy) throw new GatewayError(503, 'unavailable', 'the gateway host holding this upload is not available; start the upload again');
+  return { id: hostId, url: st.url };
+}
 
 const CONNECT_RETRY_MS = 10_000;
 
@@ -128,7 +141,7 @@ function isConnectRefused(e: any): boolean {
 
 /** One gateway request. Non-2xx answers become a GatewayError carrying the gateway's code. */
 export async function gatewayCall(vol: GatewayVolume, method: string, path: string, opts: CallOpts = {}): Promise<any> {
-  const gw = await ensureGateway(vol);
+  const gw = await targetHost(vol, opts.hostId);
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) qs.set(k, v);
   const url = `${gw.url}/v1/vol-gw/${path}${qs.size ? `?${qs}` : ''}`;

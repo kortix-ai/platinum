@@ -98,10 +98,12 @@ async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
     db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId }).from(volumeMounts)
       .where(and(eq(volumeMounts.volumeId, volumeId), sql`${volumeMounts.state} NOT IN ('unmounted','lost','failed')`)),
     // A parked (failed) job's side commit is committed data that is not on
-    // the head yet: it stays pinned until an admin retry merges it or the
-    // job row itself reaches its end of life.
+    // the head yet: it stays pinned until an admin retry merges it, its mount
+    // commits the same changes again (superseded), or the job row reaches its
+    // end of life.
     db.select({ c: volumeMergeJobs.sideCommitId }).from(volumeMergeJobs)
-      .where(and(eq(volumeMergeJobs.volumeId, volumeId), inArray(volumeMergeJobs.state, ['pending', 'running', 'failed']))),
+      .where(and(eq(volumeMergeJobs.volumeId, volumeId), sql`(${volumeMergeJobs.state} IN ('pending','running')
+        OR (${volumeMergeJobs.state} = 'failed' AND ${volumeMergeJobs.supersededAt} IS NULL))`)),
     db.select({ c: volumeSubimages.commitId }).from(volumeSubimages)
       .where(and(eq(volumeSubimages.volumeId, volumeId), sql`${volumeSubimages.lastUsedAt} > now() - interval '7 days'`)),
     db.select({ c: volumeCommitIntents.commitId, b: volumeCommitIntents.baseCommitId }).from(volumeCommitIntents)
@@ -155,8 +157,15 @@ export const ROW_EOL_DAYS = 30;
 async function reapEndedRows(): Promise<number> {
   const cutoff = sql`now() - make_interval(days => ${ROW_EOL_DAYS})`;
   const batches: Array<ReturnType<typeof sql>> = [
-    sql`DELETE FROM volume_merge_jobs WHERE id IN (SELECT id FROM volume_merge_jobs
-          WHERE state IN ('done','failed') AND finished_at < ${cutoff} LIMIT 5000)`,
+    // A merged job stays while its side commit is retained: restorableCommit
+    // follows it from a sub_path side commit (a re-rooted subtree) to the
+    // merge commit a restore, fork or tag of it really means. A parked job
+    // pins its own side commit, so it ends by age alone.
+    sql`DELETE FROM volume_merge_jobs WHERE id IN (SELECT j.id FROM volume_merge_jobs j
+          WHERE j.state IN ('done','failed') AND j.finished_at < ${cutoff}
+            AND (j.state = 'failed'
+                 OR NOT EXISTS (SELECT 1 FROM volume_commits c WHERE c.id = j.side_commit_id AND c.purged_at IS NULL))
+          LIMIT 5000)`,
     sql`DELETE FROM volume_commit_intents WHERE id IN (SELECT id FROM volume_commit_intents
           WHERE state <> 'active' AND finished_at < ${cutoff} LIMIT 5000)`,
     sql`DELETE FROM volume_mounts WHERE id IN (SELECT id FROM volume_mounts
@@ -574,12 +583,14 @@ async function reapDeadGatewayCommands(): Promise<void> {
 /** Running jobs whose command already ended without a hand-off, and FIFOs with nothing in flight. */
 async function reapMergeJobs(): Promise<void> {
   await reapDeadGatewayCommands();
-  const orphaned = await db.selectDistinct({ commandId: volumeMergeJobs.commandId, status: hostCommands.status, err: hostCommands.errorMessage })
+  const orphaned = await db.selectDistinct({ commandId: volumeMergeJobs.commandId, status: hostCommands.status, err: hostCommands.errorMessage, result: hostCommands.result })
     .from(volumeMergeJobs).innerJoin(hostCommands, eq(hostCommands.id, volumeMergeJobs.commandId))
     .where(and(eq(volumeMergeJobs.state, 'running'), inArray(hostCommands.status, ['done', 'failed']),
       sql`${hostCommands.finishedAt} < now() - interval '30 seconds'`));
   for (const o of orphaned) {
-    await onMergeCommandFailed(o.commandId!, o.status === 'done' ? 'merge finished without a hand-off' : o.err);
+    // The result carries the gateway's own verdict (failedJobId, retryable),
+    // which outranks anything the error text seems to say.
+    await onMergeCommandFailed(o.commandId!, o.status === 'done' ? 'merge finished without a hand-off' : o.err, o.status === 'done' ? undefined : o.result);
   }
   const idle = await db.execute(sql`
     SELECT DISTINCT j.volume_id FROM volume_merge_jobs j
@@ -716,11 +727,15 @@ export async function volumeMetricsLines(): Promise<string[]> {
       (SELECT count(*)::int FROM volume_merge_jobs WHERE state IN ('pending','running')) AS merge_backlog,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_merge_jobs
         WHERE state IN ('pending','running')) AS merge_oldest_s,
-      (SELECT count(*)::int FROM volume_merge_jobs WHERE state = 'failed') AS merge_failed,
+      (SELECT count(*)::int FROM volume_merge_jobs j WHERE j.state = 'failed' AND j.superseded_at IS NULL
+        AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_failed,
       (SELECT count(*)::int FROM volume_commits WHERE s3_written = false AND created_at < now() - interval '10 minutes') AS json_lag,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(COALESCE(last_commit_at, created_at)))::int, 0) FROM volume_mounts
         WHERE state = 'mounted' AND unmounted_at IS NULL AND read_only = false AND dirty_bytes > 0) AS dirty_commit_age_s,
-      (SELECT count(*)::int FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL) AS volumes
+      (SELECT count(*)::int FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL) AS volumes,
+      (SELECT COALESCE(sum(jsonb_array_length(metadata->'volUnflushed')), 0)::int FROM hosts
+        WHERE state <> 'gone' AND jsonb_typeof(metadata->'volUnflushed') = 'array') AS host_unflushed,
+      (SELECT COALESCE(sum(vol_overlay_bytes), 0)::bigint FROM hosts WHERE state <> 'gone') AS overlay_bytes
   `) as any[];
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
   const age = (t?: number) => (t === undefined ? -1 : Math.max(0, Math.round((Date.now() - t) / 1000)));
@@ -730,9 +745,11 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...g('aec_vol_mounts_unflushed', 'Mounts whose final commit has not landed (the host keeps the overlay and retries)', Number(r?.unflushed ?? 0)),
     ...g('aec_vol_mounts_unflushed_oldest_age_s', 'Age of the oldest unflushed mount; its data is lost if that host dies', Number(r?.unflushed_oldest_s ?? 0)),
     ...g('aec_vol_mounts_dirty_commit_age_s', 'Oldest time since the last commit of a dirty read/write mount (commit lag)', Number(r?.dirty_commit_age_s ?? 0)),
+    ...g('aec_vol_host_unflushed_generations', 'Mount generations the hosts themselves report as holding data not yet on their volume', Number(r?.host_unflushed ?? 0)),
+    ...g('aec_vol_overlay_bytes', 'Bytes in read/write mount overlays across hosts (grows while S3 is unreachable)', Number(r?.overlay_bytes ?? 0)),
     ...g('aec_vol_merge_backlog', 'Merge jobs pending or running', Number(r?.merge_backlog ?? 0)),
     ...g('aec_vol_merge_oldest_age_s', 'Age of the oldest merge job not yet merged', Number(r?.merge_oldest_s ?? 0)),
-    ...g('aec_vol_merge_failed', 'Merge jobs parked as failed: committed data not on its head', Number(r?.merge_failed ?? 0)),
+    ...g('aec_vol_merge_failed', 'Merge jobs parked as failed and not yet committed again by their mount: data not on its head', Number(r?.merge_failed ?? 0)),
     ...g('aec_vol_commit_json_lag', 'Commits whose commit.json has not reached S3 after 10 minutes', Number(r?.json_lag ?? 0)),
     ...g('aec_vol_sweep_last_success_age_s', 'Seconds since the block sweep (billing and reclaim) last completed; -1 = never', age(sweep.lastSuccessAt)),
     ...g('aec_vol_sweep_aborted_orgs', 'Orgs whose last block sweep aborted (nothing reclaimed or billed for them)', Number(sweep.abortedCount ?? 0)),

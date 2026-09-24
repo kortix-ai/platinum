@@ -9,7 +9,9 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict } from './commits';
-import { ensureSubimage, onSandboxState, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
+import { capsEvidenceTemplate, ensureSubimage, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
+
+const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { headKey, mountKey, notifyVol, waitUntil } from './events';
 
@@ -174,6 +176,29 @@ export async function hostCompleteMerge(hostId: string, raw: unknown): Promise<H
   } catch (e) { return fail(e); }
 }
 
+/**
+ * The heartbeat's volUnflushed, cleaned for hosts.metadata: at most 256
+ * entries of known fields, anything malformed dropped. Unflushed data lives
+ * only on that host's disk, so this is what an operator reads before
+ * draining or replacing it.
+ */
+export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const e of raw) {
+    if (out.length >= 256) break;
+    if (!e || typeof e !== 'object') continue;
+    const r = e as Record<string, unknown>;
+    if (typeof r.mountId !== 'string' || r.mountId.length > 64) continue;
+    const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+    out.push({
+      mountId: r.mountId, generation: n(r.generation), sandboxId: typeof r.sandboxId === 'string' ? r.sandboxId.slice(0, 64) : null,
+      dirtyBytes: n(r.dirtyBytes), pendingJobs: n(r.pendingJobs), closed: r.closed === true,
+      error: typeof r.error === 'string' ? r.error.slice(0, 300) : null,
+    });
+  }
+  return out;
+}
+
 // ── command completion ────────────────────────────────────────────────────
 
 type Cmd = { id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
@@ -188,11 +213,22 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
   try {
     if (appliedSandboxState) await onSandboxState(appliedSandboxState.sandboxId, appliedSandboxState.state);
     const r = (body.result ?? {}) as any;
-    // A boot op (or a failed mount) reports the caps of the guest it booted:
-    // that is how the CP learns which templates can mount volumes at all.
-    // A refusal for lack of support is itself the observation: no vol1.
-    const caps = Array.isArray(r.guestCaps) ? r.guestCaps : r.code === 'template_lacks_volume_support' ? [] : null;
-    if (cmd?.sandboxId && caps) await recordSandboxGuestCaps(cmd.sandboxId, caps);
+    // Boot ops report the caps of the guest they booted: that is how the CP
+    // learns which templates can mount volumes at all. A refusal for lack of
+    // support is itself the observation (no vol1). Only a boot of the
+    // template's own bytes counts (capsEvidenceTemplate).
+    const caps = Array.isArray(r.guestCaps) ? r.guestCaps : r.code === TEMPLATE_LACKS_VOL ? [] : null;
+    const evidence = cmd && caps ? capsEvidenceTemplate(cmd) : null;
+    if (evidence && 'sandboxId' in evidence) await recordSandboxGuestCaps(evidence.sandboxId, caps);
+    else if (evidence) await recordGuestCaps(evidence.templateId, caps);
+    // A create the host refused because its guest cannot mount volumes: the
+    // sandbox never runs, so its mounts end here instead of parking and
+    // pinning the volumes against delete.
+    if (cmd?.op === 'sandbox.create' && cmd.sandboxId && body.status === 'failed' && r.code === TEMPLATE_LACKS_VOL) {
+      const ended = await db.update(volumeMounts).set({ state: 'failed', error: TEMPLATE_LACKS_VOL, unmountedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(volumeMounts.sandboxId, cmd.sandboxId), isNull(volumeMounts.unmountedAt))).returning({ id: volumeMounts.id });
+      for (const m of ended) notifyVol(mountKey(m.id));
+    }
     if (!cmd || !cmd.op.startsWith('volume.')) return;
     const p = (cmd.payload ?? {}) as any;
     const now = new Date();

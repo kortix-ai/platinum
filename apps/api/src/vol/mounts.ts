@@ -5,6 +5,7 @@
 
 import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
@@ -219,6 +220,14 @@ export type VolMount = {
   mountId: string; volumeId: string; orgId: string; mountPath: string; readOnly: boolean; subPath: string;
   generation: number; commit: CommitRef; baseCommitId: string; s3Prefix: string;
   policy: { backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean };
+  /**
+   * A generation left unflushed on this host: vold reattaches it, overlays
+   * and all. When it is gone (drained and retired before the CP heard), vold
+   * opens `fallback` instead, the next generation at head, and the mount
+   * report names that generation.
+   */
+  reopen?: boolean;
+  fallback?: VolMount;
 };
 
 export function s3PrefixFor(orgId: string): string {
@@ -279,15 +288,22 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       // existing closed generation reattaches it). Opening generation+1 at
       // head instead would boot the guest without its own last writes, and
       // the old generation's retry would later merge them over newer edits.
-      const c = row.mountedCommitId ? await commitById(row.mountedCommitId, ex) : null;
-      const ref = !c ? null : row.subPath ? await subimageOf(row.volumeId, c.id, row.subPath, ex) : refOf(c);
+      const ref = await unflushedReopenRef(row, ex);
       if (!ref) {
-        console.warn(`[vol] mount ${row.id} is unflushed but its mounted commit ${row.mountedCommitId} cannot be resolved; left out of ${op}`);
+        console.warn(`[vol] mount ${row.id} is unflushed but none of its commits (${row.baseCommitId}, ${row.mountedCommitId}) resolves; left out of ${op}`);
         continue;
       }
-      const [updated] = await ex.update(volumeMounts).set({ state: 'pending', error: null, updatedAt: new Date() })
+      // Base and image agree: a generation vold has to recreate diffs from
+      // exactly what it boots on.
+      const [updated] = await ex.update(volumeMounts).set({ state: 'pending', baseCommitId: ref.commitId, error: null, updatedAt: new Date() })
         .where(eq(volumeMounts.id, row.id)).returning();
-      out.push(volMountPayload(updated, ref));
+      const vm = volMountPayload(updated, ref);
+      const fb = await headRefFor(updated, ex);
+      if (fb) {
+        vm.reopen = true;
+        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref);
+      }
+      out.push(vm);
       continue;
     }
     if (op === 'sandbox.create') {
@@ -297,30 +313,60 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       if (ref) out.push(volMountPayload(row, ref));
       continue;
     }
-    const [vol] = await ex.select().from(volumes).where(eq(volumes.id, row.volumeId)).limit(1);
-    if (!vol?.headCommitId) continue;
-    const head = await commitById(vol.headCommitId, ex);
-    if (!head) continue;
-    let ref: CommitRef | null = refOf(head);
-    let base = head.id;
-    if (row.subPath) {
-      ref = await subimageOf(row.volumeId, head.id, row.subPath, ex);
-      if (!ref && row.mountedCommitId) {
-        // The head's derived image is not built yet: boot on the last one this
-        // mount served and let a pull catch up. Deriving it here would put a
-        // gateway round trip inside the boot.
-        ref = await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
-        base = row.mountedCommitId;
-      }
-      if (!ref) continue;
-    }
+    const at = await headRefFor(row, ex);
+    if (!at) continue;
     const [updated] = await ex.update(volumeMounts).set({
-      state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: base,
-      mountedCommitId: ref.commitId, error: null, updatedAt: new Date(),
+      state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
+      mountedCommitId: at.ref.commitId, error: null, updatedAt: new Date(),
     }).where(eq(volumeMounts.id, row.id)).returning();
-    out.push(volMountPayload(updated, ref));
+    out.push(volMountPayload(updated, at.ref));
   }
   return { volMounts: out, hasRw };
+}
+
+/** What a new generation of this mount opens at: the head (its derived image for a sub_path mount), and the base it diffs against. */
+async function headRefFor(row: MountRow, ex: Tx): Promise<{ ref: CommitRef; base: string } | null> {
+  const [vol] = await ex.select().from(volumes).where(eq(volumes.id, row.volumeId)).limit(1);
+  if (!vol?.headCommitId) return null;
+  const head = await commitById(vol.headCommitId, ex);
+  if (!head) return null;
+  if (!row.subPath) return { ref: refOf(head), base: head.id };
+  const derived = await subimageOf(row.volumeId, head.id, row.subPath, ex);
+  if (derived) return { ref: derived, base: head.id };
+  // The head's derived image is not built yet: boot on the last one this
+  // mount served and let a pull catch up. Deriving it here would put a
+  // gateway round trip inside the boot.
+  if (!row.mountedCommitId) return null;
+  const last = await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
+  return last ? { ref: last, base: row.mountedCommitId } : null;
+}
+
+/**
+ * The image an unflushed generation is reopened at. vold ignores it while it
+ * still holds the generation (the overlays come back as they were); it only
+ * matters when vold drained and retired that generation before its
+ * `unmounted` report reached us (a CP swap, a lost report), and vold then
+ * creates the generation afresh from this ref. So it must be the latest state
+ * the generation made durable: its base, which every commit it lands (and
+ * every pull) moves forward. The commit it originally opened at would boot
+ * the guest without its own last session, and its next diffs from that stale
+ * view would overwrite newer files on the head.
+ */
+export async function unflushedReopenRef(row: MountRow, ex: Tx = db): Promise<CommitRef | null> {
+  for (const id of [row.baseCommitId, row.lastCommitId, row.mountedCommitId]) {
+    if (!id) continue;
+    const c = await commitById(id, ex);
+    if (!c || c.volumeId !== row.volumeId || c.purgedAt) continue;
+    // A sub_path mount's own side commit is already the derived image.
+    if (c.subPath) return { ...refOf(c), subPath: c.subPath };
+    if (!row.subPath) return refOf(c);
+    const derived = await subimageOf(row.volumeId, c.id, row.subPath, ex);
+    if (derived) return derived;
+    // A sub_path side commit recorded before volume_commits.sub_path: the
+    // mount's own commit, so its image is the derived one.
+    if (!c.onHead && c.mountId === row.id) return { ...refOf(c), subPath: row.subPath };
+  }
+  return null;
 }
 
 // ── clone and fork ────────────────────────────────────────────────────────
@@ -386,38 +432,75 @@ export async function findSandboxMount(sandboxId: string, mount: string): Promis
 export const GUEST_VOL_CAP = 'vol1';
 
 /**
- * Can sandboxes of this template mount volumes? true / false once a host has
- * reported the caps of a guest booted from it, null while unknown. The
- * in-VM agent is baked into the template's rootfs, so a template built before
- * volumes shipped answers 'unknown op' to vol_mount: its sandbox would run
- * with the volume never mounted and its writes landing on the rootfs.
+ * How long an observation that a template's guest lacks 'vol1' is believed.
+ * After it the template is unknown again: the next sandbox with a volume
+ * boots, and the host mounts it or fails that boot outright, which records
+ * the answer afresh. A false negative (an agent that failed its caps probe
+ * for another reason) therefore heals by itself; a positive is kept until a
+ * newer observation replaces it.
  */
-export function volumeSupportFromCaps(caps: unknown): boolean | null {
+export const GUEST_CAPS_NEGATIVE_TTL_MS = 60 * 60_000;
+
+/**
+ * Can sandboxes of this template mount volumes? true / false from the last
+ * trusted observation of its guest's caps, null while unknown (never seen, or
+ * a negative that has expired). The in-VM agent is baked into the template's
+ * rootfs, so a template built before volumes shipped answers 'unknown op' to
+ * vol_mount: its sandbox would run with the volume never mounted and its
+ * writes landing on the rootfs.
+ */
+export function volumeSupportFromCaps(caps: unknown, observedAt?: Date | string | null, now = Date.now()): boolean | null {
   if (!Array.isArray(caps)) return null;
-  return caps.includes(GUEST_VOL_CAP);
+  if (caps.includes(GUEST_VOL_CAP)) return true;
+  const at = observedAt ? new Date(observedAt).getTime() : NaN;
+  if (!Number.isFinite(at) || now - at > GUEST_CAPS_NEGATIVE_TTL_MS) return null;
+  return false;
 }
 
 export async function templateVolumeSupport(templateId: string | null | undefined): Promise<boolean | null> {
   if (!templateId) return null;
-  const [t] = await db.select({ caps: templates.guestCaps }).from(templates).where(eq(templates.id, templateId)).limit(1);
-  return volumeSupportFromCaps(t?.caps);
+  const [t] = await db.select({ caps: templates.guestCaps, at: templates.guestCapsAt }).from(templates).where(eq(templates.id, templateId)).limit(1);
+  return volumeSupportFromCaps(t?.caps, t?.at);
 }
 
 /**
- * Record the caps a host saw on a guest booted from `templateId` (a boot
- * op's result carries `guestCaps`). Only the newest observation counts: a
- * rebuilt template keeps its id only when its bytes are the same.
+ * Which completed commands say something true about a TEMPLATE's guest.
+ * Only a boot of the template's own bytes does: a sandbox's first boot
+ * (sandbox.create, whose rootfs is a fresh copy of the template's) or the
+ * template's build. Every later boot (start, restore_from_backup,
+ * resize_boot) and every hot mount runs the sandbox's own writable rootfs,
+ * where a tenant can replace the agent binary; taking those as evidence let
+ * one tenant mark a shared template unusable with volumes for every org.
  */
+export function capsEvidenceTemplate(cmd: { op: string; sandboxId: string | null; payload: unknown }): { sandboxId: string } | { templateId: string } | null {
+  if (cmd.op === 'sandbox.create' && cmd.sandboxId) return { sandboxId: cmd.sandboxId };
+  const p = (cmd.payload ?? {}) as Record<string, unknown>;
+  if (cmd.op.startsWith('template.build') && typeof p.templateId === 'string' && p.templateId) return { templateId: p.templateId };
+  return null;
+}
+
+/** Positives are rewritten at most daily, negatives when half their TTL is gone: a create is a hot path. */
+const CAPS_REFRESH = { positive: '1 day', negative: `${Math.floor(GUEST_CAPS_NEGATIVE_TTL_MS / 2000)} seconds` } as const;
+
+/** Record a trusted observation of a template's guest caps (newest wins). */
 export async function recordGuestCaps(templateId: string, caps: unknown): Promise<void> {
   if (!Array.isArray(caps) || caps.some((c) => typeof c !== 'string') || caps.length > 64) return;
   const clean = [...new Set(caps as string[])].map((c) => c.slice(0, 64)).sort();
-  await db.update(templates).set({ guestCaps: clean })
-    .where(and(eq(templates.id, templateId), sql`${templates.guestCaps} IS DISTINCT FROM ${JSON.stringify(clean)}::jsonb`));
+  const refresh = clean.includes(GUEST_VOL_CAP) ? CAPS_REFRESH.positive : CAPS_REFRESH.negative;
+  await dbGlobal.update(templates).set({ guestCaps: clean, guestCapsAt: new Date() })
+    .where(and(eq(templates.id, templateId), sql`(${templates.guestCaps} IS DISTINCT FROM ${JSON.stringify(clean)}::jsonb
+      OR ${templates.guestCapsAt} IS NULL OR ${templates.guestCapsAt} < now() - ${refresh}::interval)`));
 }
 
 export async function recordSandboxGuestCaps(sandboxId: string, caps: unknown): Promise<void> {
   const [sbx] = await db.select({ templateId: sandboxes.templateId }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   if (sbx?.templateId) await recordGuestCaps(sbx.templateId, caps);
+}
+
+/** Admin: forget what was observed, so the next boot observes it again. */
+export async function resetGuestCaps(templateId: string): Promise<boolean> {
+  const rows = await dbGlobal.update(templates).set({ guestCaps: null, guestCapsAt: null }).where(eq(templates.id, templateId)).returning({ id: templates.id });
+  return rows.length > 0;
 }
 
 /** Can this host take a mount of this volume right now? */
@@ -515,9 +598,9 @@ export async function reportMount(hostId: string, mountId: string, r: {
   }
   if (state === 'unmounted' || state === 'failed') set.unmountedAt = now;
   if (state === 'failed' && !r.error && r.code) set.error = r.code;
-  // A guest that cannot mount volumes at all marks its template, so the next
-  // create or attach with it is refused up front (409) instead of booting.
-  if (r.code === 'template_lacks_volume_support') await recordSandboxGuestCaps(row.m.sandboxId, r.guestCaps ?? []);
+  // A mount report never marks the template: it comes from whatever rootfs
+  // the sandbox runs now, which its tenant controls. Only a first boot or a
+  // build is evidence about the template (capsEvidenceTemplate).
   await db.update(volumeMounts).set(set).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
   // A live mount report keeps a temporary volume alive, like a heartbeat.
   await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));

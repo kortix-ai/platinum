@@ -362,6 +362,8 @@ export interface Metrics {
   volSweepStaleSec: number;
   /** Commits whose commit.json has not reached S3 after 10 minutes. */
   volCommitJsonLag: number;
+  /** Orgs whose last block sweep aborted: nothing reclaimed or billed for them. */
+  volSweepAborted: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1354,7 +1356,11 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['volUnflushedStale', sql`SELECT count(*)::int AS n FROM volume_mounts
         WHERE state = 'unflushed' AND unmounted_at IS NULL
           AND updated_at < now() - make_interval(mins => ${cfg.volUnflushedMin})`],
-    ['volMergeFailed', sql`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE state = 'failed'`],
+    // A parked job its mount has committed again (superseded_at) is no longer
+    // data at risk, and one on a deleted volume never will be.
+    ['volMergeFailed', sql`SELECT count(*)::int AS n FROM volume_merge_jobs j
+        WHERE j.state = 'failed' AND j.superseded_at IS NULL
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
     ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) AS n
         FROM volume_merge_jobs WHERE state IN ('pending', 'running')`],
     ['volSweepStaleSec', sql`
@@ -1367,10 +1373,12 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
               END)::int AS n`],
     ['volCommitJsonLag', sql`SELECT count(*)::int AS n FROM volume_commits
         WHERE s3_written = false AND created_at < now() - interval '10 minutes'`],
+    ['volSweepAborted', sql`SELECT COALESCE((SELECT (value->>'abortedCount')::int FROM region_state
+        WHERE key = 'vol.gc.block_sweep'), 0) AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1681,8 +1689,10 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.volMergeFailed > 0)
     alerts.push({ key: 'vol_merge_failed', severity: 'critical', count: m.volMergeFailed,
       message: `${m.volMergeFailed} volume merge job(s) parked as failed: committed data that is not on its volume's head. `
-        + `The side commits are pinned. Read the reason (SELECT id, volume_id, error FROM volume_merge_jobs WHERE state = 'failed'), `
-        + `fix it, then POST /internal/admin/vol/merge-jobs/<id>/retry` });
+        + `The side commits are pinned, and a mount that is still live commits the same changes again on its own (which clears this). `
+        + `The rest are from mounts that are gone. Read the reason (SELECT id, volume_id, error FROM volume_merge_jobs WHERE state = 'failed' `
+        + `AND superseded_at IS NULL), fix it, then POST /internal/admin/vol/merge-jobs/<id>/retry (it merges onto the current head, so its `
+        + `files overwrite newer versions of the same paths)` });
   if (m.volMergeBacklogAgeSec > cfg.volMergeBacklogMin * 60)
     alerts.push({ key: 'vol_merge_backlog', severity: 'warning', count: Math.round(m.volMergeBacklogAgeSec / 60),
       message: `a volume merge job has waited ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
@@ -1695,6 +1705,10 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
     alerts.push({ key: 'vol_commit_json_lag', severity: 'warning', count: m.volCommitJsonLag,
       message: `${m.volCommitJsonLag} volume commit(s) have no commit.json in S3 after 10 minutes: the bucket alone cannot rebuild those heads. `
         + `The CP retries every minute; persistent lag means the CP cannot write to the volume bucket` });
+  if (m.volSweepAborted > 0)
+    alerts.push({ key: 'vol_sweep_aborted', severity: 'warning', count: m.volSweepAborted,
+      message: `the last volume block sweep aborted for ${m.volSweepAborted} org(s): their unique_bytes (the bill) was not refreshed and `
+        + `nothing of theirs was reclaimed. region_state 'vol.gc.block_sweep' -> abortedOrgs names them; the CP leader's '[vol-gc]' lines say why` });
   if (m.writerFenceHits > 0)
     alerts.push({ key: 'billing_writer_fenced', severity: 'critical', count: m.writerFenceHits,
       message: `${m.writerFenceHits} settlement(s) in the last 30m were REFUSED by the database billing fence`

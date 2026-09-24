@@ -49,8 +49,12 @@ const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId ? { kind: 'api_key', 
 /** Map every error this surface can raise onto the {error, code, ...extra} envelope. */
 function fail(c: any, e: unknown) {
   if (e instanceof VolConflict || e instanceof GatewayError) {
+    // The gateway names its own wait (retryAfterSeconds) on a full or
+    // per-org-capped upload table; the CP's own refusals use retry_after.
+    const x = (e.extra ?? {}) as Record<string, unknown>;
+    const wait = Number(x.retry_after ?? x.retryAfterSeconds);
     if (e.code === 'commit_failed') c.header('Retry-After', '2');
-    else if (e.status === 503) c.header('Retry-After', String((e.extra as any)?.retry_after ?? 2));
+    else if (e.status === 503 || (e.status === 429 && wait > 0)) c.header('Retry-After', String(wait > 0 ? Math.ceil(wait) : 2));
     return err(c, e.status, e.code, e.message, e.extra);
   }
   if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);

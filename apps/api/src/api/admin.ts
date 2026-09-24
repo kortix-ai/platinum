@@ -2127,13 +2127,36 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id: row.id, state: row.state });
   })
 
+  // POST /internal/admin/vol/templates/:id/guest-caps/reset: forget what was
+  // observed about a template's guest (templates.guest_caps), so creates and
+  // attaches with volumes stop being refused 409 template_lacks_volume_support
+  // and the next boot of that template observes it again.
+  .post('/vol/templates/:id/guest-caps/reset', async (c) => {
+    const { resetGuestCaps } = await import('../vol/mounts');
+    const ok = await resetGuestCaps(c.req.param('id'));
+    if (!ok) return c.json({ error: 'template not found', code: 'not_found' }, 404);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'template.guest_caps.reset', resourceType: 'template', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ id: c.req.param('id'), guest_caps: null });
+  })
+
   // POST /internal/admin/vol/merge-jobs/:id/retry: requeue a merge job the
-  // FIFO parked as failed (aec_vol_merge_failed). Its attempts start over; it
-  // merges after every job queued since, so its changes win over theirs.
+  // FIFO parked as failed (aec_vol_merge_failed). Its attempts start over and
+  // it keeps its place (seq): it merges ahead of the jobs still pending, onto
+  // the current head, so its files overwrite any newer versions of them. A job
+  // its mount has already committed again (superseded) is refused with 409.
   .post('/vol/merge-jobs/:id/retry', async (c) => {
     const { retryFailedMergeJob } = await import('../vol/commits');
-    const ok = await retryFailedMergeJob(c.req.param('id'));
-    if (!ok) return c.json({ error: 'no failed merge job with that id', code: 'not_found' }, 404);
+    const res = await retryFailedMergeJob(c.req.param('id'));
+    if (res === 'not_found') return c.json({ error: 'no failed merge job with that id', code: 'not_found' }, 404);
+    if (res === 'superseded') {
+      return c.json({ error: 'the writing mount already committed these changes again; retrying would re-apply stale data', code: 'conflict' }, 409);
+    }
     const auth = c.get('auth');
     await auditRaw({
       orgId: null, apiKeyId: auth?.apiKeyId ?? null,

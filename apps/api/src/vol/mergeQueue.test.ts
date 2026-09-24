@@ -2,7 +2,7 @@
 // writes from the head (a job parked for someone else's failure) or reorders
 // them (a later commit merged before an earlier one).
 import { describe, expect, test } from 'bun:test';
-import { classifyMergeFailure, mergeBackoffMs, MERGE_MAX_ATTEMPTS, planMergeFailure, selectMergeBatch, type QueuedJob } from './mergeQueue';
+import { classifyMergeFailure, mergeBackoffMs, MERGE_MAX_ATTEMPTS, MERGE_MAX_UNATTRIBUTED, planMergeFailure, selectMergeBatch, type QueuedJob } from './mergeQueue';
 
 const NOW = 1_000_000;
 const J = (i: number, o: Partial<QueuedJob> = {}): QueuedJob => ({ id: `j${i}`, seq: i, attempts: 0, failures: 0, notBefore: null, ...o });
@@ -10,12 +10,19 @@ const range = (n: number, o: Partial<QueuedJob> = {}) => Array.from({ length: n 
 const VJ = 'vj_01J00000000000000000000000';
 
 describe('classifyMergeFailure', () => {
-  const cases: Array<[string, string | null, unknown, { failedJobId: string | null; transient: boolean }]> = [
+  const cases: Array<[string, string | null, unknown, { failedJobId: string | null; transient: boolean; guessed?: boolean }]> = [
     ['the gateway names the job and a content error', `volgw: merge job ${VJ}: side object not found`, null, { failedJobId: VJ, transient: false }],
-    ['the gateway names the job but S3 answered 503', `volgw: merge job ${VJ}: GET blocks/ab: 503 SlowDown`, null, { failedJobId: VJ, transient: true }],
+    ['the gateway names the job but S3 answered 503', `volgw: merge job ${VJ}: GET blocks/ab: 503 SlowDown`, null, { failedJobId: VJ, transient: true, guessed: true }],
     ['the result names the job', 'merge failed', { failedJobId: VJ }, { failedJobId: VJ, transient: false }],
+    // The gateway's own verdict beats the text: a truncated side object reads
+    // like a network EOF but is that job's fault, every time.
+    ['retryable:false wins over text that reads like an outage', `merge job ${VJ}: side image: unexpected EOF`,
+      { code: 'merge_job_failed', failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
+    ['retryable:false wins over "internal error" and 500', `merge job ${VJ}: internal error 500`,
+      { failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
+    ['the gateway marks an outage retryable', 'volgw: merge job x: GET blocks/ab: connection reset', { code: 'unavailable', retryable: true }, { failedJobId: null, transient: true }],
     ['no gateway on the host yet', 'this host serves no volume gateway', null, { failedJobId: null, transient: true }],
-    ['the hand-off to the CP failed', 'volgw: merge complete: connection refused', null, { failedJobId: null, transient: true }],
+    ['the hand-off to the CP failed', 'volgw: merge complete: connection refused', null, { failedJobId: null, transient: true, guessed: true }],
     ['the reaper timed the command out', 'command exceeded its visibility timeout', null, { failedJobId: null, transient: true }],
     ['the gateway host was lost', 'gateway host lost before the merge finished', null, { failedJobId: null, transient: true }],
     ['an unnamed content error', 'fsck-ro: image is corrupt', null, { failedJobId: null, transient: false }],
@@ -48,6 +55,22 @@ describe('planMergeFailure', () => {
   test('an unnamed failure of a batch blames no one (the batch shrinks instead)', () => {
     const got = planMergeFailure(jobs, { failedJobId: null, transient: false }, 'corrupt', NOW);
     expect(got.every((u) => u.state === 'pending' && u.attempts === 0 && u.failures === 1)).toBe(true);
+  });
+  test('text that only reads like an outage stops protecting a lone job after MERGE_MAX_UNATTRIBUTED failures', () => {
+    const f = classifyMergeFailure('volgw: internal error', null);
+    const early = planMergeFailure([{ id: 'j1', seq: 1, attempts: 0, failures: MERGE_MAX_UNATTRIBUTED - 2 }], f, 'internal error', NOW);
+    expect(early[0]).toMatchObject({ state: 'pending', attempts: 0, failures: MERGE_MAX_UNATTRIBUTED - 1 });
+    let job = { id: 'j1', seq: 1, attempts: 0, failures: MERGE_MAX_UNATTRIBUTED - 1 };
+    for (let i = 1; i <= MERGE_MAX_ATTEMPTS; i++) {
+      const [u] = planMergeFailure([job], f, 'internal error', NOW);
+      expect(u!.attempts).toBe(i);
+      if (i === MERGE_MAX_ATTEMPTS) expect(u!.state).toBe('failed');
+      job = { ...job, attempts: u!.attempts };
+    }
+  });
+  test('an outage the gateway names is never charged, even alone and past the text bound', () => {
+    const got = planMergeFailure([{ id: 'j1', seq: 1, attempts: 0, failures: 200 }], classifyMergeFailure('S3 down', { retryable: true }), 'down', NOW);
+    expect(got[0]).toMatchObject({ state: 'pending', attempts: 0, failures: 201 });
   });
   test(`a job blamed ${MERGE_MAX_ATTEMPTS} times is parked, and only that job`, () => {
     const got = planMergeFailure([{ id: 'j1', seq: 1, attempts: MERGE_MAX_ATTEMPTS - 1, failures: 0 }, { id: 'j2', seq: 2, attempts: 0, failures: 0 }],

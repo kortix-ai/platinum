@@ -5,13 +5,13 @@
 // lost the race to a mount commit becomes a side commit and is merged; the
 // request waits (up to 30 s) for that merge so the caller sees the final head.
 
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumes } from '../db/schema';
+import { volumes, volumeCommitIntents } from '../db/schema';
 import { newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { gatewayCall, ensureGateway, refQuery } from './gateway';
-import { assertStoredBudget, splitOverwritten, type Author } from './service';
+import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
+import { reserveStoredBytes, splitOverwritten, type Author } from './service';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 
@@ -62,11 +62,13 @@ export async function awaitMerge(volumeId: string, jobId: string, commitId: stri
 async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string }, adding = 0): Promise<CommitResultApi & { extra: MutationResult }> {
   const t0 = Date.now();
   const base = preset?.base ?? await headOf(vol);
-  // An upload commit was budgeted when it was planned; its blocks are stored already.
-  if (!preset) await assertStoredBudget(vol, adding);
   const commitId = preset?.commitId ?? newCommitId();
   const gw = await ensureGateway(vol);
-  const intent = await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id });
+  // An upload commit was budgeted (and its intent opened) when it was
+  // planned; this only renews that intent. A write reserves its bytes now.
+  const intent = preset
+    ? await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id })
+    : await reserveStoredBytes(vol, adding, { hostId: gw.id, commitId, baseCommitId: base.id });
   const tPrep = Date.now() - t0;
   let res: MutationResult;
   try { res = await run(base, commitId); }
@@ -130,7 +132,19 @@ export function writeFile(vol: VolumeRecord, author: Author, path: string, body:
     query: { ...refQuery(refOf(base), 'base'), commitId, path: apiPath(path), overwrite: opts.overwrite ? '1' : '0', mode: String(opts.mode) },
     body, write: true, timeoutMs: 300_000,
     headers: opts.contentLength !== undefined ? { 'content-length': String(opts.contentLength) } : {},
-  }), undefined, opts.contentLength ?? (body instanceof Uint8Array ? body.byteLength : 0));
+  }), undefined, writeReservation(vol, body, opts.contentLength));
+}
+
+/**
+ * What a write reserves against the stored-bytes budget: its length, or for
+ * a streamed body of unknown length the most one file write can add (the
+ * volume's size cap). Reserving 0 for an unknown length let any stream
+ * through a full budget.
+ */
+export function writeReservation(vol: Pick<VolumeRecord, 'maxBytes' | 'sizeGb'>, body: ReadableStream<Uint8Array> | Uint8Array, contentLength?: number): number {
+  if (contentLength !== undefined && Number.isFinite(contentLength) && contentLength >= 0) return contentLength;
+  if (body instanceof Uint8Array) return body.byteLength;
+  return Number(vol.maxBytes ?? Number(vol.sizeGb) * 1024 ** 3);
 }
 
 export type MutateOp =
@@ -203,37 +217,80 @@ export function normalizePlan(body: any): UploadPlan {
   return { overwrite: body.overwrite === true, files: outFiles, dirs: dirs.map((d: any) => apiPath(normalizeVolPath(d))) };
 }
 
+/** Other gateway hosts a plan may try when the volume's gateway is at its upload limit. */
+const UPLOAD_SPREAD = 2;
+
+/**
+ * A plan's blocks and its commit must reach the gateway that holds it in
+ * memory, which is not always the volume's gateway: when that one is full, a
+ * plan spreads to another healthy host on the same object store. The intent
+ * remembers where it landed.
+ */
+async function uploadHost(vol: VolumeRecord, uploadId: string): Promise<string | undefined> {
+  const [row] = await db.select({ hostId: volumeCommitIntents.hostId }).from(volumeCommitIntents)
+    .where(and(eq(volumeCommitIntents.volumeId, vol.id), eq(volumeCommitIntents.uploadId, uploadId))).limit(1);
+  return row?.hostId;
+}
+
 export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
   // A plan stages its blocks in the org namespace before any commit exists,
-  // so it is bounded by what the volume could ever hold, and counted against
-  // the stored-bytes budget like history is.
+  // so it is bounded by what the volume could ever hold, and its bytes are
+  // reserved against the stored-bytes budget until it commits (or for 48 h
+  // after it lapses, while its staged blocks wait for the sweep).
   const total = plan.files.reduce((a, f) => a + f.size, 0);
   const maxBytes = Number(vol.maxBytes ?? 0);
   if (maxBytes > 0 && total > maxBytes) {
     throw new VolConflict(403, 'quota_exceeded', `the upload is ${total} bytes; the volume holds at most ${maxBytes}`, { limit: 'bytes', max: maxBytes });
   }
-  await assertStoredBudget(vol, total);
   const base = await headOf(vol);
   const commitId = newCommitId();
   const gw = await ensureGateway(vol);
   // The blocks start arriving before the commit exists; the intent is what
   // keeps the sweep off them.
-  await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id });
-  const r = await gatewayCall(vol, 'POST', 'uploads', { json: { base: refOf(base), commitId, ...plan }, write: true, timeoutMs: 120_000 });
+  const { intentId } = await reserveStoredBytes(vol, total, { hostId: gw.id, commitId, baseCommitId: base.id });
+  const body = { json: { base: refOf(base), commitId, ...plan }, write: true, timeoutMs: 120_000 };
+  let hostId = gw.id;
+  let r: any;
+  try {
+    const tried = [gw.id];
+    for (;;) {
+      try {
+        r = await gatewayCall(vol, 'POST', 'uploads', { ...body, hostId });
+        break;
+      } catch (e) {
+        // Full (every upload slot or its block budget taken, by whichever
+        // orgs): spread to another gateway host rather than fail the org.
+        // A per-org refusal (429) is this org's own limit and stands.
+        if (!(e instanceof GatewayError) || e.status !== 503 || tried.length > UPLOAD_SPREAD) throw e;
+        const next = await pickGatewayHost(vol.storageConfigFingerprint, tried);
+        if (!next) throw e;
+        tried.push(next.id);
+        hostId = next.id;
+      }
+    }
+  } catch (e) {
+    await finishIntent(intentId, 'released').catch(() => {});
+    throw e;
+  }
+  await db.update(volumeCommitIntents).set({ uploadId: String(r.uploadId), hostId }).where(eq(volumeCommitIntents.id, intentId));
   return {
     upload_id: r.uploadId as string, missing: (r.missing ?? []) as string[],
     expires_at: r.expiresAt ?? new Date(Date.now() + 3_600_000).toISOString(),
   };
 }
 
-export function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: string, body: Uint8Array) {
-  return gatewayCall(vol, 'PUT', `uploads/${encodeURIComponent(uploadId)}/blocks/${sha}`, { body, write: true, timeoutMs: 120_000 });
+export async function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: string, body: Uint8Array) {
+  return gatewayCall(vol, 'PUT', `uploads/${encodeURIComponent(uploadId)}/blocks/${sha}`, {
+    body, write: true, timeoutMs: 120_000, hostId: await uploadHost(vol, uploadId),
+  });
 }
 
 export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string) {
   // The gateway answers with the plan's base and the commit id minted at plan
   // time; mutate() then CASes against exactly that base.
-  const built: MutationResult = await gatewayCall(vol, 'POST', `uploads/${encodeURIComponent(uploadId)}/commit`, { json: {}, write: true, timeoutMs: 600_000 });
+  const built: MutationResult = await gatewayCall(vol, 'POST', `uploads/${encodeURIComponent(uploadId)}/commit`, {
+    json: {}, write: true, timeoutMs: 600_000, hostId: await uploadHost(vol, uploadId),
+  });
   const base = built.base?.commitId ? await commitById(built.base.commitId) : null;
   if (!base || base.volumeId !== vol.id) throw new VolConflict(503, 'unavailable', 'the upload does not name its base commit');
   const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId });
