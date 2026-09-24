@@ -49,7 +49,9 @@ export async function putObject(s3: VolS3, key: string, body: string | Uint8Arra
 export async function getObject(s3: VolS3, key: string): Promise<Uint8Array | null> {
   const f = s3.client.file(key);
   try {
-    return new Uint8Array(await f.arrayBuffer());
+    // Retried like every other sweep call: a throttled GET during the walk
+    // or a claim aborted the whole pass.
+    return new Uint8Array(await withS3Retry(() => f.arrayBuffer()));
   } catch (e: any) {
     if (isNotFound(e)) return null;
     throw e;
@@ -102,7 +104,7 @@ export type ListedObject = { key: string; size: number; mtimeMs: number };
 export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<ListedObject> {
   let token: string | undefined;
   do {
-    const page: any = await s3.client.list({ prefix, maxKeys: 1000, continuationToken: token });
+    const page: any = await withS3Retry(() => s3.client.list({ prefix, maxKeys: 1000, continuationToken: token }));
     for (const obj of page?.contents ?? []) {
       const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
       yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm };
