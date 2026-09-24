@@ -54,6 +54,10 @@ jang had 2 live VMs from the old rig on 2026-09-24. allen-metal had none.
 
 midday-hot-storage (100.110.106.21) has 16 cores, 60 GiB of RAM and 878 GiB free on `/` (md1, RAID1 NVMe), and it runs the retired storage agent. It is held until vold exists. The contract names the flag (`flags.vol_l2_enabled` becomes `policy.l2`) but not the L2 server's binary, port or protocol. The spike ran `l2d` on `:18470`, plain HTTP GET/PUT over the tailnet, filled by compute hosts with no bucket credentials on midday. Preparing midday means: stop and disable `platinum-storage-agent`, give the L2 a data directory on `/`, and install whatever binary lane B ships.
 
+## Host firewall: the control plane's tailnet address is not persisted
+
+Each host's `/etc/nftables.conf` lets `:18048` in only from the addresses in `chain vsock_rpc`, and there the rig's CP (`100.90.243.126`, the Mac on the tailnet) is missing: allen-metal carries it only as a runtime rule. After em-trusting-jang was hard-reset on 2026-09-24 it came back without it, so the CP cannot reach its RPC or gateway (`proxy_reachable=false`) and places nothing there. The fix is an operator step on each host: add `ip saddr 100.90.243.126 accept` to `chain vsock_rpc` in `/etc/nftables.conf` and to the live chain (`nft insert rule inet platinum_filter vsock_rpc ip saddr 100.90.243.126 accept`). Until then, do not reboot allen-metal: it would lose the rule too.
+
 ## Hazards
 
 - **SO_REUSEPORT:** `check.sh` asserts exactly one listener on :3092. Two CPs on one database also fight over the leader lease.
