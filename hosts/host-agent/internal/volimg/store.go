@@ -647,7 +647,20 @@ func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
 }
 
 func (s *S3Store) GetFile(ctx context.Context, key string) ([]byte, error) {
-	return s.getHedged(ctx, s.key(key), getTimeout, 64<<20)
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		var b []byte
+		// Retried like getVerified: a DNS or connection blip of a second
+		// or two otherwise fails a merge or a pull outright.
+		if b, err = s.getHedged(ctx, s.key(key), getTimeout<<(2*attempt), 64<<20); err == nil {
+			return b, nil
+		}
+		if errors.Is(err, ErrNotFound) || ctx.Err() != nil {
+			return nil, err
+		}
+		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+	}
+	return nil, err
 }
 
 func (s *S3Store) PutFile(ctx context.Context, key string, body []byte) error {

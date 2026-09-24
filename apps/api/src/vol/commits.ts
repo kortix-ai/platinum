@@ -390,7 +390,14 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
       .where(and(eq(volumeMergeJobs.id, j.id), eq(volumeMergeJobs.state, 'running')));
   }
   notifyVol(headKey(jobs[0]!.volumeId));
-  await dispatchMerge(jobs[0]!.volumeId);
+  // Back off before the retry: dispatching at once let a two-second DNS or
+  // S3 blip on the gateway burn every attempt and park the jobs as failed.
+  // The minute reaper redispatches pending jobs if this process goes away.
+  const tries = Math.max(...jobs.map((j: any) => Number(j.attempts)));
+  const volumeId = jobs[0]!.volumeId;
+  const redispatch = () => dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
+  if (tries <= 1) await redispatch();
+  else setTimeout(redispatch, Math.min(8_000, 500 * 2 ** (tries - 2))).unref?.();
 }
 
 /** Job state for a waiter: `done` with the side commit's outcome, `pending`, or `failed`. */
