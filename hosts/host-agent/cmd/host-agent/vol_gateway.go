@@ -42,6 +42,18 @@ func volGatewayInit() {
 	}
 	par := parseEnvInt("PT_VOL_PARALLELISM", 64)
 	st := volimg.NewS3Store(volimg.S3Config{Client: s3Client.Mc(), Bucket: s3Client.Bucket(), Root: root, Parallelism: par})
+	// A commit acknowledged moments ago on another host may have its
+	// metadata only in the control plane still.
+	st.SetMetaFallback(volStoreMetaFallback)
+	// A fast-acked block not in S3 yet: this host's daemon holds it (it
+	// wrote it) or reads it from the L2.
+	st.SetBlockFallback(func(ctx context.Context, org, sha string) ([]byte, error) {
+		c := volClient()
+		if c == nil {
+			return nil, errVolUnavailable
+		}
+		return c.Block(ctx, org, sha)
+	})
 	gw, err := volgw.New(volgw.Config{
 		HostID:      hostID,
 		Store:       st,

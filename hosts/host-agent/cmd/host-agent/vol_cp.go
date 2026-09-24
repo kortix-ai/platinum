@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // volCP is the host's client for the control plane's /vol endpoints. It runs
@@ -76,10 +77,6 @@ func (volCP) BeginIntent(ctx context.Context, r vold.IntentReq) (vold.Intent, er
 	return out, err
 }
 
-func (volCP) ReleaseIntent(ctx context.Context, intentID string) error {
-	return volPost(ctx, volPath("intents/%s/release", url.PathEscape(intentID)), map[string]any{}, nil, 15*time.Second)
-}
-
 func (volCP) SubmitCommit(ctx context.Context, r vold.CommitReq) (vold.CommitResp, error) {
 	var out vold.CommitResp
 	err := volPost(ctx, volPath("commits"), r, &out, 60*time.Second)
@@ -116,4 +113,76 @@ func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.
 		return out, &httpStatusError{status: resp.StatusCode, body: string(b)}
 	}
 	return out, json.Unmarshal(b, &out)
+}
+
+// MetaFlushed reports that a commit's inline metadata is in S3; the control
+// plane may drop its copy.
+func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
+	return volPost(ctx, volPath("commits/%s/meta-flushed", url.PathEscape(commitID)), map[string]any{"volumeId": volumeID}, nil, 15*time.Second)
+}
+
+// BlocksFlushed reports fast-acked blocks of one commit ("" for blocks
+// whose commit is not known) whose S3 copy now exists.
+func (volCP) BlocksFlushed(ctx context.Context, commitID string, shas []string) error {
+	body := map[string]any{"shas": shas}
+	if commitID != "" {
+		body["commitId"] = commitID
+	}
+	return volPost(ctx, volPath("blocks/flushed"), body, nil, 15*time.Second)
+}
+
+// volMetaMaxBytes bounds one metadata object read back from the CP.
+const volMetaMaxBytes = 8 << 20
+
+// GetMeta reads a metadata object the control plane still holds inline for
+// a commit whose flush has not landed.
+func (volCP) GetMeta(ctx context.Context, kind, org, volumeID, sha string) ([]byte, error) {
+	return volGetMeta(ctx, kind, org, volumeID, sha)
+}
+
+func volGetMeta(ctx context.Context, kind, org, volumeID, sha string) ([]byte, error) {
+	q := url.Values{}
+	q.Set("orgId", org)
+	if volumeID != "" {
+		q.Set("volumeId", volumeID)
+	}
+	p := volPath("meta/%s/%s", url.PathEscape(kind), url.PathEscape(sha)) + "?" + q.Encode()
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, cpURL+p, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken())
+	resp, err := (&http.Client{Transport: cpTransport}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer drainClose(resp.Body)
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, vold.ErrMetaNotFound
+	}
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return nil, &httpStatusError{status: resp.StatusCode, body: string(b)}
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, volMetaMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > volMetaMaxBytes {
+		return nil, fmt.Errorf("vol meta %s/%s: larger than %d bytes", kind, sha, volMetaMaxBytes)
+	}
+	return b, nil
+}
+
+// volStoreMetaFallback is the volimg store's fallback: metadata of a commit
+// the control plane acknowledged with it inline. The control plane serves it
+// per volume, so a read that does not name its volume has no fallback.
+func volStoreMetaFallback(ctx context.Context, kind, org, sha string) ([]byte, error) {
+	vol := volimg.VolumeOf(ctx)
+	if vol == "" {
+		return nil, vold.ErrMetaNotFound
+	}
+	return volGetMeta(ctx, kind, org, vol, sha)
 }

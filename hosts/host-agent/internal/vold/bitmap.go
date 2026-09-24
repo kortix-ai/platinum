@@ -38,6 +38,31 @@ type epochBitmap struct {
 	written  []uint64
 	zeros    []uint64
 	setUnits atomic.Int64 // units with any state, for dirty-byte reporting
+	// wseq counts writes per 1 MiB block, bumped after each write's bytes
+	// are in the overlay (write-behind only; nil when it is off). In memory:
+	// a restart forgets every write-behind record with it.
+	wseq []uint64
+}
+
+// wbAlloc allocates the write sequences (the write-behind is on).
+var wbAlloc = writeBehindOn()
+
+// bump marks blocks [b0, b1] written, after the bytes landed.
+func (b *epochBitmap) bump(b0, b1 int64) {
+	if b.wseq == nil {
+		return
+	}
+	for blk := b0; blk <= b1 && blk < int64(len(b.wseq)); blk++ {
+		atomic.AddUint64(&b.wseq[blk], 1)
+	}
+}
+
+// wseqOf is block blk's write sequence.
+func (b *epochBitmap) wseqOf(blk int64) uint64 {
+	if b.wseq == nil || blk >= int64(len(b.wseq)) {
+		return 0
+	}
+	return atomic.LoadUint64(&b.wseq[blk])
 }
 
 func align4k(n int64) int64 { return (n + 4095) &^ 4095 }
@@ -81,6 +106,9 @@ func openBitmap(path string, nBlocks int64) (*epochBitmap, error) {
 		return nil, err
 	}
 	b := &epochBitmap{f: f, mem: mem, nBlocks: nBlocks, nUnits: nBlocks * unitsPerBlock}
+	if wbAlloc {
+		b.wseq = make([]uint64, nBlocks)
+	}
 	if fresh {
 		copy(mem[0:4], bitmapMagic[:])
 		binary.LittleEndian.PutUint64(mem[8:], uint64(nBlocks))

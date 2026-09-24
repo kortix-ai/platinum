@@ -139,3 +139,16 @@ func (volGuest) Busy(ctx context.Context, sandboxID, serial string) ([]vold.Hold
 	}
 	return r.Holders, nil
 }
+
+// Sync asks the guest to syncfs the volume's filesystem (guest cap
+// vol1.sync): its dirty pages reach the device without a freeze.
+func (volGuest) Sync(ctx context.Context, sandboxID, serial string) error {
+	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_sync", Serial: serial}, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	if !r.OK {
+		return volGuestErr("vol_sync", r)
+	}
+	return nil
+}

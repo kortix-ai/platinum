@@ -32,8 +32,24 @@ func (o volObjects) PutCommitFile(ctx context.Context, org, volumeID, commitID, 
 	return o.st.PutFile(ctx, volimg.CommitDir(org, volumeID, commitID)+"/"+name, body)
 }
 
+func (o volObjects) PutIdx(ctx context.Context, org string, raw []byte) error {
+	_, _, err := o.st.PutMeta(ctx, volimg.KindIdx, org, raw)
+	return err
+}
+
+// GetRefFile reads image.json or index.bin of an image. One the control
+// plane still holds inline (not yet flushed to S3) comes from it.
 func (o volObjects) GetRefFile(ctx context.Context, org, volumeID string, ref vold.CommitRef, name string) ([]byte, error) {
-	return o.st.GetFile(ctx, volimg.RefDir(org, volumeID, volimgRef(ref))+"/"+name)
+	key := volimg.RefDir(org, volumeID, volimgRef(ref)) + "/" + name
+	switch {
+	case ref.SubPath != "":
+		return o.st.GetFile(ctx, key)
+	case name == "image.json":
+		return volimg.GetFileSha(ctx, o.st, key, vold.MetaImage, org, ref.ImageSha)
+	case name == "index.bin":
+		return volimg.GetFileSha(ctx, o.st, key, vold.MetaIndex, org, ref.IndexSha)
+	}
+	return o.st.GetFile(ctx, key)
 }
 
 func volimgRef(r vold.CommitRef) volimg.CommitRef {
@@ -135,14 +151,23 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}
+	res := vold.IndexResult{Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
+		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
+	if r.NoUpload {
+		// The commit sends the pages inline or uploads them in its own wave.
+		for _, u := range ups {
+			res.Pages = append(res.Pages, u.Raw)
+		}
+		return res, nil
+	}
 	// The pages and the root go up in one wave: nothing reads index.bin
 	// before the head CAS makes the commit visible.
 	ups = append(ups, volimg.Upload{File: volimg.CommitDir(r.Org, r.VolumeID, r.CommitID) + "/index.bin", Raw: idx.Raw})
 	if _, err := volimg.UploadAll(ctx, x.st, r.Org, ups, 64); err != nil {
 		return vold.IndexResult{}, fmt.Errorf("write index: %w", err)
 	}
-	return vold.IndexResult{Root: idx.Raw, RootStored: true, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
-		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}, nil
+	res.RootStored = true
+	return res, nil
 }
 
 // volJournal replays the ext4 journal of an epoch taken without a guest

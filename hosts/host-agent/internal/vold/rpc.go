@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -215,6 +216,31 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"freed": s.d.l1.EvictTo(max(req.Target, 0))})
+	case p == "block" && r.Method == http.MethodGet:
+		// The gateway's fallback for a block not in S3 yet.
+		b, err := s.d.BlockFor(r.Context(), r.URL.Query().Get("org"), r.URL.Query().Get("sha"))
+		if err != nil {
+			writeJSON(w, 404, rpcError{Error: err.Error(), Code: "not_found"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(b)
+	case p == "l2/flush" && r.Method == http.MethodPost:
+		// volume.flush_l2: blocks another host fast-acked and never stored.
+		var req struct {
+			OrgID  string   `json:"orgId"`
+			Blocks []string `json:"blocks"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := s.d.FlushL2(r.Context(), req.OrgID, req.Blocks)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
 	case p == "open" && r.Method == http.MethodPost:
 		var spec MountSpec
 		if err := decode(r, &spec); err != nil {
@@ -528,6 +554,32 @@ func (c *Client) Stats(ctx context.Context) (Stats, error) {
 // may use; 1 restores it.
 func (c *Client) SetS3Share(ctx context.Context, fraction float64) error {
 	return c.do(ctx, http.MethodPost, "s3share", map[string]any{"fraction": fraction}, nil)
+}
+
+// Block reads a block the daemon holds in L1 or can read from the L2 (the
+// caller verifies it).
+func (c *Client) Block(ctx context.Context, org, sha string) ([]byte, error) {
+	q := url.Values{"org": {org}, "sha": {sha}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://vold/v1/block?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("vold block %s: status %d", sha, resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, BlockSize+1))
+}
+
+// FlushL2 copies fast-acked blocks from the L2 to S3 (volume.flush_l2).
+func (c *Client) FlushL2(ctx context.Context, orgID string, blocks []string) (FlushL2Result, error) {
+	var out FlushL2Result
+	err := c.do(ctx, http.MethodPost, "l2/flush", map[string]any{"orgId": orgID, "blocks": blocks}, &out)
+	return out, err
 }
 
 // EvictL1 shrinks the block cache to target bytes.

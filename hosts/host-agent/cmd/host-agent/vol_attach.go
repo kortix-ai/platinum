@@ -354,10 +354,47 @@ type volCommandFunc func(ctx context.Context, payload json.RawMessage) (any, err
 // volCommandHandlers are the mount-side volume.* host commands. The
 // volume.gateway.* ops are dispatched by volGatewayCommand (vol_gateway.go).
 var volCommandHandlers = map[string]volCommandFunc{
-	"volume.mount":   volCmdMount,
-	"volume.unmount": volCmdUnmount,
-	"volume.commit":  volCmdCommit,
-	"volume.pull":    volCmdPull,
+	"volume.mount":    volCmdMount,
+	"volume.unmount":  volCmdUnmount,
+	"volume.commit":   volCmdCommit,
+	"volume.pull":     volCmdPull,
+	"volume.flush_l2": volCmdFlushL2,
+}
+
+// volFlushL2Max bounds one volume.flush_l2 command.
+const volFlushL2Max = 4096
+
+// volCmdFlushL2 stores in S3 the blocks a host fast-acked (on its L1 and the
+// L2) and died before storing: read back from the L2 verified, stored,
+// reported flushed. Blocks the L2 no longer has come back as missing.
+func volCmdFlushL2(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		OrgID      string            `json:"orgId"`
+		VolumeID   string            `json:"volumeId"`
+		FromHostID string            `json:"fromHostId"`
+		L2Node     string            `json:"l2Node"`
+		Blocks     []json.RawMessage `json:"blocks"` // {sha, commitId} or a bare sha
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || p.OrgID == "" || len(p.Blocks) == 0 || len(p.Blocks) > volFlushL2Max {
+		return nil, fmt.Errorf("volume.flush_l2: invalid payload")
+	}
+	shas := make([]string, 0, len(p.Blocks))
+	for _, raw := range p.Blocks {
+		var b struct {
+			Sha string `json:"sha"`
+		}
+		if err := json.Unmarshal(raw, &b); err != nil {
+			if err := json.Unmarshal(raw, &b.Sha); err != nil {
+				return nil, fmt.Errorf("volume.flush_l2: invalid block %s", raw)
+			}
+		}
+		shas = append(shas, b.Sha)
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	return c.FlushL2(ctx, p.OrgID, shas)
 }
 
 // handleVolCommand runs a volume.* command. A coded failure puts its code in

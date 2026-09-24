@@ -130,8 +130,12 @@ type Mount struct {
 	inflight atomic.Int64 // writes in flight
 
 	retireOnce sync.Once
-	freezeMu   sync.Mutex // one guest freeze sequence at a time
-	commitMu   sync.Mutex // one commit in flight
+	// baseMu orders base.bin writes; baseGen names the newest one wanted.
+	baseMu   sync.Mutex
+	baseGen  atomic.Int64
+	baseWG   sync.WaitGroup
+	freezeMu sync.Mutex // one guest freeze sequence at a time
+	commitMu sync.Mutex // one commit in flight
 
 	flushCh  chan struct{}
 	commitCh chan *commitWaiter
@@ -150,6 +154,7 @@ type Mount struct {
 	lastAlert atomic.Int64
 
 	ra readahead
+	wb mountWB
 
 	reads, writes, flushes, coldReads atomic.Int64
 }
@@ -390,6 +395,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	}
 	if fast {
 		_, err := a.ovl.WriteAt(p, off)
+		a.bm.bump(off/BlockSize, (end-1)/BlockSize)
 		return err
 	}
 	unlock := m.lockBlocks(off/BlockSize, (end-1)/BlockSize)
@@ -428,6 +434,7 @@ func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 		}
 	}
 	a.bm.setWritten(u0, u1)
+	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
 	return nil
 }
 
@@ -474,6 +481,7 @@ func (m *Mount) punch(u0, u1 int64) error {
 		return err
 	}
 	a.bm.setZero(u0, u1)
+	a.bm.bump(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	return nil
 }
 

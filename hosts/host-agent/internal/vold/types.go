@@ -39,6 +39,46 @@ type Policy struct {
 	MinIntervalMs int64 `json:"minIntervalMs"`
 	L2            bool  `json:"l2"`
 	FastAck       bool  `json:"fastAck"`
+	// InlineMeta: the control plane stores a commit's metadata sent inline
+	// with SubmitCommit, serves it back (GET vol/meta) until the host has
+	// flushed it to S3, and accepts a commit without an intent. Sent only to
+	// hosts that advertise volV >= VolCapability.
+	InlineMeta bool `json:"inlineMeta,omitempty"`
+	// WriteBehind allows the write-behind uploads for this mount; the host
+	// runs them only where it has them enabled (writebehind.go).
+	WriteBehind bool `json:"writeBehind,omitempty"`
+	// FlushDebounceMs overrides the host's guest-FLUSH debounce when set.
+	FlushDebounceMs int64 `json:"flushDebounceMs,omitempty"`
+}
+
+// VolCapability is the host's volume capability (heartbeat volV). 2 adds
+// inline commit metadata, the meta-flushed and blocks-flushed reports, GET
+// vol/meta fallbacks, intent-less commits, volume.flush_l2 and the guest
+// sync before a freeze.
+const VolCapability = 2
+
+// Inline metadata bounds: a commit whose metadata is larger (or has more
+// objects) uploads it in the commit's own wave, as before.
+const (
+	InlineMetaMaxBytes   = 256 << 10
+	InlineMetaMaxObjects = 64
+)
+
+// Meta kinds, in CommitReq.Meta and the GET vol/meta route.
+const (
+	MetaImage = "image" // image.json of a commit, by imageSha
+	MetaIndex = "index" // index.bin of a commit, by indexSha
+	MetaMaps  = "maps"  // a map segment
+	MetaIdx   = "idx"   // an index page or ino page
+)
+
+// MetaObject is one metadata object sent inline with a commit. Body is raw
+// (base64 in JSON); the control plane hashes it again and refuses the commit
+// when Sha does not match.
+type MetaObject struct {
+	Kind string `json:"kind"`
+	Sha  string `json:"sha"`
+	Body []byte `json:"body"`
 }
 
 // VolMount is one mount as the control plane sends it.
@@ -167,6 +207,16 @@ type CommitReq struct {
 	LogicalBytes int64       `json:"logicalBytes"`
 	FileCount    int64       `json:"fileCount"`
 	Stats        CommitStats `json:"stats"`
+	// Meta is the commit's image.json, new map segments, new index pages and
+	// index.bin, when they were not uploaded to S3 before the commit (policy
+	// policy.inlineMeta). The host flushes them to S3 after the ack and reports
+	// meta-flushed.
+	Meta []MetaObject `json:"meta,omitempty"`
+	// PendingBlocks are the blocks a fast-acked commit wrote to the host's L1
+	// and the L2 but not yet to S3 (reported flushed as they land). L2Node is
+	// the cache node the first of them went to.
+	PendingBlocks []string `json:"pendingBlocks,omitempty"`
+	L2Node        string   `json:"l2Node,omitempty"`
 }
 
 type CommitResp struct {
@@ -207,10 +257,36 @@ type MountReport struct {
 // CPClient is the host's view of the control plane's /vol endpoints.
 type CPClient interface {
 	BeginIntent(ctx context.Context, r IntentReq) (Intent, error)
-	ReleaseIntent(ctx context.Context, intentID string) error
 	SubmitCommit(ctx context.Context, r CommitReq) (CommitResp, error)
 	AwaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration) (HeadResp, error)
 	ReportMount(ctx context.Context, mountID string, r MountReport) error
+}
+
+// MetaCP is the part of the control plane client the inline commit needs
+// (policy.inlineMeta). A CPClient that lacks it never sends inline metadata.
+type MetaCP interface {
+	// MetaFlushed reports that a commit's inline metadata is in S3.
+	MetaFlushed(ctx context.Context, volumeID, commitID string) error
+	// GetMeta reads a metadata object the control plane still holds for a
+	// commit whose flush has not landed. ErrMetaNotFound when it has none.
+	GetMeta(ctx context.Context, kind, org, volumeID, sha string) ([]byte, error)
+}
+
+// BlocksCP reports fast-acked blocks that reached S3.
+type BlocksCP interface {
+	// BlocksFlushed reports blocks of one commit ("" when not known).
+	BlocksFlushed(ctx context.Context, commitID string, shas []string) error
+}
+
+// ErrMetaNotFound: the control plane holds no such metadata object.
+var ErrMetaNotFound = errors.New("vold: metadata not held by the control plane")
+
+// GuestSyncCap is the guest capability for the sync op.
+const GuestSyncCap = "vol1.sync"
+
+// GuestSyncer is a Guest that can syncfs one volume's filesystem.
+type GuestSyncer interface {
+	Sync(ctx context.Context, sandboxID, serial string) error
 }
 
 // Guest is implemented by host-agent over the in-VM agent's vsock.
@@ -239,6 +315,8 @@ type ObjectStore interface {
 	GetMap(ctx context.Context, org, sha string) ([]byte, error)
 	// PutCommitFile writes P/vol/<org>/<volumeID>/commits/<commitID>/<name>.
 	PutCommitFile(ctx context.Context, org, volumeID, commitID, name string, body []byte) error
+	// PutIdx stores one index or ino page.
+	PutIdx(ctx context.Context, org string, raw []byte) error
 	// GetRefFile reads a file of the image a CommitRef names: the commit
 	// directory, or the derived sub_path directory when ref.SubPath is set.
 	GetRefFile(ctx context.Context, org, volumeID string, ref CommitRef, name string) ([]byte, error)
@@ -272,6 +350,9 @@ type IndexReq struct {
 	Image    ImageView // the new image, frozen
 	Dirty    []Extent  // 4 KiB-granular ranges that changed since Base
 	Helper   string
+	// NoUpload returns the new pages in IndexResult.Pages instead of storing
+	// them (and index.bin): the commit sends or uploads them itself.
+	NoUpload bool
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold
@@ -280,7 +361,9 @@ type IndexResult struct {
 	Root []byte
 	// RootStored says the builder already stored Root as the commit's
 	// index.bin.
-	RootStored   bool
+	RootStored bool
+	// Pages are the new index and ino pages, with NoUpload.
+	Pages        [][]byte
 	LogicalBytes int64
 	FileCount    int64
 	ChangedPaths int

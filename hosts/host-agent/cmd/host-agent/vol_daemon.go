@@ -184,6 +184,7 @@ func runVoldChild() {
 			// The daemon's L1 is the block cache; the store keeps only its
 			// small metadata cache.
 			st := volimg.NewS3Store(volimg.S3Config{Client: c.Mc(), Bucket: c.Bucket(), Root: root, Parallelism: cfg.Parallelism, BlockCache: -1})
+			st.SetMetaFallback(volStoreMetaFallback)
 			cfg.Store, cfg.Objects, cfg.Index = st, volObjects{st}, volIndexer{st}
 		}
 	}
@@ -582,10 +583,12 @@ func volPushS3Share() {
 	}
 }
 
-// volAdvertisedV is the heartbeat's volV.
+// volAdvertisedV is the heartbeat's volV: vold.VolCapability once the host
+// can run volumes. The control plane places mounts on volV >= 1 and turns
+// the inline commit metadata on (policy.inlineMeta) for volV >= 2.
 func volAdvertisedV() int {
 	if volCapable.Load() {
-		return 1
+		return vold.VolCapability
 	}
 	return 0
 }

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -68,14 +69,23 @@ type Daemon struct {
 	l2      *l2Tier
 	s3Queue chan fastAckPut
 
+	// Fast-acked commits whose blocks still wait for S3, and the flushed
+	// blocks not yet reported (fastack.go).
+	faMu      sync.Mutex
+	fa        map[string]*faCommit
+	flushedMu sync.Mutex
+	flushed   []flushedBlock
+
+	// metaQ feeds the inline-metadata flushers (metaflush.go).
+	metaQ chan string
+
+	// commitUploads counts commits in their upload wave; the write-behind
+	// stays out of their way meanwhile.
+	commitUploads atomic.Int64
+	wb            *writeBehind
+
 	ctx    context.Context
 	cancel context.CancelFunc
-}
-
-type fastAckPut struct {
-	org string
-	sha string
-	raw []byte
 }
 
 // New builds the daemon. Call Recover before serving new mounts.
@@ -98,32 +108,33 @@ func New(cfg Config) (*Daemon, error) {
 	if cfg.MaxIO <= 0 {
 		cfg.MaxIO = 512 << 10
 	}
-	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "mounts"), filepath.Join(cfg.DataDir, "maps"), filepath.Join(cfg.DataDir, "images"), filepath.Join(cfg.DataDir, "s3pending")} {
+	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "mounts"), filepath.Join(cfg.DataDir, "maps"), filepath.Join(cfg.DataDir, "images"),
+		filepath.Join(cfg.DataDir, "s3pending"), filepath.Join(cfg.DataDir, "metapending")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
 	}
 	// Blocks a fast-ack commit acknowledged before their S3 PUT are pinned
 	// in L1 before the cache's first eviction can run.
-	var pins [][2]string
-	ents, _ := os.ReadDir(filepath.Join(cfg.DataDir, "s3pending"))
-	for _, e := range ents {
-		if org, sha, ok := strings.Cut(e.Name(), "."); ok && validSha(sha) == nil {
-			pins = append(pins, [2]string{org, sha})
-		}
-	}
-	l1, err := newL1(cfg.L1Dir, cfg.L1MaxBytes, pins)
+	l1, err := newL1(cfg.L1Dir, cfg.L1MaxBytes, pendingPins(cfg.DataDir))
 	if err != nil {
 		return nil, err
 	}
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
-		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096)}
+		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
+		metaQ: make(chan string, 1024)}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.l2 = newL2Tier(d.ctx, cfg.L2)
 	for i := 0; i < 16; i++ {
 		go d.fastAckLoop()
 	}
 	go d.requeueFastAck()
+	go d.flushedLoop()
+	for i := 0; i < 4; i++ {
+		go d.metaFlushLoop()
+	}
+	go d.requeueMetaFlush()
+	d.wb = newWriteBehind(d)
 	return d, nil
 }
 
@@ -335,7 +346,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	}
 	_ = desc
 	m.ls.Store(ls)
-	if err := writeFileDurable(filepath.Join(dir, "base.bin"), img.marshal()); err != nil {
+	if err := writeBase(dir, img, spec.Commit.ImageSha, false); err != nil {
 		m.closeFiles()
 		return nil, err
 	}
@@ -362,15 +373,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	if err := json.Unmarshal(b, &m.st); err != nil {
 		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
-	var desc *ImageDesc
-	if raw, err := os.ReadFile(filepath.Join(d.cfg.DataDir, "images", m.st.BaseRef.ImageSha)); err == nil {
-		desc, _ = ParseImageDesc(raw)
-	}
-	bb, err := os.ReadFile(filepath.Join(dir, "base.bin"))
-	if err != nil {
-		return nil, err
-	}
-	base, err := unmarshalImageMap(bb, desc)
+	base, err := d.loadBase(dir, m.st)
 	if err != nil {
 		return nil, err
 	}
@@ -423,6 +426,55 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	return m, m.saveState()
 }
 
+// base.bin is written behind a commit (Mount.persistBase), so it can be
+// older than state.json: base.tag names the image base.bin holds. When it
+// names another image than the state's base, base.bin missed a commit that
+// landed, and the base is rebuilt from that image. A base.bin without a tag
+// predates the tag and is always current.
+
+func writeBase(dir string, img *ImageMap, imageSha string, synced bool) error {
+	write := writeFileDurable
+	if synced {
+		write = writeFileSynced
+	}
+	if err := write(filepath.Join(dir, "base.bin"), img.marshal()); err != nil {
+		return err
+	}
+	if imageSha == "" {
+		_ = os.Remove(filepath.Join(dir, "base.tag"))
+		return nil
+	}
+	return write(filepath.Join(dir, "base.tag"), []byte(imageSha))
+}
+
+// loadBase reads a mount's base map, rebuilding it from its image when
+// base.bin fell behind the state.
+func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
+	var desc *ImageDesc
+	if raw, err := os.ReadFile(filepath.Join(d.cfg.DataDir, "images", st.BaseRef.ImageSha)); err == nil && sum(raw).String() == st.BaseRef.ImageSha {
+		desc, _ = ParseImageDesc(raw)
+	}
+	tag, terr := os.ReadFile(filepath.Join(dir, "base.tag"))
+	if terr == nil && string(tag) != st.BaseRef.ImageSha && st.BaseRef.ImageSha != "" {
+		ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
+		defer cancel()
+		img, _, err := d.loadImage(ctx, st.OrgID, st.VolumeID, st.BaseRef)
+		if err != nil {
+			return nil, fmt.Errorf("%s: base.bin holds %.12s, the state's base is %.12s, and its image cannot be read: %w", dir, tag, st.BaseRef.ImageSha, err)
+		}
+		log.Printf("[vold] %s: base.bin was behind the last commit; rebuilt from image %.12s", dir, st.BaseRef.ImageSha)
+		if err := writeBase(dir, img, st.BaseRef.ImageSha, false); err != nil {
+			return nil, err
+		}
+		return img, nil
+	}
+	bb, err := os.ReadFile(filepath.Join(dir, "base.bin"))
+	if err != nil {
+		return nil, err
+	}
+	return unmarshalImageMap(bb, desc)
+}
+
 // loadImage reads image.json and its map segments, through the local caches.
 func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref CommitRef) (*ImageMap, *ImageDesc, error) {
 	if ref.ImageSha == "" || ref.SizeBytes <= 0 {
@@ -438,6 +490,13 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 			return nil, nil, ErrStoreDisabled
 		}
 		raw, err = d.cfg.Objects.GetRefFile(ctx, org, volumeID, ref, "image.json")
+		if err != nil && ctx.Err() == nil && ref.SubPath == "" {
+			// A commit acknowledged moments ago whose metadata is not in S3
+			// yet: the control plane still holds it.
+			if b, ferr := d.metaFallback(ctx, MetaImage, org, volumeID, ref.ImageSha); ferr == nil {
+				raw, err = b, nil
+			}
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("image.json of %s: %w", ref.CommitID, err)
 		}
@@ -471,7 +530,7 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 			// Outside the caller's recover: a segment that trips a decoder
 			// bug fails this open, never the daemon.
 			if err := safely(func() error {
-				body, err := d.getSegment(ctx, org, sha)
+				body, err := d.getSegment(ctx, org, volumeID, sha)
 				if err != nil {
 					return err
 				}
@@ -505,7 +564,7 @@ func validSha(s string) error {
 	return nil
 }
 
-func (d *Daemon) getSegment(ctx context.Context, org, sha string) ([]byte, error) {
+func (d *Daemon) getSegment(ctx context.Context, org, volumeID, sha string) ([]byte, error) {
 	if err := validSha(sha); err != nil {
 		return nil, err
 	}
@@ -517,8 +576,16 @@ func (d *Daemon) getSegment(ctx context.Context, org, sha string) ([]byte, error
 		return nil, ErrStoreDisabled
 	}
 	b, err := d.cfg.Objects.GetMap(ctx, org, sha)
+	if err != nil && ctx.Err() == nil {
+		if fb, ferr := d.metaFallback(ctx, MetaMaps, org, volumeID, sha); ferr == nil {
+			b, err = fb, nil
+		}
+	}
 	if err != nil {
 		return nil, err
+	}
+	if got := sum(b).String(); got != sha {
+		return nil, fmt.Errorf("map segment %s hashes to %s", sha, got)
 	}
 	_ = writeFileDurable(p, b)
 	return b, nil
@@ -553,93 +620,6 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 			return err
 		})
 	}()
-}
-
-// fastAckLoop finishes the S3 PUTs of blocks a fast-ack commit acknowledged
-// once they sat on L1 and the L2. Each pending block has a marker file, so a
-// daemon restart (or handoff) picks the PUT up again.
-func (d *Daemon) fastAckLoop() {
-	for {
-		select {
-		case <-d.ctx.Done():
-			return
-		case p := <-d.s3Queue:
-			for attempt := 0; ; attempt++ {
-				ctx, cancel := context.WithTimeout(d.ctx, time.Minute)
-				_, _, err := d.cfg.Store.Put(ctx, p.org, p.raw)
-				cancel()
-				if err == nil {
-					_ = os.Remove(d.pendingPath(p.org, p.sha))
-					d.l1.Unpin(p.org, p.sha)
-					break
-				}
-				if d.ctx.Err() != nil {
-					break
-				}
-				log.Printf("[vold] fast-ack S3 put %s/%s: %v (retrying)", p.org, p.sha, err)
-				time.Sleep(min(time.Duration(attempt+1)*time.Second, 30*time.Second))
-			}
-		}
-	}
-}
-
-func (d *Daemon) pendingPath(org, sha string) string {
-	return filepath.Join(d.cfg.DataDir, "s3pending", org+"."+sha)
-}
-
-// queueFastAck records and queues a fast-acked block's S3 PUT. It reports
-// false when the queue is full (the caller PUTs synchronously instead).
-//
-// Until the PUT lands, L1 and the L2 hold the only copies, so the block is
-// pinned in L1 (eviction and disk-pressure reclaim skip it) and both the L1
-// file and the marker are made durable before the commit is acknowledged.
-func (d *Daemon) queueFastAck(org, sha string, raw []byte) bool {
-	d.l1.Pin(org, sha)
-	if err := d.l1.InsertDurable(org, sha, raw); err != nil {
-		d.l1.Unpin(org, sha)
-		return false
-	}
-	if err := writeFileSynced(d.pendingPath(org, sha), nil); err != nil {
-		d.l1.Unpin(org, sha)
-		return false
-	}
-	select {
-	case d.s3Queue <- fastAckPut{org: org, sha: sha, raw: raw}:
-		return true
-	default:
-		_ = os.Remove(d.pendingPath(org, sha))
-		d.l1.Unpin(org, sha)
-		return false
-	}
-}
-
-// requeueFastAck resumes the S3 PUTs a previous daemon left pending, from L1
-// or else the L2.
-func (d *Daemon) requeueFastAck() {
-	ents, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "s3pending"))
-	for _, e := range ents {
-		org, sha, ok := strings.Cut(e.Name(), ".")
-		if !ok || validSha(sha) != nil {
-			continue
-		}
-		buf := make([]byte, BlockSize)
-		_, err := d.l1.ReadAt(d.ctx, org, sha, buf, 0, func(c context.Context) ([]byte, error) {
-			return d.l2.get(c, org, sha)
-		})
-		if err != nil {
-			// A head commit references this block and no durable copy of
-			// it exists. The marker stays (a later restart tries again), and
-			// an operator must know now.
-			d.alert("vold.fast_ack_block_lost", fmt.Errorf("a fast-acked volume block is on neither L1 nor L2 and never reached S3: %w", err),
-				map[string]string{"org": org, "sha": sha})
-			continue
-		}
-		select {
-		case d.s3Queue <- fastAckPut{org: org, sha: sha, raw: buf}:
-		case <-d.ctx.Done():
-			return
-		}
-	}
 }
 
 // ---- devices ----

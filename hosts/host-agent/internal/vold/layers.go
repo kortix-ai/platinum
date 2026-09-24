@@ -22,6 +22,7 @@ type epoch struct {
 	crash    bool          // switched without a guest freeze: publish after journal replay
 	replay   *Scratch      // the journal replay of a crash epoch, once done
 	pause    time.Duration // how long the guest was frozen for it
+	sync     time.Duration // the guest sync before the freeze
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

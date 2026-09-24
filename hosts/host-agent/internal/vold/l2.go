@@ -364,17 +364,53 @@ func (t *l2Tier) fillWorker() {
 	}
 }
 
-// putSync is the fast-ack write: the commit waits for it.
-func (t *l2Tier) putSync(ctx context.Context, org, sha string, raw []byte) error {
+// pinningL2 is an L2 that can keep a block from eviction until its S3 copy
+// exists (regionalcache.Manager).
+type pinningL2 interface {
+	PutPinned(ctx context.Context, sha string, blob []byte, until time.Time) (string, error)
+	Unpin(ctx context.Context, sha string) error
+}
+
+// putPinned is the fast-ack write: the commit waits for it, and the node
+// keeps the block until unpin (or until). It returns the node written to
+// ("" when the L2 cannot say).
+func (t *l2Tier) putPinned(ctx context.Context, org, sha string, raw []byte, until time.Time) (string, error) {
 	if t.c == nil {
-		return ErrStoreDisabled
+		return "", ErrStoreDisabled
 	}
 	t.syncPuts.Add(1)
-	err := t.put(ctx, org, sha, raw)
+	p, ok := t.c.(pinningL2)
+	if !ok {
+		err := t.put(ctx, org, sha, raw)
+		if err != nil {
+			t.syncFail.Add(1)
+		}
+		return "", err
+	}
+	frame, err := regionalcache.EncodeVolFrame(org, sha, EncodeEnvelope(raw))
 	if err != nil {
 		t.syncFail.Add(1)
+		return "", err
 	}
-	return err
+	node, err := p.PutPinned(ctx, regionalcache.VolKey(org, sha), frame, until)
+	if err != nil {
+		t.syncFail.Add(1)
+		return "", err
+	}
+	t.remember(org + "/" + sha)
+	return node, nil
+}
+
+// unpin releases a putPinned block once its S3 copy exists. Best effort:
+// the pin runs out on its own.
+func (t *l2Tier) unpin(org, sha string) {
+	p, ok := t.c.(pinningL2)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.ctx, 5*time.Second)
+	defer cancel()
+	_ = p.Unpin(ctx, regionalcache.VolKey(org, sha))
 }
 
 func (t *l2Tier) stats() L2Stats {
@@ -414,6 +450,10 @@ func (d *Daemon) L2Stats() L2Stats { return d.l2.stats() }
 
 // fetch loads one block for L1: through the L2 when the mount's policy
 // allows it (demand faults), else from the store directly (readahead).
+//
+// A block in no store at all may be one a fast-acked commit on another host
+// holds on that host and the L2 until its S3 PUT lands: the read retries for
+// up to blockWait before it fails.
 func (d *Daemon) fetch(ctx context.Context, org, sha string, useL2 bool) ([]byte, error) {
 	s3 := func(c context.Context) ([]byte, error) {
 		if d.cfg.Store == nil {
@@ -421,8 +461,42 @@ func (d *Daemon) fetch(ctx context.Context, org, sha string, useL2 bool) ([]byte
 		}
 		return d.cfg.Store.Get(c, org, sha)
 	}
+	get := s3
 	if useL2 && d.l2.c != nil {
-		return d.l2.readThrough(ctx, org, sha, s3)
+		get = func(c context.Context) ([]byte, error) { return d.l2.readThrough(c, org, sha, s3) }
 	}
-	return s3(ctx)
+	b, err := get(ctx)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) || !useL2 {
+		return b, err
+	}
+	deadline := time.Now().Add(blockWait)
+	for i := 0; time.Now().Before(deadline); i++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(min(time.Duration(i+1)*250*time.Millisecond, 2*time.Second)):
+		}
+		if b, err = get(ctx); err == nil || !errors.Is(err, fs.ErrNotExist) {
+			return b, err
+		}
+	}
+	return nil, err
+}
+
+// blockWait bounds how long a read waits for a missing block to appear.
+const blockWait = 30 * time.Second
+
+// BlockFor serves the gateway's block fallback: a block this host holds in
+// L1 (a fast-acked one waits there, pinned, for its PUT) or the L2 has.
+func (d *Daemon) BlockFor(ctx context.Context, org, sha string) ([]byte, error) {
+	if validSha(sha) != nil {
+		return nil, fmt.Errorf("bad sha %q", sha)
+	}
+	if d.l1.Has(org, sha) {
+		buf := make([]byte, BlockSize)
+		if _, err := d.l1.ReadAt(ctx, org, sha, buf, 0, func(context.Context) ([]byte, error) { return nil, fs.ErrNotExist }); err == nil && sum(buf).String() == sha {
+			return buf, nil
+		}
+	}
+	return d.l2.get(ctx, org, sha)
 }
