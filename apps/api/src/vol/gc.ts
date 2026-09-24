@@ -278,20 +278,29 @@ async function leaseRequest(holder: string): Promise<boolean> {
 class SweepAbort extends Error {}
 
 /** Everything a set of roots reaches, reading each map segment and index root once. */
-async function reachable(s3: VolS3, org: string, roots: Array<{ imageKey: string; indexKey: string }>): Promise<Set<string>> {
+/**
+ * Every object the roots reach. A missing object aborts the sweep (the live
+ * set would be unknown), except under `lenient`, for the roots of a deleted
+ * volume: they are kept only through the trash window, nothing live depends
+ * on them, and one of them missing must not stop the org's reclamation for
+ * that whole window. Those are counted in `lenient.missing` and skipped.
+ */
+async function reachable(s3: VolS3, org: string, roots: Array<{ imageKey: string; indexKey: string }>, lenient?: { missing: number }): Promise<Set<string>> {
   const live = new Set<string>();
   const seenMaps = new Set<string>();
-  const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array> => {
+  const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array | null> => {
     const body = await getObject(s3, objKey(s3.cfg, org, kind, sha))
       ?? await getObject(s3, platformObjKey(s3.cfg, kind, sha))
       ?? await getObject(s3, trashKey(s3.cfg, org, kind, sha));
-    if (!body) throw new SweepAbort(`${kind}/${sha} is referenced but missing`);
+    if (!body && !lenient) throw new SweepAbort(`${kind}/${sha} is referenced but missing`);
+    if (!body) lenient!.missing++;
     return body;
   };
   // Roots are read GC_PARALLEL at a time: a sweep walks every retained
   // commit, and one GET after another made it minutes long.
   await eachLimit(roots, GC_PARALLEL, async (r) => {
     const [img, idx] = await Promise.all([getObject(s3, r.imageKey), getObject(s3, r.indexKey)]);
+    if ((!img || !idx) && lenient) { lenient.missing++; return; }
     if (!img || !idx) throw new SweepAbort(`commit root missing: ${img ? r.indexKey : r.imageKey}`);
     const root = parseIndexRoot(idx);
     for (const p of [...root.pages, ...root.inoPages]) live.add(p);
@@ -303,7 +312,10 @@ async function reachable(s3: VolS3, org: string, roots: Array<{ imageKey: string
       seenMaps.add(seg);
       segs.push(seg);
     }
-    await Promise.all(segs.map(async (seg) => { for (const b of parseMapSegment(await readObj('maps', seg))) live.add(b); }));
+    await Promise.all(segs.map(async (seg) => {
+      const body = await readObj('maps', seg);
+      if (body) for (const b of parseMapSegment(body)) live.add(b);
+    }));
   });
   return live;
 }
@@ -324,7 +336,7 @@ async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Promise<voi
   if (failed !== null) throw failed;
 }
 
-export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number };
+export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number };
 
 /**
  * What the trash pass does with one trash object. A live sha is restored
@@ -357,6 +369,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       .where(and(inArray(volumeCommits.volumeId, volIds), isNull(volumeCommits.expiredAt), isNull(volumeCommits.purgedAt))) : [];
     const subs = volIds.length ? await db.select().from(volumeSubimages).where(inArray(volumeSubimages.volumeId, volIds)) : [];
     const perVolume = new Map<string, Set<string>>(volIds.map((id) => [id, new Set<string>()]));
+    const deletedMissing = { missing: 0 };
     const live = new Set<string>();
     await eachLimit(vols, 4, async (v) => {
       const roots = commits.filter((c) => c.volumeId === v.id).map((c) => {
@@ -367,11 +380,15 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
         const dir = `${orgPrefix(s3.cfg, org)}${v.id}/sub/${sub.commitId}/${createHash('sha256').update(sub.subPath).digest('hex')}/`;
         roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin` });
       }
-      const shas = await reachable(s3, org, roots);
+      const shas = await reachable(s3, org, roots, v.deletedAt ? deletedMissing : undefined);
       perVolume.set(v.id, shas);
       for (const s of shas) live.add(s);
     });
     res.live = live.size;
+    if (deletedMissing.missing) {
+      res.deletedMissing = deletedMissing.missing;
+      console.warn(`[vol-gc] sweep ${org}: ${deletedMissing.missing} object(s) of recently deleted volumes are already gone; skipped`);
+    }
     if (!live.size && commits.length) throw new SweepAbort('empty live set while retained commits exist');
 
     // 2. The oldest active intent bounds what may be old enough to reclaim.
