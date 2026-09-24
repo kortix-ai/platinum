@@ -750,7 +750,7 @@ func (m *Mount) report(ctx context.Context) {
 		return
 	}
 	s := m.Stats()
-	r := MountReport{DirtyBytes: s.DirtyBytes, LastCommitID: s.LastCommitID, Error: s.LastError}
+	r := MountReport{DirtyBytes: s.DirtyBytes, LastCommitID: s.LastCommitID, Error: s.LastError, Generation: s.Generation}
 	if len(r.Error) > 1000 {
 		r.Error = r.Error[:1000]
 	}
