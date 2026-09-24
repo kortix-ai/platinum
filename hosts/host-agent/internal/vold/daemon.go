@@ -199,6 +199,17 @@ func (d *Daemon) All() []*Mount {
 	return out
 }
 
+// mountDirIdent is mountDir backwards: the mount id and generation a
+// .../mounts/<id>/g<gen> directory belongs to.
+func mountDirIdent(dir string) (string, int, bool) {
+	id := filepath.Base(filepath.Dir(dir))
+	var gen int
+	if _, err := fmt.Sscanf(filepath.Base(dir), "g%d", &gen); err != nil || gen <= 0 || validID(id) != nil {
+		return "", 0, false
+	}
+	return id, gen, true
+}
+
 func (d *Daemon) mountDir(id string, gen int) string {
 	return filepath.Join(d.cfg.DataDir, "mounts", id, fmt.Sprintf("g%d", gen))
 }
@@ -757,7 +768,19 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 	}
 	var st mountState
 	if err := json.Unmarshal(b, &st); err != nil {
-		return nil, err
+		// state.json is replaced by rename without an fsync, so a host
+		// reset can leave it empty or torn; a daemon crash cannot (the page
+		// cache survives it). Such a mount is from before the reset: its
+		// uncommitted data is gone, and the control plane must hear so, or
+		// the row stays "mounted" for good. (A closed mount's durable state
+		// is fsynced by makeDurable and is never torn.)
+		id, gen, ok := mountDirIdent(dir)
+		log.Printf("[vold] %s: unreadable state (%v); treating it as lost with the reset", dir, err)
+		_ = os.RemoveAll(dir)
+		if ok {
+			go d.reportLost(id, gen)
+		}
+		return nil, nil
 	}
 	rebooted := st.BootID != d.bootID
 	if rebooted && !(st.Closed && st.Synced) {

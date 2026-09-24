@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -343,4 +345,55 @@ func readState(t *testing.T, dir string) mountState {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// lostCP records the mount reports a daemon sends.
+type lostCP struct {
+	CPClient
+	mu  sync.Mutex
+	got []string
+}
+
+func (c *lostCP) ReportMount(_ context.Context, id string, r MountReport) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.got = append(c.got, fmt.Sprintf("%s g%d %s", id, r.Generation, r.State))
+	return nil
+}
+
+// A host reset can leave state.json empty (it is renamed into place without
+// an fsync). Recovery used to skip such a mount silently, so the control
+// plane kept it "mounted" forever; it must be reported lost and cleared.
+func TestTornStateIsReportedLost(t *testing.T) {
+	cp := &lostCP{}
+	d := &Daemon{cfg: Config{DataDir: t.TempDir(), CP: cp}, mounts: map[string]*Mount{}, bootID: "after"}
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	t.Cleanup(d.cancel)
+	dir := d.mountDir("vm_01M39H878YXPZ3Y5Y6TPR7R8JE", 3)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := d.recoverOne(dir); m != nil || err != nil {
+		t.Fatalf("recoverOne = %v, %v; want the mount dropped", m, err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("the torn mount's directory is still there: %v", err)
+	}
+	for i := 0; i < 100; i++ {
+		cp.mu.Lock()
+		n := len(cp.got)
+		cp.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if len(cp.got) != 1 || cp.got[0] != "vm_01M39H878YXPZ3Y5Y6TPR7R8JE g3 lost" {
+		t.Fatalf("reports = %v, want one lost report for g3", cp.got)
+	}
 }
