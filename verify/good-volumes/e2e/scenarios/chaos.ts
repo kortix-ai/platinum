@@ -79,10 +79,16 @@ export const chaosScenarios: Scenario[] = [
       const v = await ctx.volume();
       const s = await ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } }, keep: true });
       await guestWrite(s, `${D}/committed`, 'yes'); await s.commit(D);
+      // S3 goes dark before the dirty write, or a flush commit (the journal's
+      // 5 s tick, or the write's own sync) may carry it before the reset.
+      let blocked!: () => void;
+      const installed = new Promise<void>((r) => { blocked = r; });
+      void hostctl.blockS3(ctx.rig.hosts[0].alias, 600_000, blocked).catch(() => {}); // the reboot clears the rule
+      await installed;
       await guestWrite(s, `${D}/dirty`, 'lost');
       await hostctl.hardReset(ctx.rig.hosts[0].alias);
       ctx.eq(await snapshot(ctx.api, v.id), { '/committed': 'yes' }, 'volume equals its last commit');
-      const m = (await ctx.api.volumeMounts(v.id)).mounts[0];
+      const m = await ctx.until('mount marked lost', async () => (await ctx.api.volumeMounts(v.id)).mounts.find((x) => x.state === 'lost'), 120_000, 2000);
       ctx.eq(m?.state, 'lost', 'mount marked lost');
     },
   },
