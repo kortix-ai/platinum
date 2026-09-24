@@ -334,11 +334,12 @@ const rebootUnflushed: Scenario = {
   tags: ['chaos', 'guest', 'slow', 'redteam'],
   async run(ctx) {
     if (process.env.GV_CHAOS_REBOOT !== '1') throw new Skip('reboots a host; run with GV_CHAOS_REBOOT=1');
-    const h = ctx.rig.hosts.length - 1;
+    const h = 0;
     const alias = ctx.rig.hosts[h].alias;
     const v = await ctx.volume();
     const s = await ctx.sandbox({ host: h, volumes: { [D]: { volume: v.name } }, keep: true });
     await guestWrite(s, `${D}/committed`, 'yes'); await s.commit(D);
+    const headBefore = (await ctx.api.getVolume(v.id)).head_commit_id;
     let blocked!: () => void;
     const installed = new Promise<void>((r) => { blocked = r; });
     void hostctl.blockS3(alias, 900_000, blocked).catch(() => {}); // the reboot drops the rule
@@ -347,7 +348,22 @@ const rebootUnflushed: Scenario = {
     await ctx.api.deleteSandbox(s.id);
     const m = await ctx.until('the mount is unflushed', async () => (await ctx.api.volumeMounts(v.id)).mounts.find((x) => x.state === 'unflushed'), 120_000, 2000);
     ctx.log(`   ${m.id} unflushed at generation ${m.generation}`);
+    // The nft drop goes when shutdown flushes the ruleset, and the final
+    // commit would land before the reboot. The store's name resolving to
+    // nowhere survives the shutdown and the boot, until the case lifts it.
+    const host = ctx.rig.s3.endpoint.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    const unpin = `sed -i '/# gv-rt-reboot$/d' /etc/hosts`;
+    ctx.defer(() => hostctl.sh(alias, unpin));
+    await hostctl.sh(alias, `${unpin}; printf '0.0.0.0 ${host} # gv-rt-reboot\n:: ${host} # gv-rt-reboot\n' >> /etc/hosts`);
     await hostctl.cleanReboot(alias);
+    const kept = await hostctl.sh(alias, `journalctl -u platinum-host-agent -b -o cat --no-pager | grep -c '${m.id}/g${m.generation}: kept across a host restart' || true`);
+    ctx.check(Number(kept.trim()) >= 1, 'vold kept the closed overlay across the reboot');
+    // (Read from the database: this host may be the volume's gateway, and it
+    // cannot reach the store yet.)
+    const [vrow] = await db()`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+    ctx.eq(vrow.head_commit_id, headBefore, 'nothing landed while the store was unreachable');
+    ctx.eq((await ctx.api.volumeMounts(v.id)).mounts.find((x) => x.id === m.id)?.state, 'unflushed', 'the mount still reads unflushed');
+    await hostctl.sh(alias, unpin);
     await ctx.until('the overlay drains after the reboot', async () => (await snapshot(ctx.api, v.id))['/dirty'] === 'kept', 300_000, 3000);
     ctx.eq(await snapshot(ctx.api, v.id), sorted({ '/committed': 'yes', '/dirty': 'kept' }), 'the unflushed write landed');
     await ctx.until('the mount row ends', async () => !(await ctx.api.volumeMounts(v.id)).mounts.some((x) => x.id === m.id), 120_000, 2000);
