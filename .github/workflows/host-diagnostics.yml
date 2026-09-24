@@ -95,6 +95,24 @@ jobs:
           grep -E ' fuse(\.[a-z0-9_-]+)? ' /proc/mounts || true
           sudo timeout 10 sh -c 'for c in /sys/fs/fuse/connections/*; do [ -e "$c/waiting" ] && echo "connection ${c##*/} waiting=$(cat "$c/waiting")"; done' || true
 
+          # A host that had to be rebooted keeps its cause in the boot before
+          # this one: the kernel's hung-task reports with their call traces,
+          # and what the agent logged before it went silent.
+          echo "boots:"
+          sudo timeout 20 journalctl --list-boots --no-pager 2>/dev/null | tail -n 3 || true
+          echo "previous_boot_kernel:"
+          sudo timeout 30 journalctl -k -b -1 -o short-iso --no-pager 2>/dev/null \
+            | grep -Ei -A8 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|Buffer I/O|reset controller|fuse|out of memory|oom-kill' \
+            | tail -n 160 || true
+          echo "previous_boot_host_agent_errors:"
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 -o short-iso --no-pager 2>/dev/null \
+            | grep -Ei 'panic|fatal|error|timeout|timed out|stuck|blocked|deadline|refused|lost' \
+            | tail -n 60 || true
+          echo "previous_boot_host_agent_last_lines:"
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 -o short-iso --no-pager 2>/dev/null | tail -n 40 || true
+          echo "juicefs_mount_log_tail:"
+          sudo timeout 10 sh -c 'tail -n 40 /var/lib/platinum/juicefs/log/*/mount.log' 2>/dev/null || true
+
           echo "io_pressure:"
           cat /proc/pressure/io 2>/dev/null || true
           echo "disk_usage:"
