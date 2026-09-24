@@ -70,6 +70,10 @@ export interface Config {
   usageExportLagSec: number;
   usageExportNoRetentionDays: number;
   usageExportDedupHours: number;
+  /** Volumes v1: minutes a mount may stay unflushed, a merge job wait, and hours without a completed block sweep. */
+  volUnflushedMin: number;
+  volMergeBacklogMin: number;
+  volSweepStaleHours: number;
   webhookUrl: string;
 }
 
@@ -172,6 +176,9 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // may delete, so an alert measuring against a different window would
     // describe a cutoff nothing enforces.
     usageExportDedupHours: num('PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS', 768),
+    volUnflushedMin:      num('PT_ALERT_VOL_UNFLUSHED_MIN', 15),
+    volMergeBacklogMin:   num('PT_ALERT_VOL_MERGE_BACKLOG_MIN', 30),
+    volSweepStaleHours:   num('PT_ALERT_VOL_SWEEP_STALE_HOURS', 36),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -342,6 +349,19 @@ export interface Metrics {
   /** Age of the oldest delivered row when retention is OFF and capture is ON.
    *  0 whenever a retention window exists, whether or not it is being met. */
   usageExportUnprunedAgeSec: number;
+  // ── Volumes v1 (added with the volume red-team fixes) ──────────────────────
+  // Every one of these is committed customer data that is not where it should
+  // be, and none of them makes any other check move.
+  /** Mounts unflushed longer than volUnflushedMin: their data lives only on one host's disk. */
+  volUnflushedStale: number;
+  /** Merge jobs parked as failed: committed data that is not on its volume's head. */
+  volMergeFailed: number;
+  /** Seconds the oldest pending/running merge job has waited. */
+  volMergeBacklogAgeSec: number;
+  /** Seconds since the block sweep (billing + reclaim) last completed, 0 while no volume is old enough to need it. */
+  volSweepStaleSec: number;
+  /** Commits whose commit.json has not reached S3 after 10 minutes. */
+  volCommitJsonLag: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1328,10 +1348,29 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                                         'sandbox.restore','sandbox.restore_from_backup','sandbox.fetch_snap')),
                         '-infinity'::timestamptz))
               < now() - make_interval(mins => ${cfg.stuckStoppingMin})`],
+    // Volumes v1. Appended last so the positional suite keeps binding every
+    // earlier check to the metric it always did. Each degrades to a failed
+    // check (never a page) on a database without the volume tables.
+    ['volUnflushedStale', sql`SELECT count(*)::int AS n FROM volume_mounts
+        WHERE state = 'unflushed' AND unmounted_at IS NULL
+          AND updated_at < now() - make_interval(mins => ${cfg.volUnflushedMin})`],
+    ['volMergeFailed', sql`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE state = 'failed'`],
+    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) AS n
+        FROM volume_merge_jobs WHERE state IN ('pending', 'running')`],
+    ['volSweepStaleSec', sql`
+      SELECT (CASE WHEN NOT EXISTS (SELECT 1 FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL
+                                     AND created_at < now() - make_interval(hours => ${cfg.volSweepStaleHours}))
+                   THEN 0
+                   ELSE COALESCE(EXTRACT(EPOCH FROM now() - to_timestamp(
+                          (SELECT (value->>'lastSuccessAt')::bigint / 1000.0 FROM region_state WHERE key = 'vol.gc.block_sweep')))::bigint,
+                        ${cfg.volSweepStaleHours} * 3600 * 10)
+              END)::int AS n`],
+    ['volCommitJsonLag', sql`SELECT count(*)::int AS n FROM volume_commits
+        WHERE s3_written = false AND created_at < now() - interval '10 minutes'`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1633,6 +1672,29 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `${Math.round(m.usageExportUnprunedAgeSec / 86400)} days old — billing_usage_outbox is append-only and `
         + `nothing is removing it. limits.usage_export_retention_days is 0, which is the shipped default, so this `
         + `state is reached by enabling capture and changing nothing else. Set a retention window` });
+  // ── Volumes v1 ───────────────────────────────────────────────────────────
+  if (m.volUnflushedStale > 0)
+    alerts.push({ key: 'vol_unflushed', severity: 'critical', count: m.volUnflushedStale,
+      message: `${m.volUnflushedStale} volume mount(s) unflushed for over ${cfg.volUnflushedMin}m: their final commit keeps failing and the `
+        + `uncommitted data exists only on that host's disk (lost if the host dies). Usually S3 credentials or the bucket policy on that host. `
+        + `SELECT m.id, m.host_id, m.volume_id, m.error, m.updated_at FROM volume_mounts m WHERE m.state = 'unflushed' AND m.unmounted_at IS NULL ORDER BY m.updated_at` });
+  if (m.volMergeFailed > 0)
+    alerts.push({ key: 'vol_merge_failed', severity: 'critical', count: m.volMergeFailed,
+      message: `${m.volMergeFailed} volume merge job(s) parked as failed: committed data that is not on its volume's head. `
+        + `The side commits are pinned. Read the reason (SELECT id, volume_id, error FROM volume_merge_jobs WHERE state = 'failed'), `
+        + `fix it, then POST /internal/admin/vol/merge-jobs/<id>/retry` });
+  if (m.volMergeBacklogAgeSec > cfg.volMergeBacklogMin * 60)
+    alerts.push({ key: 'vol_merge_backlog', severity: 'warning', count: Math.round(m.volMergeBacklogAgeSec / 60),
+      message: `a volume merge job has waited ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
+        + `A lost gateway host is reassigned within a minute, so this is a batch failing and backing off (volume_merge_jobs.error) or no healthy vol-capable host` });
+  if (m.volSweepStaleSec > cfg.volSweepStaleHours * 3600)
+    alerts.push({ key: 'vol_sweep_stale', severity: 'warning', count: Math.round(m.volSweepStaleSec / 3600),
+      message: `the volume block sweep has not completed for ${Math.round(m.volSweepStaleSec / 3600)}h: volume unique_bytes (the bill) is stale and `
+        + `deleted data is not reclaimed. Check the CP leader's '[vol-gc]' log lines and region_state 'vol.gc.block_sweep'` });
+  if (m.volCommitJsonLag > 0)
+    alerts.push({ key: 'vol_commit_json_lag', severity: 'warning', count: m.volCommitJsonLag,
+      message: `${m.volCommitJsonLag} volume commit(s) have no commit.json in S3 after 10 minutes: the bucket alone cannot rebuild those heads. `
+        + `The CP retries every minute; persistent lag means the CP cannot write to the volume bucket` });
   if (m.writerFenceHits > 0)
     alerts.push({ key: 'billing_writer_fenced', severity: 'critical', count: m.writerFenceHits,
       message: `${m.writerFenceHits} settlement(s) in the last 30m were REFUSED by the database billing fence`

@@ -110,17 +110,25 @@ function awsClient(cfg: S3Cfg): Promise<any> {
 }
 
 /** Test seam: replace server-side copy without reaching S3. */
-export type VolCopyFn = (srcKey: string, dstKey: string) => Promise<void>;
+export type VolCopyFn = (srcKey: string, dstKey: string, opts?: { refresh?: boolean }) => Promise<void>;
 let copyImpl: VolCopyFn | null = null;
 export function __setVolCopyImpl(fn: VolCopyFn | null): void { copyImpl = fn; }
 
-export async function copyObject(s3: VolS3, srcKey: string, dstKey: string): Promise<void> {
-  if (copyImpl) return copyImpl(srcKey, dstKey);
+/**
+ * Server-side copy. `refresh` rewrites the metadata (REPLACE), which is what
+ * lets an object be copied onto itself: the claim-on-dedup that moves its
+ * LastModified so an in-flight sweep sees it was claimed and backs off.
+ */
+export async function copyObject(s3: VolS3, srcKey: string, dstKey: string, opts: { refresh?: boolean } = {}): Promise<void> {
+  if (copyImpl) return copyImpl(srcKey, dstKey, opts);
   const client = await awsClient(s3.cfg);
   const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
   const res = await client.fetch(`${s3.cfg.endpoint}/${s3.cfg.bucket}/${enc(dstKey)}`, {
     method: 'PUT',
-    headers: { 'x-amz-copy-source': `/${s3.cfg.bucket}/${enc(srcKey)}` },
+    headers: {
+      'x-amz-copy-source': `/${s3.cfg.bucket}/${enc(srcKey)}`,
+      ...(opts.refresh ? { 'x-amz-metadata-directive': 'REPLACE' } : {}),
+    },
   });
   const body = await res.text();
   if (!res.ok) throw new Error(`CopyObject ${srcKey} -> ${dstKey}: HTTP ${res.status}: ${body.slice(0, 200)}`);

@@ -2271,6 +2271,12 @@ app.get('/metrics', async (c) => {
   // "passengers are actually flying" — without it the scheduler-refusal at
   // PT_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
   const regionLines = await regionHealthLines();
+  // Volumes v1: unflushed mounts, merge backlog and parked jobs, commit.json
+  // lag, and the GC passes' age. A failing query drops the block, never the scrape.
+  const volLines = await import('./vol/gc').then((m) => m.volumeMetricsLines()).catch((e: any) => {
+    console.warn(`[metrics] volume gauges: ${e?.message ?? e}`);
+    return [] as string[];
+  });
   const perHost = await db.execute(sqlExpr`
     SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb, metadata,
            COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
@@ -2768,6 +2774,7 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_cp_memory_peak_persist_failed gauge`,
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
+    ...volLines,
     ...hostLines,
     ...memLines,
     ...allocLines,

@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { attributeUniqueBytes, computeRetained, sweepCandidates, type Listed, type RetentionCommit } from './gc';
+import { attributeUniqueBytes, computeRetained, loopDue, sweepCandidates, trashAction, type Listed, type RetentionCommit } from './gc';
 
 const H = 3_600_000;
 const NOW = Date.UTC(2026, 8, 24, 12, 0, 0);
@@ -59,6 +59,38 @@ describe('sweepCandidates', () => {
       expect(got.map((x) => x.sha)).toEqual(t.want);
     });
   }
+});
+
+describe('trashAction', () => {
+  // A restore, fork or tag of an expired commit makes its quarantined blocks
+  // live again; emptying the trash must bring them back, never delete them.
+  const trashMs = 48 * H;
+  const cases: Array<{ name: string; ageH: number; live: boolean; want: ReturnType<typeof trashAction> }> = [
+    { name: 'live again and old: restored, not deleted', ageH: 500, live: true, want: 'restore' },
+    { name: 'live again and fresh: restored', ageH: 1, live: true, want: 'restore' },
+    { name: 'dead and past the window: deleted', ageH: 49, live: false, want: 'delete' },
+    { name: 'dead inside the window: kept', ageH: 47, live: false, want: 'keep' },
+  ];
+  for (const t of cases) {
+    test(t.name, () => {
+      expect(trashAction({ sha: 'ab', mtimeMs: NOW - t.ageH * H }, new Set(t.live ? ['ab'] : []), NOW, trashMs)).toBe(t.want);
+    });
+  }
+  test('unknown mtime is never deleted', () => expect(trashAction({ sha: 'ab', mtimeMs: NaN }, new Set(), NOW, trashMs)).toBe('keep'));
+});
+
+describe('loopDue', () => {
+  // The daily sweep writes the bill and reclaims storage. Its schedule is the
+  // wall clock in region_state, never process uptime.
+  const DAY = 24 * H;
+  const cases: Array<{ name: string; st: Parameters<typeof loopDue>[0]; want: boolean }> = [
+    { name: 'never ran: due', st: {}, want: true },
+    { name: 'succeeded 23 h ago: not due', st: { lastRunAt: NOW - 23 * H, lastSuccessAt: NOW - 23 * H }, want: false },
+    { name: 'succeeded 25 h ago: due', st: { lastRunAt: NOW - 25 * H, lastSuccessAt: NOW - 25 * H }, want: true },
+    { name: 'a run started 10 min ago and has not finished: not retried yet', st: { lastRunAt: NOW - 10 * 60_000, lastSuccessAt: NOW - 30 * H }, want: false },
+    { name: 'a run started 2 h ago never finished: retried', st: { lastRunAt: NOW - 2 * H, lastSuccessAt: NOW - 30 * H }, want: true },
+  ];
+  for (const t of cases) test(t.name, () => expect(loopDue(t.st, NOW, DAY, H)).toBe(t.want));
 });
 
 describe('attributeUniqueBytes', () => {

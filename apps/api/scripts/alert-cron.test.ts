@@ -18,6 +18,7 @@ const cfg: Config = {
   dbConnLeakAt: 34, billingUnsettledCritSec: 3600,
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
+  volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -280,6 +281,8 @@ const CHECK_KEYS = [
   'usageExportRetentionLagSec',
   'usageExportUnprunedAgeSec',
   'stuckStopping',
+  // Volumes v1: committed data not where it should be.
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volCommitJsonLag',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -986,6 +989,25 @@ describe('failed builds', () => {
   test('no failed builds, no page', () => {
     expect(evaluate(m(), cfg).map(x => x.key)).not.toContain('build_failed');
   });
+});
+
+describe('volumes v1 alerts', () => {
+  // Each is committed data that is not where it should be, and each must page
+  // on its own with every other metric healthy.
+  const cases: Array<[Partial<Metrics>, string | null]> = [
+    [{ volUnflushedStale: 1 }, 'vol_unflushed'],
+    [{ volMergeFailed: 2 }, 'vol_merge_failed'],
+    [{ volMergeBacklogAgeSec: 31 * 60 }, 'vol_merge_backlog'],
+    [{ volMergeBacklogAgeSec: 29 * 60 }, null],
+    [{ volSweepStaleSec: 37 * 3600 }, 'vol_sweep_stale'],
+    [{ volSweepStaleSec: 25 * 3600 }, null],
+    [{ volCommitJsonLag: 3 }, 'vol_commit_json_lag'],
+  ];
+  for (const [delta, key] of cases) {
+    test(`${JSON.stringify(delta)} -> ${key ?? 'nothing'}`, () => {
+      expect(evaluate({ ...zero, ...delta } as Metrics, cfg).map((a) => a.key)).toEqual(key ? [key] : []);
+    });
+  }
 });
 
 // The literal `cfg` above must carry every key readConfig produces. When
