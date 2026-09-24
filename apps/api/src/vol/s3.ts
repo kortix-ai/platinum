@@ -57,9 +57,30 @@ export async function getObject(s3: VolS3, key: string): Promise<Uint8Array | nu
 }
 
 /** LastModified in epoch ms and size, or null when absent. Throws on anything but a clean absence. */
+/** An S3 failure worth another try: throttling, a 5xx, or the network. */
+export class S3Transient extends Error {}
+
+/**
+ * Runs one idempotent S3 call, retrying a transient failure a few times with
+ * backoff. A sweep makes tens of thousands of these; one SlowDown or reset
+ * connection used to abort the whole pass.
+ */
+export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: number; baseMs?: number } = {}): Promise<T> {
+  const attempts = o.attempts ?? 4;
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (e: any) {
+      const transient = e instanceof S3Transient || (!isNotFound(e) && /SlowDown|ServiceUnavailable|InternalError|RequestTimeout|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b|\b429\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`));
+      if (!transient || i >= attempts) throw e;
+      await Bun.sleep((o.baseMs ?? 250) * 2 ** (i - 1));
+    }
+  }
+}
+
 export async function statObject(s3: VolS3, key: string): Promise<{ mtimeMs: number; size: number } | null> {
   try {
-    const st = await s3.client.file(key).stat();
+    const st: any = await withS3Retry(() => s3.client.file(key).stat());
     const ms = new Date(st.lastModified).getTime();
     return { mtimeMs: Number.isFinite(ms) ? ms : NaN, size: Number(st.size ?? 0) };
   } catch (e: any) {
@@ -69,7 +90,7 @@ export async function statObject(s3: VolS3, key: string): Promise<{ mtimeMs: num
 }
 
 export async function deleteObject(s3: VolS3, key: string): Promise<void> {
-  await s3.client.delete(key);
+  await withS3Retry(() => s3.client.delete(key));
 }
 
 export type ListedObject = { key: string; size: number; mtimeMs: number };
@@ -123,17 +144,24 @@ export async function copyObject(s3: VolS3, srcKey: string, dstKey: string, opts
   if (copyImpl) return copyImpl(srcKey, dstKey, opts);
   const client = await awsClient(s3.cfg);
   const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
-  const res = await client.fetch(`${s3.cfg.endpoint}/${s3.cfg.bucket}/${enc(dstKey)}`, {
-    method: 'PUT',
-    headers: {
-      'x-amz-copy-source': `/${s3.cfg.bucket}/${enc(srcKey)}`,
-      ...(opts.refresh ? { 'x-amz-metadata-directive': 'REPLACE' } : {}),
-    },
+  // A copy is idempotent (same source, same destination), so a throttled or
+  // dropped one is simply sent again.
+  await withS3Retry(async () => {
+    const res = await client.fetch(`${s3.cfg.endpoint}/${s3.cfg.bucket}/${enc(dstKey)}`, {
+      method: 'PUT',
+      headers: {
+        'x-amz-copy-source': `/${s3.cfg.bucket}/${enc(srcKey)}`,
+        ...(opts.refresh ? { 'x-amz-metadata-directive': 'REPLACE' } : {}),
+      },
+    });
+    const body = await res.text();
+    if (!res.ok) {
+      const msg = `CopyObject ${srcKey} -> ${dstKey}: HTTP ${res.status}: ${body.slice(0, 200)}`;
+      throw res.status >= 500 || res.status === 429 ? new S3Transient(msg) : new Error(msg);
+    }
+    // A copy can fail after the status line was sent: an <Error> inside a 200.
+    if (!body.includes('<CopyObjectResult')) throw new S3Transient(`CopyObject ${srcKey} -> ${dstKey}: 200 without CopyObjectResult: ${body.slice(0, 200)}`);
   });
-  const body = await res.text();
-  if (!res.ok) throw new Error(`CopyObject ${srcKey} -> ${dstKey}: HTTP ${res.status}: ${body.slice(0, 200)}`);
-  // A copy can fail after the status line was sent: an <Error> inside a 200.
-  if (!body.includes('<CopyObjectResult')) throw new Error(`CopyObject ${srcKey} -> ${dstKey}: 200 without CopyObjectResult`);
 }
 
 // ── CAS wire envelope (internal/cas/codec.go) ─────────────────────────────
