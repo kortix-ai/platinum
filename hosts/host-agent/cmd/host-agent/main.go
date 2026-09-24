@@ -4232,6 +4232,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// of what the caller set. Absent on an older CP, which reads as the
 			// pre-fix behaviour.
 			EnvVars map[string]string `json:"envVars,omitempty"`
+			// The sandbox's shape, so a jail with a kept rootfs and no
+			// stop-meta can still cold-boot (recoverMissingStopMeta). Absent on
+			// an older CP, which keeps the old hard failure.
+			Cpu      int    `json:"cpu,omitempty"`
+			RamMb    int    `json:"ramMb,omitempty"`
+			VsockCid uint32 `json:"vsockCid,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Cell storage on the RESUME path, and it matters most when this host has
@@ -4290,9 +4296,22 @@ func handle(ctx context.Context, c hostCommand) {
 			defer fcancel()
 			return downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
 		}
+		recoveredStopMeta := false
 		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
+			// After the source decision, so an authoritative fetch always wins
+			// over booting whatever disk was left behind.
+			recovered, rerr := recoverMissingStopMeta(p.SandboxID, jailDir, p.Cpu, p.RamMb, p.VsockCid)
+			if rerr != nil {
+				return "", fmt.Errorf("recover missing stop-meta: %w", rerr)
+			}
+			recoveredStopMeta = recovered
 			return loadAndResumeLocked(p.SandboxID, p.Egress)
 		})
+		if err == nil && recoveredStopMeta {
+			if perr := postJuiceFSTransportEvent(p.SandboxID, "kept-disk-cold-booted", ""); perr != nil {
+				log.Printf("[host-agent] sandbox %s: could not report the recovered stop-meta: %v", p.SandboxID, perr)
+			}
+		}
 		// Safety net only: both success branches release the lock themselves as
 		// soon as the guest is restored, and releaseLifecycle is idempotent.
 		defer startLifecycle.releaseLifecycle()

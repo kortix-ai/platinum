@@ -69,3 +69,52 @@ func TestSnapshotLiveWedgedStop(t *testing.T) {
 		t.Fatalf("disk written before the wedged stop was lost: %q", got)
 	}
 }
+
+// A jail an older agent left after a wedged stop: disk kept, no stop-meta at
+// all. The start must cold-boot that disk when the CP sends the shape, and
+// fail exactly as before when it does not.
+func TestSnapshotLiveMissingStopMetaRecovered(t *testing.T) {
+	if os.Getenv("PT_SNAPSHOT_LIVE") != "1" {
+		t.Skip("set PT_SNAPSHOT_LIVE=1 in the isolated Linux snapshot harness")
+	}
+	rootfs := mustSnapshotLiveEnv(t, "PT_SNAPSHOT_LIVE_ROOTFS")
+	kernel := mustSnapshotLiveEnv(t, "PT_SNAPSHOT_LIVE_KERNEL")
+	t.Setenv("PT_STOP_SNAP_S3", "0")
+	if err := os.MkdirAll(filepath.Join(dataRoot, "templates", "_kernel"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(kernel, filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+
+	const sandboxID = "sbx_snapshot_live_nometa_92356"
+	defer stopVMKeepDisk(sandboxID)
+	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, 92356, nil, nil); err != nil {
+		t.Fatalf("production startVM: %v", err)
+	}
+	if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
+		t.Fatal("guest did not become ready")
+	}
+	snapshotLiveGuestExec(t, sandboxID, "echo nometa-92356 > /root/.nometa-marker && sync")
+	// What the pre-fix wedged path did: force the VM down, keep the disk, write nothing.
+	stopVMKeepDisk(sandboxID)
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
+
+	if ok, err := recoverMissingStopMeta(sandboxID, jailDir, 0, 0, 0); ok || err != nil {
+		t.Fatalf("without the shape nothing may be written: ok=%v err=%v", ok, err)
+	}
+	if _, err := loadAndResume(sandboxID, nil); err == nil || !strings.Contains(err.Error(), "read stop-meta") {
+		t.Fatalf("an older CP (no shape) keeps the old failure, got %v", err)
+	}
+
+	if ok, err := recoverMissingStopMeta(sandboxID, jailDir, 1, 512, 92356); !ok || err != nil {
+		t.Fatalf("recover: ok=%v err=%v", ok, err)
+	}
+	if _, err := loadAndResume(sandboxID, nil); err != nil {
+		t.Fatalf("start after recovery: %v", err)
+	}
+	if got := strings.TrimSpace(snapshotLiveGuestExec(t, sandboxID, "cat /root/.nometa-marker")); got != "nometa-92356" {
+		t.Fatalf("disk written before the stop was lost: %q", got)
+	}
+}

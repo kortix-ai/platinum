@@ -5048,7 +5048,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // snapshot-state-quarantined rides the same map for the same reason: the
     // host changed the sandbox's snapshot state underneath the tenant, and this
     // route is already allowed.
-    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned' | 'snapshot_state_quarantined' | 'wedged_stop_memory_image_discarded'; severity: 'warn' | 'error'; message: string }> = {
+    const JUICEFS_CAUSES: Record<string, { kind: 'juicefs_memory_image_discarded' | 'juicefs_transport_poisoned' | 'snapshot_state_quarantined' | 'wedged_stop_memory_image_discarded' | 'stop_meta_recovered'; severity: 'warn' | 'error'; message: string }> = {
       'juicefs-device-unplug-unproven': {
         kind: 'juicefs_memory_image_discarded', severity: 'warn',
         message: 'guest RAM discarded on stop — the sandbox\'s JuiceFS virtio-fs device could not be proven removed from the guest before the snapshot, and a memory image that still carries one restores a mount that never answers. The disk is intact and the next start cold-boots; process state is lost',
@@ -5064,6 +5064,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       'vmm-wedged-on-stop': {
         kind: 'wedged_stop_memory_image_discarded', severity: 'warn',
         message: 'guest RAM discarded on stop — the hypervisor stopped answering mid-snapshot and was force-torn down. The disk is intact and the next start cold-boots; process state is lost',
+      },
+      'kept-disk-cold-booted': {
+        kind: 'stop_meta_recovered', severity: 'warn',
+        message: 'started by cold-booting the kept disk — an earlier stop left no stop snapshot (its hypervisor wedged before the disk-only fix). The disk is intact; process state from before that stop is lost',
       },
       'snapshot-state-quarantined': {
         kind: 'snapshot_state_quarantined', severity: 'error',
