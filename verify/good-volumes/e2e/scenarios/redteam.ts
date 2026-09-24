@@ -187,6 +187,15 @@ const expiredAfterSweep: Scenario = {
   tags: ['api', 'slow', 'redteam'],
   async run(ctx) {
     if (!ctx.rig.s3.accessKey) throw new Skip('no S3 credentials in .rig.env');
+    // A sweep on a clock days ahead takes objects a host verified minutes
+    // ago and still trusts for 12 h (it would skip their upload and commit
+    // a reference to nothing). Nothing in real time can do that; here the
+    // hosts' known-present caches are dropped afterwards, by restarting the
+    // volume daemon and the agent on each host, which no VM needs by then.
+    ctx.defer(async () => {
+      await Promise.all(ctx.rig.hosts.map((h) => hostctl.sh(h.alias, `pkill -9 -f -- '[_]_vold' || true; systemctl restart platinum-host-agent`)));
+      await Bun.sleep(30_000); // registered, beating and vol-capable again
+    });
     const v = await ctx.volume();
     // Fresh bytes every run: this case sweeps on a clock days ahead, which
     // is further than a host's 12 h known-present cache is built to trust,
