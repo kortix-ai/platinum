@@ -1,0 +1,291 @@
+// THE ARCHIVE TARBALL REAPER — delete a copy only once another one is proven.
+//
+// WHAT IS THERE, measured on prod 2026-09-25:
+//
+//   prod/chunks/       60.4 TiB   CAS, swept by cas-gc
+//   prod/archives/     71.7 TiB   reaped by nothing
+//   prod/backups/      40.8 TiB   reaped by nothing
+//
+// An archive is a per-sandbox tar.zst of the whole jail directory. It dedups
+// against nothing, because compressing before chunking destroys exactly the
+// shared bytes the chunker exists to find — cas/codec.go: "dedup keys off the
+// SHA-256 of the RAW (uncompressed) chunk content". One template shows the
+// cost: kortix-tpl-db1e6e798542 has 6,740 archives averaging 2.22 GiB with a
+// stddev of 0.25 GiB, 14.59 TiB of near-identical copies of one image.
+//
+// And the tarball duplicates bytes the CAS ALREADY holds: the sidecar in a
+// sandbox's snap_refs is the stop-snap trio including stop-meta.json, so the
+// refs describe the same rootfs, the same guest RAM and the same stop metadata.
+// 29,248 of the 34,689 archived sandboxes carry complete, current refs — 59.4
+// TiB of tarballs that are a second copy of something already stored at 13.5x.
+//
+// WHY THIS FILE IS MOSTLY REFUSALS. A tarball is the ONLY copy of an archived
+// sandbox. Verified live: the bucket answers NoSuchLifecycleConfiguration,
+// versioning was never enabled, and sandbox.archive tears down the local jail.
+// A wrong delete here is not a slow restore, it is a sandbox that no longer
+// exists. So every gate below is fail-closed, and the order matters:
+//
+//   1. the FLEET can read refs        (else a rolled-back host strands a box)
+//   2. the ROW still qualifies        (re-read immediately before the delete)
+//   3. the REFS actually resolve      (HEAD every object the restore will need)
+//   4. only then delete, then clear the pointer
+//
+// Step 3 is the one a reviewer should not let go. Steps 1 and 2 prove the
+// system BELIEVES the sandbox is restorable; step 3 asks S3 whether the bytes
+// are really there. The orphan-backup sweeper next door makes the same
+// distinction and its header records what the gap cost: 27,866 of 27,875
+// quarantined-but-referenced chunks had no live copy left.
+// THE ONE COUPLING A FUTURE CHANGE COULD BREAK. Verification below HEADs the
+// four per-sandbox objects a restore reads (descriptor, rootfs manifest, memory
+// manifest, sidecar). It does NOT walk the thousands of chunk SHAs under those
+// manifests, and this codebase records that chunks do go missing: prod
+// 2026-08-19, 27,866 of 27,875 quarantined-but-referenced SHAs had no live copy
+// left in chunks/.
+//
+// What makes that survivable today is that cas-gc QUARANTINES rather than
+// deletes — a swept chunk lands in chunks-trash/ and the materializer falls
+// back to it — and nothing ever purges chunks-trash. So a chunk the sweep took
+// is still there.
+//
+// If anyone adds retention to chunks-trash, that stops being true and this
+// reaper's premise goes with it: a sandbox whose chunks were swept AND purged
+// has no tarball left to fall back on. Do not add one without either walking
+// the chunk list here or keeping the tarball.
+import { sql } from 'drizzle-orm';
+import { db } from './db/client';
+import { s3Cfg, makeClient } from './s3';
+import { hasCompleteImmutableResumeRefs, snapRefsFreshForCurrentStop } from './migration';
+import { cfgBool, K } from './config';
+
+/**
+ * The reader contract this control plane requires of every host before it will
+ * delete anything. Mirrors CAS_TRASH_WIRE_VERSION, and must be bumped in step
+ * with host-agent's UnarchiveRefsWireVersion.
+ */
+export const UNARCHIVE_REFS_WIRE_VERSION = 1;
+
+/**
+ * Default floor on how old an archive must be.
+ *
+ * p95 of every real recovery measured over 90 days is 12.4 days (1,275
+ * unarchives, 30 restore-from-backup, 132 clones); the longest single unarchive
+ * was 65 days. 14 clears that p95 and nothing lower does.
+ *
+ * The yield curve, measured 2026-09-25 over the 29,246 archived sandboxes whose
+ * refs are complete and current — the pile is YOUNG because intake is growing,
+ * so retention costs more here than the instinct to be conservative suggests:
+ *
+ *    >= 0d   29,246   59.40 TiB
+ *    >= 7d   20,695   41.78 TiB
+ *   >= 14d   10,290   21.85 TiB   <- this default
+ *   >= 30d    4,036    8.46 TiB
+ *   >= 60d        4    0.01 TiB
+ *
+ * Age is measured from created_at: there is no archived_at column, and every
+ * figure above was measured on the same basis.
+ */
+export const ARCHIVE_REAP_MIN_AGE_DAYS = 14;
+
+export type UnarchiveReaderRow = { id: string; agentVersion: string | null; unarchiveRefsV: number | null };
+export type ReapGate = { ok: true } | { ok: false; reason: string };
+
+/**
+ * The policy half, pure, so a safety decision can be tested by STATING a fleet
+ * rather than arranging one — the same split casGC's quarantineGate uses.
+ */
+export function archiveReapGate(rows: UnarchiveReaderRow[]): ReapGate {
+  // An empty fleet is not a green light. Either every host is down, in which
+  // case there is no hurry to reclaim, or this control plane cannot see the
+  // fleet — and that is the state in which it is least entitled to delete the
+  // only copy of anything.
+  if (rows.length === 0) return { ok: false, reason: 'no ready/draining hosts — refusing to reap archives' };
+  const lagging = rows.filter(h => (h.unarchiveRefsV ?? 0) < UNARCHIVE_REFS_WIRE_VERSION);
+  if (lagging.length === 0) return { ok: true };
+  const named = lagging.slice(0, 5)
+    .map(h => `${h.id}(v${h.unarchiveRefsV ?? 0}, agent ${h.agentVersion ?? '?'})`).join(', ');
+  return {
+    ok: false,
+    reason: `${lagging.length} of ${rows.length} hosts cannot unarchive from snap_refs `
+      + `(need unarchiveRefsV>=${UNARCHIVE_REFS_WIRE_VERSION}): ${named}${lagging.length > 5 ? ', …' : ''}`
+      + ' — roll the host-agent before reaping',
+  };
+}
+
+export async function fleetCanReapArchives(): Promise<ReapGate> {
+  const rows = await db.execute(sql`
+    SELECT id, agent_version, unarchive_refs_v FROM hosts
+     WHERE state IN ('ready', 'draining')`) as any[];
+  return archiveReapGate(rows.map(r => ({
+    id: r.id, agentVersion: r.agent_version, unarchiveRefsV: r.unarchive_refs_v,
+  })));
+}
+
+export type ReapCandidate = {
+  id: string; archiveS3Key: string; archiveBucket: string | null; sizeBytes: number;
+  refs: { descriptorKey: string; rootfsKey: string; memKey: string; sidecarKey: string; bucket: string };
+};
+
+/**
+ * Rows whose tarball is redundant: archived, still holding one, and carrying
+ * refs that pass BOTH predicates the migrate fast path uses. Oldest first —
+ * the canary order, and the bucket least likely to be recovered.
+ */
+export async function listArchiveReapCandidates(opts: { limit?: number; minAgeDays?: number } = {}): Promise<ReapCandidate[]> {
+  const limit = Math.max(1, Math.min(1000, opts.limit ?? 100));
+  const minAge = Math.max(0, opts.minAgeDays ?? ARCHIVE_REAP_MIN_AGE_DAYS);
+  const rows = await db.execute(sql`
+    SELECT id, archive_s3_key, archive_s3_bucket, archived_size_bytes,
+           snap_refs_rootfs_key, snap_refs_rootfs_size, snap_refs_mem_key, snap_refs_mem_size,
+           snap_refs_sidecar_key, snap_refs_sidecar_size, snap_refs_bucket,
+           snap_refs_descriptor_key, snap_refs_descriptor_etag, snap_refs_generation,
+           snap_refs_uploaded_at, stopped_at, snap_refs_capture_token, snap_capture_token
+      FROM sandboxes
+     WHERE state = 'archived'
+       AND deleted_at IS NULL
+       AND archive_s3_key IS NOT NULL
+       AND created_at < NOW() - (${minAge} || ' days')::INTERVAL
+       -- Cheap necessary conditions for hasCompleteImmutableResumeRefs, pushed
+       -- into SQL so LIMIT counts rows that can actually qualify. Without this
+       -- the TS filter runs AFTER the limit and a 400-row page yields 17
+       -- candidates, because the OLDEST archives are exactly the pre-v2
+       -- captures that cannot qualify. Necessary, not sufficient — the real
+       -- predicate still runs below and is the only thing trusted.
+       AND snap_refs_descriptor_key IS NOT NULL
+       AND snap_refs_descriptor_etag IS NOT NULL
+       AND snap_refs_generation IS NOT NULL
+       AND snap_refs_bucket IS NOT NULL
+       AND snap_refs_rootfs_key IS NOT NULL
+       AND snap_refs_mem_key IS NOT NULL
+       AND snap_refs_sidecar_key IS NOT NULL
+       AND snap_refs_sidecar_size > 0
+     ORDER BY created_at ASC
+     LIMIT ${limit}`) as any[];
+
+  const out: ReapCandidate[] = [];
+  for (const r of rows) {
+    const refs = {
+      snapRefsRootfsKey: r.snap_refs_rootfs_key, snapRefsRootfsSize: Number(r.snap_refs_rootfs_size),
+      snapRefsMemKey: r.snap_refs_mem_key, snapRefsMemSize: Number(r.snap_refs_mem_size),
+      snapRefsSidecarKey: r.snap_refs_sidecar_key, snapRefsSidecarSize: Number(r.snap_refs_sidecar_size),
+      snapRefsBucket: r.snap_refs_bucket, snapRefsDescriptorKey: r.snap_refs_descriptor_key,
+      snapRefsDescriptorEtag: r.snap_refs_descriptor_etag, snapRefsGeneration: r.snap_refs_generation,
+    };
+    if (!hasCompleteImmutableResumeRefs(refs)) continue;
+    if (!snapRefsFreshForCurrentStop({
+      snapRefsUploadedAt: r.snap_refs_uploaded_at, stoppedAt: r.stopped_at,
+      snapRefsCaptureToken: r.snap_refs_capture_token, snapCaptureToken: r.snap_capture_token,
+    })) continue;
+    out.push({
+      id: r.id, archiveS3Key: r.archive_s3_key, archiveBucket: r.archive_s3_bucket,
+      sizeBytes: Number(r.archived_size_bytes ?? 0),
+      refs: {
+        descriptorKey: refs.snapRefsDescriptorKey!, rootfsKey: refs.snapRefsRootfsKey!,
+        memKey: refs.snapRefsMemKey!, sidecarKey: refs.snapRefsSidecarKey!,
+        bucket: refs.snapRefsBucket!,
+      },
+    });
+  }
+  return out;
+}
+
+/**
+ * Ask S3 whether every object the restore will read is actually there.
+ *
+ * The DB says the sandbox is restorable; this asks the store. They disagree
+ * more often than anyone expects — that disagreement is exactly what the CAS
+ * quarantine exists to survive, and a manifest whose chunks were swept is
+ * indistinguishable from a healthy one until something tries to read it.
+ *
+ * Deliberately a HEAD of the four top-level objects rather than a full
+ * materialize: the chunks under a manifest are shared and separately protected
+ * by cas-gc's live set, while these four are per-sandbox and are what a missing
+ * refs restore actually trips over first.
+ */
+export async function refsResolve(client: any, c: ReapCandidate): Promise<{ ok: boolean; missing?: string }> {
+  for (const key of [c.refs.descriptorKey, c.refs.rootfsKey, c.refs.memKey, c.refs.sidecarKey]) {
+    // client.file(key).stat(), not client.stat(key) — the same call
+    // casGC.statMtimeMs makes. The other spelling throws, which this function
+    // would report as "missing" and silently make the reaper a no-op.
+    const st = await client.file(key).stat().catch((e: any) => ({ __err: e?.message ?? String(e) } as any));
+    if (!st || st.__err) return { ok: false, missing: `${key} (${st?.__err ?? 'no stat'})` };
+    if (!(Number(st.size) > 0)) return { ok: false, missing: `${key} (size ${st.size})` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Delete redundant archive tarballs. dryRun defaults TRUE at every caller, the
+ * same discipline reapOrphanBackups uses: an operator reads the plan, then runs
+ * it again with dryRun:false.
+ */
+export async function reapArchiveTarballs(opts: { dryRun: boolean; limit?: number; minAgeDays?: number }): Promise<{
+  gate: ReapGate; candidates: number; deleted: number; bytes: number; skipped: number; unresolved: number; failed: number;
+}> {
+  const empty = { candidates: 0, deleted: 0, bytes: 0, skipped: 0, unresolved: 0, failed: 0 };
+  // A hard stop, checked before anything is listed. OFF is the shipped state:
+  // the mechanism exists, an operator turns it on after reading a dryRun plan.
+  if (!cfgBool(K.ARCHIVE_REAP)) {
+    return { gate: { ok: false, reason: `${K.ARCHIVE_REAP} is off` }, ...empty };
+  }
+  const gate = await fleetCanReapArchives();
+  if (!gate.ok) {
+    console.warn(`[archive-reap] refusing: ${gate.reason}`);
+    return { gate, ...empty };
+  }
+  const cfg = s3Cfg();
+  if (!cfg) throw new Error('S3 is not configured (PT_S3_BUCKET/ENDPOINT/ACCESS_KEY/SECRET_KEY)');
+  const client = makeClient(cfg);
+  const candidates = await listArchiveReapCandidates({ limit: opts.limit, minAgeDays: opts.minAgeDays });
+
+  let deleted = 0, bytes = 0, skipped = 0, unresolved = 0, failed = 0;
+  for (const c of candidates) {
+    // Re-read the row immediately before the delete. Between the listing and
+    // here a sandbox can be unarchived, started, deleted or re-captured, and
+    // any of those makes this tarball something other than what we selected.
+    const [live] = await db.execute(sql`
+      SELECT 1 FROM sandboxes
+       WHERE id = ${c.id} AND state = 'archived' AND deleted_at IS NULL
+         AND archive_s3_key = ${c.archiveS3Key}
+         AND snap_refs_descriptor_key = ${c.refs.descriptorKey}
+       LIMIT 1`) as any[];
+    if (!live) { skipped++; continue; }
+
+    // The client is built from this deployment's S3 config. A row recorded
+    // against a DIFFERENT bucket would otherwise be statted — and deleted —
+    // in the wrong one, which is a delete of somebody else's key that happens
+    // to share a name. Refuse rather than guess.
+    if ((c.archiveBucket && c.archiveBucket !== cfg.bucket) || c.refs.bucket !== cfg.bucket) {
+      console.warn(`[archive-reap] ${c.id}: bucket mismatch `
+        + `(archive=${c.archiveBucket ?? '-'}, refs=${c.refs.bucket}, configured=${cfg.bucket}) — skipping`);
+      skipped++;
+      continue;
+    }
+
+    const res = await refsResolve(client, c);
+    if (!res.ok) {
+      // The row claims restorability the store cannot back. Keep the tarball —
+      // it is now the only copy in fact as well as in theory.
+      console.warn(`[archive-reap] ${c.id}: refs do not resolve (${res.missing}) — keeping the tarball`);
+      unresolved++;
+      continue;
+    }
+    if (opts.dryRun) { deleted++; bytes += c.sizeBytes; continue; }
+    try {
+      await client.delete(c.archiveS3Key);
+      // Clear the pointer only AFTER the object is gone. The reverse order
+      // leaves an object nothing references — the orphan class next door,
+      // unreachable by every guard and every reaper, paid for monthly.
+      await db.execute(sql`
+        UPDATE sandboxes SET archive_s3_key = NULL, archive_s3_etag = NULL, archived_size_bytes = 0
+         WHERE id = ${c.id} AND archive_s3_key = ${c.archiveS3Key}`);
+      deleted++; bytes += c.sizeBytes;
+    } catch (e: any) {
+      failed++;
+      console.warn(`[archive-reap] ${c.id}: delete ${c.archiveS3Key} failed: ${e?.message ?? e}`);
+    }
+  }
+  console.log(`[archive-reap]${opts.dryRun ? ' DRY-RUN' : ''}: ${candidates.length} candidate(s), `
+    + `${deleted} reaped (${(bytes / 1024 ** 4).toFixed(2)} TiB), ${skipped} skipped, `
+    + `${unresolved} unresolved, ${failed} failed`);
+  return { gate, candidates: candidates.length, deleted, bytes, skipped, unresolved, failed };
+}
