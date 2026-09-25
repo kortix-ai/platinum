@@ -283,6 +283,7 @@ func (m *Manager) GetVerified(ctx context.Context, sha string) ([]byte, []byte, 
 	}
 	return c.GetVerified(ctx, sha)
 }
+
 // GetVerifiedAt is Client.GetVerifiedAt on the selected client.
 func (m *Manager) GetVerifiedAt(ctx context.Context, sha, node string) ([]byte, []byte, error) {
 	if m == nil {

@@ -28,7 +28,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import quote
 
 from . import (
@@ -244,7 +244,8 @@ class VolumeUploader:
         return self
 
 
-def _open_local(f: _Planned):
+def _open_local(f: _Planned) -> BinaryIO:
+    assert f.local is not None
     if not f.nofollow:
         return open(f.local, "rb")
     fd = os.open(f.local, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -257,7 +258,7 @@ def _read_slice(f: _Planned, offset: int, length: int) -> bytes:
     assert f.local is not None
     with _open_local(f) as fh:
         fh.seek(offset)
-        b = fh.read(length)
+        b: bytes = fh.read(length)
     if len(b) != length:
         raise PlatinumError(0, {"path": f.local}, f"{f.local} changed size during upload", "bad_request")
     return b

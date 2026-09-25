@@ -617,6 +617,7 @@ func (l *memL2) Get(_ context.Context, key string) ([]byte, error) {
 	}
 	return b, nil
 }
+
 // GetVerifiedAt: the one node is "mem"; any other name is not in the ring,
 // so its answer can never be a miss.
 func (l *memL2) GetVerifiedAt(ctx context.Context, key, node string) ([]byte, []byte, error) {

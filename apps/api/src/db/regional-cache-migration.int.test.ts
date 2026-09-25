@@ -539,9 +539,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   //
   // Moved for 0109 (JuiceFS deployment namespace constraints): 1789843756955.
   //
+  // Moved for 0111-0114 (volumes: commits, mounts, merge jobs, hardening, and
+  // inline commit metadata): 1790266436494.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789921793038);
+  expect(finalMigration.folderMillis).toBe(1790266436494);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
