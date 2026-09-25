@@ -90,6 +90,39 @@ export function hasCompleteImmutableResumeRefs(refs: ImmutableResumeRefs): boole
     && boundedPositiveInt(refs.snapRefsSidecarSize, 16 * 1024 ** 2);
 }
 
+/**
+ * The agent-facing snapRefs payload for a row, or null when the refs must not
+ * be handed to a host.
+ *
+ * Both gates, never one: COMPLETE (the immutable v2 envelope — every key under
+ * one generation, a descriptor with its etag, bounded sizes) and CURRENT for
+ * this stop. A host given a stale set resumes the previous generation, which is
+ * a silent rollback to before the last stop; given an incomplete one it can mix
+ * rootfs, RAM and sidecar from different pauses, the race the descriptor exists
+ * to close.
+ *
+ * Extracted so the migrate fast path and sandbox.unarchive cannot drift: an
+ * unarchive that hands over refs the migrate gate would have refused is the
+ * same bug, reached from a different door.
+ */
+export function snapRefsPayloadFor(row: ImmutableResumeRefs & {
+  snapRefsUploadedAt: Date | null;
+  stoppedAt: Date | null;
+  snapRefsCaptureToken?: string | null;
+  snapCaptureToken?: string | null;
+}): Record<string, unknown> | null {
+  if (!hasCompleteImmutableResumeRefs(row)) return null;
+  if (!snapRefsFreshForCurrentStop(row)) return null;
+  return {
+    rootfsManifestKey: row.snapRefsRootfsKey, rootfsSizeBytes: row.snapRefsRootfsSize ?? 0,
+    memManifestKey: row.snapRefsMemKey, memSizeBytes: row.snapRefsMemSize ?? 0,
+    sidecarS3Key: row.snapRefsSidecarKey ?? '', sidecarSizeBytes: row.snapRefsSidecarSize ?? 0,
+    s3Bucket: row.snapRefsBucket ?? '', descriptorKey: row.snapRefsDescriptorKey ?? '',
+    descriptorETag: row.snapRefsDescriptorEtag ?? '', generation: row.snapRefsGeneration ?? '',
+    captureToken: row.snapCaptureToken ?? '',
+  };
+}
+
 // Minimal host shape the compatibility check needs.
 export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown };
 

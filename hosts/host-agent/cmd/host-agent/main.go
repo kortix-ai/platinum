@@ -1483,6 +1483,12 @@ func register() (string, error) {
 		// the fallback is a code path with nothing to arm, so it is already
 		// true at register.
 		"casTrashV": cas.TrashWireVersion,
+		// Unarchive READER contract — see UnarchiveRefsWireVersion. Top-level and
+		// unconditional for the same reason as casTrashV: the control plane
+		// REPLACES hosts.unarchive_refs_v from it, so a rolled-back agent has to
+		// be able to LOSE the capability. A merged metadata key never falls, and a
+		// tarball reaper reading a stale capability deletes the only copy.
+		"unarchiveRefsV": UnarchiveRefsWireVersion,
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
@@ -1704,6 +1710,11 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
+			// Unarchive-reader contract, on every beat and unconditionally, for the
+			// reason above it: the CP writes hosts.unarchive_refs_v with absent => 0,
+			// so a beat that omitted it would retract the capability and stall the
+			// tarball reaper until the next beat that carried it.
+			body["unarchiveRefsV"] = UnarchiveRefsWireVersion
 			// Volumes: unconditional, a missing field reads as 0 (same discipline
 			// as casTrashV). The CP places mounts and gateways only on volV>=1
 			// hosts whose fingerprint matches the volume's storage.
@@ -3119,8 +3130,9 @@ func handle(ctx context.Context, c hostCommand) {
 		// that's how a different host (re-scheduled by the control plane
 		// after the original host went away) can restore the same sandbox.
 		var p struct {
-			SandboxID string `json:"sandboxId"`
-			S3Key     string `json:"s3Key,omitempty"`
+			SandboxID string    `json:"sandboxId"`
+			S3Key     string    `json:"s3Key,omitempty"`
+			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
@@ -3128,6 +3140,41 @@ func handle(ctx context.Context, c hostCommand) {
 			// Gate the S3 download + tar extract — the failover unarchive storm vector.
 			acquireHeavyOp()
 			defer releaseHeavyOp()
+			// PREFER THE CAS. The refs point at the same stop-snap the tarball
+			// carries — rootfs, guest RAM, and the sidecar that holds
+			// stop-meta.json — except deduplicated against every other sandbox
+			// built from the same template. Measured on prod 2026-09-25: 815.1
+			// TiB of logical snap_refs + templates occupy 60.4 TiB of chunks,
+			// 13.5x, while prod/archives is 71.7 TiB of tar.zst that dedups
+			// against nothing because compressing before chunking destroys the
+			// shared bytes the chunker exists to find.
+			//
+			// Same call the cross-host /resume and /migrate already make, with
+			// the lifecycle lock held — runSandboxUnarchive took it above, which
+			// is why lifecycleHeld is true here as it is there.
+			//
+			// FALLS BACK to the tarball on any refusal, and that fallback is
+			// load-bearing until the control plane's reaper is enabled: a failed
+			// fetch is staged and validated before it is published, so it never
+			// reaches the live stop-snap directory and the tar below still sees
+			// a clean jail. Once a tarball has been reaped there is nothing to
+			// fall back to, which is why the reaper verifies each sandbox first
+			// and refuses the whole fleet until every host advertises
+			// UnarchiveRefsWireVersion.
+			if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
+					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
+				} else {
+					fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+					derr := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
+					fcancel()
+					if derr == nil {
+						log.Printf("[host-agent] sandbox %s unarchived from snap_refs over the CAS (no tarball read)", p.SandboxID)
+						return nil
+					}
+					log.Printf("[host-agent] sandbox %s unarchive from snap_refs failed (%v) — falling back to the tarball", p.SandboxID, derr)
+				}
+			}
 			archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
 			if _, err := os.Stat(archPath); err != nil {
 				if s3Client == nil || p.S3Key == "" {

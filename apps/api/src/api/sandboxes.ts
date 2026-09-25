@@ -33,7 +33,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
+import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
@@ -5240,9 +5240,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await tx.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
       });
       invalidateSbx(id);
+      // Computed once: the mapper returns null unless the refs are complete AND
+      // current, so a row that fails either gate falls through to the tarball.
+      const unarchiveRefs = snapRefsPayloadFor(sbx as any);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
+        // snapRefs when they are complete and current: the agent rebuilds the
+        // jail from the CAS and never reads the tarball. s3Key stays as the
+        // fallback for rows whose refs are missing, pre-v2 or stale — and for
+        // every host that has not yet rolled the reader.
+        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
+          ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
       });
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
@@ -6483,9 +6491,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await tx.update(sandboxes).set({ hostId: targetHostId }).where(eq(sandboxes.id, id));
         });
       }
+      // Computed once: the mapper returns null unless the refs are complete AND
+      // current, so a row that fails either gate falls through to the tarball.
+      const unarchiveRefs = snapRefsPayloadFor(sbx as any);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
+        // snapRefs when they are complete and current: the agent rebuilds the
+        // jail from the CAS and never reads the tarball. s3Key stays as the
+        // fallback for rows whose refs are missing, pre-v2 or stale — and for
+        // every host that has not yet rolled the reader.
+        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
+          ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
       });
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);

@@ -60,6 +60,32 @@ import (
 // The caller checks per-field and falls back gracefully when a field
 // is empty (e.g. a sandbox that was uploaded by an older host-agent
 // that didn't know how to ship the rootfs).
+// UnarchiveRefsWireVersion is the unarchive READER contract this binary
+// implements: it says "my sandbox.unarchive can rebuild the jail directory from
+// snap_refs over the CAS, and no longer needs archive/<id>.tar.zst".
+//
+// WHY IT EXISTS, and why it is a fleet gate rather than a flag. An archive
+// tarball is the ONLY copy of an archived sandbox: the bucket has no lifecycle
+// rule, versioning was never enabled, and archive tears down the local jaildir.
+// The control plane may therefore delete a tarball only once EVERY host can
+// restore without one — measured 2026-09-25, prod/archives is 71.7 TiB across
+// 34,689 sandboxes and 29,248 of them carry complete, current refs, so the
+// deletion is worth 59.4 TiB and is also irreversible.
+//
+// This is the same hazard cas.TrashWireVersion guards one prefix over, in its
+// own words: "the sweep and the reader ship in the same commit but reach
+// production on two different rollouts, and in between 'quarantined' and
+// 'deleted' are the same thing to a host that does not look in the trash."
+// Here, between "reader shipped" and "reaper enabled", a deleted tarball and an
+// unrestorable sandbox are the same thing to a host that still only knows tar.
+//
+// A build constant, not a runtime probe, for cas.TrashWireVersion's reason: the
+// fallback is a code path in this handler, so there is nothing to arm and it is
+// already true at register. Bump ONLY together with a change to what the reader
+// can consume, and expect the control plane to refuse to reap until the roll
+// completes — that refusal is the feature.
+const UnarchiveRefsWireVersion = 1
+
 type SnapRefs struct {
 	RootfsManifestKey string `json:"rootfsManifestKey,omitempty"`
 	RootfsSizeBytes   int64  `json:"rootfsSizeBytes,omitempty"`
