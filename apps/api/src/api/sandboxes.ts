@@ -288,7 +288,18 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
 // only env_vars is named.
 export const { envVars: _omitEnvVars, ...SANDBOX_LIST_COLUMNS } = getTableColumns(sandboxes);
 
-const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+// EVERY single-sandbox response goes through here (GET /:id, its tombstone and
+// host-edge paths, PATCH /:id), so this is where env_vars stops. The row holds
+// every value the owner injected (on Kortix, each project secret and connector
+// credential of the session), and GET /:id returned them in plaintext to any
+// holder of the org key and to a host key for every box on its host (reported
+// 2026-09-25 alongside KRTX-197). The list endpoint had already dropped the
+// column for size (SANDBOX_LIST_COLUMNS). Nothing in this repo reads the value
+// back — the SDKs and CLI only SEND env on create — so the response carries
+// the names alone, which is what a caller legitimately needs to know.
+const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+  const { envVars, ...s } = row as T & { envVars?: Record<string, string> | null };
+  const env_var_keys = Object.keys(envVars ?? {}).sort();
   const rr = deriveRuntimeReadiness(s as any);
   const pub = publicRegionForDatacenter(s.region ?? null);
   // api_url tells the client which control plane owns this sandbox. Today it is
@@ -296,7 +307,7 @@ const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { dat
   // regional DNS exists), but shipping the FIELD now means SDKs can pin to it
   // before a second region exists — so deployed clients already route correctly
   // on the day it appears, instead of needing a coordinated upgrade.
-  return { ...s, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason };
+  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason } as any;
 };
 
 // Optional human-friendly sandbox label. Letters,
