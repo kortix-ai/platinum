@@ -652,6 +652,23 @@ export function shouldRevertStartWithoutCommand(row: {
     && row.claim_fresh !== true;
 }
 
+/**
+ * true = a fresh start claim whose command has not been issued yet: the latest
+ * lifecycle command is a stop, or was created before the claim (a retry out of
+ * failed-start carries the previous start as its latest command). The row has
+ * nothing to be judged on until that command lands or the claim goes stale.
+ */
+export function startInHandOff(row: {
+  state: unknown;
+  cmd_op: unknown;
+  cmd_predates_claim: unknown;
+  claim_fresh: unknown;
+}): boolean {
+  const startLike = row.state === 'starting' || row.state === 'resuming';
+  return startLike && row.claim_fresh === true
+    && (!START_OPS.has(String(row.cmd_op)) || row.cmd_predates_claim === true);
+}
+
 // ── PROOF, NOT SUSPICION ────────────────────────────────────────────────────
 // #606 ("a host going quiet must not schedule the destruction of intact customer
 // data") generalised, after 2026-08-13: automation may FREE RESOURCES on
@@ -4255,7 +4272,7 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   const rows = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, finished_at
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, created_at, finished_at
         FROM ${hostCommands}
        WHERE sandbox_id IS NOT NULL AND op IN ${LIFECYCLE_OPS_SQL}
        ORDER BY sandbox_id, created_at DESC
@@ -4266,6 +4283,7 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            (s.lifecycle_claimed_at IS NOT NULL
              AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW()) AS claim_fresh,
+           (s.lifecycle_claimed_at IS NOT NULL AND l.created_at < s.lifecycle_claimed_at) AS cmd_predates_claim,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
@@ -4361,6 +4379,15 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
     // the claim back themselves; this is only a bounded backstop for a genuinely
     // abandoned claim.
     if (await revertStaleStartWithoutCommand(row)) {
+      continue;
+    }
+    // …and a FRESH claim in that hand-off has nothing here to judge. The ping
+    // below would measure a VM nobody has asked for yet, and cmd_settled the age
+    // of the command before the claim. 2026-09-25: 17 of 2,924 prod starts were
+    // failed this way, each 1-7 s after its POST /start. The host booted every
+    // one; the heartbeat then called the failed-start row stale and the host
+    // killed the fresh VM, which Kortix reported as a lost runtime.
+    if (startInHandOff(row)) {
       continue;
     }
     // A FAILED start/resume command is AUTHORITATIVE: the boot didn't succeed, so
