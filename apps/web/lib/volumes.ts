@@ -154,8 +154,8 @@ export function mountErrorText(e: any): string {
     case 'volume_not_found': return 'That volume no longer exists.';
     case 'sub_path_too_large': return 'That subdir is too large to mount on its own. Mount the whole volume, or a smaller folder.';
     case 'insufficient_scope': return 'You do not have permission to mount volumes here.';
-    case 'commit_failed': return `Pending writes could not be committed yet (${msg}). Try again.`;
-    case 'unavailable': return `The volume is not ready yet (${msg}). Try again in a few seconds.`;
+    case 'commit_failed': return 'The changes could not be committed. Nothing was lost; try again.';
+    case 'unavailable': return 'The volume could not be mounted right now. Try again in a few seconds.';
     case 'conflict': return /host cannot mount/.test(msg)
       ? "This sandbox's host cannot reach this volume's storage. Stop and start the sandbox to move it, then try again."
       : msg;

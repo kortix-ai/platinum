@@ -423,10 +423,17 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 			}
 			return r, err.Error(), true
 		}
-		return map[string]any{"code": "commit_failed", "retryable": true}, err.Error(), true
+		// Only the ops that commit can fail to commit; any other op's failure
+		// leaves the code unset and the control plane picks the op's own.
+		if volCommittingOps[c.Op] {
+			return map[string]any{"code": "commit_failed", "retryable": true}, err.Error(), true
+		}
+		return map[string]any{"retryable": true}, err.Error(), true
 	}
 	return res, "", true
 }
+
+var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true}
 
 func volChAPISock(sandboxID string) (string, error) {
 	vmsMu.Lock()
@@ -438,11 +445,25 @@ func volChAPISock(sandboxID string) (string, error) {
 	return v.apiSock, nil
 }
 
-func volAddDisk(apiSock string, d vold.Device) error {
+// volHotplugQueues is the queue count of a disk added to a running VM: one per
+// vCPU, capped at 8, the rule the boot disks follow. CH refuses a disk with
+// more queues than the VM booted vCPUs, so a fixed 2 failed every attach to a
+// 1-vCPU sandbox.
+func volHotplugQueues(sandboxID string) int {
+	vmsMu.Lock()
+	cpu := 0
+	if v, ok := vms[sandboxID]; ok {
+		cpu = v.cpu
+	}
+	vmsMu.Unlock()
+	return min(max(cpu, 1), 8)
+}
+
+func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
 	if err := volEnsureNode(d); err != nil {
 		return err
 	}
-	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", volDiskSpec(d, 2))
+	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", volDiskSpec(d, volHotplugQueues(sandboxID)))
 	if err != nil {
 		return fmt.Errorf("ch add-disk: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -496,7 +517,7 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	steps.mark("caps")
 	volEnsureHelperListener(p.SandboxID)
-	if err := volAddDisk(apiSock, d); err != nil {
+	if err := volAddDisk(p.SandboxID, apiSock, d); err != nil {
 		rollback()
 		return nil, err
 	}
@@ -756,9 +777,9 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		return nil, err
 	}
 	steps.mark("removeDisk")
-	if err := volAddDisk(apiSock, nmi.Device); err != nil {
+	if err := volAddDisk(sandboxID, apiSock, nmi.Device); err != nil {
 		dropNext()
-		if aerr := volAddDisk(apiSock, mi.Device); aerr == nil {
+		if aerr := volAddDisk(sandboxID, apiSock, mi.Device); aerr == nil {
 			remount()
 		}
 		return nil, err
@@ -767,7 +788,7 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 	if _, err := g.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: nmi.Device.Serial, MountPath: mi.MountPath, ReadOnly: mi.ReadOnly}); err != nil {
 		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
 		dropNext()
-		if aerr := volAddDisk(apiSock, mi.Device); aerr == nil {
+		if aerr := volAddDisk(sandboxID, apiSock, mi.Device); aerr == nil {
 			remount()
 		}
 		return nil, err
