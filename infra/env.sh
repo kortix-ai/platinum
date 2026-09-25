@@ -337,11 +337,13 @@ cmd_pull() {
   echo "wrote apps/api/.env.local from the $p profile ($(grep -c '^[A-Z]' "$API/.env.local") keys)"
 }
 
-# Legacy volume carriers (PT_JUICEFS_*, PT_VOLUME_S3_*) may still sit in the
-# encrypted profiles until they are pruned. The control plane reads none of
-# them, so they never cross the deploy boundary.
+# Legacy volume carriers (PT_JUICEFS_*, PT_VOLUME_S3_*) still sit in the
+# encrypted profiles and on every control-plane box. The control plane reads
+# none of them, but dropping them here makes the render refuse ("keys exist on
+# the box but not in the profile") and blocks every deploy. Pass them through
+# until they are pruned from the profiles and the boxes together.
 filter_cp_legacy_volume_keys() {
-  grep -vE '^(PT_JUICEFS_|PT_VOLUME_S3_)' || true
+  cat
 }
 
 # Decrypted profile → the exact bytes /etc/platinum.env should contain.
