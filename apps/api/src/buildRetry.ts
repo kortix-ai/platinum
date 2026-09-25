@@ -341,6 +341,20 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if ((op === 'sandbox.archive' || op === 'sandbox.backup')
     && (/host-agent restarted mid-op/.test(msg) || /past visibility_timeout/.test(msg))) return true;
 
+  // VOLUME REFUSALS the user caused and was already told about.
+  //
+  // A pull or detach while a process in the guest holds a file (or its cwd)
+  // under the mount answers volume_busy with the holders; a commit on a
+  // read-only mount answers read_only_mount; a guest built before volumes
+  // answers template_lacks_volume_support. Each one is returned to the caller
+  // as a typed API error with the fix in it, and nothing on the host is wrong.
+  // prod 2026-09-25: the first user test of the busy case paged cmd_failed.
+  //
+  // Narrow on purpose: only these codes, only on volume ops. commit_failed and
+  // anything else a volume op reports is still a real failure.
+  if (op.startsWith('volume.')
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running)\b/.test(msg)) return true;
+
   // Only the background-copy ops: a user never waits on these.
   // EGRESS POLICY loses the same race as backup, for the same reason.
   //
