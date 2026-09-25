@@ -370,8 +370,6 @@ They are not a live shared folder:
 - Two running sandboxes do not see each other's writes until one commits and the other pulls.
 - There are no locks across sandboxes. Coordinate writers yourself, or give each writer its own files or `subdir`.
 
-> **Warning:** Give a SQLite database (or any single-file database) exactly one writer at a time. Two sandboxes writing the same database file produce two whole-file versions, and the last commit wins.
-
 ## Limits
 
 | Limit | `free` | `t1` | `t2` and up |
