@@ -298,13 +298,16 @@ const lifecycle: Scenario = {
     await expectError(() => ctx.api.deleteVolume(v.id), 409, 'volume_busy');
     await ctx.api.write(v.id, '/while-stopped.txt', 'api');
     await ctx.api.lifecycle(s.id, 'start'); await ctx.waitState(s.id, 'running', 120_000);
-    // A start that restores the memory image keeps the device the guest had
-    // (contract 16, "Start and generation"): its page cache describes that
-    // disk. The head written while stopped arrives by pull; a cold boot would
-    // have mounted it directly.
+    // A start that restores the memory image comes back on the device the
+    // guest had (contract 16, "Start and generation"), then pulls each mount
+    // to head on its own. No pull here: the start alone must bring the head.
     ctx.eq(await s.out(`cat ${D}/s.txt`), 'before-stop', 'start keeps the mount and its data');
-    await s.pull(D);
-    ctx.eq(await s.out(`cat ${D}/while-stopped.txt`), 'api', 'the head written while stopped arrives by pull');
+    let seen = '';
+    for (let i = 0; i < 30 && seen !== 'api'; i++) {
+      seen = (await s.out(`cat ${D}/while-stopped.txt 2>/dev/null || true`)).trim();
+      if (seen !== 'api') await Bun.sleep(1000);
+    }
+    ctx.eq(seen, 'api', 'the head written while stopped arrives after start, with no pull');
 
     await ctx.api.lifecycle(s.id, 'stop'); await ctx.waitState(s.id, 'stopped', 120_000);
     await ctx.api.lifecycle(s.id, 'archive'); await ctx.waitState(s.id, 'archived', 300_000);
