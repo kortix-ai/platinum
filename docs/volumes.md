@@ -82,13 +82,36 @@ Delete fails with `volume_busy` while any sandbox has the volume mounted. Pass `
 
 ## Mount volumes when you create a sandbox
 
+Mounting needs a template built since volumes launched. Build one once from any image, then create sandboxes from it:
+
+```ts
+import { Template } from "@platinum-dev/sdk";
+
+await Template.fromImage("ubuntu:24.04").build(client, { name: "my-template" });
+```
+```python
+from platinum import Template
+
+Template.from_image("ubuntu:24.04").build(client, "my-template")
+```
+```bash
+pt template build my-template --image ubuntu:24.04 --wait
+```
+```curl
+curl -X POST "$PT_API_URL/v1/templates/from-image" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "my-template", "image": "ubuntu:24.04"}'
+```
+
+See [Templates](templates.md) for packages, files, and sizes. An older template fails the mount with `template_lacks_volume_support`.
+
 Pass `volumes`, keyed by the path to mount at. A value is a volume, its name, or a spec narrowed with `subdir()` and `readOnly()`. The mounts are ready before your code starts.
 
 ```ts
 const users = await client.volumes.open("users");
 const sbx = await client.sandboxes.create(
   {
-    template: "pt-base",
+    template: "my-template",
     volumes: {
       "/data": vol,                                    // read/write
       "/home/app": users.subdir("/users/42"),          // one directory of a volume
@@ -101,7 +124,7 @@ const sbx = await client.sandboxes.create(
 ```python
 users = client.volumes.open("users")
 sbx = client.sandboxes.create(
-    template="pt-base",
+    template="my-template",
     volumes={
         "/data": vol,                                  # read/write
         "/home/app": users.subdir("/users/42"),        # one directory of a volume
@@ -111,12 +134,12 @@ sbx = client.sandboxes.create(
 )
 ```
 ```bash
-pt sandbox create -t pt-base -v data:/data -v users:/home/app:subdir=/users/42 -v models:/models:ro
+pt sandbox create -t my-template -v data:/data -v users:/home/app:subdir=/users/42 -v models:/models:ro
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"template": "pt-base", "volumes": {
+  -d '{"template": "my-template", "volumes": {
         "/data": {"volume": "data"},
         "/home/app": {"volume": "users", "subdir": "/users/42"},
         "/models": {"volume": "models", "read_only": true}}}'
@@ -218,7 +241,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
 ```
 
-Inside the sandbox, run `pt-vol pull /data`. A sandbox that stops and starts again also comes back with the latest version.
+Inside the sandbox, run `pt-vol pull /data`. A sandbox that stops and starts again pulls each mount to the latest version as it starts. A mount with files open at that moment stays on the version it had; pull it once they are closed.
 
 > **Warning:** A pull fails with `volume_busy` while any process has a file open on the mount or its working directory inside it. The error lists each one (`pid`, command, and path). Close those files, and `cd /` before you run `pt-vol pull /data` from a shell.
 
@@ -407,7 +430,7 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `directory_not_empty` | 409 | You removed a non-empty directory without `recursive`. | Pass `recursive: true`. |
 | `sub_path_too_large` | 422 | The `subdir` holds more than 10 GiB. | Mount the whole volume, or a smaller directory. |
 | `commit_failed` | 503 | The commit or pull did not finish. Your changes are kept, and a retry is always safe. | Retry. The SDKs already retry a few times. |
-| `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Rebuild the template. |
+| `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Build a new template from any image (see [Mount volumes](#mount-volumes-when-you-create-a-sandbox)) and create the sandbox from it. |
 | `sandbox_not_running` | 409 | Attach, commit, and pull need a running sandbox. | Start the sandbox. |
 | `insufficient_scope` | 403 | The API key lacks `volumes:read` or `volumes:write`. | Use a key with that scope. |
 | `payload_too_large` | 413 | A single REST `write` was over 64 MiB. | Use the SDK or `pt vol cp`, which upload large files. |

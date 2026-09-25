@@ -174,7 +174,7 @@ func volGuestSupport(ctx context.Context, sandboxID string) (bool, []string, err
 
 func volUnsupportedErr() *vold.CodedError {
 	return &vold.CodedError{Code: volTemplateLacksSupport,
-		Msg: "the sandbox's template predates volume support (its agent cannot mount volumes); rebuild the template"}
+		Msg: "this sandbox's template was built before volumes were available; build a new template from any image (for example 'pt template build my-template --image ubuntu:24.04 --wait') and create the sandbox from it; see the Templates docs"}
 }
 
 // volBootOps are the ops that boot a guest; their result carries the guest's
@@ -1109,6 +1109,26 @@ func volAfterRestore(sandboxID, snapDir string) {
 		// Read-only mounts too: the start left every row pending.
 		volReport(sandboxID, m.Mount.MountID, vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
 			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial})
+	}
+	// The memory image had to come back on the commit it was frozen at. Other
+	// mounts may have committed while the sandbox was stopped, and a merged
+	// final commit leaves the head past it, so each mount now pulls to head.
+	// Off the resume path; a mount with open files stays where it is.
+	go volPullAfterRestore(sandboxID, metas)
+}
+
+func volPullAfterRestore(sandboxID string, metas []volMeta) {
+	for _, m := range metas {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		out, err := volPull(ctx, sandboxID, m.Mount.MountID, nil)
+		cancel()
+		if err != nil {
+			log.Printf("[host-agent] %s: pull %s after resume: %v", sandboxID, m.Mount.MountID, err)
+			continue
+		}
+		if id, _ := out["mountedCommitId"].(string); id != m.Commit.CommitID {
+			log.Printf("[host-agent] %s: %s moved to head %s after resume", sandboxID, m.Mount.MountID, id)
+		}
 	}
 }
 
