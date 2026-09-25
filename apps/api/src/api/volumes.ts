@@ -492,7 +492,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       return c.json({ error: `mounting a volume needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
     }
     if ((await templateVolumeSupport(sbx.templateId)) === false) {
-      return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built with an in-VM agent that cannot mount volumes; rebuild the template", { template_id: sbx.templateId });
+      return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built before volumes were available; build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it; see the Templates docs", { template_id: sbx.templateId });
     }
     const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: body.read_only === true, subdir: normalizeSubdir(body.subdir) }], { subimageWaitMs: MOUNT_WAIT_MS });
     if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
