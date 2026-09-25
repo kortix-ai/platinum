@@ -65,26 +65,28 @@ import { cfgBool, K } from './config';
 export const UNARCHIVE_REFS_WIRE_VERSION = 1;
 
 /**
- * Default floor on how old an archive must be.
+ * Default floor on how old an archive must be: NONE, and that is the point.
  *
- * p95 of every real recovery measured over 90 days is 12.4 days (1,275
- * unarchives, 30 restore-from-backup, 132 clones); the longest single unarchive
- * was 65 days. 14 clears that p95 and nothing lower does.
+ * A retention window is the right tool when deleting the LAST copy, where age
+ * stands in for the probability someone still wants it. That is not this. Here
+ * the tarball is a DUPLICATE: the four gates below prove the same rootfs, guest
+ * RAM and stop-meta are in the CAS and readable, and unarchive already prefers
+ * them. A sandbox archived two hours ago restores exactly as well as one from
+ * sixty days ago, so an age floor buys nothing and costs most of the reclaim --
+ * measured over the 29,246 archived sandboxes whose refs are complete and
+ * current, the pile is young because intake is growing:
  *
- * The yield curve, measured 2026-09-25 over the 29,246 archived sandboxes whose
- * refs are complete and current — the pile is YOUNG because intake is growing,
- * so retention costs more here than the instinct to be conservative suggests:
- *
- *    >= 0d   29,246   59.40 TiB
+ *    >= 0d   29,246   59.40 TiB   <- this default
  *    >= 7d   20,695   41.78 TiB
- *   >= 14d   10,290   21.85 TiB   <- this default
+ *   >= 14d   10,290   21.85 TiB
  *   >= 30d    4,036    8.46 TiB
- *   >= 60d        4    0.01 TiB
  *
- * Age is measured from created_at: there is no archived_at column, and every
- * figure above was measured on the same basis.
+ * Safety here is the gates, not the clock. The knob stays so an operator can
+ * impose a floor for a first canary batch, but nothing in the design needs one.
+ * (There is no archived_at column; when set, age is measured from created_at,
+ * which is the basis every figure above uses.)
  */
-export const ARCHIVE_REAP_MIN_AGE_DAYS = 14;
+export const ARCHIVE_REAP_MIN_AGE_DAYS = 0;
 
 export type UnarchiveReaderRow = { id: string; agentVersion: string | null; unarchiveRefsV: number | null };
 export type ReapGate = { ok: true } | { ok: false; reason: string };
