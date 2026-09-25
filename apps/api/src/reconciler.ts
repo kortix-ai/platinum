@@ -4003,6 +4003,26 @@ export async function enforceAutoArchive(): Promise<void> {
            -- headroom below the host valve rather than racing it.
            OR COALESCE(p.used_frac, 0) >= ${DISK_PRESSURE_ARCHIVE_FRAC}
          )
+         -- A box somebody just UNARCHIVED is not idle, whatever stopped_at says.
+         -- /start on an archived box waits only UNARCHIVE_INLINE_WAIT_MS inline and
+         -- then answers 202, leaving the start to the client's retry; when the
+         -- unarchive lands, reconcileStuckArchive sets the row to 'stopped' with
+         -- the OLD stopped_at, and this sweep re-archived it one cycle later.
+         -- Prod 2026-09-25: a Kortix session's sandbox (auto_archive_days=1)
+         -- went unarchive -> archive five times between 10:31 and 11:46, 1 to 7
+         -- minutes apart, and never started; the session looked stuck for good.
+         -- A completed unarchive therefore restarts the retention window, and
+         -- under disk pressure still buys an hour for the start to land.
+         AND NOT EXISTS (
+           SELECT 1 FROM ${hostCommands} u
+            WHERE u.sandbox_id = s.id
+              AND u.op = 'sandbox.unarchive'
+              AND u.status = 'done'
+              AND u.finished_at > NOW() - CASE
+                    WHEN COALESCE(p.used_frac, 0) >= ${DISK_PRESSURE_ARCHIVE_FRAC} THEN INTERVAL '1 hour'
+                    ELSE (s.auto_archive_days || ' days')::INTERVAL
+                  END
+         )
     )
     UPDATE ${sandboxes} s
        SET state = 'archiving'
