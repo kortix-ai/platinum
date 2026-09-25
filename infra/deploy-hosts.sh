@@ -452,7 +452,9 @@ for H in "${HOSTS[@]}"; do
     # invariant just like the service-state invariant above.
     agent_processes=0
     for i in \$(seq 1 20); do
-      agent_processes=\$(pgrep -xc host-agent 2>/dev/null || true)
+      # The volume daemon is the same binary re-executed as 'host-agent __vold':
+      # a child of the agent, not a second agent, so it is not counted.
+      agent_processes=\$(pgrep -xa host-agent 2>/dev/null | grep -vc ' __vold' || true)
       agent_processes=\${agent_processes:-0}
       [ \"\$agent_processes\" -eq 1 ] && break
       sleep 1
