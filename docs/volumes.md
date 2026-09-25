@@ -152,9 +152,7 @@ curl "$PT_API_URL/v1/sandboxes/$SBX/volumes" -H "Authorization: Bearer $PT_TOKEN
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Detach commits the mount's changes, then unmounts it. Pass `commit: false` (`commit=False`, `?commit=false`) to drop uncommitted changes instead. Detach fails with `volume_busy` while a process in the sandbox holds files open on the mount. Each mount has a `vm_…` id; the REST routes accept it in place of the mount path.
-
-In the dashboard, open a sandbox and use **Attach volume**, or open a volume and use **Mount to sandbox**. Both take a mount path, a read-only switch, and a subdir.
+Detach commits first. Pass `commit: false` to discard uncommitted changes. It fails with `volume_busy` while files are open on the mount.
 
 ## Commit and pull
 
