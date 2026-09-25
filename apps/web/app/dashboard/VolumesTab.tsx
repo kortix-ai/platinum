@@ -85,6 +85,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
 
   const load = useCallback(async () => {
     setRefreshing(true);
+    // Limits ride alongside the list instead of after it: a round trip saved.
+    api.get('/v1/volumes/limits', { quiet: true }).then(setLimits).catch(() => {});
     try {
       // Every page: the list is small (the tier caps volumes per org) and the
       // table sorts and searches client-side like the Workers list.
@@ -99,7 +101,6 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       setVols(all); setErr('');
     } catch (e: any) { setErr(volErrorText(e)); setVols(v => v ?? []); }
     finally { setRefreshing(false); }
-    api.get('/v1/volumes/limits', { quiet: true }).then(setLimits).catch(() => {});
   }, [api]);
   useEffect(() => { load(); }, [load]);
 
@@ -198,16 +199,18 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     ),
     vols && vols.length > 0 && h(TablePager, { ...pg, noun: 'volume', nounPlural: 'volumes' }),
 
-    open ? h(VolumeDetail, { key: open, api, ui, volume: open, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
+    open ? h(VolumeDetail, { key: open, api, ui, volume: open, initial: vols?.find(x => x.id === open) ?? null, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
   );
 }
 
 // ── detail drawer ────────────────────────────────────────────────────────────
 
-function VolumeDetail({ api, ui, volume, onClose, onChanged, onOpen }: any) {
+function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: any) {
   const { Drawer, fmtDate } = ui;
   const mobile = useIsMobile();
-  const [v, setV] = useState<any | null>(null);
+  // The list row has the same shape as GET /v1/volumes/:id: the drawer paints
+  // from it at once and the fetch below only freshens it.
+  const [v, setV] = useState<any | null>(initial ?? null);
   const [err, setErr] = useState('');
   const [tabState, setTab] = useState<string | null>(null);
   // Files first everywhere: the browser is what a volume is opened for.
