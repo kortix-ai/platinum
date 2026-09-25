@@ -3159,7 +3159,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               eq(hostCommands.sandboxId, body.sandboxStateUpdate.sandboxId),
               eq(hostCommands.op, 'sandbox.start'),
             )).orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
-          staleSnapshotStartCompletion = !lockedSandbox || !!lockedSandbox.deletedAt || lockedSandbox.state !== 'starting' ||
+          // A failed-start stamped AFTER this start was issued is a control-plane
+          // verdict on it, and a 'done' + running from the host disproves that
+          // verdict: the VM is up. Refusing the report left the row failed-start,
+          // the next heartbeat called the VM stale, and the host killed a guest
+          // it had just booted (17 prod starts on 2026-09-25: the reconciler
+          // judged each one inside the /start hand-off, platinum#1284). The host's
+          // own failure arrives as THIS completion, so it can never match here.
+          const disprovedVerdict = lockedSandbox?.state === 'failed-start'
+            && body.status === 'done'
+            && body.sandboxStateUpdate.state === 'running'
+            && !!lockedSandbox.stoppedAt
+            && lockedSandbox.stoppedAt.getTime() >= origCmd.createdAt.getTime();
+          staleSnapshotStartCompletion = !lockedSandbox || !!lockedSandbox.deletedAt ||
+            (lockedSandbox.state !== 'starting' && !disprovedVerdict) ||
             (!!origCmd.sandboxId && origCmd.sandboxId !== body.sandboxStateUpdate.sandboxId) ||
             latestStart?.id !== body.commandId;
         }
