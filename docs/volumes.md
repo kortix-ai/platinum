@@ -406,8 +406,6 @@ They are not a live shared folder:
 
 A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`.
 
-Volumes are enabled per organization. If `/v1/volumes` answers `404 not_found`, they are not enabled for yours yet. A scoped [API key](api-keys.md) needs `volumes:read` for the volume routes and read-only mounts, and `volumes:write` to change a volume or mount it read/write.
-
 ## Errors
 
 Volume errors carry one of these `code` values. The SDKs raise a matching class (`VolumeBusyError`, `QuotaExceededError`, and so on).
