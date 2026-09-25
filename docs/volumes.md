@@ -36,8 +36,6 @@ curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "models"}'
 ```
 
-Names are 1 to 63 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit. They are unique per organization, ignoring case. Every call takes the name or the `vol_…` id, and a handle keeps working after a rename.
-
 ### Use a temporary volume
 
 A temporary volume is deleted when your code is done with it. If your process dies first, it is deleted about 10 minutes after the SDK's last heartbeat.
