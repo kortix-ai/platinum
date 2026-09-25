@@ -595,6 +595,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		// the missed-RX-interrupt stall) — see guestSyncClock / startGuestNetKeepalive.
 		guestSyncClock(sandboxID)
 		go startGuestNetKeepalive(sandboxID)
+		go migrateGuestTmp(sandboxID)
 	}
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
@@ -1213,6 +1214,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	go func() {
 		guestSyncClock(sandboxID)
 		go startGuestNetKeepalive(sandboxID)
+		go migrateGuestTmp(sandboxID)
 	}()
 
 	// clone= is broken out of ch= because the two cannot be told apart from the

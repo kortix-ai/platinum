@@ -1574,7 +1574,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 	//   --cmdline  console=… pt_ip=10.42.X.Y …
 	var tap, ip string
 	if pid := findCHPidForSock(apiSock); pid > 0 {
-		if b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
+		if b, err := procCmdline(strconv.Itoa(pid)); err == nil {
 			tap, ip = recovery.ParseCHArgvTapIP(string(b))
 		}
 	}
@@ -2124,6 +2124,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// readiness. Launch it and let the resume return (same shape as the sweep at
 	// the bottom of snapshot.go, which has always started it in a goroutine).
 	go startGuestNetKeepalive(sandboxID)
+	// A guest booted before the disk-backed /tmp moves onto it (guest_tmp.go).
+	go migrateGuestTmp(sandboxID)
 	timing.begin("post_ready")
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
 	return meta.IP, nil

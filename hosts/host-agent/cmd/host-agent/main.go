@@ -1078,6 +1078,10 @@ func main() {
 	// boot, but this also covers spares restored before it shipped and re-launches
 	// any that died. Idempotent → steady-state no-op. Boot-time + every 30s.
 	ensureNetKeepalives()
+	// 1.651. Bring every running guest booted before the disk-backed /tmp onto
+	// it (guest_tmp.go). Restores and resumes do the same for guests that wake
+	// later. Once per host-agent start: the script is idempotent, not free.
+	migrateAllGuestsTmp()
 	go func() {
 		defer guard("ensureNetKeepalives")
 		t := time.NewTicker(30 * time.Second)
@@ -5799,9 +5803,9 @@ func reserveIPsFromLiveCH() {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		b, err := procCmdline(e.Name())
 		if err != nil {
-			continue // exited mid-scan
+			continue // exited mid-scan, or wedged inside its own exit (procread.go)
 		}
 		raw := string(b)
 		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")

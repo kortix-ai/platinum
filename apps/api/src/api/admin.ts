@@ -6,6 +6,8 @@
 // SQL + Tailwind <table> markup.
 
 import { Hono } from 'hono';
+import { writeHeapSnapshot, heapSnapshotDir } from '../memoryWatch';
+import { hostname } from 'node:os';
 import { db } from '../db/client';
 import { hostCommands, hosts, sandboxes } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
@@ -229,11 +231,59 @@ function zodMessage(e: any): string {
 // (which zod never sees, since headers aren't part of the parsed body).
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
 
+// One heap walk at a time per colour: two concurrent walks double an
+// event-loop pause that is already the expensive part of this endpoint.
+let heapSnapshotInFlight = false;
+
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
+
+  // POST /internal/admin/heap-snapshot — take one NOW, on this colour.
+  //
+  // WHY THIS EXISTS. memoryWatch takes a snapshot on its own thresholds, and on
+  // 2026-09-23 those thresholds were wrong for the leak prod actually had: the
+  // gate reads external bytes, external sat at roughly half of RSS, and the
+  // process handed itself over ~62 times a day without ever writing one. The
+  // only way to get a snapshot off a live control plane was to change a
+  // constant and ship it through three lanes. That is too long a loop for a
+  // question an operator can ask in one request, so this endpoint is the loop.
+  //
+  // COST, stated because the caller is paying it: generateHeapSnapshot walks
+  // the whole heap and BLOCKS the event loop while it does. On a 3.5 GB process
+  // that is seconds, not milliseconds — every in-flight request on this colour
+  // waits. One at a time (the flag below), and never on a schedule: that is
+  // what the memoryWatch trigger is for.
+  //
+  // It lands in HEAP_SNAPSHOT_DIR under the same retention as the automatic
+  // ones, so this cannot fill the disk: writeHeapSnapshot prunes to
+  // HEAP_SNAPSHOT_KEEP. Analyse with `bun scripts/heap-holders.ts <path>`.
+  .post('/heap-snapshot', async (c) => {
+    if (heapSnapshotInFlight) {
+      return c.json({ error: 'a heap snapshot is already being written on this colour', code: 'conflict' }, 409);
+    }
+    heapSnapshotInFlight = true;
+    const t0 = performance.now();
+    try {
+      const dir = heapSnapshotDir();
+      const path = await writeHeapSnapshot(dir);
+      const ms = Math.round(performance.now() - t0);
+      // Audited on BOTH outcomes, and deliberately not only the success: this
+      // call blocks the event loop of a serving control plane for seconds, so
+      // "who paused prod at 16:46, and did they get anything for it" has to be
+      // answerable afterwards. A failed walk costs the same pause as a good one.
+      await audit(c, 'cp.heap_snapshot', {
+        resourceType: 'process', resourceId: hostname(),
+        metadata: { dir, ms, written: path !== null },
+      });
+      if (!path) return c.json({ error: 'the runtime did not produce a heap snapshot', dir, ms }, 503);
+      return c.json({ path, ms, analyse: `bun scripts/heap-holders.ts ${path}` });
+    } finally {
+      heapSnapshotInFlight = false;
+    }
+  })
 
   // Trigger a warm-capture for a capture='stateful' template (boot → wait for
   // captureCondition → snapshot the running VM). Synchronous: returns once the
@@ -1574,9 +1624,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
   .get('/overview.json', async (c) => {
     const [hostRows, sbxRows, statsRows, tplRows, cmdRows] = await Promise.all([
-      // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler).
-      // The dashboard should show the live cluster, not historical dev runs.
-      // Opt-in via ?include_lost=true if anyone really wants to audit the graveyard.
+      // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler)
+      // that own nothing: the dashboard should show the live cluster, not
+      // historical dev runs. Opt-in via ?include_lost=true for the graveyard.
+      //
+      // A lost host that still OWNS sandboxes is not graveyard, it is an
+      // incident. On 2026-09-24 51.158.248.122 was lost from 15:41 to 20:01
+      // holding 104 sandboxes, and the fleet page listed four healthy hosts:
+      // the operator asked where the node was. So it stays listed, with its
+      // lost badge, until nothing is left on it.
       // Stable ordering: region, zone, then host id (immutable). Previously
       // ordered by last_heartbeat DESC which shuffled every refresh — each
       // host heartbeats at its own 5-s offset, so whichever ticked most
@@ -1585,7 +1641,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // in each row's hb_age field; row position now stays put.
       (c.req.query('include_lost') === 'true'
         ? db.execute(sql`SELECT * FROM hosts ORDER BY region, zone, id`)
-        : db.execute(sql`SELECT * FROM hosts WHERE state != 'lost' ORDER BY region, zone, id`)),
+        : db.execute(sql`SELECT * FROM hosts h
+                          WHERE h.state != 'lost'
+                             OR EXISTS (SELECT 1 FROM sandboxes s
+                                         WHERE s.host_id = h.id AND s.deleted_at IS NULL)
+                          ORDER BY region, zone, id`)),
       db.execute(sql`
         SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes
          WHERE deleted_at IS NULL

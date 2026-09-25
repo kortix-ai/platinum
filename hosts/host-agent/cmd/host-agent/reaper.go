@@ -526,9 +526,9 @@ func liveCHPidsForJail(jailDir string) []int {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		b, err := procCmdline(e.Name())
 		if err != nil || len(b) == 0 {
-			continue // exited mid-scan, or a zombie awaiting reap
+			continue // exited mid-scan, a zombie awaiting reap, or wedged inside its own exit (procread.go)
 		}
 		raw := string(b)
 		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")

@@ -161,7 +161,7 @@ func bumpPendingAttempts(sandboxID string) int {
 // happily accept the wrapper as proof of life, and could return its PID
 // instead of the hypervisor's.
 func scanCHProcs() (map[string]int, bool) {
-	return scanCHProcsWith("/proc", os.ReadFile)
+	return scanCHProcsWith("/proc", procReadFileBounded)
 }
 
 func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (map[string]int, bool) {
@@ -179,6 +179,9 @@ func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (ma
 		if err != nil {
 			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
 				continue // exited during the scan
+			}
+			if errors.Is(err, errProcWedged) {
+				continue // inside its own exit: no vCPU runs, nothing to adopt (procread.go)
 			}
 			return nil, false // unreadable is not evidence of death
 		}
@@ -224,7 +227,7 @@ func newHeldVM(sandboxID string, pid int) *pendingVM {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	p := &pendingVM{apiSock: filepath.Join(jailDir, "api.sock"), jailDir: jailDir, firstSeen: time.Now()}
 	if pid > 0 {
-		if b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
+		if b, err := procCmdline(strconv.Itoa(pid)); err == nil {
 			p.tap, p.ip = recovery.ParseCHArgvTapIP(string(b))
 		}
 	}

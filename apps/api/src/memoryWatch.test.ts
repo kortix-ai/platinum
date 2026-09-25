@@ -226,7 +226,9 @@ test('the line sits well under the handover line, or it could never pre-empt it'
 
 // ── heap snapshot on a held climb ────────────────────────────────────────────
 
-import { shouldSnapshotHeap, HEAP_SNAPSHOT_AT_BYTES, HEAP_SNAPSHOT_MIN_INTERVAL_MS, writeHeapSnapshot } from './memoryWatch';
+import { shouldSnapshotHeap, HEAP_SNAPSHOT_AT_BYTES, HEAP_SNAPSHOT_MIN_INTERVAL_MS,
+         HEAP_SNAPSHOT_AT_HANDOVER_FRACTION, writeHeapSnapshot } from './memoryWatch';
+import { handoverTrigger } from './selfHeal';
 import { readdirSync, rmSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
@@ -237,6 +239,63 @@ test('a snapshot is taken at the line, at most once an hour', () => {
   expect(shouldSnapshotHeap({ externalBytes: 5e9, now: T, lastAt: T - HEAP_SNAPSHOT_MIN_INTERVAL_MS + 1 })).toBe(false);
   expect(shouldSnapshotHeap({ externalBytes: 5e9, now: T, lastAt: T - HEAP_SNAPSHOT_MIN_INTERVAL_MS })).toBe(true);
   expect(shouldSnapshotHeap({ externalBytes: 5e9, now: T, lastAt: 0, enabled: false })).toBe(false);
+});
+
+// THE LEAK THE EXTERNAL GATE CANNOT SEE.
+//
+// Measured on prod 2026-09-23: the CP walks 0.28 -> 3.50 GB in ~23 minutes and
+// hands itself over, ~62 times that day. external held at ~48% of RSS the whole
+// way up, so at the 3.50 GB handover line external is ~1.68 GB — under the
+// 2.5 GB gate, every cycle. The snapshot never fired and heapHolders.ts, which
+// exists to name the holder, was never given an input.
+const CGROUP_7G = 7 * 1024 ** 3;
+const TRIG_7G = handoverTrigger(CGROUP_7G).triggerBytes;   // 0.50 x 7 GB = 3.5 GB
+const EXTERNAL_AT = (rss: number) => rss * 0.48;           // the measured ratio
+
+test('the prod climb fires the snapshot on RSS, which external alone never would', () => {
+  const T = 1_800_000_000_000;
+  const rss = TRIG_7G;                       // 3.50 GB — the handover line itself
+  expect(EXTERNAL_AT(rss)).toBeLessThan(HEAP_SNAPSHOT_AT_BYTES);   // the gate that never opened
+  expect(shouldSnapshotHeap({ externalBytes: EXTERNAL_AT(rss), now: T, lastAt: 0 })).toBe(false);
+  expect(shouldSnapshotHeap({
+    externalBytes: EXTERNAL_AT(rss), now: T, lastAt: 0,
+    rssBytes: rss, handoverTriggerBytes: TRIG_7G,
+  })).toBe(true);
+});
+
+test('the RSS arm opens at the fraction and not one byte before', () => {
+  const T = 1_800_000_000_000;
+  const at = TRIG_7G * HEAP_SNAPSHOT_AT_HANDOVER_FRACTION;   // 3.15 GB
+  const call = (rssBytes: number) => shouldSnapshotHeap({
+    externalBytes: EXTERNAL_AT(rssBytes), now: T, lastAt: 0,
+    rssBytes, handoverTriggerBytes: TRIG_7G,
+  });
+  expect(call(at - 1)).toBe(false);
+  expect(call(at)).toBe(true);
+  // Healthy operation (p99 1.83 GB) must stay silent.
+  expect(call(1.83 * 1024 ** 3)).toBe(false);
+});
+
+test('the hourly interval and the kill switch govern the RSS arm too', () => {
+  const T = 1_800_000_000_000;
+  const hot = { externalBytes: EXTERNAL_AT(TRIG_7G), rssBytes: TRIG_7G, handoverTriggerBytes: TRIG_7G };
+  expect(shouldSnapshotHeap({ ...hot, now: T, lastAt: T - HEAP_SNAPSHOT_MIN_INTERVAL_MS + 1 })).toBe(false);
+  expect(shouldSnapshotHeap({ ...hot, now: T, lastAt: T - HEAP_SNAPSHOT_MIN_INTERVAL_MS })).toBe(true);
+  expect(shouldSnapshotHeap({ ...hot, now: T, lastAt: 0, enabled: false })).toBe(false);
+});
+
+test('an unarmed handover cannot trigger a snapshot', () => {
+  const T = 1_800_000_000_000;
+  // No cgroup limit: handoverTrigger returns Infinity and disarms. A snapshot
+  // taken against an infinite line is a snapshot taken at random.
+  const t0 = handoverTrigger(0);
+  expect(t0.armed).toBe(false);
+  expect(shouldSnapshotHeap({
+    externalBytes: 1, now: T, lastAt: 0, rssBytes: 9e12, handoverTriggerBytes: t0.triggerBytes,
+  })).toBe(false);
+  // And a caller that predates the RSS arm keeps the old external-only behaviour.
+  expect(shouldSnapshotHeap({ externalBytes: HEAP_SNAPSHOT_AT_BYTES - 1, now: T, lastAt: 0 })).toBe(false);
+  expect(shouldSnapshotHeap({ externalBytes: HEAP_SNAPSHOT_AT_BYTES, now: T, lastAt: 0 })).toBe(true);
 });
 
 test('the snapshot lands on disk as parseable JSON and old ones are pruned', async () => {

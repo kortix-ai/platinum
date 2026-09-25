@@ -205,7 +205,7 @@ export const BACKUP_FAILURE_BACKOFF_MAX_MIN = 360;
 //               5 sandbox.backup commands unfinished at once, oldest 1,179 s
 //   16:44 UTC   6 unfinished at once — still climbing while this was written
 //
-// The host runs 2 of those; the rest are goroutines parked on archiveGate. They
+// The host ran 2 of those; the rest were goroutines parked on archiveGate. They
 // cost no disk, but the CP counts them as in-flight work and every consumer of
 // that count (offered load, cordons, stuck-command reapers) reads a host that
 // looks 3x busier than it is.
@@ -239,15 +239,55 @@ export const BACKUP_FAILURE_BACKOFF_MAX_MIN = 360;
 //
 // NOTE ams-1 is ALREADY behind at 23.5/h vs 28/h of demand. This cap does not
 // fix that and is not meant to; see the throughput note on the query below.
-export const BACKUP_INFLIGHT_PER_HOST = 2;
+//
+// WHY 4 SINCE 2026-09-24. Demand doubled and the gate did not. That evening
+// hosts ran 49-60 sandboxes (demand 49-60/h) and achieved 22.7-26.0/h, and 12
+// running sandboxes crossed the 6 h backup_stale line at once. archiveGate went
+// to 4 in the same change (buildio.go has the measurement); this stays equal to
+// it for the reason above.
+export const BACKUP_INFLIGHT_PER_HOST = 4;
+
+/**
+ * When staleness beats novelty.
+ *
+ * "Never backed up first" is a durability floor, not a preference: the node-2
+ * incident lost the newest sandboxes because they had waited a full interval
+ * for their first copy, which is why FIRST_BACKUP_AFTER_MIN exists. It is
+ * right. What it must not be is UNCONDITIONAL.
+ *
+ * MEASURED ON PROD 2026-09-23, host_SW2ZMSRPPY:
+ *
+ *     new sandboxes arriving   63/h
+ *     backup claims available  31/h
+ *     claims that were a NEW box's first backup   26 of 62 over 2 h (42%)
+ *
+ * Arrivals exceed the entire claim rate. Every one of them is due three
+ * minutes after creation and sorts ahead of every box that already has a copy,
+ * so the never-backed-up queue never drains and a box WITH a copy is served
+ * only in the gaps. Seven of them passed the six-hour backup_stale line that
+ * day, oldest copy 8.5 h, while the host looked like it rotated every 2 h.
+ *
+ * So novelty wins until a copy goes critically stale, and then age wins. This
+ * multiple is the alert's own threshold (BACKUP_STALE_INTERVAL_MULTIPLE in
+ * scripts/alert-cron.ts): the claim now guarantees exactly what the alert
+ * measures, instead of the two disagreeing while the queue grows.
+ */
+export const BACKUP_CRITICAL_INTERVAL_MULTIPLE = 6;
 
 /**
  * Claim the sandboxes due for a backup this cycle, flipping them to
  * backup_state='pending' so the next cycle can't claim them twice.
  *
  * Five rules beyond "is it due", two of which are ONE fact asked twice:
- *   • at most ONE NEW claim per host per cycle (DISTINCT ON (host_id)) — backups
- *     are tar+S3 and starting 25 at once saturates the NIC (2026-07-21 storm).
+ *   • per host per cycle, claim only as many as archiveGate has FREE SLOTS:
+ *     BACKUP_INFLIGHT_PER_HOST minus what is already in flight. This used to be
+ *     DISTINCT ON (host_id) — exactly one — which is not the same bound and was
+ *     the one that actually bound. Measured on prod 2026-09-23, the gap between
+ *     consecutive claims was 117-137 s on EVERY host regardless of its load (49
+ *     running sandboxes and 23 got claims at the same rate), i.e. one per
+ *     reconciler cycle, ~30/host/h. The NIC guard the old rule cited is
+ *     BACKUP_INFLIGHT_PER_HOST itself — archiveGate's real capacity — so
+ *     filling to it cannot start 25 at once; it starts at most that many.
  *   • this SANDBOX has no backup in flight. That exclusion used to read
  *     backup_state, which is cleared only by the host's completion callback, so
  *     one lost completion removed a running customer sandbox from backup FOR
@@ -304,12 +344,104 @@ export const BACKUP_INFLIGHT_PER_HOST = 2;
  * Exported so the integration test drives the real query rather than a copy of
  * it that can silently drift back to the broken predicate.
  */
+/**
+ * Hosts whose phantom_reaped history looks like an actual hard reset.
+ *
+ * Exported so the integration test drives THIS query rather than a copy of it
+ * that can silently drift back to the count-only predicate that cordoned a
+ * healthy host on 2026-09-23.
+ */
+export async function findHardResetHosts(): Promise<any[]> {
+    const RESET_BURST_MIN_VMS = 4;
+    // A RESET TAKES THE WHOLE HOST. The count alone cannot tell a hard reset
+    // from an agent restart or one slow presence report, and on prod it never
+    // has: both bursts in the 30-day window were the latter.
+    //
+    // 2026-09-23 18:32:15 — host_A3Z35W12 cordoned for "losing 9 running
+    // sandboxes in one minute" while it was running 39 and still is. Its
+    // heartbeat never gapped, agent_version never changed, no silent_host
+    // event, and all 9 phantom_reaped rows landed inside FOUR MILLISECONDS
+    // (.649 to .653) — one reconciler sweep marking rows, not a minute of VMs
+    // dying. Two were running again immediately and restore_retry pulled one
+    // back from backup within a second. The host was out of placement on a
+    // fleet of five, during a day that had already refused customers for
+    // capacity.
+    //
+    // phantom_reaped means "the host did not report ownership for >60 s". A
+    // healthy host with one partial presence report produces it, in bulk, and
+    // an absolute threshold of 4 turns that into "hardware fault suspected".
+    //
+    // So the burst must also be MOST of what the host was carrying. A sandbox
+    // that predates the burst and is still live on that host is proof the host
+    // did not reset — silicon does not take a quarter of the VMs and leave the
+    // rest serving.
+    const RESET_BURST_MIN_FRACTION = 0.8;
+  const rows = await db.execute(sql`
+      WITH bursts AS (
+        SELECT e.host_id, date_trunc('minute', e.ts) AS minute, count(*) AS lost
+          FROM host_events e
+         WHERE e.kind = 'phantom_reaped'
+           AND e.ts > NOW() - INTERVAL '30 days'
+           -- An operator who has examined the host clears the cordon through
+           -- POST /v1/admin/hosts/:id/uncordon, which stamps the burst's events
+           -- acknowledged. Without this filter the metadata clear was undone by
+           -- the very next cycle (prod 2026-09-16 16:5x: cleared twice, re-derived
+           -- twice), and there was no other way out but editing rows by hand.
+           AND COALESCE((e.context->>'acknowledged')::boolean, false) = false
+         GROUP BY 1, 2
+        HAVING count(*) >= ${RESET_BURST_MIN_VMS}
+      ), sized AS (
+        -- Survivors: sandboxes on that host that PREDATE the burst and are
+        -- still live on it. A hard reset leaves none.
+        SELECT b.host_id, b.minute, b.lost,
+               (SELECT count(*) FROM ${sandboxes} sv
+                 WHERE sv.host_id = b.host_id
+                   AND sv.created_at < b.minute
+                   AND sv.deleted_at IS NULL
+                   AND sv.state IN ('running', 'stopping', 'archiving'))::int AS survivors
+          FROM bursts b
+      ), resets_only AS (
+        SELECT host_id, minute, lost FROM sized
+         WHERE lost::numeric >= ${RESET_BURST_MIN_FRACTION}::numeric * (lost + survivors)::numeric
+      ), agg AS (
+        SELECT host_id, count(*)::int AS resets, max(minute) AS last_reset, max(lost)::int AS worst
+          FROM resets_only GROUP BY 1
+      )
+      SELECT h.id, agg.resets, agg.last_reset, agg.worst, h.state,
+             h.metadata->>'autoDrainedAt' AS auto_drained_at,
+             COALESCE(h.metadata->>'cordonReason', '') AS cordon_reason,
+             (SELECT count(*) FROM hosts p
+               WHERE p.id <> h.id AND p.state = 'ready'
+                 AND COALESCE(p.metadata->>'cordoned', '') <> 'true'
+                 AND p.family = h.family
+                 AND p.last_heartbeat > NOW() - INTERVAL '90 seconds')::int AS healthy_peers
+        FROM agg JOIN hosts h ON h.id = agg.host_id
+       WHERE h.state IN ('ready', 'draining')
+         AND ${regionScope(sql`h.region`)}
+    `);
+  return rows as any[];
+}
+
 export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
   const rows = await db.execute(sql`
     WITH live AS (${LIVE_BACKUP_CMDS}),
     inflight AS (SELECT host_id, count(*) AS n FROM live GROUP BY host_id),
     due AS (
-      SELECT DISTINCT ON (host_id) id, host_id
+      SELECT id, host_id FROM (
+      SELECT id, host_id,
+             -- Oldest copy first WITHIN each host, which is the order the old
+             -- DISTINCT ON already imposed; the rank is what lets more than the
+             -- first one through.
+             row_number() OVER (PARTITION BY s.host_id
+                                -- 1. anything past the critical line, oldest first;
+                                -- 2. then never-backed-up (the node-2 floor);
+                                -- 3. then oldest copy.
+                                ORDER BY (s.last_backup_at IS NULL
+                                          OR s.last_backup_at >= NOW() - make_interval(
+                                               mins => s.backup_interval_min * ${BACKUP_CRITICAL_INTERVAL_MULTIPLE})),
+                                         (s.last_backup_at IS NOT NULL),
+                                         COALESCE(s.last_backup_at, s.created_at) ASC) AS rn,
+             COALESCE((SELECT n FROM inflight i WHERE i.host_id = s.host_id), 0) AS busy
         FROM ${sandboxes} s
        WHERE state = 'running'
          AND backup_interval_min > 0
@@ -450,7 +582,16 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
               AND f.finished_at > NOW() - make_interval(
                     mins => LEAST(s.backup_interval_min, ${BACKUP_FAILURE_BACKOFF_MAX_MIN}))
          )
-       ORDER BY host_id, (last_backup_at IS NOT NULL), COALESCE(last_backup_at, created_at) ASC
+      ) ranked
+       -- FILL the host to archiveGate capacity, do not top it up by one.
+       -- busy is this cycle's snapshot of LIVE_BACKUP_CMDS for the host, so
+       -- BACKUP_INFLIGHT_PER_HOST - busy is exactly the free slot count and the
+       -- rank can never overshoot it. When busy >= the cap this is <= 0 and the
+       -- host is skipped, which is the same outcome the in-flight predicate
+       -- above already produces — kept in both places because that predicate is
+       -- one of the five documented rules and should not become load-bearing by
+       -- accident.
+       WHERE rn <= ${BACKUP_INFLIGHT_PER_HOST} - busy
     )
     -- The due CTE is a statement snapshot. A user DELETE can commit after that scan
     -- but before this UPDATE obtains the row lock; re-check the terminal fence
@@ -2315,37 +2456,7 @@ async function cycle(): Promise<void> {
     //
     // Never drains the last host: requires a healthy, uncordoned, same-family
     // peer to move onto, or the box would be evacuated to nowhere.
-    const RESET_BURST_MIN_VMS = 4;
-    const resetHosts = await db.execute(sql`
-      WITH bursts AS (
-        SELECT e.host_id, date_trunc('minute', e.ts) AS minute, count(*) AS lost
-          FROM host_events e
-         WHERE e.kind = 'phantom_reaped'
-           AND e.ts > NOW() - INTERVAL '30 days'
-           -- An operator who has examined the host clears the cordon through
-           -- POST /v1/admin/hosts/:id/uncordon, which stamps the burst's events
-           -- acknowledged. Without this filter the metadata clear was undone by
-           -- the very next cycle (prod 2026-09-16 16:5x: cleared twice, re-derived
-           -- twice), and there was no other way out but editing rows by hand.
-           AND COALESCE((e.context->>'acknowledged')::boolean, false) = false
-         GROUP BY 1, 2
-        HAVING count(*) >= ${RESET_BURST_MIN_VMS}
-      ), agg AS (
-        SELECT host_id, count(*)::int AS resets, max(minute) AS last_reset, max(lost)::int AS worst
-          FROM bursts GROUP BY 1
-      )
-      SELECT h.id, agg.resets, agg.last_reset, agg.worst, h.state,
-             h.metadata->>'autoDrainedAt' AS auto_drained_at,
-             COALESCE(h.metadata->>'cordonReason', '') AS cordon_reason,
-             (SELECT count(*) FROM hosts p
-               WHERE p.id <> h.id AND p.state = 'ready'
-                 AND COALESCE(p.metadata->>'cordoned', '') <> 'true'
-                 AND p.family = h.family
-                 AND p.last_heartbeat > NOW() - INTERVAL '90 seconds')::int AS healthy_peers
-        FROM agg JOIN hosts h ON h.id = agg.host_id
-       WHERE h.state IN ('ready', 'draining')
-         AND ${regionScope(sql`h.region`)}
-    `);
+    const resetHosts = await findHardResetHosts();
     for (const r of (resetHosts as any[])) {
       const resets = Number(r.resets);
       const peers = Number(r.healthy_peers);
@@ -3821,8 +3932,8 @@ export async function recreateHostManagedReaped(): Promise<void> {
 // that matters here is a SQL predicate (the per-host cap), and a source-only
 // check can't verify it. See reconciler.archivebackpressure.int.test.ts.
 export async function enforceAutoArchive(): Promise<void> {
-  // Bounded per host. The host executes at most 2 archives concurrently
-  // (archiveGate, the 2026-07-21 archive-storm fix), so an unbounded sweep just
+  // Bounded per host. The host executes at most archiveGate's width of archives
+  // concurrently (the 2026-07-21 archive-storm fix), so an unbounded sweep just
   // builds a queue the host can't drain: enqueue 250 and the tail waits ~2.5 h,
   // blows sandbox.archive's 1800 s visibility timeout, gets re-enqueued by the
   // stuck-command reaper, and burns max_attempts until it's marked failed. Every

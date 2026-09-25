@@ -12,6 +12,12 @@ on:
       hosts:
         description: Optional space-separated public IPs; blank uses the selected environment HOSTS variable
         required: false
+      since:
+        description: 'Optional start of the previous-boot window, e.g. "2026-09-24 15:25" (UTC)'
+        required: false
+      until:
+        description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC)'
+        required: false
 
 concurrency:
   group: host-diagnostics-${{ inputs.environment }}
@@ -59,19 +65,79 @@ jobs:
       - name: Inspect host capability state
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
+          SINCE_INPUT: ${{ inputs.since }}
+          UNTIL_INPUT: ${{ inputs.until }}
         run: |
+          # The window reaches a remote shell, so it must be a plain timestamp.
+          for w in "$SINCE_INPUT" "$UNTIL_INPUT"; do
+            [ -z "$w" ] || [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(\ [0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$ ]] || {
+              echo "::error::since/until must look like 2026-09-24 15:25"; exit 1; }
+          done
           for host in $HOSTS_INPUT; do
             echo "::group::host $host"
-            ssh -o ConnectTimeout=10 "$host" 'bash -s' <<'REMOTE'
+            ssh -o ConnectTimeout=10 "$host" "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' bash -s" <<'REMOTE'
           set -uo pipefail
+          window=()
+          [ -n "${PT_SINCE:-}" ] && window+=(--since "$PT_SINCE")
+          [ -n "${PT_UNTIL:-}" ] && window+=(--until "$PT_UNTIL")
 
           echo "host_agent_active=$(systemctl is-active platinum-host-agent 2>/dev/null || true)"
           echo "host_agent_main_pid=$(systemctl show platinum-host-agent -p MainPID --value 2>/dev/null || true)"
           echo "host_agent_unit_state:"
           systemctl show platinum-host-agent \
             -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts 2>/dev/null || true
-          echo "cloud_hypervisor_processes=$(ps -eo comm= | grep -cx 'cloud-hypervisor' || true)"
+          # ps and pgrep read /proc/<pid>/cmdline, which blocks for good behind a
+          # task stuck in uninterruptible I/O (51.158.248.122, 2026-09-24: this
+          # line hung until the job died). stat, comm, wchan and stack never
+          # block, and every probe below is bounded, so one wedged task cannot
+          # take the diagnosis down with it.
+          echo "cloud_hypervisor_processes=$(timeout 20 sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' | grep -cx 'cloud-hypervisor' || true)"
           echo "bridge_ports=$(find /sys/class/net/ptbr0/brif -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
+
+          echo "uninterruptible_tasks:"
+          sudo timeout 30 sh -c 'for t in /proc/[0-9]*/task/[0-9]*; do
+            [ "$(sed "s/.*) //" "$t/stat" 2>/dev/null | cut -d" " -f1)" = D ] || continue
+            p=${t%/task/*}
+            echo "--- pid=${p#/proc/} tid=${t##*/} comm=$(cat "$t/comm") wchan=$(cat "$t/wchan")"
+            head -n 12 "$t/stack"
+          done' 2>/dev/null | head -n 240 || true
+
+          echo "kernel_hung_task_and_io_errors:"
+          sudo timeout 15 dmesg -T 2>/dev/null \
+            | grep -Ei 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|Buffer I/O|reset controller|fuse' \
+            | tail -n 60 || true
+
+          echo "fuse:"
+          grep -E ' fuse(\.[a-z0-9_-]+)? ' /proc/mounts || true
+          sudo timeout 10 sh -c 'for c in /sys/fs/fuse/connections/*; do [ -e "$c/waiting" ] && echo "connection ${c##*/} waiting=$(cat "$c/waiting")"; done' || true
+
+          # A host that had to be rebooted keeps its cause in the boot before
+          # this one: the kernel's hung-task reports with their call traces,
+          # and what the agent logged before it went silent.
+          echo "boots:"
+          sudo timeout 20 journalctl --list-boots --no-pager 2>/dev/null | tail -n 3 || true
+          # Audit records are dropped first: on 51.158.248.122 they were every
+          # line of the kernel log, and the filter matched a unit named
+          # *juicefs-health* on "fuse", so the tail was nine days of noise.
+          echo "hung_task_timeout_secs=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null)"
+          echo "previous_boot_kernel:"
+          sudo timeout 30 journalctl -k -b -1 "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+            | grep -vE 'kernel: (audit|kauditd)' \
+            | grep -Ei -A12 'blocked for more than|hung_task|I/O error|nvme|blk_update_request|EXT4-fs (error|warning)|XFS|Buffer I/O|reset controller|fuse:|out of memory|oom-kill|soft lockup|rcu.*stall' \
+            | tail -n 200 || true
+          echo "previous_boot_host_agent_errors:"
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 -o short-iso --no-pager 2>/dev/null \
+            | grep -Ei 'panic|fatal|error|timeout|timed out|stuck|blocked|deadline|refused|lost' \
+            | tail -n 60 || true
+          echo "previous_boot_host_agent_last_lines:"
+          sudo timeout 30 journalctl -u platinum-host-agent -b -1 "${window[@]}" -o short-iso --no-pager 2>/dev/null | tail -n 60 || true
+          echo "juicefs_mount_log_tail:"
+          sudo timeout 10 sh -c 'tail -n 40 /var/lib/platinum/juicefs/log/*/mount.log' 2>/dev/null || true
+
+          echo "io_pressure:"
+          cat /proc/pressure/io 2>/dev/null || true
+          echo "disk_usage:"
+          timeout 15 df -hP -x tmpfs -x devtmpfs -x overlay 2>/dev/null || echo "df did not answer within 15s: a mount is hung"
 
           antispoof_rules=$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null | grep -c 'drop' || true)
           echo "antispoof_drop_rules=$antispoof_rules"

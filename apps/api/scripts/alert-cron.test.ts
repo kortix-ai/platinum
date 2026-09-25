@@ -20,7 +20,7 @@ const cfg: Config = {
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
 };
-const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -42,8 +42,61 @@ describe('evaluate', () => {
   });
 
   test('queue backlog & disk are warnings', () => {
-    expect(evaluate({ ...zero, queueBacklog: 4 }, cfg)[0].severity).toBe('warning');
+    expect(evaluate({ ...zero, queueStalled: 1, queueBacklog: 4 }, cfg)[0].severity).toBe('warning');
     expect(evaluate({ ...zero, fullHosts: 1 }, cfg)[0].severity).toBe('warning');
+  });
+
+  // THE 2026-09-24 17:31 PAGE. Four hosts, every one heartbeating every 3-24 s,
+  // each holding exactly its 4-in-flight sandbox.archive cap, completing
+  // 5/13/10/15/16/17 archives per 5 min with ZERO failures — and the queue still
+  // deepened because the enqueue rate (30 per 5 min) outran a cap that exists on
+  // purpose. The old `queueBacklog > 0` paged on every bit of it.
+  //
+  // Measured against prod while writing this: the old predicate returned 19, the
+  // new one 0, and a control that pretends no host has claimed anything still
+  // returned 19 — so the wedge it was written for is still caught.
+  test('a THROTTLED queue does not page: depth alone is not a fault', () => {
+    // Deep, and every host is still claiming work.
+    expect(evaluate({ ...zero, queueBacklog: 19, queueStalled: 0 }, cfg)).toHaveLength(0);
+  });
+
+  test('a WEDGED queue still pages: up, but claiming nothing', () => {
+    const a = evaluate({ ...zero, queueBacklog: 19, queueStalled: 19 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('queue_backlog');
+    expect(a[0].count).toBe(19);          // the STALLED count is what pages
+    expect(a[0].message).toContain('19'); // and the total backlog rides along
+  });
+
+  test('the count that pages is the stalled one, never the raw depth', () => {
+    // One orphaned command inside a large healthy backlog: page on the 1, and
+    // do not let the 500 inflate the severity signal an operator reads first.
+    const a = evaluate({ ...zero, queueBacklog: 500, queueStalled: 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].count).toBe(1);
+  });
+
+  // THE DRIFT, measured on prod 2026-09-24. alert-cron carried its own
+  // ramAllocRatio "mirroring" overcommit.ram_alloc_ratio. The API had been moved
+  // to 0.95; the mirror still said 0.8. Every host allocated between 302 and 358
+  // GiB therefore read as FULL here and placeable to scheduler.ts, so fleetSlots
+  // reported 0 and paged "add a host NOW" during an hour that created 51
+  // sandboxes and refused 3. Patched, the same instant read 12.
+  //
+  // A value test cannot catch this — 0.8 is a perfectly good number, it is just
+  // not the one placement uses. What must hold is that the query reads the SAME
+  // ROW scheduler.ts places against, so this guards the source rather than the
+  // arithmetic. Comments are stripped first so the rationale above cannot
+  // satisfy the assertion it exists to enforce.
+  test('fleetSlots reads the scheduler\'s own RAM ratio, not a local mirror', () => {
+    const src = readFileSync(new URL('./alert-cron.ts', import.meta.url), 'utf8')
+      .replace(/^\s*\/\/.*$/gm, '');
+    const q = src.slice(src.indexOf("['fleetSlots'"), src.indexOf("['hostErrorSpike'"));
+    expect(q).toContain('overcommit.ram_alloc_ratio');
+    expect(q).toContain('app_config');
+    // And it must still degrade to the cfg value when the row is absent, rather
+    // than multiplying by NULL and reporting 0 slots on every host.
+    expect(q).toContain('COALESCE');
   });
 
   test('failed_commands only fires at/above the threshold', () => {
@@ -52,7 +105,7 @@ describe('evaluate', () => {
   });
 
   test('multiple breaches all surface', () => {
-    const a = evaluate({ stuckProvisioning: 1, silentHosts: 2, queueBacklog: 3, failedCommands: 9, fullHosts: 1, hostErrorSpike: 0, cordonedOrDiskCrit: 0 }, cfg);
+    const a = evaluate({ stuckProvisioning: 1, silentHosts: 2, queueBacklog: 3, queueStalled: 3, failedCommands: 9, fullHosts: 1, hostErrorSpike: 0, cordonedOrDiskCrit: 0 }, cfg);
     expect(a.map(x => x.key).sort()).toEqual(
       ['failed_commands', 'host_disk', 'host_silent', 'queue_backlog', 'stuck_provisioning']);
   });
@@ -228,7 +281,7 @@ describe('evaluate', () => {
 
 describe('formatPayload', () => {
   test('worst severity wins and text lists messages', () => {
-    const alerts = evaluate({ ...zero, silentHosts: 1, queueBacklog: 2 }, cfg);
+    const alerts = evaluate({ ...zero, silentHosts: 1, queueBacklog: 2, queueStalled: 2 }, cfg);
     const p = formatPayload(alerts, 'cp-1', '2026-07-11T00:00:00Z');
     expect(p.severity).toBe('critical'); // silent host outranks the warning
     expect(p.host).toBe('cp-1');
@@ -238,7 +291,7 @@ describe('formatPayload', () => {
   });
 
   test('warning-only stays warning', () => {
-    const p = formatPayload(evaluate({ ...zero, queueBacklog: 3 }, cfg), 'cp', 'now');
+    const p = formatPayload(evaluate({ ...zero, queueBacklog: 3, queueStalled: 3 }, cfg), 'cp', 'now');
     expect(p.severity).toBe('warning');
   });
 });
@@ -253,7 +306,7 @@ type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
 // The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
 // gather()' below, so this cannot rot without a test going red.
 const CHECK_KEYS = [
-  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
+  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'queueStalled', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
   'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
