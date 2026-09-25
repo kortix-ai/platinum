@@ -23,7 +23,7 @@ import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
 import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';
-import { VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
+import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
@@ -2215,7 +2215,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       api,
       onClose: () => setDetailFor(null),
       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
-      onFork: fork, onRename: rename, onDelete: del, act,
+      onFork: fork, onRename: rename, onDelete: del, act, volumesEnabled,
     }),
   );
 }
@@ -2357,7 +2357,7 @@ function ResizeRow({ api, s, running }) {
   );
 }
 
-function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
+function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act, volumesEnabled }) {
   // Right-pane view. On mobile the panel is ONE column and the details column
   // joins the same tab set as 'overview' — so `null` means "whatever this
   // viewport's default is", resolved below without a layout-flashing effect.
@@ -2450,6 +2450,8 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),
       (s.gpus > 0) ? chip(s.gpus + ' GPU') : null,
     )),
+    // Volumes: live mounts, with attach/unmount (orgs with Volumes; a cell mounts none)
+    volumesEnabled && !isCell ? h(SandboxVolumes, { api, sandbox: s, ui: { Modal, confirm, toast } }) : null,
     // Lifecycle
     section('Lifecycle', h('div', null,
       kv('Auto-stop', fmtStop(s.autoStopMinutes ?? s.auto_stop_minutes)),

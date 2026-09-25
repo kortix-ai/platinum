@@ -6,9 +6,10 @@
 // gateway, so it works with no sandbox running) and the commit timeline.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PaneTabs } from '@/components/pane-tabs';
+import { PlatinumSelect } from '@/components/platinum-select';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import {
-  collectDrop, commitAuthor, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
+  attachMountUrl, buildAttach, collectDrop, commitAuthor, detachMountUrl, mountErrorText, suggestMountPath, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
   looksBinary, normalizeVolPath, planBatches, previewKind, shortCommit, uploadPlan, volBase, volCrumbs,
   volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES,
   type HashedItem, type UploadPhase,
@@ -252,7 +253,7 @@ function VolumeDetail({ api, ui, volume, onClose, onChanged, onOpen }: any) {
           kv('Created', fmtDate(v.created_at), absTime(v.created_at)),
           kv('Last commit', v.last_commit_at ? fmtDate(v.last_commit_at) : 'never', absTime(v.last_commit_at)),
         ),
-    h(MountsSection, { api, ui, vol: vid, nonce, onChanged: committed }),
+    h(MountsSection, { api, ui, vol: vid, volName: v?.name, nonce, onChanged: committed }),
   );
 
   const tabs = [
@@ -276,64 +277,267 @@ function VolumeDetail({ api, ui, volume, onClose, onChanged, onOpen }: any) {
 
 // ── live mounts ──────────────────────────────────────────────────────────────
 
-function MountsSection({ api, ui, vol, nonce, onChanged }: any) {
+const stateTone = (s: string) => s === 'mounted' ? 'b-run' : s === 'lost' || s === 'failed' ? 'b-err' : 'b-stop';
+const modeBadge = (m: any) => h('span', { className: 'badge ' + (m.read_only ? 'b-arch' : 'b-mut'), title: m.read_only ? 'read-only' : 'read/write' }, m.read_only ? 'RO' : 'RW');
+
+/**
+ * Asks, then detaches one mount. A read/write mount commits its pending writes
+ * first. Errors land in a toast; resolves true when the mount is gone.
+ */
+async function detachMount(api: any, ui: any, m: any, onBusy?: (id: string | null) => void): Promise<boolean> {
   const { confirm, toast } = ui;
+  const ok = await confirm({
+    title: `Unmount ${m.mount_path}?`,
+    subtitle: m.volume_name ? `${m.volume_name} · ${m.sandbox_id}` : m.sandbox_id,
+    body: m.read_only
+      ? 'The sandbox loses the folder. Nothing is written to the volume.'
+      : 'Pending writes are committed first, then the sandbox loses the folder. Processes holding files open there block the unmount.',
+    confirmLabel: 'Unmount', danger: true,
+  });
+  if (!ok) return false;
+  onBusy?.(m.id);
+  try {
+    const r = await api.del(detachMountUrl(m.sandbox_id, m.id, !!m.read_only), { quiet: true });
+    toast.success(r?.commit ? commitResultLine(`Unmounted ${m.mount_path}`, r.commit) : `Unmounted ${m.mount_path}`);
+    return true;
+  } catch (e: any) {
+    toast.error(mountErrorText(e));
+    return false;
+  } finally { onBusy?.(null); }
+}
+
+/** One mount as a list row: path, mode, state, and the Unmount action. `label` is the sandbox or the volume. */
+function MountRowItem({ m, label, busy, onUnmount }: { m: any; label: string; busy: boolean; onUnmount: () => void }) {
+  return h('li', { className: 'py-2.5' },
+    h('div', { className: 'flex items-center gap-2 min-w-0' },
+      h('span', { className: 'font-mono text-[12px] text-zinc-200 truncate', title: m.mount_path }, m.mount_path),
+      modeBadge(m),
+      m.state !== 'mounted' && h('span', { className: 'badge ' + stateTone(m.state) }, m.state),
+      h('button', { className: 'btn-ghost danger text-[11px] ml-auto shrink-0', onClick: onUnmount, disabled: busy || m.state === 'detaching' || m.state === 'unmounting' },
+        busy ? 'Unmounting…' : 'Unmount')),
+    h('div', { className: 'flex items-center gap-2 mt-0.5 text-[11px] text-zinc-500 min-w-0' },
+      h('span', { className: 'font-mono truncate', title: label }, label),
+      m.subdir && m.subdir !== '/' && h('span', { className: 'truncate', title: 'the part of the volume this mount sees' }, 'sees ', h('span', { className: 'font-mono text-zinc-400' }, m.subdir)),
+      m.unflushed
+        ? h('span', { className: 'text-amber-300 shrink-0', title: 'writes the sandbox committed that have not reached storage yet' }, 'unflushed')
+        : m.dirty_bytes > 0
+          ? h('span', { className: 'text-zinc-400 shrink-0 tabular-nums', title: 'written in the sandbox, not committed yet' }, `${fmtVolBytes(m.dirty_bytes)} uncommitted`)
+          : null),
+  );
+}
+
+/** Re-runs `fn` every 5 s while the page is visible: mount state moves on its own (pending → mounted, dirty → clean). */
+function usePoll(fn: () => void) {
+  useEffect(() => {
+    const t = setInterval(() => { if (document.visibilityState === 'visible') fn(); }, 5000);
+    return () => clearInterval(t);
+  }, [fn]);
+}
+
+function MountsSection({ api, ui, vol, volName, nonce, onChanged }: any) {
   const [mounts, setMounts] = useState<any[] | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [attaching, setAttaching] = useState(false);
   const load = useCallback(async () => {
     try { setMounts((await api.get(volPath(vol, '/mounts'), { quiet: true }))?.mounts || []); }
     catch { setMounts(m => m ?? []); }
   }, [api, vol]);
   useEffect(() => { load(); }, [load, nonce]);
-  // Mount state moves on its own (pending → mounted, dirty → clean) while the
-  // drawer is open; follow it while the page is visible.
-  useEffect(() => {
-    const t = setInterval(() => { if (document.visibilityState === 'visible') load(); }, 5000);
-    return () => clearInterval(t);
-  }, [load]);
+  usePoll(load);
 
+  // A detach that answered is gone: drop its row now rather than on the next read.
   const unmount = async (m: any) => {
-    let result: any = null;
-    const ok = await confirm({
-      title: `Unmount ${m.mount_path}?`,
-      subtitle: m.sandbox_id,
-      body: m.read_only
-        ? 'The sandbox loses the folder. Nothing is written to the volume.'
-        : 'Pending writes are committed first, then the sandbox loses the folder. Processes holding files open there block the unmount.',
-      confirmLabel: 'Unmount', danger: true,
-      action: async () => {
-        result = await api.del(`/v1/sandboxes/${encodeURIComponent(m.sandbox_id)}/volumes/${encodeURIComponent(m.id)}?commit=${m.read_only ? 'false' : 'true'}`, { quiet: true }).catch(rethrow);
-      },
-    });
-    if (!ok) return;
-    toast.success(result?.commit ? commitResultLine(`Unmounted ${m.mount_path}`, result.commit) : `Unmounted ${m.mount_path}`);
-    load(); onChanged?.();
+    if (await detachMount(api, ui, m, setBusy)) { setMounts(ms => ms && ms.filter(x => x.id !== m.id)); onChanged?.(); }
+    load();
   };
 
-  const stateTone = (s: string) => s === 'mounted' ? 'b-run' : s === 'lost' || s === 'failed' ? 'b-err' : 'b-stop';
   return h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
-    h('div', { className: 'flex items-center justify-between mb-1.5' },
+    h('div', { className: 'flex items-center gap-2 mb-1.5' },
       h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'Live mounts'),
-      mounts && mounts.length > 0 && h('span', { className: 'text-[11px] text-zinc-600 tabular-nums' }, mounts.length)),
+      mounts && mounts.length > 0 && h('span', { className: 'text-[11px] text-zinc-600 tabular-nums' }, mounts.length),
+      h('button', { className: 'btn-ghost text-[11px] ml-auto', onClick: () => setAttaching(true) }, 'Mount to sandbox')),
     mounts === null
       ? h('div', { className: 'space-y-2 py-1' }, h('span', { className: 'skeleton skel-line', style: { width: '220px' } }))
       : mounts.length === 0
         ? h('div', { className: 'text-[12px] text-zinc-600 py-1.5' }, 'No sandbox has this volume mounted.')
         : h('ul', { className: 'divide-y divide-zinc-900' },
-            mounts.map((m: any) => h('li', { key: m.id, className: 'py-2.5' },
-              h('div', { className: 'flex items-center gap-2 min-w-0' },
-                h('span', { className: 'font-mono text-[12px] text-zinc-200 truncate', title: m.mount_path }, m.mount_path),
-                h('span', { className: 'badge ' + (m.read_only ? 'b-arch' : 'b-mut'), title: m.read_only ? 'read-only' : 'read/write' }, m.read_only ? 'RO' : 'RW'),
-                m.state !== 'mounted' && h('span', { className: 'badge ' + stateTone(m.state) }, m.state),
-                h('button', { className: 'btn-ghost danger text-[11px] ml-auto shrink-0', onClick: () => unmount(m), disabled: m.state === 'detaching' }, 'Unmount')),
-              h('div', { className: 'flex items-center gap-2 mt-0.5 text-[11px] text-zinc-500 min-w-0' },
-                h('span', { className: 'font-mono truncate', title: m.sandbox_id }, m.sandbox_id),
-                m.subdir && m.subdir !== '/' && h('span', { className: 'truncate', title: 'the part of the volume this mount sees' }, 'sees ', h('span', { className: 'font-mono text-zinc-400' }, m.subdir)),
-                m.unflushed
-                  ? h('span', { className: 'text-amber-300 shrink-0', title: 'writes the sandbox committed that have not reached storage yet' }, 'unflushed')
-                  : m.dirty_bytes > 0
-                    ? h('span', { className: 'text-zinc-400 shrink-0 tabular-nums', title: 'written in the sandbox, not committed yet' }, `${fmtVolBytes(m.dirty_bytes)} uncommitted`)
-                    : null),
-            ))),
+            mounts.map((m: any) => h(MountRowItem, { key: m.id, m, label: m.sandbox_id, busy: busy === m.id, onUnmount: () => unmount(m) }))),
+    attaching && h(AttachModal, {
+      api, ui, volume: { id: vol, name: volName || vol },
+      onClose: () => setAttaching(false),
+      onDone: () => { setAttaching(false); load(); onChanged?.(); },
+    }),
+  );
+}
+
+/**
+ * The Volumes section of a sandbox's detail panel: what it has mounted, with
+ * Unmount, and Attach volume while it runs. Reads `volume_mounts` from
+ * GET /v1/sandboxes/:id.
+ */
+export function SandboxVolumes({ api, ui, sandbox }: { api: any; ui: any; sandbox: any }) {
+  const [mounts, setMounts] = useState<any[] | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [attaching, setAttaching] = useState(false);
+  const running = sandbox.state === 'running';
+  const load = useCallback(async () => {
+    try { setMounts((await api.get(`/v1/sandboxes/${encodeURIComponent(sandbox.id)}`, { quiet: true }))?.volume_mounts || []); }
+    catch { setMounts(m => m ?? []); }
+  }, [api, sandbox.id]);
+  useEffect(() => { load(); }, [load, sandbox.state]);
+  usePoll(load);
+
+  const unmount = async (m: any) => {
+    if (await detachMount(api, ui, m, setBusy)) setMounts(ms => ms && ms.filter(x => x.id !== m.id));
+    load();
+  };
+
+  return h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
+    h('div', { className: 'flex items-center gap-2 mb-1.5' },
+      h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'Volumes'),
+      mounts && mounts.length > 0 && h('span', { className: 'text-[11px] text-zinc-600 tabular-nums' }, mounts.length),
+      h('button', {
+        className: 'btn-ghost text-[11px] ml-auto', onClick: () => setAttaching(true), disabled: !running,
+        title: running ? undefined : 'Start the sandbox to attach a volume',
+      }, 'Attach volume')),
+    mounts === null
+      ? h('div', { className: 'space-y-2 py-1' }, h('span', { className: 'skeleton skel-line', style: { width: '200px' } }))
+      : mounts.length === 0
+        ? h('div', { className: 'text-[12px] text-zinc-600 py-1.5' }, 'No volumes mounted.')
+        : h('ul', { className: 'divide-y divide-zinc-900' },
+            mounts.map((m: any) => h(MountRowItem, { key: m.id, m, label: m.volume_name || m.volume_id, busy: busy === m.id, onUnmount: () => unmount(m) }))),
+    attaching && h(AttachModal, {
+      api, ui, sandbox, taken: (mounts || []).map((m: any) => m.mount_path),
+      onClose: () => setAttaching(false),
+      onDone: () => { setAttaching(false); load(); },
+    }),
+  );
+}
+
+const fieldCls = 'input w-full';
+const labelCls = 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5';
+
+/**
+ * Mount a volume into a running sandbox. Opened from a volume (pick the
+ * sandbox) or from a sandbox (pick the volume). API errors go to a toast and
+ * the form stays open to fix and retry.
+ */
+function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: {
+  api: any; ui: any; volume?: { id: string; name: string }; sandbox?: any; taken?: string[]; onClose: () => void; onDone: () => void;
+}) {
+  const { Modal, toast } = ui;
+  // The side that is not fixed: running sandboxes for a volume, volumes for a sandbox.
+  const [options, setOptions] = useState<{ id: string; label: string; name: string }[] | null>(null);
+  const [pick, setPick] = useState('');
+  const [mountPath, setMountPath] = useState(() => taken.some(t => normalizeVolPath(t) === '/data') ? '' : '/data');
+  const [readOnly, setReadOnly] = useState(false);
+  const [subdir, setSubdir] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [touched, setTouched] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        if (volume) {
+          const r = await api.get('/v1/sandboxes' + volQuery({ state: 'running', limit: 200, paginated: 'true' }), { quiet: true });
+          const rows = (Array.isArray(r) ? r : r?.rows || []).filter((s: any) => (s.runtime || 'microvm') !== 'cell');
+          if (alive) setOptions(rows.map((s: any) => ({ id: s.id, name: s.name || s.id, label: s.name ? `${s.name} · ${s.id}` : s.id })));
+        } else {
+          const all: any[] = [];
+          let cursor: string | null = null;
+          for (let i = 0; i < 40; i++) {
+            const r: any = await api.get('/v1/volumes' + volQuery({ limit: 100, before: cursor }), { quiet: true });
+            all.push(...(r?.volumes || []));
+            cursor = r?.next_cursor || null;
+            if (!cursor) break;
+          }
+          if (alive) setOptions(all.map(v => ({ id: v.id, name: v.name, label: v.name })));
+        }
+      } catch (e: any) { if (alive) { setOptions([]); toast.error(mountErrorText(e)); } }
+    })();
+    return () => { alive = false; };
+  }, [api, volume, toast]);
+  // First option by default; the path follows the volume when /data is taken.
+  useEffect(() => {
+    if (!options?.length || pick) return;
+    setPick(options[0].id);
+    if (!volume && !mountPath) setMountPath(suggestMountPath(options[0].name, taken));
+  }, [options, pick, volume, mountPath, taken]);
+
+  const volId = volume ? volume.id : pick;
+  const sbxId = sandbox ? sandbox.id : pick;
+  const plan = buildAttach({ volume: volId, mountPath, readOnly, subdir }, taken);
+  const picked = options?.find(o => o.id === pick);
+
+  const submit = async () => {
+    setTouched(true);
+    if (!sbxId || !plan.body || busy) return;
+    setBusy(true);
+    try {
+      const row = await api.post(attachMountUrl(sbxId), plan.body, { quiet: true });
+      const what = volume ? volume.name : picked?.name ?? volId;
+      const where = sandbox ? '' : ` in ${picked?.name ?? sbxId}`;
+      toast.success(row?.state === 'mounted'
+        ? `Mounted ${what} at ${plan.body.mount_path}${where}`
+        : `Mounting ${what} at ${plan.body.mount_path}${where}. It shows as mounted when the sandbox is ready.`);
+      onDone();
+    } catch (e: any) {
+      toast.error(mountErrorText(e));
+    } finally { setBusy(false); }
+  };
+
+  const noOptions = options !== null && options.length === 0;
+  const footer = h(React.Fragment, null,
+    h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
+    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !sbxId || !plan.body }, busy ? 'Mounting…' : 'Mount'));
+
+  return h(Modal, {
+    title: volume ? `Mount ${volume.name}` : 'Attach volume',
+    subtitle: sandbox ? (sandbox.name ? `${sandbox.name} · ${sandbox.id}` : sandbox.id) : 'into a running sandbox',
+    onClose: () => { if (!busy) onClose(); }, footer,
+  },
+    h('div', { className: 'flex flex-col gap-4' },
+      h('div', null,
+        h('label', { className: labelCls }, volume ? 'Sandbox' : 'Volume'),
+        options === null
+          ? h('div', { className: 'skeleton', style: { height: 36 } })
+          : noOptions
+            ? h('div', { className: 'text-[12px] text-zinc-500 py-2' }, volume ? 'No sandbox is running. Start one, then mount the volume.' : 'This organization has no volumes yet. Create one in Volumes.')
+            : h(PlatinumSelect, {
+                value: pick, onChange: (e: any) => setPick(e.target.value), className: fieldCls,
+                'aria-label': volume ? 'sandbox' : 'volume',
+              }, options.map(o => h('option', { key: o.id, value: o.id }, o.label)))),
+      h('div', null,
+        h('label', { className: labelCls, htmlFor: 'attach-path' }, 'Mount path'),
+        h('div', { className: 'flex items-center gap-1.5' },
+          h('input', {
+            id: 'attach-path', value: mountPath, onChange: (e: any) => setMountPath(e.target.value), onBlur: () => setTouched(true),
+            onKeyDown: (e: any) => { if (e.key === 'Enter') submit(); },
+            placeholder: '/data', spellCheck: false, autoComplete: 'off', autoFocus: true, className: fieldCls + ' font-mono',
+          }),
+          h('button', {
+            type: 'button', 'aria-pressed': readOnly, onClick: () => setReadOnly(r => !r),
+            title: readOnly ? 'Read-only: the sandbox cannot write here' : 'Read/write: the sandbox commits its writes back',
+            className: 'h-9 w-12 shrink-0 text-[11px] font-mono border transition-colors ' +
+              (readOnly ? 'border-sky-900/70 bg-sky-950/20 text-sky-200' : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'),
+          }, readOnly ? 'RO' : 'RW'))),
+      h('div', null,
+        h('label', { className: labelCls, htmlFor: 'attach-subdir' }, 'Subdir'),
+        h('input', {
+          id: 'attach-subdir', value: subdir, onChange: (e: any) => setSubdir(e.target.value),
+          onKeyDown: (e: any) => { if (e.key === 'Enter') submit(); },
+          placeholder: '/ (whole volume)', spellCheck: false, autoComplete: 'off', className: fieldCls + ' font-mono',
+          title: 'A folder inside the volume to mount instead of all of it',
+        })),
+      plan.error && options !== null && !noOptions && (touched || mountPath)
+        ? h('div', { className: 'text-[12px] text-amber-400' }, plan.error)
+        : h('div', { className: 'text-[12px] text-zinc-500 leading-relaxed' },
+            readOnly
+              ? 'The sandbox sees the volume as it is now. Run pt vol pull inside it for newer commits.'
+              : 'Writes reach the volume when the sandbox commits: every few seconds, on sync, and on unmount.',
+            subdir.trim() && subdir.trim() !== '/' ? ' A missing subdir is created.' : ''),
+    ),
   );
 }
 

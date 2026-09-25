@@ -102,6 +102,68 @@ export function buildMountMap(rows: MountRow[]): { map: Record<string, MountSpec
   return { map, error: null };
 }
 
+// ── live attach / detach ─────────────────────────────────────────────────────
+
+/** The guest directories no volume may cover. Mirrors the API's rule. */
+const BLOCKED_GUEST_PREFIXES = ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/root', '/run', '/sbin', '/sys', '/usr', '/var'];
+
+/**
+ * POST target for a live attach. The mount path travels in the body
+ * (`mount_path`), so the URL carries no encoded slashes for a proxy to mangle.
+ */
+export const attachMountUrl = (sandboxId: string) => `/v1/sandboxes/${encodeURIComponent(sandboxId)}/volumes/attach`;
+
+/** DELETE target for a detach. A read-only mount has nothing to commit. */
+export const detachMountUrl = (sandboxId: string, mountId: string, readOnly: boolean) =>
+  `/v1/sandboxes/${encodeURIComponent(sandboxId)}/volumes/${encodeURIComponent(mountId)}?commit=${readOnly ? 'false' : 'true'}`;
+
+/**
+ * The attach body for one live mount, or the first reason it would be refused.
+ * `taken` is the sandbox's current mount paths, when known.
+ */
+export function buildAttach(
+  f: { volume: string; mountPath: string; readOnly: boolean; subdir: string },
+  taken: string[] = [],
+): { body: { volume: string; mount_path: string; read_only: boolean; subdir: string } | null; error: string | null } {
+  if (!f.volume) return { body: null, error: 'Pick a volume.' };
+  const raw = String(f.mountPath ?? '').trim();
+  if (!raw.startsWith('/')) return { body: null, error: `Mount path "${raw || '(empty)'}" must be absolute, like /data.` };
+  const p = normalizeVolPath(raw);
+  if (p === '/') return { body: null, error: 'A volume cannot be mounted at /.' };
+  const blocked = BLOCKED_GUEST_PREFIXES.find(b => p === b || p.startsWith(b + '/'));
+  if (blocked) return { body: null, error: `${blocked} is a system folder. Pick another path, like /data.` };
+  const clash = taken.find(t => mountPathsOverlap(p, t));
+  if (clash) return { body: null, error: clash === normalizeVolPath(p) ? `${p} already has a volume mounted.` : `${p} overlaps the mount at ${clash}.` };
+  const sub = String(f.subdir ?? '').trim();
+  const subdir = sub ? normalizeVolPath(sub) : '';
+  return { body: { volume: f.volume, mount_path: p, read_only: !!f.readOnly, subdir: subdir === '/' ? '' : subdir }, error: null };
+}
+
+/** Human text for a failed attach or detach. Falls back to the server message. */
+export function mountErrorText(e: any): string {
+  const body = e?.body && typeof e.body === 'object' ? e.body : null;
+  const msg = String(body?.error || e?.message || e);
+  if (body?.requires_volume_host) return 'No host with room can mount this volume right now. Try again shortly.';
+  switch (body?.code) {
+    case 'quota_exceeded': return `This sandbox already has ${body.max ?? 'the most'} volume mounts. Unmount one first.`;
+    case 'volume_busy': return 'Files under the mount are still open in the sandbox. Close them and try again' + (holdersText(body) || '.');
+    case 'read_only_mount': return 'This mount is read-only, so there is nothing to commit.';
+    case 'template_lacks_volume_support': return "This sandbox's template cannot mount volumes. Rebuild the template, then create a new sandbox from it.";
+    case 'sandbox_not_running': return 'The sandbox is not running. Start it, then try again.';
+    case 'path_exists': return `${body.path ?? 'That path'} already has a volume mounted. Pick another mount path.`;
+    case 'volume_not_found': return 'That volume no longer exists.';
+    case 'sub_path_too_large': return 'That subdir is too large to mount on its own. Mount the whole volume, or a smaller folder.';
+    case 'insufficient_scope': return 'You do not have permission to mount volumes here.';
+    case 'commit_failed': return `Pending writes could not be committed yet (${msg}). Try again.`;
+    case 'unavailable': return `The volume is not ready yet (${msg}). Try again in a few seconds.`;
+    case 'conflict': return /host cannot mount/.test(msg)
+      ? "This sandbox's host cannot reach this volume's storage. Stop and start the sandbox to move it, then try again."
+      : msg;
+    case 'bad_request': return msg.replace(/^mount_path/, 'Mount path').replace(/^subdir/, 'Subdir');
+  }
+  return volErrorText(e);
+}
+
 /** A first free mount path for a volume name: /mnt/<name>, then /mnt/<name>-2… */
 export function suggestMountPath(name: string, taken: string[]): string {
   const base = '/mnt/' + (String(name || 'data').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'data');
@@ -147,6 +209,14 @@ export function commitResultLine(verb: string, r: any): string {
   return n > 0 ? `${verb}${id} · replaced ${n} newer path${n === 1 ? '' : 's'}` : `${verb}${id}`;
 }
 
+/** ` · held by bash (pid 12, cwd /data)…` for a volume_busy body, or ''. */
+function holdersText(body: any): string {
+  const hs = Array.isArray(body?.holders) ? body.holders : [];
+  return hs.length
+    ? ' · held by ' + hs.slice(0, 4).map((x: any) => `${x.comm ?? '?'} (pid ${x.pid}, ${x.kind}${x.path ? ' ' + x.path : ''})`).join(', ') + (hs.length > 4 ? ` +${hs.length - 4}` : '')
+    : '';
+}
+
 /**
  * One readable line for a failed volume call: the server message, its code in
  * brackets, and the holders or mounts a volume_busy carries.
@@ -155,9 +225,7 @@ export function volErrorText(e: any): string {
   const body = e?.body && typeof e.body === 'object' ? e.body : null;
   const msg = body?.error || e?.message || String(e);
   const code = body?.code ? ` [${body.code}]` : '';
-  const holders = Array.isArray(body?.holders) && body.holders.length
-    ? ' · held by ' + body.holders.slice(0, 4).map((x: any) => `${x.comm ?? '?'} (pid ${x.pid}, ${x.kind}${x.path ? ' ' + x.path : ''})`).join(', ') + (body.holders.length > 4 ? ` +${body.holders.length - 4}` : '')
-    : '';
+  const holders = holdersText(body);
   const mounts = Array.isArray(body?.mounts) && body.mounts.length
     ? ' · mounted by ' + body.mounts.slice(0, 4).map((m: any) => `${m.sandbox_id} at ${m.mount_path}`).join(', ') + (body.mounts.length > 4 ? ` +${body.mounts.length - 4}` : '')
     : '';
