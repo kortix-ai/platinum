@@ -1,6 +1,6 @@
 # platinum-sdk changelog
 
-## Unreleased
+## 0.5.0
 
 ### Added
 - **Volumes**, sync and async. `client.volumes.open/create/get/list/delete/rename/temp/limits`

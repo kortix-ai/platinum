@@ -1,6 +1,6 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.7.0
 
 ### Added
 - **Volumes.** `pt.volumes.open/create/get/list/delete/rename/temp/limits` return a
