@@ -1,0 +1,426 @@
+---
+icon: HardDrive
+title: Volumes
+description: Persistent, versioned disks you mount into sandboxes, or read and write without one.
+---
+
+A volume is a named, persistent disk that outlives any sandbox. Mount it into one or many sandboxes, read and write its files straight from the API, and roll it back to any earlier version.
+
+A volume is stored durably, apart from any one sandbox, so any sandbox in your organization can mount it. Manage them in the **Volumes** tab of the [dashboard](https://platinum.dev/dashboard#volumes) or with the calls below.
+
+## Create or open a volume
+
+`open` returns the volume with that name and creates it when it does not exist. `create` fails with `volume_exists` when the name is taken.
+
+```ts
+import { Platinum } from "@platinum-dev/sdk";
+
+const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
+const vol = await client.volumes.open("data");        // get or create
+const fresh = await client.volumes.create("models");  // must be new
+```
+```python
+import os
+from platinum import Platinum
+
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+vol = client.volumes.open("data")        # get or create
+fresh = client.volumes.create("models")  # must be new
+```
+```bash
+pt vol create models
+```
+```curl
+curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "models"}'
+```
+
+Names are 1 to 63 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit. They are unique per organization, ignoring case. Every call takes the name or the `vol_…` id, and a handle keeps working after a rename.
+
+### Use a temporary volume
+
+A temporary volume is deleted when your code is done with it. If your process dies first, it is deleted about 10 minutes after the SDK's last heartbeat.
+
+```ts
+await using scratch = await client.volumes.temp();
+```
+```python
+with client.volumes.temp() as scratch:
+    ...
+```
+
+Temporary volumes are hidden from `list` unless you pass `includeTemporary: true` (`include_temporary=True` in Python, `--all` in the CLI).
+
+## List, rename, and delete volumes
+
+```ts
+for await (const v of client.volumes.list()) console.log(v.name, v.logicalBytes);
+const v = await client.volumes.get("data");
+await client.volumes.rename("data", "data-v2");
+await client.volumes.delete("data-v2");
+```
+```python
+for v in client.volumes.list():
+    print(v.name, v.logical_bytes)
+v = client.volumes.get("data")
+client.volumes.rename("data", "data-v2")
+client.volumes.delete("data-v2")
+```
+```bash
+pt vol list
+pt vol info data
+pt vol rename data data-v2
+pt vol delete data-v2
+```
+```curl
+curl "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN"
+curl -X PATCH "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "data-v2"}'
+curl -X DELETE "$PT_API_URL/v1/volumes/data-v2" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+Delete fails with `volume_busy` while any sandbox has the volume mounted. Pass `missingOk: true` (`missing_ok=True`, `--missing-ok`) to succeed when the volume is already gone. Deleting a volume deletes its files and its history.
+
+## Mount volumes when you create a sandbox
+
+Pass `volumes`, keyed by the path to mount at. A value is a volume, its name, or a spec narrowed with `subdir()` and `readOnly()`. The mounts are ready before your code starts.
+
+```ts
+const users = await client.volumes.open("users");
+const sbx = await client.sandboxes.create(
+  {
+    template: "pt-base",
+    volumes: {
+      "/data": vol,                                    // read/write
+      "/home/app": users.subdir("/users/42"),          // one directory of a volume
+      "/models": (await client.volumes.get("models")).readOnly(),
+    },
+  },
+  { waitForRunning: true },
+);
+```
+```python
+users = client.volumes.open("users")
+sbx = client.sandboxes.create(
+    template="pt-base",
+    volumes={
+        "/data": vol,                                  # read/write
+        "/home/app": users.subdir("/users/42"),        # one directory of a volume
+        "/models": client.volumes.get("models").read_only(),
+    },
+    wait_for_running=True,
+)
+```
+```bash
+pt sandbox create -t pt-base -v data:/data -v users:/home/app:subdir=/users/42 -v models:/models:ro
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template": "pt-base", "volumes": {
+        "/data": {"volume": "data"},
+        "/home/app": {"volume": "users", "subdir": "/users/42"},
+        "/models": {"volume": "models", "read_only": true}}}'
+```
+
+- **`subdir`** mounts one directory of the volume as the mount's root. It is created if missing.
+- **`read_only`** mounts the volume read-only. Writes inside the sandbox fail, and a pull still brings in new commits.
+- A mount path is absolute, is not `/`, and does not sit under a system directory (`/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr`, `/var`). Mount paths on one sandbox must not overlap.
+- The same volume can be mounted by many sandboxes at once, and more than once in one sandbox.
+
+The created sandbox lists its mounts in `volume_mounts`.
+
+## Attach and detach on a running sandbox
+
+`attach` mounts a volume into a running sandbox. It waits up to 30 seconds and returns the mount; a slower mount comes back with `state: "pending"`.
+
+```ts
+const scratch = await client.volumes.open("scratch");
+const mount = await sbx.volumes.attach("/scratch", scratch);
+const mounts = await sbx.volumes.list();
+await sbx.volumes.detach("/scratch");                  // commits first
+```
+```python
+mount = sbx.volumes.attach("/scratch", client.volumes.open("scratch"))
+mounts = sbx.volumes.list()
+sbx.volumes.detach("/scratch")                         # commits first
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/_" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"volume": "scratch", "mount_path": "/scratch", "read_only": false}'
+curl "$PT_API_URL/v1/sandboxes/$SBX/volumes" -H "Authorization: Bearer $PT_TOKEN"
+curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+Detach commits the mount's changes, then unmounts it. Pass `commit: false` (`commit=False`, `?commit=false`) to drop uncommitted changes instead. Detach fails with `volume_busy` while a process in the sandbox holds files open on the mount. Each mount has a `vm_…` id; the REST routes accept it in place of the mount path.
+
+In the dashboard, open a sandbox and use **Attach volume**, or open a volume and use **Mount to sandbox**. Both take a mount path, a read-only switch, and a subdir.
+
+## Commit and pull
+
+Each mount is a private working copy. Your writes stay inside that sandbox until they are **committed**, and other sandboxes' commits reach you when you **pull**.
+
+Commits happen on their own:
+
+- about every 5 seconds while a mount has uncommitted changes,
+- when you run `sync` or a program calls `fsync` on the mount,
+- when the sandbox stops, pauses, or is deleted, and when you detach.
+
+> **Note:** A commit is durable once it returns. Writes that were not yet committed are lost if the machine running the sandbox fails; the volume keeps its last commit. Commit explicitly after anything you cannot afford to redo.
+
+### Commit now
+
+`commit()` returns once the changes are durable. Inside the sandbox, run `pt-vol commit` on the mount path.
+
+```ts
+const r = await sbx.volumes.get("/data").commit();
+console.log(r.commit_id, r.overwritten);
+```
+```python
+r = sbx.volumes.get("/data").commit()
+print(r["commit_id"], r["overwritten"])
+```
+```bash
+pt vol commit $SBX:/data
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/commit" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
+```
+
+From a shell or script inside the sandbox:
+
+```bash
+pt-vol commit /data     # returns once the commit is durable
+pt-vol status /data     # mount state and uncommitted bytes
+sync                    # starts a commit within moments, without waiting for it
+```
+
+`pt vol commit /data` works too when the full CLI is installed in the sandbox. `pt-vol` exits `0` on success, `2` when the mount is busy, `3` when the operation failed, and `4` when the path is not on a volume. Add `--json` for machine-readable output.
+
+### Pull the latest commits
+
+A pull commits your pending changes, then switches the mount to the volume's latest version. A mount never changes under a running program on its own.
+
+```ts
+const p = await sbx.volumes.get("/data").pull();
+console.log(p.mounted_commit_id);
+```
+```python
+p = sbx.volumes.get("/data").pull()
+print(p["mounted_commit_id"])
+```
+```bash
+pt vol pull $SBX:/data
+```
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
+```
+
+Inside the sandbox, run `pt-vol pull /data`. A sandbox that stops and starts again also comes back with the latest version.
+
+> **Warning:** A pull fails with `volume_busy` while any process has a file open on the mount or its working directory inside it. The error lists each one (`pid`, command, and path). Close those files, and `cd /` before you run `pt-vol pull /data` from a shell.
+
+### When two sandboxes change the same files
+
+Commits from different mounts merge file by file. The last commit to land wins each file it changed, as a whole file. Nothing is mixed inside a file.
+
+- Files you did not touch are kept, whoever changed them.
+- If you change a file another commit also changed, your version wins. The commit result lists that path in `overwritten` with the reason `newer_remote_replaced`.
+- If you change a file another commit deleted, your file comes back (`resurrected`).
+- If you delete a file another commit changed, their version stays. The result lists it in `skipped`.
+- Deleting a directory keeps any files another commit added inside it (`skipped` with `dir_kept_unseen_children`).
+
+Every replaced version stays in history, so an overwritten file can be read back or restored.
+
+## Work with files without a sandbox
+
+`vol.files` reads and writes a volume directly. Each write, copy, move, or remove is one commit, and running mounts see it after their next pull.
+
+```ts
+await vol.files.write("/config.json", JSON.stringify({ debug: true }));
+const text = await vol.files.readText("/config.json");
+const head = await vol.files.readBytes("/logs/app.log", { range: { offset: 0, length: 4096 } });
+const entries = await vol.files.list("/", { recursive: true });
+const st = await vol.files.stat("/config.json");
+
+await vol.files.copy("/config.json", "/backup/config.json");
+await vol.files.move("/backup", "/archive/backup");
+await vol.files.remove("/archive", { recursive: true });
+```
+```python
+vol.files.write("/config.json", '{"debug": true}')
+text = vol.files.read_text("/config.json")
+head = vol.files.read("/logs/app.log", offset=0, length=4096)
+entries = vol.files.list("/", recursive=True)
+st = vol.files.stat("/config.json")
+
+vol.files.copy("/config.json", "/backup/config.json")
+vol.files.move("/backup", "/archive/backup")
+vol.files.remove("/archive", recursive=True)
+```
+```bash
+pt vol cp ./config.json data:/config.json
+pt vol cat data:/config.json
+pt vol ls data:/ -r
+pt vol cp data:/config.json data:/backup/config.json
+pt vol mv data:/backup data:/archive/backup
+pt vol rm -r data:/archive
+```
+```curl
+curl -X PUT "$PT_API_URL/v1/volumes/data/files/content?path=/config.json" \
+  -H "Authorization: Bearer $PT_TOKEN" --data-binary @config.json
+curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/volumes/data/files?path=/&recursive=true" -H "Authorization: Bearer $PT_TOKEN"
+curl -X DELETE "$PT_API_URL/v1/volumes/data/files?path=/archive&recursive=true" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`write` replaces an existing file unless you pass `overwrite: false`. `copy` and `move` refuse an existing destination unless you pass `overwrite: true`. Reads never follow symlinks. Add `at` (a commit id or tag) to `list`, `stat`, or a read to see an earlier version.
+
+### Upload a directory
+
+`upload` sends many files and directories in one call. Data the volume already holds is not sent again, so re-uploading a tree after small changes is fast.
+
+```ts
+const r = await vol.files.upload((up) => {
+  up.dir("./dataset", "/dataset");
+  up.file("./model.bin", "/models/model.bin");
+}, { overwrite: true });
+console.log(r.files, r.uploaded_bytes);
+```
+```python
+with vol.files.upload(overwrite=True) as up:
+    up.dir("./dataset", "/dataset")
+    up.file("./model.bin", "/models/model.bin")
+print(up.result["files"], up.result["uploaded_bytes"])
+```
+```bash
+pt vol cp -r --overwrite ./dataset data:/dataset
+pt vol cp ./model.bin data:/models/model.bin
+pt vol cp -r data:/dataset ./dataset-copy
+```
+
+Without `overwrite`, an upload that would replace an existing file fails with `path_exists` and changes nothing. Empty directories are kept, and symlinks are skipped. `write` switches to an upload on its own for bodies over 64 MiB.
+
+`pt vol cp` copies in every direction: a `NAME:/path` operand is a volume, anything else is local, and `-` is stdin or stdout. It creates the destination volume when it does not exist, and `-r` copies directories.
+
+## Browse history, tag, restore, and fork
+
+Every commit is a version of the whole volume. List them newest first, pin one with a tag, make an old one current again, or start a new volume from it.
+
+```ts
+const { commits } = await vol.history({ limit: 20 });
+await vol.tag("before-migration");                    // tags head
+await vol.restore("before-migration");                // new commit, nothing is lost
+const copy = await vol.fork("data-experiment", { at: "before-migration" });
+```
+```python
+commits = vol.history(limit=20)["commits"]
+vol.tag("before-migration")                           # tags head
+vol.restore("before-migration")                       # new commit, nothing is lost
+copy = vol.fork("data-experiment", at="before-migration")
+```
+```bash
+pt vol log data
+pt vol tag data before-migration
+pt vol restore data before-migration
+pt vol fork data data-experiment --at before-migration
+```
+```curl
+curl "$PT_API_URL/v1/volumes/data/commits?limit=20" -H "Authorization: Bearer $PT_TOKEN"
+curl -X PUT "$PT_API_URL/v1/volumes/data/tags/before-migration" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{}'
+curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"to": "before-migration"}'
+curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "data-experiment", "at": "before-migration"}'
+```
+
+- **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts see it after their next pull.
+- **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size.
+- **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
+
+History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.
+
+## Use the dashboard
+
+The **Volumes** tab lists your volumes with their size, live mounts, and last commit. Open one to:
+
+- browse its files, download them, and upload files or whole folders,
+- create folders, rename, move, and delete files,
+- read the commit history, browse files as of any commit, and tag, restore, or fork from it,
+- see which sandboxes mount it, mount it to a sandbox, or unmount it.
+
+The sandbox create form has a **Volumes** section for mounting at create.
+
+## Pick the right workload
+
+Volumes fit data that should outlive a sandbox and be shared by several:
+
+- a persistent home or drive per user (one volume, a `subdir` per user),
+- agent memory and working state that survives across sessions,
+- model weights, datasets, and other large read-mostly files (mount them read-only),
+- build caches, checkpoints, and outputs you want to keep or roll back.
+
+They are not a live shared folder:
+
+- Two running sandboxes do not see each other's writes until one commits and the other pulls.
+- There are no locks across sandboxes. Coordinate writers yourself, or give each writer its own files or `subdir`.
+
+> **Warning:** Give a SQLite database (or any single-file database) exactly one writer at a time. Two sandboxes writing the same database file produce two whole-file versions, and the last commit wins.
+
+## Limits
+
+| Limit | `free` | `t1` | `t2` and up |
+|---|---|---|---|
+| Volumes per organization | 3 | 10 | 25 |
+| Size of one volume | 10 GiB | 50 GiB | 100 GiB |
+| Commits per minute, per mount | 30 | 120 | 600 |
+| Volume mounts per sandbox | 8 | 8 | 8 |
+
+| Other limits | Value |
+|---|---|
+| A `subdir` mount's directory | 10 GiB |
+| One `write` request over the REST API | 64 MiB (the SDKs switch to an upload above this) |
+| Tags per volume | 100 |
+| Stored data per volume, counting history and tags | 4 times its size |
+| Uploads in progress per organization | 4 |
+
+A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`.
+
+Volumes are enabled per organization. If `/v1/volumes` answers `404 not_found`, they are not enabled for yours yet. A scoped [API key](api-keys.md) needs `volumes:read` for the volume routes and read-only mounts, and `volumes:write` to change a volume or mount it read/write.
+
+## Errors
+
+Volume errors carry one of these `code` values. The SDKs raise a matching class (`VolumeBusyError`, `QuotaExceededError`, and so on).
+
+| Code | Status | Meaning | What to do |
+|---|---|---|---|
+| `volume_not_found` | 404 | No volume has that name or id in this organization. | Check the name, or use `open` to create it. |
+| `volume_exists` | 409 | The name is taken (names ignore case). | Pick another name, or use `open`. |
+| `volume_busy` | 409 | A pull or detach found processes using the mount (`holders`), a delete found live mounts (`mounts`), or a clone or fork found mounted volumes. | Close the files and `cd /` for a pull or detach. Detach every mount before deleting, cloning, or forking. |
+| `quota_exceeded` | 403 | A limit was hit. `limit` names it: `volumes`, `bytes`, `stored_bytes`, `tags`, or `mounts`. | Delete volumes, files, or tags, or raise your tier. |
+| `read_only_mount` | 409 | You asked a read-only mount to commit. | Mount it read/write, or write through `vol.files`. |
+| `path_exists` | 409 | The destination exists and `overwrite` is off, or a mount path is already used on that sandbox. | Pass `overwrite: true`, or pick another path. |
+| `path_not_found` | 404 | The file or directory does not exist at that version. | Check the path and `at`. |
+| `not_a_file` | 409 | You read a directory or a symlink as a file. | Read a regular file. |
+| `not_a_directory` | 409 | A parent in the path, or a `subdir`, is a file. | Fix the path. |
+| `directory_not_empty` | 409 | You removed a non-empty directory without `recursive`. | Pass `recursive: true`. |
+| `sub_path_too_large` | 422 | The `subdir` holds more than 10 GiB. | Mount the whole volume, or a smaller directory. |
+| `commit_failed` | 503 | The commit or pull did not finish. Your changes are kept, and a retry is always safe. | Retry. The SDKs already retry a few times. |
+| `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Rebuild the template. |
+| `sandbox_not_running` | 409 | Attach, commit, and pull need a running sandbox. | Start the sandbox. |
+| `insufficient_scope` | 403 | The API key lacks `volumes:read` or `volumes:write`. | Use a key with that scope. |
+| `payload_too_large` | 413 | A single REST `write` was over 64 MiB. | Use the SDK or `pt vol cp`, which upload large files. |
+| `rate_limited` | 429 | Four uploads are already in progress for your organization. | Wait for one to finish, then retry. |
+| `conflict` | 409 | The running sandbox is placed where it cannot mount this volume. | Stop and start the sandbox, then attach again. |
+
+## See also
+
+- **[Sandboxes](sandboxes.md)**: create options and lifecycle
+- **[Snapshots](snapshots.md)**: point-in-time copies of a sandbox's own disk
+- **[CLI](cli.md#manage-volumes)**: every `pt vol` command
+- **[API reference](/docs/api)**: full request and response shapes

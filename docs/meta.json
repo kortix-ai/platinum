@@ -11,6 +11,7 @@
     "templates",
     "declarative-builder",
     "snapshots",
+    "volumes",
     "---Work inside---",
     "exec",
     "processes",

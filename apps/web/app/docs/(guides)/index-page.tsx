@@ -39,6 +39,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
       { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.' },
       { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define an image as code and build it from the SDK.' },
       { href: '/docs/snapshots', title: 'Snapshots', desc: 'Snapshot, restore, clone, fork, and back up state.' },
+      { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent, versioned disks you mount into any sandbox.' },
     ],
   },
   {
@@ -63,7 +64,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     items: [
       { href: '/docs/sdk/typescript', title: 'TypeScript SDK', desc: 'Client reference for @platinum-dev/sdk.' },
       { href: '/docs/sdk/python', title: 'Python SDK', desc: 'Sync and async clients for platinum-sdk.' },
-      { href: '/docs/cli', title: 'CLI', desc: 'Sandboxes, templates, and snapshots from the pt command line.' },
+      { href: '/docs/cli', title: 'CLI', desc: 'Sandboxes, templates, volumes, and snapshots from the pt command line.' },
     ],
   },
 ];
