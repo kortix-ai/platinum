@@ -403,6 +403,10 @@ type fillRequest struct {
 	// pinUntil (unix seconds, 0: none) asks the node to keep the object from
 	// eviction until then.
 	pinUntil int64
+	// ownerOnly keeps the write on the chunk's owner even when the owner is
+	// not taking writes. A read-repair sets it: its bytes came from the
+	// runner-up, so the only useful destination is the owner.
+	ownerOnly bool
 }
 
 // Metrics is a lock-free snapshot suitable for host heartbeat metadata and
@@ -432,12 +436,15 @@ type Metrics struct {
 	Corruptions     uint64
 	SlowResponses   uint64
 	// RunnerUpHits counts reads the owner could not serve and its runner-up
-	// did: the copies a ring change would otherwise have sent to S3. A burst
-	// after a node joins or returns is expected; a steady rate means hosts
-	// disagree about the ring. ReadRepairs is how many were queued back to the
-	// owner.
+	// did: the copies a ring change or an owner outage would otherwise have
+	// sent to S3. A burst after a node joins or returns is expected; a steady
+	// rate with a healthy owner means hosts disagree about the ring.
+	// ReadRepairs is how many were queued back to the owner.
 	RunnerUpHits uint64
 	ReadRepairs  uint64
+	// FillsRedirected counts fills written to the runner-up because the owner
+	// was not taking writes.
+	FillsRedirected uint64
 }
 
 type counters struct {
@@ -450,6 +457,7 @@ type counters struct {
 	fillsSuppressed                  atomic.Uint64
 	corruptions, slowResponses       atomic.Uint64
 	runnerUpHits, readRepairs        atomic.Uint64
+	fillsRedirected                  atomic.Uint64
 }
 
 // Client implements cas.EncodedChunkCache without importing the cas package.
@@ -637,6 +645,7 @@ func (c *Client) Snapshot() Metrics {
 		FillsSuppressed: c.metrics.fillsSuppressed.Load(),
 		Corruptions:     c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
 		RunnerUpHits: c.metrics.runnerUpHits.Load(), ReadRepairs: c.metrics.readRepairs.Load(),
+		FillsRedirected: c.metrics.fillsRedirected.Load(),
 	}
 }
 
@@ -734,7 +743,7 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 			c.metrics.hits.Add(1)
 			c.metrics.bytesRead.Add(uint64(len(blob)))
 			if ownerIndex > 0 {
-				c.repairOwner(sha, blob)
+				c.repairOwner(order[0], sha, blob)
 			}
 			return blob, verifiedPlaintext, nil
 		case err == nil && status == http.StatusNotFound:
@@ -767,10 +776,14 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 // fallback read is paid once per chunk rather than on every read until the
 // stranded copy ages out. It rides the ordinary fill queue (Put targets the
 // owner), so it is bounded, coalesced and dropped under pressure like any
-// other fill, and never delays the read that found it.
-func (c *Client) repairOwner(sha string, blob []byte) {
+// other fill, and never delays the read that found it. An owner that is
+// standing down would only refuse it, so it is not offered one.
+func (c *Client) repairOwner(owner *endpointState, sha string, blob []byte) {
 	c.metrics.runnerUpHits.Add(1)
-	if c.Put(c.ctx, sha, blob) == nil {
+	if !owner.availableForFill(time.Now()) {
+		return
+	}
+	if c.enqueueFill(c.ctx, fillRequest{sha: sha, blob: blob, ownerOnly: true}) == nil {
 		c.metrics.readRepairs.Add(1)
 	}
 }
@@ -866,6 +879,11 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 }
 
 func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
+	return c.enqueueFill(ctx, fillRequest{sha: sha, blob: encoded})
+}
+
+func (c *Client) enqueueFill(ctx context.Context, fill fillRequest) error {
+	sha, encoded := fill.sha, fill.blob
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -891,7 +909,8 @@ func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
 	}
 	c.fillPending[sha] = struct{}{}
 	c.fillMu.Unlock()
-	req := fillRequest{sha: sha, blob: bytes.Clone(encoded)}
+	req := fill
+	req.blob = bytes.Clone(encoded)
 	select {
 	case <-ctx.Done():
 		c.releaseFill(req)
@@ -1069,8 +1088,19 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	// availableForFill also honours an open *read* circuit: a node that cannot
 	// serve reads has no business absorbing the recovery probe's bandwidth.
 	// That is deliberate, and now countable.
+	//
+	// When the owner is standing down, the write goes to the runner-up, the
+	// one other node a read asks. Otherwise an unreachable or refusing owner
+	// loses its whole share of the keyspace to S3 for as long as it stays
+	// down: its reads fail over, but nothing ever fills the node they fail
+	// over to. A pinned block stays on its owner, because PutPinned reports
+	// and Unpin addresses the owner.
 	if !ep.availableForFill(time.Now()) {
-		return errFillSuppressed
+		if fill.ownerOnly || fill.pinUntil > 0 || c.maxReadNodes < 2 || len(order) < 2 || !order[1].availableForFill(time.Now()) {
+			return errFillSuppressed
+		}
+		ep = order[1]
+		c.metrics.fillsRedirected.Add(1)
 	}
 	// Admission and HTTP share one budget. Callers already own these bytes:
 	// waiting adds no queue/copy and keeps both the endpoint concurrency cap

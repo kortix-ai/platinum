@@ -98,3 +98,36 @@ func TestNodeJoinKeepsWarmChunksReachableAndMovesThem(t *testing.T) {
 		t.Fatalf("old node asked again after repair")
 	}
 }
+
+// An owner that stops taking writes must not take its share of the keyspace
+// to S3 with it: fills go to the runner-up, which is where reads fail over.
+func TestOwnerRefusingWritesFillsAndServesFromRunnerUp(t *testing.T) {
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	up := &memNode{chunks: map[string][]byte{}}
+	upSrv := httptest.NewServer(up)
+	defer upSrv.Close()
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: down.URL}, {URL: upSrv.URL}}, BearerToken: "t"})
+
+	var sha string
+	for i := 0; ; i++ {
+		sum := sha256.Sum256([]byte{byte(i), byte(i >> 8)})
+		sha = hex.EncodeToString(sum[:])
+		if c.order(sha)[0].base.String() == down.URL {
+			break
+		}
+	}
+	// The first refusal stands the owner down; the next write goes around it.
+	_ = c.PutProducer(context.Background(), sha, []byte("fresh"))
+	if err := c.PutProducer(context.Background(), sha, []byte("fresh")); err != nil || !up.has(sha) {
+		t.Fatalf("fill was not redirected to the runner-up: err=%v", err)
+	}
+	if got, err := c.Get(context.Background(), sha); err != nil || string(got) != "fresh" {
+		t.Fatalf("read did not fail over: got=%q err=%v", got, err)
+	}
+	if m := c.Snapshot(); m.FillsRedirected != 1 || m.RunnerUpHits != 1 {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
