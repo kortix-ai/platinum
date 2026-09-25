@@ -2578,7 +2578,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // up front when a host has already reported its caps.
         if ((await templateVolumeSupport(tpl.id)) === false) {
           return err(c, 409, 'template_lacks_volume_support',
-            `template ${tpl.name ?? tpl.id} was built with an in-VM agent that cannot mount volumes; rebuild the template to use volumes`,
+            `template ${tpl.name ?? tpl.id} was built before volumes were available; build a new template from any image (for example \`pt template build my-template --image ubuntu:24.04 --wait\`) and create the sandbox from it; see the Templates docs`,
             { template_id: tpl.id });
         }
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000 });
