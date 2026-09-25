@@ -721,6 +721,82 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 // Yielding the GC to clones would have bought that and risked a disk leak.
 var materializeInflight = make(chan struct{}, defaultParallelism)
 
+// casMaterializeManifestTries is the per-manifest retry budget on the START
+// path. The GC sweep has had one since it was written —
+//
+//	casGCManifestFetchTries = 8
+//	"so a transient S3 blip doesn't needlessly skip a sweep"
+//
+// — but materialize, the path every sandbox start runs through, had none: a
+// single GetObject under one 30s deadline, and a read that outlasted it failed
+// the start outright.
+//
+// WHY minio-go's OWN RETRIES DO NOT COVER THIS. minio-go retries 5xx and
+// connection errors internally, but every one of those attempts spends the same
+// context. Once that 30s deadline fires there is nothing left to retry with, so
+// the failure that reaches the caller is `context deadline exceeded` — the one
+// shape minio-go cannot do anything about. The fix is an OUTER attempt with a
+// FRESH deadline, which is exactly the shape gc.go already uses.
+//
+// PROD, 2026-09-25 12:38, host_12592VNS37J85Q1PYZ4SWQCDK1:
+//
+//	sandbox.start: snap fetch before start: rootfs materialize:
+//	cas.materialize manifest read: Get ".../rootfs.manifest":
+//	context deadline exceeded
+//
+// One occurrence, one host, one sandbox — and that start was simply lost. A
+// blip that must not skip a sweep must not kill a start either.
+//
+// Budget is 4, not the sweep's 8: a sweep runs unattended at night, a start has
+// a caller waiting on it. Worst case here is 4 attempts plus 3s of backoff.
+const casMaterializeManifestTries = 4
+
+// materializeManifestAttemptTimeout bounds ONE attempt, not the sequence. A var
+// so the retry test can drive it down; nothing in production writes it.
+var materializeManifestAttemptTimeout = 30 * time.Second
+
+// fetchManifest gets the manifest object, retrying transport failures with the
+// same backoff shape the GC sweep uses. Each attempt owns its own deadline and
+// closes its own object, and the caller's ctx always wins over the budget.
+func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < casMaterializeManifestTries; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt > 0 {
+			// Backoff, but bail immediately if the start is already aborting.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			}
+		}
+		body, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("cas.materialize manifest after %d attempts: %w", casMaterializeManifestTries, lastErr)
+}
+
+// fetchManifestOnce performs a single get+read under its own fresh deadline.
+func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3Key string) ([]byte, error) {
+	mctx, mcancel := context.WithTimeout(ctx, materializeManifestAttemptTimeout)
+	defer mcancel()
+	mObj, err := m.mc.GetObject(mctx, bucket, manifestS3Key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("cas.materialize manifest GET: %w", err)
+	}
+	defer mObj.Close()
+	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+	}
+	return body, nil
+}
+
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
 func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string, stats *MaterializeStats) error {
 	tStart := time.Now()
@@ -739,17 +815,12 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		}
 	}()
 
-	// 1. Fetch + validate manifest.
-	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
-	defer mcancel()
-	mObj, err := m.mc.GetObject(mctx, bucket, manifestS3Key, minio.GetObjectOptions{})
+	// 1. Fetch + validate manifest. Transport failures retry with a fresh
+	//    deadline; a manifest that ARRIVES and is wrong does not — that stays
+	//    fail-closed below.
+	body, err := m.fetchManifest(ctx, bucket, manifestS3Key)
 	if err != nil {
-		return fmt.Errorf("cas.materialize manifest GET: %w", err)
-	}
-	defer mObj.Close()
-	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
-	if err != nil {
-		return fmt.Errorf("cas.materialize manifest read: %w", err)
+		return err
 	}
 	if int64(len(body)) > maxManifestBytes {
 		return fmt.Errorf("cas.materialize manifest exceeds %d bytes", maxManifestBytes)
