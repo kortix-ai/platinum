@@ -12,6 +12,10 @@ export const BASE = (__ENV.GV_CP || 'http://localhost:3092').replace(/\/+$/, '')
 const KEY = __ENV.GV_API_KEY || fail('GV_API_KEY is required');
 export const TEMPLATES = (__ENV.GV_TEMPLATES || 'gv-base').split(',').filter(Boolean);
 
+// The rig templates have a 2 vCPU minimum.
+const SBX_CPU = Number(__ENV.GV_SBX_CPU || 2);
+const SBX_RAM = Number(__ENV.GV_SBX_RAM_MB || 1024);
+
 const H = { Authorization: `Bearer ${KEY}`, 'Content-Type': 'application/json' };
 const enc = encodeURIComponent;
 
@@ -41,7 +45,15 @@ export function write(v, path, data, tags = { op: 'put' }) {
 }
 
 export function createSandbox(template, volumes) {
-  const r = req('POST', '/v1/sandboxes', { template, cpu: 1, ram_mb: 512, volumes }, { op: 'sbx_create' }, { timeout: '180s' });
+  let r;
+  // The org caps starts in flight (10 by default): past it the create is
+  // refused with rate_limited, and waiting a moment is the documented answer.
+  for (let i = 0; i < 60; i++) {
+    r = req('POST', '/v1/sandboxes', { template, cpu: SBX_CPU, ram_mb: SBX_RAM, volumes }, { op: 'sbx_create' }, { timeout: '180s' });
+    const b = r.status === 429 ? json(r) : null;
+    if (!(b && b.code === 'rate_limited')) break;
+    sleep(2);
+  }
   if (r.status !== 201 && r.status !== 200) fail(`create sandbox on ${template}: ${r.status} ${String(r.body).slice(0, 200)}`);
   return json(r).id;
 }
