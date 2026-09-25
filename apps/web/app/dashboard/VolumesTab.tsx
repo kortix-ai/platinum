@@ -85,6 +85,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
 
   const load = useCallback(async () => {
     setRefreshing(true);
+    // Limits ride alongside the list instead of after it: a round trip saved.
+    api.get('/v1/volumes/limits', { quiet: true }).then(setLimits).catch(() => {});
     try {
       // Every page: the list is small (the tier caps volumes per org) and the
       // table sorts and searches client-side like the Workers list.
@@ -99,23 +101,26 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       setVols(all); setErr('');
     } catch (e: any) { setErr(volErrorText(e)); setVols(v => v ?? []); }
     finally { setRefreshing(false); }
-    api.get('/v1/volumes/limits', { quiet: true }).then(setLimits).catch(() => {});
   }, [api]);
   useEffect(() => { load(); }, [load]);
 
   const atCap = !!limits && limits.max_volumes != null && (limits.used_volumes ?? vols?.length ?? 0) >= limits.max_volumes;
   const create = async () => {
+    let row: any = null;
     const name = await confirm({
       title: 'New volume',
       body: 'Sandboxes mount it as a folder. Their commits land here, and the files stay after every sandbox is gone.',
       input: { label: 'Name', placeholder: 'data', validate: (s: string) => (s.trim() ? volumeNameError(s) : 'Enter a name.'), maxLength: 63 },
       confirmLabel: 'Create volume',
-      action: (n: string) => api.post('/v1/volumes', { name: n }, { quiet: true }).catch(rethrow),
+      action: (n: string) => api.post('/v1/volumes', { name: n }, { quiet: true }).then((r: any) => { row = r; return r; }).catch(rethrow),
     });
     if (!name) return;
     toast.success(`Created ${name}`);
-    await load();
-    setOpen(name);
+    pickerForget('vols');
+    // Open it now from the created row; the list catches up behind the drawer.
+    if (row?.id) { setVols(vs => vs && !vs.some(x => x.id === row.id) ? [row, ...vs] : vs); setOpen(row.id); }
+    else setOpen(name);
+    load();
   };
   const del = async (v: any) => {
     const ok = await confirm({
@@ -126,6 +131,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     });
     if (!ok) return;
     toast.success(`Deleted ${v.name}`);
+    pickerForget('vols');
+    setVols(vs => vs && vs.filter(x => x.id !== v.id));
     load();
   };
 
@@ -198,16 +205,18 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     ),
     vols && vols.length > 0 && h(TablePager, { ...pg, noun: 'volume', nounPlural: 'volumes' }),
 
-    open ? h(VolumeDetail, { key: open, api, ui, volume: open, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
+    open ? h(VolumeDetail, { key: open, api, ui, volume: open, initial: vols?.find(x => x.id === open) ?? null, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
   );
 }
 
 // ── detail drawer ────────────────────────────────────────────────────────────
 
-function VolumeDetail({ api, ui, volume, onClose, onChanged, onOpen }: any) {
+function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: any) {
   const { Drawer, fmtDate } = ui;
   const mobile = useIsMobile();
-  const [v, setV] = useState<any | null>(null);
+  // The list row has the same shape as GET /v1/volumes/:id: the drawer paints
+  // from it at once and the fetch below only freshens it.
+  const [v, setV] = useState<any | null>(initial ?? null);
   const [err, setErr] = useState('');
   const [tabState, setTab] = useState<string | null>(null);
   // Files first everywhere: the browser is what a volume is opened for.
@@ -344,6 +353,7 @@ function MountsSection({ api, ui, vol, volName, nonce, onChanged }: any) {
   }, [api, vol]);
   useEffect(() => { load(); }, [load, nonce]);
   usePoll(load);
+  useEffect(() => { pickerOptions(api, 'sbx').catch(() => {}); }, [api]);
 
   // A detach that answered is gone: drop its row now rather than on the next read.
   const unmount = async (m: any) => {
@@ -365,7 +375,11 @@ function MountsSection({ api, ui, vol, volName, nonce, onChanged }: any) {
     attaching && h(AttachModal, {
       api, ui, volume: { id: vol, name: volName || vol },
       onClose: () => setAttaching(false),
-      onDone: () => { setAttaching(false); load(); onChanged?.(); },
+      onDone: (row?: any) => {
+        setAttaching(false);
+        if (row?.id) setMounts(ms => ms && !ms.some(x => x.id === row.id) ? [...ms, row] : ms);
+        load(); onChanged?.();
+      },
     }),
   );
 }
@@ -386,6 +400,7 @@ export function SandboxVolumes({ api, ui, sandbox }: { api: any; ui: any; sandbo
   }, [api, sandbox.id]);
   useEffect(() => { load(); }, [load, sandbox.state]);
   usePoll(load);
+  useEffect(() => { pickerOptions(api, 'vols').catch(() => {}); }, [api]);
 
   const unmount = async (m: any) => {
     if (await detachMount(api, ui, m, setBusy)) setMounts(ms => ms && ms.filter(x => x.id !== m.id));
@@ -409,7 +424,11 @@ export function SandboxVolumes({ api, ui, sandbox }: { api: any; ui: any; sandbo
     attaching && h(AttachModal, {
       api, ui, sandbox, taken: (mounts || []).map((m: any) => m.mount_path),
       onClose: () => setAttaching(false),
-      onDone: () => { setAttaching(false); load(); },
+      onDone: (row?: any) => {
+        setAttaching(false);
+        if (row?.id) setMounts(ms => ms && !ms.some(x => x.id === row.id) ? [...ms, row] : ms);
+        load();
+      },
     }),
   );
 }
@@ -417,13 +436,42 @@ export function SandboxVolumes({ api, ui, sandbox }: { api: any; ui: any; sandbo
 const fieldCls = 'input w-full';
 const labelCls = 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5';
 
+// The attach picker's choices, fetched once and shared for a few seconds: the
+// drawer starts the fetch as it opens, so the picker usually opens filled.
+const PICKER_TTL_MS = 15_000;
+const pickerCache = new Map<string, { at: number; p: Promise<{ id: string; label: string; name: string }[]> }>();
+function pickerForget(kind: 'sbx' | 'vols') { pickerCache.delete(kind); }
+function pickerOptions(api: any, kind: 'sbx' | 'vols') {
+  const hit = pickerCache.get(kind);
+  if (hit && Date.now() - hit.at < PICKER_TTL_MS) return hit.p;
+  const p = (async () => {
+    if (kind === 'sbx') {
+      const r = await api.get('/v1/sandboxes' + volQuery({ state: 'running', limit: 200, paginated: 'true' }), { quiet: true });
+      const rows = (Array.isArray(r) ? r : r?.rows || []).filter((s: any) => (s.runtime || 'microvm') !== 'cell');
+      return rows.map((s: any) => ({ id: s.id, name: s.name || s.id, label: s.name ? `${s.name} · ${s.id}` : s.id }));
+    }
+    const all: any[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 40; i++) {
+      const r: any = await api.get('/v1/volumes' + volQuery({ limit: 100, before: cursor }), { quiet: true });
+      all.push(...(r?.volumes || []));
+      cursor = r?.next_cursor || null;
+      if (!cursor) break;
+    }
+    return all.map(v => ({ id: v.id, name: v.name, label: v.name }));
+  })();
+  pickerCache.set(kind, { at: Date.now(), p });
+  p.catch(() => { if (pickerCache.get(kind)?.p === p) pickerCache.delete(kind); });
+  return p;
+}
+
 /**
  * Mount a volume into a running sandbox. Opened from a volume (pick the
  * sandbox) or from a sandbox (pick the volume). API errors go to a toast and
  * the form stays open to fix and retry.
  */
 function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: {
-  api: any; ui: any; volume?: { id: string; name: string }; sandbox?: any; taken?: string[]; onClose: () => void; onDone: () => void;
+  api: any; ui: any; volume?: { id: string; name: string }; sandbox?: any; taken?: string[]; onClose: () => void; onDone: (row?: any) => void;
 }) {
   const { Modal, toast } = ui;
   // The side that is not fixed: running sandboxes for a volume, volumes for a sandbox.
@@ -439,21 +487,8 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
     let alive = true;
     (async () => {
       try {
-        if (volume) {
-          const r = await api.get('/v1/sandboxes' + volQuery({ state: 'running', limit: 200, paginated: 'true' }), { quiet: true });
-          const rows = (Array.isArray(r) ? r : r?.rows || []).filter((s: any) => (s.runtime || 'microvm') !== 'cell');
-          if (alive) setOptions(rows.map((s: any) => ({ id: s.id, name: s.name || s.id, label: s.name ? `${s.name} · ${s.id}` : s.id })));
-        } else {
-          const all: any[] = [];
-          let cursor: string | null = null;
-          for (let i = 0; i < 40; i++) {
-            const r: any = await api.get('/v1/volumes' + volQuery({ limit: 100, before: cursor }), { quiet: true });
-            all.push(...(r?.volumes || []));
-            cursor = r?.next_cursor || null;
-            if (!cursor) break;
-          }
-          if (alive) setOptions(all.map(v => ({ id: v.id, name: v.name, label: v.name })));
-        }
+        const opts = await pickerOptions(api, volume ? 'sbx' : 'vols');
+        if (alive) setOptions(opts);
       } catch (e: any) { if (alive) { setOptions([]); toast.error(mountErrorText(e)); } }
     })();
     return () => { alive = false; };
@@ -481,7 +516,7 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
       toast.success(row?.state === 'mounted'
         ? `Mounted ${what} at ${plan.body.mount_path}${where}`
         : `Mounting ${what} at ${plan.body.mount_path}${where}. It shows as mounted when the sandbox is ready.`);
-      onDone();
+      onDone(row);
     } catch (e: any) {
       toast.error(mountErrorText(e));
     } finally { setBusy(false); }

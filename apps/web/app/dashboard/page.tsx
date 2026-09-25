@@ -1043,7 +1043,7 @@ function usePolling(fn, intervalMs, deps = []) {
 // /v1/auth/me works for any auth path: cookie session OR API key. It always
 // returns at least {orgId, role}; user + orgs[] + activeOrgId are populated
 // when a userId is present (cookie sessions).
-function useMe(api, authedAt) {
+function useMe(api, authedAt, boot) {
   const [me, setMe] = useState(null);
   // `nonce` lets callers force a re-fetch of /me WITHOUT bumping authedAt — the
   // latter cascades into refetching sandboxes/quota/etc. Refreshing just the
@@ -1052,10 +1052,16 @@ function useMe(api, authedAt) {
   const [nonce, setNonce] = useState(0);
   const refresh = useCallback(() => setNonce(n => n + 1), []);
   useEffect(() => {
+    // The session probe already fetched /me for this authedAt: wait for it and
+    // use its body rather than asking again. A forced refresh always fetches.
+    if (nonce === 0) {
+      if (!boot || boot.at !== authedAt) return;
+      if (boot.me) { setMe(boot.me); return; }
+    }
     let cancelled = false;
     api.get('/v1/auth/me').then(r => !cancelled && setMe(r)).catch(() => {});
     return () => { cancelled = true; };
-  }, [api, authedAt, nonce]);
+  }, [api, authedAt, nonce, boot]);
   return [me, refresh];
 }
 
@@ -8855,6 +8861,7 @@ function App() {
     return ['login', 'signup', 'forgot'].includes(h) ? 'sandboxes' : (h || 'sandboxes');
   });
   const [authedAt, setAuthedAt] = useState(0);
+  const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
   const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
   const [terminalFor, setTerminalFor] = useState(null);
   const [inviteHandled, setInviteHandled] = useState(false);
@@ -8897,8 +8904,9 @@ function App() {
     (async () => {
       try {
         const r = await fetch(API + '/v1/auth/me', { credentials: 'include' });
-        if (!cancelled) setSessionAuthed(r.ok);
-      } catch { if (!cancelled) setSessionAuthed(false); }
+        const body = r.ok ? await r.json().catch(() => null) : null;
+        if (!cancelled) { setBootMe({ at: authedAt, me: body }); setSessionAuthed(r.ok); }
+      } catch { if (!cancelled) { setBootMe({ at: authedAt, me: null }); setSessionAuthed(false); } }
     })();
     return () => { cancelled = true; };
   }, [authedAt]);
@@ -8939,7 +8947,7 @@ function App() {
   // for sessionAuthed null/false → React error #310 ("rendered more hooks
   // than during the previous render") fired the moment a user logged in.
   // Hoist them above the gates; useMe just no-ops the fetch when not authed.
-  const [me, refreshMe] = useMe(api, authedAt);
+  const [me, refreshMe] = useMe(api, authedAt, bootMe);
   const switchOrg = useCallback(async (orgId) => {
     try {
       await api.post('/v1/auth/orgs/switch', { orgId }, { quiet: true });
