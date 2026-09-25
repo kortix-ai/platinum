@@ -48,6 +48,7 @@ Common create fields:
 | `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
 | `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
+| `volumes` | — | Persistent volumes to mount, keyed by guest path. See [Volumes](volumes.md). |
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
 | `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |

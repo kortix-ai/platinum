@@ -81,6 +81,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_
 
 The parent keeps running untouched. The fork cold-boots from disk. It does not carry memory or processes.
 
+Snapshots, clones, and forks cover the sandbox's own disk, not its [volumes](volumes.md). A volume keeps its own history. `clone` and `fork` fail with `volume_busy` while the source has volumes mounted: detach them first, then attach them to the new sandbox.
+
 ## Back up and restore from backup
 
 `backup` copies a **running** sandbox's root filesystem off-host. It pauses the sandbox for the copy, then resumes it. The tar and upload run in the background.
@@ -123,4 +125,5 @@ Only `stop`/`start` and `archive` keep memory and running processes. The other o
 
 - **[Sandboxes](sandboxes.md)** — stop/start, archive, `auto_archive_days`, lifecycle states
 - **[Templates](templates.md)** — build routes, stateful capture, warm spawns
+- **[Volumes](volumes.md)** — persistent, versioned disks shared across sandboxes
 - **[API reference](/docs/api)** — full request/response shapes

@@ -54,7 +54,7 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 | Sandbox metrics | Supported | CPU, memory and disk telemetry for one sandbox |
 | Set labels after create (`PUT /labels`) | Unsupported | No native backing — `PATCH /:id` renames only |
 | Inline image build (`buildInfo`) | Unsupported | Rejected at create; name a template through `snapshot` |
-| Volumes | Unsupported | No volume API is served at this time |
+| Volumes | Unsupported | Use Platinum [volumes](../volumes.md) through the native API |
 | Snapshot registry | Unsupported | Platinum has no named-image registry — `snapshot` on create names a template |
 
 ### Run code and commands

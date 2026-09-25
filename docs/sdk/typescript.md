@@ -66,7 +66,7 @@ const sbx = await client.sandboxes.create(
 );
 ```
 
-The spec also accepts lifecycle timers, `ssh_keys`, `gpus`, and `metadata`. See [regions](../regions.md) and [networking](../networking.md).
+The spec also accepts lifecycle timers, `ssh_keys`, `gpus`, `metadata`, and `volumes`. See [regions](../regions.md), [networking](../networking.md), and [volumes](#volumes).
 
 | `client.sandboxes` | |
 |---|---|
@@ -117,7 +117,7 @@ See [managed processes](../processes.md) for when to use this API and the
 
 ## Work with files
 
-Keep `write` bodies under 16 MiB. For bulk data, fetch it inside the guest with `exec`.
+Keep `write` bodies under 16 MiB. For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
@@ -196,6 +196,52 @@ await sbx.restore();                        // roll back to the latest snapshot
 | `backup()` / `restoreFromBackup()` | Durable off-host backup and restore |
 
 See [snapshots](../snapshots.md).
+
+## Volumes
+
+`client.volumes` manages persistent, versioned disks. Mount them at create with `volumes`, or on a running sandbox with `sbx.volumes`. `vol.files` works without a sandbox. See [volumes](../volumes.md).
+
+```ts
+const vol = await client.volumes.open("data");                  // get or create
+await vol.files.write("/config.json", JSON.stringify({ debug: true }));
+
+const sbx = await client.sandboxes.create(
+  { template: "pt-base", volumes: { "/data": vol, "/models": (await client.volumes.get("models")).readOnly() } },
+  { waitForRunning: true },
+);
+await sbx.exec("echo done > /data/result.txt");
+const r = await sbx.volumes.get("/data").commit();              // durable on return
+console.log(r.commit_id, r.overwritten);
+```
+
+| `client.volumes` | |
+|---|---|
+| `open(name)` / `create(name)` | Get or create; create only (`VolumeExistsError` when taken) |
+| `get(nameOrId)` | A `Volume` handle |
+| `list({ limit?, before?, includeTemporary? })` | Await for one page `{ volumes, nextCursor }`, or `for await` every volume |
+| `rename(oldName, newName)` / `delete(nameOrId, { missingOk? })` | Rename, or delete (refused while mounted) |
+| `temp()` | A temporary volume, deleted by `close()` or `await using` |
+| `limits()` | This organization's volume limits and usage |
+
+| `Volume` | |
+|---|---|
+| `files.list(path?, { recursive?, at?, limit? })` / `files.stat(path, { at? })` | Entries / metadata, at head or a commit or tag |
+| `files.read(path, opts?)` / `files.readBytes(path, opts?)` / `files.readText(path, opts?)` | A stream, bytes, or text; `opts` takes `at` and `range: { offset, length? }` |
+| `files.write(path, data, { overwrite?, mode? })` | Write one file as one commit (`overwrite` defaults to `true`) |
+| `files.upload((up) => { up.dir(src, dst); up.file(src, dst); up.mkdir(dst) }, { overwrite? })` | Upload many files; data the volume already holds is not sent |
+| `files.copy(src, dst, { recursive?, overwrite? })` / `files.move(src, dst, { overwrite? })` / `files.remove(path, { recursive? })` | Change files, one commit each |
+| `history({ limit?, before? })` / `getCommit(ref)` | Commits, newest first; one commit by id, tag, or `head` |
+| `tag(name, commit?)` / `untag(name)` / `tags()` | Pin a commit by name |
+| `restore(ref)` / `fork(name, { at? })` | Make a version current again; start a new volume from one |
+| `subdir(path)` / `readOnly()` | Mount specs for `volumes` and `attach` |
+| `mounts()` / `refresh()` / `rename(name)` / `delete()` | Live mounts, re-read, rename, delete |
+
+| `sbx.volumes` | |
+|---|---|
+| `attach(path, volume)` / `detach(path, { commit? })` / `list()` | Mount on a running sandbox, unmount (commits first), list mounts |
+| `get(path).commit()` | Commit now, durable on return (`ReadOnlyMountError` on a read-only mount) |
+| `get(path).pull()` | Commit, then switch to the latest version (`VolumeBusyError` with `holders` while files are open) |
+| `get(path).info()` | Mount state and uncommitted bytes |
 
 ## Templates
 
@@ -296,6 +342,8 @@ try {
 | `ServerError` | The API failed |
 | `PlatinumTimeoutError` | A client deadline or a wait helper expired |
 | `PlatinumConnectionError` | The connection failed, with the original error on `.cause` |
+
+Volume calls raise subclasses keyed on `.code`: `VolumeNotFoundError` (a `NotFoundError`), `VolumeExistsError`, `VolumeBusyError` (with `.holders` and `.mounts`), `ReadOnlyMountError` (all `ConflictError`), `QuotaExceededError` (a `ForbiddenError`, with `.limit` and `.max`), and `CommitFailedError` (a `ServerError`, always safe to retry). See [volume errors](../volumes.md#errors).
 
 ## Use the generated types
 
