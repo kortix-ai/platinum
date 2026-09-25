@@ -164,8 +164,6 @@ Commits happen on their own:
 - when you run `sync` or a program calls `fsync` on the mount,
 - when the sandbox stops, pauses, or is deleted, and when you detach.
 
-> **Note:** A commit is durable once it returns. Writes that were not yet committed are lost if the machine running the sandbox fails; the volume keeps its last commit. Commit explicitly after anything you cannot afford to redo.
-
 ### Commit now
 
 `commit()` returns once the changes are durable. Inside the sandbox, run `pt-vol commit` on the mount path.
