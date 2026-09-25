@@ -734,12 +734,16 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
 				continue
 			}
+			// A slow hit is still a hit: the bytes arrived, verified, inside
+			// the read budget. Blaming the endpoint for it opened the circuit
+			// after three slow hits in a burst and sent every read for the next
+			// 30 s to S3, which is slower than the hit it was avoiding. A node
+			// that is too slow to be useful shows up as timeouts, and those
+			// still count.
 			if time.Since(started) > c.slowThreshold {
-				ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
 				c.metrics.slowResponses.Add(1)
-			} else {
-				ep.success()
 			}
+			ep.success()
 			c.metrics.hits.Add(1)
 			c.metrics.bytesRead.Add(uint64(len(blob)))
 			if ownerIndex > 0 {
