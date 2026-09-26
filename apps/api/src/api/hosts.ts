@@ -3579,7 +3579,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // (cold-boots failing across MANY distinct templates → drain) from a
       // single bad image (failures all on one template → don't drain).
       const [fs] = origCmd?.sandboxId
-        ? await db.select({ templateId: sandboxes.templateId, deletedAt: sandboxes.deletedAt })
+        ? await db.select({ templateId: sandboxes.templateId, deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId })
           .from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
         : [undefined as any];
       // A guest-address conflict is a PLACEMENT problem, not a defect: this host
@@ -3638,11 +3638,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // box's. The next successful start overwrites it (the u.internalIp branch
       // above), and delete/archive drop the row's claim with the row.
       if (ipConflict && origCmd?.sandboxId) {
-        await db.update(sandboxes)
+        const sandboxId = origCmd.sandboxId;
+        const reverted = await db.update(sandboxes)
           .set({ state: 'stopped' })
-          .where(and(eq(sandboxes.id, origCmd.sandboxId), eq(sandboxes.state, 'failed-start')));
-        const { invalidateSbx } = await import('./sandboxes');
-        invalidateSbx(origCmd.sandboxId);
+          .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.state, 'failed-start'), isNull(sandboxes.deletedAt)))
+          .returning({ id: sandboxes.id });
+        const { invalidateSbx, startOnBehalf } = await import('./sandboxes');
+        invalidateSbx(sandboxId);
+        // Somebody asked for this start, and waiting for them to ask again
+        // left the box stopped: Kortix's wake never re-sends one. /start now
+        // finds the refusal on the row and re-places the box with its memory
+        // image. Once: a refused re-placement waits for the caller's next start.
+        const [earlier] = await db.select({ id: hostCommands.id }).from(hostCommands).where(and(
+          eq(hostCommands.sandboxId, sandboxId), eq(hostCommands.op, 'sandbox.start'),
+          sql`${hostCommands.createdAt} < ${origCmd.createdAt.toISOString()}::timestamptz`,
+          sql`${hostCommands.createdAt} > ${origCmd.createdAt.toISOString()}::timestamptz - interval '10 minutes'`,
+        )).limit(1);
+        if (reverted.length && !earlier && fs?.orgId) {
+          startOnBehalf(sandboxId, { role: 'org', orgId: fs.orgId, orgRole: 'owner', apiKeyId: null })
+            .catch((e) => console.warn(`[ip-conflict] ${sandboxId}: re-placing start failed:`, e?.message ?? e));
+        }
       }
       recordHostEvent({
         hostId,

@@ -1114,9 +1114,14 @@ export async function startWhenRestored(
     // other state means someone moved the box on; the start is theirs now.
     if (!row || row.deletedAt || row.state !== 'stopped') return;
   }
+  await startOnBehalf(id, auth, route);
+}
+
+/** POST /start (or /resume) for `id` through this router, as `auth`. A 409 means someone else is starting it. */
+export async function startOnBehalf(id: string, auth: AuthCtx, route: 'start' | 'resume' = 'start'): Promise<void> {
   const res = await asCaller(auth).request(`/v1/sandboxes/${id}/${route}`, { method: 'POST' });
   if (res.status >= 400 && res.status !== 409) {
-    console.warn(`[start-after-restore] ${id}: /${route} answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    console.warn(`[start-on-behalf] ${id}: /${route} answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
   }
 }
 

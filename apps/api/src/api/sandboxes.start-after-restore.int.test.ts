@@ -63,8 +63,13 @@ async function restoring(hostId: string): Promise<{ id: string; unarchive: strin
   return { id, unarchive };
 }
 
-const finish = (cmdId: string, status: 'done' | 'failed') =>
-  pg!`UPDATE host_commands SET status = ${status}, finished_at = now() WHERE id = ${cmdId}`;
+// The host reports the restore, and it is heartbeating while it does: a host
+// silent for 60 s reads as dead, and /start would re-place the box instead.
+const finish = async (cmdId: string, status: 'done' | 'failed') => {
+  await pg!`UPDATE hosts SET last_heartbeat = now()
+             WHERE id = (SELECT host_id FROM host_commands WHERE id = ${cmdId})`;
+  await pg!`UPDATE host_commands SET status = ${status}, finished_at = now() WHERE id = ${cmdId}`;
+};
 
 const ops = async (id: string) =>
   (await pg!`SELECT op FROM host_commands WHERE sandbox_id = ${id} ORDER BY created_at`)

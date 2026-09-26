@@ -338,7 +338,18 @@ describe('/start stateful relocation', () => {
 // hand-written row would have missed the defect entirely, because the defect is
 // what the completion handler writes.
 describe('a refused resume survives its own refusal', () => {
-  dbTest('the refusal keeps the snapshot valid and the next start re-homes the box', async () => {
+  const refusalOf = (id: string) => `resume ${id}: guest IP 10.42.1.148 is already reserved on this host `
+    + '(live hypervisor or in-flight allocation) — refusing to double-allocate';
+  // reclaimGuestIP's wording, verbatim (hosts/host-agent/cmd/host-agent/pause.go).
+  const refuse = (src: string, id: string, cmd: string) => reportFailure(src, {
+    commandId: cmd, status: 'failed', errorMessage: refusalOf(id),
+    sandboxStateUpdate: { sandboxId: id, state: 'failed-start', errorMessage: refusalOf(id) },
+  });
+
+  // 2026-09-26: the box stayed 'stopped' until its caller asked again, and
+  // Kortix's wake never did. The refusal now re-homes it with no second call,
+  // with the memory image intact: the re-placement only runs on fresh S3 refs.
+  dbTest('the refusal re-homes the box by itself, with its memory image', async () => {
     const fam = family();
     const src = await host(fam);
     const tgt = await host(fam);
@@ -346,15 +357,32 @@ describe('a refused resume survives its own refusal', () => {
     await pg!`UPDATE sandboxes SET state = 'starting' WHERE id = ${id}`;
     const cmd = await makeHostCommand(pg!, { hostId: src, sandboxId: id },
       { op: 'sandbox.start', status: 'in_progress' });
-    // reclaimGuestIP's wording, verbatim (hosts/host-agent/cmd/host-agent/pause.go).
-    const refusal = `resume ${id}: guest IP 10.42.1.148 is already reserved on this host `
-      + '(live hypervisor or in-flight allocation) — refusing to double-allocate';
-    const done = await reportFailure(src, {
-      commandId: cmd, status: 'failed', errorMessage: refusal,
-      sandboxStateUpdate: { sandboxId: id, state: 'failed-start', errorMessage: refusal },
-    });
-    expect(done.status).toBe(200);
+    const finish = fakeFetch(tgt, 'done');
+    try {
+      await arm(tgt);
+      expect((await refuse(src, id, cmd)).status).toBe(200);
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && (await row(id)).host_id !== tgt) await Bun.sleep(50);
+      expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting', error_message: null });
+      expect(await ops(tgt)).toEqual(expect.arrayContaining(['sandbox.fetch_snap', 'sandbox.start']));
+    } finally {
+      await finish();
+    }
+  });
 
+  dbTest('a refused re-try waits for the caller, whose next start still re-homes it', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const tgt = await host(fam);
+    const id = await stopped(src, { ip: '10.42.1.148' });
+    await pg!`UPDATE sandboxes SET state = 'starting' WHERE id = ${id}`;
+    // A start of this box moments before: the refused one is already a retry.
+    await makeHostCommand(pg!, { hostId: src, sandboxId: id },
+      { op: 'sandbox.start', status: 'failed', createdAt: new Date(Date.now() - 60_000) });
+    const cmd = await makeHostCommand(pg!, { hostId: src, sandboxId: id },
+      { op: 'sandbox.start', status: 'in_progress' });
+    expect((await refuse(src, id, cmd)).status).toBe(200);
+    await Bun.sleep(300);
     // The refusal is preserved and the row is startable again...
     expect(await row(id)).toMatchObject({ state: 'stopped', host_id: src });
     expect((await row(id)).error_message).toContain('refusing to double-allocate');
