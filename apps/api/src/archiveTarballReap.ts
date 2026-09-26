@@ -56,6 +56,7 @@ import { db } from './db/client';
 import { s3Cfg, makeClient } from './s3';
 import { hasCompleteImmutableResumeRefs, snapRefsFreshForCurrentStop, snapRefsPayloadFor } from './migration';
 import { cfgBool, K } from './config';
+import { regionScope } from './regionSql';
 
 /**
  * The reader contract this control plane requires of every host before it will
@@ -146,6 +147,17 @@ export async function listArchiveReapCandidates(opts: { limit?: number; minAgeDa
        AND deleted_at IS NULL
        AND archive_s3_key IS NOT NULL
        AND created_at < NOW() - (${minAge} || ' days')::INTERVAL
+       -- Only the datacenters THIS control plane owns. A no-op until a second
+       -- regional CP sets PT_REGION, and the convention every other scoped
+       -- singleton follows. The NULL/vanished-host arm is the reconciler's own
+       -- form: an archived sandbox can outlive the host it was archived on, and
+       -- excluding those would silently make them unreapable for ever.
+       --
+       -- Not the only region defence: the bucket check in the loop below skips
+       -- any row whose recorded bucket is not this deployment's, so a
+       -- foreign-region object is refused even if this predicate ever admits it.
+       AND (host_id IS NULL OR EXISTS (
+             SELECT 1 FROM hosts rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)}))
        -- Cheap necessary conditions for hasCompleteImmutableResumeRefs, pushed
        -- into SQL so LIMIT counts rows that can actually qualify. Without this
        -- the TS filter runs AFTER the limit and a 400-row page yields 17
