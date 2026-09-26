@@ -27,6 +27,9 @@ let hostId = '';
 let otherHostId = '';
 let templateId = '';
 let hostAuth: any;
+// Unique per box on the shared host (sandboxes_host_vsock_cid_uniq): a random
+// pick collided often enough to fail CI.
+let cidSeq = 0;
 
 const hostApp = new Hono<{ Variables: { auth: any } }>();
 hostApp.use('*', async (c, next) => { c.set('auth', hostAuth); await next(); });
@@ -379,7 +382,7 @@ describe('/start and /resume only dispatch refs that describe the current stop',
     const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'stopped' });
     await pg!`UPDATE sandboxes SET state = 'stopped', cpu = 1, ram_mb = 512, disk_gb = 2, region = 'test-dc',
       internal_ip = ${`10.42.9.${nextIp++}`}, error_message = NULL,
-      vsock_cid = ${710_000 + Math.floor(Math.random() * 10_000)},
+      vsock_cid = ${710_000 + ++cidSeq},
       stopped_at = now() - interval '1 minute', snap_capture_token = ${currentToken}
       WHERE id = ${sandboxId}`;
     await setRefs(sandboxId, olderGeneration, uploaded);
@@ -477,7 +480,7 @@ describe('the refs stop epoch follows the real lifecycle writes', () => {
     const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'stopping' });
     await pg!`UPDATE sandboxes SET cpu = 1, ram_mb = 512, disk_gb = 2, region = 'test-dc',
       internal_ip = ${`10.42.8.${nextIp++}`}, error_message = NULL,
-      vsock_cid = ${720_000 + Math.floor(Math.random() * 10_000)}, started_at = now() - interval '1 hour'
+      vsock_cid = ${720_000 + ++cidSeq}, started_at = now() - interval '1 hour'
       WHERE id = ${sandboxId}`;
     const stop = token();
     await stopWith(sandboxId, stop);
