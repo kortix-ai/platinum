@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -164,5 +166,54 @@ func TestHeavyGate_BackgroundCounterDoesNotDrift(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("background deadlocked — counter drift")
+	}
+}
+
+// A holder must never ask the gate for a second slot.
+//
+// THE BUG (prod, 2026-09-26, #1290): sandbox.unarchive took a heavy slot and
+// then called downloadVMDirFromS3WithLifecycle, which takes its own. The gate
+// is two wide and not reentrant, so two overlapping unarchives each held one
+// slot and waited on the other for ever. Every create, resume fetch and
+// unarchive behind them waited too, on hosts that kept heartbeating: all five
+// prod hosts, 310 sandboxes stuck unarchiving for up to 50 minutes.
+//
+// handle() is one function, so a deferred release in a case holds until the
+// command returns: nothing after a case's first acquisition may take the gate.
+func TestHandle_NoCaseTakesASecondHeavySlot(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	src := string(raw)
+	i := strings.Index(src, "\nfunc handle(ctx context.Context, c hostCommand) {")
+	if i < 0 {
+		t.Fatal("func handle not found — this guard has drifted")
+	}
+	body := src[i+1:]
+	body = body[:strings.Index(body, "\n}\n")]
+	acquires := []string{"acquireHeavyOp()", "heavyOpsGate.acquire("}
+	takers := append([]string{"heavyOp(", "heavyOpBackground(", "runTemplateMaterializeCommand(",
+		"downloadVMDirFromS3(", "downloadVMDirFromS3Background(", "downloadVMDirFromS3WithLifecycle("}, acquires...)
+	cases := strings.Split(body, "\n\tcase \"")[1:]
+	if len(cases) < 20 {
+		t.Fatalf("found %d cases in handle() — this guard has drifted", len(cases))
+	}
+	for _, cs := range cases {
+		held := -1
+		for _, a := range acquires {
+			if k := strings.Index(cs, a); k >= 0 && (held < 0 || k < held) {
+				held = k
+			}
+		}
+		if held < 0 {
+			continue
+		}
+		for _, tk := range takers {
+			if strings.Contains(cs[held+1:], tk) {
+				t.Errorf("case %q holds a heavy slot and then calls %s, which takes another — two of them overlapping deadlock the host",
+					cs[:strings.Index(cs, `"`)], tk)
+			}
+		}
 	}
 }

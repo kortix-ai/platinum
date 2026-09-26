@@ -68,6 +68,12 @@ describe('evaluate', () => {
     expect(a[0].message).toContain('19'); // and the total backlog rides along
   });
 
+  // 2026-09-26: every host claimed its work (queueStalled 0) and finished none.
+  test('a host that claims heavy work but finishes none pages critical', () => {
+    const a = evaluate({ ...zero, heavyStalledHosts: 5 }, cfg);
+    expect(a.map((x) => [x.key, x.severity, x.count])).toEqual([['heavy_ops_wedged', 'critical', 5]]);
+  });
+
   test('the count that pages is the stalled one, never the raw depth', () => {
     // One orphaned command inside a large healthy backlog: page on the 1, and
     // do not let the 500 inflate the severity signal an operator reads first.
@@ -337,6 +343,7 @@ const CHECK_KEYS = [
   // Volumes v1: committed data not where it should be.
   'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
+  'heavyStalledHosts',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
