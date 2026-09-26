@@ -3173,9 +3173,6 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = json.Unmarshal(c.Payload, &p)
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		keptLocal, err := runSandboxUnarchive(p.SandboxID, jailDir, func() error {
-			// Gate the S3 download + tar extract — the failover unarchive storm vector.
-			acquireHeavyOp()
-			defer releaseHeavyOp()
 			// PREFER THE CAS. The refs point at the same stop-snap the tarball
 			// carries — rootfs, guest RAM, and the sidecar that holds
 			// stop-meta.json — except deduplicated against every other sandbox
@@ -3197,6 +3194,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// fall back to, which is why the reaper verifies each sandbox first
 			// and refuses the whole fleet until every host advertises
 			// UnarchiveRefsWireVersion.
+			//
+			// NOT under heavyOpsGate here: downloadVMDirFromS3WithLifecycle takes
+			// its own slot, and the gate is not reentrant. Holding one slot while
+			// asking for another deadlocks the host as soon as two unarchives
+			// overlap (gate capacity 2), and every create, resume fetch and
+			// unarchive queued behind them waits forever (prod 2026-09-26).
 			if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
 				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
 					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
@@ -3211,6 +3214,9 @@ func handle(ctx context.Context, c hostCommand) {
 					log.Printf("[host-agent] sandbox %s unarchive from snap_refs failed (%v) — falling back to the tarball", p.SandboxID, derr)
 				}
 			}
+			// Gate the S3 download + tar extract — the failover unarchive storm vector.
+			acquireHeavyOp()
+			defer releaseHeavyOp()
 			archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
 			if _, err := os.Stat(archPath); err != nil {
 				if s3Client == nil || p.S3Key == "" {
