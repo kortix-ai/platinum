@@ -84,6 +84,34 @@ import (
 // already true at register. Bump ONLY together with a change to what the reader
 // can consume, and expect the control plane to refuse to reap until the roll
 // completes — that refusal is the feature.
+// snapRefsMissingFromS3 HEADs every object a refs restore will read and returns
+// a human-readable reason when one is absent, or "" when all four are present.
+//
+// The four are per-sandbox: the descriptor, both manifests and the sidecar. The
+// thousands of chunk SHAs under those manifests are shared and separately
+// protected by the control plane's live set, and walking them here would turn
+// every archive into a full manifest read.
+func snapRefsMissingFromS3(refs SnapRefs) string {
+	if s3Client == nil {
+		return "no S3 client, cannot verify refs"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for _, k := range []string{refs.DescriptorKey, refs.RootfsManifestKey, refs.MemManifestKey, refs.SidecarS3Key} {
+		if k == "" {
+			return "refs incomplete (empty key)"
+		}
+		size, _, exists, err := s3Client.Stat(ctx, k)
+		if err != nil {
+			return fmt.Sprintf("refs do not resolve: stat %s: %v", k, err)
+		}
+		if !exists || size <= 0 {
+			return fmt.Sprintf("refs do not resolve: %s absent or empty (size %d)", k, size)
+		}
+	}
+	return ""
+}
+
 const UnarchiveRefsWireVersion = 1
 
 type SnapRefs struct {

@@ -54,7 +54,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { s3Cfg, makeClient } from './s3';
-import { hasCompleteImmutableResumeRefs, snapRefsFreshForCurrentStop } from './migration';
+import { hasCompleteImmutableResumeRefs, snapRefsFreshForCurrentStop, snapRefsPayloadFor } from './migration';
 import { cfgBool, K } from './config';
 
 /**
@@ -290,4 +290,84 @@ export async function reapArchiveTarballs(opts: { dryRun: boolean; limit?: numbe
     + `${deleted} reaped (${(bytes / 1024 ** 4).toFixed(2)} TiB), ${skipped} skipped, `
     + `${unresolved} unresolved, ${failed} failed`);
   return { gate, candidates: candidates.length, deleted, bytes, skipped, unresolved, failed };
+}
+
+// ── DON'T MANUFACTURE THE DUPLICATE IN THE FIRST PLACE ───────────────────────
+//
+// The reaper above cleans up the past. This is the forward half, and it is the
+// larger one. Measured over the 7 days to 2026-09-25: 10,695 sandboxes were
+// archived with a tarball and 8,628 of them (80.7%) ALREADY had complete v2
+// refs at the moment we wrote it — 17.77 TiB manufactured in one week that
+// never needed to exist, against 21.5 TiB of total weekly intake. At that rate
+// the duplicate creation overtakes the entire 59.4 TiB one-time reclaim in
+// under three weeks.
+//
+// sandbox.archive tars and uploads unconditionally; it never asks whether the
+// CAS already holds these bytes. So the control plane tells it: attach the refs
+// to the command, and a host that can verify them skips the tar entirely.
+//
+// WHY AT POLL AND NOT AT ENQUEUE. A stop's refs upload is asynchronous, so a
+// command queued at stop time can be older than the refs that describe it.
+// Attaching at dispatch reads the freshest state, and it is also the only place
+// all four archive enqueue sites pass through.
+//
+// WHY THE SAME FLEET GATE. Skipping the write leaves a sandbox restorable ONLY
+// from refs — the identical bet the reaper makes, so it needs the identical
+// proof that every host can take it. The host cannot see the fleet; the control
+// plane can, so the decision is made here and the host only verifies what it
+// was handed.
+const FLEET_GATE_TTL_MS = 30_000;
+let fleetGateCache: { at: number; gate: ReapGate } | null = null;
+
+async function fleetGateCached(): Promise<ReapGate> {
+  const now = Date.now();
+  if (fleetGateCache && now - fleetGateCache.at < FLEET_GATE_TTL_MS) return fleetGateCache.gate;
+  const gate = await fleetCanReapArchives();
+  fleetGateCache = { at: now, gate };
+  return gate;
+}
+
+/** Test seam: forget the cached fleet verdict. */
+export function resetFleetGateCache(): void { fleetGateCache = null; }
+
+/**
+ * Attach snapRefs to every sandbox.archive command in a claim, where the refs
+ * are complete and current. A command that gets none behaves exactly as before
+ * and writes its tarball, which is why this is safe to leave on: the absence of
+ * refs is the old path, not a failure.
+ */
+export async function attachArchiveRefs(rows: any[]): Promise<any[]> {
+  if (!Array.isArray(rows) || rows.length === 0) return rows;
+  const archives = rows.filter(r => r?.op === 'sandbox.archive' && r?.sandbox_id);
+  if (archives.length === 0) return rows;
+  if (!cfgBool(K.ARCHIVE_REAP)) return rows;
+  const gate = await fleetGateCached();
+  if (!gate.ok) return rows;
+
+  const ids = archives.map(r => r.sandbox_id as string);
+  const refRows = await db.execute(sql`
+    SELECT id, snap_refs_rootfs_key, snap_refs_rootfs_size, snap_refs_mem_key, snap_refs_mem_size,
+           snap_refs_sidecar_key, snap_refs_sidecar_size, snap_refs_bucket,
+           snap_refs_descriptor_key, snap_refs_descriptor_etag, snap_refs_generation,
+           snap_refs_uploaded_at, stopped_at, snap_refs_capture_token, snap_capture_token
+      FROM sandboxes WHERE id = ANY(${ids})`) as any[];
+  const byId = new Map<string, any>(refRows.map(r => [r.id, r]));
+
+  for (const cmd of archives) {
+    const r = byId.get(cmd.sandbox_id);
+    if (!r) continue;
+    const refs = snapRefsPayloadFor({
+      snapRefsRootfsKey: r.snap_refs_rootfs_key, snapRefsRootfsSize: Number(r.snap_refs_rootfs_size),
+      snapRefsMemKey: r.snap_refs_mem_key, snapRefsMemSize: Number(r.snap_refs_mem_size),
+      snapRefsSidecarKey: r.snap_refs_sidecar_key, snapRefsSidecarSize: Number(r.snap_refs_sidecar_size),
+      snapRefsBucket: r.snap_refs_bucket, snapRefsDescriptorKey: r.snap_refs_descriptor_key,
+      snapRefsDescriptorEtag: r.snap_refs_descriptor_etag, snapRefsGeneration: r.snap_refs_generation,
+      snapRefsUploadedAt: r.snap_refs_uploaded_at, stoppedAt: r.stopped_at,
+      snapRefsCaptureToken: r.snap_refs_capture_token, snapCaptureToken: r.snap_capture_token,
+    } as any);
+    if (!refs) continue;
+    const payload = (cmd.payload && typeof cmd.payload === 'object') ? cmd.payload : {};
+    cmd.payload = { ...payload, snapRefs: refs };
+  }
+  return rows;
 }

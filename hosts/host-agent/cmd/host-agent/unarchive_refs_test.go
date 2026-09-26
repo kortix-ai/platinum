@@ -101,3 +101,58 @@ func TestUnarchive_WireVersionIsAdvertisedOnRegisterAndHeartbeat(t *testing.T) {
 		}
 	}
 }
+
+func archiveCase(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	src := string(raw)
+	i := strings.Index(src, `case "sandbox.archive":`)
+	if i < 0 {
+		t.Fatal(`case "sandbox.archive" not found — this guard has drifted`)
+	}
+	j := strings.Index(src[i:], `case "sandbox.unarchive":`)
+	if j < 0 {
+		t.Fatal("could not bound the archive case")
+	}
+	return src[i : i+j]
+}
+
+//  4. The archive skips the tarball when the CAS already holds the bytes — and
+//     verifies before it does. Measured: 8,628 of 10,695 archives in one week
+//     already had complete refs, 17.77 TiB of duplicate writes.
+func TestArchive_SkipsTheTarballOnlyAfterVerifyingRefs(t *testing.T) {
+	body := archiveCase(t)
+	if !strings.Contains(body, "tarballSkipped") {
+		t.Fatal("sandbox.archive always writes a tarball again — the duplicate is back, " +
+			"at ~17.8 TiB/week")
+	}
+	if !strings.Contains(body, "validateImmutableResumeRefsEnvelope(") {
+		t.Fatal("the archive skips on refs it never validated: rootfs, RAM and sidecar " +
+			"could come from different pauses")
+	}
+	if !strings.Contains(body, "snapRefsMissingFromS3(") {
+		t.Fatal("the archive skips without asking S3 whether the refs resolve — the " +
+			"control plane's belief is not the store's answer")
+	}
+	// The jail must still be released, or archiving stops freeing host disk.
+	if !strings.Contains(body, "os.RemoveAll(src)") {
+		t.Fatal("the skip path does not drop the local jail — archive exists to free that disk")
+	}
+}
+
+//  5. Every refusal falls through to the tarball. This is what makes the change
+//     safe to ship before anything is deleted: the old path is still the default
+//     for anything that cannot be confirmed.
+func TestArchive_EveryRefusalFallsThroughToTheTarball(t *testing.T) {
+	body := archiveCase(t)
+	if n := strings.Count(body, "writing the tarball"); n < 2 {
+		t.Fatalf("only %d refusal(s) fall back to the tarball; both the envelope check "+
+			"and the S3 check must", n)
+	}
+	if !strings.Contains(body, `p.SandboxID+".tar.zst"`) {
+		t.Fatal("the tar path is gone — a sandbox whose refs cannot be confirmed has nothing")
+	}
+}

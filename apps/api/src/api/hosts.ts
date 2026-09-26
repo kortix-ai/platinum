@@ -45,6 +45,7 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
+import { attachArchiveRefs } from '../archiveTarballReap';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
@@ -2553,7 +2554,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // The claim is the ONLY thing that hands a command to a host — long-polling
     // below only decides WHEN to run it, never what it returns.
-    const claim = () => claimHostCommands(id, max);
+    // Attach snapRefs to any sandbox.archive in the claim, so a host that can
+    // verify them skips writing a tarball the CAS already holds. A command that
+    // gets none behaves exactly as before. See attachArchiveRefs.
+    const claim = async () => attachArchiveRefs(await claimHostCommands(id, max));
 
     // Listen before the first claim, so an enqueue that commits after the
     // claim's snapshot but before the wait below still wakes this poll.
@@ -3458,6 +3462,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (r.s3Key)    upd.archiveS3Key    = r.s3Key;
           if (r.s3ETag)   upd.archiveS3Etag   = r.s3ETag;
           if (typeof r.sizeBytes === 'number') upd.archivedSizeBytes = r.sizeBytes;
+          if (r.tarballSkipped) {
+            // The host verified this sandbox's snap_refs and wrote no tarball.
+            // CLEAR the pointers rather than merely omitting them: a sandbox
+            // archived WITH a tarball, unarchived, then archived again without
+            // one would otherwise keep the OLD key — a pointer at an object from
+            // a previous generation, which unarchive would fall back to and
+            // restore as a silent rollback.
+            //
+            // Written into the same upd object as everything above, so state and
+            // the cleared pointers still land in ONE tx.update. #2 in
+            // sandbox-lifecycle-drift.test.ts is the guard on that.
+            upd.archiveS3Bucket = null;
+            upd.archiveS3Key = null;
+            upd.archiveS3Etag = null;
+            upd.archivedSizeBytes = 0;
+          }
         }
         // FMEA G2/C5 split-brain guard: a late start/resume completion must not
         // write 'running' (+ this host's IP) onto a row that has since moved to

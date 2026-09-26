@@ -2957,7 +2957,8 @@ func handle(ctx context.Context, c hostCommand) {
 		// already be stopped (no live CH). Archive is the
 		// "source of truth in object storage" tier.
 		var p struct {
-			SandboxID string `json:"sandboxId"`
+			SandboxID string    `json:"sandboxId"`
+			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
@@ -2971,6 +2972,41 @@ func handle(ctx context.Context, c hostCommand) {
 		if prepErr != nil {
 			errMsg = fmt.Sprintf("archive: %v", prepErr)
 			break
+		}
+		// NO TARBALL WHEN THE CAS ALREADY HOLDS THESE BYTES.
+		//
+		// The refs the control plane attached point at the same rootfs, the same
+		// guest RAM and the same stop-meta this tar would carry — the sidecar IS
+		// the stop-snap trio — except deduplicated against every sandbox built
+		// from the same template. Measured over the 7 days to 2026-09-25: 8,628
+		// of 10,695 archives (80.7%) already had complete refs when we wrote the
+		// duplicate anyway, 17.77 TiB in one week.
+		//
+		// The control plane only attaches refs while EVERY host advertises
+		// UnarchiveRefsWireVersion, so this host does not have to reason about
+		// the fleet — it only verifies what it was handed, and refuses to skip
+		// on anything it cannot confirm. Both refusals below fall through to the
+		// tar, which is the old behaviour exactly.
+		//
+		// Deliberately AFTER prepareJailForCopy: that converges an interrupted
+		// stop-snapshot publication, and skipping before it ran could drop the
+		// jail while a half-published pair was still the only complete copy.
+		if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+			if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
+				log.Printf("[host-agent] sandbox %s archive: refs rejected (%v) — writing the tarball", p.SandboxID, verr)
+			} else if missing := snapRefsMissingFromS3(*p.SnapRefs); missing != "" {
+				// The control plane believes; the store decides. A ref that does
+				// not resolve now would not resolve at restore either.
+				log.Printf("[host-agent] sandbox %s archive: %s — writing the tarball", p.SandboxID, missing)
+			} else {
+				_ = os.RemoveAll(src)
+				releaseStoppedIPHold(p.SandboxID) // the snapshot is off this host; the address must not stay pinned
+				log.Printf("[host-agent] sandbox %s archived WITHOUT a tarball (restores from snap_refs generation %s)",
+					p.SandboxID, p.SnapRefs.Generation)
+				result = map[string]any{"ok": true, "tarballSkipped": true, "generation": p.SnapRefs.Generation}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
+				break
+			}
 		}
 		archDir := filepath.Join(dataRoot, "archive")
 		_ = os.MkdirAll(archDir, 0755)
