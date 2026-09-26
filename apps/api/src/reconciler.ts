@@ -64,7 +64,7 @@ import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
-import { RESTORABLE } from './destruction';
+import { RESTORABLE, snapRefsRestorable } from './destruction';
 import { purgeCasTierStats } from './hostCasTierStats';
 
 /**
@@ -4564,8 +4564,14 @@ export async function reconcileStuckArchive(): Promise<void> {
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
        -- don't mint an unusable archived row: only converge to 'archived' when
-       -- the S3 key actually landed (lost stateUpdate may have dropped it).
-       AND (l.status <> 'done' OR s.archive_s3_key IS NOT NULL)
+       -- the S3 key actually landed (lost stateUpdate may have dropped it) --
+       -- OR when a complete stop-snapshot in the CAS makes the row restorable
+       -- without one. sandbox.archive now SKIPS the tarball when those refs are
+       -- present and verified, so "no archive_s3_key" is no longer the same
+       -- thing as "unusable archive". Without this clause every skipped archive
+       -- whose completion was lost would strand in 'archiving' for ever, which
+       -- is the exact case this sweep exists to converge.
+       AND (l.status <> 'done' OR s.archive_s3_key IS NOT NULL OR ${snapRefsRestorable('s')})
     RETURNING s.id, s.state
   `) as any[];
   if (un.length || ar.length) {
@@ -4616,7 +4622,17 @@ export async function reconcileOrphanedReplicas(): Promise<void> {
      USING ${sandboxes} s
      WHERE s.id = r.sandbox_id
        AND (s.deleted_at IS NOT NULL
-            OR (s.state = 'archived' AND s.archive_s3_key IS NOT NULL)
+            -- An archived sandbox whose master copy is reachable: the tarball,
+            -- or a complete stop-snapshot in the CAS. Without the second arm the
+            -- tarball reaper would null archive_s3_key and STOP these rows being
+            -- reaped, leaving a replica row claiming a warm local copy that
+            -- sandbox.archive already removed — the LIE described above, which
+            -- routes a cross-host resume to a host with nothing and silently
+            -- takes the cold path. Latent today (sandbox_replicas is empty in
+            -- prod, replica creation is still disabled) and wrong the day it is
+            -- not.
+            OR (s.state = 'archived'
+                AND (s.archive_s3_key IS NOT NULL OR ${snapRefsRestorable('s')}))
             -- SUPERSEDED GENERATION. This is the reclamation hosts.ts's
             -- snap-refs publish defers to us: "prior sandbox_replicas rows for
             -- THIS sandbox at the prior snap_version remain but are filtered out

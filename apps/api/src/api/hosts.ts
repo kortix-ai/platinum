@@ -45,6 +45,7 @@ import {
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
+import { attachArchiveRefs } from '../archiveTarballReap';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
@@ -97,6 +98,7 @@ const RegisterBody = z.object({
   // on every register (0 included) so a rolled-back agent loses the capability
   // on restart. See hosts.cas_trash_v in db/schema.ts.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
+  unarchiveRefsV: z.number().int().min(0).max(1_000_000).optional(),
   // Provider provenance — host-agent sets these from its env when booted
   // via the unified host-install.sh. Empty for manually-deployed hosts.
   provider:           z.string().optional(),
@@ -492,6 +494,7 @@ const HeartbeatBody = z.object({
   // S3 chunk sweep will not move a byte into the quarantine while any host
   // reports less than the current version.
   casTrashV: z.number().int().min(0).max(1_000_000).optional(),
+  unarchiveRefsV: z.number().int().min(0).max(1_000_000).optional(),
   // Volumes v1: data-plane capability, object-store fingerprint and L1 cache
   // use. Sent on every beat; an absent volV is 0 (hosts.vol_v in db/schema.ts).
   volV: z.number().int().min(0).max(1_000_000).optional(),
@@ -1251,6 +1254,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: registrationMetadata as any,
       secretPolicyV:      body.secretsV           ?? 0,
       casTrashV:          body.casTrashV          ?? 0,
+      unarchiveRefsV:     body.unarchiveRefsV     ?? 0,
       provider:           body.provider           ?? '',
       providerInstanceId: body.providerInstanceId ?? '',
       providerRegion:     body.providerRegion     ?? '',
@@ -1300,6 +1304,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // chunks-trash/ must stop the sweep, and a preserved value would let it
         // keep moving chunks somewhere that host will never look.
         casTrashV: body.casTrashV ?? 0,
+        // Same rule again: REPLACED, written even when absent. A rolled-back
+        // agent that can no longer rebuild from refs must stop the tarball
+        // reaper within one beat, because what it deletes is unrecoverable.
+        unarchiveRefsV: body.unarchiveRefsV ?? 0,
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -1603,6 +1611,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // agent without the fallback would otherwise keep a stale `1` on its row
     // and the sweep would go on moving chunks out from under it.
     upd.casTrashV = body.casTrashV ?? 0;
+
+    // ── Unarchive-from-refs reader capability ────────────────────────────────
+    //
+    // hosts.unarchive_refs_v, same treatment and the same reason, with a
+    // sharper blast radius: the quarantine sweep MOVES a chunk and the tarball
+    // reaper DELETES the only copy of an archived sandbox. Absent => 0 on every
+    // beat, so a rollback stops the reaper rather than stranding it.
+    upd.unarchiveRefsV = body.unarchiveRefsV ?? 0;
 
     // ── Volumes v1 capability ────────────────────────────────────────────────
     // Same discipline: columns, every beat, absent ⇒ 0 / null, so a rollback
@@ -2538,7 +2554,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // The claim is the ONLY thing that hands a command to a host — long-polling
     // below only decides WHEN to run it, never what it returns.
-    const claim = () => claimHostCommands(id, max);
+    // Attach snapRefs to any sandbox.archive in the claim, so a host that can
+    // verify them skips writing a tarball the CAS already holds. A command that
+    // gets none behaves exactly as before. See attachArchiveRefs.
+    const claim = async () => attachArchiveRefs(await claimHostCommands(id, max));
 
     // Listen before the first claim, so an enqueue that commits after the
     // claim's snapshot but before the wait below still wakes this poll.
@@ -3443,6 +3462,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (r.s3Key)    upd.archiveS3Key    = r.s3Key;
           if (r.s3ETag)   upd.archiveS3Etag   = r.s3ETag;
           if (typeof r.sizeBytes === 'number') upd.archivedSizeBytes = r.sizeBytes;
+          if (r.tarballSkipped) {
+            // The host verified this sandbox's snap_refs and wrote no tarball.
+            // CLEAR the pointers rather than merely omitting them: a sandbox
+            // archived WITH a tarball, unarchived, then archived again without
+            // one would otherwise keep the OLD key — a pointer at an object from
+            // a previous generation, which unarchive would fall back to and
+            // restore as a silent rollback.
+            //
+            // Written into the same upd object as everything above, so state and
+            // the cleared pointers still land in ONE tx.update. #2 in
+            // sandbox-lifecycle-drift.test.ts is the guard on that.
+            upd.archiveS3Bucket = null;
+            upd.archiveS3Key = null;
+            upd.archiveS3Etag = null;
+            upd.archivedSizeBytes = 0;
+          }
         }
         // FMEA G2/C5 split-brain guard: a late start/resume completion must not
         // write 'running' (+ this host's IP) onto a row that has since moved to
