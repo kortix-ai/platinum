@@ -249,6 +249,17 @@ export async function reapArchiveTarballs(opts: { dryRun: boolean; limit?: numbe
        WHERE id = ${c.id} AND state = 'archived' AND deleted_at IS NULL
          AND archive_s3_key = ${c.archiveS3Key}
          AND snap_refs_descriptor_key = ${c.refs.descriptorKey}
+         -- No command in flight for this sandbox. Belt, not brace: both
+         -- /start paths already flip state to 'unarchiving' inside the claim
+         -- transaction before enqueuing, and the reconciler never enqueues an
+         -- unarchive, so state='archived' above already excludes an in-flight
+         -- restore. This is here so that a FUTURE enqueue path which forgets to
+         -- flip state cannot turn an irreversible delete into a lost sandbox,
+         -- and so nobody has to re-derive that argument to read this loop.
+         AND NOT EXISTS (
+               SELECT 1 FROM host_commands hc
+                WHERE hc.sandbox_id = ${c.id}
+                  AND hc.status IN ('pending', 'in_progress'))
        LIMIT 1`) as any[];
     if (!live) { skipped++; continue; }
 

@@ -4622,7 +4622,17 @@ export async function reconcileOrphanedReplicas(): Promise<void> {
      USING ${sandboxes} s
      WHERE s.id = r.sandbox_id
        AND (s.deleted_at IS NOT NULL
-            OR (s.state = 'archived' AND s.archive_s3_key IS NOT NULL)
+            -- An archived sandbox whose master copy is reachable: the tarball,
+            -- or a complete stop-snapshot in the CAS. Without the second arm the
+            -- tarball reaper would null archive_s3_key and STOP these rows being
+            -- reaped, leaving a replica row claiming a warm local copy that
+            -- sandbox.archive already removed — the LIE described above, which
+            -- routes a cross-host resume to a host with nothing and silently
+            -- takes the cold path. Latent today (sandbox_replicas is empty in
+            -- prod, replica creation is still disabled) and wrong the day it is
+            -- not.
+            OR (s.state = 'archived'
+                AND (s.archive_s3_key IS NOT NULL OR ${snapRefsRestorable('s')}))
             -- SUPERSEDED GENERATION. This is the reclamation hosts.ts's
             -- snap-refs publish defers to us: "prior sandbox_replicas rows for
             -- THIS sandbox at the prior snap_version remain but are filtered out
