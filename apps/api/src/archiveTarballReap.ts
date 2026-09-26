@@ -365,6 +365,38 @@ export function resetFleetGateCache(): void { fleetGateCache = null; }
  * refs is the old path, not a failure.
  */
 export async function attachArchiveRefs(rows: any[]): Promise<any[]> {
+  // NOTHING IN HERE MAY THROW.
+  //
+  // /commands/poll claims rows in one committed transaction — they are already
+  // in_progress and owned by this host — and only then calls us before writing
+  // the response. An exception is a 500 to a host whose commands the database has
+  // already handed out: claimed, never delivered, redelivered on the visibility
+  // timeout, claimed again. The host receives NOTHING, including commands that
+  // have nothing to do with archives, and the loop cannot self-heal.
+  //
+  // That is not hypothetical. Development, 2026-09-26: one dev host went 24
+  // minutes receiving only its five-minute idle tick, the archive it was waiting
+  // on sitting in_progress with picked_at advancing every few seconds. Clearing
+  // the flag delivered both queued commands within one poll.
+  //
+  // The cause was `id = ANY(${ids})`: drizzle binds a JS array as ONE parameter,
+  // so Postgres tried to read a sandbox id as an array literal and raised 22P02.
+  // Adding ::text[] does NOT fix it — the cast applies to the same scalar — which
+  // is why the query below binds each id separately instead.
+  //
+  // But the query was never the real defect. The real defect was that a
+  // best-effort enrichment could fail a delivery at all. This is an
+  // optimisation: losing it costs one duplicate tarball, while taking the poll
+  // down costs a host every command it has.
+  try {
+    return await attachArchiveRefsInner(rows);
+  } catch (e: any) {
+    console.warn(`[archive-skip] attaching refs failed, delivering the claim unchanged: ${e?.message ?? e}`);
+    return rows;
+  }
+}
+
+async function attachArchiveRefsInner(rows: any[]): Promise<any[]> {
   if (!Array.isArray(rows) || rows.length === 0) return rows;
   const archives = rows.filter(r => r?.op === 'sandbox.archive' && r?.sandbox_id);
   if (archives.length === 0) return rows;
@@ -382,7 +414,7 @@ export async function attachArchiveRefs(rows: any[]): Promise<any[]> {
            snap_refs_sidecar_key, snap_refs_sidecar_size, snap_refs_bucket,
            snap_refs_descriptor_key, snap_refs_descriptor_etag, snap_refs_generation,
            snap_refs_uploaded_at, stopped_at, snap_refs_capture_token, snap_capture_token
-      FROM sandboxes WHERE id = ANY(${ids})`) as any[];
+      FROM sandboxes WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`, `)})`) as any[];
   const byId = new Map<string, any>(refRows.map(r => [r.id, r]));
 
   for (const cmd of archives) {
