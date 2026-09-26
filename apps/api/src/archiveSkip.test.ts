@@ -23,8 +23,9 @@ test('the skip is gated on the SAME fleet gate as the reaper', () => {
   const fn = src.slice(src.indexOf('export async function attachArchiveRefs'));
   expect(fn).toContain('fleetGateCached()');
   expect(fn).toContain('if (!gate.ok) return rows;');
-  // And on the flag, so it ships off with everything else.
-  expect(fn).toContain('cfgBool(K.ARCHIVE_REAP)');
+  // Its OWN flag: the skip must be enableable without arming the reaper.
+  expect(fn).toContain('cfgBool(K.ARCHIVE_SKIP_TAR)');
+  expect(fn).not.toContain('cfgBool(K.ARCHIVE_REAP)');
 });
 
 test('it hands over only refs snapRefsPayloadFor allows', () => {

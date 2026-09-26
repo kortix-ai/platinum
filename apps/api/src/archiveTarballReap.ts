@@ -329,6 +329,11 @@ export async function reapArchiveTarballs(opts: { dryRun: boolean; limit?: numbe
 // CAS already holds these bytes. So the control plane tells it: attach the refs
 // to the command, and a host that can verify them skips the tar entirely.
 //
+// Gated by flags.archive_skip_tarball_when_refs, SEPARATE from the reaper's
+// flag. Writing one fewer object and deleting one that exists are not the same
+// risk, and tying them to one switch would mean you cannot stop the bleed
+// without also arming the delete.
+//
 // WHY AT POLL AND NOT AT ENQUEUE. A stop's refs upload is asynchronous, so a
 // command queued at stop time can be older than the refs that describe it.
 // Attaching at dispatch reads the freshest state, and it is also the only place
@@ -363,7 +368,11 @@ export async function attachArchiveRefs(rows: any[]): Promise<any[]> {
   if (!Array.isArray(rows) || rows.length === 0) return rows;
   const archives = rows.filter(r => r?.op === 'sandbox.archive' && r?.sandbox_id);
   if (archives.length === 0) return rows;
-  if (!cfgBool(K.ARCHIVE_REAP)) return rows;
+  // Its OWN flag, not the reaper's. Not writing a duplicate and deleting an
+  // existing one are different risks: this half creates nothing and destroys
+  // nothing, so it can be turned on as soon as the fleet carries the reader,
+  // while deletion waits for whenever someone wants it.
+  if (!cfgBool(K.ARCHIVE_SKIP_TAR)) return rows;
   const gate = await fleetGateCached();
   if (!gate.ok) return rows;
 
