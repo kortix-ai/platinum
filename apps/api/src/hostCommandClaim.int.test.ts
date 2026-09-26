@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
-import { claimHostCommands, ARCHIVE_CLAIM_INFLIGHT_PER_HOST as CAP } from './hostCommandClaim';
+import { claimHostCommands, OFFLOAD_CLAIM_INFLIGHT_PER_HOST as CAP } from './hostCommandClaim';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '', HOST = '';
@@ -37,9 +37,9 @@ async function poll(max = 8): Promise<{ id: string; op: string }[]> {
   return rows.map((r: any) => ({ id: r.id, op: r.op }));
 }
 
-const held = async () => Number((await pg!`
+const held = async (op = 'sandbox.archive') => Number((await pg!`
   SELECT count(*)::int n FROM host_commands
-   WHERE host_id = ${HOST} AND op = 'sandbox.archive' AND status = 'in_progress'`)[0]!.n);
+   WHERE host_id = ${HOST} AND op = ${op} AND status = 'in_progress'`)[0]!.n);
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -73,21 +73,22 @@ dbTest('an archive burst reaches the host CAP at a time, and other work is not h
   for (let i = 0; i < 10; i++) got.push(...await poll(4));
 
   // UPDATE ... RETURNING has no order; which ones matters, not how they list.
+  // The backup shares the offload budget, so archives get what it leaves.
   const gotArchives = got.filter((r) => r.op === 'sandbox.archive').map((r) => r.id).sort();
-  expect(gotArchives).toEqual(archives.slice(0, CAP).sort()); // oldest first, and no more
+  expect(gotArchives).toEqual(archives.slice(0, CAP - 1).sort()); // oldest first, and no more
   expect(got.map((r) => r.id)).toContain(backup);
   expect(got.map((r) => r.id)).toContain(stop);
-  expect(await held()).toBe(CAP);
+  expect(await held()).toBe(CAP - 1);
 
   // The rest wait as 'pending', where no visibility clock is running.
   const [{ n: pending }] = await pg!`SELECT count(*)::int n FROM host_commands
      WHERE id = ANY(${archives}) AND status = 'pending' AND picked_at IS NULL`;
-  expect(pending).toBe(20 - CAP);
+  expect(pending).toBe(20 - (CAP - 1));
 
-  // One finishes: exactly one more is handed out, the next oldest.
-  await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${archives[0]}`;
+  // The backup finishes: exactly one more archive is handed out, the next oldest.
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${backup}`;
   const next = (await poll(8)).filter((r) => r.op === 'sandbox.archive').map((r) => r.id);
-  expect(next).toEqual([archives[CAP]]);
+  expect(next).toEqual([archives[CAP - 1]]);
   expect(await held()).toBe(CAP);
 
   // A delivery the host never acked is redelivered, not counted as held AND
@@ -97,6 +98,36 @@ dbTest('an archive burst reaches the host CAP at a time, and other work is not h
   const redelivered = (await poll(8)).filter((r) => r.op === 'sandbox.archive').map((r) => r.id);
   expect(redelivered).toEqual([lost]);
   expect(await held()).toBe(CAP);
+});
+
+dbTest('archives and backups share one budget: backups first, but an archive still gets out', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  // Archives queued BEFORE the backups, so oldest-first alone would favour them.
+  const archives: string[] = [];
+  for (let i = 0; i < 6; i++) archives.push(await enqueue('sandbox.archive', 900 - i));
+  const backups: string[] = [];
+  for (let i = 0; i < 6; i++) backups.push(await enqueue('sandbox.backup', 300 - i));
+
+  const got = (await poll(8)).map((r) => r.id);
+  // Budget full, never past it.
+  expect(await held('sandbox.archive') + await held('sandbox.backup')).toBe(CAP);
+  // Backups first, one slot left for the oldest archive.
+  expect(got.filter((id) => backups.includes(id)).sort()).toEqual(backups.slice(0, CAP - 1).sort());
+  expect(got.filter((id) => archives.includes(id))).toEqual([archives[0]]);
+
+  // Full budget: nothing more goes out however often the host polls.
+  expect(await poll(8)).toEqual([]);
+
+  // A backup finishes: the freed slot goes to the next backup, not an archive
+  // (an archive is already held, so none is reserved).
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${backups[0]}`;
+  expect((await poll(8)).map((r) => r.id)).toEqual([backups[CAP - 1]]);
+
+  // The only archive finishes while backups still wait: an archive is
+  // reserved one slot again, so the backup queue cannot starve them.
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${archives[0]}`;
+  expect((await poll(8)).map((r) => r.id)).toEqual([archives[1]]);
+  expect(await held('sandbox.archive') + await held('sandbox.backup')).toBe(CAP);
 });
 
 dbTest('an archive fenced behind a delete does not take a slot from one that can run', async () => {

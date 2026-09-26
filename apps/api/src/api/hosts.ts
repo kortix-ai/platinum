@@ -3537,6 +3537,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
     notifyCommand(body.commandId);
+    // A finished offload frees a slot in the claim's offload budget
+    // (hostCommandClaim.ts). Wake the host's long poll so the next queued
+    // archive/backup goes out now, not after the poll's own wait. The two ops
+    // are spelled out rather than read from S3_OFFLOAD_OPS: a dozen route tests
+    // replace hostCommandPolicy with mock.module, and a new import from it
+    // fails to link in every one of them.
+    if (origCmd && (origCmd.op === 'sandbox.archive' || origCmd.op === 'sandbox.backup')) wakeHost(hostId);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
     if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
     // Volume mounts follow the sandbox (parked on stop, ended on delete), and

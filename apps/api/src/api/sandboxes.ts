@@ -83,6 +83,7 @@ import { withRetry } from '../db/retry';
 import { enqueueHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
+import { ARCHIVE_OPEN_PER_ORG, ARCHIVE_QUEUE_FULL_RETRY_AFTER_S, lockAndCountOpenArchives, cancelQueuedArchiveCte } from '../archiveAdmission';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
@@ -1040,6 +1041,13 @@ function bumpActivity(sandboxId: string): void {
 // — silent swallow was hiding broken audit logging + missed webhook deliveries.
 function fireForget(label: string, p: Promise<unknown>): void {
   p.catch((e) => console.warn(`[${label}] failed:`, e?.message ?? e));
+}
+
+// /start or /resume on an 'archiving' sandbox whose archive a host already
+// picked up: the host may be tearing the local files down, so it cannot be
+// cancelled. Same 409 as before the queued case became startable.
+function archiveAlreadyRunning(c: any) {
+  return c.json({ error: 'sandbox not stopped/archived: its archive is already running on the host', code: 'conflict', state: 'archiving' }, 409);
 }
 
 // The unarchive hasn't finished, so we must NOT boot the VM. 202 + Retry-After,
@@ -4776,12 +4784,32 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
-    await db.update(sandboxes).set({ state: 'archiving' }).where(eq(sandboxes.id, id));
-    invalidateSbx(id);
-    await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.archive',
-      payload: { sandboxId: id },
+    // Per-org admission (archiveAdmission.ts): count, flip and enqueue under
+    // one org lock, and refuse BEFORE the row leaves 'stopped', so a refused
+    // archive leaves nothing queued and the sandbox still startable. The flip
+    // is conditional too: two concurrent /archive calls used to both enqueue.
+    const admitted = await db.transaction(async (tx) => {
+      if (await lockAndCountOpenArchives(tx, sbx.orgId) >= ARCHIVE_OPEN_PER_ORG) return { full: true as const };
+      const [row] = await tx.execute(sqlExpr`
+        UPDATE ${sandboxes} SET state = 'archiving'
+         WHERE id = ${id} AND state = 'stopped' AND deleted_at IS NULL
+         RETURNING host_id`) as Array<{ host_id: string }>;
+      if (!row) return null;
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: id, op: 'sandbox.archive',
+        payload: { sandboxId: id },
+      }, tx);
+      return { hostId: row.host_id };
     });
+    if (admitted && 'full' in admitted) {
+      c.header('Retry-After', String(ARCHIVE_QUEUE_FULL_RETRY_AFTER_S));
+      return err(c, 429, 'archive_queue_full',
+        `this organization already has ${ARCHIVE_OPEN_PER_ORG} archives queued or running; retry once some finish`,
+        { limit: ARCHIVE_OPEN_PER_ORG });
+    }
+    invalidateSbx(id);
+    if (!admitted) return c.json({ error: 'sandbox must be stopped to archive', code: 'conflict' }, 409);
+    wakeHost(admitted.hostId);
     await audit(auth, 'sandbox.archive', id, c);
     return c.json({ id, state: 'archiving' });
   })
@@ -5131,7 +5159,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // though the data was intact. Never-ran failed-starts (failed CREATE,
     // no disk) stay non-startable.
     const retryableFailedStart = sbx.state === 'failed-start' && !!sbx.startedAt;
-    if (sbx.state !== 'stopped' && sbx.state !== 'archived' && !retryableFailedStart) {
+    // 'archiving' gets as far as the claim, which starts it only if no host
+    // has picked up the archive yet (cancelQueuedArchiveCte).
+    if (sbx.state !== 'stopped' && sbx.state !== 'archived' && sbx.state !== 'archiving' && !retryableFailedStart) {
       return c.json({ error: 'sandbox not stopped/archived', state: sbx.state }, 409);
     }
     // Prepaid-credit gate — /start begins new compute exactly like create does;
@@ -5156,15 +5186,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cpu=2 sandbox + 4 start commands). The loser sees a non-stopped/archived
     // row → 0 rows → 409. sbx.state (loaded) still drives the stopped-vs-archived
     // branch below; the winner owns the row from here.
+    //
+    // An 'archiving' row whose archive is still only a pending row here (never
+    // picked) is a stopped sandbox with a queued intent: the same statement
+    // cancels that archive and claims the row, so a queued archive cannot hold
+    // a start hostage. Its local files are untouched, so it takes the plain
+    // stopped path below (needsUnarchive keys on 'archived'/'failed-start').
     const claimed = await db.execute(sqlExpr`
+      WITH ${cancelQueuedArchiveCte(id)}
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
              lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND deleted_at IS NULL
          AND (state IN ('stopped', 'archived')
-              OR (state = 'failed-start' AND started_at IS NOT NULL))
+              OR (state = 'failed-start' AND started_at IS NOT NULL)
+              OR (state = 'archiving' AND EXISTS (SELECT 1 FROM cancelled_archive)))
        RETURNING id`);
-    if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
+    if (!(claimed as any[]).length) {
+      if (sbx.state === 'archiving') return archiveAlreadyRunning(c);
+      return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
+    }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
@@ -6410,7 +6451,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
       : (await loadSbx(c)).sbx;
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
+    // 'archiving': see /start — the claim starts it only if the archive is
+    // still queued here.
+    if (sbx.state !== 'stopped' && sbx.state !== 'archived' && sbx.state !== 'archiving') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
     }
     // Prepaid-credit gate — /resume starts compute exactly like /start. Gated
@@ -6432,12 +6475,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     const resumeClaim = await db.execute(sqlExpr`
+      WITH ${cancelQueuedArchiveCte(id)}
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
              lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
+       WHERE id = ${id} AND deleted_at IS NULL
+         AND (state IN ('stopped', 'archived')
+              OR (state = 'archiving' AND EXISTS (SELECT 1 FROM cancelled_archive)))
        RETURNING id`);
-    if (!(resumeClaim as any[]).length) return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
+    if (!(resumeClaim as any[]).length) {
+      if (sbx.state === 'archiving') return archiveAlreadyRunning(c);
+      return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
+    }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
