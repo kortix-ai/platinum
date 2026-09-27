@@ -385,6 +385,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
+	adoptSent := m.adoptSnapshot()
 	metaCP, _ := cp.(MetaCP)
 	// The inline commit: metadata rides in the head CAS instead of an S3
 	// wave of its own, and the intent is lazy.
@@ -540,7 +541,8 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		err := safely(func() error {
 			var berr error
 			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
-				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true})
+				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
+				Adopt: adoptSent})
 			return berr
 		})
 		if err != nil {
@@ -707,6 +709,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		tIndex.Round(time.Millisecond), tBlocks.Round(time.Millisecond), tMeta.Round(time.Millisecond), tWave.Round(time.Millisecond),
 		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
 	res.Ref = &ref
+	m.adoptSettled(adoptSent, idx.Adopted)
 	return res, nil
 }
 

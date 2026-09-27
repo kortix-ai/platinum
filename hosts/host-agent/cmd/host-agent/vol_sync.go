@@ -1,0 +1,428 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
+)
+
+// Drive-mode sync (volume.sync): bring a live mount up to the volume's head
+// without swapping its disk.
+//
+//  1. Commit what the mount holds and wait for its merge, so head contains
+//     it (a drive volume's merge keeps both versions of a file two writers
+//     changed). M is the image the guest shows after that commit.
+//  2. Diff M against head H. Every difference is someone else's change, or
+//     a conflict copy of ours the merge placed beside a newer version.
+//  3. Apply it inside the guest, file by file, through the agent's own file
+//     verbs: atomic replace, mkdir, delete. Nothing is unmounted, so open
+//     files and working directories never block it.
+//  4. A path the guest changed after the commit in step 1 (it no longer
+//     matches M) is the user's newer work: a delete leaves it, and a write
+//     moves it aside to a conflict name before writing head's version.
+//  5. Every file written is recorded with vold as a copy of head's version
+//     (Adopt), so the mount's next commit neither re-sends it as its own
+//     change nor lets it replace anything newer.
+
+// volSyncLocks keeps one sync per mount at a time.
+var volSyncLocks sync.Map
+
+func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID string `json:"sandboxId"`
+		MountID   string `json:"mountId"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
+		return nil, fmt.Errorf("volume.sync: invalid payload")
+	}
+	return volSync(ctx, p.SandboxID, p.MountID)
+}
+
+func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, error) {
+	lk, _ := volSyncLocks.LoadOrStore(mountID, &sync.Mutex{})
+	lk.(*sync.Mutex).Lock()
+	defer lk.(*sync.Mutex).Unlock()
+	steps := newVolSteps()
+	var applied, conflicts, kept int
+	defer func() {
+		log.Printf("[perf] %s volume.sync %s applied=%d conflicts=%d kept=%d%s", sandboxID, mountID, applied, conflicts, kept, steps)
+	}()
+	c := volClient()
+	gw := volGW.Load()
+	if c == nil || gw == nil {
+		return nil, errVolUnavailable
+	}
+	mi, err := c.Mount(ctx, mountID, 0)
+	if err != nil {
+		return nil, err
+	}
+	if mi.SandboxID != sandboxID || mi.Closed {
+		return nil, fmt.Errorf("mount %s is not live on %s", mountID, sandboxID)
+	}
+	if mi.ReadOnly {
+		// Nothing to push and nothing the guest may write: a read-only mount
+		// catches up by a disk swap, which waits for its open files.
+		return volPull(ctx, sandboxID, mountID, nil)
+	}
+
+	// 1. Commit, and wait for it to be in head.
+	m := mi.BaseRef
+	if !mi.Clean {
+		res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
+		if err != nil {
+			return nil, err
+		}
+		if res.Ref != nil {
+			m = *res.Ref
+		}
+		steps.mark("commit")
+	}
+	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
+	if err != nil || hr.Head.ImageSha == "" {
+		return nil, fmt.Errorf("sync: head: %v", err)
+	}
+	h := hr.Head
+	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}
+	if h.CommitID == m.CommitID || h.IndexSha == m.IndexSha {
+		return out, nil
+	}
+	steps.mark("head")
+
+	// 2. What head has that the guest does not.
+	st := gw.BlockStore()
+	mIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(m))
+	if err != nil {
+		return nil, fmt.Errorf("sync: mount index: %w", err)
+	}
+	hIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(h))
+	if err != nil {
+		return nil, fmt.Errorf("sync: head index: %w", err)
+	}
+	_ = volimg.PrefetchDiff(ctx, mIdx, hIdx)
+	changes, err := volimg.Diff(ctx, mIdx, hIdx)
+	if err != nil {
+		return nil, fmt.Errorf("sync: diff: %w", err)
+	}
+	steps.mark("diff")
+	if len(changes) == 0 {
+		return out, nil
+	}
+	var hImg *volimg.ImageMap
+	img := func() (*volimg.ImageMap, error) {
+		if hImg == nil {
+			x, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(h))
+			if err != nil {
+				return nil, err
+			}
+			hImg = x
+		}
+		return hImg, nil
+	}
+
+	// 3/4. Apply: deletes deepest first, then writes shallowest first.
+	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	var dels, writes []volimg.Change
+	for _, ch := range changes {
+		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) {
+			continue
+		}
+		if ch.Del {
+			dels = append(dels, ch)
+		} else {
+			writes = append(writes, ch)
+		}
+	}
+	sort.SliceStable(dels, func(i, j int) bool { return volimg.Depth(dels[i].Path) > volimg.Depth(dels[j].Path) })
+	sort.SliceStable(writes, func(i, j int) bool { return volimg.Depth(writes[i].Path) < volimg.Depth(writes[j].Path) })
+
+	for _, ch := range dels {
+		local, err := g.stat(ctx, ch.Path)
+		if err != nil {
+			return nil, err
+		}
+		if !local.exists {
+			continue
+		}
+		if !local.matches(ch.B) {
+			kept++ // changed here since the commit: the user's newer work stays
+			continue
+		}
+		if err := g.remove(ctx, ch.Path, ch.B.Type == volimg.TypeDir); err != nil {
+			// A directory that gained files here keeps them.
+			log.Printf("[host-agent] %s: sync %s: keep %s: %v", sandboxID, mountID, ch.Path, err)
+			kept++
+			continue
+		}
+		applied++
+	}
+	var adopt []vold.AdoptEntry
+	for _, ch := range writes {
+		e := ch.M
+		local, err := g.stat(ctx, ch.Path)
+		if err != nil {
+			return nil, err
+		}
+		if local.exists && !local.matches(ch.B) {
+			if local.isDir && e.Type == volimg.TypeDir {
+				continue // both have the directory
+			}
+			if local.isDir {
+				kept++ // a file over a directory the user fills: leave it
+				continue
+			}
+			// The user changed this path after the commit: keep their
+			// version under a conflict name, then write head's.
+			if err := g.moveAside(ctx, ch.Path); err != nil {
+				return nil, err
+			}
+			conflicts++
+		}
+		switch e.Type {
+		case volimg.TypeDir:
+			if err := g.mkdir(ctx, ch.Path, e); err != nil {
+				return nil, err
+			}
+		case volimg.TypeSymlink:
+			if err := g.symlink(ctx, ch.Path, e.Target); err != nil {
+				return nil, err
+			}
+		case volimg.TypeFile:
+			x, err := img()
+			if err != nil {
+				return nil, fmt.Errorf("sync: head image: %w", err)
+			}
+			a, err := g.writeFile(ctx, ch.Path, e, func(w io.Writer) error {
+				return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
+			})
+			if err != nil {
+				return nil, err
+			}
+			adopt = append(adopt, a)
+		default:
+			continue // devices, fifos and sockets are not synced
+		}
+		applied++
+	}
+	steps.mark("apply")
+
+	// 5. The copies are head's versions, not this writer's changes.
+	if len(adopt) > 0 {
+		if err := c.Adopt(ctx, mountID, mi.Generation, adopt); err != nil {
+			return nil, fmt.Errorf("sync: adopt: %w", err)
+		}
+	}
+	volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: h.CommitID,
+		BaseCommitID: mi.BaseCommitID, DeviceID: mi.Device.CHID, Serial: mi.Device.Serial})
+	out["applied"], out["conflicts"] = applied, conflicts
+	return out, nil
+}
+
+// volGuestFS drives the in-VM agent's file verbs under one mount path.
+type volGuestFS struct {
+	sandboxID string
+	root      string
+}
+
+type volLocal struct {
+	exists, isDir bool
+	size, mtimeMs int64
+}
+
+// matches reports whether the guest still holds exactly what the index
+// entry describes (nil: the path did not exist).
+func (l volLocal) matches(e *volimg.Entry) bool {
+	if e == nil {
+		return !l.exists
+	}
+	if !l.exists || l.isDir != (e.Type == volimg.TypeDir) {
+		return false
+	}
+	if l.isDir {
+		return true
+	}
+	return l.size == int64(e.Size) && l.mtimeMs == e.MtimeNs/1_000_000
+}
+
+type volGuestFileReq struct {
+	Op        string   `json:"op"`
+	Path      string   `json:"path,omitempty"`
+	Size      int64    `json:"size,omitempty"`
+	Mode      uint32   `json:"mode,omitempty"`
+	Recurse   bool     `json:"recurse,omitempty"`
+	Cmd       []string `json:"cmd,omitempty"`
+	TimeoutMs int      `json:"timeout_ms,omitempty"`
+}
+
+type volGuestFileResp struct {
+	OK       bool   `json:"ok"`
+	Error    string `json:"error,omitempty"`
+	Stderr   string `json:"stderr,omitempty"`
+	ExitCode int    `json:"exit_code"`
+	Size     int64  `json:"size,omitempty"`
+	IsDir    bool   `json:"is_dir,omitempty"`
+	Mtime    int64  `json:"mtime,omitempty"`
+}
+
+func (g volGuestFS) abs(p string) string { return path.Join(g.root, p) }
+
+// call sends one request, then body (size bytes) when given.
+func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Writer) error, timeout time.Duration) (volGuestFileResp, error) {
+	var out volGuestFileResp
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < timeout {
+		timeout = time.Until(dl)
+	}
+	if timeout <= 0 {
+		return out, context.DeadlineExceeded
+	}
+	conn, err := dialGuestVsock(jailDirFor(g.sandboxID), guestPort, 3*time.Second)
+	if err != nil {
+		return out, err
+	}
+	defer conn.Close()
+	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	if err := writeJSON(conn, r); err != nil {
+		return out, err
+	}
+	if body != nil {
+		cw := &countWriter{w: conn}
+		if err := body(cw); err != nil {
+			return out, err
+		}
+		if cw.n != r.Size {
+			return out, fmt.Errorf("%s %s: sent %d of %d bytes", r.Op, r.Path, cw.n, r.Size)
+		}
+	}
+	if err := readJSON(conn, &out, timeout); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (g volGuestFS) stat(ctx context.Context, p string) (volLocal, error) {
+	r, err := g.call(ctx, volGuestFileReq{Op: "stat_file", Path: g.abs(p)}, nil, 10*time.Second)
+	if err != nil {
+		return volLocal{}, err
+	}
+	if !r.OK {
+		if strings.Contains(r.Error, "no such file") || strings.Contains(r.Error, "not a directory") {
+			return volLocal{}, nil
+		}
+		return volLocal{}, fmt.Errorf("guest stat %s: %s", p, r.Error)
+	}
+	return volLocal{exists: true, isDir: r.IsDir, size: r.Size, mtimeMs: r.Mtime}, nil
+}
+
+func (g volGuestFS) exec(ctx context.Context, cmd ...string) error {
+	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: cmd, TimeoutMs: 20_000}, nil, 25*time.Second)
+	if err != nil {
+		return err
+	}
+	if !r.OK && r.Error != "" {
+		return fmt.Errorf("guest %s: %s", cmd[0], r.Error)
+	}
+	if r.ExitCode != 0 {
+		return fmt.Errorf("guest %s: exit %d: %s", cmd[0], r.ExitCode, strings.TrimSpace(r.Stderr))
+	}
+	return nil
+}
+
+func (g volGuestFS) remove(ctx context.Context, p string, dir bool) error {
+	r, err := g.call(ctx, volGuestFileReq{Op: "delete_path", Path: g.abs(p)}, nil, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	if !r.OK && !strings.Contains(r.Error, "no such file") {
+		return errors.New(r.Error)
+	}
+	return nil
+}
+
+func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error {
+	r, err := g.call(ctx, volGuestFileReq{Op: "mkdir", Path: g.abs(p), Mode: e.Mode & 0o7777}, nil, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	if !r.OK {
+		return fmt.Errorf("guest mkdir %s: %s", p, r.Error)
+	}
+	return g.chown(ctx, p, e)
+}
+
+func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error {
+	if e.UID == 0 && e.GID == 0 {
+		return nil
+	}
+	return g.exec(ctx, "chown", "-h", fmt.Sprintf("%d:%d", e.UID, e.GID), g.abs(p))
+}
+
+func (g volGuestFS) symlink(ctx context.Context, p, target string) error {
+	return g.exec(ctx, "ln", "-sfn", target, g.abs(p))
+}
+
+// moveAside renames the guest's own version of p to a free conflict name.
+func (g volGuestFS) moveAside(ctx context.Context, p string) error {
+	dir, name := volimg.ParentOf(p), volimg.BaseOf(p)
+	stem, ext := name, ""
+	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
+		stem, ext = name[:i], name[i:]
+	}
+	tag := time.Now().UTC().Format("2006-01-02 1504")
+	for n := 1; n < 100; n++ {
+		label := "conflict " + tag
+		if n > 1 {
+			label += fmt.Sprintf(" %d", n)
+		}
+		cand := volimg.Join(dir, stem+" ("+label+")"+ext)
+		l, err := g.stat(ctx, cand)
+		if err != nil {
+			return err
+		}
+		if !l.exists {
+			return g.exec(ctx, "mv", "-n", g.abs(p), g.abs(cand))
+		}
+	}
+	return fmt.Errorf("no free conflict name for %s", p)
+}
+
+// writeFile replaces p atomically with head's content and returns the
+// adoption record: the stat the file has once written.
+func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, body func(io.Writer) error) (vold.AdoptEntry, error) {
+	timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
+	r, err := g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(p), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	if err != nil {
+		return vold.AdoptEntry{}, err
+	}
+	if !r.OK {
+		return vold.AdoptEntry{}, fmt.Errorf("guest write %s: %s", p, r.Error)
+	}
+	if err := g.chown(ctx, p, e); err != nil {
+		return vold.AdoptEntry{}, err
+	}
+	l, err := g.stat(ctx, p)
+	if err != nil {
+		return vold.AdoptEntry{}, err
+	}
+	return vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs}, nil
+}
