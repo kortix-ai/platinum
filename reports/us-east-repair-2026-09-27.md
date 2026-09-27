@@ -368,3 +368,83 @@ Development REST/CLI/MCP calls worked. The failed receipt is retained as
 and passes the 17-test focused origin suites. Broader live retesting and exact release
 receipts remain required. Python dependencies and the QA volume feature gate
 were also missing from the fixture. Browser/flowcheck access remains unavailable.
+
+### Cross-client live follow-up (22:10 UTC)
+
+#1309 merged as `bcb00cf22588bfaf76a409b1bc096306c75c2045`; Development
+deployment **36351070966** passed. It also fixes the typed concurrent-resume
+conflict exposed by its integration CI. The original race assertion is retained.
+
+On that exact serving build, `qa-broad-1790546494682` passed TypeScript binary,
+ranged, atomic and searched files; a real watch event; managed binary stdin and
+logs, offset continuation, signal/deadline exits and SSE; PTY resize; Python
+sync/async execution and files; CLI live operations and binary transfer; MCP
+stdio/confinement; key scope/escalation/revocation/expiry; and origin-observed
+secret injection, guest non-disclosure, restricted egress and detach. The earlier
+secret-create refusal was the intended owner/admin gate on a userless fixture
+key. The corrected fixture uses an expiring key attributed to the QA owner.
+
+Two checks remain blocking rather than being converted to skips:
+
+- Individual signed-preview revocation was ineffective because the host edge
+  deliberately has no database access, while its revocation set depended on
+  polling PostgreSQL. #1312 adds a bounded, fail-closed gateway revocation check
+  for HTTP and WebSocket admission. Exact Development live proof is pending.
+- Development volume hosts use `prod/` in bucket `daytonah`, while the CP uses
+  `dev/`. The canonical-empty record belongs to the host fingerprint; the CP
+  attempted to copy a missing `dev/vol/_platform/empty/10/image.json`. #1313
+  tracks the namespace repair and missing placement guard. Production uses a
+  different bucket/region. No host storage namespace was changed: the two hosts
+  hold 16 running, seven stopped and seven archived non-QA sandboxes whose
+  historical template/chunk/backup reads must survive any migration.
+
+Independent 22:10 UTC cleanup proof found all 23 matching QA sandboxes deleted,
+12 matching templates deprecated (the intended soft-deletion contract), all
+nine matching keys revoked, no live QA volumes/secrets, erased secret-version
+ciphertext, and no matching guest directories/processes on either Development
+host. Volume flags are back to their original disabled state and the temporary
+QA override is absent. No replication-cluster directories or rollback timers
+remain; the serving PostgreSQL retains `wal_level=replica`.
+
+#1310 preserves the broader executable client suite and explicit coverage gaps.
+The broad promotion gate is still not green. Production promotion remains held.
+
+### Development storage repair and preview deployment (22:29 UTC)
+
+#1312 passed fresh full CI and merged as
+`574f75e94cf386305735bcaaf1e4c57b9cb91c2e`. Its exact Development deployment
+**36354942456** passed. #1314 adds the CP/host volume storage-identity placement
+guard; its merge and live proof are still pending.
+
+The operational namespace repair passed in `qa-storage-prefix-1790547925213`:
+
+- Drained one Development host at a time, waited for active host commands,
+  checked long-running operations and uninterruptible threads, backed up
+  `host.env` root-only, and changed only the Development bucket prefix to `dev`.
+- Both agents returned fresh volume-v2 heartbeats with the CP's fingerprint
+  and reachable private RPC. Both were restored to `ready`.
+- All 16 pre-existing guest processes retained their original PIDs across the
+  two restarts; the live QA neighbour retained its PID and checksum too.
+- An old-prefix archived guest and a stopped guest resumed with the same
+  random-byte checksums; the old-prefix `pt-base` template booted afterward.
+  CAS reads derive their prefix from stored manifest keys. Explicit historic
+  archive/backup keys and all old objects were retained.
+- All four repair guests were deleted and the temporary key revoked. Two
+  earlier template-minimum preflights and one host-self authorization preflight
+  failed before any host mutation; their receipts and cleanup were retained.
+
+The independent volume-flag rollback now invokes the existing atomic config
+functions under the Development CP runtime identity. Its idempotent preflight,
+execution and public API readback passed; the temporary timer/script were
+removed. The prior public-admin 403 path is no longer the rollback dependency.
+
+At 22:27 UTC independent cleanup proved 30 QA sandboxes deleted, 12 templates
+deprecated, all 13 run keys revoked, secret-version ciphertext erased, bindings
+revoked, no live QA mounts/webhooks/commands, no guest directory/process residue
+on either host, and restored volume flags. A later client run must obtain its
+own fresh cleanup proof.
+
+Production read-only smoke still passed. Both Production CPs remained on
+`git:9cfbd04f9db0`; all five EU volume hosts and the US host matched their own
+CP's storage fingerprint. US stayed quarantined with zero live guests/volumes,
+42 ready subscriber relations and unchanged apply/sync counters (62,282/398).
