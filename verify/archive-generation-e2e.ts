@@ -17,7 +17,7 @@ async function request(path: string, method = 'GET', body?: unknown, statuses = 
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(120_000),
   });
   const data: any = await response.json();
-  assert.ok(statuses.includes(response.status), `${method} ${path}: ${response.status} ${data?.code ?? ''}`);
+  assert.ok(statuses.includes(response.status), `${method} ${path}: ${response.status} ${data?.code ?? ''} ${String(data?.error ?? '').replaceAll(key!, '[REDACTED]').slice(0, 400)}`);
   return { status: response.status, data };
 }
 
@@ -59,8 +59,8 @@ try {
   pass(`Development QA identity; run=${run}`);
   for (const suffix of ['archive', 'neighbour']) {
     const { data } = await request('/v1/sandboxes', 'POST', {
-      template: 'qa-recorder', name: `${run}-${suffix}`, cpu: 1, ram_mb: 1024,
-      disk_gb: 10, auto_stop_minutes: 30, wait: true,
+      template: 'pt-base', name: `${run}-${suffix}`, cpu: 1, ram_mb: 1024,
+      disk_gb: 4, auto_stop_minutes: 30, wait: true,
     });
     assert.ok(data.id); owned.push(data.id);
     await state(data.id, 'running');

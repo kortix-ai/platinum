@@ -117,9 +117,23 @@ with production-like key distributions. No live unbounded snapshot was requested
 - Initial PR CI run `36328433914`: all test jobs passed; the injected archive
   insertion race and duplicate-IP lock race executed against PostgreSQL.
 - Local verification is limited to lightweight syntax/contract checks.
+- Baseline live run `qa-archive-generation-1790522561596` on the previous
+  Development release reproduced the public admission race: epoch 1 preserved
+  its bytes; epoch 2 accepted **three of four concurrent archive requests**.
+  The exactly-one-winner assertion remained red. Both guests were deleted and
+  the temporary QA key revoked. An earlier fixture attempt requested less RAM
+  than `qa-recorder` requires; the shell-only suite now uses `pt-base` instead.
 - `verify/archive-generation-e2e.ts` is the Development-only live check: three
   distinct archive epochs with random-byte checksums, concurrent archive requests,
   start-during-upload and a continuously running neighbour; cleanup is asserted.
 - Final CI, exact-SHA deployments, promotions and live results are recorded in
   the PR release receipt after verification. Branch state alone is not deployment
   proof.
+
+Further read-only census: no kernel OOM, hardware-error, I/O-error, filesystem
+corruption or NVMe-reset matches appeared on the CP or any of the five hosts
+after 11:15:08 UTC. A separate `.122` kernel read since September 26 also found
+none; this does not identify the earlier guest inode fault's cause. Four dormant
+`failed-start` rows predate this rollout: two have archive/descriptor pointers
+(one also a successful backup), two have no recorded off-host recovery source.
+They were not automatically restored or overwritten.
