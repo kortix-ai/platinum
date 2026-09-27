@@ -173,11 +173,13 @@ else
   bad "the schema matches the code" "$DRIFT migration(s) this build declares are NOT applied — it is serving a schema it does not describe"
 fi
 if printf '%s' "$M" | grep -q '^platinum_region_info.*global_db="separate"'; then
-  for g in platinum_global_replication_lag_bytes platinum_audit_outbox_pending platinum_global_db_circuit_open; do
+  for g in platinum_global_replication_lag_bytes platinum_global_replication_healthy platinum_global_replication_position_known platinum_global_replication_progress_age_s platinum_global_replication_apply_errors_total platinum_global_replication_sync_errors_total platinum_audit_outbox_pending platinum_global_db_circuit_open; do
     printf '%s' "$M" | grep -q "^$g" && ok "$g is exported" || bad "$g" "missing while the global database is separate"
   done
   LAG=$(printf '%s' "$M" | awk '/^platinum_global_replication_lag_bytes/{print $2}')
-  [ "${LAG:-0}" -ge 0 ] 2>/dev/null && ok "replication is being measured (lag ${LAG} bytes)" || bad "replication lag" "reads ${LAG:-unset}"
+  [ "${LAG:--1}" -ge 0 ] 2>/dev/null && ok "replication is being measured (lag ${LAG} bytes)" || bad "replication lag" "reads ${LAG:-unset}"
+  REPL_HEALTH=$(printf '%s' "$M" | awk '/^platinum_global_replication_healthy /{print $2; exit}')
+  [ "$REPL_HEALTH" = "1" ] && ok "replication progress is healthy" || bad "replication progress" "healthy=${REPL_HEALTH:-unset}; inspect positions, stalled age, table readiness and error counters"
   PEND=$(printf '%s' "$M" | awk '/^platinum_settlement_outbox_pending/{print $2}')
   OLD=$(printf '%s' "$M" | awk '/^platinum_settlement_outbox_oldest_pending_age_s/{print $2}')
   if [ "${OLD:-0}" -lt 600 ] 2>/dev/null; then ok "settlement backlog is current (${PEND:-0} pending, oldest ${OLD:-0}s)"
