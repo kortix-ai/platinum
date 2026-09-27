@@ -62,9 +62,11 @@ grep -Fq 'for i in \$(seq 1 20); do' "$DEPLOY"
 grep -Fq '[ \"\$agent_processes\" -eq 1 ] && break' "$DEPLOY"
 
 WORKFLOW="$ROOT/.github/workflows/deploy-hosts.yml"
-grep -Fq "https://api-dev.platinum.dev" "$WORKFLOW"
-grep -Fq "https://api-staging.platinum.dev" "$WORKFLOW"
-grep -Fq "https://api.platinum.dev" "$WORKFLOW"
+# The origin is the owning regional CP's runtime value, not a lane-wide apex.
+# regional-deployment.test.sh proves US selection and wrong-region refusal.
+grep -Fq 'owner=$(bash infra/scripts/resolve-host-cp.sh "$host")' "$WORKFLOW"
+grep -Fq "expected_origin=\$(printf '%s' \"\$owner\" | jq -er '.origin')" "$WORKFLOW"
+grep -Fq 'PT_EXPECT_CONTROL_PLANE_URL="$expected_origin" infra/deploy-hosts.sh "$host"' "$WORKFLOW"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT

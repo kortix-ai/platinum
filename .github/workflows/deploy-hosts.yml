@@ -63,6 +63,11 @@ on:
       - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
       - 'infra/scripts/verify-control-plane-manifest.sh'
       - 'infra/scripts/verify-host-agent-readback.sh'
+      - 'infra/scripts/select-cp-targets.py'
+      - 'infra/scripts/read-cp-runtime.sh'
+      - 'infra/scripts/cp-runtime-read.py'
+      - 'infra/scripts/resolve-host-cp.sh'
+      - 'infra/test/regional-deployment.test.sh'
       - 'infra/test/verify-host-agent-readback.test.sh'
       - 'infra/scripts/cleanup-legacy-volume-units.sh'
       - 'infra/test/cleanup-legacy-volume-units.test.sh'
@@ -92,6 +97,10 @@ on:
       hosts:
         description: 'Optional explicit space-separated public IPs; blank uses that GitHub Environment HOSTS variable'
         required: false
+      cp_alias:
+        description: 'Optional configured regional CP alias; requires explicit hosts and proves their regional ownership before mutation'
+        required: false
+        type: string
       legacy_volume_cleanup:
         description: 'Stop and disable retired volume units (JuiceFS, storage node, object-FUSE) on each rolled host.'
         type: boolean
@@ -217,6 +226,22 @@ jobs:
             fi
           done
 
+      - name: Select configured control plane targets
+        id: cp
+        env:
+          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_ALIAS: ${{ inputs.cp_alias }}
+          EXPLICIT_HOSTS: ${{ inputs.hosts }}
+          CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CP_ALIAS" ] && [ -z "$(printf %s "$EXPLICIT_HOSTS" | tr -d '[:space:]')" ]; then
+            echo '::error::a regional CP selection requires explicit host targets'; exit 1
+          fi
+          selected=$(python3 infra/scripts/select-cp-targets.py)
+          echo "hosts=$selected" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$CP_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+
       - name: Reconcile the target list against the live fleet
         # A host list in a GitHub variable rots, and the dangerous rot is SILENT:
         # a roll that succeeds having touched 1 of 3 hosts still prints "all
@@ -228,36 +253,25 @@ jobs:
         # stale — a host writes to it on every heartbeat.
         if: ${{ inputs.edge_only != 'true' }}
         env:
-          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_HOSTS: ${{ steps.cp.outputs.hosts }}
           CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
           TARGETS: ${{ steps.target.outputs.hosts }}
           EXPLICIT_HOSTS: ${{ inputs.hosts }}
         run: |
-          set -u
+          set -euo pipefail
           mode=fleet
           [ -n "$(printf %s "${EXPLICIT_HOSTS:-}" | tr -d ' ')" ] && mode=subset
           live=""
-          if [ -n "$(printf %s "${CP_HOSTS:-}" | tr -d '[:space:]')" ]; then
-            # First CP entry is enough — they share one database.
-            cp_target=$(printf '%s\n' $CP_HOSTS | head -1 | cut -d= -f2)
-            printf '%s\n' "${CP_KNOWN_HOSTS:-}" >> ~/.ssh/known_hosts 2>/dev/null || true
-            # /etc/platinum.env is deliberately root-only (0600). The old
-            # probe read it as ubuntu, swallowed the resulting permission
-            # error, and then let a claimed full-fleet roll proceed without
-            # proving that its target list covered the live ready fleet.
-            if ! live=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -i ~/.ssh/deploy "$cp_target" \
-                   "psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -v ON_ERROR_STOP=1 \
-                    -c \"select public_ip from hosts where state = 'ready' and last_heartbeat > now() - interval '5 min'\"" \
-                   2>/dev/null); then
-              if [ "$mode" = fleet ]; then
-                echo "::error::could not read the live fleet from the control plane — refusing an unverified full-fleet roll"
-                exit 1
-              fi
-              echo "::warning::could not read the live fleet from the control plane — explicit subset roll does not claim fleet coverage"
-              exit 0
-            fi
-            live=$(printf '%s' "$live" | tr -d '\r')
-          fi
+          # Regions have separate databases; HA listeners may share one. Query
+          # every selected CP's ACTIVE runtime and union the ready fleet.
+          for pair in $CP_HOSTS; do
+            rows=$(printf "%s\n" "SELECT public_ip FROM hosts WHERE state = 'ready' AND last_heartbeat > now() - interval '5 minutes';" \
+              | bash infra/scripts/read-cp-runtime.sh "${pair#*=}" query) || {
+              echo '::error::could not read a selected regional fleet'; exit 1;
+            }
+            live=$(printf '%s\n%s\n' "$live" "$rows")
+          done
+          live=$(printf '%s\n' "$live" | tr -d '\r' | sed '/^$/d' | sort -u)
           if [ -z "$(printf %s "$live" | tr -d '[:space:]')" ]; then
             if [ "$mode" = fleet ]; then
               echo "::error::the control plane returned no ready hosts — refusing an unverified full-fleet roll"
@@ -275,6 +289,11 @@ jobs:
             echo "::error::the HOSTS variable for this environment is stale — update it to the live fleet above and re-run"
             exit 1
           fi
+          # Explicit subset is not permission to roll a host from the wrong
+          # region. Resolve all owners before building or mutating any host.
+          for host in $TARGETS; do
+            bash infra/scripts/resolve-host-cp.sh "$host" >/dev/null
+          done
 
       - name: Build host binaries (linux/amd64, version-stamped)
         if: ${{ github.event.inputs.edge_only != 'true' }}
@@ -286,7 +305,7 @@ jobs:
         # inactive environment-file value.
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
-          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_HOSTS: ${{ steps.cp.outputs.hosts }}
           CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
           # A control-plane blue/green rollout can take several minutes. Fail
           # closed before host mutation, but wait long enough for the matching
@@ -315,11 +334,10 @@ jobs:
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
-          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_HOSTS: ${{ steps.cp.outputs.hosts }}
           CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
           PT_MANIFEST_VERIFY_ATTEMPTS: '180'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
-          PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || 'https://api.platinum.dev') }}
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
@@ -330,10 +348,8 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a target_hosts <<< "$HOSTS_INPUT"
-          cp_target=$(printf '%s\n' $CP_HOSTS | head -1 | cut -d= -f2)
           printf '%s\n' "${CP_KNOWN_HOSTS:-}" >> ~/.ssh/known_hosts 2>/dev/null || true
           expected_agent="git:${GITHUB_SHA:0:12}"
-          [ -n "$cp_target" ] || { echo "::error::CP_HOSTS is empty"; exit 1; }
           verify_all_cp() {
             local cp_entry candidate_cp
             for cp_entry in $CP_HOSTS; do
@@ -348,8 +364,11 @@ jobs:
             # every mutation on every listener so a later CP release cannot
             # overtake this long serial roll and still let it report green.
             verify_all_cp
+            owner=$(bash infra/scripts/resolve-host-cp.sh "$host")
+            cp_target=$(printf '%s' "$owner" | jq -er '.target')
+            expected_origin=$(printf '%s' "$owner" | jq -er '.origin')
             rollout_started_at=$(date +%s)
-            infra/deploy-hosts.sh "$host"
+            PT_EXPECT_CONTROL_PLANE_URL="$expected_origin" infra/deploy-hosts.sh "$host"
             verify_all_cp
             CP_TARGET="$cp_target" HOST_TARGET="$host" EXPECTED_AGENT_VERSION="$expected_agent" \
               ROLLOUT_STARTED_AT="$rollout_started_at" \
