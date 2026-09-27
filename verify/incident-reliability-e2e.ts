@@ -49,7 +49,7 @@ async function until(path: string, ready: (row: any) => boolean, timeoutMs = 600
 async function exec(id: string, cmd: string) {
   const row = await request(`/v1/sandboxes/${id}/exec`, 'POST', { cmd: ['sh', '-c', cmd], timeoutMs: 120_000 });
   const result = row.result ?? row;
-  assert.equal(result.exitCode ?? result.exit_code, 0, `guest command failed on ${id}`);
+  assert.equal(result.exitCode ?? result.exit_code, 0, `guest command failed on ${id}: ${String(result.stderr ?? '').replaceAll(key!, '[REDACTED]').slice(-1200)}`);
   return String(result.stdout ?? '').trim();
 }
 
@@ -162,10 +162,25 @@ try {
   assert.match(await exec(id, 'sha256sum -c /root/backup-proof.sha256; sync'), /OK/);
   pass('archive → CAS unarchive → resume preserves checksummed data');
 
-  await exec(id, 'nohup python3 -m http.server 8765 --directory /root >/tmp/qa-http.log 2>&1 </dev/null &');
+  const server = await request(`/v1/sandboxes/${id}/processes`, 'POST', {
+    cmd: ['python3', '-m', 'http.server', '8765', '--bind', '0.0.0.0', '--directory', '/root'],
+    timeout_ms: 120_000,
+  });
+  assert.ok(server.handle);
+  await exec(id, `python3 - <<'PY'
+import time, urllib.request
+for attempt in range(100):
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:8765/proof', timeout=1) as response:
+            assert response.read().decode() == '${run}'
+        break
+    except OSError:
+        if attempt == 99: raise
+        time.sleep(0.1)
+PY`);
   const exposed = await request(`/v1/sandboxes/${id}/expose`, 'POST', { port: 8765, public: true });
-  const preview = await fetch(`${exposed.url}/proof`, { signal: AbortSignal.timeout(30_000) });
-  assert.ok(preview.ok); assert.equal((await preview.text()).trim(), run);
+  const preview = await fetch(new URL('proof', exposed.url), { signal: AbortSignal.timeout(30_000) });
+  assert.ok(preview.ok, `preview returned ${preview.status} after guest readiness`); assert.equal((await preview.text()).trim(), run);
   await request(`/v1/sandboxes/${id}/expose/8765`, 'DELETE');
   pass('public preview TLS and edge routing');
 } finally {

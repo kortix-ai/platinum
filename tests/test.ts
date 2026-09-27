@@ -57,6 +57,7 @@ const suites: Suite[] = [
   { id: "rest-live", tier: "development", command: ["bash", "verify/feature-matrix-e2e.sh"], description: "Development sandbox data-plane lifecycle" },
   { id: "deep-live", tier: "development", command: ["bash", "verify/e2e-deep.sh"], description: "Development races, boundaries, and orphan checks" },
   { id: "reliability-live", tier: "development", command: ["bun", "verify/incident-reliability-e2e.ts"], description: "QA-only context/spec builds, multipart backup/restore, snapshot, archive, repeated resume and cleanup" },
+  { id: "build-cap-live", tier: "development", command: ["bun", "verify/incident-build-cap-e2e.ts"], description: "Real rootfs grow-to-fit cap refusal; requires temporary QA-only 256 MB cap fixture and command-count readback" },
   { id: "host-reliability", tier: "integration", cwd: "hosts/host-agent", command: ["go", "test", "./internal/s3", "./internal/cas", "./cmd/host-agent"], description: "Linux host storage, integrity gates, retry exhaustion and cancellation (also run by CI)" },
   { id: "secrets-live", tier: "development", command: ["bash", "verify/secrets-live-e2e.sh"], description: "Secret projection and plaintext non-disclosure" },
   { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
@@ -176,7 +177,7 @@ const flows: Flow[] = [
   {
     id: "templates",
     journey: "Build, derive, inspect, cancel, qualify, and delete templates",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "host-reliability", "reliability-live", "sdk-ts", "sdk-py", "rest-live"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "host-reliability", "reliability-live", "build-cap-live", "sdk-ts", "sdk-py", "rest-live"],
     edgeCases: ["name collision", "cancel race", "host cordoned mid-build", "build fencing", "oversized context", "rootfs exceeds org size cap without retry", "ENOSPC hidden behind a long Podman RUN wrapper", "global scope", "delete while in use"],
     recorder: dashboard("Templates"),
   },
