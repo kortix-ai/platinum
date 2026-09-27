@@ -72,7 +72,9 @@ async function child(argv: string[], input?: string, expected = 0) {
 const cli = (...args: string[]) => child(['bun', 'packages/cli/src/main.ts', ...args, '--api-url', base, '--no-input']);
 
 try {
-  assert.equal((await json('/v1/auth/me')).orgId, org);
+  const me = await json('/v1/auth/me');
+  assert.equal(me.orgId, org);
+  assert.ok(me.orgRole === 'owner' || me.orgRole === 'admin', 'QA owner/admin-attributed key required for credential management');
   verifiedIdentity = true;
   sourceVersion = (await json('/')).sourceVersion;
   assert.ok(sourceVersion?.startsWith('git:'), 'serving build must be identifiable');
@@ -341,7 +343,8 @@ try {
     const prefix = kind === 'keys' ? '/v1/auth/api-keys/' : `/v1/${kind}/`;
     for (const id of ids) await check(`cleanup ${kind} ${id}`, async () => {
       await request(prefix + id, 'DELETE', undefined, key, [200, 202, 204, 404]);
-      if (kind !== 'keys') await request(prefix + id, 'GET', undefined, key, [404]);
+      if (kind === 'templates') assert.equal((await json(prefix + id)).state, 'deprecated');
+      else if (kind !== 'keys') await request(prefix + id, 'GET', undefined, key, [404]);
     });
   }
   await rm(scratch, { recursive: true, force: true });

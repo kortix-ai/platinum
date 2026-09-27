@@ -104,6 +104,8 @@ Prerequisites: install/build `packages/sdk-ts`, install `packages/cli` and
 and deletes a fresh Python template with the current guest agent. `PT_TEMPLATE`
 can select a ready rich template with Python and current process/volume support.
 Volumes must be enabled for the QA organization.
+The expiring QA key must be attributed to that organization's owner/admin;
+userless full-scope keys intentionally cannot manage tenant secrets.
 The suite does not change operator feature flags. An operator-scoped temporary
 fixture must restore its original flags and QA override, with an independent
 rollback deadline. Disabled features are failures, never silent passes.
