@@ -448,3 +448,44 @@ Production read-only smoke still passed. Both Production CPs remained on
 `git:9cfbd04f9db0`; all five EU volume hosts and the US host matched their own
 CP's storage fingerprint. US stayed quarantined with zero live guests/volumes,
 42 ready subscriber relations and unchanged apply/sync counters (62,282/398).
+
+### Complete client proof and regional admin follow-up
+
+The complete client run `qa-broad-1790548106051` passed on `git:574f75e94cf3`.
+Its child run `qa-client-surface-1790548109097` passed all 26 checks.
+This includes preview revocation, origin-observed secrets, exact-HMAC webhooks,
+volume commit/restore/fork/tags and guest read-only mount/detach behavior.
+Independent 22:30 UTC cleanup confirmed 32 deleted sandboxes, 13 deprecated
+templates, 16 revoked keys, erased secret ciphertext and zero guest process or
+directory residue. The volume flags and QA override returned to their baseline.
+
+#1314 merged as `7248b0164f51666c5b73fa966011d0968bdd583f`.
+Its exact Development deployment **36356007043** passed.
+#1310 integrated that main state and passed all checks on `e64ac892`.
+It merged as `43397836225a34c1278f9e75fcf96b947d0d1849`.
+The final combined-SHA Development regression remains required before promotion.
+
+Live inspection found the admin overview still queried only EU's regional database.
+#1315 adds regional inventory, incomplete-region reporting and region-aware host actions.
+It also adds per-organization US grants while retaining EU as the home default.
+The operator catalogue includes quarantined regions; customer availability requires
+both the organization's grant and ready capacity.
+
+The follow-up also fixes implicit EU visibility when a granted tenant calls the US API.
+Picker requests now contact only entitled sibling regions.
+Cached answers are separated by the requested region set.
+Focused API and web regressions pass, including real route composition and failed-peer handling.
+The initial web CI failure came from a Bun test import in a TypeScript web test.
+The fixture now uses the repository's Node `.mjs` test pattern.
+Web typecheck passes locally; fresh full CI remains pending.
+The browser is disconnected and the flowcheck skill is unavailable.
+
+The agreed topology is one control-plane machine with blue-green instances per region.
+US already has that layout: green serves, blue is inactive, and restart counts are zero.
+A second control-plane machine is not a prerequisite for selected-organization access.
+US still has one sandbox host; multi-host failover remains unproved.
+
+At 23:13 UTC Production public and authenticated smoke passed.
+US remained on `git:9cfbd04f9db0` with its host quarantined.
+Existing US grants belong only to the operator workspace and the admin organization.
+No customer grants were added during this implementation phase.
