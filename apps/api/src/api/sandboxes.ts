@@ -110,6 +110,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { claimAndEnqueueSandboxArchive } from '../sandboxArchiveAdmission';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -4776,12 +4777,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
-    await db.update(sandboxes).set({ state: 'archiving' }).where(eq(sandboxes.id, id));
+    const commandId = sbx.hostId && await claimAndEnqueueSandboxArchive(db, { sandboxId: id, hostId: sbx.hostId });
+    if (!commandId) return c.json({ error: 'archive already in progress or placement changed', code: 'in_progress' }, 409);
     invalidateSbx(id);
-    await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.archive',
-      payload: { sandboxId: id },
-    });
     await audit(auth, 'sandbox.archive', id, c);
     return c.json({ id, state: 'archiving' });
   })
