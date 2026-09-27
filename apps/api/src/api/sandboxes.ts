@@ -67,7 +67,8 @@ import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion,
 import { PT_REGION } from '../cpRegion';
 import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
 import { residencyFor } from '../templateResidency';
-import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
+import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
+import { regionalCreate } from '../regionalCreate';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
@@ -2078,6 +2079,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const throttled = await spawnThrottled(c, auth);
     if (throttled) return throttled;
     const raw = CreateBody.parse(await c.req.json());
+    const regional = await regionalCreate(c, raw, raw.region ?? undefined, !!raw.image);
+    if (regional) return regional;
 
     // Volumes: parsed and validated before anything is reserved. Resolving them
     // to images (and building a sub_path image) happens just before the spawn
@@ -2328,7 +2331,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       const { resolveImageSpecToTemplate } = await import('./templates');
       try {
-        const { templateId } = await resolveImageSpecToTemplate(raw.image, auth);
+        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth);
         raw.template = templateId;
       } catch (e) {
         return c.json({ error: 'inline-image build failed', detail: (e as Error).message }, 502);
@@ -3497,6 +3500,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
     const paginated = c.req.query('paginated') === 'true';
+    const peers = sandboxListPeers(c);
+    const prefix = peers.length ? offset + limit : limit;
+    // Bound global offset scans instead of turning a large offset into an
+    // unbounded cross-region fetch. Local-only pagination retains its contract.
+    if (peers.length && prefix > 10_000) return c.json({ error: 'regional listing offset exceeds 10000 rows', code: 'pagination_limit' }, 400);
+    const regionalPages = peers.length ? regionalSandboxPages(c, peers, prefix) : Promise.resolve([]);
     // Org scoping. Default for everyone (admin or not) is the active org so
     // the dashboard's org switcher actually changes the visible list. Admins
     // can ask for cross-org explicitly via ?org_id=<id> (specific org) or
@@ -3540,10 +3549,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
-    const rows = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
+    const rows = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where)
+      .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset);
     // Inline-resolve template name for the UI (avoids a separate round-trip per
-    // page render). Bounded to the page (≤200 rows) so a single batched select
-    // is fine.
+    // page render). One batched lookup covers the local page or regional prefix.
     if (rows.length) {
       const tplIds = [...new Set(rows.map(r => r.templateId).filter((v): v is string => !!v))];
       if (tplIds.length) {
@@ -3554,26 +3563,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const out = (rows as any[]).map(withPublicRegion);
 
-    // ?regions=all — the whole fleet from one endpoint. The index is regional
-    // (db/ownership.ts), so a list served here is a list of what is HERE: the
-    // dashboard, which hits one origin, saw zero US sandboxes while the US
-    // region was running them. With this, the other regions are asked the same
-    // question in parallel and their rows are merged (regionFanout.ts).
-    //
-    // Opt-in, because the default shape is an SDK contract and because a caller
-    // that only wants its own region should not pay a cross-ocean round trip.
-    // `unavailable` is always reported rather than swallowed: a fleet view that
-    // silently drops a region looks exactly like a region with nothing in it.
-    if (wantsAllRegions(c) && fanoutPossible()) {
-      const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
-      const merged = mergeRows(out as any[], replies, { limit, sortKey: 'created_at' });
-      if (!paginated) return c.json(merged.rows);
+    // Multi-region organizations see one list automatically, preserving the
+    // existing response shape. EU-only organizations stay local. regions=local
+    // opts out; regions=all explicitly discovers every region. Never hide a
+    // failed peer behind what looks like an empty regional inventory.
+    if (peers.length) {
+      const replies = await regionalPages;
+      const merged = mergeRows(out as any[], replies, { sortKey: 'createdAt' });
+      const page = merged.rows.slice(offset, offset + limit);
+      if (merged.unavailable.length) c.header('x-pt-unavailable-regions', merged.unavailable.map(r => r.region).join(','));
+      if (!paginated) return c.json(page);
       const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
       const localTotal = Number(count ?? 0);
-      const remote = replies.reduce((n, r) => n + r.rows.length, 0);
+      const remote = replies.reduce((n, r) => n + (r.ok ? r.total ?? 0 : 0), 0);
       return c.json({
-        rows: merged.rows, total: localTotal + remote, offset, limit,
-        has_more: merged.rows.length >= limit,
+        rows: page, total: localTotal + remote, offset, limit,
+        has_more: offset + page.length < localTotal + remote,
         regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable },
       });
     }

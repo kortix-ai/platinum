@@ -66,6 +66,7 @@ const suites: Suite[] = [
   { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
   { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
   { id: "regional-discovery", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/crossRegionProxy.discovery.test.ts"], description: "Separate regional sandbox stores: authenticated read-only owner discovery and exactly one forwarded mutation" },
+  { id: "regional-clients", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/regionalSandboxList.test.ts && bun test src/regionalCreate.test.ts && bun test src/api/regionalCreate.routes.test.ts && bun test src/inlineTemplateName.test.ts && bun test ../web/test/regional-runtime-origin.test.mjs"], description: "Unified regional lists, stable pagination, region admission before builds, isolated image caches and sandbox-pinned browser terminals" },
   { id: "admin-regions", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/adminRegionOverview.test.ts && bun test src/adminHostRegion.test.ts && bun test src/api/admin.regions.test.ts && bun test src/regionFanout.home.test.ts && bun test ../web/test/region-access-client.test.mjs"], description: "Regional fleet visibility, incomplete inventory, caller-authenticated host actions and additive organization grants" },
   { id: "api-origin", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/regions.apiorigin.test.ts && bun test src/regions.apiorigin.override.test.ts"], description: "Sandbox API origins stay in the serving lane; explicit regional origins and peer derivation remain correct" },
   { id: "preview-revocation", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/sandboxProxy.revocation.test.ts"], description: "Gateway HTTP and WS reject revoked preview tokens even when host edges have no database access" },
@@ -128,11 +129,14 @@ const flows: Flow[] = [
   {
     id: "region-serves-itself",
     journey: "A second region serves its own traffic, with one endpoint over the whole fleet",
-    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "regional-discovery", "replication-health", "replication-health-live", "region-live"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "regional-discovery", "regional-clients", "sdk-ts", "sdk-py", "cli", "mcp", "replication-health", "replication-health-live", "region-live"],
     edgeCases: [
       "an image the region has never seen must build there",
       "a template whose chunks live elsewhere is refused with the reason, or booted because it was replicated — never placed and then failed at materialize",
       "?regions=all merges every region and NAMES any that did not answer",
+      "enabled organizations see unified default lists; EU-only lists make no peer request",
+      "global offsets apply once after merge; local Date rows and peer JSON rows share chronological ordering",
+      "ungranted builds fail before side effects; foreign creates forward once; EU image-cache names remain unchanged",
       "a sandbox in another region is still actionable from this endpoint (WebSocket upgrades are not)",
       "a missing local row is discovered by authenticated read before exactly one mutation; hostless local rows stay local",
       "cross-tenant or revoked credentials never inherit a cached ownership verdict",
@@ -140,7 +144,8 @@ const flows: Flow[] = [
       "a live replication worker or fresh keepalive cannot mask null positions, stalled confirmed flush or rising apply/sync errors",
       "an idle caught-up publisher does not falsely report a progress stall; historical errors remain visible after repair",
     ],
-    gap: "Live cross-region proof requires separate regional databases, configured api_origin values and PT_REGIONAL_API=1; Development currently has one regional store. WebSocket clients must use the returned api_url.",
+    recorder: [...dashboard("Sandboxes"), { action: "click", selector: "button:has-text('New sandbox')", caption: "open the existing create drawer" }, { action: "expect", selector: "[aria-label='Sandbox region']", caption: "enabled multi-region organization sees the region selector" }],
+    gap: "Live cross-region proof requires separate regional databases, configured api_origin values and PT_REGIONAL_API=1; Development currently has one regional store. The region-selector recorder needs a multi-region QA fixture; browser terminal reconnect still lacks a live assertion.",
   },
   {
     id: "region-survives-home-outage",
