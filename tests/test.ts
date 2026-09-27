@@ -200,7 +200,7 @@ const flows: Flow[] = [
     journey: "Create, attach, persist, detach, and delete a volume",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "rest-live", "client-surface-live"],
     edgeCases: ["feature disabled", "cross-organization access", "double attach", "delete while attached", "host mismatch", "sandbox teardown"],
-    recorder: dashboard("Volumes"), gap: "The dashboard surface is feature-gated. Development live volume proof is blocked by CP/host storage-prefix mismatch (#1313); the suite fails rather than skipping it.",
+    recorder: dashboard("Volumes"), gap: "The dashboard surface is feature-gated; live gateway and guest-mount proof requires the QA volume entitlement.",
   },
   {
     id: "network-egress",

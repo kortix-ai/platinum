@@ -106,6 +106,12 @@ can select a ready rich template with Python and current process/volume support.
 Volumes must be enabled for the QA organization.
 The expiring QA key must be attributed to that organization's owner/admin;
 userless full-scope keys intentionally cannot manage tenant secrets.
+
+The full client suite passed on Development `574f75e94cf3` on 2026-09-27
+(`qa-client-surface-1790548109097`), including preview revocation, origin-observed
+secrets, signed lifecycle webhooks and gateway/guest volume persistence. The
+run's failures and repairs are recorded in #1310, #1312 and #1313. This dated
+proof does not replace the exact-SHA gate for later releases.
 The suite does not change operator feature flags. An operator-scoped temporary
 fixture must restore its original flags and QA override, with an independent
 rollback deadline. Disabled features are failures, never silent passes.
