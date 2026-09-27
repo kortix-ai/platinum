@@ -318,3 +318,53 @@ dependency tarball extraction failure before web tests ran. The failed web-unit
 job passed on retry at 19:25:35 without code changes; all checks on evidence
 commit `540acf073ac44ae264f28308d8201bd0e4fb4b3d` were green. Final receipt edits
 have their own subsequent PR checks.
+
+## Subsequent replication-monitoring follow-up
+
+[#1308](https://github.com/kortix-ai/platinum/pull/1308) merged at **20:33 UTC**
+as `cd944581b3fdd1c92a547acded7db28bc1e31e4b`. It replaces the transport-position
+interpretation with the matched publisher slot's confirmed-flush position,
+exposes known/healthy/stalled-progress/readiness gauges and cumulative apply/sync
+error counters, and makes the regional live verifier require healthy progress.
+Both catalogue reads are capped and concurrent scrapes are coalesced. This closes
+the code gap identified above; exact lane deployment receipts are tracked on the
+PR and #1300 separately from the earlier deployed repair checkpoint.
+
+All PR checks passed: Tests **36348050775**, Quality **36348050771**, Secret Scan
+**36348050844**, and the Vercel preview. Focused regressions passed **24/24**.
+Real Development fixture `qa-replication-health-1790540167846` used two disposable
+PostgreSQL clusters and a non-superuser observer. A real apply-error restart loop
+produced 13 errors, a 240-byte backlog and 60-second confirmed-position stall;
+health correctly became zero. Removing the fixture's schema conflict restored
+the marker, zero lag and health=1 while preserving all 13 historical errors.
+Missing/disabled subscriptions and unreachable-publisher observations also
+passed. The subscription, slot and both clusters were removed; Development's
+serving PostgreSQL remained at its original `wal_level=replica` and API health
+passed. A subsequent idle-to-backlog observation-window regression passed too.
+
+At **20:24 UTC**, three read-only runs of the final collector using the actual
+US runtime's two database roles reported healthy known progress, one matching
+subscription, active worker/slot, zero unready tables and unchanged 62,282 / 398
+error counters. Observed lag was 0 / 0 / 2,880 bytes; no new privileges were needed.
+The release gate additionally reruns the disposable-cluster fixture with source
+blobs matched to the exact merge commit before Staging/Production promotion.
+
+### Expanded Development regression gate
+
+At the user's request, promotion was held for broader live E2E coverage.
+`qa-broad-1790541902244` passed the reliability fixture's 13 checks and the
+archive-generation fixture's six checks on Development `git:cd944581b3fd`.
+This includes real context/spec builds, snapshot rollback, clone isolation,
+three stop/resume cycles, off-host backup restore, preview TLS, and three fresh
+archive generations with concurrent admission and neighbour continuity. Owned
+resources were deleted and the temporary QA credential was revoked.
+
+The subsequent cross-client run found a distinct pre-existing routing defect:
+single-region Development advertised Production's default `api_url`, so SDK
+handles received 401s on follow-up file/process calls even though direct
+Development REST/CLI/MCP calls worked. The failed receipt is retained as
+`qa-broad-1790542513790`; its sandbox was deleted and both QA keys revoked.
+[#1309](https://github.com/kortix-ai/platinum/pull/1309) fixes the lane origin
+and passes the 17-test focused origin suites. Broader live retesting and exact release
+receipts remain required. Python dependencies and the QA volume feature gate
+were also missing from the fixture. Browser/flowcheck access remains unavailable.
