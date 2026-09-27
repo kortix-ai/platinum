@@ -242,9 +242,14 @@ try {
       const bad = new URL(url); bad.searchParams.set('t', 'invalid');
       const tampered = await fetch(bad, { signal: AbortSignal.timeout(10_000) }); await tampered.body?.cancel();
       assert.equal(tampered.status, 404); assert.equal(tampered.headers.get('x-pt-edge-verdict'), 'bad-token');
+      const other = await sbx.expose(8080, { ttlSeconds: 180 });
+      assert.ok(other.token && other.token !== exposed.token); sensitive.push(other.token);
       await sbx.revokeExposeToken(exposed.token);
       await until(async () => { const r = await fetch(url, { signal: AbortSignal.timeout(10_000) }); await r.body?.cancel(); return { status: r.status, verdict: r.headers.get('x-pt-edge-verdict') }; }, r => r.status === 404 && r.verdict === 'bad-token', 'preview revocation');
+      const stillValid = await fetch(other.url, { signal: AbortSignal.timeout(10_000) });
+      assert.equal(stillValid.status, 200); assert.equal(await stillValid.text(), run);
       await sbx.unexpose(8080);
+      await until(async () => { const r = await fetch(other.url, { signal: AbortSignal.timeout(10_000) }); await r.body?.cancel(); return r.status; }, status => status === 404, 'port removal');
     } finally { await server.kill(); }
   });
   await check('Secret injection proved at HTTPS origin, guest non-disclosure, restricted egress and detach', async () => {
