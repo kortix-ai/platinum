@@ -66,6 +66,7 @@ const suites: Suite[] = [
   { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
   { id: "regional-discovery", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/crossRegionProxy.discovery.test.ts"], description: "Separate regional sandbox stores: authenticated read-only owner discovery and exactly one forwarded mutation" },
   { id: "api-origin", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/regions.apiorigin.test.ts && bun test src/regions.apiorigin.override.test.ts"], description: "Sandbox API origins stay in the serving lane; explicit regional origins and peer derivation remain correct" },
+  { id: "preview-revocation", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/sandboxProxy.revocation.test.ts"], description: "Gateway HTTP and WS reject revoked preview tokens even when host edges have no database access" },
   { id: "replication-health", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/replicationHealth.test.ts"], description: "Unknown positions, fresh keepalives with stalled flush, growing errors, idle streams and bounded failed scrapes" },
   { id: "replication-health-live", tier: "development", command: ["bun", "verify/replication-health-e2e.ts"], description: "Two disposable Development PostgreSQL clusters: real logical apply-error restart loop, 60-second progress stall and repair" },
   { id: "fleet-chaos", tier: "manual", command: ["bash", "verify/stability-e2e.sh"], description: "Host and control-plane restart recovery" },
@@ -210,8 +211,8 @@ const flows: Flow[] = [
   {
     id: "previews",
     journey: "Expose a port publicly or privately, browse it, revoke it, and auto-resume",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "edge", "host"], suites: ["api-unit", "edge", "sdk-ts", "sdk-py", "mcp", "rest-live"],
-    edgeCases: ["expired token", "revoked generation", "token carrier conflict", "subresource authentication", "WebSocket authentication", "stopped sandbox wake", "wrong region"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "edge", "host"], suites: ["api-unit", "edge", "preview-revocation", "sdk-ts", "sdk-py", "mcp", "rest-live"],
+    edgeCases: ["expired token", "revoked generation", "individual token revoked with database-isolated edge", "revocation catalogue unavailable", "token carrier conflict", "subresource authentication", "WebSocket authentication", "stopped sandbox wake", "wrong region"],
     recorder: dashboard("Sandboxes"), gap: "Private preview subresources and WebSockets are a known unimplemented cookie flow.",
   },
   {
