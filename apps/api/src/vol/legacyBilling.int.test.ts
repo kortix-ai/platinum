@@ -28,7 +28,8 @@ beforeAll(async () => {
   __setVolCopyImpl(async () => {});
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${'b'.repeat(64)} WHERE id = ${hostId}`;
+  const { volStorageFingerprint, volS3 } = await import('./s3');
+  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${volStorageFingerprint(volS3()!.cfg)} WHERE id = ${hostId}`;
   // Every gateway candidate's object store has the empty image a create copies.
   const { volLimits } = await import('../config');
   const size = volLimits(orgId).volMaxGiB;

@@ -7,8 +7,16 @@
 // <prefix>/chunks/, so nothing here is structurally reachable by it.
 
 import { s3Cfg, makeClient, type S3Cfg } from '../s3';
+import { createHash } from 'node:crypto';
 
 export type VolS3 = { cfg: S3Cfg; client: any };
+
+/** Same storage identity as host-agent's volConfigFingerprint (no credentials). */
+export function volStorageFingerprint(cfg: S3Cfg): string {
+  const endpoint = cfg.endpoint.replace(/^https?:\/\//, '').replace(/\/$/, '').toLowerCase();
+  const prefix = cfg.prefix.replace(/^\/+|\/+$/g, '');
+  return createHash('sha256').update(`${endpoint}|${cfg.region}|${cfg.bucket}|${prefix ? prefix + '/' : ''}vol/`).digest('hex');
+}
 
 let cached: { key: string; s3: VolS3 } | null = null;
 
