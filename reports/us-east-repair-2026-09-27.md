@@ -48,6 +48,14 @@ At 17:30 UTC, repaired the separate publication/grant drift:
   normal initial replication with the four authoritative EU epochs. IDs,
   effective timestamps and settings fingerprints match the publisher.
 
+At 18:52 UTC, the first real US volume create exposed a further privilege gap:
+`permission denied for sequence volume_billing_intervals_id_seq`. A complete
+regional-table/sequence check found no regional table DML gaps, but two missing
+sequence USAGE grants: `volume_billing_intervals_id_seq` and
+`volume_merge_jobs_seq_seq`. Backed up the grants and applied USAGE to those two
+regional sequences only. The global pricing-epoch sequence remains denied;
+global-table writes remain denied. The unchanged volume canary then passed.
+
 ## Real identity and storage proof
 
 A temporary, read-only API key minted in EU was accepted in US in **1,036 ms**.
@@ -60,6 +68,14 @@ At 17:49 UTC, read all **eight** US-resident template manifests (seven native,
 one replicated) and checked all **428 unique referenced chunks** in
 `platinum-prod-us`: 428 found, zero errors. This proves object presence; it is
 not a claim that every template has been booted under the new release.
+
+At 18:52:55 UTC, volume run `qa-us-volume-1790535169015` passed create,
+private-gateway write/read of 65,536 bytes with SHA-256 comparison, restore of
+the prior commit after overwrite, and fork with inherited bytes. Both rows
+named `us-east` and its own gateway host. Both volumes were deleted, with zero
+live test rows remaining, and the host returned to quarantine. The first
+pre-repair request also bootstrapped the region's empty volume image through
+completed command `cmd_01M3J356CAREVRDHX78FCCFTJN`.
 
 ## Configuration and private-RPC preparation
 
@@ -131,8 +147,10 @@ backups. No plaintext credentials belong in this report or GitHub.
 - **Deployment enrollment:** `us-cp` is in Production `CP_HOSTS` with its
   authenticated Ed25519 host pin; `23.29.127.142` joined `HOSTS` at 18:33 UTC.
   Existing EU targets remain present.
-- **EU regional routing:** staged `PT_REGIONAL_API=1` in EU `node.env`, preserving
-  its prior file. Scoped EU blue-green run **36340746568** is in progress.
+- **EU regional routing:** `PT_REGIONAL_API=1` is active in EU `node.env`, with its
+  prior file preserved. Scoped EU blue-green run **36340746568** passed. Active
+  runtime and authenticated EU fan-out independently show all six host rows;
+  public and authenticated Production smoke passed.
 - **Guest-level private exec/files and real preview TLS:** pending the regional
   lifecycle canary.
 - **Web:** this change does not change the web app.
@@ -150,6 +168,35 @@ I/O-error, NVMe-reset or EXT4-error matches.
   the intended launch state after each canary.
 - Second CP, second host and multi-node recovery remain separate capacity work.
 - Home-region outage/recovery and regional failover require explicit receipts.
+
+## Canary-discovered cross-region routing repair
+
+Run `qa-us-repair-1790534257501` at 18:37 UTC proved:
+
+- a genuinely nonresident EU template is refused before placement;
+- EU-apex create forwards to US and cold-boots its native template;
+- the replicated EU template cold-boots directly in US;
+- both guests execute successfully through the US endpoint over private RPC.
+
+It then failed EU-apex exec with `404 sandbox_not_found`. The forwarding lookup
+assumed foreign sandbox/host rows existed in its local database, which is false
+with separate regional stores. Both guests were deleted, independently verified
+as no longer live, and the host was quarantined. This was retained as a failed
+canary, not reported as complete readiness.
+
+[#1306](https://github.com/kortix-ai/platinum/pull/1306) fixes ownership
+discovery: when the local row is absent, bounded caller-authenticated GETs prove
+the owning region before forwarding the original mutation once. Local hostless
+rows stay local. Peers reject foreign tenants/revoked credentials themselves;
+no authorization verdict is cached across callers. Timeouts, redirects,
+misidentified rows and ambiguous ownership fail closed.
+
+New real-HTTP peer regressions passed **10/10**; existing routing/cache/create
+tests passed **26/26**. The flow map now has 23 suites. Required CI checks passed
+and the PR merged as `9cfbd04f9db00e624461b52f050fb1c195f4a729`; canonical
+deployment and rerun of the original canary are in progress. Its independent
+Vercel preview reported failure; the CLI could not retrieve build logs because
+no Vercel credential is available. No web application files changed.
 
 The earlier preflight documentation PR #1301 remains separate. Its edge CI
 failed a slow-reader completion assertion (3,040,581 of 4,194,304 bytes, curl

@@ -116,6 +116,11 @@ operational SQL scripts. Never replay the historical destructive
 `bauth_cutover.sql`. After schema changes, reconcile the publication,
 subscription relations and regional read-only grants against
 `apps/api/src/db/ownership.ts`. DDL and privileges do not replicate.
+Check sequence USAGE separately from table DML: the application can have full
+regional-table access while a trigger's `nextval()` still fails. In the
+September 27 repair this blocked volume creation on
+`volume_billing_intervals_id_seq`; `volume_merge_jobs_seq_seq` also needed USAGE.
+Grant only regional sequences to the app role, leaving global copies read-only.
 
 A worker PID or a recent keepalive is insufficient replication proof. Check
 advancing received/applied positions, publisher `confirmed_flush_lsn`, bounded
