@@ -323,7 +323,14 @@ try {
     } finally { await sbx.unexpose(8082); await receiver.kill(); }
   });
   await check('Volumes binary gateway, commit restore, fork isolation and tag lifecycle', async () => {
-    const vol = await json('/v1/volumes', 'POST', { name: run }); owned.volumes.push(vol.id);
+    // New namespaces initialize their canonical empty image asynchronously.
+    // Retry only the documented 503, never a 500 or an accepted create.
+    const vol = await until(async () => {
+      const response = await request('/v1/volumes', 'POST', { name: run }, key, [200, 201, 202, 503]);
+      const body = await response.json() as any;
+      if (response.status === 503) { assert.equal(body.code, 'unavailable'); return null; }
+      assert.ok(body.id); owned.volumes.push(body.id); return body;
+    }, value => value !== null, 'canonical volume storage initialization', 120_000);
     const path = `/v1/volumes/${vol.id}/files/content?path=/probe.bin`;
     const bytes = randomBytes(65536), first = await json(path, 'PUT', bytes); assert.ok(first.commit_id);
     assert.equal(hash(new Uint8Array(await (await request(path)).arrayBuffer())), hash(bytes));
