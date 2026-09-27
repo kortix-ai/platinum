@@ -137,3 +137,48 @@ none; this does not identify the earlier guest inode fault's cause. Four dormant
 `failed-start` rows predate this rollout: two have archive/descriptor pointers
 (one also a successful backup), two have no recorded off-host recovery source.
 They were not automatically restored or overwritten.
+
+## Released and independently verified
+
+PR #1298 merged at `c772f373ca47cc72cfcb7d0a0acc2b657fb893a7`.
+`main`, `staging`, and `prod` all read back at that SHA. The release completed
+at **16:00:29 UTC**; Production's new regional/global leader acquired its leases
+at **15:59:20 UTC**.
+
+| Lane | Promotion | Exact-SHA deployment |
+| --- | --- | --- |
+| Development | main merge | [36329946790](https://github.com/kortix-ai/platinum/actions/runs/36329946790) |
+| Staging | [36330598034](https://github.com/kortix-ai/platinum/actions/runs/36330598034) | [36330611280](https://github.com/kortix-ai/platinum/actions/runs/36330611280) |
+| Production | [36331117235](https://github.com/kortix-ai/platinum/actions/runs/36331117235) | [36331136900](https://github.com/kortix-ai/platinum/actions/runs/36331136900) |
+
+All lanes passed exact-version, public health, manifest, unauthenticated gate,
+authenticated list and TLS checks. Development's first attempt stopped before
+rollout on a Next.js tarball extraction failure; its failed-jobs retry passed.
+The Production promotion workflow's own head is the prior `prod` SHA because
+it was dispatched from that ref; its downstream deployment and serving CP are
+the candidate above. No web or routing change was part of this release.
+
+Live Development run `qa-archive-generation-1790523674348` passed **6/6 checks**:
+three distinct archive epochs, one admitted archive each, observed upload/start
+overlap, latest marker/checksum, neighbour continuity, and cleanup. Independent
+database readback confirms both guests are deleted and no unrevoked
+`qa-postroll-20260927` credential remains. Staging has no sandbox hosts, so this
+runtime proof is Development evidence.
+
+Post-cutover census, **15:59:20–16:38:07 UTC**: 170 completed archives, 102
+backups, 283 starts, 309 stops, 90 unarchives, 30 fetch-snap operations and 21
+creates; **zero failed host commands** and zero pending/in-progress commands
+older than 30 minutes. Serving-CP request logs attribute **43,828 responses and
+one 5xx**, an exec 504; the HTTP follow-up remains open in #1299.
+
+All five Production agents/edges are active with zero restarts and host build
+`git:9e5d56bdb749` (the new release is CP-only). Privileged kernel reads found
+no post-cutover OOM, hardware/I/O/filesystem-corruption or NVMe-reset matches.
+At 16:06 UTC CP PID 2301134 had zero restarts and cgroup current/peak of
+259,399,680/332,644,352 bytes. This has not proved the next daily global S3
+sweep safe, and #1297 remains open. The old inode cause and four dormant
+failed-start rows also remain unresolved.
+
+Release receipt: [PR comment](https://github.com/kortix-ai/platinum/pull/1298#issuecomment-5857749947).
+HTTP addendum: [#1299](https://github.com/kortix-ai/platinum/issues/1299#issuecomment-5857756182).
+US follow-on: [current preflight](us-east-preflight-2026-09-27.md).

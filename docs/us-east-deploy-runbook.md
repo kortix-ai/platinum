@@ -6,6 +6,12 @@ file is only about *getting it there* without a surprise.
 
 Every stage has a gate. A gate that does not pass is a stop, not a note.
 
+For the current inventory, repaired private link, replication/schema drift and
+remaining launch gates, read the [September 27 preflight](../reports/us-east-preflight-2026-09-27.md).
+The historical migration-file mismatch below has since been fixed in
+`infra/deploy-bundle.sh`: it resolves the deploy-only `migrate.env` credential,
+then node/lane overrides, and checks the database identity against the runtime.
+
 ## The promotion model already in the repo
 
 ```

@@ -1,5 +1,16 @@
 # us-east: what is ready, what is not
 
+## Latest verification — 2026-09-27
+
+**Launch remains blocked.** The private link now works after correcting the
+node's tagged/native mismatch, but application private-RPC cutover is pending.
+US replication is stalled, five migrations are missing, software/configuration
+are outside the current Production deployment target set, and inventory is
+still one CP plus one host. See the [current preflight evidence](../reports/us-east-preflight-2026-09-27.md).
+The September 17 results below are historical, not current health proof.
+
+## Historical verification — 2026-09-17
+
 Status on 2026-09-17, measured on the real boxes (CP VPS + node at Hivelocity OGB1, PlanetScale `prod-us-east`, Wasabi `platinum-prod-us`, Frankfurt as the global database).
 
 **Short answer: not yet.** The software is there and it is fast; the region is one host, one control plane, one template, with no warm pool and an unconfigured secret keyring. Nothing below is unknown — each line is something that was run or measured.
