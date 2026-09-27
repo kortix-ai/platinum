@@ -4,9 +4,13 @@ Tracking: [#1300](https://github.com/kortix-ai/platinum/issues/1300).
 Deployment fix: [#1302](https://github.com/kortix-ai/platinum/pull/1302), merged
 as `0baaf93f0bf870e197c92cbce47b6f3d4ded2a0b`.
 
-**Checkpoint: database synchronization and scoped deployments are repaired;
-regional lifecycle verification is in progress.** US is quarantined for the repair. This
-receipt does not advertise customer capacity or claim redundant infrastructure.
+Routing fix: [#1306](https://github.com/kortix-ai/platinum/pull/1306), merged
+as `9cfbd04f9db00e624461b52f050fb1c195f4a729`.
+
+**Final repair checkpoint, 19:53 UTC: both Production CPs serve the routing fix;
+regional lifecycle, signed-preview TLS and the scoped home-database-link recovery
+checks passed.** US is quarantined with zero live guests or volumes. Redundant
+capacity and multi-node recovery remain launch gates.
 
 ## Database repair
 
@@ -107,7 +111,7 @@ hostname-verified TLS returned 401 for an invalid credential and 400 for an
 authenticated malformed RPC, proving transport plus distinct auth outcomes.
 Removed the temporary public-CP source allowance: persistent RPC firewall rules
 now accept only private CP source `172.16.8.2`. Public-source RPC is confirmed
-unreachable. Guest-level exec/files proof follows in the lifecycle canary.
+unreachable. Guest-level exec/files subsequently passed in the lifecycle canary.
 
 Authorized the existing Production CI public identity on the US CP and the
 host's standard `ubuntu` deployment account, retaining existing access.
@@ -118,7 +122,7 @@ Root-only rollback/evidence directory on each US machine:
 schema/ledger, pricing/grants, environment, SSH, certificate/trust and firewall
 backups. No plaintext credentials belong in this report or GitHub.
 
-## Deployment and verification state
+## Initial deployment and verification state (#1302)
 
 - **Commit:** #1302 merged at `0baaf93f0bf8`; blocking PR checks passed after
   updating the deliberate CP compatibility-path contract.
@@ -139,7 +143,7 @@ backups. No plaintext credentials belong in this report or GitHub.
   own head is its preceding ref; the downstream deploy and serving CP are the
   exact `0baaf93f0bf8` candidate.
 - **US CP/host deployment:** scoped US CP **36339592090** and host **36340048471**
-  passed. Both serve `git:0baaf93f0bf8`. Independent readback proved the regional
+  passed. Both then served `git:0baaf93f0bf8`. Independent readback proved the regional
   DB/bucket, canonical shared identity, sole active `region:us-east` lease,
   fresh host heartbeat, private address and working host reachability after the
   certificate repair. US public health/manifest/auth-gate/authenticated listing
@@ -151,8 +155,8 @@ backups. No plaintext credentials belong in this report or GitHub.
   prior file preserved. Scoped EU blue-green run **36340746568** passed. Active
   runtime and authenticated EU fan-out independently show all six host rows;
   public and authenticated Production smoke passed.
-- **Guest-level private exec/files and real preview TLS:** pending the regional
-  lifecycle canary.
+- **Guest-level private exec/files and real preview TLS:** subsequently passed;
+  see the final canary receipts below.
 - **Web:** this change does not change the web app.
 
 At 17:53 UTC, EU still had five ready hosts, zero failed host commands since
@@ -162,12 +166,20 @@ I/O-error, NVMe-reset or EXT4-error matches.
 
 ## Remaining launch gates
 
-- Verify US native/replicated template boots, archive recovery, preview TLS and
-  authenticated fan-out; prove EU regional API routing after its scoped rollout.
-- Keep per-org regional grants explicit; perform cleanup and return the host to
-  the intended launch state after each canary.
-- Second CP, second host and multi-node recovery remain separate capacity work.
-- Home-region outage/recovery and regional failover require explicit receipts.
+- Add a second US CP and second host, then prove in-region drain/failover and
+  multi-node recovery. Current US inventory remains one CP and one host.
+- Prove wider regional/home-region outage resilience. The completed drill only
+  cut this US CP's outbound home-database connections, not an entire region.
+- Close #1300's replication-monitoring gap: expose null/unmoving apply positions
+  and rising apply errors clearly rather than treating worker/keepalive presence
+  as progress. The original managed-server apply-error text is still unavailable.
+- Review explicit per-org regional grants and the intended launch state before
+  enabling customer placement; the sole US host remains quarantined.
+- Retain the independent incident follow-ups: [#1297](https://github.com/kortix-ai/platinum/issues/1297)
+  (final OOM allocation unidentified), [#1299](https://github.com/kortix-ai/platinum/issues/1299)
+  (including intermittent slow-reader failure), original inode-corruption cause
+  and four dormant failed-start sandboxes. Browser/Better Stack and flowcheck
+  evidence remain unavailable.
 
 ## Canary-discovered cross-region routing repair
 
@@ -194,7 +206,7 @@ misidentified rows and ambiguous ownership fail closed.
 New real-HTTP peer regressions passed **10/10**; existing routing/cache/create
 tests passed **26/26**. The flow map now has 23 suites. Required CI checks passed
 and the PR merged as `9cfbd04f9db00e624461b52f050fb1c195f4a729`; canonical
-deployment and rerun of the original canary are in progress. Its independent
+deployment and the remaining canary checks completed as recorded below. Its independent
 Vercel preview reported failure; the CLI could not retrieve build logs because
 no Vercel credential is available. No web application files changed.
 
@@ -204,3 +216,105 @@ exit 56); the failure is recorded in
 [#1299](https://github.com/kortix-ai/platinum/issues/1299#issuecomment-5858302883)
 and its failed job passed on attempt 2 without changing or weakening the
 assertion. This retry establishes intermittency, not a root cause.
+
+## Final canonical release (#1306)
+
+| Lane | Promotion | Exact-SHA deployment | Result |
+| --- | --- | --- | --- |
+| Development | merge to `main` | [36342295976](https://github.com/kortix-ai/platinum/actions/runs/36342295976) | passed, including subsequent live archive QA |
+| Staging | [36342879794](https://github.com/kortix-ai/platinum/actions/runs/36342879794) | [36342897726](https://github.com/kortix-ai/platinum/actions/runs/36342897726) | passed |
+| Production | [36344284390](https://github.com/kortix-ai/platinum/actions/runs/36344284390) | [36344300437](https://github.com/kortix-ai/platinum/actions/runs/36344300437) | passed, both configured CPs |
+
+At **19:49:40 UTC**, independent GitHub readback proved `main`, `staging` and
+`prod` all at `9cfbd04f9db00e624461b52f050fb1c195f4a729`. Direct active-color
+reads proved `pt-cp` (PID 2314184) and `us-cp` (PID 781095) both serving
+`git:9cfbd04f9db0`. The Production promotion's own head SHA is its preceding
+`prod` ref; the linked downstream deployment serves the exact promoted SHA.
+The US host remains `git:0baaf93f0bf8`; #1306 is a CP-only change.
+
+Public health, manifest, unauthenticated denial, authenticated listing and
+verified TLS passed all three lanes during release. Production-apex and US
+regional public/authenticated smoke passed again after the outage drill, with
+the final regional check at **19:53:26 UTC**. Staging has no sandbox hosts;
+substantial pre-promotion runtime regression proof came from Development.
+No web application files changed in these repairs; the failed #1306 Vercel
+preview remains a separate build-evidence gap, not a passing web-readiness claim.
+
+## Final scoped US canary receipts
+
+The following are cumulative receipts, not a claim that the first runner passed
+unchanged. Every attempt cleaned up its guests and returned the host to quarantine.
+
+### Lifecycle run `qa-us-repair-1790537614950` (19:33 UTC)
+
+- Exact CP/host versions, isolated inventory and private address passed.
+- Nonresident EU template refused before placement.
+- Native US and replicated templates cold-booted and executed; create requests
+  took 430 ms through the EU apex and 342 ms directly through US respectively.
+- Previously failing EU-apex exec now forwarded to the US guest in **416 ms**.
+- Private-RPC upload/download matched a **1,048,576-byte** SHA-256 fixture.
+- Two distinct archive epochs restored the latest bytes from `platinum-prod-us`,
+  with the neighbouring guest remaining intact.
+- Preview then returned 502. The test had backgrounded `busybox httpd` through
+  one-shot exec, whose process-group cleanup correctly killed it. Edge logs
+  confirmed upstream 502s; the runner failed, and both guests were deleted.
+
+### Fixture correction run `qa-us-repair-1790538250554` (19:44 UTC)
+
+The runner switched to the documented managed-process API, asserted a returned
+handle and a correct guest-local HTTP response, then obtained the real signed
+preview's 200 response and expected body. Its next assertion incorrectly
+expected 401/403 for a missing preview token. The implemented edge contract is
+404 with `x-pt-edge-verdict: token-required`; this attempt failed and cleaned up.
+The corrected assertion checks both the exact status and reason header.
+
+### Remaining-check run `qa-us-repair-1790538447254` (19:47–19:48 UTC)
+
+All **17** checks passed, preserving the earlier completed lifecycle evidence:
+
+- Native boot through EU-apex create, private exec and 1 MiB file checksum.
+- Managed HTTP process survives its starting request and answers inside the guest.
+- Real regional preview hostname resolves and serves the expected guest body
+  over verified HTTPS with a signed link; removing the token returns the exact
+  404 / `token-required` denial.
+- Authenticated US fan-out reaches EU; EU global listing includes the real US
+  guest and reports no unavailable region.
+- US-only home-database-link drill blocked all three resolved home DB addresses
+  on outbound TCP 5432, after proving regional addresses were disjoint and no
+  unrelated US guests existed. An independent **180-second** systemd rollback
+  timer was installed before the firewall change.
+- During the cut: get **146 ms**, exec **136 ms**, files **860 ms**, stop
+  **1,526 ms**, start **1,589 ms**; each passed its 8-second budget. Monitoring
+  answered in **2,255 ms**. Two audit records remained durably queued.
+- Firewall removed at **19:48:01 UTC**. Both audit and settlement outboxes
+  drained in **4,136 ms** after restoration; guest bytes still matched.
+- Cleanup at **19:48:06 UTC**: no host residue, zero live owned rows, host quarantined.
+
+## Post-test health and remaining incident evidence
+
+Independent reads at **19:48–19:49 UTC** found:
+
+| Check | Observed result |
+| --- | --- |
+| EU host inventory | five ready hosts |
+| EU replication slot `pt_us_east` | active, reserved, **0 bytes lag** |
+| US subscription | all **42** relations ready; apply/sync counters unchanged at 62,282 / 398 |
+| US resources/outboxes | zero live sandboxes, volumes, audit rows or unshipped settlement rows |
+| US host | quarantined, private `172.16.8.10`, reachable, heartbeat age 4 seconds |
+| US failed host commands since 17:00 | zero |
+| Active CP process restarts | zero on both EU and US |
+| CP memory | EU 291,205,120 bytes (543,457,280 peak); US 169,566,208 bytes |
+| Kernel checks since 17:00 | no matched OOM, I/O error, NVMe reset or EXT4 error on either CP |
+| Outage firewall | temporary `pt_us_home_drill` table absent |
+
+EU had one failed command since 17:00: a delete at 19:39:03 was deliberately
+deferred while the same sandbox's start was executing. The start completed; the
+next delete succeeded at 19:39:10 and the row was deleted. No pending/executing
+commands were older than 30 minutes. This is recorded rather than reporting a
+false zero-error census.
+
+The evidence PR's initial Tests failure (**36342622497**) was a `mermaid`
+dependency tarball extraction failure before web tests ran. The failed web-unit
+job passed on retry at 19:25:35 without code changes; all checks on evidence
+commit `540acf073ac44ae264f28308d8201bd0e4fb4b3d` were green. Final receipt edits
+have their own subsequent PR checks.
