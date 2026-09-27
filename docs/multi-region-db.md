@@ -73,14 +73,42 @@ Two things can fall behind without any request failing: the subscription (stale 
 | gauge | meaning | alert on |
 |---|---|---|
 | `platinum_region_info{region,home_region,home,global_db}` | which region this CP serves; `home=1` owns the global database; `global_db=separate` settles through the outbox | — |
-| `platinum_global_replication_lag_bytes` | WAL bytes the replicated global copy trails the publisher (`pg_wal_lsn_diff`, head read from the global side, applied position from `pg_stat_subscription`); `-1` = no subscription visible | growing for minutes |
+| `platinum_global_replication_lag_bytes` | Publisher WAL bytes beyond the matched subscription slot's `confirmed_flush_lsn`; `-1` = unknown (including an unreachable publisher) | unknown or growing for minutes |
 | `platinum_global_replication_heard_age_s` | seconds since the subscriber last heard from the publisher (keepalives included) | > 60 |
-| `platinum_global_replication_worker_up` | 1 = the apply worker is running; 0 = subscription missing or stalled | 0 |
+| `platinum_global_replication_worker_up` | 1 = apply worker PID present; does **not** prove apply progress | 0 |
+| `platinum_global_replication_healthy` | 1 = one enabled `pt_global` subscription, known transport/confirmed positions, active worker/slot, ready tables, no new errors, and no observed progress/keepalive stall of 60 s; unknown is 0 | 0 for 1 minute |
+| `platinum_global_replication_position_known` | 1 = subscriber transport and publisher confirmed-flush positions available | 0 |
+| `platinum_global_replication_progress_age_s` | Observed seconds without confirmed-flush advancement while behind; 0 when caught up, -1 unknown; resets on CP restart/subscription replacement | >= 60 |
+| `platinum_global_replication_apply_errors_total`, `platinum_global_replication_sync_errors_total` | PostgreSQL cumulative error counters, omitted if unreadable; historical errors stay visible after repair | `increase(...[5m]) > 0` |
+| `platinum_global_replication_subscription_count`, `platinum_global_replication_slot_active`, `platinum_global_replication_tables_not_ready` | Expected 1 subscription, 1 active publisher slot and 0 unready tables; unknown counts are -1 | differs from expected |
 | `platinum_settlement_outbox_pending` | settlement rows written here and not yet applied globally | steady growth |
 | `platinum_settlement_outbox_oldest_pending_age_s` | age of the oldest unshipped row | > 600 |
 | `platinum_settlement_outbox_failing` | unshipped rows that have failed at least once; the shipper stops at the first failure, so one blocks everything behind it | > 0 for more than a few minutes |
 
 The replication gauges appear only where `PT_DATABASE_URL_GLOBAL` names a different database; the outbox gauges appear everywhere (at home they read the local table, which stays empty because home writes settle directly).
+
+The collector uses the subscription's actual `subslotname` on the configured
+home database, restricted to logical `pgoutput` slots in that database. Transport
+`latest_end_lsn`/keepalives are not applied progress. A restarting worker can have
+a PID and a fresh timestamp while the confirmed position is stuck. Ambiguous
+subscriptions, missing/null positions and catalogue permission failures report
+unhealthy instead of zero lag. Both catalogue reads are capped at 2 seconds;
+concurrent scrapes share a read, cached for at most 5 seconds. Error increases
+mark that observation unhealthy; alert on the counters' increase over time too.
+An idle, caught-up stream is healthy even when its LSN does not change. The
+60-second progress window is a process-local observation, not a durable age of
+the last replicated application transaction.
+
+Regression proof: `bun test src/replicationHealth.test.ts` in `apps/api` covers
+null positions, stagnant confirmation with fresh transport, error increases,
+idle streams and bounded failure. `verify/replication-health-e2e.ts` creates a
+real apply-error restart loop, waits for a 60-second stall and proves recovery
+without resetting error history. Run it on Development with the provisioning
+wrapper `bash verify/replication-health-e2e.sh <bundled-js-path>` as root and
+`PT_API_URL=https://api-dev.platinum.dev`. The wrapper verifies the serving CP's
+Development identity, creates two disposable high-port PostgreSQL clusters,
+installs a five-minute stop timer and removes both clusters on exit. It does not
+use the serving application's database.
 
 The catalogue is global, so anything that walks it and hands hosts work must apply the residency rule the create path applies (`templateResidency.residencySql`): the prewarm pass and the on-demand materializer did not, and the US host was ordered to materialize Frankfurt-only templates every ~11 s (322 failures in the 30 min before the fix, 0 after). The seed baker checks `residencyFor` before baking.
 
@@ -142,4 +170,3 @@ Kernel choices measured on the US node (5 boots each, guest-ready p50), for the 
 | cloud-hypervisor 6.16.9 minimal ELF | 306 ms | no loadable modules — viable per template (`templates.kernel_path`), not for GPU templates |
 | `mitigations=off` on 6.8.0-88 | 682 ms | a guest-side security trade, not taken |
 | `i8042.*` / `8250.nr_uarts=1` | 1311 ms | worse, do not use |
-

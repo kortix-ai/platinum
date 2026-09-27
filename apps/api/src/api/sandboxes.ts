@@ -6429,6 +6429,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
       : (await loadSbx(c)).sbx;
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A competing resume can observe the winner's claim during loadSbx, before
+    // reaching our own UPDATE. Report the same typed conflict in both windows.
+    if (['starting', 'unarchiving', 'migrating'].includes(sbx.state)) {
+      return c.json({ error: 'resume already in progress', code: 'in_progress', state: sbx.state }, 409);
+    }
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
     }
