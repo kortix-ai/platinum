@@ -545,6 +545,18 @@ export const hosts = pgTable('hosts', {
   // asserting a reader that is no longer there. Absent ⇒ 0, every register and
   // every heartbeat.
   casTrashV: integer('cas_trash_v').notNull().default(0),
+  // Unarchive-reader capability — see UnarchiveRefsWireVersion in the
+  // host-agent. >=1 means this host's sandbox.unarchive can rebuild a jail
+  // directory from snap_refs over the CAS and no longer needs
+  // archive/<id>.tar.zst.
+  //
+  // What reads it is the tarball reaper, and a tarball is the ONLY copy of an
+  // archived sandbox: the bucket has no lifecycle rule and versioning was never
+  // enabled. So this must be able to FALL exactly like cas_trash_v — an agent
+  // rolled back to a binary that only knows `tar -xf` would otherwise keep a
+  // stale 1 on its row while the reaper deleted the last copy of a sandbox it
+  // can no longer restore. A column, from the beat itself, absent => 0.
+  unarchiveRefsV: integer('unarchive_refs_v').notNull().default(0),
   // legacy: dropped in a later contract migration (through juicefsStorageIdentityHash)
   sharedVolumeV: integer('shared_volume_v').notNull().default(0),
   sharedVolumeConfigFingerprint: text('shared_volume_config_fingerprint'),

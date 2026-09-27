@@ -18,6 +18,9 @@ on:
       until:
         description: 'Optional end of the previous-boot window, e.g. "2026-09-24 16:00" (UTC)'
         required: false
+      sandbox:
+        description: 'Optional sandbox id: prints its host-agent journal (since/until window, current boot) and its CH log'
+        required: false
 
 concurrency:
   group: host-diagnostics-${{ inputs.environment }}
@@ -67,15 +70,19 @@ jobs:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
           SINCE_INPUT: ${{ inputs.since }}
           UNTIL_INPUT: ${{ inputs.until }}
+          SANDBOX_INPUT: ${{ inputs.sandbox }}
         run: |
-          # The window reaches a remote shell, so it must be a plain timestamp.
+          # The window and the sandbox id reach a remote shell, so both must be
+          # plain values.
           for w in "$SINCE_INPUT" "$UNTIL_INPUT"; do
             [ -z "$w" ] || [[ "$w" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(\ [0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$ ]] || {
               echo "::error::since/until must look like 2026-09-24 15:25"; exit 1; }
           done
+          [ -z "$SANDBOX_INPUT" ] || [[ "$SANDBOX_INPUT" =~ ^sbx_[0-9A-Za-z]{26}$ ]] || {
+            echo "::error::sandbox must look like sbx_01M35FNMKP7XKAHFP9N3P6SW4S"; exit 1; }
           for host in $HOSTS_INPUT; do
             echo "::group::host $host"
-            ssh -o ConnectTimeout=10 "$host" "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' bash -s" <<'REMOTE'
+            ssh -o ConnectTimeout=10 "$host" "PT_SINCE='$SINCE_INPUT' PT_UNTIL='$UNTIL_INPUT' PT_SANDBOX='$SANDBOX_INPUT' bash -s" <<'REMOTE'
           set -uo pipefail
           window=()
           [ -n "${PT_SINCE:-}" ] && window+=(--since "$PT_SINCE")
@@ -159,6 +166,25 @@ jobs:
           sudo journalctl -u platinum-host-agent -o cat -n 80 --no-pager 2>/dev/null \
             | grep -vE '^platinum-host-agent\.service:|^Triggered OnFailure=' \
             | tail -n 80 || true
+
+          # One sandbox's trail: why a box the host reported started never
+          # answered (the reconciler's "stuck starting, guest dead" records no
+          # host event). The host-agent names the sandbox on every line it logs
+          # about it; CH writes its own log into the jail dir.
+          if [ -n "${PT_SANDBOX:-}" ]; then
+            echo "sandbox_journal $PT_SANDBOX:"
+            sudo timeout 60 journalctl -u platinum-host-agent "${window[@]}" -o short-iso --no-pager 2>/dev/null \
+              | grep -F "$PT_SANDBOX" | tail -n 250 || true
+            jail="$(sudo sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"')"
+            jail="${jail:-/var/platinum/data}/vms/$PT_SANDBOX"
+            echo "sandbox_jail $jail:"
+            sudo ls -la --time-style=+%FT%T "$jail" 2>&1 | head -n 40 || true
+            for f in ch.log ch.log.prev console.log; do
+              sudo test -f "$jail/$f" || continue
+              echo "sandbox_$f (tail):"
+              sudo tail -n 80 "$jail/$f" || true
+            done
+          fi
           REMOTE
             echo "::endgroup::"
           done

@@ -27,7 +27,9 @@
 import { sql } from 'drizzle-orm';
 
 /**
- * A sandbox is RESTORABLE when a completed backup object is recorded for it.
+ * A sandbox is RESTORABLE when a completed backup object is recorded for it, OR
+ * when it holds a complete stop-snapshot in the CAS (snap_refs) that unarchive
+ * and resume can rebuild it from. Either is a copy a restore can reach.
  *
  * Both halves matter: backup_s3_key is written when a backup is ENQUEUED, but
  * only backup_state='completed' means the object finished uploading, and
@@ -47,7 +49,52 @@ export function restorable(alias?: string) {
     throw new Error(`restorable(): bad alias ${JSON.stringify(alias)}`);
   }
   const p = sql.raw(alias ? `${alias}.` : '');
-  return sql`(${p}backup_s3_key IS NOT NULL AND ${p}backup_state = 'completed')`;
+  return sql`(
+       (${p}backup_s3_key IS NOT NULL AND ${p}backup_state = 'completed')
+    OR ${snapRefsRestorableFrag(p)})`;
+}
+
+/**
+ * The second thing a restore can use: a complete stop-snapshot in the CAS.
+ *
+ * WHY THIS HAD TO BE ADDED. Until now RESTORABLE meant "a completed backup" and
+ * RECOVERABLE meant "that, or an archive tarball" — and nothing in either knew
+ * about snap_refs. That was true when the only way back was a tarball. It is no
+ * longer: sandbox.unarchive rebuilds the jail from these refs over the CAS, and
+ * sandbox.archive now skips writing a tarball when they are present.
+ *
+ * Leaving it out would have been a data-loss bug with a number on it. Of the
+ * 29,747 archived sandboxes the tarball reaper can act on, 18,091 also hold a
+ * completed backup and stay protected — but 11,656 of them, 23.03 TiB, do not.
+ * Null their archive_s3_key without this clause and they stop being RECOVERABLE,
+ * which is exactly what every destroying path filters on. A reclaim would have
+ * quietly handed those rows to the next sweep.
+ *
+ * DELIBERATELY OVER-INCLUSIVE. These are the cheap necessary conditions of
+ * hasCompleteImmutableResumeRefs (migration.ts), not the whole predicate — the
+ * generation regex and the per-key generation-path containment are not expressed
+ * here. For a PROTECTION guard that is the safe direction: a row this admits and
+ * the exact predicate would reject is merely kept, not destroyed. Anything that
+ * DESTROYS on the strength of refs — the tarball reaper — must use the exact
+ * TypeScript predicate, and does.
+ */
+export function snapRefsRestorable(alias?: string) {
+  if (alias !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) {
+    throw new Error(`snapRefsRestorable(): bad alias ${JSON.stringify(alias)}`);
+  }
+  return snapRefsRestorableFrag(sql.raw(alias ? `${alias}.` : ''));
+}
+
+function snapRefsRestorableFrag(p: ReturnType<typeof sql.raw>) {
+  return sql`(
+       ${p}snap_refs_descriptor_key IS NOT NULL
+   AND ${p}snap_refs_descriptor_key LIKE '%/resume-v2.json'
+   AND ${p}snap_refs_generation IS NOT NULL
+   AND ${p}snap_refs_bucket IS NOT NULL
+   AND ${p}snap_refs_rootfs_key IS NOT NULL
+   AND ${p}snap_refs_mem_key IS NOT NULL
+   AND ${p}snap_refs_sidecar_key IS NOT NULL
+   AND ${p}snap_refs_sidecar_size > 0)`;
 }
 
 /** Unaliased form, for statements with a single table in scope. */

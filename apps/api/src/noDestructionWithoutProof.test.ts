@@ -69,6 +69,19 @@ describe('the stuck-starting predicate', () => {
     expect(revert).toBeLessThan(ping);
   });
 
+  test('a start still in hand-off is skipped before the failed-cmd reap and the ping', () => {
+    // Mutant: drop the skip, or move it below the destructive branches. A fresh
+    // claim then gets pinged before its VM exists and is failed-start; the host
+    // reaps the VM it just booted as stale (17 prod starts, 2026-09-25).
+    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions');
+    const revert = fn.indexOf('await revertStaleStartWithoutCommand(row)');
+    const handOff = fn.indexOf('startInHandOff(row)');
+    expect(handOff, 'the reconciler must skip a start in hand-off').toBeGreaterThan(-1);
+    expect(handOff).toBeGreaterThan(revert);
+    expect(handOff).toBeLessThan(fn.indexOf("row.cmd_status !== 'done'"));
+    expect(handOff).toBeLessThan(fn.indexOf('pingInvm('));
+  });
+
   test('the gate reverts to stopped — it does not mark failed-start or delete', () => {
     // Mutant: converge the no-start-command case to 'failed-start' instead. That
     // reads as a tidy-up and re-arms the 24 h TTL plus the host's stale reap.

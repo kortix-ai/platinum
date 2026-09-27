@@ -12,12 +12,14 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -86,7 +88,10 @@ func (r *replaceClient) payload(b []byte) {
 	if len(b) == 0 {
 		return
 	}
-	if _, err := r.conn.Write(b); err != nil {
+	// A request the agent refuses before reading its body (every temp name
+	// taken) is answered and hung up on, so this write can lose the race and
+	// see EPIPE. The answer is already in the socket; ack() reads it.
+	if _, err := r.conn.Write(b); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
 		r.t.Fatalf("write payload: %v", err)
 	}
 }

@@ -64,7 +64,7 @@ import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
-import { RESTORABLE } from './destruction';
+import { RESTORABLE, snapRefsRestorable } from './destruction';
 import { purgeCasTierStats } from './hostCasTierStats';
 
 /**
@@ -650,6 +650,23 @@ export function shouldRevertStartWithoutCommand(row: {
   const startLike = row.state === 'starting' || row.state === 'resuming';
   return startLike && !START_OPS.has(String(row.cmd_op))
     && row.claim_fresh !== true;
+}
+
+/**
+ * true = a fresh start claim whose command has not been issued yet: the latest
+ * lifecycle command is a stop, or was created before the claim (a retry out of
+ * failed-start carries the previous start as its latest command). The row has
+ * nothing to be judged on until that command lands or the claim goes stale.
+ */
+export function startInHandOff(row: {
+  state: unknown;
+  cmd_op: unknown;
+  cmd_predates_claim: unknown;
+  claim_fresh: unknown;
+}): boolean {
+  const startLike = row.state === 'starting' || row.state === 'resuming';
+  return startLike && row.claim_fresh === true
+    && (!START_OPS.has(String(row.cmd_op)) || row.cmd_predates_claim === true);
 }
 
 // ── PROOF, NOT SUSPICION ────────────────────────────────────────────────────
@@ -4255,7 +4272,7 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   const rows = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, finished_at
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, created_at, finished_at
         FROM ${hostCommands}
        WHERE sandbox_id IS NOT NULL AND op IN ${LIFECYCLE_OPS_SQL}
        ORDER BY sandbox_id, created_at DESC
@@ -4266,6 +4283,7 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            (s.lifecycle_claimed_at IS NOT NULL
              AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW()) AS claim_fresh,
+           (s.lifecycle_claimed_at IS NOT NULL AND l.created_at < s.lifecycle_claimed_at) AS cmd_predates_claim,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
@@ -4361,6 +4379,15 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
     // the claim back themselves; this is only a bounded backstop for a genuinely
     // abandoned claim.
     if (await revertStaleStartWithoutCommand(row)) {
+      continue;
+    }
+    // …and a FRESH claim in that hand-off has nothing here to judge. The ping
+    // below would measure a VM nobody has asked for yet, and cmd_settled the age
+    // of the command before the claim. 2026-09-25: 17 of 2,924 prod starts were
+    // failed this way, each 1-7 s after its POST /start. The host booted every
+    // one; the heartbeat then called the failed-start row stale and the host
+    // killed the fresh VM, which Kortix reported as a lost runtime.
+    if (startInHandOff(row)) {
       continue;
     }
     // A FAILED start/resume command is AUTHORITATIVE: the boot didn't succeed, so
@@ -4537,8 +4564,14 @@ export async function reconcileStuckArchive(): Promise<void> {
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
        -- don't mint an unusable archived row: only converge to 'archived' when
-       -- the S3 key actually landed (lost stateUpdate may have dropped it).
-       AND (l.status <> 'done' OR s.archive_s3_key IS NOT NULL)
+       -- the S3 key actually landed (lost stateUpdate may have dropped it) --
+       -- OR when a complete stop-snapshot in the CAS makes the row restorable
+       -- without one. sandbox.archive now SKIPS the tarball when those refs are
+       -- present and verified, so "no archive_s3_key" is no longer the same
+       -- thing as "unusable archive". Without this clause every skipped archive
+       -- whose completion was lost would strand in 'archiving' for ever, which
+       -- is the exact case this sweep exists to converge.
+       AND (l.status <> 'done' OR s.archive_s3_key IS NOT NULL OR ${snapRefsRestorable('s')})
     RETURNING s.id, s.state
   `) as any[];
   if (un.length || ar.length) {
@@ -4589,7 +4622,17 @@ export async function reconcileOrphanedReplicas(): Promise<void> {
      USING ${sandboxes} s
      WHERE s.id = r.sandbox_id
        AND (s.deleted_at IS NOT NULL
-            OR (s.state = 'archived' AND s.archive_s3_key IS NOT NULL)
+            -- An archived sandbox whose master copy is reachable: the tarball,
+            -- or a complete stop-snapshot in the CAS. Without the second arm the
+            -- tarball reaper would null archive_s3_key and STOP these rows being
+            -- reaped, leaving a replica row claiming a warm local copy that
+            -- sandbox.archive already removed — the LIE described above, which
+            -- routes a cross-host resume to a host with nothing and silently
+            -- takes the cold path. Latent today (sandbox_replicas is empty in
+            -- prod, replica creation is still disabled) and wrong the day it is
+            -- not.
+            OR (s.state = 'archived'
+                AND (s.archive_s3_key IS NOT NULL OR ${snapRefsRestorable('s')}))
             -- SUPERSEDED GENERATION. This is the reclamation hosts.ts's
             -- snap-refs publish defers to us: "prior sandbox_replicas rows for
             -- THIS sandbox at the prior snap_version remain but are filtered out

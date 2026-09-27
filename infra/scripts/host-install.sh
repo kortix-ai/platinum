@@ -103,6 +103,31 @@ chmod 0644 /etc/containers/registries.conf.d/00-platinum-unqualified.conf
 podman info --format '{{.Registries}}' | grep -q 'docker.io' \
   || { echo "FATAL: podman still has no unqualified-search registry — short-name builds would fail" >&2; exit 1; }
 
+# podman's image store (/var/lib/containers/storage) and the dir it stages each
+# committed layer through (/var/tmp) both default to the ~98G OS root. One large
+# template build fills it: two Kortix CI builds ENOSPC'd on 2026-09-26 and a host's
+# root filled outright. Keep both on the data volume. The host-agent asserts the
+# same files at startup (podman_storage.go); an existing storage.conf is kept.
+mkdir -p /var/platinum/data/podman-storage /var/platinum/data/podman-tmp /etc/containers/containers.conf.d
+chmod 0700 /var/platinum/data/podman-storage /var/platinum/data/podman-tmp
+if [ ! -e /etc/containers/storage.conf ]; then
+  cat > /etc/containers/storage.conf <<'STOREOF'
+# Managed by platinum host-agent. podman's default graphroot is on the OS root
+# disk, which a large template build fills. Keep the image store on the data volume.
+[storage]
+driver = "overlay"
+graphroot = "/var/platinum/data/podman-storage"
+runroot = "/run/containers/storage"
+STOREOF
+fi
+cat > /etc/containers/containers.conf.d/00-platinum-tmpdir.conf <<'TMPEOF'
+# Managed by platinum host-agent. podman stages every committed layer through
+# image_copy_tmp_dir (default /var/tmp, on the OS root disk); stage it on the data volume.
+[engine]
+image_copy_tmp_dir = "/var/platinum/data/podman-tmp"
+TMPEOF
+chmod 0644 /etc/containers/storage.conf /etc/containers/containers.conf.d/00-platinum-tmpdir.conf
+
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
 # We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
 # for snapshot-restore — without it ~35% of restored-VM connections hang) plus the

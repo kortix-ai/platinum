@@ -1147,6 +1147,9 @@ func main() {
 	// 5 min so one created by a crash between deploys can't sit for days.
 	// See buildorphan.go for why ppid==1 AND pt-builds.slice, never age.
 	reapOrphanedBuilds("startup")
+	// Before the first new build: keep podman's image store and layer staging
+	// on the data volume, not the OS root. See podman_storage.go.
+	ensurePodmanStorage()
 	go func() {
 		defer guard("reapOrphanedBuilds")
 		t := time.NewTicker(5 * time.Minute)
@@ -1483,6 +1486,12 @@ func register() (string, error) {
 		// the fallback is a code path with nothing to arm, so it is already
 		// true at register.
 		"casTrashV": cas.TrashWireVersion,
+		// Unarchive READER contract — see UnarchiveRefsWireVersion. Top-level and
+		// unconditional for the same reason as casTrashV: the control plane
+		// REPLACES hosts.unarchive_refs_v from it, so a rolled-back agent has to
+		// be able to LOSE the capability. A merged metadata key never falls, and a
+		// tarball reaper reading a stale capability deletes the only copy.
+		"unarchiveRefsV": UnarchiveRefsWireVersion,
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
@@ -1704,6 +1713,11 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
+			// Unarchive-reader contract, on every beat and unconditionally, for the
+			// reason above it: the CP writes hosts.unarchive_refs_v with absent => 0,
+			// so a beat that omitted it would retract the capability and stall the
+			// tarball reaper until the next beat that carried it.
+			body["unarchiveRefsV"] = UnarchiveRefsWireVersion
 			// Volumes: unconditional, a missing field reads as 0 (same discipline
 			// as casTrashV). The CP places mounts and gateways only on volV>=1
 			// hosts whose fingerprint matches the volume's storage.
@@ -2946,7 +2960,8 @@ func handle(ctx context.Context, c hostCommand) {
 		// already be stopped (no live CH). Archive is the
 		// "source of truth in object storage" tier.
 		var p struct {
-			SandboxID string `json:"sandboxId"`
+			SandboxID string    `json:"sandboxId"`
+			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
@@ -2960,6 +2975,41 @@ func handle(ctx context.Context, c hostCommand) {
 		if prepErr != nil {
 			errMsg = fmt.Sprintf("archive: %v", prepErr)
 			break
+		}
+		// NO TARBALL WHEN THE CAS ALREADY HOLDS THESE BYTES.
+		//
+		// The refs the control plane attached point at the same rootfs, the same
+		// guest RAM and the same stop-meta this tar would carry — the sidecar IS
+		// the stop-snap trio — except deduplicated against every sandbox built
+		// from the same template. Measured over the 7 days to 2026-09-25: 8,628
+		// of 10,695 archives (80.7%) already had complete refs when we wrote the
+		// duplicate anyway, 17.77 TiB in one week.
+		//
+		// The control plane only attaches refs while EVERY host advertises
+		// UnarchiveRefsWireVersion, so this host does not have to reason about
+		// the fleet — it only verifies what it was handed, and refuses to skip
+		// on anything it cannot confirm. Both refusals below fall through to the
+		// tar, which is the old behaviour exactly.
+		//
+		// Deliberately AFTER prepareJailForCopy: that converges an interrupted
+		// stop-snapshot publication, and skipping before it ran could drop the
+		// jail while a half-published pair was still the only complete copy.
+		if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+			if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
+				log.Printf("[host-agent] sandbox %s archive: refs rejected (%v) — writing the tarball", p.SandboxID, verr)
+			} else if missing := snapRefsMissingFromS3(*p.SnapRefs); missing != "" {
+				// The control plane believes; the store decides. A ref that does
+				// not resolve now would not resolve at restore either.
+				log.Printf("[host-agent] sandbox %s archive: %s — writing the tarball", p.SandboxID, missing)
+			} else {
+				_ = os.RemoveAll(src)
+				releaseStoppedIPHold(p.SandboxID) // the snapshot is off this host; the address must not stay pinned
+				log.Printf("[host-agent] sandbox %s archived WITHOUT a tarball (restores from snap_refs generation %s)",
+					p.SandboxID, p.SnapRefs.Generation)
+				result = map[string]any{"ok": true, "tarballSkipped": true, "generation": p.SnapRefs.Generation}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
+				break
+			}
 		}
 		archDir := filepath.Join(dataRoot, "archive")
 		_ = os.MkdirAll(archDir, 0755)
@@ -3119,12 +3169,54 @@ func handle(ctx context.Context, c hostCommand) {
 		// that's how a different host (re-scheduled by the control plane
 		// after the original host went away) can restore the same sandbox.
 		var p struct {
-			SandboxID string `json:"sandboxId"`
-			S3Key     string `json:"s3Key,omitempty"`
+			SandboxID string    `json:"sandboxId"`
+			S3Key     string    `json:"s3Key,omitempty"`
+			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		keptLocal, err := runSandboxUnarchive(p.SandboxID, jailDir, func() error {
+			// PREFER THE CAS. The refs point at the same stop-snap the tarball
+			// carries — rootfs, guest RAM, and the sidecar that holds
+			// stop-meta.json — except deduplicated against every other sandbox
+			// built from the same template. Measured on prod 2026-09-25: 815.1
+			// TiB of logical snap_refs + templates occupy 60.4 TiB of chunks,
+			// 13.5x, while prod/archives is 71.7 TiB of tar.zst that dedups
+			// against nothing because compressing before chunking destroys the
+			// shared bytes the chunker exists to find.
+			//
+			// Same call the cross-host /resume and /migrate already make, with
+			// the lifecycle lock held — runSandboxUnarchive took it above, which
+			// is why lifecycleHeld is true here as it is there.
+			//
+			// FALLS BACK to the tarball on any refusal, and that fallback is
+			// load-bearing until the control plane's reaper is enabled: a failed
+			// fetch is staged and validated before it is published, so it never
+			// reaches the live stop-snap directory and the tar below still sees
+			// a clean jail. Once a tarball has been reaped there is nothing to
+			// fall back to, which is why the reaper verifies each sandbox first
+			// and refuses the whole fleet until every host advertises
+			// UnarchiveRefsWireVersion.
+			//
+			// NOT under heavyOpsGate here: downloadVMDirFromS3WithLifecycle takes
+			// its own slot, and the gate is not reentrant. Holding one slot while
+			// asking for another deadlocks the host as soon as two unarchives
+			// overlap (gate capacity 2), and every create, resume fetch and
+			// unarchive queued behind them waits forever (prod 2026-09-26).
+			if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
+					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
+				} else {
+					fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+					derr := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
+					fcancel()
+					if derr == nil {
+						log.Printf("[host-agent] sandbox %s unarchived from snap_refs over the CAS (no tarball read)", p.SandboxID)
+						return nil
+					}
+					log.Printf("[host-agent] sandbox %s unarchive from snap_refs failed (%v) — falling back to the tarball", p.SandboxID, derr)
+				}
+			}
 			// Gate the S3 download + tar extract — the failover unarchive storm vector.
 			acquireHeavyOp()
 			defer releaseHeavyOp()

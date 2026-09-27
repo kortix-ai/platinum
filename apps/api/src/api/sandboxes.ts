@@ -33,7 +33,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
+import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
@@ -288,7 +288,18 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
 // only env_vars is named.
 export const { envVars: _omitEnvVars, ...SANDBOX_LIST_COLUMNS } = getTableColumns(sandboxes);
 
-const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+// EVERY single-sandbox response goes through here (GET /:id, its tombstone and
+// host-edge paths, PATCH /:id), so this is where env_vars stops. The row holds
+// every value the owner injected (on Kortix, each project secret and connector
+// credential of the session), and GET /:id returned them in plaintext to any
+// holder of the org key and to a host key for every box on its host (reported
+// 2026-09-25 alongside KRTX-197). The list endpoint had already dropped the
+// column for size (SANDBOX_LIST_COLUMNS). Nothing in this repo reads the value
+// back — the SDKs and CLI only SEND env on create — so the response carries
+// the names alone, which is what a caller legitimately needs to know.
+const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T, 'envVars'> & { env_var_keys: string[]; datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+  const { envVars, ...s } = row as T & { envVars?: Record<string, string> | null };
+  const env_var_keys = Object.keys(envVars ?? {}).sort();
   const rr = deriveRuntimeReadiness(s as any);
   const pub = publicRegionForDatacenter(s.region ?? null);
   // api_url tells the client which control plane owns this sandbox. Today it is
@@ -296,7 +307,7 @@ const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { dat
   // regional DNS exists), but shipping the FIELD now means SDKs can pin to it
   // before a second region exists — so deployed clients already route correctly
   // on the day it appears, instead of needing a coordinated upgrade.
-  return { ...s, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason };
+  return { ...s, env_var_keys, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason } as any;
 };
 
 // Optional human-friendly sandbox label. Letters,
@@ -1054,6 +1065,8 @@ function fireForget(label: string, p: Promise<unknown>): void {
 // the bytes local and boots in seconds. Callers already drive off `state`; the
 // dashboard and edge-proxy auto-resume both poll it.
 function stillUnarchiving(c: any, id: string, hostId: string, commandId: string) {
+  // The 202 answers the caller; it does not end the start.
+  fireForget('start-after-restore', startWhenRestored(id, commandId, c.get('auth'), c.req.path.endsWith('/resume') ? 'resume' : 'start'));
   return c.json({
     id,
     state: 'unarchiving',
@@ -1061,6 +1074,61 @@ function stillUnarchiving(c: any, id: string, hostId: string, commandId: string)
     command_id: commandId,
     message: 'restoring from archive — poll state or retry shortly',
   }, 202, { 'Retry-After': '20' });
+}
+
+// The longest prod unarchive measured: 1985 s (2026-07-25).
+export const RESTORE_THEN_START_WAIT_MS = 40 * 60_000;
+
+/**
+ * Finish a start whose restore outlived the inline wait. Before this, the box
+ * stayed stopped once its restore landed until the caller asked again, and a
+ * caller that never did (Kortix's wake, KRTX-197) left the user on "Waking the
+ * agent" with the disk already back on the host: session ff9f5137, 2026-09-26,
+ * a 57 s restore against the 45 s wait.
+ *
+ * The start goes through the same route with the caller's own auth, so
+ * admission, placement, credit and audit are exactly the caller's. A caller
+ * that does retry just finds the claim taken (409) or the box starting. Lost on
+ * a control-plane restart, where the caller's retry still works as before.
+ */
+export async function startWhenRestored(
+  id: string,
+  unarchiveCmdId: string,
+  auth: AuthCtx,
+  route: 'start' | 'resume',
+): Promise<void> {
+  const cmd = await waitForCommand(unarchiveCmdId, RESTORE_THEN_START_WAIT_MS, 1_000);
+  if (cmd?.status !== 'done') return;
+  // reconcileStuckArchive's convergence, taken now rather than on its next
+  // pass: the bytes are local, so the row is a stopped box. Only a row still
+  // waiting on this restore moves; a delete or anything newer is left alone.
+  const settled = await db.execute(sqlExpr`
+    UPDATE ${sandboxes} SET state = 'stopped'
+     WHERE id = ${id} AND state = 'unarchiving' AND deleted_at IS NULL
+    RETURNING id`) as unknown as unknown[];
+  invalidateSbx(id);
+  if (!settled.length) {
+    const [row] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+      .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    // reconcileStuckArchive got there first (it keeps the same 'stopped'). Any
+    // other state means someone moved the box on; the start is theirs now.
+    if (!row || row.deletedAt || row.state !== 'stopped') return;
+  }
+  const res = await asCaller(auth).request(`/v1/sandboxes/${id}/${route}`, { method: 'POST' });
+  if (res.status >= 400 && res.status !== 409) {
+    console.warn(`[start-after-restore] ${id}: /${route} answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  }
+}
+
+/** This router behind the given caller's auth, for a request made on its behalf. */
+function asCaller(auth: AuthCtx) {
+  const app = new Hono<{ Variables: { auth: AuthCtx } }>();
+  app.use('*', async (c, next) => {
+    c.set('auth', auth);
+    await next();
+  });
+  app.route('/v1/sandboxes', sandboxesRoute);
+  return app;
 }
 
 // Shared expose logic. Called both from POST /v1/sandboxes (when caller
@@ -5172,9 +5240,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await tx.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
       });
       invalidateSbx(id);
+      // Computed once: the mapper returns null unless the refs are complete AND
+      // current, so a row that fails either gate falls through to the tarball.
+      const unarchiveRefs = snapRefsPayloadFor(sbx as any);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
+        // snapRefs when they are complete and current: the agent rebuilds the
+        // jail from the CAS and never reads the tarball. s3Key stays as the
+        // fallback for rows whose refs are missing, pre-v2 or stale — and for
+        // every host that has not yet rolled the reader.
+        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
+          ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
       });
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
@@ -6415,9 +6491,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await tx.update(sandboxes).set({ hostId: targetHostId }).where(eq(sandboxes.id, id));
         });
       }
+      // Computed once: the mapper returns null unless the refs are complete AND
+      // current, so a row that fails either gate falls through to the tarball.
+      const unarchiveRefs = snapRefsPayloadFor(sbx as any);
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
+        // snapRefs when they are complete and current: the agent rebuilds the
+        // jail from the CAS and never reads the tarball. s3Key stays as the
+        // fallback for rows whose refs are missing, pre-v2 or stale — and for
+        // every host that has not yet rolled the reader.
+        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined,
+          ...(unarchiveRefs ? { snapRefs: unarchiveRefs } : {}) },
       });
       const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
