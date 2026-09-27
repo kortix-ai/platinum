@@ -65,6 +65,8 @@ const suites: Suite[] = [
   { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
   { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
   { id: "regional-discovery", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/crossRegionProxy.discovery.test.ts"], description: "Separate regional sandbox stores: authenticated read-only owner discovery and exactly one forwarded mutation" },
+  { id: "replication-health", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/replicationHealth.test.ts"], description: "Unknown positions, fresh keepalives with stalled flush, growing errors, idle streams and bounded failed scrapes" },
+  { id: "replication-health-live", tier: "development", command: ["bun", "verify/replication-health-e2e.ts"], description: "Two disposable Development PostgreSQL clusters: real logical apply-error restart loop, 60-second progress stall and repair" },
   { id: "fleet-chaos", tier: "manual", command: ["bash", "verify/stability-e2e.sh"], description: "Host and control-plane restart recovery" },
   { id: "region-outage", tier: "manual", command: ["bash", "verify/region-outage-e2e.sh"], description: "A regional control plane keeps serving while the home region's database is unreachable" },
 ];
@@ -122,7 +124,7 @@ const flows: Flow[] = [
   {
     id: "region-serves-itself",
     journey: "A second region serves its own traffic, with one endpoint over the whole fleet",
-    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "regional-discovery", "region-live"],
+    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "regional-discovery", "replication-health", "replication-health-live", "region-live"],
     edgeCases: [
       "an image the region has never seen must build there",
       "a template whose chunks live elsewhere is refused with the reason, or booted because it was replicated — never placed and then failed at materialize",
@@ -131,17 +133,20 @@ const flows: Flow[] = [
       "a missing local row is discovered by authenticated read before exactly one mutation; hostless local rows stay local",
       "cross-tenant or revoked credentials never inherit a cached ownership verdict",
       "peer timeout, redirect, mismatched identity and ambiguous ownership fail closed without forwarding a mutation",
+      "a live replication worker or fresh keepalive cannot mask null positions, stalled confirmed flush or rising apply/sync errors",
+      "an idle caught-up publisher does not falsely report a progress stall; historical errors remain visible after repair",
     ],
     gap: "Live cross-region proof requires separate regional databases, configured api_origin values and PT_REGIONAL_API=1; Development currently has one regional store. WebSocket clients must use the returned api_url.",
   },
   {
     id: "region-survives-home-outage",
     journey: "A region keeps serving while the home region's database is unreachable",
-    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "region-outage"],
+    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "replication-health", "replication-health-live", "region-outage"],
     edgeCases: [
       "the sandbox path keeps its own latency — audit commits locally and ships later",
       "a call that must reach the home region fails fast and is kept, not lost",
       "/metrics still answers, so monitoring does not go blind during the outage",
+      "an unreachable publisher reports unknown lag and unhealthy replication instead of reusing a healthy scrape",
       "both outboxes drain and the breaker closes when the link returns",
     ],
   },

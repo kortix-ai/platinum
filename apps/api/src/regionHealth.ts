@@ -1,4 +1,4 @@
-// The two numbers a regional control plane must be watched by, on /metrics.
+// Regional replication and outbox health, on /metrics.
 //
 // A regional control plane (docs/multi-region-db.md) reads the global tables
 // from a logical-replication copy and settles money through an outbox that a
@@ -8,11 +8,8 @@
 // each gets a gauge here — the same admin-only /metrics every other health
 // signal lives on.
 //
-// Replication lag is measured in BYTES between the publisher's current WAL
-// position and the subscriber's last applied position (pg_wal_lsn_diff), read
-// from both sides in one pipelined round trip each. The time-based figure the
-// subscriber alone can give (latest_end_time) only advances on keepalives, so
-// an idle link would read as ten seconds behind; bytes are exact at any load.
+// Replication observations live in replicationHealth.ts. A fresh transport
+// timestamp or worker PID alone cannot distinguish a restart loop from progress.
 
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -20,15 +17,20 @@ import { dbGlobal, GLOBAL_DB_IS_SEPARATE, globalDbBreaker } from './db/global';
 import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 import { publicRegionForDatacenter } from './regions';
 import { unappliedMigrations } from './schemaDrift';
+import { createReplicationHealthReader, replicationHealthLines, unknownReplicationHealth, type ReplicationHealth } from './replicationHealth';
 
-export type RegionHealth = {
+const readReplication = createReplicationHealthReader({
+  regional: (query) => db.execute(query), global: (query) => dbGlobal.execute(query),
+});
+
+export type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'replicationHeardAgeS' | 'replicationWorkerUp'> & {
   region: string;
   homeRegion: string;
   home: boolean;
   globalDbSeparate: boolean;
-  /** Bytes the replicated global copy trails the publisher; -1 = no subscription visible; null = not a regional CP. */
+  /** Bytes beyond the subscriber-confirmed publisher slot position; -1 = unknown; null = not a regional CP. */
   replicationLagBytes: number | null;
-  /** Seconds since the subscriber last heard from the publisher; -1 = no subscription visible; null = not a regional CP. */
+  /** Seconds since subscriber keepalive; -1 = unknown; null = not a regional CP. */
   replicationHeardAgeS: number | null;
   /** Subscription worker present (pid not null); 0 = subscription exists but no apply worker is running. */
   replicationWorkerUp: number | null;
@@ -46,6 +48,7 @@ export type RegionHealth = {
 export async function regionHealth(): Promise<RegionHealth> {
   const region = publicRegionForDatacenter(PT_REGION) ?? PT_REGION ?? '';
   const base: RegionHealth = {
+    ...unknownReplicationHealth(),
     region, homeRegion: PT_HOME_REGION, home: isHomeRegion(), globalDbSeparate: GLOBAL_DB_IS_SEPARATE,
     replicationLagBytes: null, replicationHeardAgeS: null, replicationWorkerUp: null,
     outboxPending: 0, outboxOldestPendingAgeS: 0, outboxFailing: 0,
@@ -72,54 +75,15 @@ export async function regionHealth(): Promise<RegionHealth> {
       FROM billing_settlement_outbox
   `) as Promise<Array<{ pending: number; failing: number; oldest_age_s: number }>>;
 
-  if (!GLOBAL_DB_IS_SEPARATE) {
-    const [o] = await outboxQ;
-    return { ...base, outboxPending: o?.pending ?? 0, outboxFailing: o?.failing ?? 0, outboxOldestPendingAgeS: o?.oldest_age_s ?? 0 };
-  }
-
-  // Subscriber side: the apply position; publisher side: the head. Both in flight at once.
-  const subQ = db.execute(sql`
-    SELECT pid IS NOT NULL AS worker_up,
-           latest_end_lsn::text AS applied_lsn,
-           COALESCE(EXTRACT(EPOCH FROM (now() - latest_end_time))::int, -1) AS heard_age_s
-      FROM pg_stat_subscription
-     WHERE relid IS NULL
-     ORDER BY heard_age_s DESC
-     LIMIT 1
-  `) as Promise<Array<{ worker_up: boolean; applied_lsn: string | null; heard_age_s: number }>>;
-  // /metrics must answer even while the home region is unreachable — a scrape
-  // that hangs is how a monitoring system goes blind exactly when it matters.
-  // The breaker usually refuses this instantly; the cap covers the first call
-  // after a link dies, before it has tripped.
-  const withCap = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
-    new Promise<T>((resolve) => {
-      const t = setTimeout(() => resolve(fallback), ms);
-      (t as any).unref?.();
-      p.then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve(fallback); });
-    });
-  const headQ = withCap(
-    dbGlobal.execute(sql`SELECT pg_current_wal_lsn()::text AS head`) as Promise<Array<{ head: string }>>,
-    2_000,
-    [] as Array<{ head: string }>,
-  );
-  const [o, a, subs, heads] = await Promise.all([outboxQ, auditQ, subQ, headQ]);
-  const out = {
+  const [o, a, replication] = await Promise.all([
+    outboxQ, auditQ, GLOBAL_DB_IS_SEPARATE ? readReplication() : Promise.resolve(null),
+  ]);
+  return {
     ...base,
+    ...replication,
     outboxPending: o[0]?.pending ?? 0, outboxFailing: o[0]?.failing ?? 0, outboxOldestPendingAgeS: o[0]?.oldest_age_s ?? 0,
     auditPending: a[0]?.pending ?? 0, auditOldestPendingAgeS: a[0]?.oldest_age_s ?? 0, auditMaxAttempts: a[0]?.max_attempts ?? 0,
   };
-  const s = subs[0];
-  if (!s) return { ...out, replicationLagBytes: -1, replicationHeardAgeS: -1, replicationWorkerUp: 0 };
-  out.replicationWorkerUp = s.worker_up ? 1 : 0;
-  out.replicationHeardAgeS = s.heard_age_s;
-  const head = heads[0]?.head;
-  if (head && s.applied_lsn) {
-    const [d] = await db.execute(sql`SELECT pg_wal_lsn_diff(${head}::pg_lsn, ${s.applied_lsn}::pg_lsn)::bigint AS lag`) as Array<{ lag: number | string }>;
-    out.replicationLagBytes = Math.max(0, Number(d?.lag ?? -1));
-  } else {
-    out.replicationLagBytes = -1;
-  }
-  return out;
 }
 
 /** Prometheus lines for /metrics. Never throws: a failed read reports -1 rather than taking the whole scrape down. */
@@ -130,6 +94,7 @@ export async function regionHealthLines(): Promise<string[]> {
   } catch (e) {
     console.warn(`[region-health] read failed: ${(e as Error).message}`);
     h = {
+      ...unknownReplicationHealth(),
       region: publicRegionForDatacenter(PT_REGION) ?? PT_REGION ?? '', homeRegion: PT_HOME_REGION, home: isHomeRegion(),
       globalDbSeparate: GLOBAL_DB_IS_SEPARATE,
       replicationLagBytes: GLOBAL_DB_IS_SEPARATE ? -1 : null, replicationHeardAgeS: GLOBAL_DB_IS_SEPARATE ? -1 : null,
@@ -182,17 +147,11 @@ export async function regionHealthLines(): Promise<string[]> {
       `# TYPE platinum_global_db_circuit_refused_total counter`,
       `platinum_global_db_circuit_refused_total ${h.globalCircuitShortCircuited ?? 0}`,
     );
-    lines.push(
-      `# HELP platinum_global_replication_lag_bytes WAL bytes the replicated global copy trails the publisher (pg_wal_lsn_diff). -1 = no subscription visible on this database.`,
-      `# TYPE platinum_global_replication_lag_bytes gauge`,
-      `platinum_global_replication_lag_bytes ${h.replicationLagBytes ?? -1}`,
-      `# HELP platinum_global_replication_heard_age_s Seconds since the subscription last heard from the publisher (keepalives included). -1 = no subscription visible.`,
-      `# TYPE platinum_global_replication_heard_age_s gauge`,
-      `platinum_global_replication_heard_age_s ${h.replicationHeardAgeS ?? -1}`,
-      `# HELP platinum_global_replication_worker_up 1 = the subscription's apply worker is running; 0 = subscription stalled or missing.`,
-      `# TYPE platinum_global_replication_worker_up gauge`,
-      `platinum_global_replication_worker_up ${h.replicationWorkerUp ?? 0}`,
-    );
+    lines.push(...replicationHealthLines({ ...h,
+      replicationLagBytes: h.replicationLagBytes ?? -1,
+      replicationHeardAgeS: h.replicationHeardAgeS ?? -1,
+      replicationWorkerUp: h.replicationWorkerUp ?? 0,
+    }));
   }
   return lines;
 }

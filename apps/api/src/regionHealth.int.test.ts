@@ -6,6 +6,8 @@ import { expect } from 'bun:test';
 import { dbTest } from './test/integration';
 import { regionHealthLines, regionHealth } from './regionHealth';
 import { GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { db } from './db/client';
+import { createReplicationHealthReader } from './replicationHealth';
 
 dbTest('region health lines parse and carry the outbox gauges', async () => {
   const lines = await regionHealthLines();
@@ -22,4 +24,16 @@ dbTest('region health lines parse and carry the outbox gauges', async () => {
   const h = await regionHealth();
   expect(h.outboxPending).toBeGreaterThanOrEqual(0);
   expect(h.outboxFailing).toBeLessThanOrEqual(h.outboxPending);
+});
+
+dbTest('replication catalogue query works on supported PostgreSQL, including no subscription', async () => {
+  const read = createReplicationHealthReader({ regional: (q) => db.execute(q), global: (q) => db.execute(q) });
+  const h = await read();
+  // -1 would hide a catalogue/permission/SQL compatibility failure as unknown.
+  expect(h.replicationSubscriptionCount).toBeGreaterThanOrEqual(0);
+  if (h.replicationSubscriptionCount === 0) {
+    expect(h.replicationHealthy).toBe(0);
+    expect(h.replicationPositionKnown).toBe(0);
+    expect(h.replicationLagBytes).toBe(-1);
+  }
 });
