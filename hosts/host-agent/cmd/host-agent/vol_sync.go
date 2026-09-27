@@ -76,18 +76,18 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return volPull(ctx, sandboxID, mountID, nil)
 	}
 
-	// 1. Commit, and wait for it to be in head.
+	// 1. Commit, and wait for it to be in head. Always: the device can look
+	// clean while the guest still holds writes in its page cache, and the
+	// commit's guest sync is what brings them down (a no-op commit is cheap).
 	m := mi.BaseRef
-	if !mi.Clean {
-		res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
-		if err != nil {
-			return nil, err
-		}
-		if res.Ref != nil {
-			m = *res.Ref
-		}
-		steps.mark("commit")
+	res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "sync", WaitMerge: true})
+	if err != nil {
+		return nil, err
 	}
+	if res.Ref != nil {
+		m = *res.Ref
+	}
+	steps.mark("commit")
 	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
 	if err != nil || hr.Head.ImageSha == "" {
 		return nil, fmt.Errorf("sync: head: %v", err)

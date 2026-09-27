@@ -69,7 +69,7 @@ export class Api {
   constructor(base: string, token: string) { this.http = new Http(base, token); }
 
   // ---- volumes (4.2)
-  createVolume(name: string) { return this.http.json<Volume>('POST', '/v1/volumes', { body: { name } }); }
+  createVolume(name: string, syncMode: 'git' | 'drive' = 'git') { return this.http.json<Volume>('POST', '/v1/volumes', { body: { name, sync_mode: syncMode } }); }
   createTemp() { return this.http.json<Volume>('POST', '/v1/volumes', { body: { temporary: true } }); }
   openVolume(name: string) { return this.http.json<Volume>('PUT', `/v1/volumes/${enc(name)}`, { body: {} }); }
   getVolume(v: string) { return this.http.json<Volume>('GET', `/v1/volumes/${enc(v)}`); }

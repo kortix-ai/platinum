@@ -92,8 +92,9 @@ export class Ctx {
   // ---- fixtures
   name(suffix = '') { return `e2e-${this.runTag}${suffix ? `-${suffix}` : ''}`.slice(0, 63).replace(/[^A-Za-z0-9._-]/g, '-'); }
 
-  async volume(suffix = ''): Promise<Volume> {
-    const v = await this.api.createVolume(this.name(suffix));
+  // git unless asked: the contract scenarios pin last-writer-wins.
+  async volume(suffix = '', syncMode: 'git' | 'drive' = 'git'): Promise<Volume> {
+    const v = await this.api.createVolume(this.name(suffix), syncMode);
     this.defer(() => this.deleteVolumeWhenFree(v.id));
     return v;
   }
