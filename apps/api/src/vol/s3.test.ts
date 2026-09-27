@@ -1,5 +1,16 @@
 import { expect, test } from 'bun:test';
-import { S3Transient, withS3Retry } from './s3';
+import { S3Transient, withS3Retry, volStorageFingerprint } from './s3';
+
+test('storage identity agrees with host-agent and distinguishes every placement dimension', () => {
+  const cfg = { endpoint: 's3.fr-par.scw.cloud', region: 'fr-par', bucket: 'daytonah', prefix: 'prod', access: 'test', secret: 'test' };
+  // Observed from both Development hosts, computed by the Go implementation.
+  expect(volStorageFingerprint(cfg)).toBe('59340de63105565d3741bebd5d044d5af7cdee5dc7e122d85738cc32d1697ad8');
+  expect(volStorageFingerprint({ ...cfg, endpoint: 'https://S3.FR-PAR.SCW.CLOUD/', prefix: '/prod/' })).toBe(volStorageFingerprint(cfg));
+  for (const field of ['endpoint', 'region', 'bucket', 'prefix'] as const) {
+    expect(volStorageFingerprint({ ...cfg, [field]: 'other' })).not.toBe(volStorageFingerprint(cfg));
+  }
+  expect(volStorageFingerprint({ ...cfg, access: 'rotated', secret: 'rotated' })).toBe(volStorageFingerprint(cfg));
+});
 
 // One throttled copy among the tens of thousands a sweep makes must not
 // abort the pass; a real refusal (403, 404) must not be retried.
