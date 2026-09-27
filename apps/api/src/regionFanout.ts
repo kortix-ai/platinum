@@ -31,7 +31,7 @@ import type { Context } from 'hono';
 import { PROXY_HEADER } from './crossRegionProxy';
 import { listRegions, apiOriginForRegion, myDatacenters, publicRegionForDatacenter } from './regions';
 import { PT_REGION } from './cpRegion';
-import { orgGrantedRegions } from './config';
+import { orgMayUseRegion } from './config';
 import { isCrossOrgActor } from './api/_helpers';
 
 /** How long a sibling region gets to answer before it is reported unreachable. */
@@ -65,8 +65,7 @@ export function wantsAllRegions(c: Context): boolean {
  * is indistinguishable from a region with nothing in it, and that is exactly
  * the confusion this aggregator exists to end.
  */
-export async function fanOut(c: Context, pickRows: (body: any) => unknown[]): Promise<RegionReply[]> {
-  const regions = siblingRegions();
+export async function fanOut(c: Context, pickRows: (body: any) => unknown[], regions = siblingRegions()): Promise<RegionReply[]> {
   if (regions.length === 0) return [];
   const auth = c.req.header('authorization');
   const cookie = c.req.header('cookie');
@@ -151,7 +150,7 @@ export const SIBLING_REGIONS_TTL_MS = 10_000;
 // cost of the short window is that the picker can miss a region for a moment,
 // which is the same thing a caller already sees when a sibling is slow.
 export const SIBLING_REGIONS_FAIL_TTL_MS = 2_000;
-let siblingRegionsCache: { at: number; rows: any[]; ok: boolean } | null = null;
+let siblingRegionsCache: { at: number; rows: any[]; ok: boolean; regionsKey: string } | null = null;
 
 export async function mergeSiblingRegions(c: any, mine: any[]): Promise<any[]> {
   if (c.req.header(PROXY_HEADER) === '1') return mine;   // we ARE the fan-out target
@@ -170,17 +169,20 @@ export async function mergeSiblingRegions(c: any, mine: any[]): Promise<any[]> {
   // something already known locally. An org with no sibling grant never leaves
   // this control plane.
   const auth = c.get?.('auth');
-  const wanted = orgGrantedRegions(auth?.orgId).filter((r: string) => siblingRegions().includes(r));
-  if (!isCrossOrgActor(auth) && wanted.length === 0) return mine;
+  // Home is implicitly granted even when this request arrives at a non-home
+  // CP. An override containing only ['us-east'] must not hide EU on the US API.
+  const wanted = siblingRegions().filter(r => isCrossOrgActor(auth) || orgMayUseRegion(auth?.orgId, r));
+  if (wanted.length === 0) return mine;
+  const regionsKey = wanted.slice().sort().join(',');
   let theirs: any[] | null = null;
   const ttl = siblingRegionsCache?.ok ? SIBLING_REGIONS_TTL_MS : SIBLING_REGIONS_FAIL_TTL_MS;
-  if (siblingRegionsCache && Date.now() - siblingRegionsCache.at < ttl) {
+  if (siblingRegionsCache?.regionsKey === regionsKey && Date.now() - siblingRegionsCache.at < ttl) {
     theirs = siblingRegionsCache.rows;
   } else {
-    const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : []));
+    const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : []), wanted);
     const ok = replies.every((r) => r.ok);
     theirs = replies.filter((r) => r.ok).flatMap((r) => r.rows as any[]);
-    siblingRegionsCache = { at: Date.now(), rows: theirs, ok };
+    siblingRegionsCache = { at: Date.now(), rows: theirs, ok, regionsKey };
   }
   const seen = new Set(mine.map((r) => r.region));
   for (const row of theirs) {
