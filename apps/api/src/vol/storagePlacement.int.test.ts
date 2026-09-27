@@ -48,7 +48,7 @@ dbTest('a ready host on another namespace cannot authorize a CP empty-image copy
   await expect(createVolume(org, { name: 'initializing', author: { kind: 'system', id: null } }))
     .rejects.toMatchObject({ status: 503, code: 'unavailable' });
   expect(copies).toHaveLength(0);
-  expect((await pg`SELECT op FROM host_commands WHERE host_id=${host}`)).toEqual([{ op: 'volume.gateway.mkempty' }]);
+  expect((await pg<{ op: string }[]>`SELECT op FROM host_commands WHERE host_id=${host}`).map(r => r.op)).toEqual(['volume.gateway.mkempty']);
 
   await recordEmptyImage(fp, volLimits(org).volMaxGiB, 'a'.repeat(64), 'b'.repeat(64), host);
   await expect(createVolume(org, { name: 'ready', author: { kind: 'system', id: null } })).rejects.toThrow('copy reached');
