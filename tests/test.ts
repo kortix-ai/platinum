@@ -56,6 +56,8 @@ const suites: Suite[] = [
   { id: "sdk-live", tier: "development", command: ["bash", "verify/sdk-parity.sh"], description: "Cross-SDK surface parity; live lifecycle remains env-gated" },
   { id: "rest-live", tier: "development", command: ["bash", "verify/feature-matrix-e2e.sh"], description: "Development sandbox data-plane lifecycle" },
   { id: "deep-live", tier: "development", command: ["bash", "verify/e2e-deep.sh"], description: "Development races, boundaries, and orphan checks" },
+  { id: "reliability-live", tier: "development", command: ["bun", "verify/incident-reliability-e2e.ts"], description: "QA-only context/spec builds, multipart backup/restore, snapshot, archive, repeated resume and cleanup" },
+  { id: "host-reliability", tier: "integration", cwd: "hosts/host-agent", command: ["go", "test", "./internal/s3", "./internal/cas", "./cmd/host-agent"], description: "Linux host storage, integrity gates, retry exhaustion and cancellation (also run by CI)" },
   { id: "secrets-live", tier: "development", command: ["bash", "verify/secrets-live-e2e.sh"], description: "Secret projection and plaintext non-disclosure" },
   { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
   { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
@@ -167,14 +169,15 @@ const flows: Flow[] = [
   {
     id: "backup-archive-migrate",
     journey: "Back up, archive, unarchive, restore, and migrate a sandbox",
-    surfaces: ["rest", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "deep-live", "fleet-chaos"],
-    edgeCases: ["S3 interruption", "archive redelivery", "corrupt archive", "host loss", "cold target", "policy replay", "long-running 202 response"],
+    surfaces: ["rest", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "host-reliability", "reliability-live", "deep-live", "fleet-chaos"],
+    edgeCases: ["S3 HTML 408 during multipart initiation", "permanent S3 authorization failure", "cancellation during retry backoff", "retry budget exhaustion", "archive redelivery", "frozen corrupt capture refuses upload", "host loss", "cold target", "policy replay", "long-running 202 response"],
+    gap: "reliability-live proves real Development object storage and checksum recovery; injected provider outages and corrupt-image refusal are proved by the Linux host suites, not by breaking the shared Development fleet.",
   },
   {
     id: "templates",
     journey: "Build, derive, inspect, cancel, qualify, and delete templates",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "sdk-ts", "sdk-py", "rest-live"],
-    edgeCases: ["name collision", "cancel race", "host cordoned mid-build", "build fencing", "oversized context", "global scope", "delete while in use"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "host-reliability", "reliability-live", "sdk-ts", "sdk-py", "rest-live"],
+    edgeCases: ["name collision", "cancel race", "host cordoned mid-build", "build fencing", "oversized context", "rootfs exceeds org size cap without retry", "ENOSPC hidden behind a long Podman RUN wrapper", "global scope", "delete while in use"],
     recorder: dashboard("Templates"),
   },
   {

@@ -1,9 +1,41 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
+
+func TestRootfsSizeCapFailureCarriesActionableCause(t *testing.T) {
+	const cause = "ERROR: built image needs 27620 MB (image 19546 MB + headroom) but the template size cap is 20480 MB. Shrink the image or raise the cap."
+	exit := errors.New("exit status 1")
+	err := rootfsBuildFailure(exit, "extracting image\n"+cause+"\n")
+	if !errors.Is(err, exit) || !strings.Contains(err.Error(), cause) {
+		t.Fatalf("rootfs failure lost cause or exit: %v", err)
+	}
+	if got := rootfsBuildFailure(exit, "no diagnostic").Error(); got != "rootfs build: exit status 1" {
+		t.Fatalf("invented diagnostic: %s", got)
+	}
+}
+
+func TestLayerCommitFailureKeepsTheCauseAfterLongRun(t *testing.T) {
+	for _, tail := range []string{
+		`processing tar file(write /root/.cache/ms-playwright/chrome: no space left on device): exit status 1`,
+		`storing blob to file "/var/tmp/container_images_storage123/1": write /var/tmp/container_images_storage123/1: no space left on device`,
+	} {
+		got := buildFailureDetail("Error: committing container for step {Args:[" + strings.Repeat("pnpm install ", 60) + "]}: " + tail)
+		if !strings.Contains(got, "no space left on device") || len(got) > buildDetailMaxBytes+3 {
+			t.Fatalf("lost or unbounded commit cause: %q", got)
+		}
+	}
+}
+
+func TestEchoedFailureIsNotADiagnostic(t *testing.T) {
+	got := buildFailureDetail("STEP 1/2: RUN echo 'no space left on device'\nSTEP 2/2: RUN true\n")
+	if got != "" {
+		t.Fatalf("treated source as output: %q", got)
+	}
+}
 
 // The two real prod failures, 2026-09-23 21:12-21:55.
 const aptLog = `---- podman build ----

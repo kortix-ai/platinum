@@ -30,12 +30,15 @@ import (
 type fakeMultipartS3 struct {
 	t *testing.T
 
-	mu       sync.Mutex
-	parts    map[int][]byte
-	putCount map[int]int // part number -> how many times it was PUT
-	hangNext map[int]int // part number -> how many more times to stall past the part deadline
-	aborted  bool
-	complete bool
+	mu             sync.Mutex
+	parts          map[int][]byte
+	putCount       map[int]int // part number -> how many times it was PUT
+	hangNext       map[int]int // part number -> how many more times to stall past the part deadline
+	aborted        bool
+	complete       bool
+	createCount    int
+	createFailures int
+	createStatus   int
 
 	// headSizeOverride, when >= 0, is the size HEAD reports instead of the real
 	// one — how a test stages object storage holding less than it was sent.
@@ -78,6 +81,17 @@ func (f *fakeMultipartS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	switch {
 	case r.Method == http.MethodPost && q.Has("uploads"):
+		f.mu.Lock()
+		f.createCount++
+		fail := f.createCount <= f.createFailures
+		status := f.createStatus
+		f.mu.Unlock()
+		if fail {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(status)
+			io.WriteString(w, "<html><body><h1>408 Request Time-out</h1>Your browser didn't send a complete request in time.</body></html>")
+			return
+		}
 		io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>`+
 			`<InitiateMultipartUploadResult><Bucket>backups</Bucket><Key>k</Key>`+
 			`<UploadId>upload-1</UploadId></InitiateMultipartUploadResult>`)
@@ -273,6 +287,62 @@ func TestUploadMultipartStoresTheFileIntact(t *testing.T) {
 	}
 	if f.aborted {
 		t.Fatal("a successful upload aborted its multipart")
+	}
+}
+
+func TestUploadMultipartInitiationFailures(t *testing.T) {
+	shrinkUploadKnobs(t)
+	backoff := uploadCreateBackoff
+	uploadCreateBackoff = time.Millisecond
+	t.Cleanup(func() { uploadCreateBackoff = backoff })
+	for _, tc := range []struct {
+		name                    string
+		status, failures, calls int
+		success                 bool
+	}{
+		{"html-408-recovers", http.StatusRequestTimeout, 1, 2, true},
+		{"html-408-exhausts-budget", http.StatusRequestTimeout, 100, uploadCreateAttempts, false},
+		{"access-denied-is-permanent", http.StatusForbidden, 100, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeMultipartS3(t)
+			f.createStatus, f.createFailures = tc.status, tc.failures
+			c, done := newTestClient(t, f)
+			defer done()
+			path, want := writeTempFile(t, int(2*uploadPartSize)+11)
+			_, _, err := c.Upload(context.Background(), path, "k")
+			if (err == nil) != tc.success {
+				t.Fatalf("success=%v, error=%v", tc.success, err)
+			}
+			if f.createCount != tc.calls {
+				t.Fatalf("initiation calls=%d, want %d", f.createCount, tc.calls)
+			}
+			if tc.success {
+				if !bytes.Equal(f.object(), want) {
+					t.Fatal("recovered upload corrupted bytes")
+				}
+			} else if f.complete || len(f.parts) != 0 || f.aborted {
+				t.Fatal("failed initiation wrote parts or aborted an unowned upload")
+			}
+		})
+	}
+}
+
+func TestUploadMultipartInitiationHonorsCancellation(t *testing.T) {
+	shrinkUploadKnobs(t)
+	f := newFakeMultipartS3(t)
+	f.createStatus, f.createFailures = http.StatusRequestTimeout, 100
+	c, done := newTestClient(t, f)
+	defer done()
+	path, _ := writeTempFile(t, int(2*uploadPartSize))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, _, err := c.Upload(ctx, path, "k")
+	if err == nil || !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("caller cancellation lost: %v", err)
+	}
+	if f.createCount != 1 || len(f.parts) != 0 {
+		t.Fatalf("retried after caller deadline: %d", f.createCount)
 	}
 }
 
