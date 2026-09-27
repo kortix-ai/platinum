@@ -154,14 +154,14 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
 
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table table-fixed' },
-        // Fixed widths for every column but the name, so the columns line up
-        // and the name takes the slack.
+        // Set widths so the columns line up row to row and spread across a
+        // wide screen instead of the name taking all the slack.
         h('colgroup', null,
           h('col', null),
-          h('col', { className: 'w-[150px] sm:w-[210px]' }),
-          h('col', { className: 'w-[96px]' }),
-          h('col', { className: 'hidden sm:table-column w-[130px]' }),
-          h('col', { className: 'hidden md:table-column w-[130px]' }),
+          h('col', { className: 'w-[150px] sm:w-[22%]' }),
+          h('col', { className: 'w-[96px] sm:w-[11%]' }),
+          h('col', { className: 'hidden sm:table-column sm:w-[15%]' }),
+          h('col', { className: 'hidden md:table-column md:w-[15%]' }),
           h('col', { className: 'w-[52px]' })),
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
