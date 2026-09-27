@@ -81,6 +81,7 @@ export async function fanOut(c: Context, pickRows: (body: any) => unknown[]): Pr
     try {
       const res = await fetch(target.toString(), {
         method: 'GET',
+        redirect: 'manual',
         headers: {
           ...(auth ? { authorization: auth } : {}),
           ...(cookie ? { cookie } : {}),
@@ -89,7 +90,10 @@ export async function fanOut(c: Context, pickRows: (body: any) => unknown[]): Pr
         },
         signal: ctl.signal,
       });
-      if (!res.ok) return { region, ok: false, rows: [], error: `${res.status}` };
+      if (!res.ok) {
+        await res.body?.cancel();
+        return { region, ok: false, rows: [], error: `${res.status}` };
+      }
       const body = await res.json();
       return { region, ok: true, rows: pickRows(body) };
     } catch (e: any) {

@@ -65,6 +65,7 @@ const suites: Suite[] = [
   { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
   { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
   { id: "regional-discovery", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/crossRegionProxy.discovery.test.ts"], description: "Separate regional sandbox stores: authenticated read-only owner discovery and exactly one forwarded mutation" },
+  { id: "admin-regions", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/adminRegionOverview.test.ts && bun test src/adminHostRegion.test.ts && bun test src/api/admin.regions.test.ts && bun test ../web/test/region-access-client.test.ts"], description: "Regional fleet visibility, incomplete inventory, caller-authenticated host actions and additive organization grants" },
   { id: "api-origin", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/regions.apiorigin.test.ts && bun test src/regions.apiorigin.override.test.ts"], description: "Sandbox API origins stay in the serving lane; explicit regional origins and peer derivation remain correct" },
   { id: "preview-revocation", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/sandboxProxy.revocation.test.ts"], description: "Gateway HTTP and WS reject revoked preview tokens even when host edges have no database access" },
   { id: "replication-health", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/replicationHealth.test.ts"], description: "Unknown positions, fresh keepalives with stalled flush, growing errors, idle streams and bounded failed scrapes" },
@@ -258,9 +259,9 @@ const flows: Flow[] = [
   {
     id: "admin-fleet",
     journey: "Inspect hosts, cordon, drain, migrate, recover, and audit operator actions",
-    surfaces: ["rest", "web", "host"], suites: ["api-unit", "api-integration", "fleet-chaos"],
-    edgeCases: ["stale heartbeat", "cordoned build host", "drain cancellation", "host reset", "duplicate guest IP", "all-guests-dead circuit breaker", "operator scope"],
-    recorder: [{ action: "goto", path: "/_admin", caption: "open fleet administration" }, { action: "expect", selector: "body", caption: "fleet state visible" }],
+    surfaces: ["rest", "web", "host"], suites: ["api-unit", "api-integration", "admin-regions", "fleet-chaos"],
+    edgeCases: ["quarantined regional host visibility", "peer outage names incomplete inventory", "EU host action stays local", "foreign host mutation forwards once", "US opt-in preserves EU default and unrelated quotas", "stale heartbeat", "cordoned build host", "drain cancellation", "host reset", "duplicate guest IP", "all-guests-dead circuit breaker", "operator scope"],
+    recorder: [{ action: "goto", path: "/_admin#fleet/hosts", caption: "open regional fleet administration" }, { action: "expect", selector: "main", caption: "fleet state visible" }, { action: "goto", path: "/_admin#orgs/flags", caption: "inspect organization region access" }, { action: "expect", selector: "[aria-label^='Region access for']", caption: "EU default and opt-in region controls visible" }],
     gap: "Recorder must use a dedicated admin fixture and remain read-only.",
   },
   {

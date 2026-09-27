@@ -13,6 +13,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { adminHostPath, regionGrantPatch } from './region-access-client';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
@@ -766,7 +767,7 @@ const HostL2Toggle = ({ host, token, onAction }) => {
   const toggle = async () => {
     setBusy(true);
     try {
-      const r = await apiFetch(`/v1/admin/hosts/${host.id}/regional-cache`, token, {
+      const r = await apiFetch(adminHostPath(host, '/regional-cache'), token, {
         method: 'POST', body: JSON.stringify({ enabled: !on }),
       });
       const j = await r.json().catch(() => ({}));
@@ -795,7 +796,7 @@ const HostActions = ({ host, token, onAction }) => {
     }))) return;
     setBusy(state);
     try {
-      const r = await fetch(`/v1/admin/hosts/${host.id}/state`, {
+      const r = await fetch(adminHostPath(host, '/state'), {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ state }),
@@ -821,7 +822,7 @@ const HostActions = ({ host, token, onAction }) => {
     if (!body) return;
     setBusy('evacuate');
     try {
-      const r = await fetch(`/v1/admin/hosts/${host.id}/drain`, {
+      const r = await fetch(adminHostPath(host, '/drain'), {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
@@ -849,7 +850,7 @@ const HostActions = ({ host, token, onAction }) => {
     }))) return;
     setBusy('delete');
     try {
-      const r = await fetch(`/v1/admin/hosts/${host.id}`, { method: 'DELETE', credentials: 'include' });
+      const r = await fetch(adminHostPath(host), { method: 'DELETE', credentials: 'include' });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) await uiAlert({ title: 'Delete failed', subtitle: host.id, body: `${r.status} ${j.error || ''}${j.sandbox_count ? ` (${j.sandbox_count} compute unit(s) — drain first)` : ''}`, tone: 'danger' });
       else onAction?.(`${label} deleted`);
@@ -1090,7 +1091,7 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
     }))) return;
     setRolling(true);
     try {
-      const r = await fetch(`/v1/admin/hosts/${h.id}/roll`, { method: 'POST', credentials: 'include' });
+      const r = await fetch(adminHostPath(h, '/roll'), { method: 'POST', credentials: 'include' });
       const j = await r.json().catch(() => ({}));
       if (r.ok) onAction?.(`${label} → rolling (deploy-hosts dispatched) · watch: ${j.runs_url || 'GitHub Actions'}`);
       else if (r.status === 503 && j.manual) { onAction?.(`${label}: one-click not configured — run: ${j.manual}`); await uiAlert({ title: 'One-click roll not configured', subtitle: h.id, body: `Needs a GH token on the control plane. Run this instead:\n\n${j.manual}`, tone: 'warn' }); }
@@ -1188,7 +1189,7 @@ const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }
   if (hosts.length <= 12) {
     return html`
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
-        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} token=${token} onAction=${onAction} newest=${newest} currentSet=${currentSet} />`)}
+        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} token=${token} onAction=${onAction} newest=${h.controlPlaneSourceVersion ?? newest} currentSet=${h.hostSourceVersions ?? currentSet} />`)}
       </div>`;
   }
   // > 12 hosts: dense table, each row expands its storage panel inline.
@@ -3377,7 +3378,18 @@ const TopOrgsView = ({ token }) => {
 // ── ORGS — feature flags (currently just gpu_enabled) ───────────────────
 const OrgsView = ({ token }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/orgs.json', token, 15000);
+  const { data: regionData, err: regionErr } = useFetch('/internal/admin/regions.json', token, 0);
   const [busyOrgId, setBusyOrgId] = useState(null);
+  const setRegion = async (org, region, enabled) => {
+    setBusyOrgId(org.id + ':region:' + region);
+    try {
+      await patchOrgOverride(apiFetch, token, org.id,
+        regionGrantPatch(org.regionGrants || [], region, regionData?.homeRegion, enabled));
+      await reload?.();
+    } catch (e) {
+      await uiAlert({ title: 'Region access update failed', subtitle: org.id, body: e.message, tone: 'danger' });
+    } finally { setBusyOrgId(null); }
+  };
   const toggle = async (org, suffix, enabled) => {
     setBusyOrgId(org.id + ':' + suffix);
     try {
@@ -3492,7 +3504,7 @@ const OrgsView = ({ token }) => {
            neither what they show nor what clicking them does. -->
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th><th>billable</th><th>access</th><th>purge</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>regions</th><th>billable</th><th>access</th><th>purge</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -3508,6 +3520,18 @@ const OrgsView = ({ token }) => {
               disabled=${busyOrgId === o.id + ':gpu-enabled'}
               onClick=${() => toggle(o, 'gpu-enabled', !o.gpuEnabled)}
             >${busyOrgId === o.id + ':gpu-enabled' ? '…' : (o.gpuEnabled ? 'enabled · disable' : 'disabled · enable')}</button>
+          </td>
+          <td>
+            <div class="flex flex-wrap gap-1" aria-label=${'Region access for ' + (o.name || o.id)}>
+              ${regionData?.regions?.map(r => r.key === regionData.homeRegion
+                ? html`<span key=${r.key} class="badge b-run" title="Home region — always enabled">${r.key} · default</span>`
+                : html`<button key=${r.key} class=${'badge ' + (o.regionGrants?.includes(r.key) ? 'b-run' : 'b-mut')}
+                    disabled=${!!busyOrgId} aria-pressed=${!!o.regionGrants?.includes(r.key)}
+                    title=${r.label + ' — grants new placement when regional capacity is ready'}
+                    onClick=${() => setRegion(o, r.key, !o.regionGrants?.includes(r.key))}
+                  >${r.key} · ${busyOrgId === o.id + ':region:' + r.key ? '…' : o.regionGrants?.includes(r.key) ? 'disable' : 'enable'}</button>`)}
+              ${!regionData && html`<span class="text-zinc-500">${regionErr ? 'region access unavailable' : 'loading regions…'}</span>`}
+            </div>
           </td>
           <td>
             <button
@@ -6103,7 +6127,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [showAddHost,  setShowAddHost]  = useState(false);
   const [showAddCache, setShowAddCache] = useState(false);
   const [showScaleway, setShowScaleway] = useState(false);
-  const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
+  const { data, err, loading, reload } = useFetch('/internal/admin/overview.json?regions=all', token, 5000);
   useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
 
   // Identity chip — Better Auth session is the only auth path for the panel UI.
@@ -6267,7 +6291,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
           <${PtLogo} />
           <span class="text-zinc-600">·</span>
-          <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
+          <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · fleet</span>
           <button onClick=${() => setNavOpen(false)} aria-label="Close navigation"
             class="md:hidden ml-auto -mr-1 w-8 h-8 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
             <${X} className="w-4 h-4" strokeWidth=${1.5} />
@@ -6291,7 +6315,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           <div class="flex items-center gap-2 text-[10px] text-zinc-600">
             <span class="w-1.5 h-1.5 bg-emerald-500"></span>
             <span class="tabular-nums">${data?.now?.slice(11, 19) || ''}</span>
-            <span class="ml-auto">3s poll</span>
+            <span class="ml-auto">5s poll</span>
           </div>
           <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
             <${RefreshCw} className="w-3 h-3" strokeWidth=${1.5} /> refresh
@@ -6348,7 +6372,12 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
               </button>`)}
           </div>`}
 
-        <div class="p-2 sm:p-3">${Body()}</div>
+        <div class="p-2 sm:p-3">
+          ${!!data?.unavailableRegions?.length && html`<div role="status" class="mb-3 border border-amber-700 p-3 text-xs text-amber-400">
+            Regional inventory incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Showing responding regions.
+          </div>`}
+          ${Body()}
+        </div>
       </main>
 
       ${shellTarget && html`<${TerminalModal} sandbox=${shellTarget} token=${token} onClose=${() => setShellTarget(null)} />`}

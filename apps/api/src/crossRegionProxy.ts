@@ -234,7 +234,7 @@ export async function forwardCreateToRegion(c: Context, origin: string, body: un
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
-export async function forwardToRegion(c: Context, origin: string): Promise<Response> {
+export async function forwardToRegion(c: Context, origin: string, signal?: AbortSignal): Promise<Response> {
   const src = c.req.raw;
   const url = new URL(src.url);
   const target = `${origin}${url.pathname}${url.search}`;
@@ -246,6 +246,7 @@ export async function forwardToRegion(c: Context, origin: string): Promise<Respo
   const init: RequestInit = {
     method: src.method,
     headers,
+    signal,
     // GET/HEAD must not carry a body; everything else streams through.
     body: src.method === 'GET' || src.method === 'HEAD' ? undefined : src.body,
     redirect: 'manual',
