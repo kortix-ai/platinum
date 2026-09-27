@@ -1286,6 +1286,10 @@ export const volumes = pgTable('volumes', {
   forkedFromVolumeId: text('forked_from_volume_id'),
   forkedFromCommitId: text('forked_from_commit_id'),
   volFormat: integer('vol_format'),
+  // How mounts stay in step: 'drive' syncs both ways on its own and keeps
+  // both versions of a file two writers changed; 'git' is explicit commit and
+  // pull with per-file last-writer-wins. Rows from before the column are git.
+  syncMode: text('sync_mode').notNull().default('git'),
   updatedAt: timestamp('updated_at', { withTimezone: true }),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.

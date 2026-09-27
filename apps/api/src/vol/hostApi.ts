@@ -386,6 +386,21 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         notifyVol(mountKey(mountId));
         return;
       }
+      case 'volume.sync': {
+        // A drive-mode catch-up. The mount keeps its device and generation;
+        // what it now shows is the head it synced to.
+        const mountId = p.mountId;
+        if (!mountId) return;
+        if (body.status === 'done' && r.mountedCommitId) {
+          await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, error: null, updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else if (body.status !== 'done') {
+          await db.update(volumeMounts).set({ error: body.errorMessage ?? r.code ?? 'sync failed', updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        }
+        notifyVol(mountKey(mountId));
+        return;
+      }
       case 'volume.gateway.merge':
         // A done merge already handed off through /vol/merges/complete; only
         // the jobs of a failed (or hand-off-less) command need requeueing.

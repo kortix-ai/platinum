@@ -34,6 +34,9 @@ type MergeJob struct {
 	// the same sub_path mount (already re-rooted) or a full-volume commit.
 	BaseSide *bool           `json:"baseSide,omitempty"`
 	Author   json.RawMessage `json:"author,omitempty"`
+	// KeepBoth is the volume's drive mode: a file this job and a newer
+	// commit both changed is kept twice instead of overwritten.
+	KeepBoth bool `json:"keepBoth,omitempty"`
 }
 
 // MergeReq is the volume.gateway.merge payload.
@@ -337,7 +340,8 @@ func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.Hea
 func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (*JobResult, error) {
 	st := g.cfg.Store
 	b, m, sideMap := in.b, in.m, in.sideMap
-	plan, err := volimg.PlanJob(ctx, view, b, m, in.changes, sub)
+	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub,
+		volimg.PlanOpts{SideVid: volimg.VidOf(job.Side.CommitID), KeepBoth: job.KeepBoth})
 	if err != nil {
 		return nil, err
 	}

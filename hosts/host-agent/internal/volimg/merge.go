@@ -2,8 +2,10 @@ package volimg
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Merge reasons (contract 4.1 CommitResult).
@@ -13,6 +15,10 @@ const (
 	ReasonTypeChange          = "type_change"
 	ReasonDeleteLost          = "delete_lost_to_newer_remote"
 	ReasonDirKeptUnseen       = "dir_kept_unseen_children"
+	// ReasonConflictCopy: a drive-mode job and a newer commit both changed a
+	// file; the newer version keeps the path and this job's version is kept
+	// beside it, at the reported path.
+	ReasonConflictCopy = "conflict_copy"
 )
 
 // MaxReports caps each report list; the count keeps going.
@@ -202,6 +208,24 @@ func (h *HeadView) Removed() map[string]bool { return h.removed }
 // refused. changes is Diff(B, M) with paths relative to the job's subPath; b
 // and m are B and M (relative), the view is the full-volume head.
 func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subPath string) (*Plan, error) {
+	return PlanJobOpts(ctx, h, b, m, changes, subPath, PlanOpts{})
+}
+
+// PlanOpts are the per-job merge policies.
+type PlanOpts struct {
+	// SideVid is the vid the side commit gives what it wrote itself. A file
+	// entry carrying another vid is a version the mount copied in from head
+	// (a drive-mode sync): it is never applied, so a copy can never replace
+	// what head holds now. The zero vid turns the rule off.
+	SideVid [16]byte
+	// KeepBoth (drive mode): a file both this job and a newer commit changed
+	// keeps the newer version at its path, and this job's version is written
+	// beside it as a conflict copy instead of replacing it.
+	KeepBoth bool
+}
+
+// PlanJobOpts is PlanJob with policies.
+func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subPath string, o PlanOpts) (*Plan, error) {
 	plan := &Plan{}
 	pre := func(p string) string { return Join(subPath, p) }
 
@@ -343,6 +367,9 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 
 	for _, w := range writes {
 		p := pre(w.Path)
+		if o.SideVid != ([16]byte{}) && w.M.Type != TypeDir && w.M.Vid != o.SideVid {
+			continue // a copy of someone else's version, not this job's change
+		}
 		// Ancestors, shallowest first (the root always exists).
 		if p != "" {
 			parts := strings.Split(p, "/")
@@ -387,6 +414,17 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 		default:
 			// Both non-dirs: R2 when someone changed (or created) it after my base.
 			if w.B == nil || cur.Vid != w.B.Vid || cur.Type != w.B.Type {
+				if o.KeepBoth {
+					cp, err := conflictPath(ctx, h, p, me.Vid)
+					if err != nil {
+						return nil, err
+					}
+					me.Path = cp
+					plan.over(cp, ReasonConflictCopy)
+					h.put(&me)
+					plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: cp, Entry: &me})
+					continue
+				}
 				plan.over(p, ReasonNewerRemoteReplaced)
 			}
 		}
@@ -394,4 +432,33 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 		plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: p, Entry: &me})
 	}
 	return plan, nil
+}
+
+// conflictPath names the copy of a conflicting file: "notes (conflict
+// 2026-09-27 1412).md" next to the original, dated by the side commit (so a
+// rerun picks the same name), and numbered when that name is taken.
+func conflictPath(ctx context.Context, h *HeadView, p string, vid [16]byte) (string, error) {
+	dir, name := ParentOf(p), BaseOf(p)
+	stem, ext := name, ""
+	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
+		stem, ext = name[:i], name[i:]
+	}
+	ms := int64(vid[0])<<40 | int64(vid[1])<<32 | int64(vid[2])<<24 | int64(vid[3])<<16 | int64(vid[4])<<8 | int64(vid[5])
+	tag := time.UnixMilli(ms).UTC().Format("2006-01-02 1504")
+	for n := 1; ; n++ {
+		label := "conflict " + tag
+		if n > 1 {
+			label += fmt.Sprintf(" %d", n)
+		}
+		cand := stem + " (" + label + ")" + ext
+		if len(cand) > 255 {
+			cand = cand[len(cand)-255:]
+		}
+		cp := Join(dir, cand)
+		if e, ok, err := h.Lookup(ctx, cp); err != nil {
+			return "", err
+		} else if !ok || e.Vid == vid {
+			return cp, nil
+		}
+	}
 }

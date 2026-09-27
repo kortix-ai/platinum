@@ -10,6 +10,7 @@
 // only if its LastModified did not move meanwhile (a writer's claim-on-dedup
 // refresh). Any list or read error aborts the org's sweep without deleting.
 
+import { reconcileDriveSync } from './driveSync';
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -522,6 +523,7 @@ export async function runReapers(): Promise<void> {
     `);
   });
   await step('merge-fifo', reapMergeJobs);
+  await step('drive-sync', reconcileDriveSync);
   await step('commit-json', () => flushPendingCommitJson());
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
