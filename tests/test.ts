@@ -64,6 +64,7 @@ const suites: Suite[] = [
   { id: "secrets-live", tier: "development", command: ["bash", "verify/secrets-live-e2e.sh"], description: "Secret projection and plaintext non-disclosure" },
   { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
   { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
+  { id: "regional-discovery", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/crossRegionProxy.discovery.test.ts"], description: "Separate regional sandbox stores: authenticated read-only owner discovery and exactly one forwarded mutation" },
   { id: "fleet-chaos", tier: "manual", command: ["bash", "verify/stability-e2e.sh"], description: "Host and control-plane restart recovery" },
   { id: "region-outage", tier: "manual", command: ["bash", "verify/region-outage-e2e.sh"], description: "A regional control plane keeps serving while the home region's database is unreachable" },
 ];
@@ -121,14 +122,17 @@ const flows: Flow[] = [
   {
     id: "region-serves-itself",
     journey: "A second region serves its own traffic, with one endpoint over the whole fleet",
-    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "region-live"],
+    surfaces: ["rest", "host"], suites: ["api-unit", "api-integration", "regional-discovery", "region-live"],
     edgeCases: [
       "an image the region has never seen must build there",
       "a template whose chunks live elsewhere is refused with the reason, or booted because it was replicated — never placed and then failed at materialize",
       "?regions=all merges every region and NAMES any that did not answer",
       "a sandbox in another region is still actionable from this endpoint (WebSocket upgrades are not)",
+      "a missing local row is discovered by authenticated read before exactly one mutation; hostless local rows stay local",
+      "cross-tenant or revoked credentials never inherit a cached ownership verdict",
+      "peer timeout, redirect, mismatched identity and ambiguous ownership fail closed without forwarding a mutation",
     ],
-    gap: "Fan-out needs each region's api_origin in the regions map; until it is set, the listing check reports the region it could not reach.",
+    gap: "Live cross-region proof requires separate regional databases, configured api_origin values and PT_REGIONAL_API=1; Development currently has one regional store. WebSocket clients must use the returned api_url.",
   },
   {
     id: "region-survives-home-outage",
