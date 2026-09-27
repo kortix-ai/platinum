@@ -170,7 +170,7 @@ const flows: Flow[] = [
     id: "backup-archive-migrate",
     journey: "Back up, archive, unarchive, restore, and migrate a sandbox",
     surfaces: ["rest", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "host-reliability", "reliability-live", "deep-live", "fleet-chaos"],
-    edgeCases: ["S3 HTML 408 during multipart initiation", "permanent S3 authorization failure", "cancellation during retry backoff", "retry budget exhaustion", "archive redelivery", "frozen corrupt capture refuses upload", "host loss", "cold target", "policy replay", "long-running 202 response"],
+    edgeCases: ["S3 HTML 408 during multipart initiation", "fresh deadline after initiation timeout", "permanent S3 authorization failure", "cancellation during retry backoff", "retry budget exhaustion", "prefetch pauses before reclaim and resumes without false warmed acknowledgement", "archive redelivery", "frozen corrupt capture refuses upload", "host loss", "cold target", "policy replay", "long-running 202 response"],
     gap: "reliability-live proves real Development object storage and checksum recovery; injected provider outages and corrupt-image refusal are proved by the Linux host suites, not by breaking the shared Development fleet.",
   },
   {

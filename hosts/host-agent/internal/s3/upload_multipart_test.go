@@ -39,6 +39,7 @@ type fakeMultipartS3 struct {
 	createCount    int
 	createFailures int
 	createStatus   int
+	createStalls   int
 
 	// headSizeOverride, when >= 0, is the size HEAD reports instead of the real
 	// one — how a test stages object storage holding less than it was sent.
@@ -85,7 +86,15 @@ func (f *fakeMultipartS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.createCount++
 		fail := f.createCount <= f.createFailures
 		status := f.createStatus
+		stall := f.createCount <= f.createStalls
 		f.mu.Unlock()
+		if stall {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(stallBeyondPartDeadline):
+			}
+			return
+		}
 		if fail {
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(status)
@@ -343,6 +352,24 @@ func TestUploadMultipartInitiationHonorsCancellation(t *testing.T) {
 	}
 	if f.createCount != 1 || len(f.parts) != 0 {
 		t.Fatalf("retried after caller deadline: %d", f.createCount)
+	}
+}
+
+func TestUploadMultipartInitiationGetsFreshDeadline(t *testing.T) {
+	shrinkUploadKnobs(t)
+	timeout, backoff := uploadCreateTimeout, uploadCreateBackoff
+	uploadCreateTimeout, uploadCreateBackoff = 100*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { uploadCreateTimeout, uploadCreateBackoff = timeout, backoff })
+	f := newFakeMultipartS3(t)
+	f.createStalls = 1
+	c, done := newTestClient(t, f)
+	defer done()
+	path, want := writeTempFile(t, int(2*uploadPartSize)+11)
+	if _, _, err := c.Upload(context.Background(), path, "k"); err != nil {
+		t.Fatalf("initiation did not recover after its first deadline: %v", err)
+	}
+	if f.createCount != 2 || !bytes.Equal(f.object(), want) {
+		t.Fatal("fresh initiation must complete the original bytes on its second attempt")
 	}
 }
 

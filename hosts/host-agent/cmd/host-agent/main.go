@@ -869,6 +869,7 @@ func main() {
 				}
 			}
 			log.Printf("[host-agent] warmer cpu-throttle threshold: >%.0f%%", warmerCpuLimit)
+			warmerDisk := &warmerDiskGate{}
 			casWarm = cas.NewWarmerWithMaterializer(c.Mc(), c.Bucket(), func() bool {
 				// Pause on EITHER a CPU ceiling OR an in-flight cold boot. The
 				// warmer's per-chunk stat sweep (20480 stats per 20 GB template)
@@ -876,11 +877,9 @@ func main() {
 				// stretches the guest's virtio-blk reads past the ready deadline
 				// (root cause of the 2026-07-08 new-project first-boot failures).
 				//
-				// AND on the data-disk headroom floor. Prefetch is optional bytes;
-				// node-6 2026-09-16 pulled ~215 GB of snap:memory chunks while the
-				// disk sat at 92-99% used, over half of the climb to 100% that
-				// failed its guests' writes. Checked per chunk; one statfs each.
-				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit || dataDiskBelowHeadroom()
+				// Optional cache writes yield before reclaim has to fight them.
+				// Checked per chunk; resumes after real disk headroom recovers.
+				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit || warmerDisk.throttle()
 			}, casMat)
 			// Prove the credentials before claiming the capability. s3.New()
 			// makes no network call, so this line used to assert "ready" on the
