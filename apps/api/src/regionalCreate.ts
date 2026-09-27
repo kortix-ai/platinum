@@ -2,7 +2,7 @@ import type { Context } from 'hono';
 import { PT_REGION } from './cpRegion';
 import { orgMayUseRegion } from './config';
 import { apiOriginForRegion, landingRegionFor, normalizeToPublicRegion, regionKeys } from './regions';
-import { forwardCreateToRegion, PROXY_HEADER, servedHere } from './crossRegionProxy';
+import { forwardCreateToRegion, forwardToRegion, PROXY_HEADER, servedHere } from './crossRegionProxy';
 import { isCrossOrgActor } from './api/_helpers';
 
 /** Route explicit creates before image builds or other side effects. A template
@@ -21,4 +21,15 @@ export async function regionalCreate(c: Context, body: unknown, requested: strin
   if (servedHere(region)) return null;
   if (c.req.header(PROXY_HEADER) === '1') return c.json({ error: 'regional routing loop', code: 'region_loop' }, 502);
   return forwardCreateToRegion(c, apiOriginForRegion(region), body);
+}
+
+/** Call only after template ownership is checked. Cancellation and deletion
+ * need the build region's command/sandbox tables. A revoked placement grant
+ * must not prevent an owner from cleaning up an existing template.
+ */
+export async function regionalTemplateMutation(c: Context, templateRegion: string | null): Promise<Response | null> {
+  const region = normalizeToPublicRegion(templateRegion);
+  if (!region || servedHere(region)) return null;
+  if (c.req.header(PROXY_HEADER) === '1') return c.json({ error: 'regional routing loop', code: 'region_loop' }, 502);
+  return forwardToRegion(c, apiOriginForRegion(region), AbortSignal.timeout(45_000));
 }

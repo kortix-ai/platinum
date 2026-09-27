@@ -24,7 +24,7 @@ import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
-import { regionalCreate } from '../regionalCreate';
+import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -1414,6 +1414,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
+    const regional = await regionalTemplateMutation(c, tpl.region);
+    if (regional) return regional;
     // Idempotent: only a still-building template can be cancelled. A ready/failed/
     // deprecated row is already terminal — report the current state, don't error.
     if (tpl.state !== 'building') {
@@ -1482,6 +1484,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
+    const regional = await regionalTemplateMutation(c, tpl.region);
+    if (regional) return regional;
     // Refuse while a build is actually in flight. Deprecating a building row
     // frees its name, and the rootfs dir is derived from the name — a same-name
     // rebuild would race the still-running build writing the SAME

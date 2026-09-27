@@ -13,6 +13,7 @@ let forwarded = 0;
 mock.module('./crossRegionProxy', () => ({
   PROXY_HEADER: 'x-pt-proxied', servedHere: (r: string) => r === 'eu-west',
   forwardCreateToRegion: async (c: any, origin: string, body: unknown) => { forwarded++;return Response.json({origin,body,authorization:c.req.header('authorization')}); },
+  forwardToRegion: async () => { throw new Error('create must not use the consumed raw request body'); },
 }));
 mock.module('./api/_helpers', () => ({ isCrossOrgActor: (a: any) => a.role === 'admin' }));
 const { regionalCreate } = await import('./regionalCreate');
