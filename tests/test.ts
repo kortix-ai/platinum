@@ -65,6 +65,7 @@ const suites: Suite[] = [
   { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
   { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
   { id: "regional-discovery", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/crossRegionProxy.discovery.test.ts"], description: "Separate regional sandbox stores: authenticated read-only owner discovery and exactly one forwarded mutation" },
+  { id: "api-origin", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/regions.apiorigin.test.ts && bun test src/regions.apiorigin.override.test.ts"], description: "Sandbox API origins stay in the serving lane; explicit regional origins and peer derivation remain correct" },
   { id: "replication-health", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/replicationHealth.test.ts"], description: "Unknown positions, fresh keepalives with stalled flush, growing errors, idle streams and bounded failed scrapes" },
   { id: "replication-health-live", tier: "development", command: ["bun", "verify/replication-health-e2e.ts"], description: "Two disposable Development PostgreSQL clusters: real logical apply-error restart loop, 60-second progress stall and repair" },
   { id: "fleet-chaos", tier: "manual", command: ["bash", "verify/stability-e2e.sh"], description: "Host and control-plane restart recovery" },
@@ -111,8 +112,8 @@ const flows: Flow[] = [
   {
     id: "sandbox-create",
     journey: "Create a sandbox from a ready template and wait until usable",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "sdk-ts", "sdk-py", "mcp", "rest-live"],
-    edgeCases: ["idempotent retry", "name collision", "no capacity", "unhealthy host", "template not ready", "agent false-ready", "caller cancellation", "partial side effects"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "api-origin", "sdk-ts", "sdk-py", "mcp", "rest-live"],
+    edgeCases: ["idempotent retry", "name collision", "no capacity", "unhealthy host", "template not ready", "agent false-ready", "caller cancellation", "partial side effects", "returned API origin must not send Development or Staging credentials to Production"],
     recorder: dashboard("Sandboxes"),
   },
   {
