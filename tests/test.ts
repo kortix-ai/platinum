@@ -199,7 +199,7 @@ const flows: Flow[] = [
     journey: "Create, attach, persist, detach, and delete a volume",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "rest-live", "client-surface-live"],
     edgeCases: ["feature disabled", "cross-organization access", "double attach", "delete while attached", "host mismatch", "sandbox teardown"],
-    recorder: dashboard("Volumes"), gap: "The dashboard surface is feature-gated.",
+    recorder: dashboard("Volumes"), gap: "The dashboard surface is feature-gated. Development live volume proof is blocked by CP/host storage-prefix mismatch (#1313); the suite fails rather than skipping it.",
   },
   {
     id: "network-egress",
@@ -225,7 +225,7 @@ const flows: Flow[] = [
   {
     id: "webhooks-audit",
     journey: "Subscribe to lifecycle events, retry deliveries, and inspect the audit trail",
-    surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "rest-live"],
+    surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "rest-live", "client-surface-live"],
     edgeCases: ["bad signature", "duplicate delivery", "retry exhaustion", "disabled endpoint", "SSRF destination", "pagination", "sensitive-field redaction"],
     recorder: dashboard("Webhooks"),
   },

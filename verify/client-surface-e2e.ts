@@ -2,7 +2,7 @@
 // Real Development data plane through REST, both SDKs, CLI and MCP stdio.
 // Credentials are environment-only; every mutation belongs to the QA tenant.
 import { strict as assert } from 'node:assert';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -21,7 +21,7 @@ const pt = new Platinum({ apiUrl: base, token: key, fetch: ((url, init) => {
   assert.equal(new URL(String(url)).origin, base, 'SDK must remain on Development');
   return fetch(url, init);
 }) as typeof fetch });
-const owned = { sandboxes: [] as string[], templates: [] as string[], volumes: [] as string[], keys: [] as string[], secrets: [] as string[] };
+const owned = { webhooks: [] as string[], sandboxes: [] as string[], templates: [] as string[], volumes: [] as string[], keys: [] as string[], secrets: [] as string[] };
 const sensitive = [key];
 const checks: { name: string; status: string; error?: string }[] = [];
 const startedAt = new Date().toISOString();
@@ -288,6 +288,35 @@ try {
       await sbx.unexpose(8081); await server.kill();
     }
   });
+  await check('Webhook HTTPS delivery, exact HMAC, real lifecycle events and SSRF refusal', async () => {
+    await sbx.files.write('/tmp/qa-hook.py', `from http.server import HTTPServer,BaseHTTPRequestHandler\nimport json\nclass H(BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200);self.end_headers();self.wfile.write(b'hook-ready')\n def do_POST(self):\n  body=self.rfile.read(int(self.headers.get('Content-Length','0'))).decode()\n  with open('/tmp/qa-hook.jsonl','a') as f:f.write(json.dumps({'body':body,'signature':self.headers.get('x-pt-signature')})+'\\n')\n  self.send_response(204);self.end_headers()\n def log_message(self,*args):pass\nHTTPServer(('0.0.0.0',8082),H).serve_forever()\n`);
+    const receiver = await sbx.process.start({ cmd: ['python3', '/tmp/qa-hook.py'] });
+    try {
+      const exposure = await sbx.expose(8082, { public: true });
+      await until(async () => (await fetch(exposure.url, { signal: AbortSignal.timeout(10_000) })).text(), t => t === 'hook-ready', 'webhook origin ready');
+      await request('/v1/webhooks', 'POST', { url: 'http://127.0.0.1/private' }, key, [400]);
+      const secret = randomBytes(24).toString('hex'); sensitive.push(secret);
+      const hook = await json('/v1/webhooks', 'POST', { url: exposure.url, secret, events: ['sandbox.created', 'sandbox.deleted'] });
+      assert.ok(hook.id); owned.webhooks.push(hook.id); assert.equal(hook.secret_returned_once, secret);
+      assert.ok(!JSON.stringify(await json('/v1/webhooks')).includes(secret));
+      const ping = await json(`/v1/webhooks/${hook.id}/test`, 'POST'); assert.ok(ping.delivery_id);
+      const neighbour = await pt.sandboxes.create({ template: template!.name, name: run + '-hook', cpu: 1, ram_mb: 1024, metadata: { qa_run: run } });
+      owned.sandboxes.push(neighbour.id); await neighbour.waitRunning({ timeoutMs: 120_000 });
+      await neighbour.delete();
+      await until(() => json(`/v1/webhooks/${hook.id}/deliveries`), page => {
+        return ['ping', 'sandbox.created', 'sandbox.deleted'].every(event => page.rows.some((r: any) => r.event === event && r.status === 'success'));
+      }, 'signed webhook lifecycle deliveries', 60_000);
+      const records = text(await sbx.files.read('/tmp/qa-hook.jsonl')).trim().split('\n').map(line => JSON.parse(line));
+      for (const record of records) {
+        assert.equal(record.signature, 'sha256=' + createHmac('sha256', secret).update(record.body).digest('hex'));
+        assert.equal(JSON.parse(record.body).org_id, org);
+      }
+      assert.ok(records.some(r => JSON.parse(r.body).event === 'sandbox.created' && r.body.includes(neighbour.id)));
+      assert.ok(records.some(r => JSON.parse(r.body).event === 'sandbox.deleted' && r.body.includes(neighbour.id)));
+      await request(`/v1/webhooks/${hook.id}`, 'DELETE');
+      assert.ok(!(await json('/v1/webhooks')).some((row: any) => row.id === hook.id));
+    } finally { await sbx.unexpose(8082); await receiver.kill(); }
+  });
   await check('Volumes binary gateway, commit restore, fork isolation and tag lifecycle', async () => {
     const vol = await json('/v1/volumes', 'POST', { name: run }); owned.volumes.push(vol.id);
     const path = `/v1/volumes/${vol.id}/files/content?path=/probe.bin`;
@@ -343,7 +372,8 @@ try {
     const prefix = kind === 'keys' ? '/v1/auth/api-keys/' : `/v1/${kind}/`;
     for (const id of ids) await check(`cleanup ${kind} ${id}`, async () => {
       await request(prefix + id, 'DELETE', undefined, key, [200, 202, 204, 404]);
-      if (kind === 'templates') assert.equal((await json(prefix + id)).state, 'deprecated');
+      if (kind === 'webhooks') assert.ok(!(await json('/v1/webhooks')).some((row: any) => row.id === id));
+      else if (kind === 'templates') assert.equal((await json(prefix + id)).state, 'deprecated');
       else if (kind !== 'keys') await request(prefix + id, 'GET', undefined, key, [404]);
     });
   }

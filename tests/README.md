@@ -94,8 +94,8 @@ Fleet-chaos suites additionally require `PT_ALLOW_FLEET_CHAOS=1`.
 `bun tests/test.ts run client-surface-live` uses the same real QA guest through
 the TypeScript SDK, Python sync/async SDKs, CLI subprocesses and MCP stdio. It
 checks binary/ranged files, atomic replacement, watches, managed process streams,
-PTY resize, preview token enforcement, origin-observed secret substitution and
-volume commits/mounts. Failures are retained while independent checks continue;
+PTY resize, preview token enforcement, origin-observed secret substitution,
+HTTPS webhook lifecycle delivery/HMAC and volume commits/mounts. Failures are retained while independent checks continue;
 resource deletion is asserted before exit.
 
 Prerequisites: install/build `packages/sdk-ts`, install `packages/cli` and
