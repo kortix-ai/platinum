@@ -105,21 +105,15 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   useEffect(() => { load(); }, [load]);
 
   const atCap = !!limits && limits.max_volumes != null && (limits.used_volumes ?? vols?.length ?? 0) >= limits.max_volumes;
-  const create = async () => {
-    let row: any = null;
-    const name = await confirm({
-      title: 'New volume',
-      body: 'Sandboxes mount it as a folder. Their commits land here, and the files stay after every sandbox is gone.',
-      input: { label: 'Name', placeholder: 'data', validate: (s: string) => (s.trim() ? volumeNameError(s) : 'Enter a name.'), maxLength: 63 },
-      confirmLabel: 'Create volume',
-      action: (n: string) => api.post('/v1/volumes', { name: n }, { quiet: true }).then((r: any) => { row = r; return r; }).catch(rethrow),
-    });
-    if (!name) return;
-    toast.success(`Created ${name}`);
+  const [creating, setCreating] = useState(false);
+  const create = () => setCreating(true);
+  const created = (row: any) => {
+    setCreating(false);
+    toast.success(`Created ${row.name}`);
     pickerForget('vols');
     // Open it now from the created row; the list catches up behind the drawer.
-    if (row?.id) { setVols(vs => vs && !vs.some(x => x.id === row.id) ? [row, ...vs] : vs); setOpen(row.id); }
-    else setOpen(name);
+    setVols(vs => vs && !vs.some(x => x.id === row.id) ? [row, ...vs] : vs);
+    setOpen(row.id);
     load();
   };
   const del = async (v: any) => {
@@ -205,6 +199,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     ),
     vols && vols.length > 0 && h(TablePager, { ...pg, noun: 'volume', nounPlural: 'volumes' }),
 
+    creating ? h(CreateVolumeModal, { api, ui, onClose: () => setCreating(false), onCreated: created }) : null,
     open ? h(VolumeDetail, { key: open, api, ui, volume: open, initial: vols?.find(x => x.id === open) ?? null, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
   );
 }
@@ -261,6 +256,7 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
           v.size_limit_bytes ? h('div', { className: 'mb-3' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes, width: '100%' as any })) : null,
           kv('Created', fmtDate(v.created_at), absTime(v.created_at)),
           kv('Last commit', v.last_commit_at ? fmtDate(v.last_commit_at) : 'never', absTime(v.last_commit_at)),
+          h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } }),
         ),
     h(MountsSection, { api, ui, vol: vid, volName: v?.name, nonce, onChanged: committed }),
   );
@@ -1052,4 +1048,83 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
           })),
     cursor && h('div', { className: 'pl-7' }, h('button', { className: 'btn-secondary text-[12px]', onClick: more }, 'Load older commits')),
   );
+}
+
+// ── sync mode ───────────────────────────────────────────────────────────────
+
+const SYNC_MODES = [
+  { id: 'drive', label: 'Drive', blurb: 'Syncs on its own. Every sandbox sees changes within seconds, with no commit or pull. If two edit the same file, both versions are kept.' },
+  { id: 'git', label: 'Git', blurb: 'You commit and pull. A sandbox sees others\' changes when it pulls, and the last commit wins a file two changed.' },
+] as const;
+
+function SyncModePicker({ value, onChange }: { value: string; onChange: (m: string) => void }) {
+  return h('div', { role: 'radiogroup', 'aria-label': 'Sync mode', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
+    SYNC_MODES.map(m => {
+      const on = value === m.id;
+      return h('button', {
+        key: m.id, type: 'button', role: 'radio', 'aria-checked': on, onClick: () => onChange(m.id),
+        className: 'text-left border px-3 py-2.5 transition-colors ' +
+          (on ? 'border-zinc-300 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
+      },
+        h('div', { className: 'flex items-center gap-2 text-[13px] text-zinc-100' },
+          h('span', { className: 'inline-block h-2.5 w-2.5 rounded-full border ' + (on ? 'border-zinc-200 bg-zinc-200' : 'border-zinc-600') }),
+          m.label, m.id === 'drive' ? h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-500' }, 'default') : null),
+        h('div', { className: 'text-[11.5px] text-zinc-500 leading-relaxed mt-1' }, m.blurb));
+    }));
+}
+
+function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
+  const { Modal } = ui;
+  const [name, setName] = useState('');
+  const [mode, setMode] = useState('drive');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
+  const submit = async () => {
+    if (nameErr || busy) return;
+    setBusy(true); setErr('');
+    try { onCreated(await api.post('/v1/volumes', { name: name.trim(), sync_mode: mode }, { quiet: true })); }
+    catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
+  };
+  const footer = h(React.Fragment, null,
+    h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
+    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr }, busy ? 'Creating…' : 'Create volume'));
+  return h(Modal, { title: 'New volume', subtitle: 'Sandboxes mount it as a folder, and the files stay after every sandbox is gone.', onClose: () => { if (!busy) onClose(); }, footer },
+    h('div', { className: 'flex flex-col gap-4' },
+      h('div', null,
+        h('label', { className: labelCls, htmlFor: 'vol-name' }, 'Name'),
+        h('input', {
+          id: 'vol-name', value: name, onChange: (e: any) => setName(e.target.value), maxLength: 63, autoFocus: true,
+          onKeyDown: (e: any) => { if (e.key === 'Enter') submit(); },
+          placeholder: 'data', spellCheck: false, autoComplete: 'off', className: fieldCls + ' font-mono',
+        }),
+        name.trim() && nameErr ? h('div', { className: 'text-[12px] text-amber-400 mt-1.5' }, nameErr) : null),
+      h('div', null,
+        h('div', { className: labelCls }, 'Sync'),
+        h(SyncModePicker, { value: mode, onChange: setMode })),
+      err ? h('div', { className: 'text-[12px] text-red-300' }, err) : null));
+}
+
+function SyncModeRow({ api, ui, v, onChanged }: any) {
+  const { confirm, toast } = ui;
+  const mode = v.sync_mode === 'drive' ? 'drive' : 'git';
+  const other = mode === 'drive' ? 'git' : 'drive';
+  const label = SYNC_MODES.find(m => m.id === mode)!.label;
+  const switchMode = async () => {
+    let row: any = null;
+    const ok = await confirm({
+      title: `Switch ${v.name} to ${SYNC_MODES.find(m => m.id === other)!.label}?`,
+      body: SYNC_MODES.find(m => m.id === other)!.blurb + ' Mounted sandboxes follow the new mode from their next change.',
+      confirmLabel: 'Switch',
+      action: () => api.patch(volPath(v.id), { sync_mode: other }, { quiet: true }).then((r: any) => { row = r; }).catch(rethrow),
+    });
+    if (!ok || !row) return;
+    toast.success(`${v.name} now syncs like ${other === 'drive' ? 'a drive' : 'git'}`);
+    onChanged(row);
+  };
+  return h('div', { className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
+    h('span', { className: 'text-zinc-500 shrink-0' }, 'Sync'),
+    h('span', { className: 'flex items-center gap-2 text-zinc-200' },
+      h('span', { title: SYNC_MODES.find(m => m.id === mode)!.blurb }, label),
+      h('button', { className: 'btn-ghost text-[11px]', onClick: switchMode }, 'Switch')));
 }

@@ -800,7 +800,7 @@ export {
   VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES,
 } from './volumes.js';
 export type {
-  VolumeData, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
+  VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
   VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
 } from './volumes.js';
