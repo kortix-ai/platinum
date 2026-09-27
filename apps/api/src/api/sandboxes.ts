@@ -5189,8 +5189,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // captures CPUID flags, and restoring on a host with a different
     // microarchitecture fails with `CpuidCheckCompatibility`. Verified in
     // vivo (h1 ≠ h2 microarch → unarchive→start = failed-start). Fall back
-    // to the scheduler ONLY if the original host is gone/unhealthy AND
-    // there's an S3 key (otherwise the .tar.zst is host-local).
+    // to the scheduler if the original host is unavailable or its guest IP
+    // has been reused, and there's an S3 key to restore elsewhere.
     const needsUnarchive = !!sbx.archiveS3Key
       && (sbx.state === 'archived' || sbx.state === 'failed-start');
     if (needsUnarchive) {
@@ -5205,7 +5205,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
           && hostMeetsVol(origHost, volNeeds);
-        if (!origAlive) {
+        const ipConflict = isGuestIpConflict(sbx.errorMessage) || (!!sbx.internalIp && (await db.select({ id: sandboxes.id })
+          .from(sandboxes).where(and(
+            eq(sandboxes.hostId, sbx.hostId), eq(sandboxes.internalIp, sbx.internalIp),
+            ne(sandboxes.id, id), sqlExpr`${sandboxes.deletedAt} IS NULL`,
+            inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
+          )).limit(1)).length > 0);
+        if (!origAlive || ipConflict) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
             // memory snapshot (stop-snap), so unarchive→start does --restore
@@ -5215,7 +5221,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // host and fails-start. null family (legacy host) = no pin.
             // Restore stays in-region — the S3 archive is region-local (see
             // /restore-from-backup). No-op on a single-region fleet.
-            const sched = await schedule({
+            const sched = await scheduleAvoidingGuestIp({
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
               gpus: sbx.gpus ?? 0,
               region: normalizeToPublicRegion(sbx.region) ?? undefined,
@@ -5224,9 +5230,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               family: origHost?.family || null,
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV, ...volNeeds,
-            });
+              excludeHostIds: [sbx.hostId], requireS3Configured: true,
+              capacityReconcileExcludeSandboxId: id,
+            }, sbx, 'unarchive');
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
+          if (targetHostId === sbx.hostId && ipConflict) {
+            // The source is known to refuse. Keep the durable archive retryable
+            // instead of downloading it there and spending a failed start.
+            await db.update(sandboxes).set({ state: sbx.state }).where(and(
+              eq(sandboxes.id, id), eq(sandboxes.hostId, sbx.hostId),
+              inArray(sandboxes.state, ['starting', 'unarchiving']), sqlExpr`${sandboxes.deletedAt} IS NULL`,
+            ));
+            invalidateSbx(id);
+            return c.json({
+              error: 'no compatible host currently has enough capacity to restore this archive without its source IP conflict',
+              code: 'relocation_unavailable', state: sbx.state,
+            }, 503);
+          }
         }
       }
       await db.transaction(async (tx) => {
