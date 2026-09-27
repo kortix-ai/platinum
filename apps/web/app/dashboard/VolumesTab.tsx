@@ -273,7 +273,7 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
   const tabs = [
     mobile ? { id: 'overview', label: 'Overview' } : null,
     { id: 'files', label: 'Files' },
-    { id: 'history', label: 'History' },
+    { id: 'history', label: v?.sync_mode === 'drive' ? 'Versions' : 'History' },
   ];
   const workspace = h('div', { className: (mobile ? 'flex ' : 'hidden md:flex bg-zinc-950 ') + 'flex-1 min-h-0 min-w-0 flex-col' },
     h(PaneTabs, { tabs, active: tab, onSelect: setTab }),
@@ -281,8 +281,11 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
       ? details
       : tab === 'files'
         ? h(FileBrowser, { key: 'files-' + vid + (at || ''), api, ui, vol: vid, at, head, onLatest: () => setAt(null), onCommitted: committed })
-        : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onForked: onOpen,
-            onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } }),
+        : v?.sync_mode === 'drive'
+          ? h(DriveVersions, { key: 'ver-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed,
+              onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } })
+          : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onForked: onOpen,
+              onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } }),
   );
 
   return h(Drawer, { title: 'Volume', subtitle: v?.name, onClose, width: 'min(1180px, 94vw)', flush: true },
@@ -1072,9 +1075,10 @@ function SyncModePicker({ value, onChange }: { value: string; onChange: (m: stri
       const on = value === m.id;
       return h('button', {
         key: m.id, type: 'button', role: 'radio', 'aria-checked': on, onClick: () => onChange(m.id),
-        className: 'text-left border px-3 py-2.5 transition-colors ' +
+        className: 'text-left flex flex-col justify-start h-full border px-3 py-2.5 transition-colors ' +
           (on ? 'border-zinc-300 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
       },
+        h('div', { className: 'ea flex justify-center py-2 mb-1.5 border-b border-zinc-900' }, m.id === 'drive' ? h(DriveArt) : h(GitArt)),
         h('div', { className: 'flex items-center gap-2 text-[13px] text-zinc-100' },
           h('span', { className: 'inline-block h-2.5 w-2.5 rounded-full border ' + (on ? 'border-zinc-200 bg-zinc-200' : 'border-zinc-600') }),
           m.label, m.id === 'drive' ? h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-500' }, 'default') : null),
@@ -1136,4 +1140,137 @@ function SyncModeRow({ api, ui, v, onChanged }: any) {
     h('span', { className: 'flex items-center gap-2 text-zinc-200' },
       h('span', { title: SYNC_MODES.find(m => m.id === mode)!.blurb }, label),
       h('button', { className: 'btn-ghost text-[11px]', onClick: switchMode }, 'Switch')));
+}
+
+// ── sync mode art ───────────────────────────────────────────────────────────
+// Same isometric grayscale as the empty state, one accent each, theme via .ea.
+
+const MODE_ART_CSS = `
+@keyframes drive-flow { to { stroke-dashoffset: -24 } }
+@keyframes git-head { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
+.drive-flow { stroke-dasharray: 4 4; animation: drive-flow 1.6s linear infinite; }
+.git-head { animation: git-head 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .drive-flow, .git-head { animation: none; } }
+`;
+
+/** Drive: one volume, changes flowing in and out of it on their own. */
+function DriveArt() {
+  return h('svg', { width: 128, height: 76, viewBox: '0 -2 140 84', fill: 'none', 'aria-hidden': true },
+    h('style', null, MODE_ART_CSS),
+    slab(54, 8, '--ea-mid', 'a'),
+    slab(40, 8, '--ea-mid', 'b'),
+    slab(26, 8, '--ea-top', 'c'),
+    // the sync loop: an accent ring around the stack
+    h('path', { className: 'drive-flow', d: 'M 18 42 C 18 10, 122 10, 122 42', style: { stroke: 'var(--ea-accent)', strokeWidth: 1.2 } }),
+    h('path', { className: 'drive-flow', d: 'M 122 50 C 122 82, 18 82, 18 50', style: { stroke: 'var(--ea-accent)', strokeWidth: 1.2 } }),
+    h('polygon', { points: '122,42 118.5,36.5 125.5,36.5', style: { fill: 'var(--ea-accent)' } }),
+    h('polygon', { points: '18,50 14.5,55.5 21.5,55.5', style: { fill: 'var(--ea-accent)' } }),
+  );
+}
+
+function fileSheet(x: number, y: number, key: string, accent = false) {
+  const st = { fill: 'var(--ea-top)', stroke: accent ? 'var(--ea-accent)' : 'var(--ea-p-line)', strokeWidth: 1 };
+  return h('g', { key },
+    h('path', { d: `M ${x} ${y} h 14 l 5 5 v 17 h -19 z`, style: st }),
+    h('path', { d: `M ${x + 14} ${y} v 5 h 5`, style: { stroke: st.stroke, strokeWidth: 1, fill: 'none' } }),
+    h('line', { x1: x + 4, y1: y + 10, x2: x + 15, y2: y + 10, style: { stroke: 'var(--ea-line)', strokeWidth: 1 } }),
+    h('line', { x1: x + 4, y1: y + 14, x2: x + 12, y2: y + 14, style: { stroke: 'var(--ea-line)', strokeWidth: 1 } }),
+  );
+}
+
+/** Git: a commit graph with a branch merged back, each commit a snapshot of files. */
+function GitArt() {
+  const node = (cx: number, cy: number, key: string, head = false) => h('circle', {
+    key, cx, cy, r: 4.2, className: head ? 'git-head' : undefined,
+    style: head ? { fill: 'var(--ea-accent)', stroke: 'var(--ea-accent)' } : { fill: 'var(--ea-p-face)', stroke: 'var(--ea-p-line)', strokeWidth: 1 },
+  });
+  const rail = { stroke: 'var(--ea-p-line)', strokeWidth: 1.2 };
+  return h('svg', { width: 128, height: 76, viewBox: '0 -2 140 84', fill: 'none', 'aria-hidden': true },
+    h('style', null, MODE_ART_CSS),
+    h('line', { x1: 34, y1: 12, x2: 34, y2: 70, style: rail }),
+    h('path', { d: 'M 34 26 C 34 34, 56 32, 56 40 L 56 46 C 56 54, 34 52, 34 60', style: rail }),
+    node(34, 70, 'n0'), node(34, 44, 'n1'), node(56, 43, 'b1'), node(34, 12, 'n3', true),
+    h('line', { x1: 40, y1: 12, x2: 74, y2: 12, style: { stroke: 'var(--ea-accent)', strokeWidth: 1, strokeDasharray: '2 3' } }),
+    fileSheet(78, 2, 'f1', true),
+    fileSheet(102, 14, 'f2'),
+    fileSheet(84, 42, 'f3'),
+    h('line', { x1: 40, y1: 44, x2: 80, y2: 52, style: { stroke: 'var(--ea-line)', strokeWidth: 1, strokeDasharray: '2 3' } }),
+  );
+}
+
+// ── drive versions ──────────────────────────────────────────────────────────
+// A drive volume saves every few seconds while something writes. Its history
+// reads like a drive's: versions grouped into editing sessions (one writer,
+// no gap longer than VERSION_GAP_MS), each restorable or browsable.
+
+const VERSION_GAP_MS = 10 * 60 * 1000;
+const isEdit = (kind: string) => !['init', 'restore', 'fork', 'import'].includes(kind);
+
+function DriveVersions({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
+  const { confirm, toast, fmtDate } = ui;
+  const [commits, setCommits] = useState<any[] | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [err, setErr] = useState('');
+  const load = useCallback(async () => {
+    try {
+      const r = await api.get(volPath(vol, '/commits') + volQuery({ limit: 200 }), { quiet: true });
+      setCommits(r?.commits || []); setCursor(r?.next_cursor || null); setErr('');
+    } catch (e: any) { setErr(volErrorText(e)); setCommits(c => c ?? []); }
+  }, [api, vol]);
+  useEffect(() => { load(); }, [load, nonce, head]);
+  const more = async () => {
+    try {
+      const r = await api.get(volPath(vol, '/commits') + volQuery({ limit: 200, before: cursor }), { quiet: true });
+      setCommits(c => [...(c || []), ...(r?.commits || [])]); setCursor(r?.next_cursor || null);
+    } catch (e: any) { toast.error(volErrorText(e)); }
+  };
+  const versions = useMemo(() => {
+    const out: { top: any; oldest: any; files: number; saves: number; who: ReturnType<typeof commitAuthor> }[] = [];
+    for (const c of commits || []) {
+      const who = commitAuthor(c.author);
+      const s = c.stats || {};
+      const files = Number(s.changed_paths ?? 0) + Number(s.deleted_paths ?? 0);
+      const g = out[out.length - 1];
+      const t = new Date(c.created_at).getTime();
+      const sameSession = g && g.who.via === who.via && g.who.detail === who.detail && isEdit(c.kind) && isEdit(g.top.kind)
+        && new Date(g.oldest.created_at).getTime() - t <= VERSION_GAP_MS;
+      if (sameSession) { g.oldest = c; g.files += files; g.saves++; }
+      else out.push({ top: c, oldest: c, files, saves: 1, who });
+    }
+    return out;
+  }, [commits]);
+  const restore = async (c: any) => {
+    const ok = await confirm({
+      title: 'Restore this version?', subtitle: absTime(c.created_at),
+      body: 'The volume goes back to its files as of this version. Every mounted sandbox picks it up within seconds. Nothing is lost: today\'s files stay a version you can restore.',
+      confirmLabel: 'Restore',
+      action: () => api.post(volPath(vol, '/restore'), { to: c.id }, { quiet: true }).catch(rethrow),
+    });
+    if (ok) { toast.success('Restored'); onCommitted?.(); }
+  };
+  const label = (k: string) => k === 'restore' ? 'Restored an earlier version' : k === 'fork' ? 'Copied from another volume' : k === 'init' ? 'Created' : k === 'import' ? 'Imported' : 'Edited';
+
+  if (commits === null) return h('div', { className: 'p-5 space-y-5' },
+    ...[220, 180, 240].map((w, i) => h('span', { key: i, className: 'skeleton skel-line block', style: { width: w } })));
+  return h('div', { className: 'flex-1 min-h-0 overflow-y-auto px-5 py-4' },
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+    h('ul', { className: 'divide-y divide-zinc-900' },
+      versions.map((g, i) => {
+        const current = g.top.id === head;
+        return h('li', { key: g.top.id, className: 'flex items-center gap-3 py-2.5 group' },
+          h('div', { className: 'min-w-0 flex-1' },
+            h('div', { className: 'flex items-center gap-2 text-[13px]' },
+              h('span', { className: current ? 'text-zinc-100' : 'text-zinc-300' }, label(g.top.kind)),
+              current && h('span', { className: 'badge b-run' }, 'current'),
+              h('span', { className: 'text-[12px] text-zinc-500 ml-auto whitespace-nowrap', title: absTime(g.top.created_at) }, fmtDate(g.top.created_at))),
+            h('div', { className: 'flex flex-wrap items-center gap-x-3 mt-0.5 text-[12px] text-zinc-500' },
+              g.who.via && h('span', null, g.who.via, g.who.detail && g.who.kind === 'sandbox' ? h('span', { className: 'font-mono text-zinc-400 ml-1' }, g.who.detail) : null),
+              isEdit(g.top.kind) && h('span', { className: 'tabular-nums' }, g.files ? plural(g.files, 'change') : 'no changes'),
+              g.saves > 1 && h('span', { className: 'tabular-nums text-zinc-600' }, `${g.saves} saves`),
+              h('span', { className: 'tabular-nums' }, fmtVolBytes(g.top.logical_bytes ?? 0)))),
+          h('div', { className: 'flex items-center justify-end gap-1.5 shrink-0 w-[150px] opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100' },
+            h('button', { className: 'btn-ghost text-[11px]', onClick: () => onBrowse(g.top.id) }, 'View files'),
+            !current && h('button', { className: 'btn-ghost text-[11px]', onClick: () => restore(g.top) }, 'Restore')));
+      })),
+    cursor && h('div', { className: 'pt-3' }, h('button', { className: 'btn-ghost text-[12px]', onClick: more }, 'Older versions')));
 }
