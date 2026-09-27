@@ -1147,6 +1147,9 @@ func main() {
 	// 5 min so one created by a crash between deploys can't sit for days.
 	// See buildorphan.go for why ppid==1 AND pt-builds.slice, never age.
 	reapOrphanedBuilds("startup")
+	// Before the first new build: keep podman's image store and layer staging
+	// on the data volume, not the OS root. See podman_storage.go.
+	ensurePodmanStorage()
 	go func() {
 		defer guard("reapOrphanedBuilds")
 		t := time.NewTicker(5 * time.Minute)
