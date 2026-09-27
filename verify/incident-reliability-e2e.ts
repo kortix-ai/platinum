@@ -16,7 +16,7 @@ const templates: string[] = [], sandboxes: string[] = [];
 let checks = 0;
 const pass = (name: string) => console.log(`PASS ${++checks}: ${name}`);
 
-async function request(path: string, method = 'GET', body?: unknown, expected?: number) {
+async function request(path: string, method = 'GET', body?: unknown, expected?: number | number[]) {
   const res = await fetch(base + path, {
     method, headers: { authorization: `Bearer ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(180_000),
@@ -24,9 +24,15 @@ async function request(path: string, method = 'GET', body?: unknown, expected?: 
   const text = await res.text();
   let data: any;
   try { data = JSON.parse(text); } catch { data = text; }
-  if (expected !== undefined) assert.equal(res.status, expected, `${method} ${path}: ${data?.code ?? res.status}`);
+  if (expected !== undefined) assert.ok((Array.isArray(expected) ? expected : [expected]).includes(res.status), `${method} ${path}: ${data?.code ?? res.status}`);
   else assert.ok(res.ok, `${method} ${path}: ${res.status} ${data?.code ?? ''}`);
   return data;
+}
+
+async function deleteSandbox(id: string) {
+  await request(`/v1/sandboxes/${id}`, 'DELETE', undefined, [200, 202, 404]);
+  const gone = await request(`/v1/sandboxes/${id}`, 'GET', undefined, 404);
+  assert.equal(gone.code, 'sandbox_not_found');
 }
 
 async function until(path: string, ready: (row: any) => boolean, timeoutMs = 600_000) {
@@ -93,8 +99,7 @@ try {
   const contextBox = await create(ctxTpl, 'context');
   assert.equal(await exec(contextBox, 'cat /context-proof'), 'context-ok');
   pass('presigned context upload → Podman → rootfs → VM boot');
-  await request(`/v1/sandboxes/${contextBox}`, 'DELETE');
-  await until(`/v1/sandboxes/${contextBox}`, r => r.state === 'deleted');
+  await deleteSandbox(contextBox);
 
   const specTpl = await build('/v1/templates/from-spec', {
     name: `${run}-spec`, base_image: 'python:3.13-slim', entrypoint: 'none',
@@ -126,8 +131,7 @@ try {
   assert.ok(clone.id); sandboxes.push(clone.id);
   await until(`/v1/sandboxes/${clone.id}`, r => r.state === 'running');
   assert.equal(await exec(clone.id, 'cat /root/proof'), run);
-  await request(`/v1/sandboxes/${clone.id}`, 'DELETE');
-  await until(`/v1/sandboxes/${clone.id}`, r => r.state === 'deleted');
+  await deleteSandbox(clone.id);
   pass('clone isolation and teardown');
   await request(`/v1/sandboxes/${id}/snapshots/${snap.id}`, 'DELETE');
 
@@ -168,8 +172,7 @@ try {
   const cleanupErrors: string[] = [];
   for (const id of [...sandboxes].reverse()) {
     try {
-      await request(`/v1/sandboxes/${id}`, 'DELETE');
-      await until(`/v1/sandboxes/${id}`, r => r.state === 'deleted', 180_000);
+      await deleteSandbox(id);
     } catch { cleanupErrors.push(id); }
   }
   for (const id of [...templates].reverse()) {
