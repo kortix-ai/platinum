@@ -46,6 +46,7 @@ import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
@@ -2264,25 +2265,21 @@ async function cycle(): Promise<void> {
     // One oldest stopped sandbox per pressured host per cycle. Skips pool
     // sandboxes (they're managed by the warm-pool maintenance loop).
     const victim = await db.execute(sql`
-      UPDATE ${sandboxes}
-         SET state = 'archiving'
-       WHERE id = (
-         SELECT id FROM ${sandboxes}
-          WHERE host_id = ${h.id}
-            AND deleted_at IS NULL
-            AND state = 'stopped'
-            AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-          ORDER BY stopped_at NULLS FIRST, created_at
-          LIMIT 1
-       )
-       RETURNING id, host_id
+      SELECT id, host_id FROM ${sandboxes}
+       WHERE host_id = ${h.id}
+         AND deleted_at IS NULL
+         AND state = 'stopped'
+         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       ORDER BY stopped_at NULLS FIRST, created_at
+       LIMIT 1
     `);
     const victRow = (victim as any[])[0];
     if (victRow) {
-      await enqueueHostCommand({
-        hostId: victRow.host_id, sandboxId: victRow.id, op: 'sandbox.archive',
-        payload: { sandboxId: victRow.id },
+      const commandId = await claimAndEnqueueSandboxArchive(db, {
+        hostId: victRow.host_id, sandboxId: victRow.id,
+        extraWhere: sql`(${sandboxes.metadata}->>'pool') IS DISTINCT FROM 'true'`,
       });
+      if (!commandId) continue;
       console.warn(`[reconciler] disk-pressure: archived ${victRow.id} on host ${h.id} (>=${pressureThreshold * 100}% full)`);
       const { recordHostEvent } = await import('./hostEvents');
       recordHostEvent({
@@ -3346,13 +3343,11 @@ export async function enforceIdleStop(): Promise<void> {
  * is 'running', and health is green — it presents as a slow or hung session.
  *
  * WHAT THIS DOES
- * Detects the collision from the database (host_id, internal_ip) and reports it
- * loudly, which is the part that was missing: the condition was invisible.
- * Healing is left to an operator by default because both victims are live
- * customer VMs and picking one to stop is a judgement call — but the event names
- * the exact sandboxes, so the fix is one /stop away.
+ * Detects collisions between confirmed running rows, rechecks them under row
+ * locks, and queues a stop of the newest participant. A starting row's retained
+ * IP does not prove it has a VM on that network segment yet.
  */
-async function reconcileDuplicateGuestIps(): Promise<void> {
+export async function reconcileDuplicateGuestIps(): Promise<void> {
   const dupes = await db.execute(sql`
     SELECT s.host_id, h.public_ip, s.internal_ip,
            count(*)::int AS n,
@@ -3360,7 +3355,7 @@ async function reconcileDuplicateGuestIps(): Promise<void> {
       FROM ${sandboxes} s
       JOIN hosts h ON h.id = s.host_id
      WHERE s.deleted_at IS NULL
-       AND s.state IN ('running', 'starting')
+       AND s.state = 'running'
        AND s.internal_ip IS NOT NULL
        AND ${regionScope(sql`h.region`)}
      GROUP BY s.host_id, h.public_ip, s.internal_ip
@@ -3370,7 +3365,7 @@ async function reconcileDuplicateGuestIps(): Promise<void> {
   const { recordHostEvent } = await import('./hostEvents');
 
   for (const d of dupes) {
-    const ids: string[] = (d.ids ?? []) as string[];
+    let ids: string[] = (d.ids ?? []) as string[];
     // HEAL IT rather than page a human to do it.
     //
     // The first version only reported, reasoning that both victims are live
@@ -3384,33 +3379,47 @@ async function reconcileDuplicateGuestIps(): Promise<void> {
     // Stop the NEWEST: it is the one that took an address already in use, it has
     // the least state to lose, and stopping it restores the survivor's network
     // immediately (measured on prod: http=000 -> http=200 within seconds). It
-    // keeps its disk and gets a fresh IP on next start — the same cold resume
-    // users already get from auto-stop.
-    const newest = ids[ids.length - 1];
+    // keeps its disk and memory snapshot; a subsequent stateful start may need
+    // another host because the snapshot retains its guest IP.
+    let newest = ids[ids.length - 1];
     let healed = false;
     if (newest) {
       try {
-        // Claim it the way /stop does, so a racing user action or a second
-        // reconcile cycle is a no-op instead of a double stop.
-        const commandId = await claimAndEnqueueSandboxStop(db, {
-          sandboxId: newest,
-          hostId: d.host_id as string,
-          fromStates: ['running', 'starting'],
+        const commandId = await db.transaction(async (tx) => {
+          // A starting row still carries its OLD address and placement while
+          // snapshot fetch/re-placement runs. It is not evidence of a second
+          // live guest. On 2026-09-27 counting one stopped its healthy neighbour.
+          // Lock and re-read every current participant before issuing a stop:
+          // the initial candidate may have moved or stopped in the meantime.
+          const live = await tx.select({ id: sandboxes.id, createdAt: sandboxes.createdAt })
+            .from(sandboxes).where(and(
+              eq(sandboxes.hostId, d.host_id as string),
+              eq(sandboxes.internalIp, d.internal_ip as string),
+              eq(sandboxes.state, 'running'), sql`${sandboxes.deletedAt} IS NULL`,
+            )).orderBy(sandboxes.id).for('update');
+          if (live.length < 2) return null;
+          live.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+          ids = live.map((s) => s.id);
+          newest = ids[ids.length - 1]!;
+          await tx.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, newest));
+          return enqueueHostCommand({
+            sandboxId: newest, hostId: d.host_id as string, op: 'sandbox.stop',
+            payload: { sandboxId: newest },
+          }, tx);
         });
-        if (commandId) {
-          healed = true;
-        }
+        if (!commandId) continue; // the candidate collision no longer exists
+        wakeHost(d.host_id as string);
+        healed = true;
       } catch (e: any) {
         console.warn(`[reconciler] duplicate-ip heal failed for ${newest}: ${e.message}`);
       }
     }
 
     const msg = healed
-      ? `duplicate guest IP ${d.internal_ip} on ${d.public_ip}: ${d.n} live sandboxes ` +
-        `(${ids.join(', ')}) — STOPPED the newest (${newest}) to free the address. The ` +
-        `survivor's network recovers immediately; the stopped one keeps its disk and gets ` +
-        `a fresh IP on next start.`
-      : `duplicate guest IP ${d.internal_ip} on ${d.public_ip}: ${d.n} live sandboxes ` +
+      ? `duplicate guest IP ${d.internal_ip} on ${d.public_ip}: ${ids.length} running sandboxes ` +
+        `(${ids.join(', ')}) — queued a stop for the newest (${newest}) to free the address; ` +
+        `completion is still pending. Its next start must use non-conflicting placement.`
+      : `duplicate guest IP ${d.internal_ip} on ${d.public_ip}: ${ids.length} running sandboxes ` +
         `(${ids.join(', ')}). Could NOT stop ${newest} automatically — stop it by hand to ` +
         `free the address.`;
     console.warn(`[reconciler] ${msg}`);
@@ -3422,7 +3431,7 @@ async function reconcileDuplicateGuestIps(): Promise<void> {
       // need a person.
       severity: healed ? 'info' : 'error',
       message: msg,
-      context: { internalIp: d.internal_ip, sandboxIds: ids, count: d.n, healed, stopped: healed ? newest : null },
+      context: { internalIp: d.internal_ip, sandboxIds: ids, count: ids.length, healed, stopped: healed ? newest : null },
       dedupeWithinMinutes: 60,
     });
     if (!healed) {
@@ -3546,12 +3555,8 @@ export async function reconcileDrainingHosts(): Promise<void> {
         // Claim it the same way POST /:id/archive does, so the two paths cannot
         // both drive one sandbox, and so the existing archive machinery (the
         // stuck-archive reaper, the source-gone terminalizer) applies unchanged.
-        const claimed = await db.execute(sql`
-          UPDATE ${sandboxes} SET state = 'archiving'
-           WHERE id = ${s.id} AND state = 'stopped' AND deleted_at IS NULL
-          RETURNING id`);
-        if (!(claimed as any[]).length) continue;   // raced a start/delete — leave it alone
-        await enqueueHostCommand({ hostId: dh.id, sandboxId: s.id as string, op: 'sandbox.archive', payload: { sandboxId: s.id } });
+        const commandId = await claimAndEnqueueSandboxArchive(db, { hostId: dh.id, sandboxId: s.id as string });
+        if (!commandId) continue;
         recordHostEvent({
           hostId: dh.id, sandboxId: s.id as string,
           kind: 'drain_archive_unmovable', severity: 'info',
@@ -4041,20 +4046,19 @@ export async function enforceAutoArchive(): Promise<void> {
                   END
          )
     )
-    UPDATE ${sandboxes} s
-       SET state = 'archiving'
+    SELECT e.id, e.host_id
       FROM eligible e
-      LEFT JOIN inflight i ON i.host_id = e.host_id
-     WHERE s.id = e.id
-       AND e.rn <= GREATEST(0, 4 - COALESCE(i.n, 0))
-     RETURNING s.id, s.host_id
+       LEFT JOIN inflight i ON i.host_id = e.host_id
+     WHERE e.rn <= GREATEST(0, 4 - COALESCE(i.n, 0))
+     ORDER BY e.host_id, e.rn
   `);
   for (const row of (archRows as any[])) {
     if (!row.host_id) continue;
-    await enqueueHostCommand({
-      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.archive',
-      payload: { sandboxId: row.id },
+    const commandId = await claimAndEnqueueSandboxArchive(db, {
+      hostId: row.host_id, sandboxId: row.id,
+      extraWhere: sql`${sandboxes.autoArchiveDays} > 0`,
     });
+    if (!commandId) continue;
     console.log(`[reconciler] auto-archive: ${row.id}`);
   }
 }
@@ -4513,14 +4517,16 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
 export async function reconcileStuckArchive(): Promise<void> {
   const un = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status FROM ${hostCommands}
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, host_id, created_at, status FROM ${hostCommands}
        WHERE sandbox_id IS NOT NULL AND op = 'sandbox.unarchive'
-       ORDER BY sandbox_id, created_at DESC
+        ORDER BY sandbox_id, created_at DESC, id DESC
     )
     UPDATE ${sandboxes} s
        SET state = CASE WHEN l.status = 'done' THEN 'stopped' ELSE 'archived' END
       FROM latest l
      WHERE s.id = l.sandbox_id AND s.state = 'unarchiving' AND s.deleted_at IS NULL
+       AND s.host_id = l.host_id
+       AND (s.lifecycle_claimed_at IS NULL OR l.created_at >= s.lifecycle_claimed_at)
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
@@ -4528,9 +4534,9 @@ export async function reconcileStuckArchive(): Promise<void> {
   `) as any[];
   const ar = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status, error_message FROM ${hostCommands}
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, host_id, created_at, status, error_message FROM ${hostCommands}
        WHERE sandbox_id IS NOT NULL AND op = 'sandbox.archive'
-       ORDER BY sandbox_id, created_at DESC
+        ORDER BY sandbox_id, created_at DESC, id DESC
     )
     UPDATE ${sandboxes} s
        SET state = CASE
@@ -4560,6 +4566,8 @@ export async function reconcileStuckArchive(): Promise<void> {
              ELSE s.error_message END
       FROM latest l
      WHERE s.id = l.sandbox_id AND s.state = 'archiving' AND s.deleted_at IS NULL
+       AND s.host_id = l.host_id
+       AND (s.lifecycle_claimed_at IS NULL OR l.created_at >= s.lifecycle_claimed_at)
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}

@@ -286,6 +286,32 @@ Retrying `deploy-cp.yml` on the same branch is valid when the code is correct
 and the failure was transient. The workflow still reruns tests, exact-version
 proof, and smoke checks.
 
+### Scoped regional repair
+
+Both deployment workflows accept optional `cp_alias`, naming one alias already
+in the selected GitHub Environment's `CP_HOSTS`. It cannot introduce an arbitrary
+SSH target. Blank retains the full configured CP set; normal promotions still
+deploy every configured CP.
+
+For a regional host repair, also supply explicit `hosts`. Before mutation the
+workflow resolves each fresh host row against the selected CP's **active runtime
+database**, verifies its API origin matches the host configuration, and reads
+back the receipt from that same regional database. A missing/ambiguous owner or
+wrong-region selection fails closed. HA CPs with the same region/origin can share
+the same host row. A full-fleet roll unions inventory across configured CPs.
+
+```bash
+gh workflow run deploy-cp.yml --repo kortix-ai/platinum --ref prod \
+  -f cp_alias=<configured-regional-alias>
+gh workflow run deploy-hosts.yml --repo kortix-ai/platinum --ref prod \
+  -f environment=Production -f cp_alias=<configured-regional-alias> \
+  -f hosts='<regional-host-public-ip>'
+```
+
+Complete the regional public and authenticated smoke, database/region/storage
+identity checks and any changed private-RPC/DNS/TLS proof after the scoped roll;
+the lane's shared public smoke endpoint does not establish regional readiness.
+
 ## Credential handling
 
 Never commit or document credential values. Do not put long-lived credentials

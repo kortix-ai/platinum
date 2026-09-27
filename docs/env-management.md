@@ -163,15 +163,30 @@ unaffected. Keys that belong there, and only these:
 | Key | US control plane | Why per node |
 | --- | --- | --- |
 | `PT_REGION` | `us-east` | which hosts this CP owns, which lease it holds |
+| `PT_HOME_REGION` | `eu-west` | global workers remain in the home region |
+| `DATABASE_URL` | US regional application role | hosts, sandboxes and regional state live in the US database |
+| `PT_DATABASE_URL_GLOBAL` | home database writer role | global writes use the authoritative home database |
+| `PT_DB_POOL_MIN`, `PT_DB_POOL_MAX`, `PT_DB_POOL_GLOBAL_MAX` | regional connection budget | sized for that database and CP count |
 | `PT_S3_ENDPOINT` `PT_S3_REGION` `PT_S3_BUCKET` `PT_S3_ACCESS_KEY` `PT_S3_SECRET_KEY` | the US object store | templates and snapshots must not cross the Atlantic |
+| `PT_S3_PREFIX`, `PT_S3_PEER_*` | regional namespace and home object store | regional objects and explicit template replication |
 | `PT_PUBLIC_API_URL` | `https://us-east.api.platinum.dev` | the origin hosts in this region are told to poll |
-| `PT_CP_PEER_ORIGINS` | `eu-west=https://eu-west.api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent (same value on every node) |
+| `PT_CP_PEER_ORIGINS` | `eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent |
+| `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
 | `PT_SENTRY_ENV` | `production-us-east` | tells the two regions' errors apart |
 
-Everything else — `DATABASE_URL`, `ADMIN_TOKEN`, the auth and secrets keys,
-`EDGE_HMAC_SECRET`, `PT_SBX_DOMAIN` — is shared on purpose: both regions read
-the same database and must reach the same verdicts, and `PT_CP_PEER_TOKEN`
-falls back to the shared `ADMIN_TOKEN` for exactly that reason.
+`ADMIN_TOKEN`, auth/signing and stored-secret keys, `EDGE_HMAC_SECRET` and
+`PT_SBX_DOMAIN` must agree with the intended global identity and edge contract.
+The regions have separate databases: global identity/catalogue tables are
+replicated read-only into US, while regional tables are local. See
+[multi-region-db.md](multi-region-db.md). `PT_CP_PEER_TOKEN` falls back to
+`ADMIN_TOKEN`; mismatched deployment tokens break authenticated peer calls.
+
+The US schema-owner credential belongs only in root-owned, mode-0600
+`/etc/platinum/migrate.env` as `PT_MIGRATE_DATABASE_URL`. That file is not loaded
+by the serving process. Deploy resolves it before runtime credentials and
+checks the target against the active database. Keep the app role distinct from
+the owner and reconcile regional grants/publication membership after schema
+changes. A running replication worker alone is not proof of applied progress.
 
 Write it once, by hand, before the first deploy to that node:
 
@@ -180,13 +195,16 @@ umask 077
 mkdir -p /etc/platinum
 cat > /etc/platinum/node.env <<'EOF'
 PT_REGION=us-east
+PT_HOME_REGION=eu-west
+DATABASE_URL=...
+PT_DATABASE_URL_GLOBAL=...
 PT_PUBLIC_API_URL=https://us-east.api.platinum.dev
 PT_S3_ENDPOINT=...
 PT_S3_REGION=...
 PT_S3_BUCKET=...
 PT_S3_ACCESS_KEY=...
 PT_S3_SECRET_KEY=...
-PT_CP_PEER_ORIGINS=eu-west=https://eu-west.api.platinum.dev,us-east=https://us-east.api.platinum.dev
+PT_CP_PEER_ORIGINS=eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev
 PT_SENTRY_ENV=production-us-east
 EOF
 ```
@@ -196,6 +214,12 @@ recognises (`pt-cp-us=root@<ip>` for prod) and its host key to
 `CP_KNOWN_HOSTS`; the normal deploy rolls it with the same bundle and the same
 migrations as the EU node. The SHA gate proves the build on every node; the
 region a node serves is visible as its `region:<x>` row in `leader_lease`.
+
+Before enrolling a formerly hand-managed node, preserve every required regional
+override in `node.env` and verify the merged lane+node result. Otherwise the
+first canonical render can silently replace its region, database or bucket with
+home-region values. Keep a root-only backup and validate the active process's
+region, database, storage and authenticated regional API after the swap.
 
 ## Check a box for drift
 

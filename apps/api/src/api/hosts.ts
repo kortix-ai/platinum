@@ -3201,6 +3201,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && (origCmd?.op !== 'sandbox.stop'
             || lockedSandbox?.state === 'stopping'
             || lockedSandbox?.state === 'migrating');
+        if (origCmd?.op === 'sandbox.archive' && sandboxStateUpdateCausallyOwned) {
+          const [latestArchive] = await tx.select({ id: hostCommands.id }).from(hostCommands)
+            .where(and(eq(hostCommands.sandboxId, origCmd.sandboxId!), eq(hostCommands.op, 'sandbox.archive')))
+            .orderBy(sql`${hostCommands.createdAt} DESC`, sql`${hostCommands.id} DESC`).limit(1);
+          // A previous archive may finish after a resume or a newer archive
+          // claim. Finalize its command, but never overwrite the current state
+          // or archive pointers with that older capture.
+          sandboxStateUpdateCausallyOwned = lockedSandbox?.state === 'archiving'
+            && latestArchive?.id === body.commandId
+            && (!lockedSandbox.lifecycleClaimedAt
+              || origCmd.createdAt.getTime() >= lockedSandbox.lifecycleClaimedAt.getTime());
+        }
         // Epoch check on a start this completion is about to record. Same
         // stop epoch with a different or empty generation is the normal case
         // of resuming a capture whose upload has not landed, so only the token
