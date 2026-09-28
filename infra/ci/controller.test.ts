@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -7,6 +7,13 @@ import { join } from 'node:path';
 // escape to other tests, and GitHub/VM calls never leave the fixture.
 async function scenario(mode: string) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-controller-'));
+  if (mode === 'baseline' || mode === 'resume') {
+    writeFileSync(join(dir, 'state.json'), JSON.stringify({ branches: {}, before: {}, pulls: { '1': 'old' } }));
+    if (mode === 'resume') {
+      mkdirSync(join(dir, 'runs'));
+      writeFileSync(join(dir, 'runs', 'a'.repeat(32) + '.json'), JSON.stringify({ id: 'a'.repeat(32), sha: 'old', ref: 'refs/pull/1/head', status: 'running', workflows: ['.github/workflows/tests.yml'] }));
+    }
+  }
   const github = new URL('./github.ts', import.meta.url).pathname;
   const runner = new URL('./run.ts', import.meta.url).pathname;
   const controller = new URL('./controller.ts', import.meta.url).pathname;
@@ -17,7 +24,7 @@ const workflow={name:'Fixture',on:{pull_request:{}},jobs:{one:{'runs-on':'ubuntu
 const pr=sha=>({number:1,head:{sha,repo:{full_name:repo},ref:'feature'},base:{sha:'base',ref:'main'},title:'fixture',user:{login:'fixture'}});
 mock.module(${JSON.stringify(github)},()=>({GitHub:class{
  async api(method,path){if(path.includes('contents/.github/workflows?'))return [{name:'tests.yml',path:'.github/workflows/tests.yml'}];return {content:Buffer.from(JSON.stringify(workflow)).toString('base64')};}
- async openPulls(){polls++;return mode==='close'&&polls>1?[]:[pr(mode==='supersede'&&polls>1?'new':'old')];}
+  async openPulls(){polls++;if(mode==='baseline'&&polls>1)process.emit('SIGTERM');return mode==='close'&&polls>1?[]:[pr(mode==='supersede'&&polls>1?'new':'old')];}
  async changedFiles(){return ['app.ts'];} async statuses(){return [];}
  async setStatus(sha,context,state,description){
   console.log(JSON.stringify({test:'status',sha,context,state,description}));
@@ -29,7 +36,7 @@ mock.module(${JSON.stringify(runner)},()=>({...real,runUnit:async(pt,input)=>{
  console.log(JSON.stringify({test:'start',sha:input.sha,job:input.unit.job}));
  if(mode==='cleanup')return {ok:false,jobs:[{job:'one',name:'Fixture/one',matrix:{},result:'success'}],log:'fixture passed',cleanupError:'delete unavailable'};
  if(mode==='shutdown')process.emit('SIGTERM');
- if(input.sha==='old'&&!input.signal.aborted)await new Promise(resolve=>input.signal.addEventListener('abort',resolve,{once:true}));
+  if(mode!=='resume'&&input.sha==='old'&&!input.signal.aborted)await new Promise(resolve=>input.signal.addEventListener('abort',resolve,{once:true}));
  return {ok:!input.signal.aborted,cancelled:input.signal.aborted,jobs:['one','two'].map(job=>({job,name:'Fixture/'+job,matrix:{},result:input.signal.aborted?'cancelled':'success'})),log:''};
 }}));
 await import(${JSON.stringify(controller)});
@@ -63,4 +70,16 @@ test('cleanup failure overrides a successful act job when posting a commit statu
   const events = await scenario('cleanup');
   expect(events.some(e => e.test === 'status' && e.state === 'success')).toBe(false);
   expect(events.find(e => e.test === 'status' && e.state === 'error')?.description).toContain('Cleanup failed');
+});
+
+test('starting from a recorded PR baseline allocates nothing until a new head arrives', async () => {
+  const events = await scenario('baseline');
+  expect(events.filter(e => e.test === 'start')).toHaveLength(0);
+  expect(events.filter(e => e.test === 'status')).toHaveLength(0);
+});
+
+test('an interrupted durable PR receipt is retried after restart despite the recorded head', async () => {
+  const events = await scenario('resume');
+  expect(events.filter(e => e.test === 'start')).toHaveLength(1);
+  expect(events.filter(e => e.test === 'status' && e.state === 'success')).toHaveLength(2);
 });

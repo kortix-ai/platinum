@@ -58,6 +58,7 @@ const log = (msg: string, extra: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ t: new Date().toISOString(), msg, ...extra }));
 const journal = new SandboxJournal(join(DATA_DIR, 'sandboxes'));
 const ledger = new RunLedger(join(DATA_DIR, 'runs'));
+const interruptedPulls = new Set(ledger.all().filter(r => r.status !== 'completed' && r.ref.startsWith('refs/pull/')).map(r => `${r.ref}|${r.sha}`));
 ledger.abandon();
 const shutdown = new AbortController();
 const pullRuns = new Map<string, { sha: string; abort: AbortController }>();
@@ -345,9 +346,8 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
 const STATE_FILE = join(DATA_DIR, 'state.json');
 const state: { branches: Record<string, string>; before: Record<string, string>; pulls: Record<string, string>; lastCron?: string } =
   { branches: {}, before: {}, pulls: {}, ...(existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : {}) };
-// The first poll after a start reschedules every head it already knows: the
-// commit statuses decide what is done, and what a restart abandoned gets
-// picked up instead of staying pending forever.
+// Branch recovery uses commit statuses. PR recovery uses the durable run
+// ledger, so restarting doesn't enqueue every historical open PR again.
 let firstBranchPass = true;
 let firstPullPass = true;
 const saveState = () => { writeFileSync(STATE_FILE + '.tmp', JSON.stringify(state, null, 2)); renameSync(STATE_FILE + '.tmp', STATE_FILE); };
@@ -382,7 +382,7 @@ async function pollPulls() {
     if (ONLY_PULLS && !ONLY_PULLS.has(key)) continue;
     // Only this repository's branches: a fork's code never gets the secrets.
     if (pr.head.repo?.full_name !== REPO) continue;
-    if (state.pulls[key] === pr.head.sha && !firstPullPass) continue;
+    if (state.pulls[key] === pr.head.sha && !(firstPullPass && interruptedPulls.has(`refs/pull/${pr.number}/head|${pr.head.sha}`))) continue;
     pullRuns.get(key)?.abort.abort();
     const abort = new AbortController();
     pullRuns.set(key, { sha: pr.head.sha, abort });

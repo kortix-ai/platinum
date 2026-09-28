@@ -90,12 +90,12 @@ test('a journal cannot delete against a different API environment', async () => 
 });
 
 function rig(opts: { failClone?: boolean; failDelete?: boolean; bootFailed?: boolean; oldApi?: boolean; hangClone?: boolean; cancelOnCreate?: AbortController; result?: string } = {}) {
-  const j = journal(), calls: Array<{ method: string; path: string; body: any }> = [];
+  const j = journal(), calls: Array<{ method: string; path: string; filePath: string | null; body: any }> = [];
   const pt = new Platinum({ apiUrl: 'https://api.invalid', token: 'fixture', fetch: (async (url, init) => {
     const path = new URL(String(url)).pathname;
     const method = init?.method ?? 'GET';
     let body: any; try { body = JSON.parse(String(init?.body)); } catch { body = String(init?.body ?? ''); }
-    calls.push({ method, path, body });
+    calls.push({ method, path, filePath: new URL(String(url)).searchParams.get('path'), body });
     if (path === '/v1/sandboxes') {
       opts.cancelOnCreate?.abort();
       return json({ id: 'sbx_job' });
@@ -167,6 +167,10 @@ test('multiple workflows share one allocation, one act process and one deletion'
   expect(act).toHaveLength(1);
   expect(JSON.stringify(act[0].body)).toContain('--concurrent-jobs 1');
   expect(JSON.stringify(act[0].body)).toContain('/work/ci/workflows');
+  const writes = r.calls.filter(c => c.path.endsWith('/files') && c.method === 'PUT').map(c => c.filePath);
+  expect(writes).toContain('/work/ci/workflows/tests.yml');
+  expect(writes).toContain('/work/ci/calls/tests.yml');
+  expect(writes.some(path => path?.startsWith('/work/repo/'))).toBe(false);
   expect(r.calls.filter(c => c.path.endsWith('/exec') && JSON.stringify(c.body).includes('docker run -d --name svc'))).toHaveLength(0);
 });
 
@@ -193,6 +197,13 @@ test('each job gets fresh services on the same guest, including cleanup after fa
   expect(wf.jobs.first.steps.at(-1).if).toBe('always()');
   expect(wf.jobs.second.steps[0].run).toContain('docker rm -f');
   expect(wf.jobs.second.steps[0].run).not.toContain('docker run');
+});
+
+test('reusable workflows resolve to execution copies outside the clean checkout', () => {
+  const wf = JSON.parse(serialWorkflow({ jobs: { tests: { uses: './.github/workflows/tests.yml' }, deploy: { needs: 'tests', steps: [{ run: 'deploy' }] } } }));
+  expect(wf.jobs.tests.uses).toBe('./../ci/calls/tests.yml');
+  expect(wf.jobs.deploy.needs).toBe('tests');
+  expect(() => serialWorkflow({ jobs: { bad: { uses: './../private.yml' } } })).toThrow('Invalid reusable workflow');
 });
 
 test('an old API cannot silently run CI with periodic backups enabled', async () => {
