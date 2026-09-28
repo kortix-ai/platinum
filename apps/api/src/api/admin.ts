@@ -23,9 +23,10 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { isPublicRegion, listRegions, publicRegionForDatacenter } from '../regions';
-import { PT_HOME_REGION } from '../cpRegion';
+import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
 import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
+import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
 import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
@@ -1280,7 +1281,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // recommendation field is what the operator looks at first: 🟢 / 🟡 / 🔴 +
   // a short reason. Designed for a polled-every-5-s admin tab.
   .get('/capacity.json', async (c) => {
-    const [hostRows, statsRows, noCapRows, hourlyRows, poolRows] = await Promise.all([
+    const [hostRows, statsRows, noCapRows, hourlyRows, poolRows, peers] = await Promise.all([
       // Live hosts only — `lost` ones haven't heart-beated for >5 min and
       // shouldn't count toward capacity.
       // Health score: count of error-severity host_events in the last 5 min.
@@ -1342,6 +1343,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND deleted_at IS NULL
            AND state = 'running'
       `),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, pickRegionalCapacity) : Promise.resolve([]),
     ]);
 
     // Attach the PUBLIC region (eu-west) alongside the raw datacenter code
@@ -1419,7 +1422,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : `busiest host at ${busiestRamPct}%, cluster at ${ram_pct}% RAM`;
     }
 
-    return c.json({
+    return c.json(mergeRegionalCapacity({
       now: new Date().toISOString(),
       // The agent build a host SHOULD be running: the source version this CP
       // serves from /install/source.tar.gz, stamped by deploy-bundle.sh.
@@ -1460,7 +1463,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       recent_no_capacity: camelizeAll(noCapRows as any[]),
       hourly_created: (hourlyRows as any[]).map(r => ({ hour: r.hour, n: r.n })),
       recommendation: { action, reason },
-    });
+    }, peers, publicRegionForDatacenter(PT_REGION) ?? PT_HOME_REGION));
   })
 
   // Stuck / hung host-commands — anything `pending` or `in_progress` for too

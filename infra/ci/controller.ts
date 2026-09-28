@@ -4,8 +4,7 @@
 // Polls GitHub for new commits on the CI branches and on open pull requests,
 // picks the workflows each event triggers from their own `on:` blocks, runs
 // their jobs with act in fresh sandboxes (run.ts), and reports every job as a
-// commit status named the way GitHub names the job's check ("api-unit",
-// "go (hosts/host-agent)"), so required-check rules keep their names.
+// commit status prefixed "Platinum / ", distinct from GitHub Actions checks.
 //
 // Commit statuses double as the ledger: a job that already has a status on a
 // commit is not run again, so restarts and repeated polls are harmless.
@@ -24,13 +23,15 @@
 //   CI_PULLS               only these PR numbers (comma list), for a canary
 //   CI_CPU / CI_RAM_MB / CI_DISK_GB   sandbox size (template defaults otherwise)
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { GitHub } from './github.ts';
 import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
-import { matrixLegs, runUnit, unitsFor, type Unit } from './run.ts';
+import { matrixLegs, matchesResult, runUnit, unitsFor, type Unit } from './run.ts';
+import { SandboxJournal } from './lifecycle.ts';
+import { RunLedger, dispatchEnvironment, dispatchInputs, runSize, type RunReceipt } from './runs.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -55,6 +56,18 @@ const BRANCH_ENV: Record<string, string> = { main: 'Development', staging: 'Stag
 mkdirSync(join(DATA_DIR, 'logs'), { recursive: true });
 const log = (msg: string, extra: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ t: new Date().toISOString(), msg, ...extra }));
+const journal = new SandboxJournal(join(DATA_DIR, 'sandboxes'));
+const ledger = new RunLedger(join(DATA_DIR, 'runs'));
+const interruptedPulls = new Set(ledger.all().filter(r => r.status !== 'completed' && r.ref.startsWith('refs/pull/')).map(r => `${r.ref}|${r.sha}`));
+ledger.abandon();
+const shutdown = new AbortController();
+const pullRuns = new Map<string, { sha: string; abort: AbortController }>();
+for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => {
+  log('draining', { signal });
+  shutdown.abort();
+});
+// A restart cannot launch replacement jobs before reclaiming its old leases.
+log('recovered', { sandboxes: await journal.recover(pt) });
 
 // ─── config handed to workflows ────────────────────────────────────────────
 
@@ -117,10 +130,9 @@ function contextsFor(jobId: string, job: Record<string, unknown>, only?: Record<
 
 // ─── runs ──────────────────────────────────────────────────────────────────
 
-type Planned = { unit: Unit; workflow: Workflow; contexts: Array<{ context: string; job: string; matrix: Record<string, unknown> }> };
+type Planned = { unit: Unit; workflow: Workflow; contexts: Array<{ context: string; job: string; matrix: Record<string, unknown>; workflowName?: string; name?: string }> };
 
-// Pull request checks keep GitHub's bare job names, which the branch rules
-// require. Everything else is tagged with where it ran: the same commit is
+// Pull request checks keep stable names. Everything else is tagged with where it ran: the same commit is
 // deployed once per branch it is promoted to, and a manual or scheduled run
 // must not overwrite a PR check on the same commit.
 function suffixFor(ev: CiEvent): string {
@@ -136,11 +148,11 @@ function plan(wf: Workflow, all: Workflow[], suffix: string): Planned[] {
   return unitsFor(wf.path, wf.doc, resolve).map(unit => {
     const jobs = unit.job ? [[unit.job, wf.doc.jobs![unit.job]] as const] : Object.entries(wf.doc.jobs ?? {});
     const contexts = unit.job
-      ? jobs.flatMap(([id, j]) => contextsFor(id, j, unit.matrix).map(c => ({ ...c, job: id })))
+      ? jobs.flatMap(([id, j]) => contextsFor(id, j, unit.matrix).map(c => ({ ...c, job: id, workflowName: wf.doc.name ?? wf.path, name: c.context })))
       // Coupled workflows report as one check: their inner jobs (reusable
       // calls included) have no stable per-job name to require.
       : [{ context: wf.doc.name ?? wf.path, job: '*', matrix: {} }];
-    return { unit, workflow: wf, contexts: contexts.map(c => ({ ...c, context: c.context + suffix })) };
+    return { unit, workflow: wf, contexts: contexts.map(c => ({ ...c, context: 'Platinum / ' + c.context + suffix })) };
   });
 }
 
@@ -196,18 +208,35 @@ function exprContext(ev: CiEvent, ref: string, wf: Workflow, payload: Record<str
   return { github: { ref, ref_name: refName, workflow: wf.doc.name ?? wf.path, event_name: ev.name, event: payload, repository: REPO }, inputs };
 }
 
-async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<string, unknown>, environment: string | null, onlyWorkflow?: string) {
+async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<string, unknown>, environment: string | null, onlyWorkflow?: string, cancelled?: AbortSignal): Promise<string | undefined> {
+  if (shutdown.signal.aborted || cancelled?.aborted) return;
   const [wfs, existing] = await Promise.all([workflowsAt(sha), gh.statuses(sha)]);
   const latest = new Map<string, { state: string; created_at: string }>();
   for (const s of existing) if (!latest.has(s.context)) latest.set(s.context, s); // newest first
-  for (const wf of wfs) {
-    if (onlyWorkflow ? wf.path !== onlyWorkflow && !wf.path.endsWith(`/${onlyWorkflow}`) : !workflowTriggered(wf.doc.on, ev)) continue;
+  // All PR checks share one guest and checkout. Keep individual commit statuses
+  // while act runs the selected workflow files sequentially. A retried bundle
+  // reruns the complete event, so no check is silently inherited from another run.
+  const selected = wfs.filter(wf => onlyWorkflow ? wf.path === onlyWorkflow || wf.path.endsWith(`/${onlyWorkflow}`) : workflowTriggered(wf.doc.on, ev));
+  const bundle = selected.length ? {
+    path: selected.length === 1 ? selected[0].path : 'event-checks',
+    doc: { name: 'Platinum run', concurrency: ev.name === 'pull_request'
+      ? { group: `checks-${ref}`, 'cancel-in-progress': true }
+      : selected.length === 1 && /\/promote-(staging|prod)\.yml$/.test(selected[0].path)
+        ? selected[0].doc.concurrency : { group: `pipeline-${ref}`, 'cancel-in-progress': false } },
+  } as Workflow : null;
+  for (const wf of bundle ? [bundle] : selected) {
     const suffix = suffixFor(ev);
     // The key carries the suffix: the same commit running on main must not
     // hide its promotion to staging.
     const keyOf = (p: Planned) => `${sha}|${suffix}|${wf.path}|${p.unit.job ?? '*'}|${JSON.stringify(p.unit.matrix ?? {})}`;
     const abandoned: Planned[] = [];
-    const planned = plan(wf, wfs, suffix).filter(p => {
+    const eventPlans = bundle ? selected.flatMap(w => plan(w, wfs, suffix)) : plan(wf, wfs, suffix);
+    const plans: Planned[] = bundle ? [{
+      workflow: bundle,
+      unit: { workflow: bundle.path, workflows: selected.map(w => w.path), services: eventPlans.flatMap(p => p.unit.services), timeoutMinutes: ev.name === 'pull_request' ? 90 : 240 },
+      contexts: eventPlans.flatMap(p => p.contexts),
+    }] : eventPlans;
+    const planned = plans.filter(p => {
       if (inFlight.has(keyOf(p))) return false;
       const isAbandoned = (s?: { state: string; created_at: string }) =>
         s?.state === 'pending' && Date.parse(s.created_at) < PROCESS_START;
@@ -229,6 +258,8 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
     if (!planned.length) continue;
 
     const runId = randomBytes(16).toString('hex');
+    const receipt: RunReceipt = { id: runId, sha, ref, event: ev.name, inputs: payload.inputs as Record<string, unknown> ?? {}, workflows: selected.map(w => w.path), status: 'queued', createdAt: new Date().toISOString() };
+    ledger.save(receipt);
     const url = PUBLIC_URL ? `${PUBLIC_URL}/logs/${runId}` : undefined;
     const keys = planned.map(keyOf);
     keys.forEach(k => inFlight.add(k));
@@ -242,18 +273,27 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
       group: groupSrc ? `${REPO}|${interpolate(groupSrc, ctx)}` : null,
       cancelInProgress: typeof cancelSrc === 'string' ? Boolean(evaluate(cancelSrc.replace(/^\$\{\{|\}\}$/g, ''), ctx)) : cancelSrc === true,
       abort: new AbortController(),
-      start: () => Promise.all(planned.map(p => new Promise<void>(resolve => {
-        queue.push(() => runPlanned(p, run.abort.signal, { ev, sha, ref, payload, environment, wf, runId, url }).finally(resolve));
+      start: () => Promise.all(planned.map(p => new Promise<boolean>(resolve => {
+        queue.push(async () => {
+          receipt.status = 'running'; ledger.save(receipt);
+          resolve(await runPlanned(p, AbortSignal.any([run.abort.signal, shutdown.signal, ...(cancelled ? [cancelled] : [])]), { ev, sha, ref, payload, environment, wf, runId, url }));
+        });
         pump();
-      }))).then(() => {}).finally(() => keys.forEach(k => inFlight.delete(k))),
+      }))).then(results => {
+        receipt.status = 'completed'; receipt.completedAt = new Date().toISOString();
+        receipt.conclusion = results.every(Boolean) ? 'success' : run.abort.signal.aborted || cancelled?.aborted || shutdown.signal.aborted ? 'cancelled' : 'failure';
+        ledger.save(receipt);
+      }).finally(() => keys.forEach(k => inFlight.delete(k))),
       supersede: async () => {
         keys.forEach(k => inFlight.delete(k));
         for (const p of planned) for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'Cancelled: a newer run replaced it', url).catch(() => {});
         log('superseded', { sha: sha.slice(0, 8), workflow: wf.path });
+        ledger.save({ ...receipt, status: 'completed', conclusion: 'cancelled', completedAt: new Date().toISOString() });
       },
     };
     log('queued', { sha: sha.slice(0, 8), workflow: wf.path, units: planned.length, event: ev.name, group: run.group });
     admit(run);
+    return runId;
   }
 }
 
@@ -263,14 +303,16 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
   try {
     if (signal.aborted) {
       for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'Cancelled: a newer run replaced it', url);
-      return;
+      return false;
     }
     for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Running on Platinum', url);
     const t0 = Date.now();
     const { vars, secrets } = configFor(r.environment);
     const res = await runUnit(pt, {
       repo: REPO, sha, ref: r.ref, event: r.ev.name, payload: r.payload, unit: p.unit, cloneToken: CLONE_TOKEN,
-      secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets }, vars, size: SIZE, signal,
+      secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets, ...(r.ev.name !== 'pull_request' && PUBLIC_URL && process.env.CI_DISPATCH_TOKEN ? { PLATINUM_CI_TOKEN: process.env.CI_DISPATCH_TOKEN } : {}) },
+      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}) }, size: runSize(p.unit.workflows, SIZE), signal, journal,
+      onProgress: progress => log('progress', { ...label, ...progress }),
     });
     const secs = Math.round((Date.now() - t0) / 1000);
     const legName = p.unit.matrix ? ` ${JSON.stringify(p.unit.matrix)}` : '';
@@ -279,20 +321,23 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
     for (const c of p.contexts) {
       // A per-job unit is one job (one matrix leg); a coupled unit reports
       // the workflow as a whole.
-      const mine = p.unit.job ? res.jobs.filter(j => j.job === c.job) : [];
-      const result = !p.unit.job ? (res.ok ? 'success' : 'failure')
+      const mine = res.jobs.filter(j => matchesResult(j, c.job, c.workflowName ?? '', c.name ?? '', c.matrix));
+      const result = c.job === '*' ? (res.ok ? 'success' : 'failure')
         : mine.some(j => j.result === 'failure') ? 'failure'
         : mine.some(j => j.result === 'success') ? 'success'
         : mine.length ? mine[0].result : null;
-      const state = res.cancelled ? 'error' : result === 'success' || result === 'skipped' ? 'success' : result ? 'failure' : 'error';
-      const desc = res.cancelled ? 'Cancelled: a newer run replaced it'
+      const state = res.cleanupError || res.cancelled ? 'error' : result === 'success' || result === 'skipped' ? 'success' : result ? 'failure' : 'error';
+      const desc = res.cleanupError ? 'Cleanup failed; sandbox retained in retry ledger'
+        : res.cancelled ? 'Cancelled: superseded, closed, or controller shutting down'
         : state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${result} in ${secs}s on Platinum`;
       await gh.setStatus(sha, c.context, state, desc, url);
     }
     log('finished', { ...label, ok: res.ok, secs, error: res.error });
+    return res.ok;
   } catch (e) {
     log('run failed', { ...label, err: String(e).slice(0, 300) });
     for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'CI controller error', url).catch(() => {});
+    return false;
   }
 }
 
@@ -301,12 +346,11 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
 const STATE_FILE = join(DATA_DIR, 'state.json');
 const state: { branches: Record<string, string>; before: Record<string, string>; pulls: Record<string, string>; lastCron?: string } =
   { branches: {}, before: {}, pulls: {}, ...(existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : {}) };
-// The first poll after a start reschedules every head it already knows: the
-// commit statuses decide what is done, and what a restart abandoned gets
-// picked up instead of staying pending forever.
+// Branch recovery uses commit statuses. PR recovery uses the durable run
+// ledger, so restarting doesn't enqueue every historical open PR again.
 let firstBranchPass = true;
 let firstPullPass = true;
-const saveState = () => writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+const saveState = () => { writeFileSync(STATE_FILE + '.tmp', JSON.stringify(state, null, 2)); renameSync(STATE_FILE + '.tmp', STATE_FILE); };
 
 async function pollBranches() {
   for (const branch of BRANCHES) {
@@ -338,18 +382,25 @@ async function pollPulls() {
     if (ONLY_PULLS && !ONLY_PULLS.has(key)) continue;
     // Only this repository's branches: a fork's code never gets the secrets.
     if (pr.head.repo?.full_name !== REPO) continue;
-    if (state.pulls[key] === pr.head.sha && !firstPullPass) continue;
+    if (state.pulls[key] === pr.head.sha && !(firstPullPass && interruptedPulls.has(`refs/pull/${pr.number}/head|${pr.head.sha}`))) continue;
+    pullRuns.get(key)?.abort.abort();
+    const abort = new AbortController();
+    pullRuns.set(key, { sha: pr.head.sha, abort });
     const action = state.pulls[key] ? 'synchronize' : 'opened';
     const changed = await gh.changedFiles(pr.base.ref, pr.head.sha).catch(() => null);
     await schedule({ name: 'pull_request', action, base: pr.base.ref, changed }, pr.head.sha, `refs/pull/${pr.number}/head`, {
       action, number: pr.number,
       pull_request: { number: pr.number, head: { sha: pr.head.sha, ref: pr.head.ref }, base: { sha: pr.base.sha, ref: pr.base.ref }, title: pr.title, user: pr.user },
       repository: { full_name: REPO },
-    }, null);
+    }, null, undefined, abort.signal);
     state.pulls[key] = pr.head.sha;
     saveState();
   }
   for (const k of Object.keys(state.pulls)) if (!open.has(k)) delete state.pulls[k];
+  for (const [key, run] of pullRuns) if (!open.has(key)) {
+    run.abort.abort();
+    pullRuns.delete(key);
+  }
   firstPullPass = false;
 }
 
@@ -373,10 +424,16 @@ async function pollSchedule() {
 
 // ─── HTTP: logs + manual dispatch ──────────────────────────────────────────
 
-Bun.serve({
+const server = Bun.serve({
+  hostname: process.env.CI_BIND_HOST ?? '127.0.0.1',
   port: Number(process.env.CI_PORT ?? 8787),
   async fetch(req) {
     const url = new URL(req.url);
+    const runMatch = url.pathname.match(/^\/runs\/([0-9a-f]{32})$/);
+    if (runMatch) {
+      const run = ledger.get(runMatch[1]);
+      return run ? Response.json(run) : new Response('unknown run\n', { status: 404 });
+    }
     // A run's link shows every finished job of that run; the unguessable run
     // id is the only key to it.
     const m = url.pathname.match(/^\/logs\/([0-9a-f]{32})$/);
@@ -388,15 +445,25 @@ Bun.serve({
       return new Response(body, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
     }
     if (url.pathname === '/dispatch' && req.method === 'POST') {
+      if (shutdown.signal.aborted) return new Response('draining\n', { status: 503 });
       const token = process.env.CI_DISPATCH_TOKEN;
       if (!token || req.headers.get('authorization') !== `Bearer ${token}`) return new Response('unauthorized\n', { status: 401 });
-      const body = await req.json() as { workflow: string; ref?: string; inputs?: Record<string, string> };
+      const body = await req.json() as { workflow: string; ref?: string; sha?: string; inputs?: Record<string, unknown> };
       const ref = body.ref ?? BRANCHES[0] ?? 'main';
-      const sha = /^[0-9a-f]{40}$/.test(ref) ? ref : await gh.branchHead(ref);
+      if (!/^(main|staging|prod)$/.test(ref) || !BRANCHES.includes(ref)) return new Response('dispatch requires a configured release branch\n', { status: 400 });
+      const sha = await gh.branchHead(ref);
       if (!sha) return new Response('unknown ref\n', { status: 404 });
-      const environment = body.inputs?.environment ?? BRANCH_ENV[ref] ?? null;
-      await schedule({ name: 'workflow_dispatch' }, sha, `refs/heads/${ref}`, { inputs: body.inputs ?? {}, ref: `refs/heads/${ref}`, repository: { full_name: REPO } }, environment, body.workflow);
-      return Response.json({ queued: true, sha });
+      if (body.sha && body.sha !== sha) return new Response('branch no longer names the requested SHA\n', { status: 409 });
+      const wf = (await workflowsAt(sha)).find(w => w.path === body.workflow || w.path === `.github/workflows/${body.workflow}`);
+      if (!wf) return new Response('unknown workflow\n', { status: 404 });
+      let inputs: Record<string, unknown>, environment: string;
+      try {
+        inputs = dispatchInputs(wf.doc.on, body.inputs ?? {});
+        environment = dispatchEnvironment(ref, inputs.environment);
+      } catch (e) { return new Response(String(e) + '\n', { status: 400 }); }
+      const active = ledger.all().find(r => r.sha === sha && r.ref === `refs/heads/${ref}` && r.event === 'workflow_dispatch' && JSON.stringify(r.inputs) === JSON.stringify(inputs) && r.workflows.includes(wf.path) && r.status !== 'completed');
+      const id = active?.id ?? await schedule({ name: 'workflow_dispatch' }, sha, `refs/heads/${ref}`, { inputs, ref: `refs/heads/${ref}`, repository: { full_name: REPO } }, environment, wf.path);
+      return id ? Response.json({ queued: true, sha, id }) : new Response('run was not queued\n', { status: 409 });
     }
     if (url.pathname === '/health') return Response.json({ running, queued: queue.length });
     return new Response('not found\n', { status: 404 });
@@ -404,9 +471,19 @@ Bun.serve({
 });
 
 log('platinum-ci up', { repo: REPO, branches: BRANCHES, maxConcurrent: MAX_CONCURRENT, api: pt.apiUrl });
-for (;;) {
+while (!shutdown.signal.aborted) {
+  try { await journal.recover(pt); }
+  catch (e) {
+    // Cleanup takes priority over allocating replacement capacity.
+    log('cleanup retry failed', { err: String(e) });
+    await Bun.sleep(POLL_MS);
+    continue;
+  }
   for (const [name, poll] of [['branches', pollBranches], ['pulls', pollPulls], ['schedule', pollSchedule]] as const) {
     try { await poll(); } catch (e) { log(`poll ${name} failed`, { err: String(e).slice(0, 300) }); }
   }
-  await Bun.sleep(POLL_MS);
+  if (!shutdown.signal.aborted) await Bun.sleep(POLL_MS);
 }
+while (running || queue.length) await Bun.sleep(100);
+await journal.recover(pt);
+server.stop(true);

@@ -11,8 +11,13 @@ mock.module('../db/client', () => ({ db: {
   execute: async (q: any) => {
     queries++;
     const text = dialect.sqlToQuery(q).sql;
-    if (text.includes('FROM hosts')) return [{ id: 'eu1', region: 'eu-west', state: 'ready' }];
+    if (text.includes('FROM hosts')) return [{ id: 'eu1', region: 'eu-west', state: 'ready',
+      cpu_total: 240, cpu_allocated: 100, ram_total_mb: 384000, ram_allocated_mb: 102400,
+      disk_total_gb: 1000, disk_allocated_gb: 100, cpu_used_pct: 20, mem_used_pct: 30 }];
     if (text.includes('GROUP BY state')) return [{ state: 'running', n: 103 }];
+    if (text.includes('FROM audit_events')) return [];
+    if (text.includes("date_trunc('hour'")) return [{ hour: '2026-09-28T09:00:00Z', n: 4 }];
+    if (text.includes("WHERE org_id = 'org_pool_warm_internal'")) return [{ n: 2 }];
     if (text.includes('FROM sandboxes')) return [{ id: 'eu-sandbox', created_at: '2026-01-01' }];
     if (text.includes('FROM templates')) return [{ id: 'global-template' }];
     if (text.includes('FROM host_commands')) return [];
@@ -85,4 +90,38 @@ test('GET /internal/admin/regions.json includes US independently of host quarant
   expect(body.homeRegion).toBe('eu-west');
   expect(body.regions.map((r: any) => r.key)).toEqual(['eu-west', 'us-east']);
   expect(queries).toBe(0);
+});
+
+test('capacity fans out once with the admin cookie, aggregates US, and serves second hops locally', async () => {
+  let calls = 0;
+  globalThis.fetch = (async (url: any, init: any) => {
+    calls++;
+    expect(String(url)).toBe('https://us.example.test/internal/admin/capacity.json');
+    expect(init.headers.cookie).toBe('pt.session_token=fixture');
+    expect(init.headers[PROXY_HEADER]).toBe('1');
+    const body: any = await (await app.request('/internal/admin/capacity.json?regions=all', { headers: init.headers })).json();
+    body.hosts[0] = { ...body.hosts[0], id: 'us1', region: 'us-east', publicRegion: 'us-east' };
+    return Response.json(body);
+  }) as any;
+  const response = await app.request('/internal/admin/capacity.json?regions=all', { headers: { cookie: 'pt.session_token=fixture' } });
+  expect(response.status).toBe(200);
+  const body: any = await response.json();
+  expect(calls).toBe(1);
+  expect(body.hosts.map((h: any) => h.id)).toEqual(['eu1', 'us1']);
+  expect(body.cluster).toMatchObject({ hosts_total: 2, cpu_total: 480, running_sbx: 206, warm_pool_current: 4 });
+  expect(body.hourly_created[0].n).toBe(8);
+  expect(body.unavailableRegions).toEqual([]);
+});
+
+test('capacity is local by default and in single-region lanes; malformed US capacity is visible as incomplete', async () => {
+  let calls = 0;
+  globalThis.fetch = (async () => { calls++; return Response.json({}); }) as any;
+  expect((await app.request('/internal/admin/capacity.json')).status).toBe(200);
+  process.env.PT_REGIONAL_API = '0';
+  expect((await app.request('/internal/admin/capacity.json?regions=all')).status).toBe(200);
+  expect(calls).toBe(0);
+  process.env.PT_REGIONAL_API = '1';
+  const body: any = await (await app.request('/internal/admin/capacity.json?regions=all')).json();
+  expect(body.cluster.hosts_total).toBe(1);
+  expect(body.unavailableRegions).toEqual([{ region: 'us-east', error: 'invalid regional capacity' }]);
 });

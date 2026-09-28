@@ -1,0 +1,112 @@
+# Platinum CI lifecycle
+
+The persistent controller polls GitHub and publishes `Platinum / <job>` commit
+statuses. Required-check rules must use those contexts without a GitHub Actions
+integration binding. Workflow YAML remains the execution source of truth.
+
+## Controller and deployment dispatch
+
+Install Bun on a small Linux controller host, configure the systemd environment
+file described in `infra/systemd/platinum-ci.service`, then deploy with:
+
+```sh
+bash infra/ci/deploy-controller.sh <root-ssh-target>
+```
+
+`CI_CONFIG_DIR` contains JSON-quoted dotenv records. Keep secrets mode 0600 and
+readable only by the `platinum` service user. Mirror each configured GitHub
+Environment's variables and matching credentials into `<Environment>.vars.env`
+and `<Environment>.secrets.env`; PR checks receive no lane secrets. Never place
+Production credentials in the Development file. `CI_BRANCHES` controls enabled
+release lanes. Set `MAX_CONCURRENT` to at least 2 for promotions: one run waits
+while its exact downstream deployment executes. A shared 8-GiB guest accommodates
+the Go race suite; the reusable template's floor is 4 GiB. Standalone promotions
+and read-only smoke use at most 2 CPUs / 4 GiB, leaving room for the deployment
+guest while the promotion waits. Reserve simultaneous capacity for both.
+
+For a migration, record the existing PR heads in `CI_DATA_DIR/state.json`
+(`pulls` maps PR numbers to SHAs) before first admission. Those historical heads
+wait for a new push; interrupted runs recorded in the ledger still recover on
+restart. Edit this baseline only while the controller is stopped.
+
+Put an HTTPS reverse proxy in front of the loopback listener. Set repository
+variable `PLATINUM_CI_URL` and secret `PLATINUM_CI_TOKEN` to that endpoint and the
+controller's dispatch credential. The controller also injects them into trusted
+branch runs. Pass the token through the environment when dispatching:
+
+```sh
+node infra/ci/dispatch.mjs --workflow deploy-cp.yml --ref main --sha <full-sha> --wait
+node infra/ci/dispatch.mjs --workflow promote-staging.yml --ref main --input sha=<full-sha> --wait
+node infra/ci/dispatch.mjs --workflow promote-prod.yml --ref prod --input sha=<full-sha> --wait
+```
+
+Dispatch validates branch/environment alignment and typed workflow inputs.
+Promotions wait for the returned run ID and exact SHA; failed, cancelled,
+abandoned or mismatched runs cannot report a successful deployment. Receipts
+persist in `CI_DATA_DIR/runs`, logs in `CI_DATA_DIR/logs`.
+
+## One guest per run
+
+Each PR/commit check run uses one fresh sandbox from `TEMPLATE_NAME`, sharing its
+checkout and tool cache across all selected checks. They execute sequentially;
+individual test cases never allocate VMs. Build the shared template once with
+`template.ts`; runs never build or save templates. `runUnit` captures the log,
+then directly deletes the sandbox. It does not stop, archive, or
+snapshot it first. Docker containers, tool downloads, the checkout and scratch
+artifacts live on that disposable guest disk. The controller keeps job logs and
+GitHub keeps statuses; platform audit/billing tombstones remain.
+
+Each job gets fresh service containers inside that same guest. Execution copies
+of workflow YAML live outside the checkout, preserving clean SHA build stamps.
+`PT_BUILD_DOCKER_NETWORK=host` gives the deployment builder network access in the
+guest without changing the default network on other build machines.
+
+## Recovery
+
+`CI_DATA_DIR/sandboxes` is a persistent create/delete journal. Run one controller
+per data directory. Keep that directory on persistent storage, including across
+controller upgrades. The journal contains a unique create name, idempotency key,
+request spec and eventual sandbox ID; credentials are not written to it.
+
+- The intent is saved before create and the ID before boot readiness checks.
+- Unknown create outcomes use the same name/key; failed-boot VMs are found by
+  their unique name. A definitive capacity refusal does not allocate on cleanup.
+- Finished, failed, timed-out and cancelled units await bounded delete retries.
+  Exhaustion makes the checks red and retains the lease for the next poll/restart.
+- Restart recovery precedes new work. Periodic recovery excludes active jobs.
+- Closing a PR or changing its head cancels its queued/running units. SIGTERM
+  stops admission, cancels jobs and drains cleanup; systemd allows 240 seconds.
+- Recovery requires the original API endpoint and credential (idempotency is
+  API-key scoped). Drain the journal before rotating that key or moving lanes.
+
+The idle-stop fallback is 15 minutes. Automatic archive/delete timers are off:
+those timers are not crash cleanup. If the entire controller disk is lost,
+an operator must reclaim the org's `metadata.ci=platinum-ci` resources. An idle
+stop alone leaves storage and may save stop-state. Keep the journal durable.
+
+## Low-overhead backups and rollout order
+
+CI sends `backup_interval_min: 0` to disable periodic recovery backups. Other
+sandboxes still default to 60 minutes. Deploy the API support before updating the
+controller: the runner reads `backupIntervalMin` back and refuses to run a job
+if the server ignored the opt-out. No database migration is required.
+
+## Verification
+
+```sh
+bun test infra/ci
+bun run test:flows
+```
+
+The live failure suite uses only `https://api-dev.platinum.dev` and the dedicated
+QA org. Supply `PT_QA_API_KEY` through the environment and build the shared CI
+template in that org first. `PT_E2E_RECEIPT` records the sandbox IDs.
+
+```sh
+bun tests/test.ts run ci-lifecycle-live
+```
+
+HTTP DELETE success (or subsequent 404) proves delete admission. Independently
+check the recorded IDs in the regional database for `state=deleted`, completed
+`sandbox.delete`, no pending commands, then check their hosts for VM directories,
+processes and mounts. Do not describe an accepted delete as physical cleanup.

@@ -23,7 +23,12 @@ echo "▶ building host binaries (linux/amd64, static) @ $VERSION"
 mkdir -p dist
 BUILD_OUT="$(mktemp -d "$REPO_ROOT/dist/.host-build.XXXXXX")"
 trap 'rm -rf "$BUILD_OUT"' EXIT
+# Platinum CI has no Docker bridge inside the guest. Other builders keep their
+# existing default unless they explicitly select a network.
+network=()
+if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then network=(--network "$PT_BUILD_DOCKER_NETWORK"); fi
 docker run --rm \
+  "${network[@]}" \
   -v "$REPO_ROOT":/src -w /src \
   -v "$BUILD_OUT":/out \
   -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
@@ -41,6 +46,7 @@ docker run --rm \
 # statically so hosts need no e2fsprogs dev package. A host without it
 # advertises volV=0 and never receives a volume mount or gateway role.
 docker run --rm --platform linux/amd64 \
+  "${network[@]}" \
   -v "$REPO_ROOT/hosts/host-agent/cmd/pt-volfs":/src:ro \
   -v "$BUILD_OUT":/out \
   debian:trixie-slim sh -ec '

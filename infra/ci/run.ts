@@ -1,15 +1,15 @@
 // Runs workflow jobs from .github/workflows in a Platinum sandbox with act.
 //
-// One unit of work is either a single job (the job runs alone in its own
-// sandbox, like on a hosted runner) or a whole workflow run (for workflows
-// whose jobs pass outputs through `needs:` or call reusable workflows, which
-// only act can wire together). Every unit gets a fresh sandbox that is
-// deleted when it finishes.
+// A controller run bundles the event's workflows in one disposable sandbox.
+// act preserves needs/reusable-workflow semantics; jobs and matrix legs share
+// one tool cache and therefore execute sequentially.
 import { Platinum, type Sandbox } from '../../packages/sdk-ts/src/index.ts';
 import { TEMPLATE_NAME } from './template.ts';
+import { SandboxJournal, type Lease } from './lifecycle.ts';
 
 export interface Unit {
   workflow: string; // path in the repo, e.g. .github/workflows/tests.yml
+  workflows?: string[]; // one event's checks, executed sequentially in ONE guest
   job?: string; // job id; omitted = the whole workflow
   matrix?: Record<string, unknown>; // one leg of the job's matrix
   services: Service[];
@@ -31,11 +31,22 @@ export interface RunInput {
   size?: { cpu?: number; ramMb?: number; diskGb?: number };
   timeoutMs?: number;
   signal?: AbortSignal; // cancel: stop the job and delete its sandbox
+  journal?: SandboxJournal; // controller-owned persistent create/delete ledger
+  requireNoBackups?: boolean; // defaults true; explicit bootstrap of the API opt-out only
+  onProgress?: (event: { stage: string; sandboxId?: string; elapsedMs: number }) => void;
 }
 
 export interface JobResult { job: string; name: string; matrix: Record<string, unknown>; result: 'success' | 'failure' | 'skipped' | 'cancelled' }
 
-export interface RunOutput { ok: boolean; jobs: JobResult[]; log: string; error?: string; cancelled?: boolean }
+export interface RunOutput { ok: boolean; jobs: JobResult[]; log: string; error?: string; cancelled?: boolean; cleanupError?: string; sandboxId?: string }
+
+export function matchesResult(result: JobResult, job: string, workflowName: string, name: string, matrix: Record<string, unknown>): boolean {
+  if (result.job !== job) return false;
+  return result.name === `${workflowName}/${name}` || (
+    result.name.startsWith(`${workflowName}/`) && Object.keys(matrix).length === Object.keys(result.matrix).length
+    && Object.entries(matrix).every(([key, value]) => result.matrix[key] === value)
+  );
+}
 
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const dotenv = (m: Record<string, string>) =>
@@ -52,9 +63,8 @@ export function matrixLegs(job: Record<string, unknown>): Array<Record<string, u
   return legs;
 }
 
-// Workflows whose jobs depend on each other run as one unit; everything else
-// runs one sandbox per job, and per matrix leg, as on hosted runners (legs
-// sharing a machine also race on the setup-* tool cache).
+// Expand independent jobs for status reporting. The controller bundles these
+// plans into one allocation. Coupled workflows retain their dependency graph.
 //
 // A unit's services include those of the local workflows its jobs call
 // (`uses: ./…`); `resolve` looks those up by repo path.
@@ -86,40 +96,79 @@ export function unitsFor(
   })));
 }
 
-async function startDocker(sbx: Sandbox, services: Service[]): Promise<void> {
+async function startDocker(sbx: Sandbox, services: Service[], signal: AbortSignal): Promise<void> {
   // A managed process, not exec: exec kills its process group when the call
   // returns, which would take dockerd down with it.
   await sbx.process.start({ cmd: ['bash', '-c', 'exec dockerd >/var/log/dockerd.log 2>&1'] });
-  const up = await sbx.sh('for _ in $(seq 120); do docker info >/dev/null 2>&1 && exit 0; sleep 0.5; done; tail -n 30 /var/log/dockerd.log; exit 1', { timeoutMs: 90_000 });
+  signal.throwIfAborted();
+  const up = await sbx.sh('for _ in $(seq 120); do docker info >/dev/null 2>&1 && exit 0; sleep 0.5; done; tail -n 30 /var/log/dockerd.log; exit 1', { timeoutMs: 90_000, signal });
   if (up.exit_code !== 0) throw new Error(`dockerd did not start: ${up.stdout.slice(-500)}`);
   // `services:` containers, on the host network: a job reaches them on
   // localhost at the ports its workflow maps, same as on a hosted runner.
   const seen = new Set<string>();
   for (const [i, s] of services.entries()) {
-    const key = JSON.stringify(s);
+    signal.throwIfAborted();
+    // Workflows commonly declare the same Postgres with different health or
+    // tmpfs options. On one guest they share its port; starting it twice hangs
+    // the second health check. Image + environment identify the service.
+    const key = JSON.stringify([s.image, Object.entries(s.env).sort(([a], [b]) => a.localeCompare(b))]);
     if (seen.has(key)) continue;
     seen.add(key);
     const envArgs = Object.entries(s.env).map(([k, v]) => `-e ${sh(`${k}=${v}`)}`).join(' ');
     const opts = (s.options ?? '').replace(/\s+/g, ' ').trim();
     const r = await sbx.sh(`docker run -d --name svc${i} --network host ${envArgs} ${opts} ${sh(s.image)} >/dev/null && \
 for _ in $(seq 180); do h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' svc${i}); \
-[ "$h" = healthy ] || [ "$h" = none ] && exit 0; sleep 1; done; docker logs svc${i} 2>&1 | tail -20; exit 1`, { timeoutMs: 280_000 });
+[ "$h" = healthy ] || [ "$h" = none ] && exit 0; sleep 1; done; docker logs svc${i} 2>&1 | tail -20; exit 1`, { timeoutMs: 280_000, signal });
     if (r.exit_code !== 0) throw new Error(`service ${s.image} did not become healthy: ${(r.stdout + r.stderr).slice(-500)}`);
   }
 }
 
 // act --json prints one object per line; the job results are the lines that
 // carry jobResult.
-function parseResults(log: string): JobResult[] {
+export function parseResults(log: string): JobResult[] {
   const out: JobResult[] = [];
   for (const line of log.split('\n')) {
     if (!line.includes('"jobResult"')) continue;
     try {
       const o = JSON.parse(line);
-      out.push({ job: o.jobID, name: o.job, matrix: o.matrix ?? {}, result: o.jobResult });
+      if (typeof o.jobID !== 'string' || typeof o.job !== 'string' || !['success', 'failure', 'skipped', 'cancelled'].includes(o.jobResult)) continue;
+      out.push({ job: o.jobID, name: o.job.trim(), matrix: o.matrix ?? {}, result: o.jobResult });
     } catch { /* a job's own output that happens to contain the word */ }
   }
   return out;
+}
+
+export function serialWorkflow(doc: any): string {
+  for (const job of Object.values(doc.jobs ?? {}) as any[]) {
+    if (typeof job.uses === 'string' && job.uses.startsWith('./')) {
+      if (!/^\.\/\.github\/workflows\/[\w.-]+\.ya?ml$/.test(job.uses)) throw new Error('Invalid reusable workflow path');
+      // act resolves local calls relative to Config.Workdir. Keep execution
+      // copies outside the checkout so build-version stamps remain clean.
+      job.uses = `./../ci/calls/${job.uses.split('/').at(-1)}`;
+    }
+    // --concurrent-jobs only limits independent jobs, NOT a job's matrix.
+    if (job.strategy?.matrix) job.strategy['max-parallel'] = 1;
+    if (Array.isArray(job.steps)) {
+      // One VM does not mean one test database. Hosted runners discard each
+      // job's services; reproduce that isolation without allocating more VMs.
+      const reset = 'ids=$(docker ps -aq --filter label=platinum.ci.service=1)\n[ -z "$ids" ] || docker rm -f $ids >/dev/null';
+      const start = Object.values(job.services ?? {}).map((raw, i) => {
+        const s = raw as { image: string; env?: Record<string, unknown>; options?: string };
+        const env = Object.entries(s.env ?? {}).map(([k, v]) => `-e ${sh(`${k}=${v}`)}`).join(' ');
+        return `docker run -d --label platinum.ci.service=1 --name ci-svc${i} --network host ${env} ${s.options ?? ''} ${sh(s.image)} >/dev/null
+ready=0
+for _ in $(seq 180); do
+  h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ci-svc${i})
+  if [ "$h" = healthy ] || [ "$h" = none ]; then ready=1; break; fi
+  sleep 1
+done
+[ "$ready" = 1 ] || { docker logs ci-svc${i}; exit 1; }`;
+      }).join('\n');
+      job.steps.unshift({ name: 'Platinum: isolated job services', 'working-directory': '/work/ci', shell: 'bash', run: `set -e\n${reset}\n${start}` });
+      job.steps.push({ name: 'Platinum: remove job services', if: 'always()', 'working-directory': '/work/ci', shell: 'bash', run: reset });
+    }
+  }
+  return JSON.stringify(doc); // JSON is valid YAML; no lossy YAML rewriting.
 }
 
 // act --json log lines, rendered back to the readable form for people.
@@ -132,43 +181,105 @@ function renderLog(log: string): string {
 export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput> {
   // The job's own budget plus room for boot, clone and services.
   const deadline = Date.now() + (input.timeoutMs ?? (input.unit.timeoutMinutes + 10) * 60_000);
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(new Error('CI deadline exceeded')), Math.max(0, deadline - Date.now()));
+  const signal = AbortSignal.any([timeout.signal, ...(input.signal ? [input.signal] : [])]);
+  const journal = input.journal ?? new SandboxJournal(`${process.env.CI_DATA_DIR ?? '.ci-data'}/sandboxes`);
   let sbx: Sandbox | undefined;
+  let lease: Lease | undefined;
+  let result: RunOutput = { ok: false, jobs: [], log: '' };
+  const started = Date.now();
+  let stage = 'allocate';
+  const progress = (next: string) => { stage = next; input.onProgress?.({ stage, sandboxId: sbx?.id, elapsedMs: Date.now() - started }); };
   try {
+    signal.throwIfAborted();
+    lease = journal.begin(pt, {
+      template: TEMPLATE_NAME,
+      cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
+      metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, workflow: input.unit.workflow, job: input.unit.job ?? '*' },
+      // Fallback caps idle compute if the controller's machine disappears.
+      // Normal completion goes straight to DELETE, never stop/snapshot/archive.
+      auto_stop_minutes: 15, auto_archive_days: 0, auto_delete_days: 0,
+      backup_interval_min: 0,
+    });
     // A full fleet is a queue, not a failure: wait for room like a hosted
     // runner queue would.
     for (let wait = 5_000; ; wait = Math.min(wait * 2, 60_000)) {
       try {
-        sbx = await pt.sandboxes.create({
-          template: TEMPLATE_NAME,
-          cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
-          metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, workflow: input.unit.workflow, job: input.unit.job ?? '*' },
-          auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
-        }, { waitForRunning: true, waitTimeoutMs: 180_000 });
+        signal.throwIfAborted();
+        sbx = await journal.acquire(pt, lease);
         break;
       } catch (e) {
         // Also retried: a dropped connection or a 5xx from a busy control plane.
         if (!/no capacity|connection|socket|ServerError/i.test(String(e)) || Date.now() + wait > deadline) throw e;
-        await Bun.sleep(wait);
-        if (input.signal?.aborted) return { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
+        await pause(wait, signal);
       }
     }
 
+    signal.throwIfAborted();
+    // The create response may say starting. Keep its durable ID while waiting.
+    progress('boot');
+    const bootDeadline = Math.min(deadline, Date.now() + 180_000);
+    for (;;) {
+      signal.throwIfAborted();
+      if (Date.now() >= bootDeadline) throw new Error('CI sandbox boot timed out');
+      const state = await sbx.refresh();
+      if (input.requireNoBackups !== false && state.backupIntervalMin !== 0) throw new Error('CI requires a control plane supporting backup_interval_min=0');
+      if (state.state === 'running') break;
+      if (['failed', 'failed-start', 'failed-provision', 'lost', 'stopped', 'deleted'].includes(state.state)) throw new Error(`CI sandbox ${state.state}`);
+      await pause(500, signal);
+    }
     const auth = Buffer.from(`x-access-token:${input.cloneToken}`).toString('base64');
-    // The token goes in a one-shot header, never into .git/config where a
-    // workflow step could read it back.
+    progress('clone');
+    // Credentials enter through file I/O, never exec argv or .git/config.
+    await sbx.files.write('/work/ci/clone-header', `Authorization: Basic ${auth}\n`, { signal });
     const clone = await sbx.sh(`set -e
 mkdir -p /work/repo && cd /work/repo && git init -q
 git remote add origin https://github.com/${input.repo}.git
-git -c http.extraHeader=${sh(`Authorization: Basic ${auth}`)} fetch -q origin ${sh(input.sha)} '+refs/heads/*:refs/remotes/origin/*'
+trap 'rm -f /work/ci/clone-header' EXIT
+chmod 600 /work/ci/clone-header
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+export GIT_CONFIG_VALUE_0="$(cat /work/ci/clone-header)"
+git fetch -q origin ${sh(input.sha)} '+refs/heads/*:refs/remotes/origin/*'
+unset GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_0 GIT_CONFIG_COUNT
 git checkout -q --detach ${sh(input.sha)}
-git log -1 --format='%h %s'`, { timeoutMs: 280_000 });
+git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
     if (clone.exit_code !== 0) throw new Error(`clone failed: ${(clone.stdout + clone.stderr).slice(-500)}`);
 
-    await startDocker(sbx, input.unit.services);
+    signal.throwIfAborted();
+    progress('services');
+    await startDocker(sbx, input.unit.workflows ? [] : input.unit.services, signal);
+    progress('workflows');
+    let workflowPath = input.unit.workflow;
+    if (input.unit.workflows) {
+      if (!input.unit.workflows.length || input.unit.workflows.some(path => !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path))) throw new Error('Invalid CI workflow bundle');
+      const guest = sbx;
+      const prepared = new Map<string, string>();
+      const prepare = async (path: string, selected: boolean) => {
+        if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) throw new Error('Invalid reusable workflow path');
+        const existing = prepared.get(path);
+        if (existing) {
+          if (selected) await guest.files.write(`/work/ci/workflows/${path.split('/').at(-1)}`, existing, { signal });
+          return;
+        }
+        const doc = Bun.YAML.parse(new TextDecoder().decode(await guest.files.read(`/work/repo/${path}`, { signal }))) as any;
+        const dependencies = Object.values(doc.jobs ?? {}).flatMap(raw => {
+          const job = raw as { uses?: string };
+          return job.uses?.startsWith('./') ? [job.uses.slice(2)] : [];
+        });
+        const serialized = serialWorkflow(doc);
+        prepared.set(path, serialized);
+        if (selected) await guest.files.write(`/work/ci/workflows/${path.split('/').at(-1)}`, serialized, { signal });
+        await guest.files.write(`/work/ci/calls/${path.split('/').at(-1)}`, serialized, { signal });
+        for (const dependency of dependencies) await prepare(dependency, false);
+      };
+      for (const path of input.unit.workflows) await prepare(path, true);
+      workflowPath = '/work/ci/workflows';
+    }
 
-    await sbx.files.write('/work/ci/secrets.env', dotenv(input.secrets));
-    await sbx.files.write('/work/ci/vars.env', dotenv(input.vars));
-    await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload));
+    await sbx.files.write('/work/ci/secrets.env', dotenv(input.secrets), { signal });
+    await sbx.files.write('/work/ci/vars.env', dotenv(input.vars), { signal });
+    await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload), { signal });
     const jobArg = [
       // A whole-workflow unit runs its jobs one at a time: on a hosted runner
       // each job has its own services and tool cache, and here they share one
@@ -178,35 +289,68 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000 });
     ].join(' ');
     // ACT_HOST_NO_PTY: steps get an empty stdin, as on hosted runners (see
     // template.ts).
+    // The guest exec environment defaults HOME to /. OpenSSH resolves its
+    // config through passwd instead, so tools must agree on the account home.
     const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
-ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event.json \
+HOME="$(getent passwd "$(id -u)" | cut -d: -f6)" \
+ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(workflowPath)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
+  --env PT_BUILD_DOCKER_NETWORK=host \
   -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
+    signal.throwIfAborted();
     const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
+    progress('checks');
     // A poll that fails (a slow control plane, a network blip) says nothing
     // about the job; only a streak of them does.
     let info = await proc.info();
-    for (let misses = 0; info.running && Date.now() < deadline && !input.signal?.aborted;) {
+    for (let misses = 0; info.running && !signal.aborted;) {
       try {
         info = await proc.info({ waitMs: 10_000 });
         misses = 0;
       } catch (e) {
         if (++misses >= 10) throw e;
-        await Bun.sleep(5_000);
+        await pause(5_000, signal);
       }
     }
     if (info.running) await proc.kill().catch(() => {});
-    if (input.signal?.aborted) return { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
+    signal.throwIfAborted();
 
     const raw = new TextDecoder().decode(await sbx.files.read('/work/ci/act.log'));
     const jobs = parseResults(raw);
     const log = renderLog(raw);
-    if (info.running) return { ok: false, jobs, log, error: `timed out after ${input.unit.timeoutMinutes} min` };
-    const ok = info.exit_code === 0 && jobs.length > 0 && jobs.every(j => j.result !== 'failure');
-    return { ok, jobs, log, error: ok ? undefined : `act exited ${info.exit_code}` };
+    const ok = info.exit_code === 0 && jobs.length > 0 && jobs.every(j => j.result === 'success' || j.result === 'skipped');
+    result = { ok, jobs, log, error: ok ? undefined : `act exited ${info.exit_code}` };
   } catch (e) {
-    return { ok: false, jobs: [], log: '', error: String(e).slice(0, 1000) };
+    result.error = input.signal?.aborted ? 'cancelled' : timeout.signal.aborted || Date.now() >= deadline ? 'CI deadline exceeded' : `${stage}: ${String(e).slice(0, 1000)}`;
+    result.cancelled = !!input.signal?.aborted;
+    if (sbx && stage === 'checks') {
+      try {
+        const raw = new TextDecoder().decode(await sbx.files.read('/work/ci/act.log', { timeoutMs: 10_000 }));
+        result.jobs = parseResults(raw); result.log = renderLog(raw);
+      } catch { /* the original error remains authoritative */ }
+    }
   } finally {
-    if (sbx) await pt.sandboxes.delete(sbx.id).catch(() => {});
+    clearTimeout(timer);
+    result.sandboxId = sbx?.id;
+    progress('cleanup');
+    if (lease) {
+      try { await journal.release(pt, lease); }
+      catch (e) {
+        result.ok = false;
+        result.cleanupError = String(e);
+        result.error = [result.error, result.cleanupError].filter(Boolean).join('; ');
+      }
+    }
   }
+  return result;
+}
+
+async function pause(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const finish = () => { signal.removeEventListener('abort', abort); resolve(); };
+    const timer = setTimeout(finish, ms);
+    const abort = () => { clearTimeout(timer); signal.removeEventListener('abort', abort); reject(signal.reason); };
+    signal.addEventListener('abort', abort, { once: true });
+  });
 }
