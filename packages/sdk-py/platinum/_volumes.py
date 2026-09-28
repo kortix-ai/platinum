@@ -609,32 +609,39 @@ class _VolumeFiles:
             for i, batch in enumerate(_batches(up._files)):
                 hashes = list(pool.map(_hash_blocks, batch))
                 body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite)
-                plan = self._c.request("POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S)
-                uid = _resource_id_segment(plan["upload_id"], "upload id")
-
-                def put(sha: str) -> None:
-                    if sha not in where:
-                        raise PlatinumError(0, {"sha": sha}, f"server asked for block {sha} that is not in this upload",
-                                            "bad_request")
-                    f, off, n = where[sha]
-                    self._c.request("PUT", f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}",
-                                    content=_read_slice(f, off, n), headers={"content-type": "application/octet-stream"})
-                    with lock:
-                        counts[0] += 1
-                        counts[1] += n
-
-                list(pool.map(put, sorted(set(plan.get("missing") or []))))
-                attempt = 0
-                while True:
+                # A gateway restart loses the plan; plan again (stored blocks are not resent).
+                for replan in range(4):
                     try:
-                        commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit"))
+                        plan = self._c.request("POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S)
+                        uid = _resource_id_segment(plan["upload_id"], "upload id")
+
+                        def put(sha: str) -> None:
+                            if sha not in where:
+                                raise PlatinumError(0, {"sha": sha}, f"server asked for block {sha} that is not in this upload",
+                                                    "bad_request")
+                            f, off, n = where[sha]
+                            self._c.request("PUT", f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}",
+                                            content=_read_slice(f, off, n), headers={"content-type": "application/octet-stream"})
+                            with lock:
+                                counts[0] += 1
+                                counts[1] += n
+
+                        list(pool.map(put, sorted(set(plan.get("missing") or []))))
+                        attempt = 0
+                        while True:
+                            try:
+                                commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit"))
+                                break
+                            except PlatinumError as e:
+                                missing = _missing_from(e)
+                                if not missing or attempt >= 2:
+                                    raise
+                                attempt += 1
+                                list(pool.map(put, sorted(set(missing))))
                         break
                     except PlatinumError as e:
-                        missing = _missing_from(e)
-                        if not missing or attempt >= 2:
+                        if not _plan_lost(e) or replan == 3:
                             raise
-                        attempt += 1
-                        list(pool.map(put, sorted(set(missing))))
         if commits and commits[-1].get("head_commit_id"):
             self._v._data["head_commit_id"] = commits[-1]["head_commit_id"]
         return _upload_result(commits, len(up._files), counts[0], counts[1])
@@ -654,6 +661,11 @@ class _VolumeFiles:
     def remove(self, path: str, *, recursive: bool = False) -> Dict[str, Any]:
         return dict(self._c.request("DELETE", f"{self._v._base}/files",
                                     query={"path": _abs_path(path), "recursive": _flag(recursive)}))
+
+
+def _plan_lost(e: PlatinumError) -> bool:
+    """The gateway lost the upload plan (it restarted, or the plan expired)."""
+    return e.status == 404 and getattr(e, "code", None) == "not_found"
 
 
 def _sync_commit_retry(fn: Callable[[], Any]) -> Any:
@@ -1002,35 +1014,42 @@ class _AsyncVolumeFiles:
         for i, batch in enumerate(_batches(up._files)):
             hashes = await asyncio.gather(*(asyncio.to_thread(_hash_blocks, f) for f in batch))
             body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite)
-            plan = await self._c.request("POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S)
-            uid = _resource_id_segment(plan["upload_id"], "upload id")
-
-            async def put(sha: str, where: _Where = where, uid: str = uid) -> None:
-                if sha not in where:
-                    raise PlatinumError(0, {"sha": sha}, f"server asked for block {sha} that is not in this upload",
-                                        "bad_request")
-                f, off, n = where[sha]
-                async with sem:
-                    chunk = await asyncio.to_thread(_read_slice, f, off, n)
-                    await self._c.request("PUT", f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}",
-                                          content=chunk, headers={"content-type": "application/octet-stream"})
-                counts[0] += 1
-                counts[1] += n
-
-            await asyncio.gather(*(put(s) for s in sorted(set(plan.get("missing") or []))))
-            attempt = 0
-            route = f"{base}/files/upload/{uid}/commit"
-            while True:
+            # A gateway restart loses the plan; plan again (stored blocks are not resent).
+            for replan in range(4):
                 try:
-                    commits.append(await _async_commit_retry(
-                        lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S)))
+                    plan = await self._c.request("POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S)
+                    uid = _resource_id_segment(plan["upload_id"], "upload id")
+
+                    async def put(sha: str, where: _Where = where, uid: str = uid) -> None:
+                        if sha not in where:
+                            raise PlatinumError(0, {"sha": sha}, f"server asked for block {sha} that is not in this upload",
+                                                "bad_request")
+                        f, off, n = where[sha]
+                        async with sem:
+                            chunk = await asyncio.to_thread(_read_slice, f, off, n)
+                            await self._c.request("PUT", f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}",
+                                                  content=chunk, headers={"content-type": "application/octet-stream"})
+                        counts[0] += 1
+                        counts[1] += n
+
+                    await asyncio.gather(*(put(s) for s in sorted(set(plan.get("missing") or []))))
+                    attempt = 0
+                    route = f"{base}/files/upload/{uid}/commit"
+                    while True:
+                        try:
+                            commits.append(await _async_commit_retry(
+                                lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S)))
+                            break
+                        except PlatinumError as e:
+                            missing = _missing_from(e)
+                            if not missing or attempt >= 2:
+                                raise
+                            attempt += 1
+                            await asyncio.gather(*(put(s) for s in sorted(set(missing))))
                     break
                 except PlatinumError as e:
-                    missing = _missing_from(e)
-                    if not missing or attempt >= 2:
+                    if not _plan_lost(e) or replan == 3:
                         raise
-                    attempt += 1
-                    await asyncio.gather(*(put(s) for s in sorted(set(missing))))
         if commits and commits[-1].get("head_commit_id"):
             self._v._data["head_commit_id"] = commits[-1]["head_commit_id"]
         return _upload_result(commits, len(up._files), counts[0], counts[1])

@@ -15,7 +15,7 @@
 // File calls need no sandbox: they are served by the volume's gateway host.
 
 import {
-  PlatinumError, ValidationError, CommitFailedError, errorFromResponse,
+  PlatinumError, ValidationError, NotFoundError, CommitFailedError, errorFromResponse,
 } from './errors.js';
 // Type-only: keeps this module out of a runtime import cycle with index.ts.
 import type { Platinum } from './index.js';
@@ -158,6 +158,8 @@ export const VOLUME_MAX_PUT_BYTES = 64 * 1_048_576;
 const PLAN_MAX_FILES = 10_000;
 const PLAN_MAX_BLOCKS = 1_000_000;
 const BLOCK_PUT_CONCURRENCY = 16;
+/** The gateway lost the upload plan (it restarted, or the plan expired). */
+const planLost = (e: unknown) => e instanceof NotFoundError && e.code === 'not_found';
 const COMMIT_RETRIES = 3;
 const TEMP_HEARTBEAT_MS = 30_000;
 const LONG_CALL_MS = 180_000;
@@ -444,12 +446,19 @@ async function hashBlocks(f: PlannedFile): Promise<string[]> {
   return out;
 }
 
+// After a failure no new item starts, and the ones in flight finish before the
+// first error is thrown, so an upload that plans again sees every block that
+// did land.
 async function pool<T>(items: T[], limit: number, fn: (t: T) => Promise<void>): Promise<void> {
   let next = 0;
+  let failed = null as { e: unknown } | null;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) await fn(items[next++]);
+    while (next < items.length && !failed) {
+      try { await fn(items[next++]); } catch (e) { failed ??= { e }; }
+    }
   });
   await Promise.all(workers);
+  if (failed) throw failed.e;
 }
 
 // ───────────────────────── Volume ─────────────────────────
@@ -717,40 +726,48 @@ export class Volume {
         });
         planFiles[idx] = { path: f.path, size: f.size, mode: f.mode, mtime: f.mtime, blocks };
       });
-      const plan = await this.client.request<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
-        overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
-      }, { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS) });
-      const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
-
-      const putBlocks = async (shas: string[]) => {
-        await pool([...new Set(shas)], concurrency, async (sha) => {
-          const w = where.get(sha);
-          if (!w) throw new PlatinumError(0, { sha }, `server asked for block ${sha} that is not in this upload`, 'bad_request');
-          const bytes = await readSlice(w.f.source, w.off, w.len);
-          await this.client.request('PUT', `${this.base}/files/upload/${uploadId}/blocks/${resourceIdSegment(sha, 'block sha')}`, undefined, {
-            rawBody: bytes, headers: { 'content-type': 'application/octet-stream' },
-          });
-          uploadedBlocks++;
-          uploadedBytes += w.len;
-        });
-      };
-      await putBlocks(plan.missing ?? []);
-
-      let result: CommitResult & { files?: number } | undefined;
-      for (let attempt = 0; ; attempt++) {
+      // A gateway restart loses the plan; plan again (stored blocks are not resent).
+      for (let replans = 0; ; replans++) {
         try {
-          result = await withCommitRetry(() => this.client.request<CommitResult & { files?: number }>('POST',
-            `${this.base}/files/upload/${uploadId}/commit`, {}, { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS) }));
+          const plan = await this.client.request<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
+            overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
+          }, { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS) });
+          const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
+
+          const putBlocks = async (shas: string[]) => {
+            await pool([...new Set(shas)], concurrency, async (sha) => {
+              const w = where.get(sha);
+              if (!w) throw new PlatinumError(0, { sha }, `server asked for block ${sha} that is not in this upload`, 'bad_request');
+              const bytes = await readSlice(w.f.source, w.off, w.len);
+              await this.client.request('PUT', `${this.base}/files/upload/${uploadId}/blocks/${resourceIdSegment(sha, 'block sha')}`, undefined, {
+                rawBody: bytes, headers: { 'content-type': 'application/octet-stream' },
+              });
+              uploadedBlocks++;
+              uploadedBytes += w.len;
+            });
+          };
+          await putBlocks(plan.missing ?? []);
+
+          let result: CommitResult & { files?: number } | undefined;
+          for (let attempt = 0; ; attempt++) {
+            try {
+              result = await withCommitRetry(() => this.client.request<CommitResult & { files?: number }>('POST',
+                `${this.base}/files/upload/${uploadId}/commit`, {}, { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS) }));
+              break;
+            } catch (e) {
+              // A block that went missing between plan and commit (for example a
+              // GC race) is named in `missing`; send those and commit again.
+              const missing = e instanceof ValidationError ? (e.body as { missing?: string[] } | null)?.missing : undefined;
+              if (!missing?.length || attempt >= 2) throw e;
+              await putBlocks(missing);
+            }
+          }
+          commits.push(result);
           break;
         } catch (e) {
-          // A block that went missing between plan and commit (for example a
-          // GC race) is named in `missing`; send those and commit again.
-          const missing = e instanceof ValidationError ? (e.body as { missing?: string[] } | null)?.missing : undefined;
-          if (!missing?.length || attempt >= 2) throw e;
-          await putBlocks(missing);
+          if (!planLost(e) || replans >= 3) throw e;
         }
       }
-      commits.push(result);
     }
     const last = commits[commits.length - 1];
     this._data = { ...this._data, head_commit_id: last.head_commit_id ?? this._data.head_commit_id };

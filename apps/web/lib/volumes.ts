@@ -290,18 +290,48 @@ export type VolApi = {
   put: (p: string, raw: any, o?: any) => Promise<any>;
 };
 
+/**
+ * Runs fn over items, width at a time. After a failure no new item starts, and
+ * the ones in flight finish before the first error is thrown, so a caller that
+ * plans again sees every block that did land.
+ */
 async function pool<T>(items: T[], width: number, fn: (it: T) => Promise<void>): Promise<void> {
   let next = 0;
-  const run = async () => { while (next < items.length) { const i = next++; await fn(items[i]); } };
+  let failed = null as { e: unknown } | null;
+  const run = async () => {
+    while (next < items.length && !failed) {
+      const i = next++;
+      try { await fn(items[i]); } catch (e) { failed ??= { e }; }
+    }
+  };
   await Promise.all(Array.from({ length: Math.min(width, items.length) }, run));
+  if (failed) throw failed.e;
 }
 
+/** The gateway lost the plan (it restarted, or the plan expired). */
+const planLost = (e: any) => e?.status === 404 && e?.body?.code === 'not_found';
+
 /**
- * One plan → blocks → commit round. Only the blocks the server says it is
- * missing are sent; a re-upload of known bytes sends none. Throws the API error
- * (err.body carries `code`, `paths`, `missing`).
+ * Plan → blocks → commit. Only the blocks the server says it is missing are
+ * sent; a re-upload of known bytes sends none. A plan lives in the gateway's
+ * memory, so a gateway restart loses it mid-upload: the upload then plans
+ * again, and the blocks already stored are not sent twice. Throws the API
+ * error (err.body carries `code`, `paths`, `missing`).
  */
 export async function uploadPlan(
+  api: VolApi, vol: string, items: HashedItem[], dirs: string[], overwrite: boolean,
+  onProgress?: (p: UploadPhase) => void,
+): Promise<any> {
+  for (let replans = 0; ; replans++) {
+    try {
+      return await uploadOnce(api, vol, items, dirs, overwrite, onProgress);
+    } catch (e) {
+      if (!planLost(e) || replans >= 3) throw e;
+    }
+  }
+}
+
+async function uploadOnce(
   api: VolApi, vol: string, items: HashedItem[], dirs: string[], overwrite: boolean,
   onProgress?: (p: UploadPhase) => void,
 ): Promise<any> {
