@@ -53,6 +53,10 @@ jobs:
       # a BLOCKING job red with no repo change.
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.3.14 }
+      # The celld bindings suites run on node; pinned so the runner image's
+      # own Node version cannot decide the result.
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
       - name: no committed focused tests (.only)
         # grep exits 1 on no match (= clean for us), 0 on match, >=2 on error.
         run: |
@@ -366,6 +370,9 @@ jobs:
       # Some suites drive `bun test` or a bun runner; pinned like every other job.
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.3.14 }
+      # The celld bindings suites run on node; pinned like bun.
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
       - name: infra shell suites
         run: |
           set -o pipefail
@@ -430,12 +437,22 @@ jobs:
           set -eo pipefail
           sudo apt-get install -y -qq xfsprogs \
             || { sudo apt-get update -qq && sudo apt-get install -y -qq xfsprogs; }
+          sudo modprobe -a loop xfs 2>/dev/null || true
           truncate -s 2G "$RUNNER_TEMP/reflink.img"
           mkfs.xfs -q -m reflink=1 "$RUNNER_TEMP/reflink.img"
           sudo mkdir -p /mnt/reflink
-          sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink
-          sudo chown "$(id -u):$(id -g)" /mnt/reflink
-          TMPDIR=/mnt/reflink go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          if sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink; then
+            sudo chown "$(id -u):$(id -g)" /mnt/reflink
+            dir=/mnt/reflink
+          else
+            # Some runner VMs have no loop devices. Their own disk may already
+            # clone; if not, fail here rather than let the tests skip.
+            echo probe > "$RUNNER_TEMP/reflink-probe"
+            cp --reflink=always "$RUNNER_TEMP/reflink-probe" "$RUNNER_TEMP/reflink-probe.clone" \
+              || { echo "::error::no loop devices and no reflink on $(stat -f -c %T "$RUNNER_TEMP"): cannot run the CAS clone tests"; exit 1; }
+            dir="$RUNNER_TEMP"
+          fi
+          TMPDIR="$dir" go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
