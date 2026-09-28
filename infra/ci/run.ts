@@ -13,6 +13,7 @@ export interface Unit {
   job?: string; // job id; omitted = the whole workflow
   matrix?: Record<string, unknown>; // one leg of the job's matrix
   services: Service[];
+  timeoutMinutes: number; // the job's timeout-minutes (act does not enforce it)
 }
 
 export interface Service { image: string; env: Record<string, string>; options?: string }
@@ -58,10 +59,15 @@ export function unitsFor(path: string, wf: { jobs?: Record<string, Record<string
   const services = (j: Record<string, unknown>): Service[] =>
     Object.values((j.services ?? {}) as Record<string, { image: string; env?: Record<string, unknown>; options?: string }>)
       .map(s => ({ image: s.image, env: Object.fromEntries(Object.entries(s.env ?? {}).map(([k, v]) => [k, String(v)])), options: s.options }));
+  // GitHub's default is 360; a whole-workflow unit gets the sum, since its
+  // jobs may run one after another.
+  const minutes = (j: Record<string, unknown>) => (typeof j['timeout-minutes'] === 'number' ? j['timeout-minutes'] : 360);
   const coupled = jobs.some(([, j]) => j.needs || typeof j.uses === 'string');
-  if (coupled) return [{ workflow: path, services: jobs.flatMap(([, j]) => services(j)) }];
+  if (coupled) {
+    return [{ workflow: path, services: jobs.flatMap(([, j]) => services(j)), timeoutMinutes: jobs.reduce((n, [, j]) => n + minutes(j), 0) }];
+  }
   return jobs.flatMap(([id, j]) => matrixLegs(j).map(leg => ({
-    workflow: path, job: id, ...(Object.keys(leg).length ? { matrix: leg } : {}), services: services(j),
+    workflow: path, job: id, ...(Object.keys(leg).length ? { matrix: leg } : {}), services: services(j), timeoutMinutes: minutes(j),
   })));
 }
 
@@ -109,7 +115,8 @@ function renderLog(log: string): string {
 }
 
 export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput> {
-  const deadline = Date.now() + (input.timeoutMs ?? 90 * 60_000);
+  // The job's own budget plus room for boot, clone and services.
+  const deadline = Date.now() + (input.timeoutMs ?? (input.unit.timeoutMinutes + 10) * 60_000);
   let sbx: Sandbox | undefined;
   try {
     // A full fleet is a queue, not a failure: wait for room like a hosted
@@ -153,7 +160,7 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000 });
     const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
 act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
-  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json > /work/ci/act.log 2>&1`;
+  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
     const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
     let info = await proc.info();
     while (info.running && Date.now() < deadline) info = await proc.info({ waitMs: 25_000 });
@@ -162,7 +169,7 @@ act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event
     const raw = new TextDecoder().decode(await sbx.files.read('/work/ci/act.log'));
     const jobs = parseResults(raw);
     const log = renderLog(raw);
-    if (info.running) return { ok: false, jobs, log, error: 'timed out' };
+    if (info.running) return { ok: false, jobs, log, error: `timed out after ${input.unit.timeoutMinutes} min` };
     const ok = info.exit_code === 0 && jobs.length > 0 && jobs.every(j => j.result !== 'failure');
     return { ok, jobs, log, error: ok ? undefined : `act exited ${info.exit_code}` };
   } catch (e) {
