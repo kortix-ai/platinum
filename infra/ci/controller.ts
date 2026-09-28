@@ -21,6 +21,7 @@
 //   CI_PORT (8787)         log server + POST /dispatch
 //   CI_DISPATCH_TOKEN      bearer token for POST /dispatch (disabled when unset)
 //   CI_BRANCHES (main,staging,prod), MAX_CONCURRENT (4), POLL_MS (30000)
+//   CI_PULLS               only these PR numbers (comma list), for a canary
 //   CI_CPU / CI_RAM_MB / CI_DISK_GB   sandbox size (template defaults otherwise)
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -40,6 +41,7 @@ const DATA_DIR = process.env.CI_DATA_DIR ?? '.ci-data';
 const PUBLIC_URL = process.env.CI_PUBLIC_URL?.replace(/\/+$/, '');
 const BRANCHES = (process.env.CI_BRANCHES ?? 'main,staging,prod').split(',').map(s => s.trim()).filter(Boolean);
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT ?? 4);
+const ONLY_PULLS = process.env.CI_PULLS ? new Set(process.env.CI_PULLS.split(',').map(s => s.trim())) : null;
 const POLL_MS = Number(process.env.POLL_MS ?? 30_000);
 const opt = (k: string) => (process.env[k] ? Number(process.env[k]) : undefined);
 const SIZE = { cpu: opt('CI_CPU'), ramMb: opt('CI_RAM_MB'), diskGb: opt('CI_DISK_GB') };
@@ -224,6 +226,7 @@ async function pollPulls() {
   for (const pr of pulls) {
     const key = String(pr.number);
     open.add(key);
+    if (ONLY_PULLS && !ONLY_PULLS.has(key)) continue;
     // Only this repository's branches: a fork's code never gets the secrets.
     if (pr.head.repo?.full_name !== REPO || state.pulls[key] === pr.head.sha) continue;
     const action = state.pulls[key] ? 'synchronize' : 'opened';
@@ -247,6 +250,7 @@ async function pollSchedule() {
   state.lastCron = minute;
   saveState();
   const branch = BRANCHES[0];
+  if (!branch) return;
   const sha = await gh.branchHead(branch);
   if (!sha) return;
   const wfs = await workflowsAt(sha);
@@ -272,7 +276,7 @@ Bun.serve({
       const token = process.env.CI_DISPATCH_TOKEN;
       if (!token || req.headers.get('authorization') !== `Bearer ${token}`) return new Response('unauthorized\n', { status: 401 });
       const body = await req.json() as { workflow: string; ref?: string; inputs?: Record<string, string> };
-      const ref = body.ref ?? BRANCHES[0];
+      const ref = body.ref ?? BRANCHES[0] ?? 'main';
       const sha = /^[0-9a-f]{40}$/.test(ref) ? ref : await gh.branchHead(ref);
       if (!sha) return new Response('unknown ref\n', { status: 404 });
       const environment = body.inputs?.environment ?? BRANCH_ENV[ref] ?? null;
