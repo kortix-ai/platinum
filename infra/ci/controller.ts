@@ -29,7 +29,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { GitHub } from './github.ts';
 import { workflowTriggered, type CiEvent } from './triggers.ts';
-import { runUnit, unitsFor, type Unit } from './run.ts';
+import { matrixLegs, runUnit, unitsFor, type Unit } from './run.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -103,12 +103,9 @@ async function workflowsAt(sha: string): Promise<Workflow[]> {
 
 // The check names GitHub would give a job: `name:` if set (with ${{ matrix.x }}
 // filled in), else the job id with the matrix values in parentheses.
-function contextsFor(jobId: string, job: Record<string, unknown>): Array<{ context: string; matrix: Record<string, unknown> }> {
-  const m = ((job.strategy as { matrix?: Record<string, unknown> } | undefined)?.matrix ?? {}) as Record<string, unknown>;
-  const axes = Object.entries(m).filter(([k, v]) => Array.isArray(v) && k !== 'include' && k !== 'exclude') as Array<[string, unknown[]]>;
-  let combos: Array<Record<string, unknown>> = [{}];
-  for (const [k, vals] of axes) combos = combos.flatMap(c => vals.map(v => ({ ...c, [k]: v })));
-  return combos.map(matrix => {
+function contextsFor(jobId: string, job: Record<string, unknown>, only?: Record<string, unknown>): Array<{ context: string; matrix: Record<string, unknown> }> {
+  const legs = only ? [only] : matrixLegs(job);
+  return legs.map(matrix => {
     const name = typeof job.name === 'string'
       ? job.name.replace(/\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g, (_, k) => String(matrix[k] ?? ''))
       : Object.keys(matrix).length ? `${jobId} (${Object.values(matrix).join(', ')})` : jobId;
@@ -124,7 +121,7 @@ function plan(wf: Workflow): Planned[] {
   return unitsFor(wf.path, wf.doc).map(unit => {
     const jobs = unit.job ? [[unit.job, wf.doc.jobs![unit.job]] as const] : Object.entries(wf.doc.jobs ?? {});
     const contexts = unit.job
-      ? jobs.flatMap(([id, j]) => contextsFor(id, j).map(c => ({ ...c, job: id })))
+      ? jobs.flatMap(([id, j]) => contextsFor(id, j, unit.matrix).map(c => ({ ...c, job: id })))
       // Coupled workflows report as one check: their inner jobs (reusable
       // calls included) have no stable per-job name to require.
       : [{ context: wf.doc.name ?? wf.path, job: '*', matrix: {} }];
@@ -150,7 +147,7 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
   for (const wf of wfs) {
     if (onlyWorkflow ? wf.path !== onlyWorkflow && !wf.path.endsWith(`/${onlyWorkflow}`) : !workflowTriggered(wf.doc.on, ev)) continue;
     for (const p of plan(wf)) {
-      const key = `${sha}|${wf.path}|${p.unit.job ?? '*'}`;
+      const key = `${sha}|${wf.path}|${p.unit.job ?? '*'}|${JSON.stringify(p.unit.matrix ?? {})}`;
       if (inFlight.has(key)) continue;
       const done = p.contexts.every(c => {
         const s = latest.get(c.context);

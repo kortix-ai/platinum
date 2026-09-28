@@ -11,6 +11,7 @@ import { TEMPLATE_NAME } from './template.ts';
 export interface Unit {
   workflow: string; // path in the repo, e.g. .github/workflows/tests.yml
   job?: string; // job id; omitted = the whole workflow
+  matrix?: Record<string, unknown>; // one leg of the job's matrix
   services: Service[];
 }
 
@@ -38,8 +39,20 @@ const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const dotenv = (m: Record<string, string>) =>
   Object.entries(m).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('\n') + '\n';
 
+// Matrix legs a job expands to, from plain list axes (the only kind used here).
+export function matrixLegs(job: Record<string, unknown>): Array<Record<string, unknown>> {
+  const m = ((job.strategy as { matrix?: Record<string, unknown> } | undefined)?.matrix ?? {}) as Record<string, unknown>;
+  let legs: Array<Record<string, unknown>> = [{}];
+  for (const [k, vals] of Object.entries(m)) {
+    if (k === 'include' || k === 'exclude' || !Array.isArray(vals)) continue;
+    legs = legs.flatMap(c => vals.map(v => ({ ...c, [k]: v })));
+  }
+  return legs;
+}
+
 // Workflows whose jobs depend on each other run as one unit; everything else
-// runs one sandbox per job.
+// runs one sandbox per job, and per matrix leg, as on hosted runners (legs
+// sharing a machine also race on the setup-* tool cache).
 export function unitsFor(path: string, wf: { jobs?: Record<string, Record<string, unknown>> }): Unit[] {
   const jobs = Object.entries(wf.jobs ?? {});
   const services = (j: Record<string, unknown>): Service[] =>
@@ -47,7 +60,9 @@ export function unitsFor(path: string, wf: { jobs?: Record<string, Record<string
       .map(s => ({ image: s.image, env: Object.fromEntries(Object.entries(s.env ?? {}).map(([k, v]) => [k, String(v)])), options: s.options }));
   const coupled = jobs.some(([, j]) => j.needs || typeof j.uses === 'string');
   if (coupled) return [{ workflow: path, services: jobs.flatMap(([, j]) => services(j)) }];
-  return jobs.map(([id, j]) => ({ workflow: path, job: id, services: services(j) }));
+  return jobs.flatMap(([id, j]) => matrixLegs(j).map(leg => ({
+    workflow: path, job: id, ...(Object.keys(leg).length ? { matrix: leg } : {}), services: services(j),
+  })));
 }
 
 async function startDocker(sbx: Sandbox, services: Service[]): Promise<void> {
@@ -109,7 +124,8 @@ export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput>
         }, { waitForRunning: true, waitTimeoutMs: 180_000 });
         break;
       } catch (e) {
-        if (!/no capacity/i.test(String(e)) || Date.now() + wait > deadline) throw e;
+        // Also retried: a dropped connection or a 5xx from a busy control plane.
+        if (!/no capacity|connection|socket|ServerError/i.test(String(e)) || Date.now() + wait > deadline) throw e;
         await Bun.sleep(wait);
       }
     }
@@ -130,7 +146,10 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000 });
     await sbx.files.write('/work/ci/secrets.env', dotenv(input.secrets));
     await sbx.files.write('/work/ci/vars.env', dotenv(input.vars));
     await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload));
-    const jobArg = input.unit.job ? `-j ${sh(input.unit.job)}` : '';
+    const jobArg = [
+      input.unit.job ? `-j ${sh(input.unit.job)}` : '',
+      ...Object.entries(input.unit.matrix ?? {}).map(([k, v]) => `--matrix ${sh(`${k}:${v}`)}`),
+    ].join(' ');
     const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
 act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
