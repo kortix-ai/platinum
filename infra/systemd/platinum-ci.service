@@ -1,0 +1,32 @@
+[Unit]
+Description=Platinum CI controller (runs .github/workflows on Platinum sandboxes)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=platinum
+Group=platinum
+WorkingDirectory=/opt/platinum
+
+# Env file, mode 0600, root-owned (see infra/ci/controller.ts for every key):
+#
+#   GH_REPO=kortix-ai/platinum
+#   GH_TOKEN=...                 # Contents: read + Commit statuses: write
+#   PT_API_URL=https://api.platinum.dev
+#   PT_TOKEN=...                 # key for the org the CI sandboxes bill to
+#   CI_CONFIG_DIR=/etc/platinum/ci   # vars.env, secrets.env, <Environment>.*.env
+#   CI_DATA_DIR=/var/lib/platinum-ci
+#   CI_PUBLIC_URL=https://ci.example  # where the log links point
+#   CI_DISPATCH_TOKEN=...        # bearer for POST /dispatch
+EnvironmentFile=/etc/platinum/ci.env
+StateDirectory=platinum-ci
+
+ExecStart=/usr/local/bin/bun infra/ci/controller.ts
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
