@@ -7,10 +7,11 @@ as `0baaf93f0bf870e197c92cbce47b6f3d4ded2a0b`.
 Routing fix: [#1306](https://github.com/kortix-ai/platinum/pull/1306), merged
 as `9cfbd04f9db00e624461b52f050fb1c195f4a729`.
 
-**Final repair checkpoint, 19:53 UTC: both Production CPs serve the routing fix;
-regional lifecycle, signed-preview TLS and the scoped home-database-link recovery
-checks passed.** US is quarantined with zero live guests or volumes. Redundant
-capacity and multi-node recovery remain launch gates.
+**Current checkpoint, September 28 at 00:18 UTC:** the exact `7d182692` Development regression gate passed.
+Canonical Staging and Production promotions are underway.
+US remains quarantined until the selected-access canary passes.
+The agreed topology uses one blue-green control-plane machine per region.
+Multi-host US failover remains unproved.
 
 ## Database repair
 
@@ -526,3 +527,36 @@ Production health, manifest, auth gate, authenticated list, and TLS checks passe
 
 The browser remains disconnected and `flowcheck` remains unavailable.
 No browser click-through result is claimed.
+
+### Exact combined-SHA Development gate (00:18 UTC)
+
+Development deployment **36360835866** passed for `7d18269202292e0b7d8f7acd88196bb2d62134ac`.
+The live admin run `qa-admin-region-1790554329133` passed all seven checks again.
+Its key was revoked, its grant restored, and its denied create left no sandbox.
+
+Broad run `qa-broad-1790554331161` passed on that exact serving build:
+
+| Suite | Result | Coverage |
+| --- | --- | --- |
+| Reliability | 13/13 | Context/spec builds, file checksums, snapshot rollback, clone isolation, lifecycle cycles, off-host recovery, preview TLS |
+| Archive generations | 6/6 | Three fresh archive generations, concurrent admission, newest-data checksums, neighbour continuity |
+| Cross-client | 26/26 | TypeScript, Python sync/async, CLI, MCP, files, process streams, PTY, credentials, previews, secrets, webhooks, volumes, cleanup |
+
+The parent receipt binds all four driver blobs to the release commit.
+Its log SHA-256 values are:
+
+- Reliability: `5fd5135e05e76498e65eebffba9dcea92a89cc3df7d141192fabc83797ffcb07`.
+- Archive: `d3a43a6b199d96574dc59b54e19a53bd158ed91924d8ba9bdb4cc3087e32af4a`.
+- Clients: `785712c449dc7376a12442a3fd6a453f24f55bc6a292a25238b8fc3d3a7b9f57`.
+
+Independent cleanup finished at **00:18:12 UTC**.
+The cumulative census found 38 deleted QA sandboxes, 16 deprecated templates, and 19 revoked run keys.
+Both Development hosts had zero matching guest directories or processes.
+No live QA mounts, webhooks, commands, or secret bindings remained.
+Deleted secret versions carried erased-ciphertext tombstones.
+Both volume flags returned to false; temporary volume and region grants were absent.
+No active volume-rollback timer or script remained.
+
+The promotion receipt now requires this matching broad receipt and its independent cleanup result.
+The separate replication fault proof still requires matching collector and fixture blobs.
+Browser click-through, disabled compatibility routes, and US multi-host failover remain explicit coverage gaps.
