@@ -153,12 +153,21 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
     h('div', { className: 'frame overflow-x-auto' },
-      h('table', { className: 'w-full data-table' },
+      h('table', { className: 'w-full data-table table-fixed' },
+        // Set widths so the columns line up row to row and spread across a
+        // wide screen instead of the name taking all the slack.
+        h('colgroup', null,
+          h('col', null),
+          h('col', { className: 'w-[150px] sm:w-[22%]' }),
+          h('col', { className: 'w-[96px] sm:w-[11%]' }),
+          h('col', { className: 'hidden sm:table-column sm:w-[15%]' }),
+          h('col', { className: 'hidden md:table-column md:w-[15%]' }),
+          h('col', { className: 'w-[52px]' })),
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'name', label: 'volume' }),
             h(SortTh, { sort, onSort, k: 'logical_bytes', label: 'used' }),
-            h(SortTh, { sort, onSort, k: 'live_mounts', label: 'mounts', align: 'right' }),
+            h(SortTh, { sort, onSort, k: 'live_mounts', label: 'mounts' }),
             h(SortTh, { sort, onSort, k: 'last_commit_at', label: 'last commit', className: 'hidden sm:table-cell' }),
             h(SortTh, { sort, onSort, k: 'created_at', label: 'created', className: 'hidden md:table-cell' }),
             h('th', { className: 'text-right' }, ''),
@@ -166,7 +175,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           vols === null
-            ? SkelRows([{ w: 160 }, { w: 120 }, { type: 'badge', w: 40, cls: 'text-right' }, { w: 70, cls: 'hidden sm:table-cell' }, { w: 70, cls: 'hidden md:table-cell' }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('vol', 3))
+            ? SkelRows([{ w: 160 }, { w: 120 }, { type: 'badge', w: 40 }, { w: 70, cls: 'hidden sm:table-cell' }, { w: 70, cls: 'hidden md:table-cell' }, { type: 'btns', n: 1, cls: 'text-right' }], rowMemo('vol', 3))
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 6, className: 'py-10 text-center' },
                   err
@@ -182,14 +191,14 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
               : pg.slice.map((v: any) => {
                   const mounts = Number(v.live_mounts ?? 0);
                   return h('tr', { key: v.id, onClick: () => setOpen(v.id), className: 'cursor-pointer hover:bg-zinc-900/40' },
-                    h('td', { className: 'text-[13px] max-w-[280px]' },
+                    h('td', { className: 'text-[13px] min-w-0' },
                       h('div', { className: 'truncate text-zinc-100', title: v.name }, v.name),
                       h('div', { className: 'hidden sm:block truncate text-zinc-600 font-mono text-[11px]', title: v.id }, v.id)),
                     h('td', { className: 'whitespace-nowrap' },
                       h('div', { className: 'flex items-center gap-2.5' },
-                        h('span', { className: 'tabular-nums text-zinc-300 text-[13px] min-w-[64px]' }, fmtVolBytes(v.logical_bytes ?? 0)),
+                        h('span', { className: 'tabular-nums text-zinc-300 text-[13px] w-[72px] shrink-0' }, fmtVolBytes(v.logical_bytes ?? 0)),
                         v.size_limit_bytes ? h('span', { className: 'hidden sm:inline-flex' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes })) : null)),
-                    h('td', { className: 'text-right whitespace-nowrap' },
+                    h('td', { className: 'whitespace-nowrap' },
                       mounts > 0
                         ? h('span', { className: 'badge b-run', title: 'sandboxes that have it mounted now' }, plural(mounts, 'mount'))
                         : h('span', { className: 'text-zinc-600 text-[13px]' }, '0')),

@@ -14,7 +14,7 @@ import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
 import { tagsJson, type CommitRef } from './format';
-import { volS3, commitDir, platformEmptyDir, tagsKey, copyObject, putObject, type VolS3 } from './s3';
+import { volS3, volStorageFingerprint, commitDir, platformEmptyDir, tagsKey, copyObject, putObject, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed } from './meta';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
@@ -203,8 +203,11 @@ export async function createVolume(orgId: string, opts: {
     throw new VolConflict(400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
   }
   const s3 = requireS3();
-  const gw = await pickGatewayHost(null);
-  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host is available; retry shortly', { retry_after: 5 });
+  // The empty-image receipt belongs to the host's object store, but the CP
+  // performs the copy. Both must name the SAME store and namespace; accepting
+  // any healthy host turned namespace drift into a CopyObject 500.
+  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg));
+  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
   const sizeGiB = volLimits(orgId).volMaxGiB;
   const empty = await emptyImage(gw.fingerprint, sizeGiB);
   if (!empty) {
