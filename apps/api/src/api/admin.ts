@@ -22,8 +22,11 @@ import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
-import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K } from '../config';
+import { isPublicRegion, listRegions, publicRegionForDatacenter } from '../regions';
+import { PT_HOME_REGION } from '../cpRegion';
+import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
+import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
+import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -1623,7 +1626,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Sandbox list excludes warm-pool VMs (they're not actionable from the panel).
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
   .get('/overview.json', async (c) => {
-    const [hostRows, sbxRows, statsRows, tplRows, cmdRows] = await Promise.all([
+    const [hostRows, sbxRows, statsRows, tplRows, cmdRows, peers] = await Promise.all([
       // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler)
       // that own nothing: the dashboard should show the live cluster, not
       // historical dev runs. Opt-in via ?include_lost=true for the graveyard.
@@ -1664,11 +1667,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Excludes payload + result — tenant env and build logs, never rendered.
       // See HOST_COMMAND_COLS.
       db.execute(sql`SELECT ${sql.raw(HOST_COMMAND_LIST_COLS)} FROM host_commands ORDER BY created_at DESC LIMIT 50`),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, pickRegionalOverview) : Promise.resolve([]),
     ]);
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
-    return c.json({
-      hosts:     camelizeAll(hostRows as any[]),
+    return c.json(mergeRegionalOverview({
+      hosts:     camelizeAll(hostRows as any[]).map(h => ({
+        ...h,
+        publicRegion: publicRegionForDatacenter(h.region),
+        controlPlaneSourceVersion: process.env.PT_SOURCE_VERSION ?? '',
+        hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '').split(',').map(x => x.trim()).filter(Boolean),
+      })),
       sandboxes: camelizeAll(sbxRows as any[]),
       templates: camelizeAll(tplRows as any[]),
       commands:  camelizeAll(cmdRows as any[]),
@@ -1691,8 +1701,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
         .split(',').map((x) => x.trim()).filter(Boolean),
       now: new Date().toISOString(),
-    });
+    }, peers));
   })
+
+  // Operator catalogue includes quarantined regions. Customer availability is
+  // still decided by /v1/regions (ready capacity AND the organization's grant).
+  .get('/regions.json', (c) => c.json({ homeRegion: PT_HOME_REGION, regions: listRegions() }))
 
   // List orgs with their feature flags + active sandbox count. Lets the
   // operator see at a glance who has GPU access (or any future flag) and
@@ -1725,10 +1739,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                GROUP BY org_id
              ) s ON s.org_id = o.id
        WHERE o.id != 'org_pool_warm_internal'
-       ORDER BY active DESC NULLS LAST, o.created_at DESC
-       LIMIT 200
+        ORDER BY active DESC NULLS LAST, o.created_at DESC
+        LIMIT 200
     `);
-    return c.json(camelizeAll(rows as any[]));
+    return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id) })));
   })
 
   // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled
@@ -2301,6 +2315,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     catch { return c.json({ error: 'invalid JSON body' }, 400); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'body must be {set?: object, unset?: string[]}' }, 400);
+    }
+    // Validate new grants without tightening the historical config reader: a
+    // malformed grant must not invalidate unrelated organizations' overrides.
+    if (body.set && Object.hasOwn(body.set, 'regions') &&
+      (!Array.isArray(body.set.regions) || body.set.regions.some((r: unknown) => typeof r !== 'string' || !isPublicRegion(r)))) {
+      return c.json({ error: 'regions must be an array of configured public region keys' }, 400);
     }
     const auth = c.get('auth');
     try {

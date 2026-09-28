@@ -6,7 +6,7 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeOrg } from './test/factories';
-import { cfgJson, K, loadConfig, patchOrgOverride, setConfig } from './config';
+import { cfgJson, K, loadConfig, orgMayUseRegion, patchOrgOverride, setConfig } from './config';
 import { adminRoute } from './api/admin';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -108,4 +108,24 @@ dbTest('Admin endpoint rejects stale whole-map saves and patches one organizatio
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ set: { apps: 'yes' } }),
   });
   expect(malformed.status).toBe(400);
+});
+
+dbTest('region grant and revocation preserve EU access, other orgs and concurrent quotas', async () => {
+  const beforeOther = structuredClone(current()[OTHER]);
+  const patch = (regions: unknown) => adminApp.request(`/a/org-overrides/${ORG}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ set: { regions } }),
+  });
+  const [grant] = await Promise.all([
+    patch(['us-east']), patchOrgOverride(ORG, { set: { maxCpu: 7 } }, 'concurrent-quota'),
+  ]);
+  expect(grant.status).toBe(200);
+  expect(current()[ORG]).toMatchObject({ regions: ['us-east'], maxCpu: 7, futureField: 'must-survive' });
+  expect(orgMayUseRegion(ORG, 'eu-west')).toBe(true);
+  expect(orgMayUseRegion(ORG, 'us-east')).toBe(true);
+  expect(orgMayUseRegion(OTHER, 'us-east')).toBe(false);
+  expect((await patch([])).status).toBe(200);
+  expect(orgMayUseRegion(ORG, 'us-east')).toBe(false);
+  expect(orgMayUseRegion(ORG, 'eu-west')).toBe(true);
+  expect(current()[OTHER]).toEqual(beforeOther);
+  for (const invalid of ['us-east', ['unknown'], [null]]) expect((await patch(invalid)).status).toBe(400);
 });

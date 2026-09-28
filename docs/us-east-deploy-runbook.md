@@ -1,5 +1,15 @@
 # Shipping the US-East region: how the code gets to production
 
+**Current operations:** see the [September 27 repair receipt](../reports/us-east-repair-2026-09-27.md).
+The 21-PR integration plan below is historical; that code is already on the
+Production line. Use the canonical release flow and scoped regional deployment
+controls for subsequent repairs.
+
+The current selected-access model uses one blue-green control-plane machine per region, matching EU.
+US placement requires an organization grant and ready capacity.
+Validate EU continuity and complete the isolated tenant canary before leaving US ready.
+Use the linked receipt for current gates; the original redundancy targets below describe the historical integration plan.
+
 This is the deploy plan for the multi-region work. It assumes
 `docs/us-east-readiness.md` for *what* was built and whether it works; this
 file is only about *getting it there* without a surprise.
@@ -88,44 +98,47 @@ Every statement in it is `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT
 EXISTS` or a guarded `DO` block, so it re-applies as a no-op where the tables
 already exist.
 
-## The deploy migrates whichever database the env FILE names — check it first
+## Migration target and role must match the region
 
-`deploy-bundle.sh` resolves the migration URL like this:
+Historically `us-cp`'s lane file named its local netem rig, while `node.env`
+overrode the serving process to the managed US database. The old deployment
+migrated the rig and reported success, leaving the real region behind its code.
 
-```
-PT_DBURL=$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2-)
-[ -z "$PT_DBURL" ] && PT_DBURL=<from the running process's environ>
-```
+The current `infra/deploy-bundle.sh` resolves, in this order:
 
-The **file wins**. The process is only a fallback for a host whose env file has
-no `DATABASE_URL`. On `us-cp` the file says
-`postgres://platinum_admin@127.0.0.1:5432/platinum` — the local two-database
-netem rig — while the control plane itself runs against the us-east PlanetScale
-database. So every deploy to that host has been migrating **the rig**, and the
-database the region actually serves from never saw the new migrations. Nothing
-reported it: the migrate step succeeded, against the wrong database.
+1. `PT_MIGRATE_DATABASE_URL` in `/etc/platinum/migrate.env`;
+2. the same key in `node.env`, then `/etc/platinum.env` (legacy fallbacks);
+3. `DATABASE_URL` in `node.env`, then `/etc/platinum.env`;
+4. a running process only when no file supplies a target.
 
-That is how us-east ended up serving on a schema two columns behind its own
-code. Deploying a tree whose `billingFinalize` selects `billable_since` onto it
-made every create fail with
+It compares the migration target's hostname/database with the running CP and
+refuses a mismatch before the swap. Different roles are intentional. Keep the
+schema-owner credential in root-owned mode-0600 `migrate.env`, which the
+serving unit does **not** load; keep the US app credential in `node.env`.
 
-```
-{"error":"column \"billable_since\" of relation \"sandboxes\" does not exist"}
-```
+Both migration lanes must pass: the Drizzle journal and the idempotent
+operational SQL scripts. Never replay the historical destructive
+`bauth_cutover.sql`. After schema changes, reconcile the publication,
+subscription relations and regional read-only grants against
+`apps/api/src/db/ownership.ts`. DDL and privileges do not replicate.
+Check sequence USAGE separately from table DML: the application can have full
+regional-table access while a trigger's `nextval()` still fails. In the
+September 27 repair this blocked volume creation on
+`volume_billing_intervals_id_seq`; `volume_merge_jobs_seq_seq` also needed USAGE.
+Grant only regional sequences to the app role, leaving global copies read-only.
 
-**Before any deploy, on every control-plane host:**
+A worker PID or a recent keepalive is insufficient replication proof. Check
+advancing received/applied positions, publisher `confirmed_flush_lsn`, bounded
+retained WAL, stable apply/sync error counters and every subscription relation
+in ready state. Verify fresh and revoked credentials through both regional APIs;
+the positive auth-cache TTL currently permits up to 30 seconds of cross-process
+revocation delay in addition to replication delay.
 
-```
-grep -m1 '^DATABASE_URL=' /etc/platinum.env | sed 's#://[^@]*@#://***@#'
-sudo tr '\0' '\n' < /proc/$(pgrep -f 'bun.*server' | head -1)/environ \
-  | grep -m1 '^DATABASE_URL=' | sed 's#://[^@]*@#://***@#'
-```
-
-If those two name different databases, stop: fix the file before deploying, or
-the migration lands somewhere nobody is looking. The file's URL must also be
-migration-capable — the CP's own runtime role is a PlanetScale `pscale_api_*`
-credential with no DDL rights, so it cannot repair a ledger even if it is the
-one the process uses.
+The September 27 repair applied the five missing migrations from already
+released `c772f373ca47`; the apply worker recovered without skipping WAL. The
+publication also needed `volume_billing_config_epochs`, whose regional app
+write grants were revoked. Receipts and current launch gates are tracked in
+[#1300](https://github.com/kortix-ai/platinum/issues/1300).
 
 ## The stages
 

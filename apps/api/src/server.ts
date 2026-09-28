@@ -1897,8 +1897,14 @@ app.use('/v1/sandboxes/:id/*', async (c, next) => {
   const id = c.req.param('id');
   if (!id || !id.startsWith('sbx_')) return next();
   if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
-  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1');
+  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1', c.req.raw);
   if (d.kind === 'local') return next();
+  if (d.kind === 'unavailable' || d.kind === 'ambiguous') {
+    return c.json({
+      error: d.kind === 'unavailable' ? 'sandbox region could not be reached' : 'sandbox has ambiguous regional ownership',
+      code: d.kind === 'unavailable' ? 'region_unavailable' : 'cross_region_ambiguous',
+    }, d.kind === 'unavailable' ? 503 : 502);
+  }
   if (d.kind === 'loop') {
     // Second hop and we still do not own it — a stale region map or a mis-tagged
     // host. Bouncing it back would loop two control planes until one fell over.

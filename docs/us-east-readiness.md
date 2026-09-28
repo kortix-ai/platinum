@@ -1,5 +1,20 @@
 # us-east: what is ready, what is not
 
+For the latest repair and rollout evidence, see the
+[September 27 receipt](../reports/us-east-repair-2026-09-27.md). The snapshot
+below predates the merged multi-region release and repaired private network.
+
+## Current operating model
+
+EU and US each use one control-plane machine with blue-green deployment slots.
+US placement requires an organization grant and ready regional capacity.
+EU stays implicitly enabled for existing organizations.
+Customers use one dashboard and API entry point; sandbox handles use the returned regional `api_url`.
+US currently has one sandbox host, so multi-host failover remains unproved.
+The linked receipt records the exact release, access tests, cleanup, and current activation state.
+
+## Historical September 17 snapshot
+
 Status on 2026-09-17, measured on the real boxes (CP VPS + node at Hivelocity OGB1, PlanetScale `prod-us-east`, Wasabi `platinum-prod-us`, Frankfurt as the global database).
 
 **Short answer: not yet.** The software is there and it is fast; the region is one host, one control plane, one template, with no warm pool and an unconfigured secret keyring. Nothing below is unknown — each line is something that was run or measured.

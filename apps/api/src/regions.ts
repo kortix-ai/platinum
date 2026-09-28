@@ -163,6 +163,14 @@ export function landingRegionFor(requested: string | null | undefined, cpRegion:
 }
 
 export function apiOriginForRegion(publicRegion: string | null | undefined): string {
+  // A single-region lane already publishes its reachable origin. Falling back
+  // to Production here sends Development/Staging SDK handles (and their bearer
+  // credentials) to the wrong environment after an otherwise successful create.
+  // Regional mode retains its explicit map / apex contract: the node's public
+  // URL may itself be regional and must not become the base for peer names.
+  if (process.env.PT_REGIONAL_API !== '1' && process.env.PT_PUBLIC_API_URL?.trim()) {
+    return new URL(process.env.PT_PUBLIC_API_URL.trim()).origin;
+  }
   const apex = (process.env.PT_API_HOST ?? 'api.platinum.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const scheme = process.env.PT_API_SCHEME ?? 'https';
   if (process.env.PT_REGIONAL_API !== '1') return `${scheme}://${apex}`;
