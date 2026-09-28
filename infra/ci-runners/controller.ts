@@ -18,8 +18,14 @@
 //
 // Required env:
 //   PT_API_URL, PT_TOKEN   Platinum API and an API key for the org that owns the runners
-//   GH_REPO                owner/repo the runners register to
-//   GH_TOKEN               token with repository Administration: write (mints runner configs)
+//   GH_REPO                owner/repo whose queued jobs the controller serves
+//   GH_TOKEN               fine-grained token: repository Actions: read (sees queued
+//                          jobs) and, with GH_ORG, the organization permission
+//                          Self-hosted runners: read and write (registers runners).
+//                          Without GH_ORG, runners register to the repository,
+//                          which needs repository Administration: write instead.
+//   GH_ORG                 register runners at this organization (recommended: it
+//                          needs only the runners permission)
 // Optional env:
 //   RUNNER_TEMPLATE (template.ts), MIN_IDLE (0 per label), MAX_RUNNERS (20),
 //   IDLE_TTL_MINUTES (10), POLL_MS (10000), MAX_JOB_MINUTES (360),
@@ -34,6 +40,10 @@ const env = (k: string, d?: string): string => {
 };
 
 const REPO = env('GH_REPO');
+const ORG = process.env.GH_ORG;
+// Where runners register: the organization needs only its narrow
+// Self-hosted runners permission; a repository needs Administration.
+const RUNNERS = ORG ? `/orgs/${ORG}/actions/runners` : `/repos/${REPO}/actions/runners`;
 const GH_TOKEN = env('GH_TOKEN');
 const TEMPLATE = env('RUNNER_TEMPLATE', TEMPLATE_NAME);
 const MIN_IDLE = Number(env('MIN_IDLE', '0'));
@@ -58,7 +68,9 @@ const busySince = new Map<string, number>();
 const START_GRACE_MS = 3 * 60_000;
 // Tags our sandboxes; a controller for another repo never touches these.
 const POOL = REPO;
-const RUNNER_PREFIX = 'pt-';
+// Scoped to the repository: organization runners from another repository's
+// controller never match, so neither controller reaps the other's.
+const RUNNER_PREFIX = `pt-${REPO.split('/')[1]}-`;
 
 const pt = new Platinum();
 const log = (msg: string, extra: Record<string, unknown> = {}) =>
@@ -96,7 +108,7 @@ type GhRunner = { id: number; name: string; status: 'online' | 'offline'; busy: 
 async function listRunners(): Promise<GhRunner[]> {
   const out: GhRunner[] = [];
   for (let page = 1; ; page++) {
-    const r = await gh<{ runners: GhRunner[] }>('GET', `/repos/${REPO}/actions/runners?per_page=100&page=${page}`);
+    const r = await gh<{ runners: GhRunner[] }>('GET', `${RUNNERS}?per_page=100&page=${page}`);
     out.push(...r.runners.filter(x => x.name.startsWith(RUNNER_PREFIX)));
     if (r.runners.length < 100) return out;
   }
@@ -123,7 +135,7 @@ async function queuedJobs(): Promise<Map<string, number>> {
 
 async function deleteRunner(r: GhRunner): Promise<void> {
   // A runner mid-job refuses deletion (422); it deregisters itself when done.
-  await gh('DELETE', `/repos/${REPO}/actions/runners/${r.id}`).catch(e => log('runner delete failed', { runner: r.name, err: String(e) }));
+  await gh('DELETE', `${RUNNERS}/${r.id}`).catch(e => log('runner delete failed', { runner: r.name, err: String(e) }));
 }
 
 // ─── Platinum ──────────────────────────────────────────────────────────────
@@ -173,7 +185,7 @@ async function spawn(label: string): Promise<void> {
       auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
     }, { waitForRunning: true, waitTimeoutMs: 120_000 });
     id = sbx.id;
-    const jit = await gh<{ encoded_jit_config: string }>('POST', `/repos/${REPO}/actions/runners/generate-jitconfig`, {
+    const jit = await gh<{ encoded_jit_config: string }>('POST', `${RUNNERS}/generate-jitconfig`, {
       name: runnerName(sbx.id), runner_group_id: 1, labels: [label], work_folder: '_work',
     });
     const proc = await sbx.process.start({ cmd: ['/opt/ci/run-job.sh'] });
@@ -205,7 +217,7 @@ async function tick(): Promise<void> {
     // runner that took a job in the meantime refuses deregistration.
     if (r && !r.busy && r.status === 'online' && !(queued.get(label) ?? 0) && MIN_IDLE === 0
         && now - Date.parse(box.createdAt) > IDLE_TTL_MS) {
-      const gone = await gh('DELETE', `/repos/${REPO}/actions/runners/${r.id}`).then(() => true, () => false);
+      const gone = await gh('DELETE', `${RUNNERS}/${r.id}`).then(() => true, () => false);
       if (gone) {
         log('reaping idle runner', { sandbox: box.id, label });
         await pt.sandboxes.delete(box.id).catch(e => log('sandbox delete failed', { sandbox: box.id, err: String(e) }));
@@ -239,7 +251,7 @@ async function tick(): Promise<void> {
   }
 }
 
-log('ci-runners controller up', { repo: REPO, labels: LABELS, template: TEMPLATE, minIdle: MIN_IDLE, max: MAX_RUNNERS, api: pt.apiUrl });
+log('ci-runners controller up', { repo: REPO, runners: RUNNERS, labels: LABELS, template: TEMPLATE, minIdle: MIN_IDLE, max: MAX_RUNNERS, api: pt.apiUrl });
 for (;;) {
   try {
     await tick();
