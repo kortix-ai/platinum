@@ -135,6 +135,11 @@ function renderLog(log: string): string {
   }).join('\n');
 }
 
+// Every runs-on label the workflows use runs directly in the sandbox. act
+// skips a job whose label has no mapping, silently and with exit 0.
+const PLATFORMS = ['ubuntu-latest', 'ubuntu-24.04', 'platinum-2vcpu-ubuntu-2404', 'platinum-4vcpu-ubuntu-2404', 'platinum-8vcpu-ubuntu-2404']
+  .map(l => `-P ${l}=-self-hosted`).join(' ');
+
 const CANCELLED: RunOutput = { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
 
 type SandboxInput = Pick<RunInput, 'repo' | 'sha' | 'cloneToken' | 'size' | 'signal'> & { metadata: Record<string, unknown> };
@@ -201,7 +206,7 @@ async function runAct(sbx: Sandbox, input: ActInput, deadline: number, n: number
   const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
 ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
-  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > ${logPath} 2>&1`;
+  ${PLATFORMS} --artifact-server-path /work/artifacts --json </dev/null > ${logPath} 2>&1`;
   const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
   // A poll that fails (a slow control plane, a network blip) says nothing
   // about the job; only a streak of them does.
