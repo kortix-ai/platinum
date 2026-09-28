@@ -166,8 +166,18 @@ ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jo
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
   -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
     const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
+    // A poll that fails (a slow control plane, a network blip) says nothing
+    // about the job; only a streak of them does.
     let info = await proc.info();
-    while (info.running && Date.now() < deadline && !input.signal?.aborted) info = await proc.info({ waitMs: 10_000 });
+    for (let misses = 0; info.running && Date.now() < deadline && !input.signal?.aborted;) {
+      try {
+        info = await proc.info({ waitMs: 10_000 });
+        misses = 0;
+      } catch (e) {
+        if (++misses >= 10) throw e;
+        await Bun.sleep(5_000);
+      }
+    }
     if (info.running) await proc.kill().catch(() => {});
     if (input.signal?.aborted) return { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
 
