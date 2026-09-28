@@ -23,6 +23,10 @@
 //   CI_BRANCHES (main,staging,prod), MAX_CONCURRENT (4), POLL_MS (30000)
 //   CI_PULLS               only these PR numbers (comma list), for a canary
 //   CI_CPU / CI_RAM_MB / CI_DISK_GB   sandbox size (template defaults otherwise)
+//   CI_BATCH_SANDBOXES (3)  a pull request commit's jobs share at most this many
+//                          sandboxes, run one after another in each; 0 = one
+//                          sandbox per job. Sized by CI_BATCH_CPU (4),
+//                          CI_BATCH_RAM_MB (16384), CI_BATCH_DISK_GB (40).
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -30,7 +34,7 @@ import { randomBytes } from 'node:crypto';
 import { GitHub } from './github.ts';
 import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
-import { matrixLegs, runUnit, unitsFor, type Unit } from './run.ts';
+import { matrixLegs, runBatch, runUnit, unitsFor, type RunOutput, type Unit } from './run.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -46,6 +50,8 @@ const ONLY_PULLS = process.env.CI_PULLS ? new Set(process.env.CI_PULLS.split(','
 const POLL_MS = Number(process.env.POLL_MS ?? 30_000);
 const opt = (k: string) => (process.env[k] ? Number(process.env[k]) : undefined);
 const SIZE = { cpu: opt('CI_CPU'), ramMb: opt('CI_RAM_MB'), diskGb: opt('CI_DISK_GB') };
+const BATCH = Number(process.env.CI_BATCH_SANDBOXES ?? 3);
+const BATCH_SIZE = { cpu: opt('CI_BATCH_CPU') ?? 4, ramMb: opt('CI_BATCH_RAM_MB') ?? 16384, diskGb: opt('CI_BATCH_DISK_GB') ?? 40 };
 // A pending status from before this process started belongs to a run a
 // restart abandoned: nothing will ever finish it.
 const PROCESS_START = Date.now();
@@ -198,6 +204,12 @@ function exprContext(ev: CiEvent, ref: string, wf: Workflow, payload: Record<str
 
 async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<string, unknown>, environment: string | null, onlyWorkflow?: string) {
   const [wfs, existing] = await Promise.all([workflowsAt(sha), gh.statuses(sha)]);
+  // A pull request commit's per-job units, from every workflow it triggers,
+  // share a few sandboxes instead of one each.
+  const batching = ev.name === 'pull_request' && BATCH > 0;
+  const batchRunId = randomBytes(16).toString('hex');
+  const batchUrl = PUBLIC_URL ? `${PUBLIC_URL}/logs/${batchRunId}` : undefined;
+  const batchItems: BatchItem[] = [];
   const latest = new Map<string, { state: string; created_at: string }>();
   for (const s of existing) if (!latest.has(s.context)) latest.set(s.context, s); // newest first
   for (const wf of wfs) {
@@ -228,11 +240,16 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
     }
     if (!planned.length) continue;
 
-    const runId = randomBytes(16).toString('hex');
+    const batched = batching && planned.every(p => p.unit.job);
+    const runId = batched ? batchRunId : randomBytes(16).toString('hex');
     const url = PUBLIC_URL ? `${PUBLIC_URL}/logs/${runId}` : undefined;
     const keys = planned.map(keyOf);
     keys.forEach(k => inFlight.add(k));
     for (const p of planned) for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Queued on Platinum', url);
+    if (batched) {
+      batchItems.push(...planned.map(p => ({ p, wf, key: keyOf(p) })));
+      continue;
+    }
 
     const conc = wf.doc.concurrency as string | { group?: string; 'cancel-in-progress'?: unknown } | undefined;
     const groupSrc = typeof conc === 'string' ? conc : conc?.group;
@@ -255,6 +272,64 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
     log('queued', { sha: sha.slice(0, 8), workflow: wf.path, units: planned.length, event: ev.name, group: run.group });
     admit(run);
   }
+  if (batchItems.length) admit(batchRun(ev, sha, ref, payload, environment, batchItems, batchRunId, batchUrl));
+}
+
+type BatchItem = { p: Planned; wf: Workflow; key: string };
+
+const durationKey = (i: BatchItem) => `${i.wf.path}|${i.p.unit.job}|${JSON.stringify(i.p.unit.matrix ?? {})}`;
+
+// Longest job first onto the least loaded sandbox, by each job's last run
+// time: the sandboxes then finish at about the same time.
+function binsFor(items: BatchItem[]): BatchItem[][] {
+  const bins = Array.from({ length: Math.min(BATCH, items.length) }, () => ({ load: 0, items: [] as BatchItem[] }));
+  const est = (i: BatchItem) => state.durations[durationKey(i)] ?? 120;
+  for (const item of [...items].sort((a, b) => est(b) - est(a))) {
+    const bin = bins.reduce((m, b) => (b.load < m.load ? b : m));
+    bin.items.push(item);
+    bin.load += est(item);
+  }
+  return bins.map(b => b.items);
+}
+
+// All of a pull request commit's batched jobs as one run. A newer commit on
+// the same pull request cancels it, like the workflows' own
+// cancel-in-progress groups do.
+function batchRun(ev: CiEvent, sha: string, ref: string, payload: Record<string, unknown>, environment: string | null, items: BatchItem[], runId: string, url?: string): Run {
+  const run: Run = {
+    group: `${REPO}|pull_request|${String(payload.number)}`,
+    cancelInProgress: true,
+    abort: new AbortController(),
+    start: () => Promise.all(binsFor(items).map(bin => new Promise<void>(resolve => {
+      queue.push(async () => {
+        const { vars, secrets } = configFor(environment);
+        await runBatch(pt, {
+          repo: REPO, sha, ref, event: ev.name, payload, cloneToken: CLONE_TOKEN,
+          secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets }, vars, size: BATCH_SIZE, signal: run.abort.signal,
+        }, bin.map(i => i.p.unit), {
+          start: async i => {
+            for (const c of bin[i].p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Running on Platinum', url).catch(() => {});
+          },
+          done: async (i, out, secs) => {
+            if (!out.cancelled && secs > 0) {
+              const k = durationKey(bin[i]);
+              state.durations[k] = Math.round(state.durations[k] ? (state.durations[k] + secs) / 2 : secs);
+              saveState();
+            }
+            await report(bin[i].p, bin[i].wf, sha, runId, url, out, secs);
+          },
+        }).finally(resolve);
+      });
+      pump();
+    }))).then(() => {}).finally(() => items.forEach(i => inFlight.delete(i.key))),
+    supersede: async () => {
+      items.forEach(i => inFlight.delete(i.key));
+      for (const i of items) for (const c of i.p.contexts) await gh.setStatus(sha, c.context, 'error', 'Cancelled: a newer run replaced it', url).catch(() => {});
+      log('superseded', { sha: sha.slice(0, 8), batch: items.length });
+    },
+  };
+  log('queued', { sha: sha.slice(0, 8), batch: items.length, sandboxes: Math.min(BATCH, items.length), event: ev.name, group: run.group });
+  return run;
 }
 
 async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha: string; ref: string; payload: Record<string, unknown>; environment: string | null; wf: Workflow; runId: string; url?: string }) {
@@ -272,35 +347,39 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       repo: REPO, sha, ref: r.ref, event: r.ev.name, payload: r.payload, unit: p.unit, cloneToken: CLONE_TOKEN,
       secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets }, vars, size: SIZE, signal,
     });
-    const secs = Math.round((Date.now() - t0) / 1000);
-    const legName = p.unit.matrix ? ` ${JSON.stringify(p.unit.matrix)}` : '';
-    writeFileSync(join(DATA_DIR, 'logs', `${r.runId}-${p.unit.job ?? 'all'}${p.unit.matrix ? '-' + Object.values(p.unit.matrix).join('-').replace(/[^\w.-]/g, '_') : ''}.txt`),
-      `${wf.path} ${p.unit.job ?? '(all jobs)'}${legName} @ ${sha}\n${res.error ?? ''}\n\n${res.log}`);
-    for (const c of p.contexts) {
-      // A per-job unit is one job (one matrix leg); a coupled unit reports
-      // the workflow as a whole.
-      const mine = p.unit.job ? res.jobs.filter(j => j.job === c.job) : [];
-      const result = !p.unit.job ? (res.ok ? 'success' : 'failure')
-        : mine.some(j => j.result === 'failure') ? 'failure'
-        : mine.some(j => j.result === 'success') ? 'success'
-        : mine.length ? mine[0].result : null;
-      const state = res.cancelled ? 'error' : result === 'success' || result === 'skipped' ? 'success' : result ? 'failure' : 'error';
-      const desc = res.cancelled ? 'Cancelled: a newer run replaced it'
-        : state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${result} in ${secs}s on Platinum`;
-      await gh.setStatus(sha, c.context, state, desc, url);
-    }
-    log('finished', { ...label, ok: res.ok, secs, error: res.error });
+    await report(p, wf, sha, r.runId, url, res, Math.round((Date.now() - t0) / 1000));
   } catch (e) {
     log('run failed', { ...label, err: String(e).slice(0, 300) });
     for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'CI controller error', url).catch(() => {});
   }
 }
 
+// Writes a unit's log and posts its final status for each of its checks.
+async function report(p: Planned, wf: Workflow, sha: string, runId: string, url: string | undefined, res: RunOutput, secs: number) {
+  const legName = p.unit.matrix ? ` ${JSON.stringify(p.unit.matrix)}` : '';
+  writeFileSync(join(DATA_DIR, 'logs', `${runId}-${p.unit.job ?? 'all'}${p.unit.matrix ? '-' + Object.values(p.unit.matrix).join('-').replace(/[^\w.-]/g, '_') : ''}.txt`),
+    `${wf.path} ${p.unit.job ?? '(all jobs)'}${legName} @ ${sha}\n${res.error ?? ''}\n\n${res.log}`);
+  for (const c of p.contexts) {
+    // A per-job unit is one job (one matrix leg); a coupled unit reports
+    // the workflow as a whole.
+    const mine = p.unit.job ? res.jobs.filter(j => j.job === c.job) : [];
+    const result = !p.unit.job ? (res.ok ? 'success' : 'failure')
+      : mine.some(j => j.result === 'failure') ? 'failure'
+      : mine.some(j => j.result === 'success') ? 'success'
+      : mine.length ? mine[0].result : null;
+    const state = res.cancelled ? 'error' : result === 'success' || result === 'skipped' ? 'success' : result ? 'failure' : 'error';
+    const desc = res.cancelled ? 'Cancelled: a newer run replaced it'
+      : state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${result} in ${secs}s on Platinum`;
+    await gh.setStatus(sha, c.context, state, desc, url).catch(e => log('status failed', { context: c.context, err: String(e).slice(0, 200) }));
+  }
+  log('finished', { sha: sha.slice(0, 8), workflow: wf.path, job: p.unit.job ?? '*', leg: p.unit.matrix, ok: res.ok, secs, error: res.error });
+}
+
 // ─── event sources ─────────────────────────────────────────────────────────
 
 const STATE_FILE = join(DATA_DIR, 'state.json');
-const state: { branches: Record<string, string>; before: Record<string, string>; pulls: Record<string, string>; lastCron?: string } =
-  { branches: {}, before: {}, pulls: {}, ...(existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : {}) };
+const state: { branches: Record<string, string>; before: Record<string, string>; pulls: Record<string, string>; durations: Record<string, number>; lastCron?: string } =
+  { branches: {}, before: {}, pulls: {}, durations: {}, ...(existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : {}) };
 // The first poll after a start reschedules every head it already knows: the
 // commit statuses decide what is done, and what a restart abandoned gets
 // picked up instead of staying pending forever.

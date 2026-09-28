@@ -86,14 +86,20 @@ export function unitsFor(
   })));
 }
 
-async function startDocker(sbx: Sandbox, services: Service[]): Promise<void> {
+async function startDockerd(sbx: Sandbox): Promise<void> {
   // A managed process, not exec: exec kills its process group when the call
   // returns, which would take dockerd down with it.
   await sbx.process.start({ cmd: ['bash', '-c', 'exec dockerd >/var/log/dockerd.log 2>&1'] });
   const up = await sbx.sh('for _ in $(seq 120); do docker info >/dev/null 2>&1 && exit 0; sleep 0.5; done; tail -n 30 /var/log/dockerd.log; exit 1', { timeoutMs: 90_000 });
   if (up.exit_code !== 0) throw new Error(`dockerd did not start: ${up.stdout.slice(-500)}`);
-  // `services:` containers, on the host network: a job reaches them on
-  // localhost at the ports its workflow maps, same as on a hosted runner.
+}
+
+// `services:` containers, on the host network: a job reaches them on
+// localhost at the ports its workflow maps, same as on a hosted runner.
+// Every container a previous job left (its services, or ones its steps
+// started) goes first, so each job starts from empty databases and ports.
+async function startServices(sbx: Sandbox, services: Service[]): Promise<void> {
+  await sbx.sh('ids=$(docker ps -aq); [ -z "$ids" ] || docker rm -f $ids >/dev/null', { timeoutMs: 120_000 });
   const seen = new Set<string>();
   for (const [i, s] of services.entries()) {
     const key = JSON.stringify(s);
@@ -129,30 +135,33 @@ function renderLog(log: string): string {
   }).join('\n');
 }
 
-export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput> {
-  // The job's own budget plus room for boot, clone and services.
-  const deadline = Date.now() + (input.timeoutMs ?? (input.unit.timeoutMinutes + 10) * 60_000);
-  let sbx: Sandbox | undefined;
-  try {
-    // A full fleet is a queue, not a failure: wait for room like a hosted
-    // runner queue would.
-    for (let wait = 5_000; ; wait = Math.min(wait * 2, 60_000)) {
-      try {
-        sbx = await pt.sandboxes.create({
-          template: TEMPLATE_NAME,
-          cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
-          metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, workflow: input.unit.workflow, job: input.unit.job ?? '*' },
-          auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
-        }, { waitForRunning: true, waitTimeoutMs: 180_000 });
-        break;
-      } catch (e) {
-        // Also retried: a dropped connection or a 5xx from a busy control plane.
-        if (!/no capacity|connection|socket|ServerError/i.test(String(e)) || Date.now() + wait > deadline) throw e;
-        await Bun.sleep(wait);
-        if (input.signal?.aborted) return { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
-      }
-    }
+const CANCELLED: RunOutput = { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
 
+type SandboxInput = Pick<RunInput, 'repo' | 'sha' | 'cloneToken' | 'size' | 'signal'> & { metadata: Record<string, unknown> };
+
+// A fresh sandbox with the commit checked out at /work/repo and dockerd up.
+// null when cancelled while waiting for capacity.
+async function openSandbox(pt: Platinum, input: SandboxInput, deadline: number): Promise<Sandbox | null> {
+  let sbx: Sandbox | undefined;
+  // A full fleet is a queue, not a failure: wait for room like a hosted
+  // runner queue would.
+  for (let wait = 5_000; ; wait = Math.min(wait * 2, 60_000)) {
+    try {
+      sbx = await pt.sandboxes.create({
+        template: TEMPLATE_NAME,
+        cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
+        metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, ...input.metadata },
+        auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
+      }, { waitForRunning: true, waitTimeoutMs: 180_000 });
+      break;
+    } catch (e) {
+      // Also retried: a dropped connection or a 5xx from a busy control plane.
+      if (!/no capacity|connection|socket|ServerError/i.test(String(e)) || Date.now() + wait > deadline) throw e;
+      await Bun.sleep(wait);
+      if (input.signal?.aborted) return null;
+    }
+  }
+  try {
     const auth = Buffer.from(`x-access-token:${input.cloneToken}`).toString('base64');
     // The token goes in a one-shot header, never into .git/config where a
     // workflow step could read it back.
@@ -163,49 +172,113 @@ git -c http.extraHeader=${sh(`Authorization: Basic ${auth}`)} fetch -q origin ${
 git checkout -q --detach ${sh(input.sha)}
 git log -1 --format='%h %s'`, { timeoutMs: 280_000 });
     if (clone.exit_code !== 0) throw new Error(`clone failed: ${(clone.stdout + clone.stderr).slice(-500)}`);
+    await startDockerd(sbx);
+    return sbx;
+  } catch (e) {
+    await pt.sandboxes.delete(sbx.id).catch(() => {});
+    throw e;
+  }
+}
 
-    await startDocker(sbx, input.unit.services);
+type ActInput = Pick<RunInput, 'event' | 'payload' | 'secrets' | 'vars' | 'unit' | 'signal'>;
 
-    await sbx.files.write('/work/ci/secrets.env', dotenv(input.secrets));
-    await sbx.files.write('/work/ci/vars.env', dotenv(input.vars));
-    await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload));
-    const jobArg = [
-      // A whole-workflow unit runs its jobs one at a time: on a hosted runner
-      // each job has its own services and tool cache, and here they share one
-      // sandbox.
-      input.unit.job ? `-j ${sh(input.unit.job)}` : '--concurrent-jobs 1',
-      ...Object.entries(input.unit.matrix ?? {}).map(([k, v]) => `--matrix ${sh(`${k}:${v}`)}`),
-    ].join(' ');
-    // ACT_HOST_NO_PTY: steps get an empty stdin, as on hosted runners (see
-    // template.ts).
-    const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
+// Runs one unit with act in an open sandbox. Never throws for a job that
+// fails; throws only when the sandbox itself stops answering.
+async function runAct(sbx: Sandbox, input: ActInput, deadline: number, n: number): Promise<RunOutput> {
+  await sbx.files.write('/work/ci/secrets.env', dotenv(input.secrets));
+  await sbx.files.write('/work/ci/vars.env', dotenv(input.vars));
+  await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload));
+  const logPath = `/work/ci/act-${n}.log`;
+  const jobArg = [
+    // A whole-workflow unit runs its jobs one at a time: on a hosted runner
+    // each job has its own services and tool cache, and here they share one
+    // sandbox.
+    input.unit.job ? `-j ${sh(input.unit.job)}` : '--concurrent-jobs 1',
+    ...Object.entries(input.unit.matrix ?? {}).map(([k, v]) => `--matrix ${sh(`${k}:${v}`)}`),
+  ].join(' ');
+  // ACT_HOST_NO_PTY: steps get an empty stdin, as on hosted runners (see
+  // template.ts).
+  const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
 ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
-  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
-    const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
-    // A poll that fails (a slow control plane, a network blip) says nothing
-    // about the job; only a streak of them does.
-    let info = await proc.info();
-    for (let misses = 0; info.running && Date.now() < deadline && !input.signal?.aborted;) {
-      try {
-        info = await proc.info({ waitMs: 10_000 });
-        misses = 0;
-      } catch (e) {
-        if (++misses >= 10) throw e;
-        await Bun.sleep(5_000);
-      }
+  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > ${logPath} 2>&1`;
+  const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
+  // A poll that fails (a slow control plane, a network blip) says nothing
+  // about the job; only a streak of them does.
+  let info = await proc.info();
+  for (let misses = 0; info.running && Date.now() < deadline && !input.signal?.aborted;) {
+    try {
+      info = await proc.info({ waitMs: 10_000 });
+      misses = 0;
+    } catch (e) {
+      if (++misses >= 10) throw e;
+      await Bun.sleep(5_000);
     }
-    if (info.running) await proc.kill().catch(() => {});
-    if (input.signal?.aborted) return { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
+  }
+  if (info.running) await proc.kill().catch(() => {});
+  if (input.signal?.aborted) return CANCELLED;
 
-    const raw = new TextDecoder().decode(await sbx.files.read('/work/ci/act.log'));
-    const jobs = parseResults(raw);
-    const log = renderLog(raw);
-    if (info.running) return { ok: false, jobs, log, error: `timed out after ${input.unit.timeoutMinutes} min` };
-    const ok = info.exit_code === 0 && jobs.length > 0 && jobs.every(j => j.result !== 'failure');
-    return { ok, jobs, log, error: ok ? undefined : `act exited ${info.exit_code}` };
+  const raw = new TextDecoder().decode(await sbx.files.read(logPath));
+  const jobs = parseResults(raw);
+  const log = renderLog(raw);
+  if (info.running) return { ok: false, jobs, log, error: `timed out after ${input.unit.timeoutMinutes} min` };
+  const ok = info.exit_code === 0 && jobs.length > 0 && jobs.every(j => j.result !== 'failure');
+  return { ok, jobs, log, error: ok ? undefined : `act exited ${info.exit_code}` };
+}
+
+export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput> {
+  // The job's own budget plus room for boot, clone and services.
+  const deadline = Date.now() + (input.timeoutMs ?? (input.unit.timeoutMinutes + 10) * 60_000);
+  let sbx: Sandbox | null = null;
+  try {
+    sbx = await openSandbox(pt, { ...input, metadata: { workflow: input.unit.workflow, job: input.unit.job ?? '*' } }, deadline);
+    if (!sbx) return CANCELLED;
+    await startServices(sbx, input.unit.services);
+    return await runAct(sbx, input, deadline, 0);
   } catch (e) {
     return { ok: false, jobs: [], log: '', error: String(e).slice(0, 1000) };
+  } finally {
+    if (sbx) await pt.sandboxes.delete(sbx.id).catch(() => {});
+  }
+}
+
+export interface BatchHooks {
+  start(i: number): Promise<void> | void;
+  done(i: number, out: RunOutput, secs: number): Promise<void> | void;
+}
+
+// Several units in ONE sandbox, one after another: one boot, one clone, and
+// warm package and toolchain caches for every job after the first. Each unit
+// still starts from fresh services and a clean checkout, and is reported on
+// its own as soon as it finishes.
+export async function runBatch(pt: Platinum, input: Omit<RunInput, 'unit'>, units: Unit[], hooks: BatchHooks): Promise<void> {
+  const budget = units.reduce((n, u) => n + u.timeoutMinutes, 0) + 10;
+  let sbx: Sandbox | null = null;
+  let next = 0;
+  try {
+    sbx = await openSandbox(pt, { ...input, metadata: { batch: units.length } }, Date.now() + budget * 60_000);
+    for (; next < units.length; next++) {
+      const unit = units[next];
+      if (!sbx || input.signal?.aborted) { await hooks.done(next, CANCELLED, 0); continue; }
+      await hooks.start(next);
+      const t0 = Date.now();
+      let out: RunOutput;
+      try {
+        // Back to the commit as cloned. act gives each job its own working
+        // copy and removes it afterwards; its tool cache and the package
+        // managers' caches stay warm.
+        await sbx.sh('cd /work/repo && git reset -q --hard && git clean -qfdx && rm -rf /work/artifacts', { timeoutMs: 120_000 });
+        await startServices(sbx, unit.services);
+        out = await runAct(sbx, { ...input, unit }, Date.now() + (unit.timeoutMinutes + 5) * 60_000, next);
+      } catch (e) {
+        out = { ok: false, jobs: [], log: '', error: String(e).slice(0, 1000) };
+      }
+      await hooks.done(next, out, Math.round((Date.now() - t0) / 1000));
+    }
+  } catch (e) {
+    // The sandbox never came up: every unit not yet reported did not run.
+    const out = { ok: false, jobs: [], log: '', error: String(e).slice(0, 1000) };
+    for (; next < units.length; next++) await hooks.done(next, out, 0);
   } finally {
     if (sbx) await pt.sandboxes.delete(sbx.id).catch(() => {});
   }
