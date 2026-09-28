@@ -2,6 +2,7 @@ package volgw
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
 	"errors"
 	"testing"
@@ -167,3 +168,41 @@ func TestUploadLifetimeIsBounded(t *testing.T) {
 }
 
 func orgName(i int) string { return "org" + string(rune('a'+i%26)) + string(rune('a'+i/26)) }
+
+// A block may arrive as a raw DEFLATE stream. It is stored as the bytes it
+// inflates to, and a stream that inflates past the planned length is refused
+// rather than read without bound.
+func TestUploadBlockInflatesDeflateRaw(t *testing.T) {
+	st := volimg.NewMemStore()
+	g, err := New(Config{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	raw := bytes.Repeat([]byte("log line 42 ok\n"), volimg.BlockSize/15+1)[:volimg.BlockSize]
+	sha := volimg.Sum(raw).String()
+	deflated := func(b []byte) *bytes.Buffer {
+		var buf bytes.Buffer
+		w, _ := flate.NewWriter(&buf, flate.DefaultCompression)
+		w.Write(b)
+		w.Close()
+		return &buf
+	}
+	resp, err := g.UploadPlan(ctx, planFor(UploadFile{Path: "/a", Size: volimg.BlockSize, Blocks: []string{sha}}))
+	if err != nil || len(resp.Codecs) == 0 || resp.Codecs[0] != BlockCodecDeflateRaw {
+		t.Fatalf("plan: %v, codecs %v", err, resp)
+	}
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, sha, "zstd", deflated(raw)); codeOf(err) != "bad_request" {
+		t.Fatalf("unknown codec: %v", err)
+	}
+	bomb := deflated(make([]byte, 64*volimg.BlockSize))
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, sha, BlockCodecDeflateRaw, bomb); codeOf(err) != "bad_request" {
+		t.Fatalf("oversized stream: %v", err)
+	}
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, sha, BlockCodecDeflateRaw, deflated(raw)); err != nil {
+		t.Fatalf("deflate-raw block: %v", err)
+	}
+	if got, err := st.Get(ctx, "org", sha); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("stored block differs (err %v)", err)
+	}
+}

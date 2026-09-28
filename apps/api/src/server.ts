@@ -1489,7 +1489,7 @@ app.use('*', async (c: any, next: any) => {
     c.header('Vary', 'Origin');
     c.header('Access-Control-Allow-Credentials', 'true');
     c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Pt-Block-Codec');
     c.header('Access-Control-Max-Age', '86400');
   }
   // Only short-circuit OPTIONS for OUR routes (/v1/*, /internal/*, /dashboard,

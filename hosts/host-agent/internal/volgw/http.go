@@ -344,7 +344,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if org, vol, err = g.authorize(r, org, vol, "write"); err != nil {
 				break
 			}
-			if err = g.UploadBlock(ctx, org, vol, parts[0], parts[2], r.Body); err == nil {
+			if err = g.UploadBlock(ctx, org, vol, parts[0], parts[2], r.Header.Get("X-Pt-Block-Codec"), r.Body); err == nil {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}

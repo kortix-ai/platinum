@@ -28,7 +28,7 @@ import { claimCommitObjects } from '../vol/gc';
 import { templateVolumeSupport } from '../vol/mounts';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, commitUpload, listFiles, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, BLOCK_CODECS, commitUpload, listFiles, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import {
@@ -352,13 +352,15 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const sha = c.req.param('sha');
     if (!/^[0-9a-f]{64}$/.test(sha)) return err(c, 400, 'bad_request', 'block name must be a lowercase sha256');
+    const codec = c.req.header('x-pt-block-codec') || undefined;
+    if (codec && !BLOCK_CODECS.has(codec)) return err(c, 400, 'bad_request', `unknown block codec ${codec}`);
     const len = Number(c.req.header('content-length') ?? NaN);
     if (Number.isFinite(len) && len > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { max_bytes: BLOCK_MAX_BYTES });
     const buf = new Uint8Array(await c.req.arrayBuffer());
     if (buf.byteLength > BLOCK_MAX_BYTES) return err(c, 413, 'payload_too_large', 'a block is at most 1 MiB', { max_bytes: BLOCK_MAX_BYTES });
     // Per-MiB data-plane traffic: one audit row per block would bury the log.
     c.set('audited' as any, true);
-    await putUploadBlock(vol, c.req.param('uploadId'), sha, buf);
+    await putUploadBlock(vol, c.req.param('uploadId'), sha, buf, codec);
     return c.body(null, 204);
   }))
 

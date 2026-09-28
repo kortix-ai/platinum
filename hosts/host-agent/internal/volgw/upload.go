@@ -2,6 +2,7 @@ package volgw
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -63,7 +64,15 @@ type PlanResp struct {
 	UploadID  string    `json:"uploadId"`
 	Missing   []string  `json:"missing"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// Codecs are the block encodings UploadBlock accepts besides raw. A
+	// client only compresses when its plan names the codec, so an older
+	// gateway is never sent bytes it cannot read.
+	Codecs []string `json:"codecs"`
 }
+
+// BlockCodecDeflateRaw is a block sent as a raw DEFLATE stream (RFC 1951,
+// the browser's CompressionStream("deflate-raw")).
+const BlockCodecDeflateRaw = "deflate-raw"
 
 // planFile is one file of a live plan, compact: its chunk shas live in the
 // plan's shared table.
@@ -393,7 +402,7 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	resp := &PlanResp{UploadID: st.id, Missing: make([]string, 0, len(st.missing)), ExpiresAt: st.expires}
+	resp := &PlanResp{UploadID: st.id, Missing: make([]string, 0, len(st.missing)), ExpiresAt: st.expires, Codecs: []string{BlockCodecDeflateRaw}}
 	for s := range st.missing {
 		resp.Missing = append(resp.Missing, s.String())
 	}
@@ -405,7 +414,7 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 }
 
 // UploadBlock stores one chunk after hashing it: a client never names a key.
-func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, shaHex string, body io.Reader) error {
+func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, shaHex, codec string, body io.Reader) error {
 	// Its own lane: a wide upload queues behind itself, not in front of every
 	// other volume's commits and reads on this gateway.
 	ctx = volimg.WithLane(ctx, "u/"+id)
@@ -421,8 +430,22 @@ func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, shaHex string, 
 	if !ok {
 		return badRequest("block is not part of this upload")
 	}
+	switch codec {
+	case "":
+	case BlockCodecDeflateRaw:
+		// The inflated size is capped like a raw body, so a small stream that
+		// expands without bound is cut at one block and fails the length check.
+		fr := flate.NewReader(io.LimitReader(body, volimg.BlockSize+1))
+		defer fr.Close()
+		body = fr
+	default:
+		return badRequest("unknown block codec " + codec)
+	}
 	data, err := io.ReadAll(io.LimitReader(body, volimg.BlockSize+1))
 	if err != nil {
+		if codec != "" {
+			return badRequest("block does not decode as " + codec)
+		}
 		return err
 	}
 	if len(data) != int(n) {
