@@ -24,11 +24,12 @@
 //   CI_PULLS               only these PR numbers (comma list), for a canary
 //   CI_CPU / CI_RAM_MB / CI_DISK_GB   sandbox size (template defaults otherwise)
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { GitHub } from './github.ts';
 import { workflowTriggered, type CiEvent } from './triggers.ts';
+import { evaluate, interpolate } from './expr.ts';
 import { matrixLegs, runUnit, unitsFor, type Unit } from './run.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
@@ -81,7 +82,7 @@ function configFor(environment: string | null) {
 
 // ─── workflows at a commit ─────────────────────────────────────────────────
 
-type Workflow = { path: string; doc: { name?: string; on?: unknown; jobs?: Record<string, Record<string, unknown>> } };
+type Workflow = { path: string; doc: { name?: string; on?: unknown; concurrency?: unknown; jobs?: Record<string, Record<string, unknown>> } };
 const workflowCache = new Map<string, Workflow[]>();
 
 // Read from the commit under test, so a PR that edits a workflow is tested
@@ -143,7 +144,7 @@ function plan(wf: Workflow, suffix: string): Planned[] {
 
 const queue: Array<() => Promise<void>> = [];
 let running = 0;
-const inFlight = new Set<string>(); // sha + workflow + job: no double-scheduling within a process
+const inFlight = new Set<string>(); // sha + workflow + job + leg: no double-scheduling within a process
 
 function pump() {
   while (running < MAX_CONCURRENT && queue.length) {
@@ -152,57 +153,131 @@ function pump() {
   }
 }
 
+// One triggered workflow on one commit. Its units only enter the sandbox
+// queue once its concurrency group lets it start.
+type Run = {
+  group: string | null;
+  cancelInProgress: boolean;
+  abort: AbortController;
+  start: () => Promise<void>; // resolves when every unit has finished
+  supersede: () => Promise<void>; // report never-started units as cancelled
+};
+
+// GitHub's concurrency rules: one run per group at a time and at most one
+// waiting; a newer run replaces the waiting one, and with cancel-in-progress
+// it also stops the running one. This is what keeps two rolls of the same
+// fleet from ever overlapping.
+const groups = new Map<string, { running?: Run; pending?: Run }>();
+
+function admit(run: Run) {
+  if (!run.group) { void run.start(); return; }
+  const g = groups.get(run.group) ?? {};
+  groups.set(run.group, g);
+  if (g.running) {
+    if (g.pending) void g.pending.supersede();
+    g.pending = run;
+    if (run.cancelInProgress) g.running.abort.abort();
+    return;
+  }
+  g.running = run;
+  void run.start().finally(() => {
+    g.running = undefined;
+    const next = g.pending;
+    g.pending = undefined;
+    if (next) admit(next); else groups.delete(run.group!);
+  });
+}
+
+function exprContext(ev: CiEvent, ref: string, wf: Workflow, payload: Record<string, unknown>) {
+  const inputs = (payload.inputs ?? {}) as Record<string, unknown>;
+  const refName = ref.replace(/^refs\/(heads|tags)\//, '');
+  return { github: { ref, ref_name: refName, workflow: wf.doc.name ?? wf.path, event_name: ev.name, event: payload, repository: REPO }, inputs };
+}
+
 async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<string, unknown>, environment: string | null, onlyWorkflow?: string) {
   const [wfs, existing] = await Promise.all([workflowsAt(sha), gh.statuses(sha)]);
   const latest = new Map<string, { state: string; created_at: string }>();
   for (const s of existing) if (!latest.has(s.context)) latest.set(s.context, s); // newest first
   for (const wf of wfs) {
     if (onlyWorkflow ? wf.path !== onlyWorkflow && !wf.path.endsWith(`/${onlyWorkflow}`) : !workflowTriggered(wf.doc.on, ev)) continue;
-    for (const p of plan(wf, suffixFor(ev))) {
+    const planned = plan(wf, suffixFor(ev)).filter(p => {
       const key = `${sha}|${wf.path}|${p.unit.job ?? '*'}|${JSON.stringify(p.unit.matrix ?? {})}`;
-      if (inFlight.has(key)) continue;
+      if (inFlight.has(key)) return false;
       const done = p.contexts.every(c => {
         const s = latest.get(c.context);
         return s && !(s.state === 'pending' && Date.now() - Date.parse(s.created_at) > STALE_PENDING_MS);
       });
       // Manual and scheduled runs always run; commit-driven ones run once per commit.
-      if (done && ev.name !== 'workflow_dispatch' && ev.name !== 'schedule') continue;
-      inFlight.add(key);
-      const runId = randomBytes(16).toString('hex');
-      const url = PUBLIC_URL ? `${PUBLIC_URL}/logs/${runId}` : undefined;
-      for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Queued on Platinum', url);
-      log('queued', { sha: sha.slice(0, 8), workflow: wf.path, job: p.unit.job ?? '*', event: ev.name });
-      queue.push(async () => {
-        try {
-          for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Running on Platinum', url);
-          const t0 = Date.now();
-          const { vars, secrets } = configFor(environment);
-          const res = await runUnit(pt, {
-            repo: REPO, sha, ref, event: ev.name, payload, unit: p.unit, cloneToken: CLONE_TOKEN,
-            secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets }, vars, size: SIZE,
-          });
-          const secs = Math.round((Date.now() - t0) / 1000);
-          writeFileSync(join(DATA_DIR, 'logs', `${runId}.txt`), `${wf.path} ${p.unit.job ?? '(all jobs)'} @ ${sha}\n${res.error ?? ''}\n\n${res.log}`);
-          for (const c of p.contexts) {
-            const r = p.unit.job
-              ? res.jobs.find(j => j.job === c.job && Object.entries(c.matrix).every(([k, v]) => String(j.matrix[k]) === String(v)))
-                ?? (Object.keys(c.matrix).length === 0 ? res.jobs.find(j => j.job === c.job) : undefined)
-              : { result: res.ok ? 'success' : 'failure' };
-            const state = r?.result === 'success' || r?.result === 'skipped' ? 'success' : r ? 'failure' : 'error';
-            const desc = state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${r!.result} in ${secs}s on Platinum`;
-            await gh.setStatus(sha, c.context, state, desc, url);
-          }
-          log('finished', { sha: sha.slice(0, 8), workflow: wf.path, job: p.unit.job ?? '*', ok: res.ok, secs, error: res.error });
-        } catch (e) {
-          log('run failed', { sha: sha.slice(0, 8), workflow: wf.path, err: String(e).slice(0, 300) });
-          for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'CI controller error', url).catch(() => {});
-        } finally {
-          inFlight.delete(key);
-        }
-      });
-    }
+      return !done || ev.name === 'workflow_dispatch' || ev.name === 'schedule';
+    });
+    if (!planned.length) continue;
+
+    const runId = randomBytes(16).toString('hex');
+    const url = PUBLIC_URL ? `${PUBLIC_URL}/logs/${runId}` : undefined;
+    const keys = planned.map(p => `${sha}|${wf.path}|${p.unit.job ?? '*'}|${JSON.stringify(p.unit.matrix ?? {})}`);
+    keys.forEach(k => inFlight.add(k));
+    for (const p of planned) for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Queued on Platinum', url);
+
+    const conc = wf.doc.concurrency as string | { group?: string; 'cancel-in-progress'?: unknown } | undefined;
+    const groupSrc = typeof conc === 'string' ? conc : conc?.group;
+    const ctx = exprContext(ev, ref, wf, payload);
+    const cancelSrc = typeof conc === 'object' ? conc['cancel-in-progress'] : false;
+    const run: Run = {
+      group: groupSrc ? `${REPO}|${interpolate(groupSrc, ctx)}` : null,
+      cancelInProgress: typeof cancelSrc === 'string' ? Boolean(evaluate(cancelSrc.replace(/^\$\{\{|\}\}$/g, ''), ctx)) : cancelSrc === true,
+      abort: new AbortController(),
+      start: () => Promise.all(planned.map(p => new Promise<void>(resolve => {
+        queue.push(() => runPlanned(p, run.abort.signal, { ev, sha, ref, payload, environment, wf, runId, url }).finally(resolve));
+        pump();
+      }))).then(() => {}).finally(() => keys.forEach(k => inFlight.delete(k))),
+      supersede: async () => {
+        keys.forEach(k => inFlight.delete(k));
+        for (const p of planned) for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'Cancelled: a newer run replaced it', url).catch(() => {});
+        log('superseded', { sha: sha.slice(0, 8), workflow: wf.path });
+      },
+    };
+    log('queued', { sha: sha.slice(0, 8), workflow: wf.path, units: planned.length, event: ev.name, group: run.group });
+    admit(run);
   }
-  pump();
+}
+
+async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha: string; ref: string; payload: Record<string, unknown>; environment: string | null; wf: Workflow; runId: string; url?: string }) {
+  const { sha, wf, url } = r;
+  const label = { sha: sha.slice(0, 8), workflow: wf.path, job: p.unit.job ?? '*', leg: p.unit.matrix };
+  try {
+    if (signal.aborted) {
+      for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'Cancelled: a newer run replaced it', url);
+      return;
+    }
+    for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Running on Platinum', url);
+    const t0 = Date.now();
+    const { vars, secrets } = configFor(r.environment);
+    const res = await runUnit(pt, {
+      repo: REPO, sha, ref: r.ref, event: r.ev.name, payload: r.payload, unit: p.unit, cloneToken: CLONE_TOKEN,
+      secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets }, vars, size: SIZE, signal,
+    });
+    const secs = Math.round((Date.now() - t0) / 1000);
+    const legName = p.unit.matrix ? ` ${JSON.stringify(p.unit.matrix)}` : '';
+    writeFileSync(join(DATA_DIR, 'logs', `${r.runId}-${p.unit.job ?? 'all'}${p.unit.matrix ? '-' + Object.values(p.unit.matrix).join('-').replace(/[^\w.-]/g, '_') : ''}.txt`),
+      `${wf.path} ${p.unit.job ?? '(all jobs)'}${legName} @ ${sha}\n${res.error ?? ''}\n\n${res.log}`);
+    for (const c of p.contexts) {
+      // A per-job unit is one job (one matrix leg); a coupled unit reports
+      // the workflow as a whole.
+      const mine = p.unit.job ? res.jobs.filter(j => j.job === c.job) : [];
+      const result = !p.unit.job ? (res.ok ? 'success' : 'failure')
+        : mine.some(j => j.result === 'failure') ? 'failure'
+        : mine.some(j => j.result === 'success') ? 'success'
+        : mine.length ? mine[0].result : null;
+      const state = res.cancelled ? 'error' : result === 'success' || result === 'skipped' ? 'success' : result ? 'failure' : 'error';
+      const desc = res.cancelled ? 'Cancelled: a newer run replaced it'
+        : state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${result} in ${secs}s on Platinum`;
+      await gh.setStatus(sha, c.context, state, desc, url);
+    }
+    log('finished', { ...label, ok: res.ok, secs, error: res.error });
+  } catch (e) {
+    log('run failed', { ...label, err: String(e).slice(0, 300) });
+    for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'CI controller error', url).catch(() => {});
+  }
 }
 
 // ─── event sources ─────────────────────────────────────────────────────────
@@ -275,11 +350,15 @@ Bun.serve({
   port: Number(process.env.CI_PORT ?? 8787),
   async fetch(req) {
     const url = new URL(req.url);
+    // A run's link shows every finished job of that run; the unguessable run
+    // id is the only key to it.
     const m = url.pathname.match(/^\/logs\/([0-9a-f]{32})$/);
     if (m) {
-      const p = join(DATA_DIR, 'logs', `${m[1]}.txt`);
-      return existsSync(p) ? new Response(Bun.file(p), { headers: { 'content-type': 'text/plain; charset=utf-8' } })
-        : new Response('Still running, or unknown run. Refresh when the status turns green or red.\n', { status: 404 });
+      const dir = join(DATA_DIR, 'logs');
+      const files = readdirSync(dir).filter(f => f.startsWith(`${m[1]}-`)).sort();
+      if (!files.length) return new Response('No job of this run has finished yet. Refresh when its status turns green or red.\n', { status: 404 });
+      const body = files.map(f => readFileSync(join(dir, f), 'utf8')).join(`\n${'='.repeat(80)}\n\n`);
+      return new Response(body, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
     }
     if (url.pathname === '/dispatch' && req.method === 'POST') {
       const token = process.env.CI_DISPATCH_TOKEN;

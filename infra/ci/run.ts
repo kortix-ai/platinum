@@ -30,11 +30,12 @@ export interface RunInput {
   vars: Record<string, string>;
   size?: { cpu?: number; ramMb?: number; diskGb?: number };
   timeoutMs?: number;
+  signal?: AbortSignal; // cancel: stop the job and delete its sandbox
 }
 
 export interface JobResult { job: string; name: string; matrix: Record<string, unknown>; result: 'success' | 'failure' | 'skipped' | 'cancelled' }
 
-export interface RunOutput { ok: boolean; jobs: JobResult[]; log: string; error?: string }
+export interface RunOutput { ok: boolean; jobs: JobResult[]; log: string; error?: string; cancelled?: boolean }
 
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const dotenv = (m: Record<string, string>) =>
@@ -134,6 +135,7 @@ export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput>
         // Also retried: a dropped connection or a 5xx from a busy control plane.
         if (!/no capacity|connection|socket|ServerError/i.test(String(e)) || Date.now() + wait > deadline) throw e;
         await Bun.sleep(wait);
+        if (input.signal?.aborted) return { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
       }
     }
 
@@ -168,8 +170,9 @@ act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event
   -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
     const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
     let info = await proc.info();
-    while (info.running && Date.now() < deadline) info = await proc.info({ waitMs: 25_000 });
+    while (info.running && Date.now() < deadline && !input.signal?.aborted) info = await proc.info({ waitMs: 10_000 });
     if (info.running) await proc.kill().catch(() => {});
+    if (input.signal?.aborted) return { ok: false, jobs: [], log: '', error: 'cancelled', cancelled: true };
 
     const raw = new TextDecoder().decode(await sbx.files.read('/work/ci/act.log'));
     const jobs = parseResults(raw);
