@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   inspect:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'blacksmith-2vcpu-ubuntu-2404' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:
@@ -190,7 +190,7 @@ jobs:
           done
 
   inspect-control-plane:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'blacksmith-2vcpu-ubuntu-2404' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:

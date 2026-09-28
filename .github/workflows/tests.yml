@@ -44,7 +44,7 @@ concurrency:
 
 jobs:
   test-guards:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -102,7 +102,7 @@ jobs:
   #              or misconfigured DB reds this job there — the harness itself just
   #              warns-and-skips (see src/test/integration.ts).
   api-unit:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -132,7 +132,7 @@ jobs:
           retention-days: 14
 
   api-int:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
       postgres:
@@ -212,7 +212,7 @@ jobs:
           retention-days: 14
 
   edge:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -233,7 +233,7 @@ jobs:
           retention-days: 14
 
   sdk:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -262,7 +262,7 @@ jobs:
           retention-days: 14
 
   mcp:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -288,7 +288,7 @@ jobs:
           retention-days: 14
 
   cli:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -328,7 +328,7 @@ jobs:
   # lint+typecheck step), and two checks with one name is unreadable on the PR:
   # a red quality run and a green test run both appear as "web".
   web-unit:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -359,7 +359,7 @@ jobs:
   # Each suite exits nonzero on a failed claim; the loop reports every file and
   # fails the job if any did, so one red suite cannot hide behind the others.
   infra-sh:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -390,7 +390,7 @@ jobs:
           retention-days: 14
 
   go:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false

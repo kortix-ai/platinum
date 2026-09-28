@@ -42,7 +42,7 @@ on:
 
 jobs:
   smoke:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'blacksmith-2vcpu-ubuntu-2404' }}
     environment: ${{ inputs.environment == 'production' && 'Production' || inputs.environment == 'staging' && 'Staging' || 'Development' }}
     timeout-minutes: 10
     steps:

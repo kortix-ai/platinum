@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   api-typecheck:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -29,7 +29,7 @@ jobs:
         run: bun install && bunx tsc --noEmit
 
   edge-typecheck:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -39,7 +39,7 @@ jobs:
         run: bun install && bunx tsc --noEmit
 
   sdk-py-typecheck:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -57,7 +57,7 @@ jobs:
           python -m mypy platinum/__init__.py platinum/aio.py
 
   web:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -70,7 +70,7 @@ jobs:
           bun run typecheck
 
   api-coverage:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     continue-on-error: true # informational; ratchet via MIN_COVERAGE below
     permissions:
       contents: read
@@ -177,7 +177,7 @@ jobs:
             }
 
   route-coverage:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15
     continue-on-error: true # report-only; ratchet via MIN_ROUTE_COVERAGE below
     services:
@@ -241,7 +241,7 @@ jobs:
           retention-days: 14
 
   go-quality:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     strategy:
       fail-fast: false
       matrix:
@@ -269,7 +269,7 @@ jobs:
   # box. Informational for its first release: promote to blocking (drop
   # continue-on-error) once it has been observed green.
   nft-syntax:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
