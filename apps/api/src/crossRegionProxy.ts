@@ -227,6 +227,9 @@ export async function forwardCreateToRegion(c: Context, origin: string, body: un
   headers.delete('content-length');       // the re-encoded body is a different length
   const upstream = await fetch(`${origin}${url.pathname}${url.search}`, {
     method: 'POST', headers, body: JSON.stringify(body), redirect: 'manual',
+    // Preserve wire bytes with their Content-Encoding. Bun otherwise decodes
+    // the body but retains the header, so the caller tries to decode it twice.
+    decompress: false,
   });
   const out = new Headers();
   upstream.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) out.set(k, v); });
@@ -250,6 +253,7 @@ export async function forwardToRegion(c: Context, origin: string, signal?: Abort
     // GET/HEAD must not carry a body; everything else streams through.
     body: src.method === 'GET' || src.method === 'HEAD' ? undefined : src.body,
     redirect: 'manual',
+    decompress: false,
     // Required to stream a request body rather than buffering it.
     duplex: 'half',
   } as RequestInit & { duplex: 'half' };
