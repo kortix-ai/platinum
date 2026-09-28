@@ -31,7 +31,7 @@ import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
 import { matrixLegs, matchesResult, runUnit, unitsFor, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { RunLedger, dispatchEnvironment, dispatchInputs, type RunReceipt } from './runs.ts';
+import { RunLedger, dispatchEnvironment, dispatchInputs, runSize, type RunReceipt } from './runs.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -311,7 +311,7 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
     const res = await runUnit(pt, {
       repo: REPO, sha, ref: r.ref, event: r.ev.name, payload: r.payload, unit: p.unit, cloneToken: CLONE_TOKEN,
       secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets, ...(r.ev.name !== 'pull_request' && PUBLIC_URL && process.env.CI_DISPATCH_TOKEN ? { PLATINUM_CI_TOKEN: process.env.CI_DISPATCH_TOKEN } : {}) },
-      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}) }, size: SIZE, signal, journal,
+      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}) }, size: runSize(p.unit.workflows, SIZE), signal, journal,
       onProgress: progress => log('progress', { ...label, ...progress }),
     });
     const secs = Math.round((Date.now() - t0) / 1000);

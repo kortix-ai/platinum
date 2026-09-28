@@ -289,7 +289,10 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
     ].join(' ');
     // ACT_HOST_NO_PTY: steps get an empty stdin, as on hosted runners (see
     // template.ts).
+    // The guest exec environment defaults HOME to /. OpenSSH resolves its
+    // config through passwd instead, so tools must agree on the account home.
     const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
+HOME="$(getent passwd "$(id -u)" | cut -d: -f6)" \
 ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(workflowPath)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
   --env PT_BUILD_DOCKER_NETWORK=host \
@@ -318,7 +321,7 @@ ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(workflowPath)} ${jobArg} -
     const ok = info.exit_code === 0 && jobs.length > 0 && jobs.every(j => j.result === 'success' || j.result === 'skipped');
     result = { ok, jobs, log, error: ok ? undefined : `act exited ${info.exit_code}` };
   } catch (e) {
-    result.error = input.signal?.aborted ? 'cancelled' : timeout.signal.aborted ? 'CI deadline exceeded' : `${stage}: ${String(e).slice(0, 1000)}`;
+    result.error = input.signal?.aborted ? 'cancelled' : timeout.signal.aborted || Date.now() >= deadline ? 'CI deadline exceeded' : `${stage}: ${String(e).slice(0, 1000)}`;
     result.cancelled = !!input.signal?.aborted;
     if (sbx && stage === 'checks') {
       try {

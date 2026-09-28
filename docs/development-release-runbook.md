@@ -93,6 +93,28 @@ When an application or deployment change merges, the `main` push starts:
 
 Vercel separately builds the `main` web commit for `dev.platinum.dev`.
 
+### Platinum CI execution
+
+The Platinum controller runs the same workflow YAML in disposable Development
+sandboxes and posts `Platinum / …` commit statuses. Required checks use those
+names without a GitHub Actions integration binding. This execution path is
+independent of GitHub Actions billing. Each PR/commit run shares one guest;
+jobs and matrix legs run sequentially with fresh per-job service containers.
+
+Use the repository's `PLATINUM_CI_URL` and provide `PLATINUM_CI_TOKEN` through
+the process environment. Never place the token in a command argument. Dispatch
+and wait for an exact deployment with:
+
+```bash
+node infra/ci/dispatch.mjs --workflow deploy-cp.yml --ref main --sha <full-sha> --wait
+```
+
+The returned `/runs/<id>` receipt binds the workflow, branch and SHA to its
+conclusion; `/logs/<id>` holds the execution log. A branch update or an accepted
+dispatch is not deployment proof. Controller setup, lane credential mirroring,
+backup opt-out bootstrap order and independent physical cleanup verification
+are documented in [`infra/ci/README.md`](../infra/ci/README.md).
+
 ## Promote Development to Staging
 
 Promote a known `main` SHA. Blank `sha` means the current `main` head.
@@ -100,8 +122,7 @@ Promote a known `main` SHA. Blank `sha` means the current `main` head.
 ```bash
 git fetch origin
 target="$(git rev-parse origin/main)"
-gh workflow run promote-staging.yml --ref main -f sha="$target"
-gh run list --workflow promote-staging.yml --limit 5
+node infra/ci/dispatch.mjs --workflow promote-staging.yml --ref main --input "sha=$target" --wait
 ```
 
 The workflow checks that the target belongs to `main`, fast-forwards `staging`,
@@ -119,13 +140,12 @@ Do not continue to Production until:
 ## Promote Staging to Production
 
 Production can only receive a commit already on `staging`. Dispatch this
-workflow from the `prod` ref so GitHub applies the Production environment gate.
+workflow from the `prod` ref so it selects the Production lane and credentials.
 
 ```bash
 git fetch origin
 target="$(git rev-parse origin/staging)"
-gh workflow run promote-prod.yml --ref prod -f sha="$target"
-gh run list --workflow promote-prod.yml --limit 5
+node infra/ci/dispatch.mjs --workflow promote-prod.yml --ref prod --input "sha=$target" --wait
 ```
 
 The workflow fast-forwards `prod`, dispatches `deploy-cp.yml` on `prod`, binds
@@ -211,7 +231,8 @@ git rev-list --left-right --count origin/staging...origin/main
 git rev-list --left-right --count origin/prod...origin/staging
 ```
 
-Confirm recent promotions and deployments:
+Confirm each Platinum promotion and deployment from its returned run receipt.
+When using the GitHub Actions fallback, inspect its workflow runs instead:
 
 ```bash
 gh run list --workflow promote-staging.yml --limit 5
