@@ -251,7 +251,7 @@ const flows: Flow[] = [
     id: "billing",
     journey: "Inspect usage and credits, set spend limits, pay, refund, and auto-top-up",
     surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "cli"],
-    edgeCases: ["zero limit", "concurrent top-up", "duplicate webhook", "negative credits", "refund and dispute", "probation", "hard-limit race"],
+    edgeCases: ["zero limit", "concurrent top-up", "duplicate webhook", "negative credits", "refund and dispute", "probation", "hard-limit race", "scoped settlement ignores and preserves fleet rotation cursor"],
     recorder: dashboard("Billing"), gap: "Recorder is read-only; payment provider mutation needs fixtures.",
   },
   {
