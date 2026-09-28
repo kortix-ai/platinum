@@ -22,6 +22,11 @@ release lanes. Set `MAX_CONCURRENT` to at least 2 for promotions: one run waits
 while its exact downstream deployment executes. A shared 8-GiB guest accommodates
 the Go race suite; the reusable template's floor is 4 GiB.
 
+For a migration, record the existing PR heads in `CI_DATA_DIR/state.json`
+(`pulls` maps PR numbers to SHAs) before first admission. Those historical heads
+wait for a new push; interrupted runs recorded in the ledger still recover on
+restart. Edit this baseline only while the controller is stopped.
+
 Put an HTTPS reverse proxy in front of the loopback listener. Set repository
 variable `PLATINUM_CI_URL` and secret `PLATINUM_CI_TOKEN` to that endpoint and the
 controller's dispatch credential. The controller also injects them into trusted
@@ -48,6 +53,11 @@ then directly deletes the sandbox. It does not stop, archive, or
 snapshot it first. Docker containers, tool downloads, the checkout and scratch
 artifacts live on that disposable guest disk. The controller keeps job logs and
 GitHub keeps statuses; platform audit/billing tombstones remain.
+
+Each job gets fresh service containers inside that same guest. Execution copies
+of workflow YAML live outside the checkout, preserving clean SHA build stamps.
+`PT_BUILD_DOCKER_NETWORK=host` gives the deployment builder network access in the
+guest without changing the default network on other build machines.
 
 ## Recovery
 

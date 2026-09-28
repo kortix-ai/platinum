@@ -140,6 +140,12 @@ export function parseResults(log: string): JobResult[] {
 
 export function serialWorkflow(doc: any): string {
   for (const job of Object.values(doc.jobs ?? {}) as any[]) {
+    if (typeof job.uses === 'string' && job.uses.startsWith('./')) {
+      if (!/^\.\/\.github\/workflows\/[\w.-]+\.ya?ml$/.test(job.uses)) throw new Error('Invalid reusable workflow path');
+      // act resolves local calls relative to Config.Workdir. Keep execution
+      // copies outside the checkout so build-version stamps remain clean.
+      job.uses = `./../ci/calls/${job.uses.split('/').at(-1)}`;
+    }
     // --concurrent-jobs only limits independent jobs, NOT a job's matrix.
     if (job.strategy?.matrix) job.strategy['max-parallel'] = 1;
     if (Array.isArray(job.steps)) {
@@ -257,12 +263,15 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
           return;
         }
         const doc = Bun.YAML.parse(new TextDecoder().decode(await guest.files.read(`/work/repo/${path}`, { signal }))) as any;
+        const dependencies = Object.values(doc.jobs ?? {}).flatMap(raw => {
+          const job = raw as { uses?: string };
+          return job.uses?.startsWith('./') ? [job.uses.slice(2)] : [];
+        });
         const serialized = serialWorkflow(doc);
         prepared.set(path, serialized);
         if (selected) await guest.files.write(`/work/ci/workflows/${path.split('/').at(-1)}`, serialized, { signal });
-        // Reusable workflow paths resolve from the checkout, rather than -W.
-        await guest.files.write(`/work/repo/${path}`, serialized, { signal });
-        for (const job of Object.values(doc.jobs ?? {}) as any[]) if (typeof job.uses === 'string' && job.uses.startsWith('./')) await prepare(job.uses.slice(2), false);
+        await guest.files.write(`/work/ci/calls/${path.split('/').at(-1)}`, serialized, { signal });
+        for (const dependency of dependencies) await prepare(dependency, false);
       };
       for (const path of input.unit.workflows) await prepare(path, true);
       workflowPath = '/work/ci/workflows';
@@ -283,6 +292,7 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
     const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
 ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(workflowPath)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
+  --env PT_BUILD_DOCKER_NETWORK=host \
   -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
     signal.throwIfAborted();
     const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
