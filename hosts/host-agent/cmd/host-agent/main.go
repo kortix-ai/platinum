@@ -1644,7 +1644,7 @@ func heartbeatLoop(ctx context.Context) {
 			// The commands this process holds: one the control plane still
 			// has in progress here and this list lacks died with an earlier
 			// process (failCommandsOfDeadAgent in api/hosts.ts).
-			var held []string
+			held := []string{} // never null: an older control plane refuses a null list
 			inflightCmds.Range(func(k, _ any) bool {
 				if id, ok := k.(string); ok && len(held) < 2000 {
 					held = append(held, id)

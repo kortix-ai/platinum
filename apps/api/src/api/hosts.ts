@@ -524,7 +524,7 @@ const HeartbeatBody = z.object({
   // The command ids the agent process holds: an in-process command this host
   // still has in progress and the list lacks died with an earlier process
   // (failCommandsOfDeadAgent).
-  heldCommands: z.array(z.string().max(64)).max(2000).optional(),
+  heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
   // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
   // hostRunnerKindGate in the scheduler.
   //
