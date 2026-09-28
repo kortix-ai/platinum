@@ -55,7 +55,7 @@ git -c http.extraHeader='Authorization: Basic ${auth}' fetch -q --depth 1 origin
 git checkout -q --force FETCH_HEAD && git log -1 --format='%h %s'`));
 
 const env: Record<string, string> = { GH_REPO: repo, PT_API_URL: pt.apiUrl, PT_TOKEN: need('PT_TOKEN') };
-for (const k of ['GH_ORG', 'MAX_RUNNERS', 'MIN_IDLE', 'IDLE_TTL_MINUTES', 'POLL_MS', 'MAX_JOB_MINUTES']) {
+for (const k of ['GH_ORG', 'MAX_RUNNERS', 'MAX_SPAWNING', 'MIN_IDLE', 'IDLE_TTL_MINUTES', 'POLL_MS', 'MAX_JOB_MINUTES']) {
   if (process.env[k]) env[k] = process.env[k]!;
 }
 await run('mkdir -p /etc/platinum /var/log/platinum-ci && chmod 0700 /etc/platinum');

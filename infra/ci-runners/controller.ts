@@ -32,6 +32,7 @@
 //                          needs only the runners permission)
 // Optional env:
 //   RUNNER_TEMPLATE (template.ts), MIN_IDLE (0 per label), MAX_RUNNERS (20),
+//   MAX_SPAWNING (6),
 //   IDLE_TTL_MINUTES (10), POLL_MS (10000), MAX_JOB_MINUTES (360),
 //   ONCE=1 (single tick, for testing)
 import { createSign } from 'node:crypto';
@@ -56,6 +57,10 @@ const GH_TOKEN = GH_APP_ID ? undefined : env('GH_TOKEN');
 const TEMPLATE = env('RUNNER_TEMPLATE', TEMPLATE_NAME);
 const MIN_IDLE = Number(env('MIN_IDLE', '0'));
 const MAX_RUNNERS = Number(env('MAX_RUNNERS', '20'));
+// Sandbox creations in flight at once. A push queues every job together, and
+// creating them all at once runs into the control plane's own limit on
+// concurrent creations, which other tenants share.
+const MAX_SPAWNING = Number(env('MAX_SPAWNING', '6'));
 // The labels a workflow can put in runs-on, and the sandbox each one gets.
 // 2 vCPU / 8 GB / 14 GB is GitHub's standard Linux runner.
 const SIZES: Record<string, { cpu: number; ramMb: number; diskGb: number }> = {
@@ -274,7 +279,7 @@ async function tick(): Promise<void> {
   const liveNames = new Set(live.map(b => runnerName(b.id)));
   await Promise.all(runners.filter(r => !liveNames.has(r.name) && r.status === 'offline').map(deleteRunner));
 
-  let room = MAX_RUNNERS - live.length - spawningTotal();
+  let room = Math.min(MAX_RUNNERS - live.length, MAX_SPAWNING) - spawningTotal();
   for (const label of LABELS) {
     const mine = live.filter(b => b.metadata?.ci_label === label);
     const busy = mine.filter(b => byName.get(runnerName(b.id))?.busy).length;
