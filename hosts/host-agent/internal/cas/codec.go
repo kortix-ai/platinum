@@ -176,7 +176,7 @@ func encodeChunk(raw []byte) []byte {
 // what proves the upload-side and download-side agree on what this
 // chunk's content actually is.
 func decodeChunk(blob []byte) ([]byte, error) {
-	if len(blob) >= len(compressMagic) && bytes.Equal(blob[:len(compressMagic)], compressMagic[:]) {
+	if hasCompressMagic(blob) {
 		raw, err := getZstdDec().DecodeAll(blob[len(compressMagic):], nil)
 		if err != nil {
 			return nil, fmt.Errorf("cas decode v2 zstd: %w", err)
@@ -184,6 +184,10 @@ func decodeChunk(blob []byte) ([]byte, error) {
 		return raw, nil
 	}
 	return blob, nil
+}
+
+func hasCompressMagic(b []byte) bool {
+	return len(b) >= len(compressMagic) && bytes.Equal(b[:len(compressMagic)], compressMagic[:])
 }
 
 // CompressEnabled reports the env-driven flag for tests + the start-up

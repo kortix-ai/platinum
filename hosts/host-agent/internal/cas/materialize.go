@@ -1533,6 +1533,11 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 	// is unchanged across codec versions — the SHA is what binds the
 	// chunk identity, not its on-disk envelope.
 	data, derr := decodeChunk(blob)
+	if (derr != nil || len(data) != expectedLen || hexSHA(data) != sha) && len(blob) == expectedLen && hexSHA(blob) == sha {
+		// A raw chunk that starts with the v2 magic, stored bare before
+		// producers wrapped such chunks, is still those bytes.
+		data, derr = blob, nil
+	}
 	if derr != nil {
 		return nil, derr
 	}
