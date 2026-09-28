@@ -437,21 +437,26 @@ jobs:
           set -eo pipefail
           sudo apt-get install -y -qq xfsprogs \
             || { sudo apt-get update -qq && sudo apt-get install -y -qq xfsprogs; }
-          sudo modprobe -a loop xfs 2>/dev/null || true
-          truncate -s 2G "$RUNNER_TEMP/reflink.img"
-          mkfs.xfs -q -m reflink=1 "$RUNNER_TEMP/reflink.img"
+          sudo modprobe -a loop xfs btrfs 2>/dev/null || true
+          echo "kernel filesystems: $(awk '{print $NF}' /proc/filesystems | tr '\n' ' ')"
           sudo mkdir -p /mnt/reflink
-          if sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink; then
-            sudo chown "$(id -u):$(id -g)" /mnt/reflink
-            dir=/mnt/reflink
+          truncate -s 2G "$RUNNER_TEMP/reflink.img"
+          # XFS is what the hosts run; btrfs clones through the same ioctl and
+          # stands in on runner kernels built without XFS.
+          if grep -qw xfs /proc/filesystems && mkfs.xfs -q -m reflink=1 "$RUNNER_TEMP/reflink.img" \
+             && sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink; then
+            echo "reflink filesystem: xfs"
+          elif grep -qw btrfs /proc/filesystems \
+             && { command -v mkfs.btrfs >/dev/null || sudo apt-get install -y -qq btrfs-progs; } \
+             && mkfs.btrfs -q -f "$RUNNER_TEMP/reflink.img" \
+             && sudo mount -o loop "$RUNNER_TEMP/reflink.img" /mnt/reflink; then
+            echo "reflink filesystem: btrfs"
           else
-            # Some runner VMs have no loop devices. Their own disk may already
-            # clone; if not, fail here rather than let the tests skip.
-            echo probe > "$RUNNER_TEMP/reflink-probe"
-            cp --reflink=always "$RUNNER_TEMP/reflink-probe" "$RUNNER_TEMP/reflink-probe.clone" \
-              || { echo "::error::no loop devices and no reflink on $(stat -f -c %T "$RUNNER_TEMP"): cannot run the CAS clone tests"; exit 1; }
-            dir="$RUNNER_TEMP"
+            echo "::error::no reflink filesystem on this runner (no xfs or btrfs loop mount): cannot run the CAS clone tests"
+            exit 1
           fi
+          sudo chown "$(id -u):$(id -g)" /mnt/reflink
+          dir=/mnt/reflink
           TMPDIR="$dir" go test -race -v ./internal/cas/ 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
