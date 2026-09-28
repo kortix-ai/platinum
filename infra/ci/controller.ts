@@ -117,7 +117,19 @@ function contextsFor(jobId: string, job: Record<string, unknown>, only?: Record<
 
 type Planned = { unit: Unit; workflow: Workflow; contexts: Array<{ context: string; job: string; matrix: Record<string, unknown> }> };
 
-function plan(wf: Workflow): Planned[] {
+// Pull request checks keep GitHub's bare job names, which the branch rules
+// require. Everything else is tagged with where it ran: the same commit is
+// deployed once per branch it is promoted to, and a manual or scheduled run
+// must not overwrite a PR check on the same commit.
+function suffixFor(ev: CiEvent): string {
+  switch (ev.name) {
+    case 'pull_request': return '';
+    case 'push': return ` @ ${ev.branch}`;
+    default: return ` (${ev.name})`;
+  }
+}
+
+function plan(wf: Workflow, suffix: string): Planned[] {
   return unitsFor(wf.path, wf.doc).map(unit => {
     const jobs = unit.job ? [[unit.job, wf.doc.jobs![unit.job]] as const] : Object.entries(wf.doc.jobs ?? {});
     const contexts = unit.job
@@ -125,7 +137,7 @@ function plan(wf: Workflow): Planned[] {
       // Coupled workflows report as one check: their inner jobs (reusable
       // calls included) have no stable per-job name to require.
       : [{ context: wf.doc.name ?? wf.path, job: '*', matrix: {} }];
-    return { unit, workflow: wf, contexts };
+    return { unit, workflow: wf, contexts: contexts.map(c => ({ ...c, context: c.context + suffix })) };
   });
 }
 
@@ -146,7 +158,7 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
   for (const s of existing) if (!latest.has(s.context)) latest.set(s.context, s); // newest first
   for (const wf of wfs) {
     if (onlyWorkflow ? wf.path !== onlyWorkflow && !wf.path.endsWith(`/${onlyWorkflow}`) : !workflowTriggered(wf.doc.on, ev)) continue;
-    for (const p of plan(wf)) {
+    for (const p of plan(wf, suffixFor(ev))) {
       const key = `${sha}|${wf.path}|${p.unit.job ?? '*'}|${JSON.stringify(p.unit.matrix ?? {})}`;
       if (inFlight.has(key)) continue;
       const done = p.contexts.every(c => {
