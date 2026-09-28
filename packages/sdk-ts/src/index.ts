@@ -1452,6 +1452,22 @@ export class Sandbox {
     this.name = s.name ?? null;
     return s;
   }
+  /** Merge environment variables into this sandbox. A null value REMOVES that
+   *  key; keys you do not mention are left untouched.
+   *
+   *  APPLIES ON THE NEXT COLD BOOT, not immediately: a running guest keeps the
+   *  environment it was exec'd with, exactly like `docker run -e`. Call this,
+   *  then stop and start the sandbox, for the new value to take effect.
+   *
+   *  Use it to rotate a credential the sandbox holds. Without it a sandbox's
+   *  environment was fixed at create for its whole life, so a rotated token
+   *  could never reach the guest: every cold boot re-seeded /etc/pt-env from
+   *  the create-time values and the guest came back on the old secret.
+   *
+   *  Values are never echoed back — the response carries key names only. */
+  async setEnv(env: Record<string, string | null>): Promise<{ id: string; env_var_keys: string[]; applies: string; detail: string }> {
+    return this.client.request('PATCH', `/v1/sandboxes/${this.id}/env`, { env });
+  }
   async backup():   Promise<{ id: string; backup_state: string }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/backup`, {});
   }

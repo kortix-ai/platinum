@@ -706,6 +706,18 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     properties: { name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' } },
   },
+  'PATCH /v1/sandboxes/{id}/env': {
+    type: 'object',
+    required: ['env'],
+    properties: {
+      env: {
+        type: 'object',
+        additionalProperties: { type: ['string', 'null'] },
+        description:
+          "Environment variables to MERGE into the sandbox. A null value removes that key; keys not mentioned are left untouched. Applies on the sandbox's next COLD BOOT — a running guest keeps the environment it was exec'd with. Values are never echoed back; the response returns key names only.",
+      },
+    },
+  },
   'POST /v1/sandboxes/{id}/run-code': {
     type: 'object',
     properties: {

@@ -46,7 +46,7 @@ Common create fields:
 | `template` | `pt-base` | Template to boot from. Or pass `image` for an inline [build](declarative-builder.md). Set one, not both. |
 | `type` | `persistent` | `persistent` never auto-stops. `ephemeral` applies the auto-lifecycle defaults. See [Retention](#retention). |
 | `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
-| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. |
+| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. Changeable later with [`setEnv`](#update-environment-variables), which applies on the next cold boot. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
 | `volumes` | — | Persistent volumes to mount, keyed by guest path. See [Volumes](volumes.md). |
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
@@ -216,6 +216,37 @@ pt sandbox rename $SBX --clear
 curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name":"ci-runner-2"}'
 ```
+
+## Update environment variables
+
+Merge variables into a sandbox after it was created. A `null` value removes that
+key; keys you do not mention are left untouched.
+
+**This applies on the sandbox's next cold boot, not immediately.** A running
+guest keeps the environment it was started with, exactly like `docker run -e`.
+Stop and start the sandbox for the new value to take effect.
+
+Use this to rotate a credential the sandbox holds. Before it existed, `env` was
+fixed at create for the sandbox's whole life: every cold boot re-seeded
+`/etc/pt-env` from the create-time values, so a rotated token written into a
+running guest was silently replaced by the original on the next boot, and the
+sandbox could never authenticate again.
+
+Values are never echoed back — the response carries key names only.
+
+```ts
+await sbx.setEnv({ API_TOKEN: "new-value", OLD_UNUSED: null });
+await sbx.stop();
+await sbx.start();   // the guest now sees API_TOKEN=new-value
+```
+
+```curl
+curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX/env" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"env":{"API_TOKEN":"new-value","OLD_UNUSED":null}}'
+```
+
+For a value the sandbox should never be able to read, use a
+[secret](secrets.md) instead — the same guidance as `env` at create.
 
 ## Stop and start
 

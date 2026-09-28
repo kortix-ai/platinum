@@ -323,6 +323,47 @@ const SBX_NAME_MSG = 'name may contain letters, numbers, spaces, dots, underscor
 // callers (and the dashboard, which always sends the field) don't 400 on "".
 const sbxNameSchema = z.string().trim().min(1).max(SBX_NAME_MAX).regex(SBX_NAME_RE, SBX_NAME_MSG);
 
+/**
+ * PATCH /v1/sandboxes/:id/env body.
+ *
+ * A null value REMOVES that key; an absent key is left untouched. Merge rather
+ * than replace, so a caller that knows about one variable cannot silently drop
+ * every other variable the sandbox was created with.
+ */
+const SandboxEnvPatchBody = z.object({
+  env: z.record(z.string().nullable()),
+});
+
+/**
+ * Ceiling on the RESULT of a patch, not on the patch itself — otherwise a
+ * sequence of small patches walks past anything a single create could set.
+ * Matches the practical bound create is held to by SPAWN_BODY_MAX.
+ */
+const SANDBOX_ENV_MAX_BYTES = 256 * 1024;
+
+/**
+ * Apply an env patch to a sandbox's current envVars.
+ *
+ * MERGE, not replace: a null value removes that key, an absent key is left
+ * untouched. Replacing wholesale would mean a caller that knows about one
+ * variable silently drops every other variable the sandbox was created with —
+ * and for a sandbox whose env holds credentials, that is a box that can never
+ * authenticate again.
+ *
+ * Exported so the rule is tested directly rather than through a copy of it.
+ */
+export function mergeSandboxEnv(
+  current: Record<string, string>,
+  patch: Record<string, string | null>,
+): Record<string, string> {
+  const next: Record<string, string> = { ...current };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete next[k];
+    else next[k] = v;
+  }
+  return next;
+}
+
 // PATCH /v1/sandboxes/:id body. name is nullable: a blank/whitespace string or
 // explicit null clears the label (the id is displayed again).
 const RenameBody = z.object({
@@ -3667,6 +3708,96 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // PATCH /v1/sandboxes/:id — update mutable sandbox fields. Today only `name`
   // (the display label). Pass name:null or "" to clear it (the id is shown
   // again). 409 if the name is already used by another active sandbox in the org.
+  /**
+   * PATCH /v1/sandboxes/:id/env — change a sandbox's envVars after create.
+   *
+   * WHY THIS EXISTS. `envVars` was settable only at create, and nothing could
+   * change it afterwards: `/start` and `/resume` take an empty body and
+   * `PATCH /:id` takes only `name`. That made a sandbox's environment immutable
+   * for its entire life, which is fine until one of those values is a
+   * CREDENTIAL that has to be rotated.
+   *
+   * Reported by Kortix, 2026-09-28, with a measured failure. Their control
+   * plane rotates a sandbox's API token, writes the new value into the guest at
+   * runtime, and records it. The guest accepts it while it is running. Then the
+   * sandbox cold-boots, host-agent rewrites /etc/pt-env from THIS column (see
+   * the cold-boot envVars comment in the spawn path), pt-init seeds
+   * /etc/environment from that file, and the guest comes back holding the
+   * ORIGINAL create-time token. Their control plane is now signing with a token
+   * the guest will never accept, and no retry can fix it: every boot re-asserts
+   * the old value. Healthy sandboxes, permanently unreachable.
+   *
+   * WHAT THIS DOES NOT DO. It does not touch a RUNNING guest: a process reads
+   * its environment once, at exec. The new value lands in /etc/pt-env on the
+   * next cold boot, exactly like a create-time value, and the response says so
+   * rather than implying the change is live.
+   *
+   * MERGE, not replace. A key set to null is removed; keys not mentioned are
+   * left alone. Replacing wholesale would make a partial caller silently drop
+   * every value it did not happen to know about.
+   */
+  .patch('/:id/env', async (c) => {
+    const { sbx, auth, id } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+
+    let body: { env: Record<string, string | null> };
+    try {
+      body = SandboxEnvPatchBody.parse(await c.req.json());
+    } catch (e: any) {
+      return c.json(
+        { error: 'invalid body', code: 'invalid_env', detail: e?.errors?.[0]?.message ?? 'env must be an object of string or null values' },
+        400,
+      );
+    }
+
+    const next = mergeSandboxEnv((sbx.envVars ?? {}) as Record<string, string>, body.env);
+
+    // The SAME gates create applies. A value that could not be set at create
+    // must not become settable by patching it in afterwards.
+    const trustEnvConflicts = secretTrustEnvConflicts(next);
+    if (trustEnvConflicts.length) {
+      return c.json({
+        error: 'a sandbox with org secrets cannot override the host-managed TLS trust environment',
+        code: 'secret_tls_env_conflict',
+        conflicts: trustEnvConflicts,
+      }, 409);
+    }
+    const rejectedEnv = rejectedCellEnvKeys(sbx.runtime ?? DEFAULT_RUNTIME, next);
+    if (rejectedEnv.length) {
+      return c.json({
+        error: `runtime '${sbx.runtime ?? DEFAULT_RUNTIME}' manages its own object storage; these envVars are not accepted: ${rejectedEnv.join(', ')}`,
+        code: 'runtime_manages_storage',
+        keys: rejectedEnv,
+      }, 409);
+    }
+    // Same ceiling the create body is held to, applied to the RESULT so a
+    // sequence of small patches cannot walk past what one create could set.
+    const nextBytes = Buffer.byteLength(JSON.stringify(next), 'utf8');
+    if (nextBytes > SANDBOX_ENV_MAX_BYTES) {
+      return c.json({
+        error: `envVars would be ${nextBytes} bytes, over the ${SANDBOX_ENV_MAX_BYTES} byte limit`,
+        code: 'env_too_large',
+        bytes: nextBytes,
+        limit: SANDBOX_ENV_MAX_BYTES,
+      }, 413);
+    }
+
+    await db.update(sandboxes).set({ envVars: next }).where(eq(sandboxes.id, id));
+    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
+
+    // Never echo values back — this column holds credentials. Keys only, the
+    // same shape `withPublicRegion` already exposes as `env_var_keys`.
+    return c.json({
+      id,
+      env_var_keys: Object.keys(next).sort(),
+      applies: sbx.state === 'running' || sbx.state === 'starting' ? 'next_cold_boot' : 'next_start',
+      detail:
+        sbx.state === 'running' || sbx.state === 'starting'
+          ? 'the running guest keeps the environment it was exec\'d with; this lands on its next cold boot'
+          : 'this lands when the sandbox next starts',
+    });
+  })
+
   .patch('/:id', async (c) => {
     const { sbx, auth, id } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
