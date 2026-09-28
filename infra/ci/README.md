@@ -80,9 +80,14 @@ request spec and eventual sandbox ID; credentials are not written to it.
   API-key scoped). Drain the journal before rotating that key or moving lanes.
 
 The idle-stop fallback is 15 minutes. Automatic archive/delete timers are off:
-those timers are not crash cleanup. If the entire controller disk is lost,
-an operator must reclaim the org's `metadata.ci=platinum-ci` resources. An idle
-stop alone leaves storage and may save stop-state. Keep the journal durable.
+those timers are not crash cleanup. Install `platinum-ci-expire.service` and
+`.timer` on the Development control plane, independently of the controller.
+The timer runs `infra/ci/expire.py` every minute and directly deletes CI guests
+older than six hours, including running or stopped guests, without archiving.
+Its root-only `/etc/platinum/ci-expire.env` supplies `PT_API_URL`, `PT_TOKEN`,
+`CI_QA_ORG`, and `GH_REPO`. The script verifies Development, the QA identity,
+repository tag, and CI-generated name before deleting. Ordinary runs still
+delete immediately on completion; the six-hour cap is a controller-loss fallback.
 
 ## Low-overhead backups and rollout order
 
