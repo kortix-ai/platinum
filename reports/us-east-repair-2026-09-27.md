@@ -7,9 +7,9 @@ as `0baaf93f0bf870e197c92cbce47b6f3d4ded2a0b`.
 Routing fix: [#1306](https://github.com/kortix-ai/platinum/pull/1306), merged
 as `9cfbd04f9db00e624461b52f050fb1c195f4a729`.
 
-**Current checkpoint, September 28 at 01:15 UTC:** `7d182692` passed canonical promotion and both Production CP verifications.
-The isolated US canary exposed a compressed-response proxy defect; #1317 fixes it.
-US returned to quarantine with independent cleanup verified.
+**Final checkpoint, September 28 at 01:56 UTC:** both Production CPs serve `ce9991b48857f0293e79d0a29f40055354fb1c81`.
+The final Development regression, canonical promotions, EU continuity proof, and all 19 US access checks passed.
+US is ready for authorized organizations; independent cleanup passed and existing grants survived.
 The agreed topology uses one blue-green control-plane machine per region.
 Multi-host US failover remains unproved.
 
@@ -619,3 +619,114 @@ Independent verification at **01:15:33 UTC** found no live QA sandbox, volume, c
 The template deletion audit survived catalogue garbage collection.
 No rollback timer or script remained; both pre-existing US grants survived unchanged.
 Final activation still requires #1317's full CI, exact-SHA Development regression, canonical release, and repeated canary.
+
+### Compression fix and repeated Development gate (01:35 UTC)
+
+#1317 merged as `ce9991b48857f0293e79d0a29f40055354fb1c81` after all code and test checks passed.
+Its PR Vercel preview failed; build logs required unavailable credentials.
+The exact merged-SHA Development Vercel build **CJeTfxuevbx13pDygVEcL7FEACCW** subsequently passed.
+Development control-plane deployment **36365724496** also passed.
+
+Live admin proof `qa-admin-region-1790558988654` passed all seven assertions.
+Broad run `qa-broad-1790558990611` repeated the complete regression on `git:ce9991b48857`.
+Reliability passed **13/13**, archive generations **6/6**, and client surfaces **26/26**.
+Independent cleanup completed at **01:35:58 UTC**.
+The cumulative census found 44 deleted QA sandboxes, 19 deprecated templates, and 22 revoked run keys.
+Both hosts had zero matching guest residue; original flags and grants were restored.
+No active rollback timer or script remained.
+
+The new log SHA-256 values are:
+
+- Reliability: `ddcb28f4e4105bb59e0582f8bdc8edb57a1c8850a091cf4c58b9c1a274978418`.
+- Archive: `01fb2e21e1117d68c33802170c2827671112be02d32cc5e952ada5a2bfb9381a`.
+- Clients: `6e4b7ddcac406bd5de94b9a3a7406a9f0d849dc07a8e4979724eaa534353a9f0`.
+
+Canonical promotion now targets this new exact SHA.
+The repeated US canary additionally covers Python sync/async, CLI, and MCP through the EU entry point.
+
+### Final application release and repeated EU proof (01:52 UTC)
+
+`ce9991b48857f0293e79d0a29f40055354fb1c81` passed both downstream lanes.
+
+| Lane | Promotion | Exact-SHA deployment | Result |
+| --- | --- | --- | --- |
+| Development | Merged #1317 | 36365724496 | Passed |
+| Staging | 36366625823 | 36366639495 | Passed |
+| Production | 36367093197 | 36367109838 | Passed |
+
+Vercel's Production build **7QDiCWgDwFug6CcmHfS9PvtH2KVw** passed for that exact SHA.
+Both Production control planes independently reported `git:ce9991b48857`.
+Public health, exact manifest, auth-gate, authenticated-list, and TLS checks passed.
+US replication reported 96,472 bytes of lag, known progress, active worker/slot, and zero unready tables.
+Historical error counters stayed unchanged at **62,282 / 398**.
+
+The repeated EU comparison spans **01:23:59–01:52:58 UTC**.
+All five hosts retained their boot IDs and agent binaries.
+Of 78 baseline guest processes, 51 retained their process IDs and start times.
+The other 27 transitions matched recorded lifecycle actions; none remained unexplained.
+Authenticated-list round trips measured 213, 159, and 164 milliseconds.
+
+Canary `qa-us-access-1790560381383` confirmed the compression repair with real clients.
+TypeScript, Python sync/async, CLI, MCP, combined listing, and the regional terminal all passed.
+The run then stopped at the HTTP fixture precheck: the minimal Alpine image lacked the required HTTP-server applet.
+Independent cleanup passed at **01:54:53 UTC**, including restored US quarantine and both original grants.
+The repeated fixture uses `python:3.13-alpine` and Python's HTTP server, preserving the preview assertions.
+
+### Selected US access activated; independent cleanup passed (01:56 UTC)
+
+Run **`qa-us-access-1790560520340`** passed all **19** assertions on `git:ce9991b48857`.
+It created an isolated ordinary organization with a temporary 30-minute API key.
+Its tenant-owned Python template built in US through the EU API entry point.
+The same endpoint created the US sandbox in **506 ms** and executed its command in **269 ms**.
+These are individual canary timings, not latency percentiles.
+
+The run proved:
+
+- Admin inventory shows all six hosts and forwards US host actions correctly.
+- An ordinary tenant cannot read another organization's EU sandbox through either API.
+- Tenants cannot grant themselves US access; ready capacity alone grants nothing.
+- A scoped US grant preserves implicit EU access on both regional endpoints.
+- Default listing discovers US workloads and preserves global offsets and exact counts.
+- TypeScript and Python sync/async handles route automatically to the owning API.
+- CLI and MCP operations reach US through the existing EU entry point.
+- The terminal reaches the published regional origin and returns real guest output.
+- Managed HTTP processes and signed previews pass guest-body, DNS, TLS, and unsigned-denial checks.
+- EU-apex template deletion respects active US sandbox pins.
+- Revocation denies explicit and inherited US placement through both endpoints.
+- Revocation preserves existing workload discovery and operation, and keeps EU available.
+
+The canary finished at **01:56:45 UTC**, leaving US ready.
+Independent verification finished at **01:56:59 UTC**:
+
+| Check | Result |
+| --- | --- |
+| US host | Ready, private proxy reachable, heartbeat age one second |
+| Admin inventory | Six hosts, no unavailable region |
+| Live QA sandboxes and volumes | Zero |
+| Template | Deleted through the API; deletion audit verified |
+| Pending/running QA commands | Zero |
+| Guest/template directories and processes | Zero residue |
+| Temporary API key | Revoked |
+| QA region grant | Removed |
+| Rollback timer and script | Removed |
+| Existing US grants | Both preserved unchanged |
+
+US access remains limited to the existing operator and admin organizations.
+No broad customer grant was added.
+The isolated QA organization remains as an audit identity without a live key or placement grant.
+
+The final API readback at **01:56:52 UTC** passed both Production CPs again.
+Both public origins and active processes reported `git:ce9991b48857`.
+US replication lag measured 53,664 bytes with healthy known progress and zero unready tables.
+Historical apply/sync counters remained **62,282 / 398**.
+The Production landing page and dashboard returned HTTP 200 through their canonical web redirects.
+
+## Remaining evidence limits
+
+- Browser click-through remains unverified because the desktop browser and `flowcheck` are unavailable.
+- Development's disabled E2B/Daytona compatibility routes lack live coverage.
+- US has one sandbox host; multi-host regional failover remains unproved.
+- Provider apply-error history, the earlier CP OOM allocation, and the original inode-corruption cause remain unresolved.
+- The four historical dormant failed-start sandboxes remain outside this repair's scoped workload changes.
+
+These limits do not change the measured exact-SHA release, selected-access checks, or cleanup results above.

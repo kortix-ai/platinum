@@ -5,6 +5,11 @@ The 21-PR integration plan below is historical; that code is already on the
 Production line. Use the canonical release flow and scoped regional deployment
 controls for subsequent repairs.
 
+The current selected-access model uses one blue-green control-plane machine per region, matching EU.
+US placement requires an organization grant and ready capacity.
+Validate EU continuity and complete the isolated tenant canary before leaving US ready.
+Use the linked receipt for current gates; the original redundancy targets below describe the historical integration plan.
+
 This is the deploy plan for the multi-region work. It assumes
 `docs/us-east-readiness.md` for *what* was built and whether it works; this
 file is only about *getting it there* without a surprise.
