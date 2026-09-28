@@ -5,6 +5,8 @@
 
 /** One image block and one upload chunk: file bytes [i MiB, (i+1) MiB). */
 export const VOL_BLOCK_SIZE = 1_048_576;
+/** Block PUTs in flight per upload. */
+export const VOL_UPLOAD_WIDTH = 16;
 /** POST /v1/sandboxes refuses a ninth mount. */
 export const VOL_MAX_MOUNTS = 8;
 /** Server bounds for one upload plan. A bigger drop is split into several plans (and commits). */
@@ -318,11 +320,25 @@ export async function uploadPlan(
   for (const it of items) it.blocks.forEach((sha, index) => { if (!where.has(sha)) where.set(sha, { file: it.file, index }); });
   const missing: string[] = Array.from(new Set<string>(plan?.missing || [])).filter(sha => where.has(sha));
   let done = 0, bytes = 0;
-  const putBlocks = (shas: string[]) => pool(shas, 6, async (sha) => {
+  // Each block holds its slot for a whole round trip to durable storage, so
+  // the width, not the link, set the speed at 6. 16 matches the SDKs.
+  const putBlocks = (shas: string[]) => pool(shas, VOL_UPLOAD_WIDTH, async (sha) => {
     const loc = where.get(sha)!;
     const chunk = loc.file.slice(loc.index * VOL_BLOCK_SIZE, Math.min(loc.file.size, (loc.index + 1) * VOL_BLOCK_SIZE));
-    await api.put(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/blocks/${sha}`), chunk,
-      { quiet: true, headers: { 'content-type': 'application/octet-stream' } });
+    // A block PUT is idempotent (content-addressed), so a dropped connection
+    // or a busy proxy/gateway is retried instead of failing the whole upload.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await api.put(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/blocks/${sha}`), chunk,
+          { quiet: true, headers: { 'content-type': 'application/octet-stream' } });
+        break;
+      } catch (e: any) {
+        const transient = e instanceof TypeError || [429, 502, 503, 504].includes(e?.status);
+        if (!transient || attempt >= 3) throw e;
+        const after = Number(e?.body?.retry_after ?? e?.body?.retryAfterSeconds);
+        await new Promise(r => setTimeout(r, after > 0 ? after * 1000 : 500 * 2 ** attempt));
+      }
+    }
     done++; bytes += chunk.size;
     onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
   });
