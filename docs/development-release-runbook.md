@@ -98,8 +98,11 @@ Vercel separately builds the `main` web commit for `dev.platinum.dev`.
 The Platinum controller runs the same workflow YAML in disposable Development
 sandboxes and posts `Platinum / …` commit statuses. Required checks use those
 names without a GitHub Actions integration binding. This execution path is
-independent of GitHub Actions billing. Each PR/commit run shares one guest;
-jobs and matrix legs run sequentially with fresh per-job service containers.
+independent of GitHub Actions billing. Each PR/commit run shares one guest.
+Independent PR checks use two executor lanes with separate tool caches; all
+service-backed jobs share one sequential lane with fresh per-job containers.
+Matrix legs stay sequential within each lane. Deployments retain their dependency
+graph and sequential executor.
 
 Use the repository's `PLATINUM_CI_URL` and provide `PLATINUM_CI_TOKEN` through
 the process environment. Never place the token in a command argument. Dispatch

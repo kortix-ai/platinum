@@ -1,15 +1,16 @@
 // Runs workflow jobs from .github/workflows in a Platinum sandbox with act.
 //
 // A controller run bundles the event's workflows in one disposable sandbox.
-// act preserves needs/reusable-workflow semantics; jobs and matrix legs share
-// one tool cache and therefore execute sequentially.
+// act preserves needs/reusable-workflow semantics. Independent PR checks use
+// two isolated executor lanes; coupled deployment workflows remain sequential.
 import { Platinum, type Sandbox } from '../../packages/sdk-ts/src/index.ts';
 import { TEMPLATE_NAME } from './template.ts';
 import { SandboxJournal, type Lease } from './lifecycle.ts';
+import { checkLanes, laneCommand } from './lanes.ts';
 
 export interface Unit {
   workflow: string; // path in the repo, e.g. .github/workflows/tests.yml
-  workflows?: string[]; // one event's checks, executed sequentially in ONE guest
+  workflows?: string[]; // one event's checks, executed in ONE guest
   job?: string; // job id; omitted = the whole workflow
   matrix?: Record<string, unknown>; // one leg of the job's matrix
   services: Service[];
@@ -138,7 +139,7 @@ export function parseResults(log: string): JobResult[] {
   return out;
 }
 
-export function serialWorkflow(doc: any): string {
+export function serialWorkflow(doc: any, parallelLanes = false): string {
   for (const job of Object.values(doc.jobs ?? {}) as any[]) {
     if (typeof job.uses === 'string' && job.uses.startsWith('./')) {
       if (!/^\.\/\.github\/workflows\/[\w.-]+\.ya?ml$/.test(job.uses)) throw new Error('Invalid reusable workflow path');
@@ -148,7 +149,7 @@ export function serialWorkflow(doc: any): string {
     }
     // --concurrent-jobs only limits independent jobs, NOT a job's matrix.
     if (job.strategy?.matrix) job.strategy['max-parallel'] = 1;
-    if (Array.isArray(job.steps)) {
+    if (Array.isArray(job.steps) && (!parallelLanes || Object.keys(job.services ?? {}).length > 0)) {
       // One VM does not mean one test database. Hosted runners discard each
       // job's services; reproduce that isolation without allocating more VMs.
       const reset = 'ids=$(docker ps -aq --filter label=platinum.ci.service=1)\n[ -z "$ids" ] || docker rm -f $ids >/dev/null';
@@ -190,6 +191,7 @@ export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput>
   let result: RunOutput = { ok: false, jobs: [], log: '' };
   const started = Date.now();
   let stage = 'allocate';
+  let lanes: Unit[][] | null = null;
   const progress = (next: string) => { stage = next; input.onProgress?.({ stage, sandboxId: sbx?.id, elapsedMs: Date.now() - started }); };
   try {
     signal.throwIfAborted();
@@ -255,6 +257,12 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
       if (!input.unit.workflows.length || input.unit.workflows.some(path => !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path))) throw new Error('Invalid CI workflow bundle');
       const guest = sbx;
       const prepared = new Map<string, string>();
+      const docs = await Promise.all(input.unit.workflows.map(async path => ({ path,
+        doc: Bun.YAML.parse(new TextDecoder().decode(await guest.files.read(`/work/repo/${path}`, { signal }))) as any,
+      })));
+      // Only independent PR checks use two lanes. Deployments retain their full
+      // dependency graph, secrets, SSH home and single executor.
+      if (input.event === 'pull_request' && !input.unit.job) lanes = checkLanes(docs);
       const prepare = async (path: string, selected: boolean) => {
         if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) throw new Error('Invalid reusable workflow path');
         const existing = prepared.get(path);
@@ -267,7 +275,7 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
           const job = raw as { uses?: string };
           return job.uses?.startsWith('./') ? [job.uses.slice(2)] : [];
         });
-        const serialized = serialWorkflow(doc);
+        const serialized = serialWorkflow(doc, !!lanes);
         prepared.set(path, serialized);
         if (selected) await guest.files.write(`/work/ci/workflows/${path.split('/').at(-1)}`, serialized, { signal });
         await guest.files.write(`/work/ci/calls/${path.split('/').at(-1)}`, serialized, { signal });
@@ -291,7 +299,7 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
     // template.ts).
     // The guest exec environment defaults HOME to /. OpenSSH resolves its
     // config through passwd instead, so tools must agree on the account home.
-    const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
+    const cmd = lanes ? laneCommand(lanes, input.event) : `cd /work/repo && chmod 600 /work/ci/*.env && \
 HOME="$(getent passwd "$(id -u)" | cut -d: -f6)" \
 ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(workflowPath)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
@@ -325,7 +333,11 @@ ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(workflowPath)} ${jobArg} -
     result.cancelled = !!input.signal?.aborted;
     if (sbx && stage === 'checks') {
       try {
-        const raw = new TextDecoder().decode(await sbx.files.read('/work/ci/act.log', { timeoutMs: 10_000 }));
+        const paths = lanes ? lanes.map((_, i) => `/work/ci/lane-${i}.log`) : ['/work/ci/act.log'];
+        const raw = (await Promise.all(paths.map(async path => {
+          try { return new TextDecoder().decode(await sbx!.files.read(path, { timeoutMs: 10_000 })); }
+          catch { return ''; }
+        }))).join('\n');
         result.jobs = parseResults(raw); result.log = renderLog(raw);
       } catch { /* the original error remains authoritative */ }
     }
