@@ -47,14 +47,20 @@ persist in `CI_DATA_DIR/runs`, logs in `CI_DATA_DIR/logs`.
 
 ## One guest per run
 
-Each PR/commit check run uses one fresh sandbox from `TEMPLATE_NAME`, sharing its
-checkout and tool cache across all selected checks. They execute sequentially;
-individual test cases never allocate VMs. Build the shared template once with
+Each PR/commit check run uses one fresh sandbox from `TEMPLATE_NAME`. Independent
+PR checks use two executor lanes inside that guest: service-backed jobs run
+sequentially in one lane, other jobs in the second. Each lane owns its HOME,
+action/tool caches and artifact listener, preventing setup actions from replacing
+tools used by another job. Matrix legs stay sequential within each lane.
+Coupled workflows and deployments retain act's dependency graph and sequential
+executor. Individual test cases never allocate VMs. Build the shared template once with
 `template.ts`; runs never build or save templates. `runUnit` captures the log,
 then directly deletes the sandbox. It does not stop, archive, or
 snapshot it first. Docker containers, tool downloads, the checkout and scratch
 artifacts live on that disposable guest disk. The controller keeps job logs and
-GitHub keeps statuses; platform audit/billing tombstones remain.
+GitHub keeps statuses; platform audit/billing tombstones remain. Each parallel
+job has its workflow timeout plus five minutes for executor setup, under the
+overall run deadline. Both lanes must finish successfully for the run to pass.
 
 Each job gets fresh service containers inside that same guest. Execution copies
 of workflow YAML live outside the checkout, preserving clean SHA build stamps.
@@ -80,9 +86,14 @@ request spec and eventual sandbox ID; credentials are not written to it.
   API-key scoped). Drain the journal before rotating that key or moving lanes.
 
 The idle-stop fallback is 15 minutes. Automatic archive/delete timers are off:
-those timers are not crash cleanup. If the entire controller disk is lost,
-an operator must reclaim the org's `metadata.ci=platinum-ci` resources. An idle
-stop alone leaves storage and may save stop-state. Keep the journal durable.
+those timers are not crash cleanup. Install `platinum-ci-expire.service` and
+`.timer` on the Development control plane, independently of the controller.
+The timer runs `infra/ci/expire.py` every minute and directly deletes CI guests
+older than six hours, including running or stopped guests, without archiving.
+Its root-only `/etc/platinum/ci-expire.env` supplies `PT_API_URL`, `PT_TOKEN`,
+`CI_QA_ORG`, and `GH_REPO`. The script verifies Development, the QA identity,
+repository tag, and CI-generated name before deleting. Ordinary runs still
+delete immediately on completion; the six-hour cap is a controller-loss fallback.
 
 ## Low-overhead backups and rollout order
 

@@ -47,6 +47,11 @@ const IDS: string[] = [];
 const RUN = `${process.pid}_${Date.now().toString(36)}`;
 const sbxId = (tag: string) => `sbx_segit_${RUN}_${tag}`;
 
+// Fleet rotation may resume past these fixtures. This suite owns one org and
+// proves segment accounting, so settle that org without reading or moving the
+// fleet cursor (whose rotation is covered by billingSamplerFairness.int).
+const sample = () => sampleUptime(undefined, { orgId: ORG });
+
 beforeAll(async () => {
   if (!DB_READY) return; // local/opt-out skip — dbTest() skips too; don't connect
   pg = intPg();
@@ -193,7 +198,7 @@ dbTest('1. first settlement opens exactly two open segments: compute and storage
   const start = new Date(Date.now() - 12_000);
   await insertSandbox(A, { state: 'running', cpu: 2, ramMb: 1024, diskGb: 3, billedThrough: start });
 
-  await sampleUptime();
+  await sample();
 
   const segs = await segmentsFor(A);
   expect(segs.length).toBe(2);
@@ -242,7 +247,7 @@ dbTest('2. steady state: 5 more cycles add no new segment rows; totals reconcile
 
   for (let i = 0; i < 5; i++) {
     await ageBack(A, 10);
-    await sampleUptime();
+    await sample();
   }
 
   const after = await segmentsFor(A);
@@ -287,7 +292,7 @@ dbTest('3. cpu resize closes the compute segment (resize) and opens a new one; s
   // settled" is the AGED one, not the pre-ageBack snapshot above.
   const aged = await segmentsFor(A);
   const agedCompute = aged.find((s) => s.id === oldCompute.id)!;
-  await sampleUptime();
+  await sample();
 
   const after = await segmentsFor(A);
   expect(after.length).toBe(3); // old compute (closed) + new compute (open) + storage (unchanged id)
@@ -330,7 +335,7 @@ dbTest('4. disk resize closes the storage segment (resize) and opens a new one; 
   await ageBack(A, 10);
   const aged = await segmentsFor(A);
   const agedStorage = aged.find((s) => s.id === oldStorage.id)!;
-  await sampleUptime();
+  await sample();
 
   const after = await segmentsFor(A);
   const closedStorage = after.find((s) => s.id === oldStorage.id)!;
@@ -394,7 +399,7 @@ dbTest('5. stop flush folds the residual into compute THEN closes it; storage st
   // new (the sandbox is no longer in a compute-billable state at all -- there
   // is no open compute segment left to extend or reopen from this flush).
   await ageBack(A, 5);
-  await sampleUptime();
+  await sample();
   const later = await segmentsFor(A);
   const storageAgain = later.find((s) => s.id === storage.id)!;
   expect(storageAgain.settle_count).toBe(stillStorage.settle_count + 1);
@@ -409,7 +414,7 @@ dbTest('5. stop flush folds the residual into compute THEN closes it; storage st
 dbTest('6. terminal flush closes BOTH segments with delete; a later sample writes nothing more', async () => {
   const start = new Date(Date.now() - 9_000);
   await insertSandbox(D, { state: 'running', cpu: 1, ramMb: 1024, diskGb: 2, billedThrough: start });
-  await sampleUptime(); // opens compute + storage
+  await sample(); // opens compute + storage
 
   const opened = await segmentsFor(D);
   expect(opened.length).toBe(2);
@@ -435,7 +440,7 @@ dbTest('6. terminal flush closes BOTH segments with delete; a later sample write
 
   // finalized_at is now stamped: the sampler's own candidate query INNER JOINs
   // on finalized_at IS NULL, so this sandbox is no longer even a candidate.
-  await sampleUptime();
+  await sample();
   const after = await segmentsFor(D);
   expect(after.length).toBe(2);
   expect(after.every((s) => s.ended_at !== null)).toBe(true);
@@ -446,7 +451,7 @@ dbTest('6. terminal flush closes BOTH segments with delete; a later sample write
 dbTest('7. a >900s gap opens AND closes its own capped segment; the prior span is untouched', async () => {
   const start = new Date(Date.now() - 5_000);
   await insertSandbox(E, { state: 'running', cpu: 1, ramMb: 1024, diskGb: 2, billedThrough: start });
-  await sampleUptime(); // small, ordinary first settlement
+  await sample(); // small, ordinary first settlement
 
   const first = await segmentsFor(E);
   expect(first.length).toBe(2);
@@ -456,7 +461,7 @@ dbTest('7. a >900s gap opens AND closes its own capped segment; the prior span i
   expect(firstCompute.billed_secs).toBeLessThan(MAX_SAMPLE_SECS);
 
   await ageBack(E, 1800); // 30 minutes -- well past MAX_SAMPLE_SECS (900s)
-  await sampleUptime();
+  await sample();
 
   const after = await segmentsFor(E);
   expect(after.length).toBe(4); // per resource: the old span (now closed) + one standalone capped row

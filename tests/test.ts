@@ -45,8 +45,9 @@ type Suite = {
 
 const suites: Suite[] = [
   { id: "flow-contract", tier: "offline", command: ["bun", "tests/test.ts", "validate"], description: "Flow-map invariants and referenced-file checks" },
-  { id: "ci-lifecycle", tier: "offline", command: ["bun", "test", "infra/ci/lifecycle.test.ts", "infra/ci/controller.test.ts", "infra/ci/runs.test.ts", "infra/ci/dispatch.test.mjs"], description: "One-guest CI allocation, cancellation, durable cleanup and exact-SHA deployment dispatch" },
+  { id: "ci-lifecycle", tier: "offline", command: ["bun", "test", "infra/ci/lifecycle.test.ts", "infra/ci/controller.test.ts", "infra/ci/runs.test.ts", "infra/ci/dispatch.test.mjs", "infra/ci/lanes.test.ts"], description: "One-guest CI allocation, isolated execution lanes, cancellation, durable cleanup and exact-SHA deployment dispatch" },
   { id: "ci-lifecycle-live", tier: "development", command: ["bun", "verify/ci-lifecycle-e2e.ts"], description: "QA-only lost create response, allocator SIGKILL recovery and cancellation with real sandbox deletion" },
+  { id: "ci-expiry", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "infra/ci", "-p", "*_test.py"], description: "Independent six-hour CI expiration, ownership fences and pagination-safe deletion" },
   { id: "api-unit", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API route, policy, and failure-unit suites" },
   { id: "edge", tier: "offline", cwd: "apps/edge", command: ["bun", "test"], description: "Preview token and proxy request contracts" },
   { id: "web-contract", tier: "offline", cwd: "apps/web", command: ["bun", "test", "test"], description: "Web discovery and date contracts" },
@@ -82,7 +83,7 @@ const flows: Flow[] = [
   {
     id: "ci-ephemeral-jobs",
     journey: "Run a CI job from a shared image and reclaim its sandbox on completion, failure, cancellation or controller restart",
-    surfaces: ["rest", "sdk-ts", "host"], suites: ["ci-lifecycle", "ci-lifecycle-live", "api-unit", "api-integration"],
+    surfaces: ["rest", "sdk-ts", "host"], suites: ["ci-lifecycle", "ci-lifecycle-live", "ci-expiry", "api-unit", "api-integration"],
     edgeCases: ["create committed but its response was lost", "failed boot after idempotency key eviction", "definite admission refusal must not allocate during cleanup", "PR closed or superseded", "controller SIGTERM and SIGKILL", "delete retries exhausted must keep a red status and durable retry record", "ordinary sandboxes retain their backup default; CI disables periodic backups explicitly", "promotion leaves capacity for the deployment it waits for", "fresh job services and a clean checkout inside a shared guest"],
     gap: "Public DELETE acknowledges a tombstone and queued host command, not physical teardown. Operator readback must prove deleted state, completed host deletion and absence of VM disks/processes/mounts. A permanently lost controller disk needs operator recovery; the 15-minute idle stop bounds compute but does not erase storage.",
   },
@@ -250,7 +251,7 @@ const flows: Flow[] = [
     id: "billing",
     journey: "Inspect usage and credits, set spend limits, pay, refund, and auto-top-up",
     surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "cli"],
-    edgeCases: ["zero limit", "concurrent top-up", "duplicate webhook", "negative credits", "refund and dispute", "probation", "hard-limit race"],
+    edgeCases: ["zero limit", "concurrent top-up", "duplicate webhook", "negative credits", "refund and dispute", "probation", "hard-limit race", "scoped settlement ignores and preserves fleet rotation cursor"],
     recorder: dashboard("Billing"), gap: "Recorder is read-only; payment provider mutation needs fixtures.",
   },
   {

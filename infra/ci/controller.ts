@@ -214,7 +214,7 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
   const latest = new Map<string, { state: string; created_at: string }>();
   for (const s of existing) if (!latest.has(s.context)) latest.set(s.context, s); // newest first
   // All PR checks share one guest and checkout. Keep individual commit statuses
-  // while act runs the selected workflow files sequentially. A retried bundle
+  // while act runs the selected workflow files in isolated lanes. A retried bundle
   // reruns the complete event, so no check is silently inherited from another run.
   const selected = wfs.filter(wf => onlyWorkflow ? wf.path === onlyWorkflow || wf.path.endsWith(`/${onlyWorkflow}`) : workflowTriggered(wf.doc.on, ev));
   const bundle = selected.length ? {
