@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   api-typecheck:
+    name: 'Platinum / api-typecheck'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +30,7 @@ jobs:
         run: bun install && bunx tsc --noEmit
 
   edge-typecheck:
+    name: 'Platinum / edge-typecheck'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +59,7 @@ jobs:
           python -m mypy platinum/__init__.py platinum/aio.py
 
   web:
+    name: 'Platinum / web'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
@@ -243,6 +246,7 @@ jobs:
           retention-days: 14
 
   go-quality:
+    name: 'Platinum / go-quality (${{ matrix.module }})'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     strategy:
       fail-fast: false

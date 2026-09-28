@@ -44,6 +44,7 @@ concurrency:
 
 jobs:
   test-guards:
+    name: 'Platinum / test-guards'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     steps:
@@ -104,6 +105,7 @@ jobs:
   #              or misconfigured DB reds this job there — the harness itself just
   #              warns-and-skips (see src/test/integration.ts).
   api-unit:
+    name: 'Platinum / api-unit'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
@@ -134,6 +136,7 @@ jobs:
           retention-days: 14
 
   api-int:
+    name: 'Platinum / api-int'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
@@ -214,6 +217,7 @@ jobs:
           retention-days: 14
 
   edge:
+    name: 'Platinum / edge'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
@@ -235,6 +239,7 @@ jobs:
           retention-days: 14
 
   sdk:
+    name: 'Platinum / sdk'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
@@ -264,6 +269,7 @@ jobs:
           retention-days: 14
 
   mcp:
+    name: 'Platinum / mcp'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 10
     steps:
@@ -392,6 +398,7 @@ jobs:
           retention-days: 14
 
   go:
+    name: 'Platinum / go (${{ matrix.module }})'
     runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15
     strategy:
