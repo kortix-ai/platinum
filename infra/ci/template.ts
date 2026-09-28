@@ -71,10 +71,10 @@ if (import.meta.main) {
   const res = await ciTemplate().build(pt, {
     name: TEMPLATE_NAME,
     version: '1.0.0',
-    // GitHub's standard Linux runner size. These are also the floor a sandbox
-    // can request; the controller asks for more per run.
+    // Keep the floor low enough for two jobs on a small Development host.
+    // The controller can request 8 GiB for heavier jobs without another image.
     default_cpu: 2,
-    default_ram_mb: 8192,
+    default_ram_mb: 4096,
     default_disk_gb: 10,
     size_mb: 6144,
     wait_ms: 30 * 60_000,
@@ -84,4 +84,7 @@ if (import.meta.main) {
     console.error(res.build_logs ?? '(no build logs)');
     process.exit(1);
   }
+  // An existing build is reused by name. Reconcile sizing metadata without
+  // rebuilding its image (older CI templates used an unnecessary 8 GiB floor).
+  await pt.request('PATCH', `/v1/templates/${res.id}`, { default_cpu: 2, default_ram_mb: 4096, default_disk_gb: 10 });
 }

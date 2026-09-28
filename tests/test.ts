@@ -45,6 +45,8 @@ type Suite = {
 
 const suites: Suite[] = [
   { id: "flow-contract", tier: "offline", command: ["bun", "tests/test.ts", "validate"], description: "Flow-map invariants and referenced-file checks" },
+  { id: "ci-lifecycle", tier: "offline", command: ["bun", "test", "infra/ci/lifecycle.test.ts", "infra/ci/controller.test.ts", "infra/ci/runs.test.ts", "infra/ci/dispatch.test.mjs"], description: "One-guest CI allocation, cancellation, durable cleanup and exact-SHA deployment dispatch" },
+  { id: "ci-lifecycle-live", tier: "development", command: ["bun", "verify/ci-lifecycle-e2e.ts"], description: "QA-only lost create response, allocator SIGKILL recovery and cancellation with real sandbox deletion" },
   { id: "api-unit", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API route, policy, and failure-unit suites" },
   { id: "edge", tier: "offline", cwd: "apps/edge", command: ["bun", "test"], description: "Preview token and proxy request contracts" },
   { id: "web-contract", tier: "offline", cwd: "apps/web", command: ["bun", "test", "test"], description: "Web discovery and date contracts" },
@@ -77,6 +79,13 @@ const suites: Suite[] = [
 ];
 
 const flows: Flow[] = [
+  {
+    id: "ci-ephemeral-jobs",
+    journey: "Run a CI job from a shared image and reclaim its sandbox on completion, failure, cancellation or controller restart",
+    surfaces: ["rest", "sdk-ts", "host"], suites: ["ci-lifecycle", "ci-lifecycle-live", "api-unit", "api-integration"],
+    edgeCases: ["create committed but its response was lost", "failed boot after idempotency key eviction", "definite admission refusal must not allocate during cleanup", "PR closed or superseded", "controller SIGTERM and SIGKILL", "delete retries exhausted must keep a red status and durable retry record", "ordinary sandboxes retain their backup default; CI disables periodic backups explicitly"],
+    gap: "Public DELETE acknowledges a tombstone and queued host command, not physical teardown. Operator readback must prove deleted state, completed host deletion and absence of VM disks/processes/mounts. A permanently lost controller disk needs operator recovery; the 15-minute idle stop bounds compute but does not erase storage.",
+  },
   {
     id: "auth-session",
     journey: "Sign up, verify, sign in, recover a password, and sign out",
