@@ -22,6 +22,9 @@
 //   CI_DISPATCH_TOKEN      bearer token for POST /dispatch (disabled when unset)
 //   CI_BRANCHES (main,staging,prod), MAX_CONCURRENT (4), POLL_MS (30000)
 //   CI_PULLS               only these PR numbers (comma list), for a canary
+//   CI_PR_BACKFILL_HOURS (24)  a pull request seen for the first time is run only
+//                          if it was updated this recently; older ones run on
+//                          their next push
 //   CI_CPU / CI_RAM_MB / CI_DISK_GB   sandbox size (template defaults otherwise)
 //   CI_BATCH_SANDBOXES (3)  a pull request commit's jobs share at most this many
 //                          sandboxes, run one after another in each; 0 = one
@@ -46,6 +49,7 @@ const DATA_DIR = process.env.CI_DATA_DIR ?? '.ci-data';
 const PUBLIC_URL = process.env.CI_PUBLIC_URL?.replace(/\/+$/, '');
 const BRANCHES = (process.env.CI_BRANCHES ?? 'main,staging,prod').split(',').map(s => s.trim()).filter(Boolean);
 const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT ?? 4);
+const PR_BACKFILL_MS = Number(process.env.CI_PR_BACKFILL_HOURS ?? 24) * 3_600_000;
 const ONLY_PULLS = process.env.CI_PULLS ? new Set(process.env.CI_PULLS.split(',').map(s => s.trim())) : null;
 const POLL_MS = Number(process.env.POLL_MS ?? 30_000);
 const opt = (k: string) => (process.env[k] ? Number(process.env[k]) : undefined);
@@ -418,6 +422,14 @@ async function pollPulls() {
     // Only this repository's branches: a fork's code never gets the secrets.
     if (pr.head.repo?.full_name !== REPO) continue;
     if (state.pulls[key] === pr.head.sha && !firstPullPass) continue;
+    // Starting on a repository with a backlog of open pull requests must not
+    // queue all of them at once: a stale one is recorded and runs on its next
+    // push.
+    if (!state.pulls[key] && Date.now() - Date.parse(pr.updated_at) > PR_BACKFILL_MS) {
+      state.pulls[key] = pr.head.sha;
+      saveState();
+      continue;
+    }
     const action = state.pulls[key] ? 'synchronize' : 'opened';
     const changed = await gh.changedFiles(pr.base.ref, pr.head.sha).catch(() => null);
     await schedule({ name: 'pull_request', action, base: pr.base.ref, changed }, pr.head.sha, `refs/pull/${pr.number}/head`, {

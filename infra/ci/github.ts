@@ -32,7 +32,7 @@ export class GitHub {
       .then(b => b.commit.sha, e => (String(e).includes(': 404') ? null : Promise.reject(e)));
   }
 
-  openPulls(): Promise<Array<{ number: number; head: { sha: string; repo: { full_name: string } | null; ref: string }; base: { ref: string; sha: string }; draft: boolean; title: string; user: { login: string } }>> {
+  openPulls(): Promise<Array<{ number: number; head: { sha: string; repo: { full_name: string } | null; ref: string }; base: { ref: string; sha: string }; draft: boolean; title: string; user: { login: string }; updated_at: string }>> {
     return this.api('GET', `/repos/${this.repo}/pulls?state=open&per_page=100`);
   }
 
