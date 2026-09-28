@@ -7,9 +7,9 @@ as `0baaf93f0bf870e197c92cbce47b6f3d4ded2a0b`.
 Routing fix: [#1306](https://github.com/kortix-ai/platinum/pull/1306), merged
 as `9cfbd04f9db00e624461b52f050fb1c195f4a729`.
 
-**Current checkpoint, September 28 at 00:18 UTC:** the exact `7d182692` Development regression gate passed.
-Canonical Staging and Production promotions are underway.
-US remains quarantined until the selected-access canary passes.
+**Current checkpoint, September 28 at 01:15 UTC:** `7d182692` passed canonical promotion and both Production CP verifications.
+The isolated US canary exposed a compressed-response proxy defect; #1317 fixes it.
+US returned to quarantine with independent cleanup verified.
 The agreed topology uses one blue-green control-plane machine per region.
 Multi-host US failover remains unproved.
 
@@ -560,3 +560,62 @@ No active volume-rollback timer or script remained.
 The promotion receipt now requires this matching broad receipt and its independent cleanup result.
 The separate replication fault proof still requires matching collector and fixture blobs.
 Browser click-through, disabled compatibility routes, and US multi-host failover remain explicit coverage gaps.
+
+### Canonical release and EU continuity (01:05 UTC)
+
+All three release branches reached `7d18269202292e0b7d8f7acd88196bb2d62134ac`.
+
+| Lane | Promotion | Exact-SHA deployment | Result |
+| --- | --- | --- | --- |
+| Development | Merged #1316 | 36360835866 | Passed |
+| Staging | 36362108096 | 36362126466 | Passed |
+| Production | 36363936207 | 36363954814 | Passed |
+
+The first Staging attempt failed during dependency extraction, before deployment.
+The same-SHA canonical retry passed; no test assertion was removed.
+Vercel reported successful exact-SHA builds for each lane.
+Staging reused the commit deployment record and published its result through commit status.
+The verifier now accepts that result only after the lane's promotion timestamp.
+Production's Vercel build is `4wjfWFMoQkPH6NbXVjkNTTXRh1rZ`.
+Development and Staging web routes remain protected by Vercel sign-in.
+
+Both Production CPs passed public health, exact manifest, auth-gate, authenticated-list, and TLS checks at 01:05 UTC.
+Their active processes independently reported `git:7d1826920229`.
+US replication reported 264 bytes of lag, known positions, active worker/slot, and zero unready tables.
+Historical apply/sync counters stayed at **62,282 / 398**.
+The first Python-origin health probe received Cloudflare 1010 for its default user-agent.
+Curl succeeded; the identified release verifier then passed with all assertions intact.
+
+EU continuity compares the **00:05:19–01:04:14 UTC** observations.
+All five host boot IDs and agent builds stayed unchanged.
+Of 76 baseline guest processes, 47 retained their process IDs and start times.
+Nine restarted, including one placement move; their process timestamps match successful start commands.
+Each restart follows an API-key-attributed stop.
+Twenty other guests stopped or were deleted through recorded lifecycle completion.
+System-only completions occurred before the new CP started at **01:01:37 UTC**.
+No changed guest had a host fault event during the observation window.
+The reconciliation found **zero unexplained transitions**; it does not claim every guest PID remained unchanged.
+Post-release authenticated-list round trips measured 190, 167, and 174 milliseconds from the operator Mac.
+
+### Selected-access canary caught compressed-response corruption
+
+Run `qa-us-access-1790557835233` used an isolated ordinary organization and a temporary key.
+It passed admin inventory, independent rollback preflight, cross-tenant denial, and tenant self-grant denial.
+Ready US capacity alone did not authorize a build.
+After the scoped grant, both API endpoints reported EU and US.
+The tenant built its own Alpine template through the EU apex.
+US sandbox create and exec through that same endpoint took 505 and 362 milliseconds.
+Default combined listing and offset/count assertions passed.
+
+The SDK connect then failed with `ZlibError` on the regional sandbox detail response.
+Bun decoded the upstream body while the forwarding code retained `Content-Encoding`.
+The client consequently tried to decompress the already-decoded response.
+#1317 disables upstream decoding in both regional forwarding paths, preserving the encoded wire bytes.
+Eight real-socket gzip/Brotli tests reproduced the defect before the fix and passed afterward.
+The tests cover JSON, errors, binary bodies, creates, caller credentials, and exactly-once forwarding.
+
+The failed canary deleted its sandbox and template, revoked its key, removed its grant, and restored quarantine.
+Independent verification at **01:15:33 UTC** found no live QA sandbox, volume, command, guest directory, or guest process.
+The template deletion audit survived catalogue garbage collection.
+No rollback timer or script remained; both pre-existing US grants survived unchanged.
+Final activation still requires #1317's full CI, exact-SHA Development regression, canonical release, and repeated canary.
