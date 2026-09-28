@@ -6474,6 +6474,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// entitled to hold a credential for, and the "not in the map" path is
 	// exactly the one a stopped-then-deleted box takes.
 	zeroizeSandbox(sandboxID, "vm teardown")
+	forgetPlatformAgentState(sandboxID)
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	delete(vms, sandboxID)

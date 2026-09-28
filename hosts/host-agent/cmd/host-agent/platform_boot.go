@@ -176,6 +176,17 @@ var platformAgentUpgradeLocks sync.Map // sandboxID -> *sync.Mutex
 // (they shipped together); an older one keeps the template_lacks_volume_support
 // refusal.
 func volEnsureGuestSupport(ctx context.Context, sandboxID string) (bool, []string, error) {
+	// A mount was asked for: wait a moment for open requests, then go ahead.
+	return ensureGuestAgent(ctx, sandboxID, 3*time.Second, false)
+}
+
+// ensureGuestAgentAfterBoot is the unasked-for upgrade after a boot or resume:
+// it only happens while nothing is talking to the guest.
+func ensureGuestAgentAfterBoot(ctx context.Context, sandboxID string) (bool, []string, error) {
+	return ensureGuestAgent(ctx, sandboxID, time.Second, true)
+}
+
+func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle bool) (bool, []string, error) {
 	ok, caps, err := volGuestSupport(ctx, sandboxID)
 	if err != nil || ok || !platformAgentEnabled() {
 		return ok, caps, err
@@ -193,12 +204,12 @@ func volEnsureGuestSupport(ctx context.Context, sandboxID string) (bool, []strin
 		return false, caps, nil
 	}
 	t0 := time.Now()
-	if err := upgradeGuestAgent(ctx, sandboxID); err != nil {
-		log.Printf("[host-agent] %s: agent upgrade before mount: %v", sandboxID, err)
+	if err := upgradeGuestAgent(ctx, sandboxID, idleWait, onlyIfIdle); err != nil {
+		log.Printf("[host-agent] %s: agent upgrade: %v", sandboxID, err)
 		return false, caps, nil
 	}
 	ok, caps, err = volGuestSupport(ctx, sandboxID)
-	log.Printf("[host-agent] %s: agent upgraded before mount in %s (volume support=%v)", sandboxID, time.Since(t0).Round(time.Millisecond), ok)
+	log.Printf("[host-agent] %s: agent upgraded to the host's in %s (volume support=%v)", sandboxID, time.Since(t0).Round(time.Millisecond), ok)
 	return ok, caps, err
 }
 
@@ -208,10 +219,16 @@ func volEnsureGuestSupport(ctx context.Context, sandboxID string) (bool, []strin
 // keeps it), and keeps its vsock listener and managed processes across the
 // swap. Its reply can be lost to the exec that follows it, so success is
 // judged by asking the new agent, never by the reply.
-func upgradeGuestAgent(ctx context.Context, sandboxID string) error {
+func upgradeGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle bool) error {
 	img, err := ensurePlatformInitramfs()
 	if err != nil {
 		return err
+	}
+	gate := guestGateFor(sandboxID)
+	idle := gate.pause(idleWait)
+	defer gate.resume()
+	if !idle && onlyIfIdle {
+		return fmt.Errorf("guest busy; left for its next mount")
 	}
 	src := platformAgentSource()
 	f, err := os.Open(src)
@@ -268,4 +285,79 @@ func guestWriteFile(ctx context.Context, sandboxID, path string, mode os.FileMod
 		return fmt.Errorf("%s", out.Error)
 	}
 	return nil
+}
+
+// forgetPlatformAgentState drops a torn-down VM's gate and upgrade lock.
+func forgetPlatformAgentState(sandboxID string) {
+	guestGates.Delete(sandboxID)
+	platformAgentUpgradeLocks.Delete(sandboxID)
+}
+
+// ── guest traffic gate ──────────────────────────────────────────────────────
+
+// An agent upgrade execs the agent, which closes every connection it holds: a
+// relayed exec, a file stream or a terminal open across it is cut. So an
+// upgrade first stops new relayed requests, waits for the open ones to end,
+// swaps, and lets the held requests through (a few hundred milliseconds).
+type guestGate struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	active int
+	paused bool
+}
+
+var guestGates sync.Map // sandboxID -> *guestGate
+
+func guestGateFor(sandboxID string) *guestGate {
+	if g, ok := guestGates.Load(sandboxID); ok {
+		return g.(*guestGate)
+	}
+	g := &guestGate{}
+	g.cond = sync.NewCond(&g.mu)
+	actual, _ := guestGates.LoadOrStore(sandboxID, g)
+	return actual.(*guestGate)
+}
+
+// enter admits one request, waiting out an upgrade in progress. Pair with leave.
+func (g *guestGate) enter() {
+	g.mu.Lock()
+	for g.paused {
+		g.cond.Wait()
+	}
+	g.active++
+	g.mu.Unlock()
+}
+
+func (g *guestGate) leave() {
+	g.mu.Lock()
+	g.active--
+	g.cond.Broadcast()
+	g.mu.Unlock()
+}
+
+// pause holds new requests and waits up to wait for the open ones to end. It
+// reports whether the guest went idle; the gate is paused either way, and
+// resume releases it.
+func (g *guestGate) pause(wait time.Duration) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.paused = true
+	deadline := time.Now().Add(wait)
+	timer := time.AfterFunc(wait, func() {
+		g.mu.Lock()
+		g.cond.Broadcast()
+		g.mu.Unlock()
+	})
+	defer timer.Stop()
+	for g.active > 0 && time.Now().Before(deadline) {
+		g.cond.Wait()
+	}
+	return g.active == 0
+}
+
+func (g *guestGate) resume() {
+	g.mu.Lock()
+	g.paused = false
+	g.cond.Broadcast()
+	g.mu.Unlock()
 }

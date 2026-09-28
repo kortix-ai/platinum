@@ -213,7 +213,7 @@ func volBootResult(op string, result any, stateUpdate map[string]any) any {
 	// stale negative never refuses a mount this host would have upgraded for.
 	if platformAgentEnabled() && !slices.Contains(caps, vold.GuestCap) {
 		uctx, ucancel := context.WithTimeout(context.Background(), 20*time.Second)
-		if _, upgraded, uerr := volEnsureGuestSupport(uctx, id); uerr == nil {
+		if _, upgraded, uerr := ensureGuestAgentAfterBoot(uctx, id); uerr == nil {
 			caps = upgraded
 		}
 		ucancel()
