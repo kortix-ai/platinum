@@ -1,0 +1,144 @@
+// Runs workflow jobs from .github/workflows in a Platinum sandbox with act.
+//
+// One unit of work is either a single job (the job runs alone in its own
+// sandbox, like on a hosted runner) or a whole workflow run (for workflows
+// whose jobs pass outputs through `needs:` or call reusable workflows, which
+// only act can wire together). Every unit gets a fresh sandbox that is
+// deleted when it finishes.
+import { Platinum, type Sandbox } from '../../packages/sdk-ts/src/index.ts';
+import { TEMPLATE_NAME } from './template.ts';
+
+export interface Unit {
+  workflow: string; // path in the repo, e.g. .github/workflows/tests.yml
+  job?: string; // job id; omitted = the whole workflow
+  services: Service[];
+}
+
+export interface Service { image: string; env: Record<string, string>; options?: string }
+
+export interface RunInput {
+  repo: string; // owner/name
+  sha: string;
+  ref: string; // refs/heads/main, refs/pull/12/head
+  event: string; // push | pull_request | schedule | workflow_dispatch
+  payload: Record<string, unknown>;
+  unit: Unit;
+  cloneToken: string; // read access to the repo, used for the clone only
+  secrets: Record<string, string>;
+  vars: Record<string, string>;
+  size?: { cpu?: number; ramMb?: number; diskGb?: number };
+  timeoutMs?: number;
+}
+
+export interface JobResult { job: string; name: string; matrix: Record<string, unknown>; result: 'success' | 'failure' | 'skipped' | 'cancelled' }
+
+export interface RunOutput { ok: boolean; jobs: JobResult[]; log: string; error?: string }
+
+const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const dotenv = (m: Record<string, string>) =>
+  Object.entries(m).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('\n') + '\n';
+
+// Workflows whose jobs depend on each other run as one unit; everything else
+// runs one sandbox per job.
+export function unitsFor(path: string, wf: { jobs?: Record<string, Record<string, unknown>> }): Unit[] {
+  const jobs = Object.entries(wf.jobs ?? {});
+  const services = (j: Record<string, unknown>): Service[] =>
+    Object.values((j.services ?? {}) as Record<string, { image: string; env?: Record<string, unknown>; options?: string }>)
+      .map(s => ({ image: s.image, env: Object.fromEntries(Object.entries(s.env ?? {}).map(([k, v]) => [k, String(v)])), options: s.options }));
+  const coupled = jobs.some(([, j]) => j.needs || typeof j.uses === 'string');
+  if (coupled) return [{ workflow: path, services: jobs.flatMap(([, j]) => services(j)) }];
+  return jobs.map(([id, j]) => ({ workflow: path, job: id, services: services(j) }));
+}
+
+async function startDocker(sbx: Sandbox, services: Service[]): Promise<void> {
+  // A managed process, not exec: exec kills its process group when the call
+  // returns, which would take dockerd down with it.
+  await sbx.process.start({ cmd: ['bash', '-c', 'exec dockerd >/var/log/dockerd.log 2>&1'] });
+  const up = await sbx.sh('for _ in $(seq 120); do docker info >/dev/null 2>&1 && exit 0; sleep 0.5; done; tail -n 30 /var/log/dockerd.log; exit 1', { timeoutMs: 90_000 });
+  if (up.exit_code !== 0) throw new Error(`dockerd did not start: ${up.stdout.slice(-500)}`);
+  // `services:` containers, on the host network: a job reaches them on
+  // localhost at the ports its workflow maps, same as on a hosted runner.
+  const seen = new Set<string>();
+  for (const [i, s] of services.entries()) {
+    const key = JSON.stringify(s);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const envArgs = Object.entries(s.env).map(([k, v]) => `-e ${sh(`${k}=${v}`)}`).join(' ');
+    const opts = (s.options ?? '').replace(/\s+/g, ' ').trim();
+    const r = await sbx.sh(`docker run -d --name svc${i} --network host ${envArgs} ${opts} ${sh(s.image)} >/dev/null && \
+for _ in $(seq 180); do h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' svc${i}); \
+[ "$h" = healthy ] || [ "$h" = none ] && exit 0; sleep 1; done; docker logs svc${i} 2>&1 | tail -20; exit 1`, { timeoutMs: 280_000 });
+    if (r.exit_code !== 0) throw new Error(`service ${s.image} did not become healthy: ${(r.stdout + r.stderr).slice(-500)}`);
+  }
+}
+
+// act --json prints one object per line; the job results are the lines that
+// carry jobResult.
+function parseResults(log: string): JobResult[] {
+  const out: JobResult[] = [];
+  for (const line of log.split('\n')) {
+    if (!line.includes('"jobResult"')) continue;
+    try {
+      const o = JSON.parse(line);
+      out.push({ job: o.jobID, name: o.job, matrix: o.matrix ?? {}, result: o.jobResult });
+    } catch { /* a job's own output that happens to contain the word */ }
+  }
+  return out;
+}
+
+// act --json log lines, rendered back to the readable form for people.
+function renderLog(log: string): string {
+  return log.split('\n').map(line => {
+    try { const o = JSON.parse(line); return `[${o.job ?? '-'}] ${o.msg ?? ''}`.trimEnd(); } catch { return line; }
+  }).join('\n');
+}
+
+export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput> {
+  const deadline = Date.now() + (input.timeoutMs ?? 90 * 60_000);
+  let sbx: Sandbox | undefined;
+  try {
+    sbx = await pt.sandboxes.create({
+      template: TEMPLATE_NAME,
+      cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
+      metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, workflow: input.unit.workflow, job: input.unit.job ?? '*' },
+      auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
+    }, { waitForRunning: true, waitTimeoutMs: 180_000 });
+
+    const auth = Buffer.from(`x-access-token:${input.cloneToken}`).toString('base64');
+    // The token goes in a one-shot header, never into .git/config where a
+    // workflow step could read it back.
+    const clone = await sbx.sh(`set -e
+mkdir -p /work/repo && cd /work/repo && git init -q
+git remote add origin https://github.com/${input.repo}.git
+git -c http.extraHeader=${sh(`Authorization: Basic ${auth}`)} fetch -q origin ${sh(input.sha)} '+refs/heads/*:refs/remotes/origin/*'
+git checkout -q --detach ${sh(input.sha)}
+git log -1 --format='%h %s'`, { timeoutMs: 280_000 });
+    if (clone.exit_code !== 0) throw new Error(`clone failed: ${(clone.stdout + clone.stderr).slice(-500)}`);
+
+    await startDocker(sbx, input.unit.services);
+
+    await sbx.files.write('/work/ci/secrets.env', dotenv(input.secrets));
+    await sbx.files.write('/work/ci/vars.env', dotenv(input.vars));
+    await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload));
+    const jobArg = input.unit.job ? `-j ${sh(input.unit.job)}` : '';
+    const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
+act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event.json \
+  --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
+  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json > /work/ci/act.log 2>&1`;
+    const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
+    let info = await proc.info();
+    while (info.running && Date.now() < deadline) info = await proc.info({ waitMs: 25_000 });
+    if (info.running) await proc.kill().catch(() => {});
+
+    const raw = new TextDecoder().decode(await sbx.files.read('/work/ci/act.log'));
+    const jobs = parseResults(raw);
+    const log = renderLog(raw);
+    if (info.running) return { ok: false, jobs, log, error: 'timed out' };
+    const ok = info.exit_code === 0 && jobs.length > 0 && jobs.every(j => j.result !== 'failure');
+    return { ok, jobs, log, error: ok ? undefined : `act exited ${info.exit_code}` };
+  } catch (e) {
+    return { ok: false, jobs: [], log: '', error: String(e).slice(0, 1000) };
+  } finally {
+    if (sbx) await pt.sandboxes.delete(sbx.id).catch(() => {});
+  }
+}

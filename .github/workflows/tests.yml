@@ -184,10 +184,11 @@ jobs:
           # MinIO withdrew its public images and binaries on 2026-09-24 (quay.io
           # 401, docker.io repository deleted, dl.min.io 410); this is Bitnami's
           # frozen MinIO build, pinned by digest.
-          docker run -d --name minio -p 19000:9000 \
+          # Host networking: CI sandboxes run Docker without bridge networking.
+          docker run -d --name minio --network host \
             -e MINIO_ROOT_USER="$PT_INT_S3_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$PT_INT_S3_SECRET_KEY" \
             --entrypoint minio bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20 \
-            server /bitnami/minio/data >/dev/null
+            server --address :19000 --console-address :19001 /bitnami/minio/data >/dev/null
           s3() { curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user "$PT_INT_S3_ACCESS_KEY:$PT_INT_S3_SECRET_KEY" "$@"; }
           for _ in $(seq 60); do s3 -X PUT "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null && break; sleep 1; done
           s3 -I "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null || { docker logs minio 2>&1 | tail -20; exit 1; }
