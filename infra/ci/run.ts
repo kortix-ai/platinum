@@ -48,6 +48,10 @@ export function matchesResult(result: JobResult, job: string, workflowName: stri
   );
 }
 
+// Platinum runner labels (infra/ci-runners) run here the same way as
+// ubuntu-latest, so a workflow that has moved onto them still gets checked.
+const RUNNER_LABELS = ['platinum-2vcpu-ubuntu-2404', 'platinum-4vcpu-ubuntu-2404', 'platinum-8vcpu-ubuntu-2404'];
+
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const dotenv = (m: Record<string, string>) =>
   Object.entries(m).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('\n') + '\n';
@@ -296,7 +300,7 @@ HOME="$(getent passwd "$(id -u)" | cut -d: -f6)" \
 ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(workflowPath)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
   --env PT_BUILD_DOCKER_NETWORK=host \
-  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
+  -P ubuntu-latest=-self-hosted ${RUNNER_LABELS.map(l => `-P ${l}=-self-hosted`).join(' ')} --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
     signal.throwIfAborted();
     const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
     progress('checks');
