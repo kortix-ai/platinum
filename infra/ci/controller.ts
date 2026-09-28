@@ -46,8 +46,9 @@ const ONLY_PULLS = process.env.CI_PULLS ? new Set(process.env.CI_PULLS.split(','
 const POLL_MS = Number(process.env.POLL_MS ?? 30_000);
 const opt = (k: string) => (process.env[k] ? Number(process.env[k]) : undefined);
 const SIZE = { cpu: opt('CI_CPU'), ramMb: opt('CI_RAM_MB'), diskGb: opt('CI_DISK_GB') };
-// A pending status older than this belongs to a run a restart abandoned.
-const STALE_PENDING_MS = 2 * 60 * 60_000;
+// A pending status from before this process started belongs to a run a
+// restart abandoned: nothing will ever finish it.
+const PROCESS_START = Date.now();
 // Branch pushes map to GitHub Environments the way the deploy workflows do.
 const BRANCH_ENV: Record<string, string> = { main: 'Development', staging: 'Staging', prod: 'Production' };
 
@@ -130,8 +131,9 @@ function suffixFor(ev: CiEvent): string {
   }
 }
 
-function plan(wf: Workflow, suffix: string): Planned[] {
-  return unitsFor(wf.path, wf.doc).map(unit => {
+function plan(wf: Workflow, all: Workflow[], suffix: string): Planned[] {
+  const resolve = (path: string) => all.find(w => w.path === path)?.doc;
+  return unitsFor(wf.path, wf.doc, resolve).map(unit => {
     const jobs = unit.job ? [[unit.job, wf.doc.jobs![unit.job]] as const] : Object.entries(wf.doc.jobs ?? {});
     const contexts = unit.job
       ? jobs.flatMap(([id, j]) => contextsFor(id, j, unit.matrix).map(c => ({ ...c, job: id })))
@@ -200,21 +202,35 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
   for (const s of existing) if (!latest.has(s.context)) latest.set(s.context, s); // newest first
   for (const wf of wfs) {
     if (onlyWorkflow ? wf.path !== onlyWorkflow && !wf.path.endsWith(`/${onlyWorkflow}`) : !workflowTriggered(wf.doc.on, ev)) continue;
-    const planned = plan(wf, suffixFor(ev)).filter(p => {
-      const key = `${sha}|${wf.path}|${p.unit.job ?? '*'}|${JSON.stringify(p.unit.matrix ?? {})}`;
-      if (inFlight.has(key)) return false;
-      const done = p.contexts.every(c => {
-        const s = latest.get(c.context);
-        return s && !(s.state === 'pending' && Date.now() - Date.parse(s.created_at) > STALE_PENDING_MS);
-      });
+    const suffix = suffixFor(ev);
+    // The key carries the suffix: the same commit running on main must not
+    // hide its promotion to staging.
+    const keyOf = (p: Planned) => `${sha}|${suffix}|${wf.path}|${p.unit.job ?? '*'}|${JSON.stringify(p.unit.matrix ?? {})}`;
+    const abandoned: Planned[] = [];
+    const planned = plan(wf, wfs, suffix).filter(p => {
+      if (inFlight.has(keyOf(p))) return false;
+      const isAbandoned = (s?: { state: string; created_at: string }) =>
+        s?.state === 'pending' && Date.parse(s.created_at) < PROCESS_START;
+      if (p.contexts.some(c => isAbandoned(latest.get(c.context)))) {
+        // Checks are rerun. A deploy is not: it may have got partway, so it
+        // is reported and left to an operator to dispatch again.
+        if (ev.name === 'pull_request') return true;
+        abandoned.push(p);
+        return false;
+      }
+      const done = p.contexts.every(c => latest.has(c.context));
       // Manual and scheduled runs always run; commit-driven ones run once per commit.
       return !done || ev.name === 'workflow_dispatch' || ev.name === 'schedule';
     });
+    for (const p of abandoned) {
+      for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'Abandoned: the CI controller restarted mid-run; dispatch to retry');
+      log('abandoned', { sha: sha.slice(0, 8), workflow: wf.path, job: p.unit.job ?? '*' });
+    }
     if (!planned.length) continue;
 
     const runId = randomBytes(16).toString('hex');
     const url = PUBLIC_URL ? `${PUBLIC_URL}/logs/${runId}` : undefined;
-    const keys = planned.map(p => `${sha}|${wf.path}|${p.unit.job ?? '*'}|${JSON.stringify(p.unit.matrix ?? {})}`);
+    const keys = planned.map(keyOf);
     keys.forEach(k => inFlight.add(k));
     for (const p of planned) for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Queued on Platinum', url);
 
@@ -283,25 +299,34 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
 // ─── event sources ─────────────────────────────────────────────────────────
 
 const STATE_FILE = join(DATA_DIR, 'state.json');
-const state: { branches: Record<string, string>; pulls: Record<string, string>; lastCron?: string } =
-  existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : { branches: {}, pulls: {} };
+const state: { branches: Record<string, string>; before: Record<string, string>; pulls: Record<string, string>; lastCron?: string } =
+  { branches: {}, before: {}, pulls: {}, ...(existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : {}) };
+// The first poll after a start reschedules every head it already knows: the
+// commit statuses decide what is done, and what a restart abandoned gets
+// picked up instead of staying pending forever.
+let firstBranchPass = true;
+let firstPullPass = true;
 const saveState = () => writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
 
 async function pollBranches() {
   for (const branch of BRANCHES) {
     const sha = await gh.branchHead(branch);
-    if (!sha || state.branches[branch] === sha) continue;
-    const before = state.branches[branch];
+    if (!sha) continue;
+    const seen = state.branches[branch];
     // First sight of a branch records its head without running anything, so
     // starting the controller never redeploys what is already deployed.
-    if (!before) { state.branches[branch] = sha; saveState(); continue; }
+    if (!seen) { state.branches[branch] = sha; saveState(); continue; }
+    if (seen === sha && !(firstBranchPass && state.before[branch])) continue;
+    const before = seen === sha ? state.before[branch] : seen;
     const changed = await gh.changedFiles(before, sha).catch(() => null);
     await schedule({ name: 'push', branch, changed }, sha, `refs/heads/${branch}`,
       { ref: `refs/heads/${branch}`, before, after: sha, repository: { full_name: REPO } },
       BRANCH_ENV[branch] ?? null);
     state.branches[branch] = sha;
+    state.before[branch] = before;
     saveState();
   }
+  firstBranchPass = false;
 }
 
 async function pollPulls() {
@@ -312,9 +337,10 @@ async function pollPulls() {
     open.add(key);
     if (ONLY_PULLS && !ONLY_PULLS.has(key)) continue;
     // Only this repository's branches: a fork's code never gets the secrets.
-    if (pr.head.repo?.full_name !== REPO || state.pulls[key] === pr.head.sha) continue;
+    if (pr.head.repo?.full_name !== REPO) continue;
+    if (state.pulls[key] === pr.head.sha && !firstPullPass) continue;
     const action = state.pulls[key] ? 'synchronize' : 'opened';
-    const changed = (await gh.changedFiles(pr.base.ref, pr.head.sha).catch(() => null)) ?? [];
+    const changed = await gh.changedFiles(pr.base.ref, pr.head.sha).catch(() => null);
     await schedule({ name: 'pull_request', action, base: pr.base.ref, changed }, pr.head.sha, `refs/pull/${pr.number}/head`, {
       action, number: pr.number,
       pull_request: { number: pr.number, head: { sha: pr.head.sha, ref: pr.head.ref }, base: { sha: pr.base.sha, ref: pr.base.ref }, title: pr.title, user: pr.user },
@@ -324,6 +350,7 @@ async function pollPulls() {
     saveState();
   }
   for (const k of Object.keys(state.pulls)) if (!open.has(k)) delete state.pulls[k];
+  firstPullPass = false;
 }
 
 async function pollSchedule() {

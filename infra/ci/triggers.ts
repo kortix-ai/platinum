@@ -7,8 +7,10 @@
 import { Glob } from 'bun';
 
 export type CiEvent =
-  | { name: 'push'; branch: string; changed: string[] | null } // null = unknown (new branch): paths filters pass
-  | { name: 'pull_request'; action: 'opened' | 'synchronize' | 'reopened'; base: string; changed: string[] }
+  // changed: null = unknown (compare failed or truncated): paths filters pass,
+  // so a workflow runs rather than silently skipping.
+  | { name: 'push'; branch: string; changed: string[] | null }
+  | { name: 'pull_request'; action: 'opened' | 'synchronize' | 'reopened'; base: string; changed: string[] | null }
   | { name: 'schedule'; at: Date }
   | { name: 'workflow_dispatch' };
 

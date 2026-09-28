@@ -55,13 +55,27 @@ export function matrixLegs(job: Record<string, unknown>): Array<Record<string, u
 // Workflows whose jobs depend on each other run as one unit; everything else
 // runs one sandbox per job, and per matrix leg, as on hosted runners (legs
 // sharing a machine also race on the setup-* tool cache).
-export function unitsFor(path: string, wf: { jobs?: Record<string, Record<string, unknown>> }): Unit[] {
+//
+// A unit's services include those of the local workflows its jobs call
+// (`uses: ./…`); `resolve` looks those up by repo path.
+export function unitsFor(
+  path: string,
+  wf: { jobs?: Record<string, Record<string, unknown>> },
+  resolve: (path: string) => { jobs?: Record<string, Record<string, unknown>> } | undefined = () => undefined,
+): Unit[] {
   const jobs = Object.entries(wf.jobs ?? {});
-  const services = (j: Record<string, unknown>): Service[] =>
-    Object.values((j.services ?? {}) as Record<string, { image: string; env?: Record<string, unknown>; options?: string }>)
+  const services = (j: Record<string, unknown>, seen = new Set<string>()): Service[] => {
+    if (typeof j.uses === 'string' && j.uses.startsWith('./')) {
+      const target = j.uses.slice(2).replace(/@.*$/, '');
+      if (seen.has(target)) return [];
+      seen.add(target);
+      return Object.values(resolve(target)?.jobs ?? {}).flatMap(inner => services(inner, seen));
+    }
+    return Object.values((j.services ?? {}) as Record<string, { image: string; env?: Record<string, unknown>; options?: string }>)
       .map(s => ({ image: s.image, env: Object.fromEntries(Object.entries(s.env ?? {}).map(([k, v]) => [k, String(v)])), options: s.options }));
+  };
   // GitHub's default is 360; a whole-workflow unit gets the sum, since its
-  // jobs may run one after another.
+  // jobs run one after another.
   const minutes = (j: Record<string, unknown>) => (typeof j['timeout-minutes'] === 'number' ? j['timeout-minutes'] : 360);
   const coupled = jobs.some(([, j]) => j.needs || typeof j.uses === 'string');
   if (coupled) {
@@ -156,7 +170,10 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000 });
     await sbx.files.write('/work/ci/vars.env', dotenv(input.vars));
     await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload));
     const jobArg = [
-      input.unit.job ? `-j ${sh(input.unit.job)}` : '',
+      // A whole-workflow unit runs its jobs one at a time: on a hosted runner
+      // each job has its own services and tool cache, and here they share one
+      // sandbox.
+      input.unit.job ? `-j ${sh(input.unit.job)}` : '--concurrent-jobs 1',
       ...Object.entries(input.unit.matrix ?? {}).map(([k, v]) => `--matrix ${sh(`${k}:${v}`)}`),
     ].join(' ');
     // ACT_HOST_NO_PTY: steps get an empty stdin, as on hosted runners (see
