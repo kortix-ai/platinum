@@ -1,7 +1,12 @@
 // Runs the runner controller in a persistent Platinum sandbox.
 //
 //   PT_API_URL=… PT_TOKEN=… GH_TOKEN=… GH_REPO=kortix-ai/platinum GH_ORG=kortix-ai \
+//   GH_APP_ID=… GH_APP_KEY_FILE=path/to/app.pem \
 //     bun infra/ci-runners/deploy.ts [git ref, default main]
+//
+// GH_TOKEN (read access to the repository) fetches the code. With GH_APP_ID
+// the controller authenticates as the App and GH_TOKEN stays out of the
+// sandbox; without it, GH_TOKEN is the controller's token too.
 //
 // Creates (or reuses) the sandbox platinum-ci-runners in the API key's org,
 // checks out the ref, writes the controller's env, and (re)starts the
@@ -9,6 +14,7 @@
 // newer ref. Build the runner template (template.ts) on the same Platinum
 // first. Extra controller settings (MAX_RUNNERS, MIN_IDLE, IDLE_TTL_MINUTES,
 // POLL_MS) are passed through when set.
+import { readFileSync } from 'node:fs';
 import { Platinum, type Sandbox } from '../../packages/sdk-ts/src/index.ts';
 import { TEMPLATE_NAME } from './template.ts';
 
@@ -48,11 +54,18 @@ mkdir -p /opt/platinum-ci && cd /opt/platinum-ci
 git -c http.extraHeader='Authorization: Basic ${auth}' fetch -q --depth 1 origin '${ref}'
 git checkout -q --force FETCH_HEAD && git log -1 --format='%h %s'`));
 
-const env: Record<string, string> = { GH_REPO: repo, GH_TOKEN: ghToken, PT_API_URL: pt.apiUrl, PT_TOKEN: need('PT_TOKEN') };
+const env: Record<string, string> = { GH_REPO: repo, PT_API_URL: pt.apiUrl, PT_TOKEN: need('PT_TOKEN') };
 for (const k of ['GH_ORG', 'MAX_RUNNERS', 'MIN_IDLE', 'IDLE_TTL_MINUTES', 'POLL_MS', 'MAX_JOB_MINUTES']) {
   if (process.env[k]) env[k] = process.env[k]!;
 }
 await run('mkdir -p /etc/platinum /var/log/platinum-ci && chmod 0700 /etc/platinum');
+if (process.env.GH_APP_ID) {
+  await sbx.files.write('/etc/platinum/ci-runners-app.pem', readFileSync(need('GH_APP_KEY_FILE'), 'utf8'));
+  await run('chmod 0600 /etc/platinum/ci-runners-app.pem');
+  Object.assign(env, { GH_APP_ID: process.env.GH_APP_ID, GH_APP_KEY_FILE: '/etc/platinum/ci-runners-app.pem' });
+} else {
+  env.GH_TOKEN = ghToken;
+}
 await sbx.files.write('/etc/platinum/ci-runners.env', Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\n') + '\n');
 await run('chmod 0600 /etc/platinum/ci-runners.env');
 

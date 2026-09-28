@@ -19,17 +19,23 @@
 // Required env:
 //   PT_API_URL, PT_TOKEN   Platinum API and an API key for the org that owns the runners
 //   GH_REPO                owner/repo whose queued jobs the controller serves
-//   GH_TOKEN               fine-grained token: repository Actions: read (sees queued
-//                          jobs) and, with GH_ORG, the organization permission
-//                          Self-hosted runners: read and write (registers runners).
-//                          Without GH_ORG, runners register to the repository,
-//                          which needs repository Administration: write instead.
+//   GH_APP_ID, GH_APP_KEY_FILE
+//                          a GitHub App installed on GH_ORG (or GH_REPO) with
+//                          repository Actions: read (sees queued jobs) and the
+//                          organization permission Self-hosted runners: read and
+//                          write (registers runners). Without GH_ORG, runners
+//                          register to the repository, which needs repository
+//                          Administration: write instead.
+//   GH_TOKEN               instead of the App: a token with the same permissions.
+//                          Only an organization owner's token can hold them.
 //   GH_ORG                 register runners at this organization (recommended: it
 //                          needs only the runners permission)
 // Optional env:
 //   RUNNER_TEMPLATE (template.ts), MIN_IDLE (0 per label), MAX_RUNNERS (20),
 //   IDLE_TTL_MINUTES (10), POLL_MS (10000), MAX_JOB_MINUTES (360),
 //   ONCE=1 (single tick, for testing)
+import { createSign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { Platinum, type SandboxState } from '../../packages/sdk-ts/src/index.ts';
 import { TEMPLATE_NAME } from './template.ts';
 
@@ -44,7 +50,9 @@ const ORG = process.env.GH_ORG;
 // Where runners register: the organization needs only its narrow
 // Self-hosted runners permission; a repository needs Administration.
 const RUNNERS = ORG ? `/orgs/${ORG}/actions/runners` : `/repos/${REPO}/actions/runners`;
-const GH_TOKEN = env('GH_TOKEN');
+const GH_APP_ID = process.env.GH_APP_ID;
+const GH_APP_KEY = GH_APP_ID ? readFileSync(env('GH_APP_KEY_FILE'), 'utf8') : undefined;
+const GH_TOKEN = GH_APP_ID ? undefined : env('GH_TOKEN');
 const TEMPLATE = env('RUNNER_TEMPLATE', TEMPLATE_NAME);
 const MIN_IDLE = Number(env('MIN_IDLE', '0'));
 const MAX_RUNNERS = Number(env('MAX_RUNNERS', '20'));
@@ -82,9 +90,35 @@ const log = (msg: string, extra: Record<string, unknown> = {}) =>
 // pushes nearly every poll is a 304.
 const etags = new Map<string, { etag: string; body: unknown }>();
 
+const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
+
+// An installation token lives an hour; renew it with five minutes to spare.
+let appToken: { token: string; expires: number } | undefined;
+
+async function ghToken(): Promise<string> {
+  if (GH_TOKEN) return GH_TOKEN;
+  if (appToken && appToken.expires - Date.now() > 5 * 60_000) return appToken.token;
+  const now = Math.floor(Date.now() / 1000);
+  const unsigned = `${b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))}.${b64url(JSON.stringify({ iat: now - 60, exp: now + 540, iss: GH_APP_ID }))}`;
+  const jwt = `${unsigned}.${b64url(createSign('RSA-SHA256').update(unsigned).sign(GH_APP_KEY!))}`;
+  const app = async <T>(method: string, path: string): Promise<T> => {
+    const r = await fetch(`https://api.github.com${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${jwt}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+    });
+    const text = await r.text();
+    if (!r.ok) throw new Error(`GitHub App ${method} ${path}: ${r.status} ${text.slice(0, 300)}`);
+    return JSON.parse(text) as T;
+  };
+  const inst = await app<{ id: number }>('GET', ORG ? `/orgs/${ORG}/installation` : `/repos/${REPO}/installation`);
+  const t = await app<{ token: string; expires_at: string }>('POST', `/app/installations/${inst.id}/access_tokens`);
+  appToken = { token: t.token, expires: Date.parse(t.expires_at) };
+  return t.token;
+}
+
 async function gh<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${GH_TOKEN}`,
+    Authorization: `Bearer ${await ghToken()}`,
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
   };
