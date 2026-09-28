@@ -219,8 +219,12 @@ async function spawn(label: string): Promise<void> {
       auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
     }, { waitForRunning: true, waitTimeoutMs: 120_000 });
     id = sbx.id;
+    // GitHub's hosted runners work in /home/runner/work. actions/cache stores
+    // paths relative to the workspace, so a cache saved there (setup-bun's
+    // ~/.bun, Go's module cache) restores to the wrong place from any other
+    // depth.
     const jit = await gh<{ encoded_jit_config: string }>('POST', `${RUNNERS}/generate-jitconfig`, {
-      name: runnerName(sbx.id), runner_group_id: 1, labels: [label], work_folder: '_work',
+      name: runnerName(sbx.id), runner_group_id: 1, labels: [label], work_folder: '/home/runner/work',
     });
     const proc = await sbx.process.start({ cmd: ['/opt/ci/run-job.sh'] });
     await proc.stdin(jit.encoded_jit_config + '\n', { close: true });
