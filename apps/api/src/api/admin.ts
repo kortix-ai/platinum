@@ -27,6 +27,8 @@ import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
 import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
+import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
+import { hostHealthGate, ramAllocRatio, cpuAllocRatio } from '../scheduler';
 import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
@@ -1292,7 +1294,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       db.execute(sql`
         SELECT h.id, h.region, h.zone, h.family, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
-               h.disk_total_gb, h.disk_allocated_gb,
+                h.disk_total_gb, h.disk_allocated_gb,
+                (h.state = 'ready' AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
+                  AND (${hostHealthGate()})) AS placement_healthy,
                (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
                -- Measured host memory pressure. NULL until the agent on that
                -- host rolls, and NULL must render as "n/a" rather than 0 — the
@@ -1318,12 +1322,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
       db.execute(sql`
-        SELECT created_at, org_id, resource_id, ip
+        SELECT created_at, org_id, resource_id, ip,
+               metadata->'excluded_hosts' AS excluded_hosts
           FROM audit_events
          WHERE action = 'sandbox.create.no_capacity'
            AND created_at > NOW() - INTERVAL '1 hour'
-         ORDER BY created_at DESC
-         LIMIT 50
+         ORDER BY created_at DESC, id DESC
+         LIMIT 51
       `),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
@@ -1351,7 +1356,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (fr-par / waw-3) so the admin shows "which region is this" at a glance —
     // the DC code alone wasn't obviously a region. family is the CPU-compat
     // group (e.g. intel-haswell-fr-par) now selected by the query above.
-    const hosts = (hostRows as any[]).map((h) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
+    const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
+    const std_cpu = parseInt(process.env.PT_STD_SANDBOX_CPU ?? '1');
+    const allowance = allocationHeadroom(hostRows as any[], ramAllocRatio(), cpuAllocRatio(), std_ram_mb, std_cpu);
+    const hosts = allowance.hosts.map((h: any) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
     const ram_total_mb       = hosts.reduce((a, h) => a + (h.ram_total_mb ?? 0), 0);
@@ -1389,38 +1397,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : null;
     const mem_used_pct_max = realMemVals.length ? Math.max(...realMemVals) : null;
 
-    // Headroom: how many more "standard" 256MB-1c sandboxes fit cluster-wide
-    // and per-host. Standard size is operator-tunable via env var.
-    const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
-    const std_cpu    = parseInt(process.env.PT_STD_SANDBOX_CPU   ?? '1');
-    const ramFree    = ram_total_mb - ram_allocated_mb;
-    const cpuFree    = cpu_total - cpu_allocated;
-    const headroom_std = Math.min(
-      std_ram_mb > 0 ? Math.floor(ramFree / std_ram_mb) : 0,
-      std_cpu    > 0 ? Math.floor(cpuFree / std_cpu)    : 0,
-    );
-
-    // Recommendation logic. Tunable thresholds, but a 50k-star repo isn't
-    // going to want this configured — defaults match what operators expect.
-    const noCapLastHour = (noCapRows as any[]).length;
-    const noCapLast5Min = (noCapRows as any[]).filter(r =>
-      Date.now() - new Date(r.created_at).getTime() < 5 * 60 * 1000).length;
-    const busiestRamPct = hosts.reduce((m, h) => Math.max(m,
-      h.ram_total_mb ? Math.round(100 * h.ram_allocated_mb / h.ram_total_mb) : 0), 0);
-    let action: 'ok' | 'consider' | 'buy_now' = 'ok';
-    let reason = 'cluster has room';
-    if (noCapLast5Min > 0 || ram_pct > 90 || (hosts_ready > 0 && hosts.every(h =>
-        h.ram_total_mb && (100 * h.ram_allocated_mb / h.ram_total_mb) > 85))) {
-      action = 'buy_now';
-      reason = noCapLast5Min > 0
-        ? `${noCapLast5Min} schedule rejection(s) in the last 5 min`
-        : `cluster RAM at ${ram_pct}% allocated, every host above 85%`;
-    } else if (ram_pct > 70 || busiestRamPct > 80 || noCapLastHour > 0) {
-      action = 'consider';
-      reason = noCapLastHour > 0
-        ? `${noCapLastHour} schedule rejection(s) in the last hour`
-        : `busiest host at ${busiestRamPct}%, cluster at ${ram_pct}% RAM`;
-    }
+    const headroom_std = allowance.headroom;
 
     return c.json(mergeRegionalCapacity({
       now: new Date().toISOString(),
@@ -1460,9 +1437,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         std_ram_mb, std_cpu,
       },
       hosts: camelizeAll(hosts),
-      recent_no_capacity: camelizeAll(noCapRows as any[]),
+      recent_no_capacity: camelizeAll((noCapRows as any[]).slice(0, 50)),
+      rejection_summary: rejectionSummary(noCapRows as any[]),
       hourly_created: (hourlyRows as any[]).map(r => ({ hour: r.hour, n: r.n })),
-      recommendation: { action, reason },
+      recommendation: allowance.recommendation,
     }, peers, publicRegionForDatacenter(PT_REGION) ?? PT_HOME_REGION));
   })
 

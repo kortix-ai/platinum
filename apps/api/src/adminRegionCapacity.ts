@@ -8,6 +8,7 @@ export type RegionalCapacity = {
   cluster: Record<string, number | null>;
   hosts: Row[];
   recent_no_capacity: Row[];
+  rejection_summary?: { last_hour: number; last_hour_exact: boolean; last_5_min: number; last_5_min_exact: boolean };
   hourly_created: Array<{ hour: string | Date; n: number }>;
   recommendation: { action: string; reason: string };
 };
@@ -90,7 +91,7 @@ export function mergeRegionalCapacity(local: RegionalCapacity, replies: RegionRe
   const worst = capacities.reduce((a, b) => priority[b.data.recommendation.action] > priority[a.data.recommendation.action] ? b : a);
   const recommendation = { ...worst.data.recommendation };
   if (capacities.length > 1) recommendation.reason = recommendation.action === 'ok'
-    ? 'all responding regions have room' : `${worst.region}: ${recommendation.reason}`;
+    ? 'CPU/RAM allowance available in responding regions; request-specific gates still apply' : `${worst.region}: ${recommendation.reason}`;
   return {
     ...local, cluster, hosts, recommendation,
     hourly_created: [...hourly].sort(([a], [b]) => a.localeCompare(b)).map(([hour, n]) => ({ hour, n })),

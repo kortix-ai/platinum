@@ -194,7 +194,10 @@ export const hostHealthGate = () => sql`
  * uses scheduleOnHost's raw RAM ceiling and narrower health gates.
  * This diagnostic must never turn a 503 into a 500.
  */
-export type PlacementExclusion = { host_id: string; reason: string };
+export type PlacementExclusion = {
+  host_id: string; reason: string;
+  ram_allocated_mb: number; ram_limit_mb: number;
+};
 export type PlacementExclusionRequest = {
   cpu: number; ramMb: number; diskGb: number; gpus?: number;
   pinnedHostId?: string | null;
@@ -207,7 +210,8 @@ export async function placementExclusions(
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   const pinned = Boolean(req?.pinnedHostId);
   const rows = await dbOrTx.execute(sql`
-    SELECT id AS host_id,
+    SELECT id AS host_id, ram_allocated_mb,
+           ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 AS ram_limit_mb,
            CASE
              WHEN COALESCE(metadata->>'cordoned', '') = 'true'
                THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
@@ -245,9 +249,10 @@ export async function placementExclusions(
      ORDER BY id
      LIMIT 64
   `).catch(() => []);
-  return ((rows ?? []) as Array<{ host_id: string; reason: string | null }>)
+  return ((rows ?? []) as Array<Omit<PlacementExclusion, 'reason'> & { reason: string | null }>)
     .filter((r) => Boolean(r.reason))
-    .map((r) => ({ host_id: r.host_id, reason: r.reason as string }));
+    .map((r) => ({ host_id: r.host_id, reason: r.reason as string,
+      ram_allocated_mb: Number(r.ram_allocated_mb), ram_limit_mb: Number(r.ram_limit_mb) }));
 }
 
 // Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in

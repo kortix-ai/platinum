@@ -3135,9 +3135,9 @@ const fmtBytesMB = (mb) => {
 const RecBanner = ({ rec }) => {
   if (!rec) return null;
   const tone = {
-    ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2,   tag: 'cluster ok' },
-    consider: { cls: 'border-amber-700/40   bg-amber-950/30   text-amber-300',   Icon: AlertTriangle,  tag: 'consider buying' },
-    buy_now:  { cls: 'border-red-700/40     bg-red-950/30     text-red-300',     Icon: AlertCircle,    tag: 'add capacity now' },
+    ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2,   tag: 'allocation headroom available' },
+    consider: { cls: 'border-amber-700/40   bg-amber-950/30   text-amber-300',   Icon: AlertTriangle,  tag: 'review placement' },
+    buy_now:  { cls: 'border-red-700/40     bg-red-950/30     text-red-300',     Icon: AlertCircle,    tag: 'allocation headroom exhausted' },
   }[rec.action] || { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: rec.action };
   return html`
     <div class=${`flex flex-wrap items-center gap-x-3 gap-y-1 border px-4 py-3 ${tone.cls}`}>
@@ -3226,6 +3226,7 @@ const HostBars = ({ hosts, memRefusePct }) => {
               <div>
                 <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM sold</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
                 <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
+                ${h.ramLimitMb != null && html`<div class="mt-1 text-zinc-500">new-placement limit ${(h.ramLimitMb/1024).toFixed(1)} GiB · ${(h.ramHeadroomMb/1024).toFixed(1)} GiB allowance left</div>`}
               </div>
               <div>
                 <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM real${memRefused ? html` <span class="text-red-400">· refused</span>` : ''}</span><span class="text-zinc-300 tabular-nums">${realMem == null ? '— · n/a' : `${realMem.toFixed(0)}% · gate ${memGate ?? '—'}%`}</span></div>
@@ -3255,6 +3256,8 @@ const CapacityView = ({ token, overview }) => {
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
   const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
+  const rejectionSummary = data.rejection_summary;
+  const recentFailures = rejectionSummary?.last_5_min || 0;
   const datacenters = groupHostsByDatacenter(hosts);
   const incomplete = !!data.unavailableRegions?.length;
   // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
@@ -3278,6 +3281,9 @@ const CapacityView = ({ token, overview }) => {
         Regional capacity incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Totals include responding regions only.
       </div>`}
       ${!incomplete || recommendation.action !== 'ok' ? html`<${RecBanner} rec=${recommendation} />` : null}
+      ${recentFailures > 0 && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
+        ${recentFailures}${rejectionSummary.last_5_min_exact ? '' : '+'} placement rejection(s) in the last 5 minutes. Inspect the recorded reasons below; current headroom does not explain past failures.
+      </div>`}
 
       <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-2">
         <${Stat} label="RAM sold"    value=${html`<span class=${pctColor(cc.ram_pct)}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
@@ -3291,7 +3297,7 @@ const CapacityView = ({ token, overview }) => {
         <${Stat} label="CPU real"    value=${html`<span class=${pctColor(realCpu)}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
         <${Stat} label="running"      value=${cc.running_sbx} sub=${provisioning ? `+${provisioning} provisioning` : 'compute units'} />
-        <${Stat} label="headroom"     value=${cc.headroom_std ?? '—'} sub=${cc.headroom_std == null ? 'regional standard sizes differ' : `× ${cc.std_ram_mb} MiB / ${cc.std_cpu} vCPU`} />
+        <${Stat} label="CPU/RAM slots" value=${cc.headroom_std ?? '—'} sub=${cc.headroom_std == null ? 'regional standard sizes differ' : `× ${cc.std_ram_mb} MiB / ${cc.std_cpu} vCPU · other placement gates apply`} />
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-2">
@@ -3312,19 +3318,26 @@ const CapacityView = ({ token, overview }) => {
       </div>
 
       <${Card} title="recent 'no capacity' rejections · last hour">
+        <div aria-label="Placement rejection history" class="px-3 py-2 text-[11px] text-zinc-500">
+          ${rejectionSummary ? `${rejectionSummary.last_hour}${rejectionSummary.last_hour_exact ? '' : '+'} rejected attempts in the last hour · ` : ''}newest 50 shown · retries count separately · recorded after refusal
+        </div>
         ${(nc || []).length === 0
-          ? html`<div class="p-4 text-[11px] text-zinc-600">no schedule failures — every create has placed cleanly</div>`
+          ? html`<div class="p-4 text-[11px] text-zinc-600">no recorded no-capacity rejections in the last hour</div>`
           : html`
             <div class="table-scroll">
             <table class="w-full text-[11px]">
               <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-                <th class="py-1.5 px-3">when</th><th>org</th><th>requested shape</th><th class="px-3">source IP</th>
+                <th class="py-1.5 px-3">when (UTC)</th><th>org</th><th>requested shape</th><th class="px-3">recorded reason</th><th class="px-3">source IP</th>
               </tr></thead>
               <tbody>${nc.map((r, i) => html`
                 <tr key=${i} class="border-b border-zinc-900">
                   <td class="py-1 px-3 text-zinc-500 tabular-nums">${new Date(r.createdAt).toISOString().slice(11,19)}</td>
                   <td class="font-mono text-zinc-400">${(r.orgId || '').slice(0, 18)}</td>
                   <td class="font-mono text-amber-400">${r.resourceId || ''}</td>
+                  <td class="px-3 text-zinc-400">${r.excludedHosts?.length ? html`<details>
+                    <summary>${[...new Set(r.excludedHosts.map(h => h.reason))].join(', ')}</summary>
+                    ${r.excludedHosts.map(h => html`<div key=${h.host_id} class="py-1 font-mono text-[10px]">${h.host_id}: ${h.reason}${h.ram_limit_mb != null ? ` · RAM ${(h.ram_allocated_mb/1024).toFixed(1)} / ${(h.ram_limit_mb/1024).toFixed(1)} GiB limit` : ''}</div>`)}
+                  </details>` : 'reason not recorded'}</td>
                   <td class="text-zinc-500">${r.ip || ''}</td>
                 </tr>`)}
               </tbody>
