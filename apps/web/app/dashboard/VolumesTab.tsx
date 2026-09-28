@@ -1065,8 +1065,10 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
 // ── sync mode ───────────────────────────────────────────────────────────────
 
 const SYNC_MODES = [
-  { id: 'drive', label: 'Drive', blurb: 'Syncs on its own. Every sandbox sees changes within seconds, with no commit or pull. If two edit the same file, both versions are kept.' },
-  { id: 'git', label: 'Git', blurb: 'You commit and pull. A sandbox sees others\' changes when it pulls, and the last commit wins a file two changed.' },
+  { id: 'drive', label: 'Drive', points: ['Syncs automatically', 'Changes everywhere in seconds', 'Conflicts keep both copies'],
+    blurb: 'Syncs automatically: every sandbox sees changes within seconds, and a file two changed is kept twice.' },
+  { id: 'git', label: 'Git', points: ['You commit and pull', 'Full history of commits', 'Last commit wins a conflict'],
+    blurb: 'You commit and pull: sandboxes see changes when they pull, and the last commit wins a file two changed.' },
 ] as const;
 
 function SyncModePicker({ value, onChange }: { value: string; onChange: (m: string) => void }) {
@@ -1076,13 +1078,15 @@ function SyncModePicker({ value, onChange }: { value: string; onChange: (m: stri
       return h('button', {
         key: m.id, type: 'button', role: 'radio', 'aria-checked': on, onClick: () => onChange(m.id),
         className: 'text-left flex flex-col justify-start h-full border px-3 py-2.5 transition-colors ' +
-          (on ? 'border-zinc-300 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
+          (on ? 'border-violet-400/70 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
       },
         h('div', { className: 'ea flex justify-center py-2 mb-1.5 border-b border-zinc-900' }, m.id === 'drive' ? h(DriveArt) : h(GitArt)),
         h('div', { className: 'flex items-center gap-2 text-[13px] text-zinc-100' },
-          h('span', { className: 'inline-block h-2.5 w-2.5 rounded-full border ' + (on ? 'border-zinc-200 bg-zinc-200' : 'border-zinc-600') }),
+          h('span', { className: 'inline-block h-2.5 w-2.5 rounded-full border ' + (on ? 'border-violet-400 bg-violet-400' : 'border-zinc-600') }),
           m.label, m.id === 'drive' ? h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-500' }, 'default') : null),
-        h('div', { className: 'text-[11.5px] text-zinc-500 leading-relaxed mt-1' }, m.blurb));
+        h('ul', { className: 'mt-1.5 space-y-0.5' },
+          m.points.map(pt => h('li', { key: pt, className: 'flex items-center gap-1.5 text-[11.5px] text-zinc-400' },
+            h('span', { className: 'inline-block h-1 w-1 shrink-0 ' + (on ? 'bg-violet-400' : 'bg-zinc-600') }), pt))));
     }));
 }
 
@@ -1143,58 +1147,41 @@ function SyncModeRow({ api, ui, v, onChanged }: any) {
 }
 
 // ── sync mode art ───────────────────────────────────────────────────────────
-// Same isometric grayscale as the empty state, one accent each, theme via .ea.
+// Same grayscale as the empty state with the violet accent, theme via .ea.
 
 const MODE_ART_CSS = `
-@keyframes drive-flow { to { stroke-dashoffset: -24 } }
-@keyframes git-head { 0%, 100% { opacity: .35 } 50% { opacity: 1 } }
-.drive-flow { stroke-dasharray: 4 4; animation: drive-flow 1.6s linear infinite; }
-.git-head { animation: git-head 2.4s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { .drive-flow, .git-head { animation: none; } }
+@keyframes drive-spin { to { transform: rotate(360deg) } }
+.drive-spin { animation: drive-spin 6s linear infinite; transform-box: fill-box; transform-origin: center; }
+@media (prefers-reduced-motion: reduce) { .drive-spin { animation: none; } }
 `;
 
-/** Drive: one volume, changes flowing in and out of it on their own. */
+/** Drive: a volume with a sync mark. */
 function DriveArt() {
-  return h('svg', { width: 128, height: 76, viewBox: '0 -2 140 84', fill: 'none', 'aria-hidden': true },
+  return h('svg', { width: 112, height: 64, viewBox: '10 2 120 76', fill: 'none', 'aria-hidden': true },
     h('style', null, MODE_ART_CSS),
-    slab(54, 8, '--ea-mid', 'a'),
-    slab(40, 8, '--ea-mid', 'b'),
-    slab(26, 8, '--ea-top', 'c'),
-    // the sync loop: an accent ring around the stack
-    h('path', { className: 'drive-flow', d: 'M 18 42 C 18 10, 122 10, 122 42', style: { stroke: 'var(--ea-accent)', strokeWidth: 1.2 } }),
-    h('path', { className: 'drive-flow', d: 'M 122 50 C 122 82, 18 82, 18 50', style: { stroke: 'var(--ea-accent)', strokeWidth: 1.2 } }),
-    h('polygon', { points: '122,42 118.5,36.5 125.5,36.5', style: { fill: 'var(--ea-accent)' } }),
-    h('polygon', { points: '18,50 14.5,55.5 21.5,55.5', style: { fill: 'var(--ea-accent)' } }),
+    slab(52, 8, '--ea-mid', 'a'),
+    slab(38, 8, '--ea-mid', 'b'),
+    slab(24, 8, '--ea-top', 'c'),
+    h('g', { transform: 'translate(112 14)' },
+      h('circle', { r: 9, style: { fill: 'var(--ea-top)', stroke: 'var(--ea-accent)', strokeWidth: 1 } }),
+      h('g', { className: 'drive-spin' },
+        h('path', { d: 'M -4.5 -1.5 A 4.8 4.8 0 0 1 4 -2.6', style: { stroke: 'var(--ea-accent)', strokeWidth: 1.3, strokeLinecap: 'round' } }),
+        h('path', { d: 'M 4.5 1.5 A 4.8 4.8 0 0 1 -4 2.6', style: { stroke: 'var(--ea-accent)', strokeWidth: 1.3, strokeLinecap: 'round' } }),
+        h('polygon', { points: '4,-2.6 1.4,-4.4 5.4,-5.2', style: { fill: 'var(--ea-accent)' } }),
+        h('polygon', { points: '-4,2.6 -1.4,4.4 -5.4,5.2', style: { fill: 'var(--ea-accent)' } }))),
   );
 }
 
-function fileSheet(x: number, y: number, key: string, accent = false) {
-  const st = { fill: 'var(--ea-top)', stroke: accent ? 'var(--ea-accent)' : 'var(--ea-p-line)', strokeWidth: 1 };
-  return h('g', { key },
-    h('path', { d: `M ${x} ${y} h 14 l 5 5 v 17 h -19 z`, style: st }),
-    h('path', { d: `M ${x + 14} ${y} v 5 h 5`, style: { stroke: st.stroke, strokeWidth: 1, fill: 'none' } }),
-    h('line', { x1: x + 4, y1: y + 10, x2: x + 15, y2: y + 10, style: { stroke: 'var(--ea-line)', strokeWidth: 1 } }),
-    h('line', { x1: x + 4, y1: y + 14, x2: x + 12, y2: y + 14, style: { stroke: 'var(--ea-line)', strokeWidth: 1 } }),
-  );
-}
-
-/** Git: a commit graph with a branch merged back, each commit a snapshot of files. */
+/** Git: three commits on a line, the newest in the accent. */
 function GitArt() {
-  const node = (cx: number, cy: number, key: string, head = false) => h('circle', {
-    key, cx, cy, r: 4.2, className: head ? 'git-head' : undefined,
+  const node = (cy: number, key: string, head = false) => h('circle', {
+    key, cx: 70, cy, r: 6,
     style: head ? { fill: 'var(--ea-accent)', stroke: 'var(--ea-accent)' } : { fill: 'var(--ea-p-face)', stroke: 'var(--ea-p-line)', strokeWidth: 1 },
   });
-  const rail = { stroke: 'var(--ea-p-line)', strokeWidth: 1.2 };
-  return h('svg', { width: 128, height: 76, viewBox: '0 -2 140 84', fill: 'none', 'aria-hidden': true },
-    h('style', null, MODE_ART_CSS),
-    h('line', { x1: 34, y1: 12, x2: 34, y2: 70, style: rail }),
-    h('path', { d: 'M 34 26 C 34 34, 56 32, 56 40 L 56 46 C 56 54, 34 52, 34 60', style: rail }),
-    node(34, 70, 'n0'), node(34, 44, 'n1'), node(56, 43, 'b1'), node(34, 12, 'n3', true),
-    h('line', { x1: 40, y1: 12, x2: 74, y2: 12, style: { stroke: 'var(--ea-accent)', strokeWidth: 1, strokeDasharray: '2 3' } }),
-    fileSheet(78, 2, 'f1', true),
-    fileSheet(102, 14, 'f2'),
-    fileSheet(84, 42, 'f3'),
-    h('line', { x1: 40, y1: 44, x2: 80, y2: 52, style: { stroke: 'var(--ea-line)', strokeWidth: 1, strokeDasharray: '2 3' } }),
+  return h('svg', { width: 112, height: 64, viewBox: '10 2 120 76', fill: 'none', 'aria-hidden': true },
+    h('line', { x1: 70, y1: 16, x2: 70, y2: 64, style: { stroke: 'var(--ea-p-line)', strokeWidth: 1.4 } }),
+    node(64, 'c1'), node(40, 'c2'), node(16, 'c3', true),
+    h('circle', { cx: 70, cy: 16, r: 10, style: { stroke: 'var(--ea-accent)', strokeWidth: 1, strokeOpacity: 0.35 } }),
   );
 }
 
