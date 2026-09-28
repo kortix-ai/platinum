@@ -97,12 +97,22 @@ export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput>
   const deadline = Date.now() + (input.timeoutMs ?? 90 * 60_000);
   let sbx: Sandbox | undefined;
   try {
-    sbx = await pt.sandboxes.create({
-      template: TEMPLATE_NAME,
-      cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
-      metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, workflow: input.unit.workflow, job: input.unit.job ?? '*' },
-      auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
-    }, { waitForRunning: true, waitTimeoutMs: 180_000 });
+    // A full fleet is a queue, not a failure: wait for room like a hosted
+    // runner queue would.
+    for (let wait = 5_000; ; wait = Math.min(wait * 2, 60_000)) {
+      try {
+        sbx = await pt.sandboxes.create({
+          template: TEMPLATE_NAME,
+          cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
+          metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, workflow: input.unit.workflow, job: input.unit.job ?? '*' },
+          auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 1,
+        }, { waitForRunning: true, waitTimeoutMs: 180_000 });
+        break;
+      } catch (e) {
+        if (!/no capacity/i.test(String(e)) || Date.now() + wait > deadline) throw e;
+        await Bun.sleep(wait);
+      }
+    }
 
     const auth = Buffer.from(`x-access-token:${input.cloneToken}`).toString('base64');
     // The token goes in a one-shot header, never into .git/config where a
