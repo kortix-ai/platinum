@@ -489,3 +489,40 @@ At 23:13 UTC Production public and authenticated smoke passed.
 US remained on `git:9cfbd04f9db0` with its host quarantined.
 Existing US grants belong only to the operator workspace and the admin organization.
 No customer grants were added during this implementation phase.
+
+### Unified customer workflow and EU continuity baseline (September 28)
+
+#1315 passed full CI and merged as `ffe43345ed3d34c6af80db5c7e58316c4666e47b`.
+Development deployment **36359115903** passed for that exact commit.
+Live run `qa-admin-region-1790552788712` passed seven grant and inventory checks.
+EU stayed visible before, during, and after the isolated QA US grant.
+Tenant self-grant failed; quotas survived; the key was revoked and the grant restored.
+
+Customer-path review found additional gaps before Production promotion:
+
+- Default sandbox lists omitted regional workloads.
+- Browser terminals ignored each sandbox's returned API origin.
+- Explicit image builds could run before regional admission and forwarding.
+- Template cancellation and deletion consulted the entry region's local tables.
+
+#1316 fixes these paths and adds region selection to the existing create drawers.
+EU-only lists make no peer request; existing EU inline-image cache names remain unchanged.
+Regional lists retain chronological ordering, global pagination, exact counts, and incomplete-region reporting.
+Template build admission covers explicit and omitted regions on the US endpoint.
+Cancellation and deletion forward once after ownership validation.
+The owning region checks active sandbox pins before template deletion.
+
+All CI checks passed at `2dbac400c7ecd736ec6ea8c5223b4db5e19276e2`.
+The squash merge is `7d18269202292e0b7d8f7acd88196bb2d62134ac`.
+Its Vercel Development deployment **6699711877** reports success.
+The exact Development control-plane deployment and final live regression are running.
+Production remains on `9cfbd04f9db00e624461b52f050fb1c195f4a729` at this checkpoint.
+
+The read-only EU baseline captured five healthy hosts, 74 running rows, and 76 guest processes.
+The receipt preserves host boot IDs, process IDs, and process start times for post-release comparison.
+Three authenticated list round trips measured 419, 103, and 97 milliseconds from the operator Mac.
+These samples describe this path; they do not establish fleet latency percentiles.
+Production health, manifest, auth gate, authenticated list, and TLS checks passed.
+
+The browser remains disconnected and `flowcheck` remains unavailable.
+No browser click-through result is claimed.
