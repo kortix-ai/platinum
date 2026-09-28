@@ -179,10 +179,31 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
+	// Files are removed and replaced by one guarded batch per sync (see
+	// volGuardedOps): each op re-checks the path right before it acts, so a
+	// write the guest makes meanwhile is never thrown away.
+	var fileDels []volGuardOp
 	for _, ch := range dels {
 		local := locals[ch.Path]
-		if !local.exists {
-			continue
+		if local.exists && local.matches(ch.B) && !local.isDir && local.raw != "" {
+			fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.raw})
+		}
+	}
+	if res, err := g.guarded(ctx, fileDels); err != nil {
+		return nil, err
+	} else {
+		for _, r := range res {
+			if r.done {
+				applied++
+			} else {
+				kept++
+			}
+		}
+	}
+	for _, ch := range dels {
+		local := locals[ch.Path]
+		if !local.exists || (!local.isDir && local.raw != "") {
+			continue // absent, or a file the batch above decided
 		}
 		if !local.matches(ch.B) {
 			kept++ // changed here since the commit: the user's newer work stays
@@ -197,9 +218,34 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		applied++
 	}
 	var adopt []vold.AdoptEntry
+	var fileWrites []volGuardOp
+	var fileVids [][16]byte
 	for _, ch := range writes {
 		e := ch.M
 		local := locals[ch.Path]
+		if e.Type == volimg.TypeFile && (!local.exists || !local.isDir) && (local.raw != "" || !local.exists) {
+			// Staged now, swapped in by the guarded batch below.
+			x, err := img()
+			if err != nil {
+				return nil, fmt.Errorf("sync: head image: %w", err)
+			}
+			tmp, err := g.stage(ctx, ch.Path, e, func(w io.Writer) error {
+				return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
+			})
+			if err != nil {
+				return nil, err
+			}
+			expect := "MISSING"
+			if local.exists {
+				expect = local.raw
+				if !local.matches(ch.B) {
+					expect = "" // changed since the commit: the guest's version goes aside
+				}
+			}
+			fileWrites = append(fileWrites, volGuardOp{path: ch.Path, tmp: tmp, expect: expect, aside: volConflictName(ch.Path)})
+			fileVids = append(fileVids, e.Vid)
+			continue
+		}
 		if local.exists && !local.matches(ch.B) {
 			if local.isDir && e.Type == volimg.TypeDir {
 				continue // both have the directory
@@ -250,6 +296,21 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		}
 		applied++
 	}
+	if res, err := g.guarded(ctx, fileWrites); err != nil {
+		return nil, err
+	} else {
+		for i, r := range res {
+			switch {
+			case !r.done:
+				kept++
+				continue
+			case r.movedAside:
+				conflicts++
+			}
+			applied++
+			adopt = append(adopt, vold.AdoptEntry{Path: fileWrites[i].path, Vid: volimg.VidString(fileVids[i]), Size: r.size, MtimeMs: r.mtimeMs})
+		}
+	}
 	steps.mark("apply")
 
 	// 5. The copies are head's versions, not this writer's changes.
@@ -277,6 +338,9 @@ type volLocal struct {
 	// known, the per-file stat only gives milliseconds).
 	ino     uint64
 	mtimeNs int64
+	// raw is the batched stat line, the exact state the guarded batch
+	// compares against ("" when only the per-file stat answered).
+	raw string
 }
 
 // matches reports whether the guest still holds exactly what the index
@@ -337,7 +401,7 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 			size, _ := strconv.ParseInt(f[0], 10, 64)
 			ino, _ := strconv.ParseUint(f[1], 10, 64)
 			mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
-			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino}
+			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: line}
 			if perr == nil {
 				l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
 			}
@@ -524,4 +588,115 @@ func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, bo
 		return vold.AdoptEntry{}, err
 	}
 	return vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs}, nil
+}
+
+// ---- guarded file ops ----
+
+// volGuardScript runs a batch of file ops in the guest. Each op compares the
+// path's stat line with the one the sync decided on, and acts only if it is
+// unchanged, in one process a few microseconds before the rename or unlink:
+//
+//	D path expect           remove path if it is still expect
+//	W path tmp expect aside rename tmp over path; a path that is not expect
+//	                        (and exists) is moved to aside first, and when it
+//	                        cannot be, tmp is dropped and path left alone
+//
+// It prints one line per op: DEL, KEPT, ERR, or "OK|MOVED <stat of tmp>".
+// The stat of tmp is taken before the rename, so it is exactly what head's
+// version looks like in place (a rename keeps the inode and the mtime), and
+// a write the guest makes after it changes the mtime.
+const volGuardScript = `
+st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
+while [ $# -gt 0 ]; do
+  op=$1; t=$2; shift 2
+  if [ "$op" = D ]; then
+    exp=$1; shift
+    if [ "$(st "$t")" = "$exp" ] && rm -f -- "$t"; then echo DEL; else echo KEPT; fi
+    continue
+  fi
+  tmp=$1; exp=$2; aside=$3; shift 3
+  id=$(st "$tmp")
+  if [ "$id" = MISSING ]; then echo ERR; continue; fi
+  cur=$(st "$t"); tag=OK
+  if [ "$cur" != MISSING ] && [ "$cur" != "$exp" ]; then
+    if [ -e "$aside" ] || ! mv -- "$t" "$aside"; then rm -f -- "$tmp"; echo KEPT; continue; fi
+    tag=MOVED
+  fi
+  if mv -f -- "$tmp" "$t"; then echo "$tag $id"; else rm -f -- "$tmp"; echo ERR; fi
+done`
+
+type volGuardOp struct {
+	del               bool
+	path, tmp, expect string
+	aside             string // W only: where the guest's own version goes
+}
+
+type volGuardResult struct {
+	done, movedAside bool
+	size, mtimeMs    int64
+}
+
+func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
+	out := make([]volGuardResult, 0, len(ops))
+	const chunk = 150
+	for i := 0; i < len(ops); i += chunk {
+		part := ops[i:min(i+chunk, len(ops))]
+		args := []string{"sh", "-c", volGuardScript, "sh"}
+		for _, o := range part {
+			if o.del {
+				args = append(args, "D", g.abs(o.path), o.expect)
+			} else {
+				args = append(args, "W", g.abs(o.path), g.abs(o.tmp), o.expect, g.abs(o.aside))
+			}
+		}
+		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		lines := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
+		if r.ExitCode != 0 || len(lines) != len(part) {
+			return nil, fmt.Errorf("guest sync batch: exit %d, %d of %d answers: %s", r.ExitCode, len(lines), len(part), strings.TrimSpace(r.Stderr))
+		}
+		for _, l := range lines {
+			tag, rest, _ := strings.Cut(l, " ")
+			res := volGuardResult{done: tag == "DEL" || tag == "OK" || tag == "MOVED", movedAside: tag == "MOVED"}
+			if f := strings.SplitN(rest, "|", 4); len(f) == 4 {
+				res.size, _ = strconv.ParseInt(f[0], 10, 64)
+				if mt, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3]); err == nil {
+					res.mtimeMs = mt.UnixMilli()
+				}
+			}
+			out = append(out, res)
+		}
+	}
+	return out, nil
+}
+
+// stage writes head's content for p to a temp file beside it, a name every
+// merge and sync ignores (volimg.IsTransient), and returns its path.
+func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body func(io.Writer) error) (string, error) {
+	tmp := volimg.Join(volimg.ParentOf(p), fmt.Sprintf(".pt-repl.sync%x.tmp", time.Now().UnixNano()))
+	timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
+	r, err := g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	if err != nil {
+		return "", err
+	}
+	if !r.OK {
+		return "", fmt.Errorf("guest write %s: %s", p, r.Error)
+	}
+	return tmp, g.chown(ctx, tmp, e)
+}
+
+// volConflictName is where a sync moves the guest's own version of p.
+func volConflictName(p string) string {
+	dir, name := volimg.ParentOf(p), volimg.BaseOf(p)
+	stem, ext := name, ""
+	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
+		stem, ext = name[:i], name[i:]
+	}
+	suffix := fmt.Sprintf(" (conflict %s %04x)%s", time.Now().UTC().Format("2006-01-02 1504"), time.Now().UnixNano()&0xffff, ext)
+	if over := len(stem) + len(suffix) - 255; over > 0 {
+		stem = stem[:max(len(stem)-over, 0)]
+	}
+	return volimg.Join(dir, stem+suffix)
 }
