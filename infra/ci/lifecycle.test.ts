@@ -102,7 +102,10 @@ function rig(opts: { failClone?: boolean; failDelete?: boolean; bootFailed?: boo
     }
     if (method === 'DELETE') return opts.failDelete ? json({ code: 'offline' }, 503) : json({ state: 'stopping' });
     if (path.endsWith('/exec')) {
-      if (opts.hangClone && body.cmd.join(' ').includes('git init')) await new Promise((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }));
+      if (opts.hangClone && body.cmd.join(' ').includes('git init')) {
+        init!.signal!.throwIfAborted();
+        await new Promise((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true }));
+      }
       return json({ result: { exit_code: opts.failClone && body.cmd.join(' ').includes('git init') ? 1 : 0, stdout: '', stderr: '' } });
     }
     if (path.endsWith('/files') && method === 'GET') return new Response(String(url).includes('act.log') ? JSON.stringify({ jobID: 'check', job: 'check', jobResult: opts.result ?? 'success' }) : 'name: Fixture\njobs: {}');
@@ -214,9 +217,10 @@ test('an old API cannot silently run CI with periodic backups enabled', async ()
 });
 
 test('a setup deadline aborts clone and still deletes the guest', async () => {
-  const r = rig({ hangClone: true }); r.input.timeoutMs = 25;
+  const r = rig({ hangClone: true }); r.input.timeoutMs = 1000;
   const out = await runUnit(r.pt, r.input);
   expect(out.ok).toBe(false); expect(out.error).toBe('CI deadline exceeded');
+  expect(r.calls.some(c => c.path.endsWith('/exec') && c.body.cmd.join(' ').includes('git init'))).toBe(true);
   expect(r.calls.filter(c => c.method === 'DELETE')).toHaveLength(1);
 });
 

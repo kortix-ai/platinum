@@ -42,6 +42,15 @@ export function dispatchEnvironment(ref: string, requested?: unknown): string {
   return lane;
 }
 
+// Promotions hold their guest while waiting for an 8-GiB deployment guest.
+// Keep the small orchestration jobs from consuming that deployment capacity.
+export function runSize(workflows: string[] | undefined, configured: { cpu?: number; ramMb?: number; diskGb?: number }) {
+  if (workflows?.length === 1 && /^\.github\/workflows\/(promote-staging|promote-prod|smoke)\.yml$/.test(workflows[0])) {
+    return { ...configured, cpu: Math.min(configured.cpu ?? 2, 2), ramMb: Math.min(configured.ramMb ?? 4096, 4096) };
+  }
+  return configured;
+}
+
 export function dispatchInputs(on: unknown, supplied: Record<string, unknown>): Record<string, unknown> {
   const trigger = typeof on === 'object' && on !== null ? (on as any).workflow_dispatch : undefined;
   if (trigger === undefined) throw new Error('Workflow does not support manual dispatch');

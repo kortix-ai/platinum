@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RunLedger, dispatchEnvironment, dispatchInputs } from './runs.ts';
+import { RunLedger, dispatchEnvironment, dispatchInputs, runSize } from './runs.ts';
 
 test('dispatch cannot borrow another release lane’s credentials', () => {
   expect(dispatchEnvironment('main', 'development')).toBe('Development');
@@ -32,4 +32,14 @@ test('run receipts survive restart and unfinished deployments become explicitly 
     expect(restarted.get('../state')).toBeUndefined();
     expect(() => restarted.save({ ...run, id: '../state' })).toThrow();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('promotion leaves room for its downstream deploy without shrinking the test bundle', () => {
+  const configured = { cpu: 4, ramMb: 8192, diskGb: 20 };
+  const promotion = runSize(['.github/workflows/promote-prod.yml'], configured);
+  const deployment = runSize(['.github/workflows/deploy-cp.yml'], configured);
+  expect(promotion.ramMb! + deployment.ramMb!).toBeLessThanOrEqual(12 * 1024);
+  expect(deployment).toEqual(configured);
+  expect(runSize(['.github/workflows/smoke.yml', '.github/workflows/tests.yml'], configured)).toEqual(configured);
+  expect(runSize(['.github/workflows/promote-staging.yml'], { ...configured, cpu: 1 }).cpu).toBe(1);
 });

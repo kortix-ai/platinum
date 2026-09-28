@@ -20,7 +20,9 @@ and `<Environment>.secrets.env`; PR checks receive no lane secrets. Never place
 Production credentials in the Development file. `CI_BRANCHES` controls enabled
 release lanes. Set `MAX_CONCURRENT` to at least 2 for promotions: one run waits
 while its exact downstream deployment executes. A shared 8-GiB guest accommodates
-the Go race suite; the reusable template's floor is 4 GiB.
+the Go race suite; the reusable template's floor is 4 GiB. Standalone promotions
+and read-only smoke use at most 2 CPUs / 4 GiB, leaving room for the deployment
+guest while the promotion waits. Reserve simultaneous capacity for both.
 
 For a migration, record the existing PR heads in `CI_DATA_DIR/state.json`
 (`pulls` maps PR numbers to SHAs) before first admission. Those historical heads
