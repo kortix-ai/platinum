@@ -70,6 +70,8 @@ jobs:
             exit "$rc" # real grep error
           fi
           echo "test-guards: clean"
+      - name: CI runner lifecycle
+        run: bun test infra/ci
       - name: host deployment guards
         run: |
           bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
@@ -414,7 +416,9 @@ jobs:
           # drags in cgo fails HERE, not at the health-gated host roll. The race
           # detector needs cgo, so only the build is static; the test run isn't.
           CGO_ENABLED=0 go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
-          go test -race ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # Bound package/compiler concurrency on the shared CI VM; retain the
+          # race detector and every package (vold's block tests are memory-heavy).
+          GOMAXPROCS=2 go test -race -p 2 ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above

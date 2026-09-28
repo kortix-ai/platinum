@@ -226,7 +226,9 @@ describe('memory bound', () => {
     expect(out.peakMapCache).toBeLessThanOrEqual(5_000);
     const whole = await sweepSharded(fakeIO(world(3, 40, 200), { p: null }), { now: NOW, trashMs: TRASH_MS, shards: 1, parallel: 8, dryRun: true });
     expect(whole.peakLive).toBe(whole.live);
-  });
+  // This exercises the full synthetic object set twice; the invariant is
+  // retained memory, not laptop-speed completion on a shared CI CPU.
+  }, 30_000);
 
   test('MapCache evicts least recently used first and never exceeds its cap', () => {
     const c = new MapCache(5);

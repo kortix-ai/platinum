@@ -398,6 +398,9 @@ const CreateBody = z.object({
   auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
   auto_archive_days:  z.number().int().min(0).max(365).optional(),
   auto_delete_days:   z.number().int().min(0).max(365).optional(),
+  // Disposable CI jobs do not need periodic recovery snapshots. Opt-in field:
+  // omission preserves the existing 60-minute policy for every other caller.
+  backup_interval_min: z.number().int().min(0).max(43200).optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
   // Public region (e.g. 'eu-west' — see GET /v1/regions). Optional: absent →
   // inherit the template's region, else anywhere. Validated against the region
@@ -2932,6 +2935,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         autoStopMinutes:  body.auto_stop_minutes,
         autoArchiveDays:  body.auto_archive_days,
         autoDeleteDays:   body.auto_delete_days,
+        backupIntervalMin: body.backup_interval_min ?? 60,
         lastActivityAt:   new Date(),
         language:         body.language ?? null,
         envVars:          body.envVars,

@@ -27,6 +27,8 @@ StateDirectory=platinum-ci
 ExecStart=/usr/local/bin/bun infra/ci/controller.ts
 Restart=always
 RestartSec=5
+TimeoutStopSec=240
+KillSignal=SIGTERM
 
 [Install]
 WantedBy=multi-user.target

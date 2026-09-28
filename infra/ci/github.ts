@@ -16,7 +16,7 @@ export class GitHub {
     };
     const cached = method === 'GET' ? this.etags.get(url) : undefined;
     if (cached) headers['If-None-Match'] = cached.etag;
-    const r = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const r = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(30_000) });
     if (r.status === 304 && cached) return cached.body as T;
     if (r.status === 204) return undefined as T;
     const text = await r.text();
