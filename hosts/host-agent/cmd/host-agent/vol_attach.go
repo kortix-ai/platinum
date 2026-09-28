@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -205,6 +206,17 @@ func volBootResult(op string, result any, stateUpdate map[string]any) any {
 	if err != nil {
 		log.Printf("[host-agent] %s: guest caps after %s: %v", id, op, err)
 		return result
+	}
+	// A guest restored from memory (a resume, or a create from a captured
+	// template) runs whatever agent it had. Bring it onto the host's agent now,
+	// so what the CP records for it is what a mount here would find, and a
+	// stale negative never refuses a mount this host would have upgraded for.
+	if platformAgentEnabled() && !slices.Contains(caps, vold.GuestCap) {
+		uctx, ucancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if _, upgraded, uerr := volEnsureGuestSupport(uctx, id); uerr == nil {
+			caps = upgraded
+		}
+		ucancel()
 	}
 	return volWithCaps(result, caps)
 }

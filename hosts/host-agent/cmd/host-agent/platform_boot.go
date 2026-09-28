@@ -30,7 +30,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
 )
 
 const platformBootABI = "1"
@@ -46,7 +45,9 @@ func platformAgentSource() string {
 	return "/var/platinum/data/builds/invm-agent"
 }
 
-func platformInitramfsPath() string { return filepath.Join(dataRoot, "boot", "pt-platform-initramfs.cpio") }
+func platformInitramfsPath() string {
+	return filepath.Join(dataRoot, "boot", "pt-platform-initramfs.cpio")
+}
 
 type platformAgentImage struct {
 	sha256  string
