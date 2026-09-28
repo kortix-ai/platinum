@@ -521,6 +521,10 @@ const HeartbeatBody = z.object({
   // Omission from an older agent preserves the last known version; unlike a
   // capability this field is observability, not an admission control.
   agentVersion: z.string().max(128).optional(),
+  // The command ids the agent process holds: an in-process command this host
+  // still has in progress and the list lacks died with an earlier process
+  // (failCommandsOfDeadAgent).
+  heldCommands: z.array(z.string().max(64)).max(2000).optional(),
   // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
   // hostRunnerKindGate in the scheduler.
   //
@@ -1544,6 +1548,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const body = parseHostHeartbeatBody(await c.req.json(), id);
+    if (body.heldCommands) void failCommandsOfDeadAgent(id, body.heldCommands);
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
     // a host_recovered event with the precise duration we were down. Read
     // before mutate; the timestamp comparison is on the freshly-updated row.
@@ -5287,4 +5292,25 @@ export const REAP_PER_HEARTBEAT = 5;
  */
 export function reapBatch(reapable: string[]): string[] {
   return reapable.slice(0, REAP_PER_HEARTBEAT);
+}
+
+// Ops that run inside the agent process and cannot outlive it. One this
+// host still has in_progress that its agent no longer holds died with an
+// earlier process: fail it now rather than after its visibility timeout (ten
+// minutes for a merge, during which every commit of that volume waits). The
+// merge reaper requeues the jobs within a minute; a sync is resent by the next
+// head move. Fifteen seconds covers a pick the heartbeat has not seen yet.
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.gateway.subimage'];
+async function failCommandsOfDeadAgent(hostId: string, held: string[]): Promise<void> {
+  try {
+    await db.execute(sql`
+      UPDATE host_commands SET status = 'failed', finished_at = now(),
+             error_message = 'host agent restarted while this was running'
+       WHERE host_id = ${hostId} AND status = 'in_progress' AND picked_at < now() - interval '15 seconds'
+         AND op IN (${sql.join(DIES_WITH_AGENT.map((o) => sql`${o}`), sql`, `)})
+         AND NOT (id = ANY(${held}::text[]))
+    `);
+  } catch (e: any) {
+    console.warn(`[hosts] fail commands of the previous agent on ${hostId}: ${e?.message ?? e}`);
+  }
 }

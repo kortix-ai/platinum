@@ -39,6 +39,17 @@ import (
 // volSyncLocks keeps one sync per mount at a time.
 var volSyncLocks sync.Map
 
+// volSynced is, per mount, what the last sync wrote at each path: head's
+// vid and the file's stat line right after. A path that still has both is
+// already head's version, and is not written again. (The diff runs from the
+// mount's last commit, which a sync's own writes may not be in yet.)
+var volSynced sync.Map // mountID -> map[string]volSyncedFile
+
+type volSyncedFile struct {
+	vid [16]byte
+	raw string
+}
+
 func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	var p struct {
 		SandboxID string `json:"sandboxId"`
@@ -220,9 +231,14 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	var adopt []vold.AdoptEntry
 	var fileWrites []volGuardOp
 	var fileVids [][16]byte
+	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
+	done := synced.(map[string]volSyncedFile)
 	for _, ch := range writes {
 		e := ch.M
 		local := locals[ch.Path]
+		if d, ok := done[ch.Path]; ok && e.Type == volimg.TypeFile && d.vid == e.Vid && local.raw != "" && local.raw == d.raw {
+			continue // already head's version, untouched since
+		}
 		if e.Type == volimg.TypeFile && (!local.exists || !local.isDir) && (local.raw != "" || !local.exists) {
 			// Staged now, swapped in by the guarded batch below.
 			x, err := img()
@@ -309,6 +325,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 			}
 			applied++
 			adopt = append(adopt, vold.AdoptEntry{Path: fileWrites[i].path, Vid: volimg.VidString(fileVids[i]), Size: r.size, MtimeMs: r.mtimeMs})
+			if r.raw != "" {
+				done[fileWrites[i].path] = volSyncedFile{vid: fileVids[i], raw: r.raw}
+			}
 		}
 	}
 	steps.mark("apply")
@@ -634,6 +653,7 @@ type volGuardOp struct {
 type volGuardResult struct {
 	done, movedAside bool
 	size, mtimeMs    int64
+	raw              string // the stat line of the file as written (the batched stat's format)
 }
 
 func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
@@ -661,6 +681,7 @@ func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardRe
 			tag, rest, _ := strings.Cut(l, " ")
 			res := volGuardResult{done: tag == "DEL" || tag == "OK" || tag == "MOVED", movedAside: tag == "MOVED"}
 			if f := strings.SplitN(rest, "|", 4); len(f) == 4 {
+				res.raw = rest
 				res.size, _ = strconv.ParseInt(f[0], 10, 64)
 				if mt, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3]); err == nil {
 					res.mtimeMs = mt.UnixMilli()
