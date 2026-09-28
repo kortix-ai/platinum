@@ -266,7 +266,7 @@ func volAfterBoot(ctx context.Context, sandboxID string) *volBootRefused {
 	if len(disks) == 0 {
 		return nil
 	}
-	supported, caps, cerr := volGuestSupport(ctx, sandboxID)
+	supported, caps, cerr := volEnsureGuestSupport(ctx, sandboxID)
 	steps.mark("caps")
 	var refused *volBootRefused
 	if cerr == nil && !supported {
@@ -506,7 +506,7 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	rollback := func() {
 		_, _ = c.Close(context.Background(), p.Mount.MountID, p.Mount.Generation, true, false)
 	}
-	ok, caps, cerr := volGuestSupport(ctx, p.SandboxID)
+	ok, caps, cerr := volEnsureGuestSupport(ctx, p.SandboxID)
 	if cerr == nil && !ok {
 		rollback()
 		ue := volUnsupportedErr()
