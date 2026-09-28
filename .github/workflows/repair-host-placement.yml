@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   repair:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:

@@ -50,7 +50,7 @@ concurrency:
 jobs:
   # Static, no-DB checks on the migration FILES themselves.
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -96,7 +96,7 @@ jobs:
   # are fine; touching an existing *.sql is not. PR-only (needs a base to diff).
   immutability:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -117,7 +117,7 @@ jobs:
           echo "immutability: clean"
 
   shadow-db:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     services:
       postgres:
         image: postgres:16
@@ -193,7 +193,7 @@ jobs:
           done
 
   drift:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2

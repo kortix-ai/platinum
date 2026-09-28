@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   promote:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     environment: Production
     timeout-minutes: 40
     steps:

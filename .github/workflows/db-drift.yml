@@ -31,7 +31,7 @@ permissions:
 jobs:
   drift:
     name: schema drift (${{ matrix.env }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'platinum-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
