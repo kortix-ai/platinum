@@ -159,13 +159,10 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000 });
       input.unit.job ? `-j ${sh(input.unit.job)}` : '',
       ...Object.entries(input.unit.matrix ?? {}).map(([k, v]) => `--matrix ${sh(`${k}:${v}`)}`),
     ].join(' ');
-    // act gives every step a raw-mode terminal and feeds it a byte a second,
-    // so a step that reads stdin never sees EOF. Hosted runners give steps an
-    // empty stdin; act falls back to exactly that when it cannot open a
-    // terminal, so it runs where /dev/ptmx is /dev/null.
+    // ACT_HOST_NO_PTY: steps get an empty stdin, as on hosted runners (see
+    // template.ts).
     const cmd = `cd /work/repo && chmod 600 /work/ci/*.env && \
-exec unshare -m bash -c 'mount --bind /dev/null /dev/ptmx && exec "$@"' act \
-act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event.json \
+ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(input.unit.workflow)} ${jobArg} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
   -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
     const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
