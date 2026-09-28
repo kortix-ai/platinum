@@ -9,6 +9,7 @@ import (
 	"log"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,7 +50,14 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	return volSync(ctx, p.SandboxID, p.MountID)
 }
 
+// volSyncTimeout bounds one sync end to end: a sync that cannot finish
+// (a merge that does not land, a guest that does not answer) gives up and
+// the next head move or the minute reconcile tries again.
+const volSyncTimeout = 2 * time.Minute
+
 func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, volSyncTimeout)
+	defer cancel()
 	lk, _ := volSyncLocks.LoadOrStore(mountID, &sync.Mutex{})
 	lk.(*sync.Mutex).Lock()
 	defer lk.(*sync.Mutex).Unlock()
@@ -88,9 +96,16 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		m = *res.Ref
 	}
 	steps.mark("commit")
-	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
+	// Head must contain M: a commit of this mount still waiting to merge
+	// (a background commit, or one before it) would make the mount's newest
+	// files read as deleted by head. Wait for them; the next head move or
+	// the minute reconcile retries a sync that gives up.
+	hr, err := (volCP{}).AwaitSettledHead(ctx, mountID, 20*time.Second)
 	if err != nil || hr.Head.ImageSha == "" {
 		return nil, fmt.Errorf("sync: head: %v", err)
+	}
+	if hr.Unsettled {
+		return nil, &vold.CodedError{Code: "commit_failed", Msg: "sync: this mount's last commit is still merging; retrying", Retryable: true}
 	}
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}
@@ -130,11 +145,20 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return hImg, nil
 	}
 
-	// 3/4. Apply: deletes deepest first, then writes shallowest first.
+	// 3/4. Apply: deletes deepest first, then writes shallowest first. No
+	// commit starts meanwhile: one would capture a write's temp file.
+	if err := c.Hold(ctx, mountID, mi.Generation, vold.MaxHold); err != nil {
+		return nil, fmt.Errorf("sync: hold commits: %w", err)
+	}
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = c.Hold(rctx, mountID, mi.Generation, 0)
+	}()
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
 	var dels, writes []volimg.Change
 	for _, ch := range changes {
-		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) {
+		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) {
 			continue
 		}
 		if ch.Del {
@@ -146,11 +170,17 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	sort.SliceStable(dels, func(i, j int) bool { return volimg.Depth(dels[i].Path) > volimg.Depth(dels[j].Path) })
 	sort.SliceStable(writes, func(i, j int) bool { return volimg.Depth(writes[i].Path) < volimg.Depth(writes[j].Path) })
 
+	// One batched stat for every path the sync may touch.
+	var paths []string
+	for _, ch := range changes {
+		paths = append(paths, ch.Path)
+	}
+	locals, err := g.statAll(ctx, paths)
+	if err != nil {
+		return nil, err
+	}
 	for _, ch := range dels {
-		local, err := g.stat(ctx, ch.Path)
-		if err != nil {
-			return nil, err
-		}
+		local := locals[ch.Path]
 		if !local.exists {
 			continue
 		}
@@ -169,10 +199,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	var adopt []vold.AdoptEntry
 	for _, ch := range writes {
 		e := ch.M
-		local, err := g.stat(ctx, ch.Path)
-		if err != nil {
-			return nil, err
-		}
+		local := locals[ch.Path]
 		if local.exists && !local.matches(ch.B) {
 			if local.isDir && e.Type == volimg.TypeDir {
 				continue // both have the directory
@@ -187,6 +214,15 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 				return nil, err
 			}
 			conflicts++
+		} else if local.exists && local.isDir != (e.Type == volimg.TypeDir) {
+			// Head turned a path the guest left alone from a file into a
+			// directory or back: clear it first. A directory that still
+			// holds the guest's own files is left as it is.
+			if err := g.remove(ctx, ch.Path, local.isDir); err != nil {
+				log.Printf("[host-agent] %s: sync %s: keep %s: %v", sandboxID, mountID, ch.Path, err)
+				kept++
+				continue
+			}
 		}
 		switch e.Type {
 		case volimg.TypeDir:
@@ -237,10 +273,16 @@ type volGuestFS struct {
 type volLocal struct {
 	exists, isDir bool
 	size, mtimeMs int64
+	// From the batched stat: the inode and the mtime in nanoseconds (0: not
+	// known, the per-file stat only gives milliseconds).
+	ino     uint64
+	mtimeNs int64
 }
 
 // matches reports whether the guest still holds exactly what the index
-// entry describes (nil: the path did not exist).
+// entry describes (nil: the path did not exist). With the inode and the
+// nanosecond mtime it cannot mistake an edit for the committed file: a write
+// in place moves the mtime, and a replace makes a new inode.
 func (l volLocal) matches(e *volimg.Entry) bool {
 	if e == nil {
 		return !l.exists
@@ -251,7 +293,58 @@ func (l volLocal) matches(e *volimg.Entry) bool {
 	if l.isDir {
 		return true
 	}
-	return l.size == int64(e.Size) && l.mtimeMs == e.MtimeNs/1_000_000
+	if l.size != int64(e.Size) {
+		return false
+	}
+	if l.mtimeNs != 0 {
+		return l.mtimeNs == e.MtimeNs && l.ino == e.Ino
+	}
+	return l.mtimeMs == e.MtimeNs/1_000_000
+}
+
+// statAll stats every path in one exec: size, inode, type and the full
+// mtime. A guest without GNU or busybox stat falls back to stat_file.
+func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]volLocal, error) {
+	out := make(map[string]volLocal, len(paths))
+	if len(paths) == 0 {
+		return out, nil
+	}
+	const chunk = 400
+	for i := 0; i < len(paths); i += chunk {
+		part := paths[i:min(i+chunk, len(paths))]
+		args := []string{"sh", "-c", `for p in "$@"; do stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null || echo MISSING; done`, "sh"}
+		for _, p := range part {
+			args = append(args, g.abs(p))
+		}
+		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 30_000}, nil, 35*time.Second)
+		lines := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
+		if err != nil || r.ExitCode != 0 || len(lines) != len(part) {
+			for _, p := range part { // fallback: one stat_file each
+				l, err := g.stat(ctx, p)
+				if err != nil {
+					return nil, err
+				}
+				out[p] = l
+			}
+			continue
+		}
+		for j, line := range lines {
+			f := strings.SplitN(line, "|", 4)
+			if line == "MISSING" || len(f) != 4 {
+				out[part[j]] = volLocal{}
+				continue
+			}
+			size, _ := strconv.ParseInt(f[0], 10, 64)
+			ino, _ := strconv.ParseUint(f[1], 10, 64)
+			mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
+			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino}
+			if perr == nil {
+				l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
+			}
+			out[part[j]] = l
+		}
+	}
+	return out, nil
 }
 
 type volGuestFileReq struct {
@@ -269,6 +362,7 @@ type volGuestFileResp struct {
 	Error    string `json:"error,omitempty"`
 	Stderr   string `json:"stderr,omitempty"`
 	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout,omitempty"`
 	Size     int64  `json:"size,omitempty"`
 	IsDir    bool   `json:"is_dir,omitempty"`
 	Mtime    int64  `json:"mtime,omitempty"`
@@ -394,7 +488,12 @@ func (g volGuestFS) moveAside(ctx context.Context, p string) error {
 		if n > 1 {
 			label += fmt.Sprintf(" %d", n)
 		}
-		cand := volimg.Join(dir, stem+" ("+label+")"+ext)
+		suffix := " (" + label + ")" + ext
+		st := stem
+		if over := len(st) + len(suffix) - 255; over > 0 {
+			st = st[:max(len(st)-over, 0)]
+		}
+		cand := volimg.Join(dir, st+suffix)
 		l, err := g.stat(ctx, cand)
 		if err != nil {
 			return err

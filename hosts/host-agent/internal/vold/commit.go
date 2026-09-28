@@ -1369,6 +1369,8 @@ func (m *Mount) loop() {
 		reason := "background"
 		o := CommitOpts{NoFreeze: m.closed.Load()}
 		switch {
+		case m.held(now):
+			// A sync is writing into the guest; the waiters keep.
 		case len(waiters) > 0 && now.After(lastStart.Add(minInterval())):
 			due, reason = true, waiters[0].opts.Reason
 			for _, w := range waiters {

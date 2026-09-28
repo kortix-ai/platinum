@@ -359,6 +359,15 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			s.removed[a.Path] = true
 			s.touch(a.Path, s.vid())
 			s.keepParent(a.Path)
+		case volimg.ActMove:
+			if err := s.fs.Rename(a.Path, a.Dst); err != nil {
+				return nil, fmt.Errorf("move %s: %w", a.Path, err)
+			}
+			s.removed[a.Path] = true
+			s.touch(a.Path, s.vid())
+			s.touch(a.Dst, a.Entry.Vid)
+			s.keepParent(a.Path)
+			s.keepParent(a.Dst)
 		case volimg.ActPut:
 			if err := s.putFromSide(a.Path, a.Entry, side, blockSHA); err != nil {
 				return nil, fmt.Errorf("put %s: %w", a.Path, err)

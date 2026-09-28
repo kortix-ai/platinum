@@ -144,6 +144,8 @@ type genReq struct {
 	NoGuest bool `json:"noGuest,omitempty"`
 	// Adopt (POST mounts/<id>/adopt): files a drive-mode sync copied in.
 	Adopt []AdoptEntry `json:"adopt,omitempty"`
+	// HoldMs (POST mounts/<id>/hold): hold commits this long, 0 releases.
+	HoldMs int64 `json:"holdMs,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -323,6 +325,9 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		writeJSON(w, 200, map[string]any{})
 	case "adopt":
 		m.Adopt(req.Adopt)
+		writeJSON(w, 200, map[string]any{})
+	case "hold":
+		m.Hold(time.Duration(req.HoldMs) * time.Millisecond)
 		writeJSON(w, 200, map[string]any{})
 	case "flush":
 		res, err := m.AwaitFlushed(r.Context())
@@ -507,6 +512,11 @@ func (c *Client) Freeze(ctx context.Context, id string, gen int) (frozen bool, e
 		return false, err
 	}
 	return out.Frozen == nil || *out.Frozen, nil
+}
+
+// Hold keeps the mount's commits from starting for d (0 releases).
+func (c *Client) Hold(ctx context.Context, id string, gen int, d time.Duration) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/hold", genReq{Gen: gen, HoldMs: d.Milliseconds()}, nil)
 }
 
 // Adopt records files a drive-mode sync copied into the guest from head.

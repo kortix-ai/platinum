@@ -141,6 +141,10 @@ type Mount struct {
 	// commit indexes them (see AdoptEntry).
 	adoptMu sync.Mutex
 	adopt   map[string]AdoptEntry
+	// holdUntil (unix nanos): a drive-mode sync is writing into the guest,
+	// and no commit starts before it ends or this passes, so none captures
+	// a file mid-write. A closing mount's final commit never waits.
+	holdUntil atomic.Int64
 
 	flushCh  chan struct{}
 	commitCh chan *commitWaiter
@@ -666,4 +670,20 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 			delete(m.adopt, p)
 		}
 	}
+}
+
+// MaxHold bounds a commit hold, whatever the caller asks.
+const MaxHold = 60 * time.Second
+
+// Hold keeps commits from starting for d (0 ends a hold).
+func (m *Mount) Hold(d time.Duration) {
+	if d <= 0 {
+		m.holdUntil.Store(0)
+		return
+	}
+	m.holdUntil.Store(time.Now().Add(min(d, MaxHold)).UnixNano())
+}
+
+func (m *Mount) held(now time.Time) bool {
+	return !m.closed.Load() && now.UnixNano() < m.holdUntil.Load()
 }

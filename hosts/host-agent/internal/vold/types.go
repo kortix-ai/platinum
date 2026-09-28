@@ -236,6 +236,9 @@ type HeadResp struct {
 	JobState  string        `json:"jobState,omitempty"`
 	JobResult *CommitResult `json:"jobResult,omitempty"`
 	JobError  string        `json:"jobError,omitempty"`
+	// Unsettled (settled heads only): a merge of the mount's own commits was
+	// still waiting when the wait ran out, so head may not contain them.
+	Unsettled bool `json:"unsettled,omitempty"`
 }
 
 type MountReport struct {

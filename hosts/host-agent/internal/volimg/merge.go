@@ -47,12 +47,16 @@ const (
 	// at Path is replaced; an existing dir is replaced only by a dir, and then
 	// only its own metadata.
 	ActPut
+	// ActMove renames the head's non-dir at Path to Dst (a drive-mode
+	// conflict copy of a version the job displaces). Entry is it at Dst.
+	ActMove
 )
 
 // Action is one step of a merge plan, in execution order.
 type Action struct {
 	Kind  ActionKind
 	Path  string // head path (subPath already applied)
+	Dst   string // ActMove only
 	Entry *Entry // ActPut: M's entry with Path rewritten, M's vid kept
 }
 
@@ -234,7 +238,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		// Paths come from guest-written images. One that is not clean, or
 		// that leaves the job's subtree once prefixed, is never applied:
 		// for a sub_path mount that subtree is the isolation boundary.
-		if !ValidIndexPath(c.Path) || !IsUnder(pre(c.Path), subPath) {
+		if !ValidIndexPath(c.Path) || !IsUnder(pre(c.Path), subPath) || IsTransient(c.Path) {
 			continue
 		}
 		if c.Del {
@@ -313,6 +317,22 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		return &Entry{Type: TypeDir, Mode: 0o40755, Nlink: 2}, nil
 	}
 
+	// keepAside (drive mode) moves the head's non-dir at p to a conflict
+	// copy instead of dropping it for this job's version.
+	keepAside := func(p string, cur *Entry) error {
+		cp, err := conflictPath(ctx, h, p, cur.Vid)
+		if err != nil {
+			return err
+		}
+		moved := *cur
+		moved.Path = cp
+		h.remove(p)
+		h.put(&moved)
+		plan.Actions = append(plan.Actions, Action{Kind: ActMove, Path: p, Dst: cp, Entry: &moved})
+		plan.over(cp, ReasonConflictCopy)
+		return nil
+	}
+
 	ensureDir := func(a string) error {
 		cur, ok, err := h.Lookup(ctx, a)
 		if err != nil {
@@ -353,6 +373,11 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 				} else if had && be.Vid != ([16]byte{}) {
 					plan.over(a, ReasonResurrected)
 				}
+			}
+		} else if o.KeepBoth {
+			// R5, drive mode: the non-dir is kept beside the new dir.
+			if err := keepAside(a, cur); err != nil {
+				return err
 			}
 		} else {
 			// R5: a non-dir sits where a dir must be; the later commit wins.
@@ -395,6 +420,18 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		case me.Type == TypeDir && cur.Type == TypeDir:
 			// R12/R13 for a dir: its own metadata only, never its children.
 			// Dir mtimes churn with every child change, so this is not reported.
+		case me.Type != TypeDir && cur.Type == TypeDir && o.KeepBoth:
+			// R6, drive mode: the directory stays; this job's non-dir is
+			// written beside it as a conflict copy.
+			cp, err := conflictPath(ctx, h, p, me.Vid)
+			if err != nil {
+				return nil, err
+			}
+			me.Path = cp
+			plan.over(cp, ReasonConflictCopy)
+			h.put(&me)
+			plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: cp, Entry: &me})
+			continue
 		case me.Type != TypeDir && cur.Type == TypeDir:
 			// R6: the later commit wins; the dropped subtree stays in history.
 			plan.over(p, ReasonTypeChange)
@@ -407,6 +444,10 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			}
 			h.remove(p)
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
+		case me.Type == TypeDir && cur.Type != TypeDir && o.KeepBoth:
+			if err := keepAside(p, cur); err != nil {
+				return nil, err
+			}
 		case me.Type == TypeDir && cur.Type != TypeDir:
 			plan.over(p, ReasonTypeChange)
 			h.remove(p)
@@ -447,17 +488,24 @@ func conflictPath(ctx context.Context, h *HeadView, p string, vid [16]byte) (str
 	tag := time.UnixMilli(ms).UTC().Format("2006-01-02 1504")
 	for n := 1; ; n++ {
 		label := "conflict " + tag
-		if n > 1 {
+		switch {
+		case n > 1000:
+			// Never loop: past a thousand, the version id alone is unique.
+			label = "conflict " + VidString(vid)
+		case n > 1:
 			label += fmt.Sprintf(" %d", n)
 		}
-		cand := stem + " (" + label + ")" + ext
-		if len(cand) > 255 {
-			cand = cand[len(cand)-255:]
+		suffix := " (" + label + ")" + ext
+		// Shorten the stem, never the suffix: the suffix is what makes the
+		// name unique.
+		st := stem
+		if over := len(st) + len(suffix) - 255; over > 0 {
+			st = st[:max(len(st)-over, 0)]
 		}
-		cp := Join(dir, cand)
+		cp := Join(dir, st+suffix)
 		if e, ok, err := h.Lookup(ctx, cp); err != nil {
 			return "", err
-		} else if !ok || e.Vid == vid {
+		} else if !ok || e.Vid == vid || n > 1000 {
 			return cp, nil
 		}
 	}
