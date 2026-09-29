@@ -44,6 +44,8 @@ import { invalidateOrgSuspension } from '../orgSuspension';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
+import { reapArchiveTarballs } from '../archiveTarballReap';
+import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
 
 // How long an admin analytics aggregate stays servable. These endpoints read
@@ -235,6 +237,31 @@ function zodMessage(e: any): string {
 // restricted so it stays greppable in the ledger. Shared between the body
 // field (validated by zod at the route) and the `Idempotency-Key` header
 // (which zod never sees, since headers aren't part of the parsed body).
+type RedundantCopyReaper = (o: { dryRun: boolean; limit?: number }) => Promise<{
+  gate: { ok: true } | { ok: false; reason: string };
+  candidates: number; deleted: number; bytes: number; skipped: number; unresolved: number; failed: number;
+}>;
+
+/** Shared body of the two redundant-copy reap routes: admin only, dryRun defaults TRUE, audited. */
+async function reapRoute(c: any, kind: 'archive_tarballs' | 'archived_backups', reap: RedundantCopyReaper) {
+  const auth = c.get('auth');
+  if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+  const Body = z.object({ dryRun: z.boolean().default(true), limit: z.number().int().positive().max(1000).optional() });
+  let body: z.infer<typeof Body>;
+  try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+  catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+  let res: Awaited<ReturnType<RedundantCopyReaper>>;
+  try { res = await reap(body); }
+  catch (e: any) { return c.json({ error: e?.message ?? 'reap failed' }, 503); }
+  await auditRaw({
+    orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+    action: `admin.${kind}_reaped`, resourceType: 'sandbox', resourceId: null,
+    actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+    metadata: { dry_run: body.dryRun, ...res },
+  }, { sync: true });
+  return c.json({ dry_run: body.dryRun, ...res, tib: +(res.bytes / 1024 ** 4).toFixed(3) });
+}
+
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
 
 // One heap walk at a time per colour: two concurrent walks double an
@@ -2868,6 +2895,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, { sync: true });
     return c.json({ dry_run: body.dryRun, retention_days: ORPHAN_RETENTION_DAYS, ...res });
   })
+
+  // POST /internal/admin/archive-tarballs/reap   body: { dryRun?: true, limit?: 100 }
+  // POST /internal/admin/archived-backups/reap    body: { dryRun?: true, limit?: 100 }
+  // The operator's handle on the two redundant-copy reapers (archiveTarballReap.ts),
+  // which the hourly storage-reclaim loop also runs. dryRun defaults TRUE; each
+  // reaper's own flag and fleet gate still apply, so with the flag off this
+  // answers the refusal rather than a plan.
+  .post('/archive-tarballs/reap', async (c) => reapRoute(c, 'archive_tarballs', reapArchiveTarballs))
+  .post('/archived-backups/reap', async (c) => reapRoute(c, 'archived_backups', reapArchivedBackups))
 
   // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
   // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup

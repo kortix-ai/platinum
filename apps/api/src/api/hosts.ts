@@ -46,6 +46,7 @@ import {
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
+import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
@@ -2991,6 +2992,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the waiters' event) and the row the completion locked (for the audit).
     let appliedStateRow: { state: string } | undefined;
     let lockedSandboxRow: typeof sandboxes.$inferSelect | undefined;
+    // An archive the host completed WITHOUT a tarball supersedes whatever
+    // tarball an earlier archive of this sandbox left behind. Captured inside
+    // the transaction, deleted after the commit (storageReclaim.ts).
+    let supersededTarball: { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null = null;
     await db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
@@ -3430,6 +3435,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             upd.archiveS3Key = null;
             upd.archiveS3Etag = null;
             upd.archivedSizeBytes = 0;
+            // The OLD object is not ours to keep paying for: nothing points at it
+            // once the pointer is cleared, and no scanner lists archives/. Record
+            // it here; it is deleted after the commit, and only if this UPDATE
+            // actually applied (it is dropped below when the UPDATE matches no row).
+            if (lockedSandboxRow?.id === u.sandboxId && lockedSandboxRow.archiveS3Key) {
+              supersededTarball = {
+                sandboxId: u.sandboxId, key: lockedSandboxRow.archiveS3Key,
+                bucket: lockedSandboxRow.archiveS3Bucket ?? null, etag: lockedSandboxRow.archiveS3Etag ?? null,
+              };
+            }
           }
         }
         // FMEA G2/C5 split-brain guard: a late start/resume completion must not
@@ -3472,6 +3487,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
           .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state });
         appliedStateRow = appliedState[0];
+        if (!appliedState.length) supersededTarball = null;
         // The command row is still finalized above, but every effect below
         // (capacity release, billing flush, attachment replay, webhooks) belongs
         // to the state transition.  A stale stop that lost the causal guard must
@@ -3486,6 +3502,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });
+    // (Assigned inside the transaction callback, which narrowing cannot see.)
+    const superseded = supersededTarball as { sandboxId: string; key: string; bucket: string | null; etag: string | null } | null;
+    if (superseded) void deleteSupersededTarball(superseded);
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
