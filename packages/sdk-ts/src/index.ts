@@ -105,6 +105,8 @@ export interface SandboxSpec {
   auto_stop_minutes?:  number;
   auto_archive_days?:  number;
   auto_delete_days?:   number;
+  /** Automatic recovery-backup interval in minutes. 0 disables; omitted = 60. */
+  backup_interval_min?: number;
   /** Parent sandbox. Omit for a top-level sandbox; set it and this sandbox is
    *  a child of that one, listable via `sandboxes.children(parentId)`. The
    *  parent must be live and in the same organization. */
@@ -645,6 +647,7 @@ export interface SandboxState {
   autoStopMinutes?: number;
   autoArchiveDays?: number;
   autoDeleteDays?:  number;
+  backupIntervalMin?: number;
   lastActivityAt?:  string | null;
   createdAt: string;
   startedAt: string | null;
