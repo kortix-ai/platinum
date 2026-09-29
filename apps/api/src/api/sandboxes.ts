@@ -3810,7 +3810,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     await db.update(sandboxes).set({ envVars: next }).where(eq(sandboxes.id, id));
-    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
+    invalidateSbx(id);
+    await audit(auth, 'sandbox.env.update', id, c, { env_var_keys: Object.keys(body.env).sort() });
 
     // Never echo values back — this column holds credentials. Keys only, the
     // same shape `withPublicRegion` already exposes as `env_var_keys`.

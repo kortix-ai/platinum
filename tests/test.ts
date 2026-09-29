@@ -182,7 +182,7 @@ const flows: Flow[] = [
     id: "sandbox-env-update",
     journey: "Update a sandbox's persisted environment through REST or the TypeScript SDK",
     surfaces: ["rest", "sdk-ts"], suites: ["sandbox-env", "sdk-ts"],
-    edgeCases: ["null removes a key", "omitted keys survive rotation", "response never returns values", "invalid body or oversized merged result", "Cell-managed storage cannot be overridden"],
+    edgeCases: ["null removes a key", "omitted keys survive rotation", "response and audit never return values", "invalid body or oversized merged result", "Cell-managed storage cannot be overridden"],
     gap: "Cold-boot application and concurrent patches lack a live regression. Python, CLI, MCP and web have no dedicated env-update method.",
   },
   {
