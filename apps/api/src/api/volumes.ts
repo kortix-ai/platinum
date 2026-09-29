@@ -20,11 +20,12 @@ import { VolPathError, normalizeSubdir, normalizeVolPath, validVolumeName, newMo
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
-  createVolume, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
+  createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
   renameVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor,
   type Author,
 } from '../vol/service';
 import { claimCommitObjects } from '../vol/gc';
+import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport } from '../vol/mounts';
 import { hostVolV } from '../vol/fastack';
 import {
@@ -114,8 +115,10 @@ export const volumesRoute = new Hono<Env>()
     const body = await c.req.json().catch(() => ({}));
     const temporary = body?.temporary === true;
     if (!temporary && !validVolumeName(body?.name)) return err(c, 400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
-    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, author: authorOf(auth) });
-    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary } });
+    const syncMode = parseSyncMode(body?.sync_mode);
+    if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode, author: authorOf(auth) });
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, sync_mode: syncMode } });
     return c.json(serializeVolume(vol), 201);
   }))
 
@@ -148,6 +151,9 @@ export const volumesRoute = new Hono<Env>()
   .put('/:v', wrap(async (c) => {
     const auth = c.get('auth');
     const name = c.req.param('v');
+    const body = await c.req.json().catch(() => ({}));
+    const syncMode = parseSyncMode(body?.sync_mode ?? c.req.query('sync_mode'));
+    if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
     const existing = await resolveVolume(auth.orgId, name);
     if (existing) {
       await audit(c, 'volume.open', { resourceType: 'volume', resourceId: existing.id });
@@ -155,8 +161,8 @@ export const volumesRoute = new Hono<Env>()
       return c.json(serializeVolume(existing, counts.get(existing.id) ?? 0), 200);
     }
     try {
-      const vol = await createVolume(auth.orgId, { name, author: authorOf(auth) });
-      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open' } });
+      const vol = await createVolume(auth.orgId, { name, syncMode, author: authorOf(auth) });
+      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', sync_mode: syncMode } });
       return c.json(serializeVolume(vol), 201);
     } catch (e) {
       // Lost a create race to another open of the same name: that one is ours too.
@@ -175,8 +181,18 @@ export const volumesRoute = new Hono<Env>()
   }))
 
   .patch('/:v', wrap(async (c) => {
-    const vol = await loadVolume(c);
+    let vol = await loadVolume(c);
     const body = await c.req.json().catch(() => ({}));
+    if (body?.sync_mode !== undefined) {
+      const mode = body.sync_mode === 'drive' || body.sync_mode === 'git' ? body.sync_mode : null;
+      if (!mode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+      if (mode !== vol.syncMode) {
+        [vol] = await db.update(volumes).set({ syncMode: mode, updatedAt: new Date() }).where(eq(volumes.id, vol.id)).returning();
+        await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { sync_mode: mode } });
+        if (mode === 'drive') void scheduleDriveSync(vol.id);
+      }
+    }
+    if (body?.name === undefined || body.name === vol.name) return c.json(serializeVolume(vol));
     const renamed = await renameVolume(vol, body?.name);
     await audit(c, 'volume.rename', { resourceType: 'volume', resourceId: vol.id, metadata: { from: vol.name, to: renamed.name } });
     return c.json(serializeVolume(renamed));

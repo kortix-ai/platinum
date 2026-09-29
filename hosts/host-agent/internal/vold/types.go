@@ -54,8 +54,8 @@ type Policy struct {
 // VolCapability is the host's volume capability (heartbeat volV). 2 adds
 // inline commit metadata, the meta-flushed and blocks-flushed reports, GET
 // vol/meta fallbacks, intent-less commits, volume.flush_l2 and the guest
-// sync before a freeze.
-const VolCapability = 2
+// sync before a freeze. 3 adds volume.sync (drive mode) and adopted files.
+const VolCapability = 3
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -236,6 +236,9 @@ type HeadResp struct {
 	JobState  string        `json:"jobState,omitempty"`
 	JobResult *CommitResult `json:"jobResult,omitempty"`
 	JobError  string        `json:"jobError,omitempty"`
+	// Unsettled (settled heads only): a merge of the mount's own commits was
+	// still waiting when the wait ran out, so head may not contain them.
+	Unsettled bool `json:"unsettled,omitempty"`
 }
 
 type MountReport struct {
@@ -358,12 +361,29 @@ type IndexReq struct {
 	// NoUpload returns the new pages in IndexResult.Pages instead of storing
 	// them (and index.bin): the commit sends or uploads them itself.
 	NoUpload bool
+	// Adopt are files a drive-mode sync copied in from head (see AdoptEntry).
+	Adopt []AdoptEntry
+}
+
+// AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of
+// head's version. While the file still has the size and mtime the sync left
+// it with, a commit indexes it with head's vid (Vid, a ULID) instead of its
+// own: it is not this writer's change, so a merge never lets it replace a
+// newer version, and other mounts see nothing new to sync.
+type AdoptEntry struct {
+	Path    string `json:"path"`
+	Vid     string `json:"vid"`
+	Size    int64  `json:"size"`
+	MtimeMs int64  `json:"mtimeMs"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold
 // writes it to the commit directory and hashes it.
 type IndexResult struct {
-	Root []byte
+	// Adopted are the paths of IndexReq.Adopt this commit indexed, with
+	// head's vid or its own: either way they are settled.
+	Adopted []string
+	Root    []byte
 	// RootStored says the builder already stored Root as the commit's
 	// index.bin.
 	RootStored bool

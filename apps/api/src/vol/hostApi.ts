@@ -4,7 +4,7 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts } from '../db/schema';
@@ -213,7 +213,16 @@ export async function hostGetMeta(hostId: string, kind: string, shaHex: string, 
  * mounts). With `afterJob`, first long-polls until that merge job leaves
  * pending and returns its outcome as a HostCommitResult.
  */
-export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string }): Promise<HostReply> {
+/** A merge of this mount's own commits that has not landed on head yet. */
+async function mountMergePending(mountId: string): Promise<boolean> {
+  const rows = await db.execute(sql`
+    SELECT 1 FROM volume_merge_jobs j JOIN volume_commits c ON c.id = j.side_commit_id
+     WHERE c.mount_id = ${mountId} AND j.state IN ('pending', 'running') LIMIT 1
+  `) as any[];
+  return rows.length > 0;
+}
+
+export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
   try {
     const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
     const deadline = Date.now() + waitMs;
@@ -245,6 +254,13 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
             overwrittenCount: side?.overwrittenCount ?? 0, durationMs: 0 };
         }
       }
+    }
+    if (q.settled === '1' || q.settled === 'true') {
+      // A drive-mode sync diffs the mount's last commit against head: head
+      // has to contain that commit first, or the mount's newest changes read
+      // as deleted by head. Wait for the mount's own merges to land.
+      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => !(await mountMergePending(mountId)));
+      if (!settled) out.unsettled = true;
     }
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, row.v.id)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
@@ -382,6 +398,21 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         } else {
           await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pulling')));
+        }
+        notifyVol(mountKey(mountId));
+        return;
+      }
+      case 'volume.sync': {
+        // A drive-mode catch-up. The mount keeps its device and generation;
+        // what it now shows is the head it synced to.
+        const mountId = p.mountId;
+        if (!mountId) return;
+        if (body.status === 'done' && r.mountedCommitId) {
+          await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, error: null, updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else if (body.status !== 'done') {
+          await db.update(volumeMounts).set({ error: body.errorMessage ?? r.code ?? 'sync failed', updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         }
         notifyVol(mountKey(mountId));
         return;

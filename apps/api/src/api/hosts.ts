@@ -521,6 +521,10 @@ const HeartbeatBody = z.object({
   // Omission from an older agent preserves the last known version; unlike a
   // capability this field is observability, not an admission control.
   agentVersion: z.string().max(128).optional(),
+  // The command ids the agent process holds: an in-process command this host
+  // still has in progress and the list lacks died with an earlier process
+  // (failCommandsOfDeadAgent).
+  heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
   // Which executors this host can run (src/runtimes.ts RunnerKind). Drives
   // hostRunnerKindGate in the scheduler.
   //
@@ -1544,6 +1548,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const body = parseHostHeartbeatBody(await c.req.json(), id);
+    if (body.heldCommands) void failCommandsOfDeadAgent(id, body.heldCommands);
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
     // a host_recovered event with the precise duration we were down. Read
     // before mutate; the timestamp comparison is on the freshly-updated row.
@@ -2256,72 +2261,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (warm.length >= 8) break;
         }
 
-        // Cross-host fast-resume pre-warming. For each stopped sandbox
-        // in this host's region whose snap was uploaded to S3 within
-        // the last 24 h, queue its rootfs + memory chunk manifests so
-        // the existing casWarm goroutine pulls the chunks into this
-        // host's /var/platinum/data/cas-chunks cache in the background.
-        //
-        // When a future cross-host /resume schedules this sandbox to
-        // land here, the migration path's sandbox.fetch_snap command
-        // hits the local chunk cache instead of S3 — drops kortix-class
-        // 8 GiB resume from ~60 s cold to ~3-5 s warm. No host-agent
-        // change needed: the warmer is namespace-agnostic; it warms
-        // whatever manifest S3 key the CP hands it. Template chunks
-        // and sandbox snap chunks share the global chunks/<sha>/
-        // keyspace so dedup is automatic.
-        //
-        // Cost guardrails:
-        //   - Skip the source host (it already has the chunks locally).
-        //   - 24 h age cap — long-stopped sandboxes are probably
-        //     abandoned; not worth the bandwidth.
-        //   - Reuses the per-host 8-entry warm cap so this can't drown
-        //     out the template warm path during a fresh-template burst.
-        //   - Dedup via the existing warmedTemplates set: we tag each
-        //     entry "snap:<sbx>:rootfs" / "snap:<sbx>:memory" so the
-        //     warmer marks them done after one successful chunk-pull
-        //     pass and we stop re-feeding them.
-        if (warm.length < 8) {
-          const alreadyWarmedAny = alreadyWarmed; // reuse local from template block
-          const snapCands = await db.execute(sql`
-            SELECT id,
-                   snap_refs_rootfs_key, snap_refs_rootfs_size,
-                   snap_refs_mem_key,    snap_refs_mem_size,
-                   snap_refs_uploaded_at
-              FROM ${sandboxes}
-             WHERE state = 'stopped'
-               AND deleted_at IS NULL
-               AND host_id <> ${id}
-               AND region = ${hostRow.region}
-               AND snap_refs_rootfs_key IS NOT NULL
-               AND snap_refs_mem_key    IS NOT NULL
-               AND snap_refs_uploaded_at > NOW() - INTERVAL '24 hours'
-             ORDER BY snap_refs_uploaded_at DESC
-             LIMIT 16
-          `) as any[];
-          for (const s of snapCands) {
-            // Two manifests per sandbox (rootfs + memory). Push them as
-            // separate warm entries so a partial failure only blocks one.
-            const rootTag = `snap:${s.id}:rootfs`;
-            const memTag  = `snap:${s.id}:memory`;
-            if (!alreadyWarmedAny.has(rootTag)) {
-              warm.push({
-                templateId:    rootTag,
-                manifestS3Key: String(s.snap_refs_rootfs_key),
-                totalSizeBytes: Number(s.snap_refs_rootfs_size ?? 0),
-              });
-              if (warm.length >= 8) break;
-            }
-            if (!alreadyWarmedAny.has(memTag)) {
-              warm.push({
-                templateId:    memTag,
-                manifestS3Key: String(s.snap_refs_mem_key),
-                totalSizeBytes: Number(s.snap_refs_mem_size ?? 0),
-              });
-              if (warm.length >= 8) break;
-            }
-          }
-        }
+        // Sandbox snapshots are fetched on the selected resume host, through
+        // L2/S3. Broadcasting them here filled five hosts with ~20 TiB/day of
+        // speculative chunks (mostly memory), which local GC then discarded.
       }
     }
 
@@ -2367,9 +2309,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Snapshot-template keep-list. The host holds warm CH-snapshot dirs under
     // snapshot-templates/<name> (24-26 GB each: rootfs-template.ext4 +
     // memory-ranges). Only the ones the seed-baker actively wants alive
-    // (static/dynamic pools + every stateful-<id> for a ready capture=stateful
-    // template) are live; the rest are orphaned leftovers (retired warm pool,
-    // deprecated stateful captures) that pin ~25 GB apiece forever — the
+    // (static/dynamic pools + active/recent stateful templates) are live;
+    // idle stateful captures and retired pools are evictable cache. The
     // host's rootfs evictor never touched snapshot-templates/. We ship the
     // AUTHORITATIVE keep-set and the host reaps anything NOT in it that's also
     // atime-stale (>PT_TEMPLATE_EVICT_AFTER_HOURS). Fail-closed on the host:
@@ -2688,7 +2629,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/vol/mounts/:mountId/head', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs') });
+    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled') });
     return c.json(r.body, r.status as any);
   })
   // The same long-poll as a POST, for an agent helper that only posts.
@@ -5287,4 +5228,25 @@ export const REAP_PER_HEARTBEAT = 5;
  */
 export function reapBatch(reapable: string[]): string[] {
   return reapable.slice(0, REAP_PER_HEARTBEAT);
+}
+
+// Ops that run inside the agent process and cannot outlive it. One this
+// host still has in_progress that its agent no longer holds died with an
+// earlier process: fail it now rather than after its visibility timeout (ten
+// minutes for a merge, during which every commit of that volume waits). The
+// merge reaper requeues the jobs within a minute; a sync is resent by the next
+// head move. Fifteen seconds covers a pick the heartbeat has not seen yet.
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.gateway.subimage'];
+async function failCommandsOfDeadAgent(hostId: string, held: string[]): Promise<void> {
+  try {
+    await db.execute(sql`
+      UPDATE host_commands SET status = 'failed', finished_at = now(),
+             error_message = 'host agent restarted while this was running'
+       WHERE host_id = ${hostId} AND status = 'in_progress' AND picked_at < now() - interval '15 seconds'
+         AND op IN (${sql.join(DIES_WITH_AGENT.map((o) => sql`${o}`), sql`, `)})
+         AND NOT (id = ANY(${held}::text[]))
+    `);
+  } catch (e: any) {
+    console.warn(`[hosts] fail commands of the previous agent on ${hostId}: ${e?.message ?? e}`);
+  }
 }

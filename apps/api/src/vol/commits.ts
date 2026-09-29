@@ -16,6 +16,7 @@ import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
 import { volS3, commitDir, putObject } from './s3';
 import { headKey, notifyVol, mountKey } from './events';
+import { scheduleDriveSync } from './driveSync';
 import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
 import { captureMessage } from '../observability';
@@ -211,6 +212,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(args.volumeId));
+  void scheduleDriveSync(args.volumeId);
   if (args.mountId) notifyVol(mountKey(args.mountId));
   if (result.outcome === 'queued') void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
   return result;
@@ -366,7 +368,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // second and later commits): its image is the derived subtree, not the
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
-      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author });
+      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive' });
     }
     if (!payloadJobs.length) return null;
     const newId = newCommitId();
@@ -477,6 +479,7 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(volumeId));
+  void scheduleDriveSync(volumeId);
   void dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
   if (res.moved) {
     throw new VolConflict(409, 'conflict', 'the head moved while the merge ran; the jobs were requeued', { head_commit_id: res.headCommitId });

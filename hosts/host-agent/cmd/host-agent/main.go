@@ -1641,6 +1641,17 @@ func heartbeatLoop(ctx context.Context) {
 			// without this the database could keep reporting an older candidate
 			// even while the new binary is serving mounts.
 			body["agentVersion"] = agentVersion
+			// The commands this process holds: one the control plane still
+			// has in progress here and this list lacks died with an earlier
+			// process (failCommandsOfDeadAgent in api/hosts.ts).
+			held := []string{} // never null: an older control plane refuses a null list
+			inflightCmds.Range(func(k, _ any) bool {
+				if id, ok := k.(string); ok && len(held) < 2000 {
+					held = append(held, id)
+				}
+				return true
+			})
+			body["heldCommands"] = held
 			// Observed data-disk capacity. hosts.disk_allocated_gb is what the
 			// scheduler handed out; this is what the filesystem actually reports
 			// after templates, CAS chunks and guest writes. Omitted entirely when

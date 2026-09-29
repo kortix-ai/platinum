@@ -358,6 +358,7 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.unmount":  volCmdUnmount,
 	"volume.commit":   volCmdCommit,
 	"volume.pull":     volCmdPull,
+	"volume.sync":     volCmdSync,
 	"volume.flush_l2": volCmdFlushL2,
 }
 
@@ -433,7 +434,7 @@ func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg st
 	return res, "", true
 }
 
-var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true}
+var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true}
 
 func volChAPISock(sandboxID string) (string, error) {
 	vmsMu.Lock()

@@ -78,7 +78,7 @@ https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 - `<sbxid-short>` is the lowercase ULID tail of `sbx_<ULID>`. Drop the `sbx_` prefix.
 - Private exposures need the token, as `?t=` or the `x-pt-preview-token` header. Public exposures need none.
 - The proxy passes WebSocket upgrades end-to-end.
-- A request to a `stopped` or `archived` sandbox auto-resumes it, then forwards the request.
+- A request to a `stopped` or `archived` sandbox auto-resumes it, then forwards the request. The token is checked first, so a request without a valid token never starts a sandbox. A sandbox created with `auto_resume: false` is not started; see [Auto-resume](sandboxes.md#auto-resume).
 
 ## Revoke one token
 

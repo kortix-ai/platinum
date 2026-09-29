@@ -490,6 +490,10 @@
               "null"
             ]
           },
+          "autoResume": {
+            "type": "boolean",
+            "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH."
+          },
           "volume_mounts": {
             "type": "array",
             "items": {
@@ -1695,6 +1699,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Fields that are absent are left unchanged. A body naming neither field clears the name.",
                 "properties": {
                   "name": {
                     "type": [
@@ -1702,6 +1707,10 @@
                       "null"
                     ],
                     "description": "Display label; null/blank clears it."
+                  },
+                  "auto_resume": {
+                    "type": "boolean",
+                    "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived."
                   }
                 }
               }
@@ -3229,6 +3238,11 @@
                   "auto_delete_days": {
                     "type": "integer",
                     "minimum": 0
+                  },
+                  "auto_resume": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back."
                   },
                   "backup_interval_min": {
                     "type": "integer",

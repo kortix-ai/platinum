@@ -137,6 +137,15 @@ type Mount struct {
 	freezeMu sync.Mutex // one guest freeze sequence at a time
 	commitMu sync.Mutex // one commit in flight
 
+	// adopt: files a drive-mode sync copied in from head, by path, until a
+	// commit indexes them (see AdoptEntry).
+	adoptMu sync.Mutex
+	adopt   map[string]AdoptEntry
+	// holdUntil (unix nanos): a drive-mode sync is writing into the guest,
+	// and no commit starts before it ends or this passes, so none captures
+	// a file mid-write. A closing mount's final commit never waits.
+	holdUntil atomic.Int64
+
 	flushCh  chan struct{}
 	commitCh chan *commitWaiter
 	stopCh   chan struct{}
@@ -620,4 +629,61 @@ func (m *Mount) noteBaseRead(blk int64) {
 		}
 		m.d.prefetch(m.org(), sha)
 	}
+}
+
+// Adopt records files a drive-mode sync copied in from head.
+func (m *Mount) Adopt(entries []AdoptEntry) {
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	if m.adopt == nil {
+		m.adopt = map[string]AdoptEntry{}
+	}
+	for _, e := range entries {
+		m.adopt[e.Path] = e
+	}
+}
+
+func (m *Mount) adoptSnapshot() []AdoptEntry {
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	out := make([]AdoptEntry, 0, len(m.adopt))
+	for _, e := range m.adopt {
+		out = append(out, e)
+	}
+	return out
+}
+
+// adoptSettled drops entries a committed index has decided, unless a newer
+// sync replaced them meanwhile.
+func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	byPath := make(map[string]AdoptEntry, len(sent))
+	for _, e := range sent {
+		byPath[e.Path] = e
+	}
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	for _, p := range paths {
+		if cur, ok := m.adopt[p]; ok && cur == byPath[p] {
+			delete(m.adopt, p)
+		}
+	}
+}
+
+// MaxHold bounds a commit hold, whatever the caller asks.
+const MaxHold = 60 * time.Second
+
+// Hold keeps commits from starting for d (0 ends a hold).
+func (m *Mount) Hold(d time.Duration) {
+	if d <= 0 {
+		m.holdUntil.Store(0)
+		return
+	}
+	m.holdUntil.Store(time.Now().Add(min(d, MaxHold)).UnixNano())
+}
+
+func (m *Mount) held(now time.Time) bool {
+	return !m.closed.Load() && now.UnixNano() < m.holdUntil.Load()
 }

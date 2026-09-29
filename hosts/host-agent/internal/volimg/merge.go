@@ -2,8 +2,10 @@ package volimg
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Merge reasons (contract 4.1 CommitResult).
@@ -13,6 +15,10 @@ const (
 	ReasonTypeChange          = "type_change"
 	ReasonDeleteLost          = "delete_lost_to_newer_remote"
 	ReasonDirKeptUnseen       = "dir_kept_unseen_children"
+	// ReasonConflictCopy: a drive-mode job and a newer commit both changed a
+	// file; the newer version keeps the path and this job's version is kept
+	// beside it, at the reported path.
+	ReasonConflictCopy = "conflict_copy"
 )
 
 // MaxReports caps each report list; the count keeps going.
@@ -41,12 +47,16 @@ const (
 	// at Path is replaced; an existing dir is replaced only by a dir, and then
 	// only its own metadata.
 	ActPut
+	// ActMove renames the head's non-dir at Path to Dst (a drive-mode
+	// conflict copy of a version the job displaces). Entry is it at Dst.
+	ActMove
 )
 
 // Action is one step of a merge plan, in execution order.
 type Action struct {
 	Kind  ActionKind
 	Path  string // head path (subPath already applied)
+	Dst   string // ActMove only
 	Entry *Entry // ActPut: M's entry with Path rewritten, M's vid kept
 }
 
@@ -202,6 +212,24 @@ func (h *HeadView) Removed() map[string]bool { return h.removed }
 // refused. changes is Diff(B, M) with paths relative to the job's subPath; b
 // and m are B and M (relative), the view is the full-volume head.
 func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subPath string) (*Plan, error) {
+	return PlanJobOpts(ctx, h, b, m, changes, subPath, PlanOpts{})
+}
+
+// PlanOpts are the per-job merge policies.
+type PlanOpts struct {
+	// SideVid is the vid the side commit gives what it wrote itself. A file
+	// entry carrying another vid is a version the mount copied in from head
+	// (a drive-mode sync): it is never applied, so a copy can never replace
+	// what head holds now. The zero vid turns the rule off.
+	SideVid [16]byte
+	// KeepBoth (drive mode): a file both this job and a newer commit changed
+	// keeps the newer version at its path, and this job's version is written
+	// beside it as a conflict copy instead of replacing it.
+	KeepBoth bool
+}
+
+// PlanJobOpts is PlanJob with policies.
+func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subPath string, o PlanOpts) (*Plan, error) {
 	plan := &Plan{}
 	pre := func(p string) string { return Join(subPath, p) }
 
@@ -210,7 +238,7 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 		// Paths come from guest-written images. One that is not clean, or
 		// that leaves the job's subtree once prefixed, is never applied:
 		// for a sub_path mount that subtree is the isolation boundary.
-		if !ValidIndexPath(c.Path) || !IsUnder(pre(c.Path), subPath) {
+		if !ValidIndexPath(c.Path) || !IsUnder(pre(c.Path), subPath) || IsTransient(c.Path) {
 			continue
 		}
 		if c.Del {
@@ -289,6 +317,22 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 		return &Entry{Type: TypeDir, Mode: 0o40755, Nlink: 2}, nil
 	}
 
+	// keepAside (drive mode) moves the head's non-dir at p to a conflict
+	// copy instead of dropping it for this job's version.
+	keepAside := func(p string, cur *Entry) error {
+		cp, err := conflictPath(ctx, h, p, cur.Vid)
+		if err != nil {
+			return err
+		}
+		moved := *cur
+		moved.Path = cp
+		h.remove(p)
+		h.put(&moved)
+		plan.Actions = append(plan.Actions, Action{Kind: ActMove, Path: p, Dst: cp, Entry: &moved})
+		plan.over(cp, ReasonConflictCopy)
+		return nil
+	}
+
 	ensureDir := func(a string) error {
 		cur, ok, err := h.Lookup(ctx, a)
 		if err != nil {
@@ -330,6 +374,11 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 					plan.over(a, ReasonResurrected)
 				}
 			}
+		} else if o.KeepBoth {
+			// R5, drive mode: the non-dir is kept beside the new dir.
+			if err := keepAside(a, cur); err != nil {
+				return err
+			}
 		} else {
 			// R5: a non-dir sits where a dir must be; the later commit wins.
 			plan.over(a, ReasonTypeChange)
@@ -343,6 +392,9 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 
 	for _, w := range writes {
 		p := pre(w.Path)
+		if o.SideVid != ([16]byte{}) && w.M.Type != TypeDir && w.M.Vid != o.SideVid {
+			continue // a copy of someone else's version, not this job's change
+		}
 		// Ancestors, shallowest first (the root always exists).
 		if p != "" {
 			parts := strings.Split(p, "/")
@@ -368,6 +420,18 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 		case me.Type == TypeDir && cur.Type == TypeDir:
 			// R12/R13 for a dir: its own metadata only, never its children.
 			// Dir mtimes churn with every child change, so this is not reported.
+		case me.Type != TypeDir && cur.Type == TypeDir && o.KeepBoth:
+			// R6, drive mode: the directory stays; this job's non-dir is
+			// written beside it as a conflict copy.
+			cp, err := conflictPath(ctx, h, p, me.Vid)
+			if err != nil {
+				return nil, err
+			}
+			me.Path = cp
+			plan.over(cp, ReasonConflictCopy)
+			h.put(&me)
+			plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: cp, Entry: &me})
+			continue
 		case me.Type != TypeDir && cur.Type == TypeDir:
 			// R6: the later commit wins; the dropped subtree stays in history.
 			plan.over(p, ReasonTypeChange)
@@ -380,6 +444,10 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 			}
 			h.remove(p)
 			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
+		case me.Type == TypeDir && cur.Type != TypeDir && o.KeepBoth:
+			if err := keepAside(p, cur); err != nil {
+				return nil, err
+			}
 		case me.Type == TypeDir && cur.Type != TypeDir:
 			plan.over(p, ReasonTypeChange)
 			h.remove(p)
@@ -387,6 +455,17 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 		default:
 			// Both non-dirs: R2 when someone changed (or created) it after my base.
 			if w.B == nil || cur.Vid != w.B.Vid || cur.Type != w.B.Type {
+				if o.KeepBoth {
+					cp, err := conflictPath(ctx, h, p, me.Vid)
+					if err != nil {
+						return nil, err
+					}
+					me.Path = cp
+					plan.over(cp, ReasonConflictCopy)
+					h.put(&me)
+					plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: cp, Entry: &me})
+					continue
+				}
 				plan.over(p, ReasonNewerRemoteReplaced)
 			}
 		}
@@ -394,4 +473,40 @@ func PlanJob(ctx context.Context, h *HeadView, b, m Tree, changes []Change, subP
 		plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: p, Entry: &me})
 	}
 	return plan, nil
+}
+
+// conflictPath names the copy of a conflicting file: "notes (conflict
+// 2026-09-27 1412).md" next to the original, dated by the side commit (so a
+// rerun picks the same name), and numbered when that name is taken.
+func conflictPath(ctx context.Context, h *HeadView, p string, vid [16]byte) (string, error) {
+	dir, name := ParentOf(p), BaseOf(p)
+	stem, ext := name, ""
+	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
+		stem, ext = name[:i], name[i:]
+	}
+	ms := int64(vid[0])<<40 | int64(vid[1])<<32 | int64(vid[2])<<24 | int64(vid[3])<<16 | int64(vid[4])<<8 | int64(vid[5])
+	tag := time.UnixMilli(ms).UTC().Format("2006-01-02 1504")
+	for n := 1; ; n++ {
+		label := "conflict " + tag
+		switch {
+		case n > 1000:
+			// Never loop: past a thousand, the version id alone is unique.
+			label = "conflict " + VidString(vid)
+		case n > 1:
+			label += fmt.Sprintf(" %d", n)
+		}
+		suffix := " (" + label + ")" + ext
+		// Shorten the stem, never the suffix: the suffix is what makes the
+		// name unique.
+		st := stem
+		if over := len(st) + len(suffix) - 255; over > 0 {
+			st = st[:max(len(st)-over, 0)]
+		}
+		cp := Join(dir, st+suffix)
+		if e, ok, err := h.Lookup(ctx, cp); err != nil {
+			return "", err
+		} else if !ok || e.Vid == vid || n > 1000 {
+			return cp, nil
+		}
+	}
 }

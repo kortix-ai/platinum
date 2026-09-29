@@ -149,6 +149,9 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.unmount':               { visibilityTimeoutS: 300,  maxAttempts: 1 },
   'volume.commit':                { visibilityTimeoutS: 300,  maxAttempts: 1 },
   'volume.pull':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  // A drive-mode mount catching up with head (vol/driveSync.ts). The next
+  // head move or the minute reconcile sends another.
+  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
@@ -719,6 +722,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.unmount':               'no-tap',
   'volume.commit':                'no-tap',
   'volume.pull':                  'no-tap',
+  'volume.sync':                  'no-tap',
   'volume.gateway.merge':         'no-tap',
   'volume.gateway.subimage':      'no-tap',
   'volume.gateway.mkempty':       'no-tap',

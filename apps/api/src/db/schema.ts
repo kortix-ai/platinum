@@ -891,6 +891,12 @@ export const sandboxes = pgTable('sandboxes', {
   autoStopMinutes:   integer('auto_stop_minutes').default(0),   // idle → stopped
   autoArchiveDays:   integer('auto_archive_days').default(0),   // stopped → archived
   autoDeleteDays:    integer('auto_delete_days').default(0),    // archived → deleted
+  // stopped/archived → running on an inbound preview request. true (the
+  // default) lets the host edge wake the box when a request reaches one of its
+  // exposed ports. false means only an explicit POST /start or /resume by the
+  // owner brings it back: a caller that tracks its own sandbox state (a stopped
+  // row in ITS database) must not find the VM running behind its back.
+  autoResume:        boolean('auto_resume').notNull().default(true),
   lastActivityAt:    timestamp('last_activity_at', { withTimezone: true }),
   // The instant an existing sandbox was atomically claimed for a start-like
   // lifecycle transition.  This is deliberately distinct from user activity
@@ -1286,6 +1292,10 @@ export const volumes = pgTable('volumes', {
   forkedFromVolumeId: text('forked_from_volume_id'),
   forkedFromCommitId: text('forked_from_commit_id'),
   volFormat: integer('vol_format'),
+  // How mounts stay in step: 'drive' syncs both ways on its own and keeps
+  // both versions of a file two writers changed; 'git' is explicit commit and
+  // pull with per-file last-writer-wins. Rows from before the column are git.
+  syncMode: text('sync_mode').notNull().default('git'),
   updatedAt: timestamp('updated_at', { withTimezone: true }),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.

@@ -526,6 +526,7 @@ class SandboxState(BaseModel):
     startedAt: str | None = None
     stoppedAt: str | None = None
     deletedAt: str | None = None
+    autoResume: bool | None = Field(None, description='Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.')
     volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
 
 

@@ -32,8 +32,14 @@ export class GitHub {
       .then(b => b.commit.sha, e => (String(e).includes(': 404') ? null : Promise.reject(e)));
   }
 
-  openPulls(): Promise<Array<{ number: number; head: { sha: string; repo: { full_name: string } | null; ref: string }; base: { ref: string; sha: string }; draft: boolean; title: string; user: { login: string } }>> {
-    return this.api('GET', `/repos/${this.repo}/pulls?state=open&per_page=100`);
+  async openPulls() {
+    type Pull = { number: number; head: { sha: string; repo: { full_name: string } | null; ref: string }; base: { ref: string; sha: string }; draft: boolean; labels: Array<{ name: string }>; title: string; user: { login: string } };
+    const pulls: Pull[] = [];
+    for (let page = 1; ; page++) {
+      const batch = await this.api<Pull[]>('GET', `/repos/${this.repo}/pulls?state=open&per_page=100&page=${page}`);
+      pulls.push(...batch);
+      if (batch.length < 100) return pulls;
+    }
   }
 
   // Files changed between two commits (three-dot, like a PR diff). null when

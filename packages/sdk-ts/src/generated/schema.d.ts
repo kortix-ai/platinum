@@ -1136,6 +1136,8 @@ export interface components {
             startedAt?: string | null;
             stoppedAt?: string | null;
             deletedAt?: string | null;
+            /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH. */
+            autoResume?: boolean;
             /** @description Present when Volumes are enabled for the org. */
             volume_mounts?: components["schemas"]["VolumeMount"][];
         };
@@ -1521,6 +1523,8 @@ export interface operations {
                 "application/json": {
                     /** @description Display label; null/blank clears it. */
                     name?: string | null;
+                    /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. */
+                    auto_resume?: boolean;
                 };
             };
         };
@@ -2471,6 +2475,11 @@ export interface operations {
                     auto_stop_minutes?: number;
                     auto_archive_days?: number;
                     auto_delete_days?: number;
+                    /**
+                     * @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.
+                     * @default true
+                     */
+                    auto_resume?: boolean;
                     /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
                     backup_interval_min?: number;
                     metadata?: {

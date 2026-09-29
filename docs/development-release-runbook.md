@@ -35,9 +35,9 @@ GitHub Environment deployment policies bind:
 - `Staging` to `staging`;
 - `Production` to `prod`.
 
-`main` requires a pull request and required checks. `main`, `staging`, and
-`prod` block deletion and force-pushes. The release branches must remain a
-single fast-forward history.
+`main` requires a pull request and resolved review threads. PR checks are optional and advisory.
+`main`, `staging`, and `prod` block deletion and force-pushes.
+The release branches remain a single fast-forward history.
 
 ## First-time setup
 
@@ -95,10 +95,18 @@ Vercel separately builds the `main` web commit for `dev.platinum.dev`.
 
 ### Platinum CI execution
 
-The Platinum controller runs the same workflow YAML in disposable Development
-sandboxes and posts `Platinum / …` commit statuses. Required checks use those
-names without a GitHub Actions integration binding. This execution path is
-independent of GitHub Actions billing. Each PR/commit run shares one guest.
+The Platinum controller runs workflow YAML in disposable Development sandboxes and posts `Platinum / …` commit statuses.
+Add `ready-for-test` to a non-draft PR to run its checks.
+Pushes rerun checks while that label remains.
+Remove the label or convert to draft to cancel checks and reclaim the guest.
+
+Remove and re-add the label to retry the same commit.
+Wait one controller poll between removal and addition, normally 30 seconds.
+Unlabelled PRs allocate no sandbox, and PR results do not block merging.
+Deployment tests remain mandatory for all three lanes.
+
+This execution path is independent of GitHub Actions billing.
+Each PR/commit run shares one guest.
 Independent PR checks use two executor lanes with separate tool caches; all
 service-backed jobs share one sequential lane with fresh per-job containers.
 Matrix legs stay sequential within each lane. Deployments retain their dependency

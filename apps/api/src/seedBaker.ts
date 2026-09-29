@@ -21,6 +21,7 @@ import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
 import { regionScope } from "./regionSql";
 import { wakeHost } from "./commandWake";
+import { SANDBOX_PINS_TEMPLATE } from "./templatePins";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -228,9 +229,26 @@ function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; def
   };
 }
 
+// Warm files are a cache, not the template catalogue. Keep new/recent templates
+// and anything still used by a sandbox; an idle template can cold-boot from S3.
+// Both the baker and the host's keep-list must use this predicate, or eviction
+// merely starts another bake on every host.
+const statefulWarmEligible = sql`(
+  COALESCE(${templates.lastUsedAt}, ${templates.createdAt}) >= NOW() - INTERVAL '7 days'
+  OR EXISTS (SELECT 1 FROM sandboxes
+              WHERE template_id = ${templates.id} AND ${SANDBOX_PINS_TEMPLATE})
+)`;
+
 export async function refreshStatefulTemplates(): Promise<void> {
   const rows = await db.select().from(templates)
-    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready')));
+    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), statefulWarmEligible));
+  const wanted = new Set(rows.map(t => `stateful-${t.id}`));
+  // An idle snapshot can be evicted while this process stays up. If its
+  // template becomes active again, rediscover/rebuild from host inventory.
+  for (const key of snapshotsBuiltPerHost.keys()) {
+    const name = key.slice(key.indexOf('|') + 1);
+    if (name.startsWith('stateful-') && !wanted.has(name)) snapshotsBuiltPerHost.delete(key);
+  }
   statefulResolved.clear();
   for (const t of rows) statefulResolved.set(t.name, statefulCfgFor(t as any));
 }
@@ -284,8 +302,8 @@ export function snapshotConfigForTemplate(name: string): SnapshotConfig | undefi
 }
 
 // desiredSnapshotNames — the authoritative set of snapshot-template dir names
-// the fleet wants ALIVE right now: every static/dynamic pool config PLUS every
-// capture='stateful' ready template's stateful-<id> snapshot. Used by the
+// the fleet wants ALIVE right now: every static/dynamic pool config PLUS each
+// active/recent stateful template's stateful-<id> snapshot. Used by the
 // heartbeat as the keep-list for the host-agent's snapshot-template evictor —
 // anything on a host NOT in this set (and stale) is orphaned dead weight
 // (retired warm-pool leftovers, deprecated stateful captures) and safe to reap.
@@ -301,7 +319,7 @@ export async function desiredSnapshotNames(): Promise<string[]> {
   for (const c of dynamicResolved.values()) names.add(c.snapshotName);
   const rows = await db.select({ id: templates.id })
     .from(templates)
-    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready')));
+    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), statefulWarmEligible));
   for (const r of rows) names.add(`stateful-${r.id}`);
   return [...names];
 }
