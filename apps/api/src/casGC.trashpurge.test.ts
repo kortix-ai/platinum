@@ -1,0 +1,117 @@
+// THE TRASH PURGE MAY ONLY DELETE WHAT NOTHING REFERENCES.
+//
+// chunks-trash/ is the reader's fallback for a chunk the sweep moved while a
+// live manifest still pointed at it (prod 2026-08-08: 27,866 of them). The purge
+// is safe only if every such SHA is spared, including one whose manifest is
+// published while the purge is running. These drive the real sweep against a
+// fake bucket and assert exactly which trash keys reached DeleteObjects.
+import { afterAll, beforeEach, expect, mock, test } from 'bun:test';
+
+const DAY = 24 * 60 * 60 * 1000;
+const sha = (c: string) => c.repeat(64);
+const LIVE = sha('a'), DEAD_OLD = sha('b'), DEAD_YOUNG = sha('c'), RELIVE = sha('d'), DEAD_OLD2 = sha('e');
+let templateQueries = 0;
+let publishDuringPurge = false;
+const manifests: Record<string, string[]> = { 'm/live.json': [LIVE], 'm/late.json': [RELIVE] };
+const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+  const key = decodeURIComponent(new URL(req.url).pathname.slice(1));
+  const body = Buffer.from(JSON.stringify({ chunks: manifests[key] ?? [] }));
+  return new Response(body, { status: 206, headers: {
+    'content-length': String(body.length), 'content-range': `bytes 0-${body.length - 1}/${body.length}`,
+  } });
+} });
+const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+  const q = strings.join('?');
+  if (q.includes('INSERT INTO leader_lease')) return [{ holder: values[1] }];
+  if (q.includes('DELETE FROM leader_lease')) return [];
+  if (q.includes('FROM templates')) {
+    templateQueries++;
+    // The first read is the frozen live set; later reads are the revalidation.
+    return publishDuringPurge && templateQueries > 1
+      ? [{ key: 'm/live.json' }, { key: 'm/late.json' }]
+      : [{ key: 'm/live.json' }];
+  }
+  if (q.includes('FROM sandboxes')) return [];
+  if (q.includes('FROM hosts')) return [{ id: 'h', cas_trash_v: 1 }];
+  throw new Error(`unexpected fixture query: ${q}`);
+};
+const now = Date.now();
+const trash = [
+  { key: `t/chunks-trash/aa/${LIVE}`, size: 10, lastModified: new Date(now - 30 * DAY) },
+  { key: `t/chunks-trash/bb/${DEAD_OLD}`, size: 20, lastModified: new Date(now - 30 * DAY) },
+  { key: `t/chunks-trash/cc/${DEAD_YOUNG}`, size: 40, lastModified: new Date(now - 2 * DAY) },
+  { key: `t/chunks-trash/dd/${RELIVE}`, size: 80, lastModified: new Date(now - 30 * DAY) },
+  { key: `t/chunks-trash/ee/${DEAD_OLD2}`, size: 160, lastModified: new Date(now - 15 * DAY) },
+];
+mock.module('./db/client', () => ({ sql }));
+mock.module('./regions', () => ({ myDatacenters: () => null }));
+mock.module('./leader', () => ({ isLeader: () => true }));
+mock.module('./capabilityLoss', () => ({ capabilityLost: () => {} }));
+mock.module('./memoryWatch', () => ({ readOwnMemory: async () => ({ usedBytes: 1, limitBytes: 7 * 1024 ** 3 }) }));
+mock.module('./s3', () => ({
+  s3Cfg: () => ({ bucket: 'test', prefix: 't', endpoint: 'http://127.0.0.1:9', access: 'a', secret: 's', region: 'r' }),
+  makeClient: () => ({
+    file: (key: string) => ({
+      presign: () => `http://127.0.0.1:${server.port}/${key}`,
+      text: async () => { throw new Error('no cursor'); },
+    }),
+    write: async () => {},
+    list: async (o: { prefix: string; startAfter?: string }) => {
+      if (!o.prefix.includes('chunks-trash/')) return { contents: [], isTruncated: false };
+      // Two pages, so the purge has to follow startAfter.
+      const rest = trash.filter((t) => !o.startAfter || t.key > o.startAfter);
+      return { contents: rest.slice(0, 3), isTruncated: rest.length > 3 };
+    },
+  }),
+}));
+const { runCasChunkGc, __setBatchDeleteImpl, trashPurgeable, TRASH_PURGE_MIN_AGE_DAYS } = await import('./casGC');
+
+let deleted: string[] = [];
+beforeEach(() => {
+  templateQueries = 0; publishDuringPurge = false; deleted = [];
+  process.env.PT_CAS_TRASH_PURGE = '1';
+  __setBatchDeleteImpl(async (_b, keys) => { deleted.push(...keys); return { deleted: keys.length, errors: [] }; });
+});
+afterAll(() => { server.stop(true); __setBatchDeleteImpl(null); delete process.env.PT_CAS_TRASH_PURGE; });
+
+test('purges only old trash that no live manifest references', async () => {
+  const r = await runCasChunkGc({ dryRun: false });
+  expect(r.ran).toBe(true);
+  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/dd/${RELIVE}`, `t/chunks-trash/ee/${DEAD_OLD2}`].sort());
+  expect(deleted).not.toContain(`t/chunks-trash/aa/${LIVE}`);      // live: the reader's fallback
+  expect(deleted).not.toContain(`t/chunks-trash/cc/${DEAD_YOUNG}`); // younger than the floor
+  expect(r.trashScanned).toBe(5);
+  expect(r.trashPurged).toBe(3);
+  expect(r.trashPurgedBytes).toBe(20 + 80 + 160);
+});
+
+test('A MANIFEST PUBLISHED DURING THE PURGE SPARES ITS CHUNKS', async () => {
+  publishDuringPurge = true;
+  const r = await runCasChunkGc({ dryRun: false });
+  expect(deleted).not.toContain(`t/chunks-trash/dd/${RELIVE}`);
+  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/ee/${DEAD_OLD2}`].sort());
+  expect(r.trashPurged).toBe(2);
+});
+
+test('a dry run reports the purge and deletes nothing', async () => {
+  const r = await runCasChunkGc({ dryRun: true });
+  expect(deleted).toEqual([]);
+  expect(r.trashPurgeable).toBe(3);
+  expect(r.trashPurged).toBe(0);
+});
+
+test('OFF means off', async () => {
+  process.env.PT_CAS_TRASH_PURGE = '0';
+  const r = await runCasChunkGc({ dryRun: false });
+  expect(deleted).toEqual([]);
+  expect(r.trashScanned).toBeUndefined();
+});
+
+test('the rule: unknown age, too young, or live are all kept', () => {
+  const t = Date.now();
+  const old = t - (TRASH_PURGE_MIN_AGE_DAYS + 1) * DAY;
+  expect(trashPurgeable({ sha: 'x', lastModifiedMs: NaN }, () => false, t)).toBe(false);
+  expect(trashPurgeable({ sha: 'x', lastModifiedMs: t - DAY }, () => false, t)).toBe(false);
+  expect(trashPurgeable({ sha: 'x', lastModifiedMs: old }, () => true, t)).toBe(false);
+  expect(trashPurgeable({ sha: 'x', lastModifiedMs: old }, () => false, t)).toBe(true);
+});
