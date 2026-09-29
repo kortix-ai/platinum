@@ -545,9 +545,11 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0115 (hosts.unarchive_refs_v, the unarchive-reader capability the
   // archive-tarball reaper is gated on): 1790374027394.
   //
+  // Moved for 0116 (volumes.sync_mode, drive or git sync): 1790510255247.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1790374027394);
+  expect(finalMigration.folderMillis).toBe(1790510255247);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
