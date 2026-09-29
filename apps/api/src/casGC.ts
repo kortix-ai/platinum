@@ -491,6 +491,7 @@ async function deleteObjectsBatch(cfg: S3Cfg, keys: string[]): Promise<{ deleted
 // OFF by default: flags.cas_trash_purge_enabled (or PT_CAS_TRASH_PURGE=1).
 export const TRASH_PURGE_MIN_AGE_DAYS = 14;
 const TRASH_PURGE_BATCH = 1000;
+export const TRASH_PURGE_REVALIDATE_MS = 60_000;
 
 async function trashPurgeEnabled(): Promise<boolean> {
   if (process.env.PT_CAS_TRASH_PURGE === '1') return true;
@@ -1725,13 +1726,22 @@ async function runCasChunkGcInner(
     let tStop: string | undefined;
     const now = Date.now();
     const pending: Array<{ key: string; sha: string; size: number }> = [];
+    let lastPurgeRevalidateAt = 0;
     const purge = async (): Promise<string | undefined> => {
       if (!pending.length || opts.dryRun) { pending.length = 0; return undefined; }
       const fence = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
       if (fence) return fence;
-      let latest: { has(sha: string): boolean };
-      try { latest = await revalidate(); }
-      catch (e: any) { return `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`; }
+      // At most once a minute, not per batch. Every purge candidate has sat in
+      // trash >= TRASH_PURGE_MIN_AGE_DAYS; a manifest that could still name it
+      // would have had to dedup onto it in chunks/ before the move, and no
+      // upload lives that long. The re-read is belt-and-braces here, and per
+      // batch it was ~19 k live-manifest queries (~80 k rows each) a night.
+      let latest: { has(sha: string): boolean } = relive;
+      if (Date.now() - lastPurgeRevalidateAt >= TRASH_PURGE_REVALIDATE_MS) {
+        try { latest = await revalidate(); }
+        catch (e: any) { return `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`; }
+        lastPurgeRevalidateAt = Date.now();
+      }
       const doomed = pending.filter((p) => !latest.has(p.sha));
       const res = await deleteObjectsBatch(cfg, doomed.map((p) => p.key));
       const failed = new Set(res.errors.map((e) => e.slice(0, e.lastIndexOf(': '))));
