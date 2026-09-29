@@ -4953,6 +4953,58 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/env": {
+      "patch": {
+        "operationId": "patchV1SandboxesIdEnv",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "env"
+                ],
+                "properties": {
+                  "env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "description": "Environment variables to MERGE into the sandbox. A null value removes that key; keys not mentioned are left untouched. Applies on the sandbox's next COLD BOOT — a running guest keeps the environment it was exec'd with. Values are never echoed back; the response returns key names only."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/clone": {
       "post": {
         "operationId": "postV1SandboxesIdClone",
