@@ -16,12 +16,14 @@ ExecStart=/root/.bun/bin/bun scripts/cas-sweep.ts
 StateDirectory=platinum-cas-gc
 Nice=10
 CPUQuota=100%
-# 8G, not 4G: the guard stands down at 75% of this limit, and the unit's
-# memory.current counts heap the runtime has freed but not yet returned. The
-# 2026-09-29 prod fill (80,433 manifests, 80.75 M live SHAs) reached 3.9 GiB of
-# it while the live set itself is ~1 GiB, and a 5G cap stood the sweep down at
-# the end of a clean fill. The CP box has 15 GiB and the API colour uses ~1-2.
-MemoryMax=8G
+# 10G. The guard stands down at 75% of this limit. Measured on prod
+# 2026-09-29 with memory.stat sampled every minute: the fill of 80,438
+# manifests (80.76 M live SHAs) peaks at 6.06 GiB of ANONYMOUS memory (file
+# cache 0) as it finishes — the live set's buffer growing and sorting while the
+# last manifests' JSON is still on the heap — then settles near 2 GiB. 5G and
+# 8G both stood the sweep down right at the end of a clean fill. The CP box has
+# 15 GiB; the API colour uses ~1-2.
+MemoryMax=10G
 # The sweep's own MAX_SWEEP_DURATION is 12 h; this only catches a hang past it.
 TimeoutStartSec=13h
 SuccessExitStatus=0
