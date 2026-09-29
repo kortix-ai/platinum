@@ -1,8 +1,17 @@
 # Platinum CI lifecycle
 
 The persistent controller polls GitHub and publishes `Platinum / <job>` commit
-statuses. Required-check rules must use those contexts without a GitHub Actions
-integration binding. Workflow YAML remains the execution source of truth.
+statuses. PR checks are optional and advisory: add `ready-for-test` to a
+non-draft PR to run them. Pushes rerun checks while the label remains. Remove
+the label or convert to draft to cancel queued/running checks and clean up the
+guest. Remove and re-add the label to retry the same commit; allow one controller
+poll between those actions (normally 30 seconds).
+
+Unlabelled PRs allocate no sandbox. Missing or failed PR checks do not block
+merging. The `main` ruleset still requires a PR and resolved review threads,
+and protects branch history. Deployment tests remain mandatory on every lane.
+Workflow YAML remains the execution source of truth, including the same label
+gate for GitHub Actions. Changing unrelated labels does not restart checks.
 
 ## Controller and deployment dispatch
 

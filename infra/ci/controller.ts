@@ -248,8 +248,9 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
         return false;
       }
       const done = p.contexts.every(c => latest.has(c.context));
-      // Manual and scheduled runs always run; commit-driven ones run once per commit.
-      return !done || ev.name === 'workflow_dispatch' || ev.name === 'schedule';
+      // pollPulls fences repeated heads. Re-adding ready-for-test deliberately
+      // retries that head, even when its previous attempt already has statuses.
+      return !done || ev.name === 'pull_request' || ev.name === 'workflow_dispatch' || ev.name === 'schedule';
     });
     for (const p of abandoned) {
       for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'Abandoned: the CI controller restarted mid-run; dispatch to retry');
@@ -382,6 +383,14 @@ async function pollPulls() {
     if (ONLY_PULLS && !ONLY_PULLS.has(key)) continue;
     // Only this repository's branches: a fork's code never gets the secrets.
     if (pr.head.repo?.full_name !== REPO) continue;
+    if (pr.draft || !pr.labels?.some(label => label.name.toLowerCase() === 'ready-for-test')) {
+      pullRuns.get(key)?.abort.abort();
+      pullRuns.delete(key);
+      // Forget admission, not its run receipt: a later label can retry the
+      // same SHA. Unlabelled pushes never queue work or allocate a guest.
+      if (state.pulls[key]) { delete state.pulls[key]; saveState(); }
+      continue;
+    }
     if (state.pulls[key] === pr.head.sha && !(firstPullPass && interruptedPulls.has(`refs/pull/${pr.number}/head|${pr.head.sha}`))) continue;
     pullRuns.get(key)?.abort.abort();
     const abort = new AbortController();
@@ -390,7 +399,7 @@ async function pollPulls() {
     const changed = await gh.changedFiles(pr.base.ref, pr.head.sha).catch(() => null);
     await schedule({ name: 'pull_request', action, base: pr.base.ref, changed }, pr.head.sha, `refs/pull/${pr.number}/head`, {
       action, number: pr.number,
-      pull_request: { number: pr.number, head: { sha: pr.head.sha, ref: pr.head.ref }, base: { sha: pr.base.sha, ref: pr.base.ref }, title: pr.title, user: pr.user },
+      pull_request: { number: pr.number, head: { sha: pr.head.sha, ref: pr.head.ref }, base: { sha: pr.base.sha, ref: pr.base.ref }, title: pr.title, user: pr.user, draft: pr.draft, labels: pr.labels },
       repository: { full_name: REPO },
     }, null, undefined, abort.signal);
     state.pulls[key] = pr.head.sha;

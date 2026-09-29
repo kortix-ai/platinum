@@ -30,6 +30,7 @@ name: Tests
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
   # No standalone `push: [main]`: on a push to main this suite runs exactly once,
   # as the workflow_call gate inside deploy-cp.yml (which needs: tests before it
   # deploys). Running it here too would double every main-push run. PRs cover
@@ -39,11 +40,15 @@ on:
 concurrency:
   # github.workflow is the CALLER's name on workflow_call runs, so a
   # standalone push run and a deploy-gating run never share a group.
-  group: tests-${{ github.workflow }}-${{ github.ref }}
+  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
   cancel-in-progress: true
 
 jobs:
   test-guards:
+    if: &pr_checks >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
+       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -106,6 +111,7 @@ jobs:
   #              or misconfigured DB reds this job there — the harness itself just
   #              warns-and-skips (see src/test/integration.ts).
   api-unit:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -136,6 +142,7 @@ jobs:
           retention-days: 14
 
   api-int:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
@@ -216,6 +223,7 @@ jobs:
           retention-days: 14
 
   edge:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -237,6 +245,7 @@ jobs:
           retention-days: 14
 
   sdk:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -266,6 +275,7 @@ jobs:
           retention-days: 14
 
   mcp:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -292,6 +302,7 @@ jobs:
           retention-days: 14
 
   cli:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -332,6 +343,7 @@ jobs:
   # lint+typecheck step), and two checks with one name is unreadable on the PR:
   # a red quality run and a green test run both appear as "web".
   web-unit:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -363,6 +375,7 @@ jobs:
   # Each suite exits nonzero on a failed claim; the loop reports every file and
   # fails the job if any did, so one red suite cannot hide behind the others.
   infra-sh:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -394,6 +407,7 @@ jobs:
           retention-days: 14
 
   go:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:

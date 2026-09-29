@@ -19,24 +19,25 @@ async function scenario(mode: string) {
   const controller = new URL('./controller.ts', import.meta.url).pathname;
   const program = `
 import {mock} from 'bun:test';
-const mode=${JSON.stringify(mode)},repo='fixture/repo';let polls=0,finals=0;
+const mode=${JSON.stringify(mode)},repo='fixture/repo';let polls=0,finals=0;const statuses=new Map();
 const workflow={name:'Fixture',on:{pull_request:{}},jobs:{one:{'runs-on':'ubuntu-latest'},...(mode==='cleanup'?{}:{two:{'runs-on':'ubuntu-latest'}})}};
-const pr=sha=>({number:1,head:{sha,repo:{full_name:repo},ref:'feature'},base:{sha:'base',ref:'main'},title:'fixture',user:{login:'fixture'}});
+const pr=sha=>({number:1,head:{sha,repo:{full_name:repo},ref:'feature'},base:{sha:'base',ref:'main'},title:'fixture',user:{login:'fixture'},draft:mode==='draft'||(mode==='draft-later'&&polls>1),labels:mode==='unlabelled'||(mode==='remove-label'&&polls>1)||(mode==='add-label'&&polls===1)||(mode==='retry'&&polls===2)?[]:[{name:'ready-for-test'},...(mode==='unrelated-label'&&polls>1?[{name:'docs'}]:[])]});
 mock.module(${JSON.stringify(github)},()=>({GitHub:class{
  async api(method,path){if(path.includes('contents/.github/workflows?'))return [{name:'tests.yml',path:'.github/workflows/tests.yml'}];return {content:Buffer.from(JSON.stringify(workflow)).toString('base64')};}
-  async openPulls(){polls++;if(mode==='baseline'&&polls>1)process.emit('SIGTERM');return mode==='close'&&polls>1?[]:[pr(mode==='supersede'&&polls>1?'new':'old')];}
- async changedFiles(){return ['app.ts'];} async statuses(){return [];}
+  async openPulls(){polls++;if(['baseline','unlabelled','draft'].includes(mode)&&polls>1||mode==='unrelated-label'&&polls>2)process.emit('SIGTERM');return mode==='close'&&polls>1?[]:[pr(mode==='supersede'&&polls>1?'new':'old')];}
+ async changedFiles(){return ['app.ts'];} async statuses(){return mode==='retry'?[...statuses.values()]:[];}
  async setStatus(sha,context,state,description){
   console.log(JSON.stringify({test:'status',sha,context,state,description}));
-  if(state!=='pending' && (mode!=='supersede'||sha==='new') && ++finals===(mode==='cleanup'?1:2)) process.emit('SIGTERM');
+  statuses.set(context,{context,state,created_at:new Date().toISOString()});
+  if(mode!=='unrelated-label'&&state!=='pending' && (mode!=='supersede'||sha==='new') && ++finals===(mode==='cleanup'?1:mode==='retry'?4:2)) process.emit('SIGTERM');
  }
 }}));
 const real=await import(${JSON.stringify(runner)});
 mock.module(${JSON.stringify(runner)},()=>({...real,runUnit:async(pt,input)=>{
- console.log(JSON.stringify({test:'start',sha:input.sha,job:input.unit.job}));
+  console.log(JSON.stringify({test:'start',sha:input.sha,job:input.unit.job,labels:input.payload.pull_request.labels,draft:input.payload.pull_request.draft}));
  if(mode==='cleanup')return {ok:false,jobs:[{job:'one',name:'Fixture/one',matrix:{},result:'success'}],log:'fixture passed',cleanupError:'delete unavailable'};
  if(mode==='shutdown')process.emit('SIGTERM');
-  if(mode!=='resume'&&input.sha==='old'&&!input.signal.aborted)await new Promise(resolve=>input.signal.addEventListener('abort',resolve,{once:true}));
+   if(!['resume','add-label','retry','unrelated-label'].includes(mode)&&input.sha==='old'&&!input.signal.aborted)await new Promise(resolve=>input.signal.addEventListener('abort',resolve,{once:true}));
  return {ok:!input.signal.aborted,cancelled:input.signal.aborted,jobs:['one','two'].map(job=>({job,name:'Fixture/'+job,matrix:{},result:input.signal.aborted?'cancelled':'success'})),log:''};
 }}));
 await import(${JSON.stringify(controller)});
@@ -82,4 +83,35 @@ test('an interrupted durable PR receipt is retried after restart despite the rec
   const events = await scenario('resume');
   expect(events.filter(e => e.test === 'start')).toHaveLength(1);
   expect(events.filter(e => e.test === 'status' && e.state === 'success')).toHaveLength(2);
+});
+
+test.each(['unlabelled', 'draft'])('%s PRs allocate no sandbox and publish no fake green checks', async mode => {
+  const events = await scenario(mode);
+  expect(events).toEqual([]);
+});
+
+test('adding ready-for-test admits the existing head and forwards the label to workflow job guards', async () => {
+  const events = await scenario('add-label');
+  const starts = events.filter(e => e.test === 'start');
+  expect(starts).toHaveLength(1);
+  expect(starts[0].labels).toEqual([{ name: 'ready-for-test' }]);
+  expect(starts[0].draft).toBe(false);
+  expect(events.filter(e => e.test === 'status' && e.state === 'success')).toHaveLength(2);
+});
+
+test.each(['remove-label', 'draft-later'])('%s cancels the active guest through normal cleanup', async mode => {
+  const events = await scenario(mode);
+  expect(events.filter(e => e.test === 'start')).toHaveLength(1);
+  expect(events.filter(e => e.test === 'status' && e.state === 'error')).toHaveLength(2);
+});
+
+test('remove/re-add retries the same SHA even after successful commit statuses', async () => {
+  const events = await scenario('retry');
+  expect(events.filter(e => e.test === 'start' && e.sha === 'old')).toHaveLength(2);
+  expect(events.filter(e => e.test === 'status' && e.state === 'success')).toHaveLength(4);
+});
+
+test('changing unrelated labels does not rerun a tested head', async () => {
+  const events = await scenario('unrelated-label');
+  expect(events.filter(e => e.test === 'start')).toHaveLength(1);
 });

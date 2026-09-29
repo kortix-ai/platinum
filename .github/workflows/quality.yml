@@ -1,24 +1,28 @@
 name: Quality
 
 # Engineering-quality gates — typecheck, lint, vet, fmt, coverage. Everything
-# runs on every PR. The typecheck/lint/vet/fmt gates (api-typecheck,
-# edge-typecheck, web, go-quality) are BLOCKING: their known debt was burned
-# down, so they must stay green — a new error fails the check instead of rotting
-# as a permanent red X. Only the coverage jobs (api-coverage, route-coverage)
+# runs on opted-in PRs and main pushes. PR results are advisory for merging.
+# Typecheck/lint/vet/fmt failures still report red. Only coverage jobs
+# (api-coverage, route-coverage)
 # stay continue-on-error (informational; ratchet via their MIN_* envs).
 # Correctness tests live in tests.yml and are the blocking suite.
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
   push:
     branches: [main]
 
 concurrency:
-  group: quality-${{ github.ref }}
+  group: quality-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
   cancel-in-progress: true
 
 jobs:
   api-typecheck:
+    if: &pr_checks >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
+       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +33,7 @@ jobs:
         run: bun install && bunx tsc --noEmit
 
   edge-typecheck:
+    if: *pr_checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +44,7 @@ jobs:
         run: bun install && bunx tsc --noEmit
 
   sdk-py-typecheck:
+    if: *pr_checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +63,7 @@ jobs:
           python -m mypy platinum/__init__.py platinum/aio.py
 
   web:
+    if: *pr_checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +77,7 @@ jobs:
           bun run typecheck
 
   api-coverage:
+    if: *pr_checks
     runs-on: ubuntu-latest
     continue-on-error: true # informational; ratchet via MIN_COVERAGE below
     permissions:
@@ -178,6 +186,7 @@ jobs:
             }
 
   route-coverage:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true # report-only; ratchet via MIN_ROUTE_COVERAGE below
@@ -243,6 +252,7 @@ jobs:
           retention-days: 14
 
   go-quality:
+    if: *pr_checks
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -271,6 +281,7 @@ jobs:
   # box. Informational for its first release: promote to blocking (drop
   # continue-on-error) once it has been observed green.
   nft-syntax:
+    if: *pr_checks
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
