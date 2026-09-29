@@ -66,7 +66,10 @@ import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { PT_REGION } from '../cpRegion';
 import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
-import { residencyFor } from '../templateResidency';
+import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
+
+/** How long a client waits before retrying a create whose template is being copied to its region. */
+const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -2638,17 +2641,35 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       effectiveRegion,
     );
     if (!residency.resident) {
+      // Ask for the copy ourselves (templateResidency.ts requestResidency): a
+      // client that places by region must not need an operator for every
+      // template it builds. The copy runs in the background, so the answer is
+      // still a 409 — `replicating` with a retry hint — and the same request
+      // succeeds once the copy lands. Only a control plane that cannot copy
+      // (legacy template, or it lacks one of the buckets) keeps the old answer.
+      const auto = requestResidency(
+        { id: tpl.id, manifestS3Key: tpl.manifestS3Key ?? null, manifestS3Bucket: tpl.manifestS3Bucket ?? null, region: tpl.region ?? null },
+        residency,
+      );
+      const copying = auto === 'queued' || auto === 'copying' || residency.state === 'replicating';
+      const state = copying ? 'replicating' : residency.state;
+      if (copying) c.header('Retry-After', String(TEMPLATE_COPY_RETRY_AFTER_S));
       return c.json({
-        error: residency.state === 'replicating'
+        error: copying
           ? `template ${tpl.id} is being copied to region '${residency.region}' — retry shortly`
-          : residency.state === 'failed'
+          : state === 'failed'
             ? `template ${tpl.id} failed to copy to region '${residency.region}': ${residency.error ?? 'unknown error'}`
             : `template ${tpl.id} is not available in region '${residency.region}' yet`,
         code: 'template_not_resident',
         template: tpl.id,
         region: residency.region,
-        state: residency.state,
-        hint: `POST /internal/admin/templates/${tpl.id}/replicate?region=${residency.region} on that region's control plane, or create in the template's home region`,
+        state,
+        ...(copying ? { retry_after_s: TEMPLATE_COPY_RETRY_AFTER_S } : {}),
+        hint: copying
+          ? 'retry the same request; the copy runs on its own'
+          : state === 'failed'
+            ? `retry after ${Math.round(FAILED_RETRY_MS / 1000)}s to copy again, or create in the template's home region`
+            : `POST /internal/admin/templates/${tpl.id}/replicate?region=${residency.region} on that region's control plane, or create in the template's home region`,
       }, 409);
     }
     // The bucket the spawn payload names: the home bucket at home, the regional
