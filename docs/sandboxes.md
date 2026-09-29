@@ -91,6 +91,20 @@ Only `running` bills compute. `stopped` bills local storage. `archived` bills no
 
 These are defaults. Pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override one. `0` disables that timer.
 
+### Auto-resume
+
+A request to one of a stopped or archived sandbox's [preview URLs](networking.md#use-preview-urls) starts it, then forwards the request. Only a request that passes the token check can start it.
+
+Turn this off when your own system decides when the sandbox runs. With `auto_resume: false`, only `start` or `resume` brings the sandbox back. A request to a stopped sandbox gets a `404` with the reason `auto-resume-disabled`.
+
+```ts
+const sbx = await client.sandboxes.create({ template: "pt-base", auto_resume: false });
+await sbx.setAutoResume(true);                                  // turn it back on
+await client.sandboxes.update(sbx.id, { auto_resume: false });  // or by id
+```
+
+`PATCH /v1/sandboxes/:id` with `{"auto_resume": false}` changes an existing sandbox. The setting does not affect a running sandbox.
+
 ## List
 
 ```ts

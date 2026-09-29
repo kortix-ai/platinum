@@ -757,6 +757,13 @@
       "when": 1790510255247,
       "tag": "0116_vol_sync_mode",
       "breakpoints": true
+    },
+    {
+      "idx": 117,
+      "version": "7",
+      "when": 1790692505663,
+      "tag": "0117_sandbox_auto_resume",
+      "breakpoints": true
     }
   ]
 }

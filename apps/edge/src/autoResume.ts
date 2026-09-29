@@ -16,6 +16,8 @@ export type ResumeRoute = {
   state: string;
   deleted: boolean;
   exposures: Record<string, { public: boolean; has_token: boolean }>;
+  /** The owner's auto_resume setting. Absent = allowed (older control planes). */
+  autoResume?: boolean;
 };
 
 export type AutoResumeDeps = {
@@ -78,6 +80,7 @@ export function makeAutoResume(deps: AutoResumeDeps) {
         state: d.state,
         deleted: !!(d.deletedAt ?? d.deleted_at),
         exposures: d.metadata?.exposures ?? {},
+        autoResume: (d.autoResume ?? d.auto_resume) !== false,
       };
     } catch { return null; }
   }
@@ -86,6 +89,10 @@ export function makeAutoResume(deps: AutoResumeDeps) {
     if (route.state === 'running' && route.internalIp) return route;
     // Only from explicitly-stopped states: failed-start / provisioning do not resume.
     if (!['stopped', 'archived'].includes(route.state)) return route;
+    // The owner turned auto-resume off: only their own /start brings it back.
+    // previewGate.ts refuses before calling here; this keeps any other caller
+    // from waking it either. The control plane's /resume refuses it as well.
+    if (route.autoResume === false) return route;
     if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
     const p = (async () => {
       const t0 = now();

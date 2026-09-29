@@ -398,6 +398,10 @@ const CreateBody = z.object({
   auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
   auto_archive_days:  z.number().int().min(0).max(365).optional(),
   auto_delete_days:   z.number().int().min(0).max(365).optional(),
+  // Whether an inbound preview request may wake this sandbox when it is
+  // stopped or archived. Omitted = true (the historical behavior). false = only
+  // an explicit /start or /resume by the owner brings it back.
+  auto_resume:        z.boolean().optional(),
   // Disposable CI jobs do not need periodic recovery snapshots. Opt-in field:
   // omission preserves the existing 60-minute policy for every other caller.
   backup_interval_min: z.number().int().min(0).max(43200).optional(),
@@ -2935,6 +2939,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         autoStopMinutes:  body.auto_stop_minutes,
         autoArchiveDays:  body.auto_archive_days,
         autoDeleteDays:   body.auto_delete_days,
+        autoResume:       body.auto_resume ?? true,
         backupIntervalMin: body.backup_interval_min ?? 60,
         lastActivityAt:   new Date(),
         language:         body.language ?? null,
@@ -3668,22 +3673,45 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(mounts ? { ...withPublicRegion(fresh), volume_mounts: mounts } : withPublicRegion(fresh));
   })
 
-  // PATCH /v1/sandboxes/:id — update mutable sandbox fields. Today only `name`
-  // (the display label). Pass name:null or "" to clear it (the id is shown
-  // again). 409 if the name is already used by another active sandbox in the org.
+  // PATCH /v1/sandboxes/:id — update mutable sandbox fields:
+  //   name         the display label. null or "" clears it (the id is shown
+  //                again). 409 if another active sandbox in the org uses it.
+  //   auto_resume  whether an inbound preview request may wake the sandbox
+  //                while it is stopped or archived.
+  // A field that is absent is left alone. The one exception is a body that
+  // names neither field: that has always cleared the name, and still does.
   .patch('/:id', async (c) => {
     const { sbx, auth, id } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    let parsed: { name: string | null };
+    let body: Record<string, unknown>;
     try {
-      parsed = RenameBody.parse(await c.req.json());
+      const raw = await c.req.json();
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('body must be a JSON object');
+      body = raw as Record<string, unknown>;
     } catch (e: any) {
-      return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.errors?.[0]?.message ?? SBX_NAME_MSG }, 400);
+      return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.message ?? SBX_NAME_MSG }, 400);
     }
-    const newName = parsed.name; // already trimmed; '' coerced to null by the schema
-    // No-op rename — return the current row unchanged (idempotent PATCH).
-    if (newName === (sbx.name ?? null)) return c.json(withPublicRegion(sbx as any));
-    if (newName) {
+    let autoResume: boolean | undefined;
+    if ('auto_resume' in body) {
+      if (typeof body.auto_resume !== 'boolean') {
+        return c.json({ error: 'invalid body', code: 'invalid_auto_resume', detail: 'auto_resume must be true or false' }, 400);
+      }
+      autoResume = body.auto_resume;
+    }
+    const renames = 'name' in body || autoResume === undefined;
+    let newName: string | null = sbx.name ?? null;
+    if (renames) {
+      try {
+        newName = RenameBody.parse({ name: body.name }).name; // trimmed; '' coerced to null
+      } catch (e: any) {
+        return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.errors?.[0]?.message ?? SBX_NAME_MSG }, 400);
+      }
+    }
+    const nameChanges = renames && newName !== (sbx.name ?? null);
+    const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
+    // Nothing to change — return the current row unchanged (idempotent PATCH).
+    if (!nameChanges && !autoResumeChanges) return c.json(withPublicRegion(sbx as any));
+    if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
         eq(sandboxes.name, newName),
@@ -3692,8 +3720,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       )).limit(1);
       if (dupe) return c.json({ error: `name '${newName}' is already in use by another active sandbox in this org`, code: 'name_taken', name: newName }, 409);
     }
+    const patch: { name?: string | null; autoResume?: boolean } = {};
+    if (nameChanges) patch.name = newName;
+    if (autoResumeChanges) patch.autoResume = autoResume;
     try {
-      await db.update(sandboxes).set({ name: newName }).where(eq(sandboxes.id, id));
+      await db.update(sandboxes).set(patch).where(eq(sandboxes.id, id));
     } catch (e: any) {
       // Backstop for the rename-vs-rename / rename-vs-create race (no advisory
       // lock on this path): the partial unique index turns a collision into a
@@ -3703,8 +3734,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       throw e;
     }
-    fireForget('audit', audit(auth, 'sandbox.rename', id, c));
-    return c.json(withPublicRegion({ ...sbx, name: newName } as any));
+    invalidateSbx(id);
+    if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
+    if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
+    return c.json(withPublicRegion({ ...sbx, ...patch } as any));
   })
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
@@ -6438,6 +6471,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
       : (await loadSbx(c)).sbx;
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A host key reaches this route only from the edge's auto-resume: an
+    // inbound preview request found the sandbox stopped. The owner turned that
+    // off, so the edge may not wake it. 403 is one of the statuses the edge
+    // treats as a definitive refusal (apps/edge/src/autoResume.ts REFUSED), so
+    // it answers the request at once instead of polling for a start that will
+    // never come. The owner's own /start and /resume are unaffected.
+    if (auth?.role === 'host' && sbx.autoResume === false) {
+      return c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx.state }, 403);
+    }
     // A competing resume can observe the winner's claim during loadSbx, before
     // reaching our own UPDATE. Report the same typed conflict in both windows.
     if (['starting', 'unarchiving', 'migrating'].includes(sbx.state)) {
