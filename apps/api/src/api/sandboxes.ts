@@ -3810,7 +3810,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     await db.update(sandboxes).set({ envVars: next }).where(eq(sandboxes.id, id));
+    // exec injects envVars from the cached row (loadSbxCached): drop it so the
+    // next exec runs with what was just set, not the old values for a TTL.
+    invalidateSbx(id);
     console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
+    // Key names only, and whether each was set or removed — never a value:
+    // this column holds credentials.
+    fireForget('audit', audit(auth, 'sandbox.env.update', id, c, {
+      set: Object.keys(body.env).filter((k) => body.env[k] !== null).sort(),
+      removed: Object.keys(body.env).filter((k) => body.env[k] === null).sort(),
+    }));
 
     // Never echo values back — this column holds credentials. Keys only, the
     // same shape `withPublicRegion` already exposes as `env_var_keys`.
