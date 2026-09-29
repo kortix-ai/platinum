@@ -1692,6 +1692,94 @@ async function runCasChunkGcInner(
   // That invisibility is what makes the quarantine unraceable.
   const trashPrefix = (cfg.prefix ? `${cfg.prefix}/chunks-trash/` : 'chunks-trash/');
   const cutoff = Date.now() - SAFETY_WINDOW_MS;
+  const relive = new ShaPrefixSet();
+  relive.seal();
+  const revalidate = async () => {
+    const now = await liveManifestKeys();
+    let added = 0;
+    for (const m of now) {
+      if (m.bucket && m.bucket !== cfg.bucket) continue;
+      if (!isNewReference(m, ingestedAt)) continue;
+      const memoryStop = sweepMemoryAbort(await readOwnMemory());
+      if (memoryStop) throw new Error(memoryStop);
+      const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
+      if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
+      for (const sha of chunks) if (typeof sha === 'string') { relive.add(sha); added++; }
+      ingestedAt.set(m.key, m.publishedAt);
+    }
+    if (added) {
+      relive.seal();
+      console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
+    }
+    return relive;
+  };
+  // 2b) TRASH PURGE, BEFORE the chunk pass. Same live set, same revalidation,
+  //     same lease and duration fences. It runs first because it is cheap
+  //     (1,000 deletes per request) and bounded (one listing of trash), while
+  //     the chunk pass is neither: with ~38 M orphans it spends whole nights
+  //     moving them and would never reach a purge scheduled after it.
+  //     A dry run reports what it would purge.
+  const trash: Partial<CasGcResult> = {};
+  if (opts.dryRun || await trashPurgeEnabled()) {
+    let tScanned = 0, tPurgeable = 0, tPurgeableBytes = 0, tPurged = 0, tPurgedBytes = 0;
+    let tStop: string | undefined;
+    const now = Date.now();
+    const pending: Array<{ key: string; sha: string; size: number }> = [];
+    const purge = async (): Promise<string | undefined> => {
+      if (!pending.length || opts.dryRun) { pending.length = 0; return undefined; }
+      const fence = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
+      if (fence) return fence;
+      let latest: { has(sha: string): boolean };
+      try { latest = await revalidate(); }
+      catch (e: any) { return `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`; }
+      const doomed = pending.filter((p) => !latest.has(p.sha));
+      const res = await deleteObjectsBatch(cfg, doomed.map((p) => p.key));
+      const failed = new Set(res.errors.map((e) => e.slice(0, e.lastIndexOf(': '))));
+      for (const d of doomed) if (!failed.has(d.key)) { tPurged++; tPurgedBytes += d.size; }
+      if (res.errors.length) console.warn(`[cas-gc-s3] trash purge: ${res.errors.length} key(s) refused, e.g. ${res.errors[0]}`);
+      pending.length = 0;
+      return undefined;
+    };
+    let after: string | undefined;
+    try {
+      for (;;) {
+        const durationStop = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
+        if (durationStop) { tStop = durationStop; break; }
+        const mem = sweepMemoryAbort(await readOwnMemory());
+        if (mem) { tStop = mem; break; }
+        const page: any = await defClient.list({ prefix: trashPrefix, maxKeys: 1000, ...(after ? { startAfter: after } : {}) });
+        const contents: any[] = page?.contents ?? [];
+        for (const obj of contents) {
+          const key: string = obj.key;
+          tScanned++;
+          const sha = key.slice(key.lastIndexOf('/') + 1);
+          const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
+          if (!trashPurgeable({ sha, lastModifiedMs: lm }, (x) => live.has(x) || relive.has(x), now)) continue;
+          const size = typeof obj.size === 'number' ? obj.size : 0;
+          tPurgeable++; tPurgeableBytes += size;
+          pending.push({ key, sha, size });
+          if (pending.length >= TRASH_PURGE_BATCH) {
+            const stop = await purge();
+            if (stop) { tStop = stop; break; }
+          }
+        }
+        if (tStop) break;
+        if (!page?.isTruncated || !contents.length) break;
+        after = contents[contents.length - 1].key;
+      }
+      if (!tStop) tStop = await purge();
+    } catch (e: any) {
+      tStop = `trash purge failed (stopped, fail-closed): ${e?.message ?? e}`;
+    }
+    Object.assign(trash, {
+      trashScanned: tScanned, trashPurgeable: tPurgeable, trashPurgeableBytes: tPurgeableBytes,
+      trashPurged: tPurged, trashPurgedBytes: tPurgedBytes, ...(tStop ? { trashStop: tStop } : {}),
+    });
+    console.log(`[cas-gc-s3] trash ${opts.dryRun ? 'DRY-RUN' : 'purge'}: scanned=${tScanned} purgeable=${tPurgeable} `
+      + `(${(tPurgeableBytes / (1 << 30)).toFixed(2)} GiB) purged=${tPurged} (${(tPurgedBytes / (1 << 30)).toFixed(2)} GiB)`
+      + (tStop ? ` | STOPPED: ${tStop}` : ''));
+  }
+
 
   // STREAMED, NOT COLLECTED. Orphans are quarantined in flushes of
   // ORPHAN_FLUSH_AT while the listing continues, instead of all at once after
@@ -1766,27 +1854,6 @@ async function runCasChunkGcInner(
   // follows it, including the ones after an agent rolls back mid-sweep or an
   // operator returns a quarantined host to service on an old build.
   let freed = 0, bytesFreed = 0, skippedRelive = 0, gateStop: string | undefined;
-  const relive = new ShaPrefixSet();
-  relive.seal();
-  const revalidate = async () => {
-    const now = await liveManifestKeys();
-    let added = 0;
-    for (const m of now) {
-      if (m.bucket && m.bucket !== cfg.bucket) continue;
-      if (!isNewReference(m, ingestedAt)) continue;
-      const memoryStop = sweepMemoryAbort(await readOwnMemory());
-      if (memoryStop) throw new Error(memoryStop);
-      const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
-      if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
-      for (const sha of chunks) if (typeof sha === 'string') { relive.add(sha); added++; }
-      ingestedAt.set(m.key, m.publishedAt);
-    }
-    if (added) {
-      relive.seal();
-      console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
-    }
-    return relive;
-  };
   let finalDeleteStop: string | undefined;
   const finalDeleteFence = () => {
     const stop = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
@@ -1833,7 +1900,7 @@ async function runCasChunkGcInner(
   // abort. Something moved: a partial run, reported like a phase-4 stop.
   const stopListing = (stop: string): CasGcResult | null => {
     if (freed === 0) {
-      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, ...trash,
         reason: `${stop} — stopped after ${scanned} objects listed, nothing deleted; next run retries`,
         ms: Date.now() - t0 };
     }
@@ -1889,7 +1956,7 @@ async function runCasChunkGcInner(
   } catch (e: any) {
     const why = `bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`;
     if (freed === 0) {
-      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, reason: why, ms: Date.now() - t0 };
+      return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, ...trash, reason: why, ms: Date.now() - t0 };
     }
     gateStop = why;
   }
@@ -1904,74 +1971,11 @@ async function runCasChunkGcInner(
     return {
       ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
       orphans: orphansTotal, skippedFresh, skippedRelive, bytesOrphan,
-      otherBuckets: [...otherBuckets],
+      otherBuckets: [...otherBuckets], ...trash,
       reason: stopKind === 'duration' || stopKind === 'lease' || stopKind === 'memory'
         ? gateStop : `quarantine gate closed: ${gateStop}`,
       ms: Date.now() - t0,
     };
-  }
-
-  // 5) TRASH PURGE. Same live set, same revalidation, same lease and duration
-  //    fences as the chunk pass. A dry run reports what it would purge.
-  const trash: Partial<CasGcResult> = {};
-  if (!gateStop && (opts.dryRun || await trashPurgeEnabled())) {
-    let tScanned = 0, tPurgeable = 0, tPurgeableBytes = 0, tPurged = 0, tPurgedBytes = 0;
-    let tStop: string | undefined;
-    const now = Date.now();
-    const pending: Array<{ key: string; sha: string; size: number }> = [];
-    const purge = async (): Promise<string | undefined> => {
-      if (!pending.length || opts.dryRun) { pending.length = 0; return undefined; }
-      const fence = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
-      if (fence) return fence;
-      let latest: { has(sha: string): boolean };
-      try { latest = await revalidate(); }
-      catch (e: any) { return `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`; }
-      const doomed = pending.filter((p) => !latest.has(p.sha));
-      const res = await deleteObjectsBatch(cfg, doomed.map((p) => p.key));
-      const failed = new Set(res.errors.map((e) => e.slice(0, e.lastIndexOf(': '))));
-      for (const d of doomed) if (!failed.has(d.key)) { tPurged++; tPurgedBytes += d.size; }
-      if (res.errors.length) console.warn(`[cas-gc-s3] trash purge: ${res.errors.length} key(s) refused, e.g. ${res.errors[0]}`);
-      pending.length = 0;
-      return undefined;
-    };
-    let after: string | undefined;
-    try {
-      for (;;) {
-        const durationStop = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
-        if (durationStop) { tStop = durationStop; break; }
-        const mem = sweepMemoryAbort(await readOwnMemory());
-        if (mem) { tStop = mem; break; }
-        const page: any = await defClient.list({ prefix: trashPrefix, maxKeys: 1000, ...(after ? { startAfter: after } : {}) });
-        const contents: any[] = page?.contents ?? [];
-        for (const obj of contents) {
-          const key: string = obj.key;
-          tScanned++;
-          const sha = key.slice(key.lastIndexOf('/') + 1);
-          const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-          if (!trashPurgeable({ sha, lastModifiedMs: lm }, (x) => live.has(x) || relive.has(x), now)) continue;
-          const size = typeof obj.size === 'number' ? obj.size : 0;
-          tPurgeable++; tPurgeableBytes += size;
-          pending.push({ key, sha, size });
-          if (pending.length >= TRASH_PURGE_BATCH) {
-            const stop = await purge();
-            if (stop) { tStop = stop; break; }
-          }
-        }
-        if (tStop) break;
-        if (!page?.isTruncated || !contents.length) break;
-        after = contents[contents.length - 1].key;
-      }
-      if (!tStop) tStop = await purge();
-    } catch (e: any) {
-      tStop = `trash purge failed (stopped, fail-closed): ${e?.message ?? e}`;
-    }
-    Object.assign(trash, {
-      trashScanned: tScanned, trashPurgeable: tPurgeable, trashPurgeableBytes: tPurgeableBytes,
-      trashPurged: tPurged, trashPurgedBytes: tPurgedBytes, ...(tStop ? { trashStop: tStop } : {}),
-    });
-    console.log(`[cas-gc-s3] trash ${opts.dryRun ? 'DRY-RUN' : 'purge'}: scanned=${tScanned} purgeable=${tPurgeable} `
-      + `(${(tPurgeableBytes / (1 << 30)).toFixed(2)} GiB) purged=${tPurged} (${(tPurgedBytes / (1 << 30)).toFixed(2)} GiB)`
-      + (tStop ? ` | STOPPED: ${tStop}` : ''));
   }
 
   const result: CasGcResult = {

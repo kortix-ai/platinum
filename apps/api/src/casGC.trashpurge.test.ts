@@ -12,6 +12,7 @@ const sha = (c: string) => c.repeat(64);
 const LIVE = sha('a'), DEAD_OLD = sha('b'), DEAD_YOUNG = sha('c'), RELIVE = sha('d'), DEAD_OLD2 = sha('e');
 let templateQueries = 0;
 let publishDuringPurge = false;
+let chunkPassBlocked = false;
 const manifests: Record<string, string[]> = { 'm/live.json': [LIVE], 'm/late.json': [RELIVE] };
 const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
   const key = decodeURIComponent(new URL(req.url).pathname.slice(1));
@@ -32,7 +33,7 @@ const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
       : [{ key: 'm/live.json' }];
   }
   if (q.includes('FROM sandboxes')) return [];
-  if (q.includes('FROM hosts')) return [{ id: 'h', cas_trash_v: 1 }];
+  if (q.includes('FROM hosts')) return [{ id: 'h', cas_trash_v: chunkPassBlocked ? 0 : 1 }];
   throw new Error(`unexpected fixture query: ${q}`);
 };
 const now = Date.now();
@@ -57,7 +58,12 @@ mock.module('./s3', () => ({
     }),
     write: async () => {},
     list: async (o: { prefix: string; startAfter?: string }) => {
-      if (!o.prefix.includes('chunks-trash/')) return { contents: [], isTruncated: false };
+      if (!o.prefix.includes('chunks-trash/')) {
+        // One old orphan in chunks/, so a closed quarantine gate actually stops the chunk pass.
+        return chunkPassBlocked
+          ? { contents: [{ key: `t/chunks/99/${'9'.repeat(64)}`, size: 1, lastModified: new Date(now - 30 * DAY) }], isTruncated: false }
+          : { contents: [], isTruncated: false };
+      }
       // Two pages, so the purge has to follow startAfter.
       const rest = trash.filter((t) => !o.startAfter || t.key > o.startAfter);
       return { contents: rest.slice(0, 3), isTruncated: rest.length > 3 };
@@ -68,7 +74,7 @@ const { runCasChunkGc, __setBatchDeleteImpl, trashPurgeable, TRASH_PURGE_MIN_AGE
 
 let deleted: string[] = [];
 beforeEach(() => {
-  templateQueries = 0; publishDuringPurge = false; deleted = [];
+  templateQueries = 0; publishDuringPurge = false; chunkPassBlocked = false; deleted = [];
   process.env.PT_CAS_TRASH_PURGE = '1';
   __setBatchDeleteImpl(async (_b, keys) => { deleted.push(...keys); return { deleted: keys.length, errors: [] }; });
 });
@@ -114,4 +120,14 @@ test('the rule: unknown age, too young, or live are all kept', () => {
   expect(trashPurgeable({ sha: 'x', lastModifiedMs: t - DAY }, () => false, t)).toBe(false);
   expect(trashPurgeable({ sha: 'x', lastModifiedMs: old }, () => true, t)).toBe(false);
   expect(trashPurgeable({ sha: 'x', lastModifiedMs: old }, () => false, t)).toBe(true);
+});
+
+test('THE PURGE DOES NOT WAIT ON THE CHUNK PASS — a stopped chunk pass still purges trash', async () => {
+  // Prod-sized: ~38 M orphans keep the chunk pass busy (or stopped) for whole
+  // nights. A purge that ran only after a clean chunk pass would never run.
+  chunkPassBlocked = true; // a host lags cas_trash_v: the chunk pass's gate closes
+  const r = await runCasChunkGc({ dryRun: false });
+  expect(r.freed).toBe(0);
+  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/dd/${RELIVE}`, `t/chunks-trash/ee/${DEAD_OLD2}`].sort());
+  expect(r.trashPurged).toBe(3);
 });
