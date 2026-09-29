@@ -1741,6 +1741,10 @@ async function runCasChunkGcInner(
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(manifestFillConcurrency, manifests.length)) }, fillWorker));
   if (fillStop) return fillStop;
+  // The fill parsed ~73 GB of manifest JSON; return that garbage before the
+  // listing phases, so the memory guard (which reads the cgroup, freed-but-held
+  // heap included) measures the live set and not the fill's leftovers.
+  try { Bun.gc(true); } catch { /* not Bun: nothing to do */ }
   // Sort + dedupe once, here, between the fill phase and the scan phase. has()
   // refuses to answer before this, so a future edit that interleaves the two
   // fails loudly instead of silently reporting every chunk as an orphan.
