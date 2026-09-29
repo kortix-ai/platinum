@@ -547,9 +547,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   //
   // Moved for 0116 (volumes.sync_mode, drive or git sync): 1790510255247.
   //
+  // Moved for 0117 (sandboxes.auto_resume, whether an inbound preview request
+  // may wake a stopped sandbox): 1790692505663.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1790510255247);
+  expect(finalMigration.folderMillis).toBe(1790692505663);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
