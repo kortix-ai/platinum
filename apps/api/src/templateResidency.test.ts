@@ -70,9 +70,10 @@ function memStore(initial: Record<string, string> = {}) {
   const objects = new Map<string, Uint8Array>(Object.entries(initial).map(([k, v]) => [k, new TextEncoder().encode(v)]));
   const writes: string[] = [];
   let failOn: string | null = null;
+  let failTimes = 0;
   return {
     objects, writes,
-    failNextWriteOf(key: string) { failOn = key; },
+    failNextWriteOf(key: string, times = 1) { failOn = key; failTimes = times; },
     file(key: string) {
       return {
         exists: async () => objects.has(key),
@@ -81,7 +82,7 @@ function memStore(initial: Record<string, string> = {}) {
       };
     },
     async write(key: string, data: ArrayBuffer | Uint8Array | string) {
-      if (failOn === key) { failOn = null; throw new Error(`injected write failure at ${key}`); }
+      if (failOn === key && failTimes > 0) { if (--failTimes === 0) failOn = null; throw new Error(`injected write failure at ${key}`); }
       const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data instanceof Uint8Array ? data : new Uint8Array(data);
       objects.set(key, bytes); writes.push(key); return bytes.byteLength;
     },
@@ -192,18 +193,30 @@ describe('the copy', () => {
   test('a failure is recorded with its reason, the manifest is NOT written, and a re-run resumes', async () => {
     const source = memStore(sourceObjects);
     const target = memStore();
-    target.failNextWriteOf('prod/chunks/c3/c3');
-    await expect(replicateTemplate(TPL, 'us-east', { source, target })).rejects.toThrow('injected write failure');
+    target.failNextWriteOf('prod/chunks/c3/c3', 99);                  // persistent: outlasts the retries
+    await expect(replicateTemplate(TPL, 'us-east', { source, target }, { sleep: async () => {} })).rejects.toThrow('injected write failure');
     const row = table.get('tpl_1:us-east')!;
     expect(row.state).toBe('failed');
     expect(String(row.error)).toContain('prod/chunks/c3/c3');
     expect(target.objects.has('prod/templates/tpl_1/manifest.json')).toBe(false);
     expect((await residencyFor(TPL, 'us-east')).resident).toBe(false);
 
-    const again = await replicateTemplate(TPL, 'us-east', { source, target });
+    target.failNextWriteOf('prod/chunks/c3/c3', 0);                    // the store recovered
+    const again = await replicateTemplate(TPL, 'us-east', { source, target }, { sleep: async () => {} });
     expect(again.chunksSkipped).toBe(2);                              // c1, c2 survived the first attempt
     expect(again.chunksCopied).toBe(1);
     expect(table.get('tpl_1:us-east')!.state).toBe('ready');
+  });
+
+  test('a transient store error on one object is retried, and the copy completes', async () => {
+    const source = memStore(sourceObjects);
+    const target = memStore();
+    target.failNextWriteOf('prod/chunks/c2/c2', 2);                   // fails twice, then succeeds
+    const slept: number[] = [];
+    const r = await replicateTemplate(TPL, 'us-east', { source, target }, { sleep: async (ms) => { slept.push(ms); } });
+    expect(r.chunksCopied).toBe(3);
+    expect(table.get('tpl_1:us-east')!.state).toBe('ready');
+    expect(slept).toEqual([500, 1000]);                               // backoff between the tries
   });
 
   test('refuses to copy a template into its own home bucket, and into a region with no bucket', async () => {

@@ -190,6 +190,26 @@ export type ReplicateResult = {
 
 const CONCURRENCY = 8;
 const PROGRESS_EVERY = 64;
+/**
+ * Tries per object before the copy gives up. One transient store error used to
+ * abort the whole copy: prod 2026-09-29, a Kortix template died at chunk 6579
+ * of 20480 (4.9 GB, 455 s in) on Bun's S3 client "an unexpected error has
+ * occurred". A re-run resumes, but a 15 GB image should not need an operator
+ * (or a 2-minute cooldown) per blip.
+ */
+export const OBJECT_TRIES = 4;
+const RETRY_BASE_MS = 500;
+
+async function withRetries<T>(what: string, fn: () => Promise<T>, sleep: (ms: number) => Promise<void>): Promise<T> {
+  let last: unknown;
+  for (let attempt = 1; attempt <= OBJECT_TRIES; attempt++) {
+    try { return await fn(); } catch (e) {
+      last = e;
+      if (attempt < OBJECT_TRIES) await sleep(RETRY_BASE_MS * 2 ** (attempt - 1));
+    }
+  }
+  throw new Error(`${what} failed ${OBJECT_TRIES} times: ${String((last as any)?.message ?? last)}`);
+}
 
 /**
  * Copy one template into `region`'s bucket and record it. Idempotent: chunks
@@ -199,7 +219,9 @@ const PROGRESS_EVERY = 64;
 export async function replicateTemplate(
   tpl: TemplateLike, region: string,
   stores?: { source: ObjectStore; target: ObjectStore },
+  opts: { sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<ReplicateResult> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = Date.now();
   if (!tpl.manifestS3Key) throw new Error(`template ${tpl.id} has no manifest (legacy host-pinned template) — chunkify it first`);
   const targetBucket = bucketForRegion(region);
@@ -246,9 +268,9 @@ export async function replicateTemplate(
         const i = next++;
         if (i >= keys.length) return;
         const key = keys[i];
-        if (await target.file(key).exists()) { chunksSkipped++; continue; }
-        const body = await source.file(key).arrayBuffer();
-        await target.write(key, body);
+        if (await withRetries(`exists ${key}`, () => target.file(key).exists(), sleep)) { chunksSkipped++; continue; }
+        const body = await withRetries(`read ${key}`, () => source.file(key).arrayBuffer(), sleep);
+        await withRetries(`write ${key}`, () => target.write(key, body), sleep);
         chunksCopied++; bytesCopied += body.byteLength;
         if ((chunksCopied + chunksSkipped) % PROGRESS_EVERY === 0) await progress();
       }
@@ -266,11 +288,11 @@ export async function replicateTemplate(
       token = page.isTruncated ? page.nextContinuationToken : undefined;
     } while (token);
     for (const key of others) {
-      const body = await source.file(key).arrayBuffer();
-      await target.write(key, body);
+      const body = await withRetries(`read ${key}`, () => source.file(key).arrayBuffer(), sleep);
+      await withRetries(`write ${key}`, () => target.write(key, body), sleep);
       objectsCopied++; bytesCopied += body.byteLength;
     }
-    await target.write(manifestKey, manifestText);
+    await withRetries(`write ${manifestKey}`, () => target.write(manifestKey, manifestText), sleep);
     objectsCopied++; bytesCopied += manifestText.length;
 
     await db.execute(sql`
