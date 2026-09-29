@@ -1,0 +1,22 @@
+[Unit]
+Description=Platinum CAS chunk GC — nightly sweep, out of the API process
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The sweep used to run inside the control plane and, at prod size, pinned the
+# API's event loop (2026-09-29: API p50 38 ms -> 3 s). Here it has its own
+# cgroup: its memory guard reads THIS unit's limit, and the nice + quota keep the
+# API's core free. See apps/api/scripts/cas-sweep.ts.
+EnvironmentFile=-/etc/platinum.env
+EnvironmentFile=-/etc/platinum/node.env
+WorkingDirectory=/opt/platinum/apps/api
+ExecStart=/root/.bun/bin/bun scripts/cas-sweep.ts
+StateDirectory=platinum-cas-gc
+Nice=10
+CPUQuota=100%
+MemoryMax=4G
+# The sweep's own MAX_SWEEP_DURATION is 12 h; this only catches a hang past it.
+TimeoutStartSec=13h
+SuccessExitStatus=0

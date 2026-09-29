@@ -334,6 +334,14 @@ install -d -m 0755 /etc/platinum
 systemctl daemon-reload
 systemctl enable --now platinum-alert-cron.timer
 
+# CAS chunk GC runs as its own unit, not inside the control plane: in-process it
+# pinned the API event loop at prod size (2026-09-29). The CP's scheduler is off
+# unless PT_CAS_GC_IN_PROCESS=1; this timer is what runs the nightly sweep.
+install -m 0644 /opt/platinum/infra/systemd/platinum-cas-gc.service \
+  /opt/platinum/infra/systemd/platinum-cas-gc.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now platinum-cas-gc.timer
+
 # ── DB migrations (expand-only) — run BEFORE the blue-green swap ──────────────
 # The CP deploys code-first (push-to-main → this script), so a migration a new
 # build depends on MUST be applied before that build takes traffic. Our

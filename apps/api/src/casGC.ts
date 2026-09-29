@@ -2155,6 +2155,19 @@ export function startCasChunkGc(): void {
   // unsetting PT_S3_*, which is shared with templates and backups — so the only
   // lever during the OOM incident was a deploy. One env var is the difference
   // between "restart the CP with a flag" and "ship code at 4 AM".
+  // OUT OF PROCESS by default. 2026-09-29: a sweep run on this process pinned
+  // the API's single event loop — ~73 GB of live manifests parsed as JSON with
+  // 16 reads in flight — and API p50 went from 38 ms to 3 s (p95 9.8 s) until
+  // the colour was swapped. The nightly sweep now runs as its own unit,
+  // platinum-cas-gc.timer -> scripts/cas-sweep.ts, in its own cgroup (nice,
+  // CPU- and memory-capped), where it cannot starve request handling. Same
+  // code, same lease, same fences. PT_CAS_GC_IN_PROCESS=1 restores the old
+  // in-process scheduler for a box without the timer.
+  if (process.env.PT_CAS_GC_IN_PROCESS !== '1') {
+    console.log('[cas-gc-s3] the nightly sweep runs out of process (platinum-cas-gc.timer); '
+      + 'PT_CAS_GC_IN_PROCESS=1 runs it on this process instead');
+    return;
+  }
   if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
     capabilityLost('cas.gc.disabled',
       'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
@@ -2196,6 +2209,19 @@ export function startCasChunkGc(): void {
 // holds the sweep and is running it right now. Everything else means this fleet
 // is not reclaiming, and wants a human.
 const BENIGN_ABORT = /another cas sweep is already running/;
+
+/**
+ * One scheduled sweep, reported exactly as the in-process tick reports it.
+ * scripts/cas-sweep.ts calls this from platinum-cas-gc.service. A oneshot
+ * process forgets the memory stand-down streak between nights, so the caller
+ * seeds it from the previous run and persists it after (see the script).
+ */
+export async function runScheduledCasSweepOnce(priorMemStreak = 0): Promise<{ result: CasGcResult; memStreak: number }> {
+  memAbort = { streak: Math.max(0, priorMemStreak), alert: false };
+  const result = await runCasChunkGc({ dryRun: false });
+  if (!result.ran) reportAbort(result.reason);
+  return { result, memStreak: memAbort.streak };
+}
 
 /**
  * Report a sweep that did not run.
