@@ -63,6 +63,7 @@ const suites: Suite[] = [
   { id: "build-cap-live", tier: "development", command: ["bun", "verify/incident-build-cap-e2e.ts"], description: "Real rootfs grow-to-fit cap refusal; requires temporary QA-only 256 MB cap fixture and command-count readback" },
   { id: "host-reliability", tier: "integration", cwd: "hosts/host-agent", command: ["go", "test", "./internal/s3", "./internal/cas", "./cmd/host-agent"], description: "Linux host storage, integrity gates, retry exhaustion and cancellation (also run by CI)" },
   { id: "lifecycle-races", tier: "integration", cwd: "apps/api", command: ["bash", "-lc", "bun test src/api/sandboxes.archive-claim.int.test.ts && bun test src/duplicate-guest-ip.int.test.ts && bun test src/api/sandboxes.start-ip-conflict.int.test.ts"], description: "Atomic archive admission, stale completion fences, IP-aware unarchive placement and duplicate-IP detection against real PostgreSQL" },
+  { id: "sandbox-env", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/sandboxEnvPatch.test.ts && bun test src/api/sandboxes.env.test.ts"], description: "Environment merge/removal, value non-disclosure, validation and storage policy" },
   { id: "archive-generation-live", tier: "development", command: ["bun", "verify/archive-generation-e2e.ts"], description: "QA-only repeated fresh archive generations, concurrent admission, start-during-upload, checksum proof and neighbour continuity" },
   { id: "client-surface-live", tier: "development", command: ["bun", "verify/client-surface-e2e.ts"], description: "QA-only real TS/Python sync+async, CLI and MCP stdio, binary/ranged files, managed processes/PTY, preview auth, secret injection and volumes" },
   { id: "secrets-live", tier: "development", command: ["bash", "verify/secrets-live-e2e.sh"], description: "Secret projection and plaintext non-disclosure" },
@@ -176,6 +177,13 @@ const flows: Flow[] = [
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "lifecycle-races", "sdk-ts", "sdk-py", "mcp", "rest-live", "deep-live"],
     edgeCases: ["repeated transition", "transition race", "unstarted re-placement cannot stop a healthy same-IP neighbour", "duplicate-IP participants rechecked under locks", "host loss", "failed resize rollback", "delete with live children", "physical teardown lag", "idle auto-stop"],
     recorder: dashboard("Sandboxes"),
+  },
+  {
+    id: "sandbox-env-update",
+    journey: "Update a sandbox's persisted environment through REST or the TypeScript SDK",
+    surfaces: ["rest", "sdk-ts"], suites: ["sandbox-env", "sdk-ts"],
+    edgeCases: ["null removes a key", "omitted keys survive rotation", "response never returns values", "invalid body or oversized merged result", "Cell-managed storage cannot be overridden"],
+    gap: "Cold-boot application and concurrent patches lack a live regression. Python, CLI, MCP and web have no dedicated env-update method.",
   },
   {
     id: "exec-code-terminal",
