@@ -1855,7 +1855,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         (s.templateName || s.template_name || s.template || '').toLowerCase().includes(q) ||
         (s.internalIp || '').toLowerCase().includes(q) ||
         JSON.stringify(s.metadata || {}).toLowerCase().includes(q)) : rows;
-      setData({ rows: visible, total: r.total - (r.rows.length - rows.length), has_more: r.has_more });
+      setData({ rows: visible, total: r.total - (r.rows.length - rows.length), has_more: r.has_more, unavailableRegions: r.regions?.unavailable || [] });
       setErr('');
     } catch (e) {
       setErr(String(e?.message || e));
@@ -2082,6 +2082,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    !!data.unavailableRegions?.length && h('div', { role: 'status', className: 'frame border-amber-700 text-amber-400 text-[13px] px-3 py-2 mb-4' },
+      'Some regional sandboxes could not be loaded: ' + data.unavailableRegions.map(r => r.region).join(', ') + '. Showing responding regions.'),
 
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -3548,7 +3550,7 @@ function TerminalPane({ sandbox, bare }) {
         // WS). The pt session cookie is scoped to .platinum.dev, so it is
         // same-site with api.platinum.dev and still auto-attached on the upgrade
         // for cookie auth. Localhost / previews stay same-origin.
-        const wsBase = browserWebSocketOrigin();
+        const wsBase = browserWebSocketOrigin(sandbox.api_url);
         const wsUrl = `${wsBase}/v1/sandboxes/${sandbox.id}/terminal`;
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
@@ -4187,6 +4189,13 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
 
 // ── new-template modal ────────────────────────────────────────────
 function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
+  const [regions, setRegions] = useState([]);
+  const [region, setRegion] = useState('');
+  useEffect(() => {
+    let active = true;
+    api.get('/v1/regions').then(rows => { if (active) setRegions(rows || []); }).catch(() => {});
+    return () => { active = false; };
+  }, [api]);
   const [source,  setSource]  = useState('image');      // 'image' | 'git' (git = apps-only)
   const [name,    setName]    = useState('');
   const [image,   setImage]   = useState('');
@@ -4228,6 +4237,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
     try {
       const common = {
         name: name.trim(),
+        ...(region ? { region } : {}),
         default_cpu: Number(cpu), default_ram_mb: Number(ram),
         default_disk_gb: Number(disk), size_mb: Number(size),
       };
@@ -4299,6 +4309,12 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
       // ── LEFT pane: core config (source · name · image/repo · resources) ──
       (!mobile || mtab === 'basics') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 space-y-5' },
         err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+
+        regions.length > 1 && h('label', { className: 'block' },
+          h('span', { className: 'label' }, 'Region'),
+          h(PlatinumSelect, { value: region, onChange: e => setRegion(e.target.value), className: 'input', 'aria-label': 'Template region' },
+            h('option', { value: '' }, 'Default region'),
+            ...regions.map(r => h('option', { key: r.region, value: r.region }, r.label || r.region)))),
 
         // source — docker image vs git repo. Git builds are the apps build
         // primitive, so the toggle only appears when the apps feature is enabled;

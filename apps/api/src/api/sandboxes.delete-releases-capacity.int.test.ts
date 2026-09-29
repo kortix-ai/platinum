@@ -81,7 +81,9 @@ dbTest('the first create takes the host\'s only slot; the second is refused for 
   expect(second.status, await second.clone().text()).toBe(503);
   const refusal = await second.json() as any;
   expect(refusal.error).toBe('no capacity');
-  expect(refusal.excluded_hosts).toEqual([{ host_id: HOST, reason: 'ram_allocation_limit' }]);
+  expect(refusal.excluded_hosts).toEqual([{
+    host_id: HOST, reason: 'ram_allocation_limit', ram_allocated_mb: 512, ram_limit_mb: 800,
+  }]);
   await flushAudit();
   const [event] = await pg!`SELECT metadata FROM audit_events
     WHERE org_id = ${ORG} AND action = 'sandbox.create.no_capacity'
@@ -104,7 +106,7 @@ dbTest('a concurrent burst refuses safely without leaking capacity or losing the
   for (const response of responses) {
     expect(response.status).toBe(503);
     expect((await response.json() as any).excluded_hosts)
-      .toEqual([{ host_id: HOST, reason: 'ram_allocation_limit' }]);
+      .toEqual([{ host_id: HOST, reason: 'ram_allocation_limit', ram_allocated_mb: 512, ram_limit_mb: 800 }]);
   }
   expect(await allocated()).toEqual({ cpu: 1, ram: 512, disk: 2 });
   await flushAudit();

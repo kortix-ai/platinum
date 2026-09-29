@@ -538,6 +538,7 @@ const CreateRequest: JSON = {
     auto_stop_minutes: { type: 'integer', minimum: 0 },
     auto_archive_days: { type: 'integer', minimum: 0 },
     auto_delete_days: { type: 'integer', minimum: 0 },
+    backup_interval_min: { type: 'integer', minimum: 0, maximum: 43200, description: 'Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60.' },
     metadata: { type: 'object', additionalProperties: true },
     expose: {
       type: 'array', maxItems: 8,

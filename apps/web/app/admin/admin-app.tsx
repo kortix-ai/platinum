@@ -13,6 +13,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { adminHostPath, regionGrantPatch } from './region-access-client';
+import { groupHostsByDatacenter } from './datacenter-groups';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
@@ -766,7 +768,7 @@ const HostL2Toggle = ({ host, token, onAction }) => {
   const toggle = async () => {
     setBusy(true);
     try {
-      const r = await apiFetch(`/v1/admin/hosts/${host.id}/regional-cache`, token, {
+      const r = await apiFetch(adminHostPath(host, '/regional-cache'), token, {
         method: 'POST', body: JSON.stringify({ enabled: !on }),
       });
       const j = await r.json().catch(() => ({}));
@@ -795,7 +797,7 @@ const HostActions = ({ host, token, onAction }) => {
     }))) return;
     setBusy(state);
     try {
-      const r = await fetch(`/v1/admin/hosts/${host.id}/state`, {
+      const r = await fetch(adminHostPath(host, '/state'), {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ state }),
@@ -821,7 +823,7 @@ const HostActions = ({ host, token, onAction }) => {
     if (!body) return;
     setBusy('evacuate');
     try {
-      const r = await fetch(`/v1/admin/hosts/${host.id}/drain`, {
+      const r = await fetch(adminHostPath(host, '/drain'), {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
@@ -849,7 +851,7 @@ const HostActions = ({ host, token, onAction }) => {
     }))) return;
     setBusy('delete');
     try {
-      const r = await fetch(`/v1/admin/hosts/${host.id}`, { method: 'DELETE', credentials: 'include' });
+      const r = await fetch(adminHostPath(host), { method: 'DELETE', credentials: 'include' });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) await uiAlert({ title: 'Delete failed', subtitle: host.id, body: `${r.status} ${j.error || ''}${j.sandbox_count ? ` (${j.sandbox_count} compute unit(s) — drain first)` : ''}`, tone: 'danger' });
       else onAction?.(`${label} deleted`);
@@ -1090,7 +1092,7 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
     }))) return;
     setRolling(true);
     try {
-      const r = await fetch(`/v1/admin/hosts/${h.id}/roll`, { method: 'POST', credentials: 'include' });
+      const r = await fetch(adminHostPath(h, '/roll'), { method: 'POST', credentials: 'include' });
       const j = await r.json().catch(() => ({}));
       if (r.ok) onAction?.(`${label} → rolling (deploy-hosts dispatched) · watch: ${j.runs_url || 'GitHub Actions'}`);
       else if (r.status === 503 && j.manual) { onAction?.(`${label}: one-click not configured — run: ${j.manual}`); await uiAlert({ title: 'One-click roll not configured', subtitle: h.id, body: `Needs a GH token on the control plane. Run this instead:\n\n${j.manual}`, tone: 'warn' }); }
@@ -1102,7 +1104,7 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
-          <div class="text-[10px] text-zinc-500 mt-0.5">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</div>
+          <div class="text-[10px] text-zinc-500 mt-0.5">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</div>
           ${/* runner kinds the host advertised on heartbeat — what the scheduler
                gates a runtime's placement on. Absent means an agent older than
                the field, which the CP treats as microvm-only. */
@@ -1162,6 +1164,22 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
     </div>`;
 };
 
+const DatacenterHeading = ({ group }) => html`
+  <div class="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 px-3 py-3 border-b border-zinc-800 bg-zinc-950/30">
+    <div class="flex items-center gap-2.5 min-w-0">
+      <${Server} className="w-3.5 h-3.5 text-zinc-500 shrink-0" strokeWidth=${1.5} />
+      <div>
+        <h3 class="text-xs text-zinc-200 font-medium">${group.datacenter}</h3>
+        <div class="text-[10px] text-zinc-500 mt-0.5">datacenter · region ${group.region}</div>
+      </div>
+    </div>
+    <div class="flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-zinc-500 tabular-nums">
+      <span><span class="text-zinc-300">${group.hosts.length}</span> host${group.hosts.length === 1 ? '' : 's'} · <span class=${group.ready === group.hosts.length ? 'text-emerald-500' : 'text-amber-400'}>${group.ready} ready</span></span>
+      <span>RAM sold <span class="text-zinc-300">${(group.ramAllocatedMb / 1024).toFixed(0)} / ${(group.ramTotalMb / 1024).toFixed(0)} GiB</span></span>
+      <span>CPU sold <span class="text-zinc-300">${group.cpuAllocated} / ${group.cpuTotal}</span></span>
+    </div>
+  </div>`;
+
 const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
   // "Current" = the agent build the CP actually serves (PT_SOURCE_VERSION), NOT
@@ -1185,14 +1203,16 @@ const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }
     hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
     newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
   }
-  if (hosts.length <= 12) {
-    return html`
-      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
-        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} token=${token} onAction=${onAction} newest=${newest} currentSet=${currentSet} />`)}
-      </div>`;
-  }
-  // > 12 hosts: dense table, each row expands its storage panel inline.
-  return html`<${HostsTable} hosts=${hosts} token=${token} onAction=${onAction} />`;
+  return html`<div class="divide-y divide-zinc-800">
+    ${groupHostsByDatacenter(hosts).map(group => html`
+      <section key=${group.key} aria-label=${`Datacenter ${group.datacenter} · ${group.region}`}>
+        <${DatacenterHeading} group=${group} />
+        ${group.hosts.length <= 12 ? html`
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
+            ${group.hosts.map(h => html`<${HostCard} key=${h.id} h=${h} token=${token} onAction=${onAction} newest=${h.controlPlaneSourceVersion ?? newest} currentSet=${h.hostSourceVersions ?? currentSet} />`)}
+          </div>` : html`<${HostsTable} hosts=${group.hosts} token=${token} onAction=${onAction} />`}
+      </section>`)}
+  </div>`;
 };
 
 // Table view for high-host-count clusters. Same data as the card view but
@@ -1204,7 +1224,7 @@ const HostsTable = ({ hosts, token, onAction }) => {
     <table class="w-full text-xs data-table">
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th></th>
-        <th>id</th><th>region · dc/zone · family</th><th>state</th>
+        <th>id</th><th>zone · family</th><th>state</th>
         <th>cpu</th><th>ram</th><th>disk</th><th>heartbeat</th><th>agent</th><th></th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${hosts.map(h => html`
@@ -1216,7 +1236,7 @@ const HostsTable = ({ hosts, token, onAction }) => {
               </button>
             </td>
             <td class="text-zinc-300">${h.id.slice(0, 24)}</td>
-            <td class="text-zinc-400">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</td>
+            <td class="text-zinc-400">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</td>
             <td><${Badge} state=${h.state} /></td>
             <td class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</td>
             <td class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</td>
@@ -3115,9 +3135,9 @@ const fmtBytesMB = (mb) => {
 const RecBanner = ({ rec }) => {
   if (!rec) return null;
   const tone = {
-    ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2,   tag: 'cluster ok' },
-    consider: { cls: 'border-amber-700/40   bg-amber-950/30   text-amber-300',   Icon: AlertTriangle,  tag: 'consider buying' },
-    buy_now:  { cls: 'border-red-700/40     bg-red-950/30     text-red-300',     Icon: AlertCircle,    tag: 'add capacity now' },
+    ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2,   tag: 'allocation headroom available' },
+    consider: { cls: 'border-amber-700/40   bg-amber-950/30   text-amber-300',   Icon: AlertTriangle,  tag: 'review placement' },
+    buy_now:  { cls: 'border-red-700/40     bg-red-950/30     text-red-300',     Icon: AlertCircle,    tag: 'allocation headroom exhausted' },
   }[rec.action] || { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: rec.action };
   return html`
     <div class=${`flex flex-wrap items-center gap-x-3 gap-y-1 border px-4 py-3 ${tone.cls}`}>
@@ -3184,17 +3204,18 @@ const HostBars = ({ hosts, memRefusePct }) => {
         // must not be left reading a bar that turns red at the old line. Red
         // here means the placement gate is refusing this host right now, which
         // is the whole reason this column exists.
-        const memRefused = realMem != null && memRefusePct != null && realMem >= memRefusePct;
+        const memGate = h.memRefusePct ?? memRefusePct;
+        const memRefused = realMem != null && memGate != null && realMem >= memGate;
         const memColor  = realMem == null ? 'bg-zinc-700'
                         : memRefused ? 'bg-red-500'
-                        : memRefusePct != null && realMem > memRefusePct - 15 ? 'bg-amber-500' : 'bg-emerald-500';
+                        : memGate != null && realMem > memGate - 15 ? 'bg-amber-500' : 'bg-emerald-500';
         return html`
           <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/[0.02]">
             <div class="flex items-center justify-between mb-2 gap-3">
               <div class="min-w-0 flex items-center gap-2">
                 <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
                 <span class="text-[11px] text-zinc-300 truncate" title=${h.id}>${h.id.slice(0, 24)}</span>
-                <span class="text-[9px] text-zinc-600">${h.publicRegion || h.region} · ${h.region} · ${h.family || '—'}</span>
+                <span class="text-[9px] text-zinc-600">${[h.zone && h.zone !== h.region ? h.zone : null, h.family].filter(Boolean).join(' · ') || '—'}</span>
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
@@ -3205,9 +3226,10 @@ const HostBars = ({ hosts, memRefusePct }) => {
               <div>
                 <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM sold</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
                 <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
+                ${h.ramLimitMb != null && html`<div class="mt-1 text-zinc-500">new-placement limit ${(h.ramLimitMb/1024).toFixed(1)} GiB · ${(h.ramHeadroomMb/1024).toFixed(1)} GiB allowance left</div>`}
               </div>
               <div>
-                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM real${memRefused ? html` <span class="text-red-400">· refused</span>` : ''}</span><span class="text-zinc-300 tabular-nums">${realMem == null ? '— · n/a' : `${realMem.toFixed(0)}% · gate ${memRefusePct ?? '—'}%`}</span></div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM real${memRefused ? html` <span class="text-red-400">· refused</span>` : ''}</span><span class="text-zinc-300 tabular-nums">${realMem == null ? '— · n/a' : `${realMem.toFixed(0)}% · gate ${memGate ?? '—'}%`}</span></div>
                 <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${memColor}`} style=${{width:`${realMem ?? 0}%`}}/></div>
               </div>
               <div>
@@ -3225,7 +3247,7 @@ const HostBars = ({ hosts, memRefusePct }) => {
 };
 
 const CapacityView = ({ token, overview }) => {
-  const { data, err, loading } = useFetch('/internal/admin/capacity.json', token, 5000);
+  const { data, err, loading } = useFetch('/internal/admin/capacity.json?regions=all', token, 5000);
   if (loading && !data) return html`<div class="fade-in space-y-3">
     <${SkelStatRow} n=${6} cols=${6} />
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-2"><${SkelChart} height=${200} /><${SkelChart} height=${200} /></div>
@@ -3234,6 +3256,10 @@ const CapacityView = ({ token, overview }) => {
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
   const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
+  const rejectionSummary = data.rejection_summary;
+  const recentFailures = rejectionSummary?.last_5_min || 0;
+  const datacenters = groupHostsByDatacenter(hosts);
+  const incomplete = !!data.unavailableRegions?.length;
   // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
   // from `cpu_pct` (declared-vCPU / advertised), this measures actual saturation.
   const realCpu = cc.cpu_used_pct_avg;
@@ -3247,7 +3273,17 @@ const CapacityView = ({ token, overview }) => {
 
   return html`
     <div class="space-y-3">
-      <${RecBanner} rec=${recommendation} />
+      <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-500">
+        <span>fleet capacity · ${incomplete ? 'responding regions' : 'all regions'}</span>
+        <span>${datacenters.length} datacenter${datacenters.length === 1 ? '' : 's'}</span>
+      </div>
+      ${incomplete && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
+        Regional capacity incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Totals include responding regions only.
+      </div>`}
+      ${!incomplete || recommendation.action !== 'ok' ? html`<${RecBanner} rec=${recommendation} />` : null}
+      ${recentFailures > 0 && html`<div role="status" class="border border-amber-700 p-3 text-xs text-amber-400">
+        ${recentFailures}${rejectionSummary.last_5_min_exact ? '' : '+'} placement rejection(s) in the last 5 minutes. Inspect the recorded reasons below; current headroom does not explain past failures.
+      </div>`}
 
       <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-2">
         <${Stat} label="RAM sold"    value=${html`<span class=${pctColor(cc.ram_pct)}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
@@ -3256,17 +3292,23 @@ const CapacityView = ({ token, overview }) => {
               the PEAK, unlike the CPU tile next to it — refusal is per-host, so
               a fleet average stays calm while one host is already unplaceable,
               and the peak is the number that predicts the first refusal. */''}
-        <${Stat} label="RAM real"    value=${html`<span class=${pctColor(memPeak)}>${memPeak == null ? '—' : `${Math.round(memPeak)}%`}</span>`} sub=${memPeak == null ? 'host-agent has no mem_used_pct' : `busiest host · avg ${realMem ?? '—'}% · gate ${cc.mem_refuse_pct ?? '—'}%`} />
+        <${Stat} label="RAM real"    value=${html`<span class=${pctColor(memPeak)}>${memPeak == null ? '—' : `${Math.round(memPeak)}%`}</span>`} sub=${memPeak == null ? 'host-agent has no mem_used_pct' : `busiest host · avg ${realMem ?? '—'}% · ${cc.mem_refuse_pct == null ? 'regional gates' : `gate ${cc.mem_refuse_pct}%`}`} />
         <${Stat} label="CPU sold"    value=${html`<span class=${pctColor(cc.cpu_pct)}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
         <${Stat} label="CPU real"    value=${html`<span class=${pctColor(realCpu)}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
         <${Stat} label="running"      value=${cc.running_sbx} sub=${provisioning ? `+${provisioning} provisioning` : 'compute units'} />
-        <${Stat} label="headroom"     value=${cc.headroom_std} sub=${`× ${cc.std_ram_mb} MiB compute units`} />
+        <${Stat} label="CPU/RAM slots" value=${cc.headroom_std ?? '—'} sub=${cc.headroom_std == null ? 'regional standard sizes differ' : `× ${cc.std_ram_mb} MiB / ${cc.std_cpu} vCPU · other placement gates apply`} />
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-2">
-        <${Card} title="hosts — sorted by RAM utilization">
-          <${HostBars} hosts=${hosts} memRefusePct=${cc.mem_refuse_pct} />
+        <${Card} title="hosts by datacenter · RAM utilization">
+          <div class="divide-y divide-zinc-800">
+            ${datacenters.map(group => html`<section key=${group.key} aria-label=${`Datacenter ${group.datacenter} · ${group.region}`}>
+              <${DatacenterHeading} group=${group} />
+              <${HostBars} hosts=${group.hosts} memRefusePct=${cc.mem_refuse_pct} />
+            </section>`)}
+            ${!datacenters.length && html`<div class="p-6 text-center text-xs text-zinc-500">no live hosts</div>`}
+          </div>
         <//>
         <${Card} title="compute units created · last 24h">
           <div class="p-3">
@@ -3276,19 +3318,26 @@ const CapacityView = ({ token, overview }) => {
       </div>
 
       <${Card} title="recent 'no capacity' rejections · last hour">
+        <div aria-label="Placement rejection history" class="px-3 py-2 text-[11px] text-zinc-500">
+          ${rejectionSummary ? `${rejectionSummary.last_hour}${rejectionSummary.last_hour_exact ? '' : '+'} rejected attempts in the last hour · ` : ''}newest 50 shown · retries count separately · recorded after refusal
+        </div>
         ${(nc || []).length === 0
-          ? html`<div class="p-4 text-[11px] text-zinc-600">no schedule failures — every create has placed cleanly</div>`
+          ? html`<div class="p-4 text-[11px] text-zinc-600">no recorded no-capacity rejections in the last hour</div>`
           : html`
             <div class="table-scroll">
             <table class="w-full text-[11px]">
               <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-                <th class="py-1.5 px-3">when</th><th>org</th><th>requested shape</th><th class="px-3">source IP</th>
+                <th class="py-1.5 px-3">when (UTC)</th><th>org</th><th>requested shape</th><th class="px-3">recorded reason</th><th class="px-3">source IP</th>
               </tr></thead>
               <tbody>${nc.map((r, i) => html`
                 <tr key=${i} class="border-b border-zinc-900">
                   <td class="py-1 px-3 text-zinc-500 tabular-nums">${new Date(r.createdAt).toISOString().slice(11,19)}</td>
                   <td class="font-mono text-zinc-400">${(r.orgId || '').slice(0, 18)}</td>
                   <td class="font-mono text-amber-400">${r.resourceId || ''}</td>
+                  <td class="px-3 text-zinc-400">${r.excludedHosts?.length ? html`<details>
+                    <summary>${[...new Set(r.excludedHosts.map(h => h.reason))].join(', ')}</summary>
+                    ${r.excludedHosts.map(h => html`<div key=${h.host_id} class="py-1 font-mono text-[10px]">${h.host_id}: ${h.reason}${h.ram_limit_mb != null ? ` · RAM ${(h.ram_allocated_mb/1024).toFixed(1)} / ${(h.ram_limit_mb/1024).toFixed(1)} GiB limit` : ''}</div>`)}
+                  </details>` : 'reason not recorded'}</td>
                   <td class="text-zinc-500">${r.ip || ''}</td>
                 </tr>`)}
               </tbody>
@@ -3377,7 +3426,18 @@ const TopOrgsView = ({ token }) => {
 // ── ORGS — feature flags (currently just gpu_enabled) ───────────────────
 const OrgsView = ({ token }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/orgs.json', token, 15000);
+  const { data: regionData, err: regionErr } = useFetch('/internal/admin/regions.json', token, 0);
   const [busyOrgId, setBusyOrgId] = useState(null);
+  const setRegion = async (org, region, enabled) => {
+    setBusyOrgId(org.id + ':region:' + region);
+    try {
+      await patchOrgOverride(apiFetch, token, org.id,
+        regionGrantPatch(org.regionGrants || [], region, regionData?.homeRegion, enabled));
+      await reload?.();
+    } catch (e) {
+      await uiAlert({ title: 'Region access update failed', subtitle: org.id, body: e.message, tone: 'danger' });
+    } finally { setBusyOrgId(null); }
+  };
   const toggle = async (org, suffix, enabled) => {
     setBusyOrgId(org.id + ':' + suffix);
     try {
@@ -3492,7 +3552,7 @@ const OrgsView = ({ token }) => {
            neither what they show nor what clicking them does. -->
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th><th>billable</th><th>access</th><th>purge</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>regions</th><th>billable</th><th>access</th><th>purge</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -3508,6 +3568,18 @@ const OrgsView = ({ token }) => {
               disabled=${busyOrgId === o.id + ':gpu-enabled'}
               onClick=${() => toggle(o, 'gpu-enabled', !o.gpuEnabled)}
             >${busyOrgId === o.id + ':gpu-enabled' ? '…' : (o.gpuEnabled ? 'enabled · disable' : 'disabled · enable')}</button>
+          </td>
+          <td>
+            <div class="flex flex-wrap gap-1" aria-label=${'Region access for ' + (o.name || o.id)}>
+              ${regionData?.regions?.map(r => r.key === regionData.homeRegion
+                ? html`<span key=${r.key} class="badge b-run" title="Home region — always enabled">${r.key} · default</span>`
+                : html`<button key=${r.key} class=${'badge ' + (o.regionGrants?.includes(r.key) ? 'b-run' : 'b-mut')}
+                    disabled=${!!busyOrgId} aria-pressed=${!!o.regionGrants?.includes(r.key)}
+                    title=${r.label + ' — grants new placement when regional capacity is ready'}
+                    onClick=${() => setRegion(o, r.key, !o.regionGrants?.includes(r.key))}
+                  >${r.key} · ${busyOrgId === o.id + ':region:' + r.key ? '…' : o.regionGrants?.includes(r.key) ? 'disable' : 'enable'}</button>`)}
+              ${!regionData && html`<span class="text-zinc-500">${regionErr ? 'region access unavailable' : 'loading regions…'}</span>`}
+            </div>
           </td>
           <td>
             <button
@@ -6103,7 +6175,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [showAddHost,  setShowAddHost]  = useState(false);
   const [showAddCache, setShowAddCache] = useState(false);
   const [showScaleway, setShowScaleway] = useState(false);
-  const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
+  const { data, err, loading, reload } = useFetch('/internal/admin/overview.json?regions=all', token, 5000);
   useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
 
   // Identity chip — Better Auth session is the only auth path for the panel UI.
@@ -6267,7 +6339,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
           <${PtLogo} />
           <span class="text-zinc-600">·</span>
-          <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
+          <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · fleet</span>
           <button onClick=${() => setNavOpen(false)} aria-label="Close navigation"
             class="md:hidden ml-auto -mr-1 w-8 h-8 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
             <${X} className="w-4 h-4" strokeWidth=${1.5} />
@@ -6291,7 +6363,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           <div class="flex items-center gap-2 text-[10px] text-zinc-600">
             <span class="w-1.5 h-1.5 bg-emerald-500"></span>
             <span class="tabular-nums">${data?.now?.slice(11, 19) || ''}</span>
-            <span class="ml-auto">3s poll</span>
+            <span class="ml-auto">5s poll</span>
           </div>
           <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
             <${RefreshCw} className="w-3 h-3" strokeWidth=${1.5} /> refresh
@@ -6348,7 +6420,12 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
               </button>`)}
           </div>`}
 
-        <div class="p-2 sm:p-3">${Body()}</div>
+        <div class="p-2 sm:p-3">
+          ${!!data?.unavailableRegions?.length && html`<div role="status" class="mb-3 border border-amber-700 p-3 text-xs text-amber-400">
+            Regional inventory incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Showing responding regions.
+          </div>`}
+          ${Body()}
+        </div>
       </main>
 
       ${shellTarget && html`<${TerminalModal} sandbox=${shellTarget} token=${token} onClose=${() => setShellTarget(null)} />`}

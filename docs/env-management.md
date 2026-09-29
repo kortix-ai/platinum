@@ -156,22 +156,26 @@ the profile:
 /etc/platinum/cp-<color>.env   per colour (PT_HEALTH_PORT)
 ```
 
-`node.env` is optional. An EU node has none and nothing changes. `env.sh` never
+`node.env` is optional. A node without overrides needs no file. `env.sh` never
 reads or writes it, so `render`, `diff` and the no-silent-removal guard are
 unaffected. Keys that belong there, and only these:
 
 | Key | US control plane | Why per node |
 | --- | --- | --- |
 | `PT_REGION` | `us-east` | which hosts this CP owns, which lease it holds |
+| `PT_REGIONAL_API` | `1` | resolve configured regional API origins; enable on each participating CP after its peers are verified |
 | `PT_HOME_REGION` | `eu-west` | global workers remain in the home region |
 | `DATABASE_URL` | US regional application role | hosts, sandboxes and regional state live in the US database |
 | `PT_DATABASE_URL_GLOBAL` | home database writer role | global writes use the authoritative home database |
+| `PT_EDGE_DATABASE_URL` | US regional application role | a newly installed US edge must read the same regional sandbox index |
 | `PT_DB_POOL_MIN`, `PT_DB_POOL_MAX`, `PT_DB_POOL_GLOBAL_MAX` | regional connection budget | sized for that database and CP count |
 | `PT_S3_ENDPOINT` `PT_S3_REGION` `PT_S3_BUCKET` `PT_S3_ACCESS_KEY` `PT_S3_SECRET_KEY` | the US object store | templates and snapshots must not cross the Atlantic |
 | `PT_S3_PREFIX`, `PT_S3_PEER_*` | regional namespace and home object store | regional objects and explicit template replication |
 | `PT_PUBLIC_API_URL` | `https://us-east.api.platinum.dev` | the origin hosts in this region are told to poll |
 | `PT_CP_PEER_ORIGINS` | `eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent |
 | `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
+| `EDGE_HINT_SECRET` | matching CP/host regional hint secret | authenticate regional edge route hints |
+| `PT_SIG_RETIRED_KEYS` | prior public verification keys | preserve old snapshot verification when adopting the canonical signing identity |
 | `PT_SENTRY_ENV` | `production-us-east` | tells the two regions' errors apart |
 
 `ADMIN_TOKEN`, auth/signing and stored-secret keys, `EDGE_HMAC_SECRET` and

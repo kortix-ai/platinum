@@ -2471,6 +2471,8 @@ export interface operations {
                     auto_stop_minutes?: number;
                     auto_archive_days?: number;
                     auto_delete_days?: number;
+                    /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
+                    backup_interval_min?: number;
                     metadata?: {
                         [key: string]: unknown;
                     };

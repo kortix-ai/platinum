@@ -39,6 +39,7 @@ import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
+import { previewRevocationDenial } from './previewRevocation';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -508,6 +509,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  if (denial) return { kind: 'response', response: denial };
+
   // WS upgrade is activity — same contract as the HTTP path bump above.
   touchActivity(route.sbxId);
 
@@ -712,6 +716,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   }
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  if (denial) return denial;
   // The route lookups above hit Postgres before we dial. A client that gave
   // up during that window has an ALREADY-aborted signal, and addEventListener
   // never fires for one of those, so bail here rather than opening a fresh

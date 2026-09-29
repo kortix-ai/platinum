@@ -210,6 +210,20 @@ test('no Idempotency-Key → normal create, zero idempotency statements', async 
 });
 
 // 2 ── key + genuine create ─────────────────────────────────────────────────
+test.each([undefined, 0, 120])('create persists backup interval %s before host dispatch', async interval => {
+  seedCreate();
+  const { res } = await create({ role: 'admin', body: { template: TPL, backup_interval_min: interval } });
+  expect(res.status).toBe(201);
+  expect(inserts.find(i => i.table === 'sandboxes')!.values.backupIntervalMin).toBe(interval ?? 60);
+});
+
+test.each([-1, 0.5, 43201, '0', null])('invalid backup interval %s is rejected before allocation', async interval => {
+  seedCreate();
+  const { res } = await create({ role: 'admin', body: { template: TPL, backup_interval_min: interval } });
+  expect(res.status).toBe(400);
+  expect(inserts).toEqual([]);
+});
+
 test('key + create → 201 and one key row written alongside the sandbox row', async () => {
   seedCreate();
   selects.idem = [[]];                               // pre-tx miss, in-tx miss (default [])
