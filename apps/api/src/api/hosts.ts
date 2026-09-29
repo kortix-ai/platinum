@@ -2261,72 +2261,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (warm.length >= 8) break;
         }
 
-        // Cross-host fast-resume pre-warming. For each stopped sandbox
-        // in this host's region whose snap was uploaded to S3 within
-        // the last 24 h, queue its rootfs + memory chunk manifests so
-        // the existing casWarm goroutine pulls the chunks into this
-        // host's /var/platinum/data/cas-chunks cache in the background.
-        //
-        // When a future cross-host /resume schedules this sandbox to
-        // land here, the migration path's sandbox.fetch_snap command
-        // hits the local chunk cache instead of S3 — drops kortix-class
-        // 8 GiB resume from ~60 s cold to ~3-5 s warm. No host-agent
-        // change needed: the warmer is namespace-agnostic; it warms
-        // whatever manifest S3 key the CP hands it. Template chunks
-        // and sandbox snap chunks share the global chunks/<sha>/
-        // keyspace so dedup is automatic.
-        //
-        // Cost guardrails:
-        //   - Skip the source host (it already has the chunks locally).
-        //   - 24 h age cap — long-stopped sandboxes are probably
-        //     abandoned; not worth the bandwidth.
-        //   - Reuses the per-host 8-entry warm cap so this can't drown
-        //     out the template warm path during a fresh-template burst.
-        //   - Dedup via the existing warmedTemplates set: we tag each
-        //     entry "snap:<sbx>:rootfs" / "snap:<sbx>:memory" so the
-        //     warmer marks them done after one successful chunk-pull
-        //     pass and we stop re-feeding them.
-        if (warm.length < 8) {
-          const alreadyWarmedAny = alreadyWarmed; // reuse local from template block
-          const snapCands = await db.execute(sql`
-            SELECT id,
-                   snap_refs_rootfs_key, snap_refs_rootfs_size,
-                   snap_refs_mem_key,    snap_refs_mem_size,
-                   snap_refs_uploaded_at
-              FROM ${sandboxes}
-             WHERE state = 'stopped'
-               AND deleted_at IS NULL
-               AND host_id <> ${id}
-               AND region = ${hostRow.region}
-               AND snap_refs_rootfs_key IS NOT NULL
-               AND snap_refs_mem_key    IS NOT NULL
-               AND snap_refs_uploaded_at > NOW() - INTERVAL '24 hours'
-             ORDER BY snap_refs_uploaded_at DESC
-             LIMIT 16
-          `) as any[];
-          for (const s of snapCands) {
-            // Two manifests per sandbox (rootfs + memory). Push them as
-            // separate warm entries so a partial failure only blocks one.
-            const rootTag = `snap:${s.id}:rootfs`;
-            const memTag  = `snap:${s.id}:memory`;
-            if (!alreadyWarmedAny.has(rootTag)) {
-              warm.push({
-                templateId:    rootTag,
-                manifestS3Key: String(s.snap_refs_rootfs_key),
-                totalSizeBytes: Number(s.snap_refs_rootfs_size ?? 0),
-              });
-              if (warm.length >= 8) break;
-            }
-            if (!alreadyWarmedAny.has(memTag)) {
-              warm.push({
-                templateId:    memTag,
-                manifestS3Key: String(s.snap_refs_mem_key),
-                totalSizeBytes: Number(s.snap_refs_mem_size ?? 0),
-              });
-              if (warm.length >= 8) break;
-            }
-          }
-        }
+        // Sandbox snapshots are fetched on the selected resume host, through
+        // L2/S3. Broadcasting them here filled five hosts with ~20 TiB/day of
+        // speculative chunks (mostly memory), which local GC then discarded.
       }
     }
 
@@ -2372,9 +2309,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Snapshot-template keep-list. The host holds warm CH-snapshot dirs under
     // snapshot-templates/<name> (24-26 GB each: rootfs-template.ext4 +
     // memory-ranges). Only the ones the seed-baker actively wants alive
-    // (static/dynamic pools + every stateful-<id> for a ready capture=stateful
-    // template) are live; the rest are orphaned leftovers (retired warm pool,
-    // deprecated stateful captures) that pin ~25 GB apiece forever — the
+    // (static/dynamic pools + active/recent stateful templates) are live;
+    // idle stateful captures and retired pools are evictable cache. The
     // host's rootfs evictor never touched snapshot-templates/. We ship the
     // AUTHORITATIVE keep-set and the host reaps anything NOT in it that's also
     // atime-stale (>PT_TEMPLATE_EVICT_AFTER_HOURS). Fail-closed on the host:

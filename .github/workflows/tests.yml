@@ -189,7 +189,7 @@ jobs:
           # 401, docker.io repository deleted, dl.min.io 410); this is Bitnami's
           # frozen MinIO build, pinned by digest.
           # Host networking: CI sandboxes run Docker without bridge networking.
-          docker run -d --name minio --network host \
+          docker run -d --name minio --label platinum.ci.service=1 --network host \
             -e MINIO_ROOT_USER="$PT_INT_S3_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$PT_INT_S3_SECRET_KEY" \
             --entrypoint minio bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20 \
             server --address :19000 --console-address :19001 /bitnami/minio/data >/dev/null

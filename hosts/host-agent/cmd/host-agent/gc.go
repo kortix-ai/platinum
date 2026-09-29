@@ -127,7 +127,7 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	}
 	safetyWindow := casGCSafetyWindowFor(dataDiskUsedPct())
 	if safetyWindow != casGCSafetyWindow {
-		log.Printf("[cas-gc] data disk at/above %d%% — sweeping orphans older than %s instead of %s", diskPressureHighWaterPct, safetyWindow, casGCSafetyWindow)
+		log.Printf("[cas-gc] data disk at/above %d%% — sweeping orphans older than %s instead of %s", casGCEarlyReclaimPct, safetyWindow, casGCSafetyWindow)
 	}
 	started := time.Now()
 
@@ -466,7 +466,7 @@ func getManifestChunksOnce(ctx context.Context, bucket, key string) ([]string, e
 const casGCSafetyWindow = 24 * time.Hour
 
 // casGCSafetyWindowUnderPressure: the window once the data disk is at or
-// above diskPressureHighWaterPct. The race the window guards against is
+// above casGCEarlyReclaimPct. The race the window guards against is
 // bounded by a push's own 30-minute deadline (pause.go) and a transfer's
 // fetch_snap; two hours is four times the longest of them. 24 hours was
 // chosen for a host that is not in trouble. node-6, 2026-09-16 23:55Z: at
@@ -475,8 +475,12 @@ const casGCSafetyWindow = 24 * time.Hour
 // unpinning could free nothing and the host climbed toward ENOSPC.
 const casGCSafetyWindowUnderPressure = 2 * time.Hour
 
+// Reclaim unreferenced cache before optional prefetch pauses at 80%, rather
+// than letting 24h of snapshot churn accumulate until the 85% emergency sweep.
+const casGCEarlyReclaimPct = 75
+
 func casGCSafetyWindowFor(usedPct int, ok bool) time.Duration {
-	if ok && usedPct >= diskPressureHighWaterPct {
+	if ok && usedPct >= casGCEarlyReclaimPct {
 		return casGCSafetyWindowUnderPressure
 	}
 	return casGCSafetyWindow
