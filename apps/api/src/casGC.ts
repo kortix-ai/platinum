@@ -486,10 +486,13 @@ async function deleteObjectsBatch(cfg: S3Cfg, keys: string[]): Promise<{ deleted
 //     about chunks referenced by the refs it trusts. Those refs are current
 //     snap_refs of non-deleted sandboxes, which is precisely the live set.
 //
-// 14 days is past the p95 recovery window measured for archived sandboxes
-// (12.4 days) and leaves a restore that is mid-rescue two weeks to finish.
+// 7 days. The age floor is belt-and-braces — the live set is what protects a
+// referenced chunk — so it only needs to outlast any upload or restore in
+// flight by a wide margin. It is also what trash costs in steady state: at
+// ~1-2 TiB of new garbage a day (2026-09-29), each day of floor is that much
+// storage, so 14 days would have kept ~20 TiB in trash permanently.
 // OFF by default: flags.cas_trash_purge_enabled (or PT_CAS_TRASH_PURGE=1).
-export const TRASH_PURGE_MIN_AGE_DAYS = 14;
+export const TRASH_PURGE_MIN_AGE_DAYS = 7;
 const TRASH_PURGE_BATCH = 1000;
 export const TRASH_PURGE_REVALIDATE_MS = 60_000;
 
@@ -1239,6 +1242,60 @@ export async function quarantineChunk(
   return false;
 }
 
+/**
+ * The quarantine at scale: COPY to trash and re-check the source's mtime; the
+ * caller deletes sources afterwards in DeleteObjects batches of up to 1,000.
+ *
+ * quarantineChunk spends five requests per chunk (stat trash, copy, stat trash,
+ * stat source, delete) at concurrency 8 — about 40 chunks/s against a bucket
+ * that produces ~10 M orphans a day (2026-09-29: 19.4 M unreferenced chunks
+ * younger than 48 h) on top of a 38.6 M backlog. It could never catch up.
+ *
+ * This keeps every property that matters and drops the rest:
+ *   - the copy is verified by CopyObject's own result (serverSideCopy throws on
+ *     a non-2xx and on an error inside a 200);
+ *   - the source's mtime is re-read AFTER the copy and must equal the mtime it
+ *     was classified at, so a writer's dedup refresh or a re-encode that landed
+ *     at any point before that read refuses the move;
+ *   - a refresh that lands between that read and the batched delete is the
+ *     race trash exists for: the verified copy is in trash and the reader falls
+ *     back to it. Batching widens that window from one round trip to seconds;
+ *     it does not open a new failure.
+ */
+export async function quarantineChunkCopyOnly(
+  client: any, key: string, trashPrefix: string, cfg: S3Cfg,
+  classifiedMtimeMs: number | null, allowDelete?: () => string | undefined,
+): Promise<boolean> {
+  const trashKey = trashKeyFor(key, trashPrefix);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await serverSideCopy(cfg, key, trashKey);
+      if (classifiedMtimeMs != null) {
+        const now = await statMtimeMs(client, key);
+        if (now === null || now !== classifiedMtimeMs) return false; // touched since classification
+      }
+      if (allowDelete?.()) return false;
+      return true;
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      if (!transientS3Err(msg) || attempt === 2) {
+        if (!/NoSuchKey|404/.test(msg)) console.warn(`[cas-gc-s3] quarantine ${key} (attempt ${attempt + 1}): ${msg}`);
+        if (!transientS3Err(msg)) return false;
+      }
+      await Bun.sleep(250 * (attempt + 1) ** 2);
+    }
+  }
+  return false;
+}
+
+// Concurrent copy+check workers for the batched quarantine. Two requests per
+// chunk where quarantineChunk spent five, so this fits the same per-bucket
+// throttle budget as DELETE_CONCURRENCY's 24.
+export const QUARANTINE_COPY_CONCURRENCY = 24;
+// Chunks per gate/revalidate/delete cycle in the batched quarantine: exactly one
+// DeleteObjects call.
+export const QUARANTINE_COPY_BATCH = 1000;
+
 export type CasGcResult = {
   ran: boolean;
   reason?: string; // set when ran=false (aborted)
@@ -1514,6 +1571,10 @@ export async function quarantineInBatches(args: {
   // linear scan per move — 366 k² on prod's worst night.
   move: (key: string, size: number, index: number) => Promise<boolean>;
   revalidate?: () => Promise<{ has(sha: string): boolean }>;
+  // Runs after every batch's moves. The copy-then-batch-delete quarantine uses
+  // it to delete the batch's sources in DeleteObjects calls; a returned string
+  // stops the run like a closed gate.
+  afterBatch?: () => Promise<string | undefined>;
   batchSize?: number;
   concurrency?: number;
 }): Promise<{ moved: number; skippedRelive: number; stoppedBy?: string }> {
@@ -1556,6 +1617,10 @@ export async function quarantineInBatches(args: {
     // DELETE rather than one DELETE, and 64-wide already tripped Scaleway's
     // per-bucket throttle on the original cleanup.
     await Promise.all(Array.from({ length: Math.min(concurrency, end - start) }, worker));
+    if (args.afterBatch) {
+      const stop = await args.afterBatch();
+      if (stop) return { moved, skippedRelive, stoppedBy: stop };
+    }
   }
   return { moved, skippedRelive };
 }
@@ -1873,8 +1938,9 @@ async function runCasChunkGcInner(
   // Quarantine what the listing has classified so far, then forget it.
   const flush = async (): Promise<string | undefined> => {
     if (!orphanKeys.length) return undefined;
-    const planned = orphanKeys.length;
-    const plannedBytes = orphanSizes.reduce((a, b) => a + b, 0);
+    // Copied-and-checked sources, deleted once per batch in one DeleteObjects.
+    const toDelete: Array<{ key: string; size: number }> = [];
+    let deletedHere = 0, deletedBytesHere = 0;
     const res = await quarantineInBatches({
       keys: orphanKeys, sizes: orphanSizes,
       gate: async () => {
@@ -1885,13 +1951,40 @@ async function runCasChunkGcInner(
         return fleetCanReadQuarantine();
       },
       revalidate,
-      move: (key, size, idx) => quarantineChunk(defClient, key, size, trashPrefix, cfg,
-        orphanMtimes[idx] ?? null,
-        finalDeleteFence),
+      move: async (key, size, idx) => {
+        const ok = await quarantineChunkCopyOnly(defClient, key, trashPrefix, cfg,
+          orphanMtimes[idx] ?? null, finalDeleteFence);
+        if (ok) toDelete.push({ key, size });
+        return ok;
+      },
+      afterBatch: async () => {
+        if (!toDelete.length) return undefined;
+        // The final fence, once per batch: a sweep past its duration or without
+        // its lease deletes nothing more (the copies in trash are harmless).
+        const fence = finalDeleteFence();
+        if (fence) { toDelete.length = 0; return fence; }
+        for (let i = 0; i < toDelete.length; i += 1000) {
+          const slice = toDelete.slice(i, i + 1000);
+          try {
+            const r = await deleteObjectsBatch(cfg, slice.map((d) => d.key));
+            const failed = new Set(r.errors.map((e) => e.slice(0, e.lastIndexOf(': '))));
+            for (const d of slice) if (!failed.has(d.key)) { deletedHere++; deletedBytesHere += d.size; }
+            if (r.errors.length) console.warn(`[cas-gc-s3] quarantine delete: ${r.errors.length} refused, e.g. ${r.errors[0]}`);
+          } catch (e: any) {
+            // Sources stay in chunks/ with a copy in trash: a duplicate, not a
+            // loss. The next sweep classifies them again.
+            console.warn(`[cas-gc-s3] quarantine delete batch failed: ${e?.message ?? e}`);
+          }
+        }
+        toDelete.length = 0;
+        return undefined;
+      },
+      batchSize: QUARANTINE_COPY_BATCH,
+      concurrency: QUARANTINE_COPY_CONCURRENCY,
     });
-    freed += res.moved;
+    freed += deletedHere;
     skippedRelive += res.skippedRelive;
-    bytesFreed += planned ? Math.round((plannedBytes * res.moved) / planned) : 0;
+    bytesFreed += deletedBytesHere;
     orphanKeys.length = 0; orphanSizes.length = 0; orphanMtimes.length = 0;
     return mergeQuarantineStop(res.stoppedBy, finalDeleteStop);
   };

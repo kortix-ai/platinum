@@ -13,6 +13,8 @@ const chunks = Array.from({ length: 7 }, (_, i) => ({
 }));
 let events: string[] = [];
 let cursor: string | null = null;
+const touched = new Set<string>(); // keys a writer refreshed after classification
+let batchSizes: number[] = [];
 const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
   const body = Buffer.from(JSON.stringify({ chunks: ['f'.repeat(64)] }));
   return new Response(body, { status: 206, headers: {
@@ -44,7 +46,7 @@ mock.module('./s3', () => ({
         const c = chunks.find((x) => x.key === key);
         if (key.includes('chunks-trash/')) return { size: 1, etag: '"e"', lastModified: new Date() };
         if (!c || !present.has(key)) throw new Error('NoSuchKey');
-        return { size: 1, etag: '"e"', lastModified: c.lastModified };
+        return { size: 1, etag: '"e"', lastModified: touched.has(key) ? new Date() : c.lastModified };
       },
     }),
     write: async (key: string, body: string) => { if (key.endsWith('cas-sweep-cursor.json')) { cursor = JSON.parse(body).startAfter; events.push(`cursor:${cursor ?? 'null'}`); } },
@@ -59,9 +61,15 @@ mock.module('./s3', () => ({
 }));
 const casGC = await import('./casGC');
 casGC.__setCopyImpl(async () => ({ etag: 'e' }));
+// Sources are deleted in DeleteObjects batches now; record them the same way.
+casGC.__setBatchDeleteImpl(async (_b, keys) => {
+  batchSizes.push(keys.length);
+  for (const k of keys) { present.delete(k); events.push(`move:${k.slice(-2)}`); }
+  return { deleted: keys.length, errors: [] };
+});
 
-beforeEach(() => { events = []; cursor = null; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
-afterAll(() => { server.stop(true); casGC.__setCopyImpl(null); casGC.__setOrphanFlushAt(null); delete process.env.PT_CAS_TRASH_PURGE; });
+beforeEach(() => { events = []; cursor = null; touched.clear(); batchSizes = []; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
+afterAll(() => { server.stop(true); casGC.__setCopyImpl(null); casGC.__setBatchDeleteImpl(null); casGC.__setOrphanFlushAt(null); delete process.env.PT_CAS_TRASH_PURGE; });
 
 test('orphans are moved WHILE the listing continues, not after it', async () => {
   const r = await casGC.runCasChunkGc({ dryRun: false });
@@ -92,4 +100,22 @@ test('a dry run holds no orphans and writes no cursor', async () => {
   const r = await casGC.runCasChunkGc({ dryRun: true });
   expect(r.orphans).toBe(7);
   expect(events.some((e) => e.startsWith('move:') || e.startsWith('cursor:'))).toBe(false);
+});
+
+test('A SOURCE TOUCHED AFTER CLASSIFICATION IS NEVER DELETED — its trash copy is a harmless duplicate', async () => {
+  // A writer's dedup refresh (or a re-encode) moves LastModified. The batched
+  // quarantine re-reads it after the copy and must refuse, exactly as the
+  // one-at-a-time path did.
+  touched.add(chunks[2]!.key);
+  const r = await casGC.runCasChunkGc({ dryRun: false });
+  expect(present.has(chunks[2]!.key)).toBe(true);
+  expect(r.freed).toBe(6);
+});
+
+test('sources are deleted in DeleteObjects batches, never more than 1,000 keys each', async () => {
+  casGC.__setOrphanFlushAt(null); // one flush for all 7
+  await casGC.runCasChunkGc({ dryRun: false });
+  expect(batchSizes.length).toBeGreaterThan(0);
+  for (const n of batchSizes) expect(n).toBeLessThanOrEqual(1000);
+  expect(batchSizes.reduce((a, b) => a + b, 0)).toBe(7);
 });
