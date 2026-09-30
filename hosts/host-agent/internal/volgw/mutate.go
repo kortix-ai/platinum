@@ -122,9 +122,12 @@ func (g *Gateway) storeChunks(ctx context.Context, org string, data []byte) (map
 	return stored, nil
 }
 
-// clear makes room at p: a missing p is fine; an existing one is removed
-// when overwrite is set (a dir only when dirOK), else path_exists.
-func (s *session) clear(p string, overwrite, dirOK bool) error {
+// clear makes room at p: a missing p is fine; an existing file or symlink
+// is removed when overwrite is set, else path_exists. A directory is never
+// removed to make room: a write refuses it as not_a_file, a copy or move as
+// is_a_directory (overwrite replaced whole trees with one file, silently).
+// Every path removed is reported in s.overwritten.
+func (s *session) clear(p string, overwrite, forCopy bool) error {
 	e, err := s.fs.Stat(p)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
@@ -135,16 +138,60 @@ func (s *session) clear(p string, overwrite, dirOK bool) error {
 	if !overwrite {
 		return pathExists(p)
 	}
-	if e.Type == volimg.TypeDir && !dirOK {
+	if e.Type == volimg.TypeDir {
+		if forCopy {
+			return isADir(p)
+		}
 		return notAFile(p, e.Type)
 	}
-	if err := s.fs.Remove(p, true); err != nil {
+	if err := s.fs.Remove(p, false); err != nil {
 		return fsErr(err, p)
 	}
 	s.removed[p] = true
 	s.touch(p, s.vid())
 	s.parents[volimg.ParentOf(p)] = true
+	s.replaced(p)
 	return nil
+}
+
+// replaced records one path an overwrite removed.
+func (s *session) replaced(p string) {
+	s.overwrittenCount++
+	if len(s.overwritten) < volimg.MaxReports {
+		s.overwritten = append(s.overwritten, volimg.Report{Path: "/" + p, Reason: "replaced"})
+	}
+}
+
+// target is where a copy or move of src to dst lands. Like cp and mv, a dst
+// that is a directory (or that the caller wrote with a trailing '/', into, or
+// the root) receives src inside it under src's own name; a missing dst named
+// with a trailing '/' is created as that directory.
+func (s *session) target(src, dst string, into bool) (string, error) {
+	if dst == "" {
+		into = true
+	}
+	e, err := s.fs.Stat(dst)
+	switch {
+	case err == nil && e.Type == volimg.TypeDir:
+		dst = volimg.Join(dst, volimg.BaseOf(src))
+	case err == nil:
+		if into {
+			return "", notADir(dst)
+		}
+	case errors.Is(err, syscall.ENOENT):
+		if into {
+			if err := s.mkdirs(dst); err != nil {
+				return "", err
+			}
+			dst = volimg.Join(dst, volimg.BaseOf(src))
+		}
+	default:
+		return "", fsErr(err, dst)
+	}
+	if volimg.IsUnder(dst, src) {
+		return "", badRequest("the destination is the source or inside it")
+	}
+	return dst, nil
 }
 
 // MutateOp is one entry of a POST mutate batch.
@@ -155,6 +202,9 @@ type MutateOp struct {
 	Path      string `json:"path,omitempty"`
 	Recursive bool   `json:"recursive,omitempty"`
 	Overwrite bool   `json:"overwrite,omitempty"`
+	// Into: dst names a directory to put src in (the caller wrote it with a
+	// trailing '/'). A dst that already is a directory is one regardless.
+	Into bool `json:"into,omitempty"`
 }
 
 // MutateReq is a POST mutate body.
@@ -184,10 +234,10 @@ func (g *Gateway) Mutate(ctx context.Context, r MutateReq) (*CommitOut, error) {
 			if c.src, err = volimg.CleanPath(op.Src); err == nil {
 				c.dst, err = volimg.CleanPath(op.Dst)
 			}
-			if err == nil && (c.src == "" || c.dst == "") {
+			if err == nil && c.src == "" {
 				err = errors.New("the root cannot be copied or moved")
 			}
-			if err == nil && volimg.IsUnder(c.dst, c.src) {
+			if err == nil && c.dst != "" && volimg.IsUnder(c.dst, c.src) {
 				err = errors.New("dst is inside src")
 			}
 		case "remove":
@@ -219,9 +269,9 @@ func (g *Gateway) Mutate(ctx context.Context, r MutateReq) (*CommitOut, error) {
 		var err error
 		switch op.Op {
 		case "copy":
-			err = s.copy(op.src, op.dst, op.Recursive, op.Overwrite)
+			err = s.copy(op.src, op.dst, op.Into, op.Recursive, op.Overwrite)
 		case "move":
-			err = s.move(op.src, op.dst, op.Overwrite)
+			err = s.move(op.src, op.dst, op.Into, op.Overwrite)
 		case "remove":
 			err = s.remove(op.path, op.Recursive)
 		case "mkdirs":
@@ -254,12 +304,15 @@ func (s *session) remove(p string, recursive bool) error {
 	return nil
 }
 
-func (s *session) move(src, dst string, overwrite bool) error {
+func (s *session) move(src, dst string, into, overwrite bool) error {
 	e, err := s.fs.Stat(src)
 	if err != nil {
 		return fsErr(err, src)
 	}
 	if err := s.mkdirs(volimg.ParentOf(dst)); err != nil {
+		return err
+	}
+	if dst, err = s.target(src, dst, into); err != nil {
 		return err
 	}
 	if err := s.clear(dst, overwrite, true); err != nil {
@@ -279,7 +332,7 @@ func (s *session) move(src, dst string, overwrite bool) error {
 	return nil
 }
 
-func (s *session) copy(src, dst string, recursive, overwrite bool) error {
+func (s *session) copy(src, dst string, into, recursive, overwrite bool) error {
 	e, err := s.fs.Stat(src)
 	if err != nil {
 		return fsErr(err, src)
@@ -288,6 +341,9 @@ func (s *session) copy(src, dst string, recursive, overwrite bool) error {
 		return badRequest("src is a directory; set recursive")
 	}
 	if err := s.mkdirs(volimg.ParentOf(dst)); err != nil {
+		return err
+	}
+	if dst, err = s.target(src, dst, into); err != nil {
 		return err
 	}
 	if err := s.clear(dst, overwrite, true); err != nil {
