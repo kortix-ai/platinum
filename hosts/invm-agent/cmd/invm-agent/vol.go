@@ -319,19 +319,39 @@ func doVolMount(r req) resp {
 	if err != nil {
 		return volFail(volErrMountFailed, "mountinfo: "+err.Error())
 	}
+	view := ""
+	if r.ReadOnly && r.View {
+		view = volViewPath(r.Serial)
+	}
 	// Idempotent: the host retries a mount after a lost reply, after an agent
 	// restart and after a restore. Already mounted where asked is success.
+	// The answer names the view path only when the mount really is a view:
+	// a disk an older agent mounted read-only in place stays as it is.
 	if mps := mountPointsOf(mounts, d.dev); len(mps) > 0 {
+		hasView := false
+		for _, mp := range mps {
+			hasView = hasView || (view != "" && mp == view)
+		}
 		for _, mp := range mps {
 			if mp == r.MountPath {
-				return resp{OK: true, Device: d.node()}
+				out := resp{OK: true, Device: d.node()}
+				if hasView {
+					out.ViewPath = view
+				}
+				return out
 			}
 		}
 		// The same disk somewhere else: freeze, busy and unmount all act on
-		// "the" mount of a serial, so a second one is refused, not added.
-		return volFail(volErrMountFailed, fmt.Sprintf("disk %s is already mounted at %s", r.Serial, mps[0]))
+		// "the" mount of a serial, so a second one is refused, not added. A
+		// view without its read-only mount (a mount cut short) is finished.
+		if !hasView || len(mps) > 1 {
+			return volFail(volErrMountFailed, fmt.Sprintf("disk %s is already mounted at %s", r.Serial, mps[0]))
+		}
 	}
 	for mp, s := range volMountPoints(mounts) {
+		if mp == view {
+			continue
+		}
 		if pathWithin(r.MountPath, mp) || pathWithin(mp, r.MountPath) {
 			return volFail(volErrMountFailed, fmt.Sprintf("%s overlaps volume %s mounted at %s", r.MountPath, s, mp))
 		}
@@ -349,6 +369,16 @@ func doVolMount(r req) resp {
 	}
 	if err := os.MkdirAll(r.MountPath, 0o755); err != nil {
 		return volFail(volErrMountFailed, "mkdir: "+err.Error())
+	}
+	if view != "" {
+		out := volMountView(d, view, r.MountPath, mounts)
+		if out.OK {
+			return out
+		}
+		// A view that cannot be set up (no writable /run, a filesystem that
+		// will not mount writable) is still a read-only mount: mounted in
+		// place, it catches up by a disk swap as before.
+		log.Printf("[invm-agent] vol_mount: read-only view of %s failed (%s: %s); mounting it in place", r.Serial, out.Error, out.Stderr)
 	}
 
 	// nodev and nosuid: a volume is shared across sandboxes, so a device
@@ -368,6 +398,220 @@ func doVolMount(r req) resp {
 		return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), r.MountPath, err))
 	}
 	return resp{OK: true, Device: d.node()}
+}
+
+// ───────────────────── read-only views ─────────────────────
+//
+// A read-only mount of a drive-mode volume follows the volume's head while it
+// is mounted. Swapping its disk for a newer one would unmount it: every open
+// would fail for a moment, and an open file or a working directory on it
+// would hold the swap off for good. So in view mode the disk is mounted
+// writable at a private path, and the customer's path is a read-only bind of
+// it. The host applies head's changes file by file through the private path
+// (vol_apply): a replaced file is a new inode renamed over the old one, so an
+// unchanged file never goes away, an open file keeps the version it opened,
+// and a process sitting in the mount sees the new files. What the guest
+// writes there never leaves the host: a read-only mount is never committed.
+
+// volViewRoot holds the private mounts behind read-only views.
+const volViewRoot = "/run/pt-vol"
+
+func volViewPath(serial string) string { return volViewRoot + "/" + serial }
+
+// volMountView mounts d writable at view (unless it already is) and binds it
+// read-only at mountPath.
+func volMountView(d volDisk, view, mountPath string, mounts []mountEntry) resp {
+	mounted := false
+	for _, mp := range mountPointsOf(mounts, d.dev) {
+		mounted = mounted || mp == view
+	}
+	if !mounted {
+		if err := os.MkdirAll(view, 0o700); err != nil {
+			return volFail(volErrMountFailed, "mkdir: "+err.Error())
+		}
+		// noinit_itable: a view never needs its inode tables zeroed, and the
+		// zeroing would only fill the host's overlay.
+		if err := unix.Mount(d.node(), view, "ext4", volMountFlags(false), "discard,noinit_itable"); err != nil {
+			return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), view, err))
+		}
+		// Private: the bind below must not propagate, and an unmount of one
+		// must never reach the other through a shared peer group.
+		_ = unix.Mount("", view, "", unix.MS_PRIVATE, "")
+	}
+	undo := func() {
+		if !mounted {
+			_ = unix.Unmount(view, 0)
+		}
+	}
+	if err := unix.Mount(view, mountPath, "", unix.MS_BIND, ""); err != nil {
+		undo()
+		return volFail(volErrMountFailed, fmt.Sprintf("bind %s on %s: %v", view, mountPath, err))
+	}
+	if err := unix.Mount("", mountPath, "", unix.MS_BIND|unix.MS_REMOUNT|volMountFlags(true), ""); err != nil {
+		_ = unix.Unmount(mountPath, 0)
+		undo()
+		return volFail(volErrMountFailed, fmt.Sprintf("remount %s read-only: %v", mountPath, err))
+	}
+	return resp{OK: true, Device: d.node(), ViewPath: view}
+}
+
+// volApplyOp is one change vol_apply makes under a view path. Paths are
+// relative to the root, clean, and never leave it.
+//
+//	rm       remove path, whatever it is (a directory with everything in it)
+//	mkdir    make path a directory (replacing a non-directory) with mode/owner
+//	symlink  make path a symlink to target, by rename over what is there
+//	rename   move from (a file staged by replace_file) over path, after
+//	         giving it owner, mode and mtime: the swap is one rename
+type volApplyOp struct {
+	Op      string `json:"op"`
+	Path    string `json:"path"`
+	From    string `json:"from,omitempty"`
+	Target  string `json:"target,omitempty"`
+	Mode    uint32 `json:"mode,omitempty"`
+	UID     int    `json:"uid,omitempty"`
+	GID     int    `json:"gid,omitempty"`
+	MtimeNs int64  `json:"mtime_ns,omitempty"`
+}
+
+// volMaxApplyOps bounds one vol_apply request.
+const volMaxApplyOps = 4096
+
+func doVolApply(r req) resp {
+	if !strings.HasPrefix(r.Root, volViewRoot+"/") || filepath.Clean(r.Root) != r.Root || !isVolSerial(filepath.Base(r.Root)) || filepath.Dir(r.Root) != volViewRoot {
+		return volFail(volErrBadRequest, "root must be a view path")
+	}
+	if len(r.Ops) > volMaxApplyOps {
+		return volFail(volErrBadRequest, fmt.Sprintf("at most %d ops", volMaxApplyOps))
+	}
+	if _, err := os.Stat(r.Root); err != nil {
+		return volFail(volErrNotMounted, err.Error())
+	}
+	return resp{OK: true, Results: volApplyOps(r.Root, r.Ops)}
+}
+
+// volApplyOps runs ops under root in order: "" per op done, else why not.
+func volApplyOps(root string, ops []volApplyOp) []string {
+	out := make([]string, len(ops))
+	for i, op := range ops {
+		if err := volApplyOne(root, op); err != nil {
+			out[i] = err.Error()
+		}
+	}
+	return out
+}
+
+// volApplyPath resolves rel under root without following a symlink on the
+// way: every directory above the leaf must be a real directory, so an entry
+// the volume turned into a symlink can never redirect a write out of it.
+func volApplyPath(root, rel string) (string, error) {
+	if rel == "" || strings.HasPrefix(rel, "/") || filepath.Clean(rel) != rel || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", fmt.Errorf("bad path %q", rel)
+	}
+	dir := root
+	parts := strings.Split(rel, "/")
+	for _, p := range parts[:len(parts)-1] {
+		dir += "/" + p
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			return "", err
+		}
+		if !fi.IsDir() {
+			return "", &os.PathError{Op: "resolve", Path: dir, Err: syscall.ENOTDIR}
+		}
+	}
+	return root + "/" + rel, nil
+}
+
+func volApplyOne(root string, op volApplyOp) error {
+	p, err := volApplyPath(root, op.Path)
+	if err != nil {
+		if op.Op == "rm" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+			return nil // nothing there to remove
+		}
+		return err
+	}
+	isRealDir := func(q string) bool {
+		fi, err := os.Lstat(q)
+		return err == nil && fi.IsDir()
+	}
+	mode := os.FileMode(op.Mode&0o777) | unixModeBits(op.Mode)
+	switch op.Op {
+	case "rm":
+		return os.RemoveAll(p)
+	case "mkdir":
+		if fi, err := os.Lstat(p); err == nil && !fi.IsDir() {
+			if err := os.Remove(p); err != nil {
+				return err
+			}
+		}
+		if err := os.Mkdir(p, 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
+		if err := os.Lchown(p, op.UID, op.GID); err != nil {
+			return err
+		}
+		return os.Chmod(p, mode)
+	case "symlink":
+		tmp := filepath.Join(filepath.Dir(p), fmt.Sprintf(".pt-repl.view%x.tmp", time.Now().UnixNano()))
+		if err := os.Symlink(op.Target, tmp); err != nil {
+			return err
+		}
+		_ = os.Lchown(tmp, op.UID, op.GID)
+		if isRealDir(p) {
+			_ = os.RemoveAll(p)
+		}
+		if err := os.Rename(tmp, p); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		return nil
+	case "rename":
+		from, err := volApplyPath(root, op.From)
+		if err != nil {
+			return err
+		}
+		if filepath.Dir(from) != filepath.Dir(p) {
+			return fmt.Errorf("rename %q: staged in another directory", op.From)
+		}
+		if err := os.Lchown(from, op.UID, op.GID); err != nil {
+			_ = os.Remove(from)
+			return err
+		}
+		if err := os.Chmod(from, mode); err != nil {
+			_ = os.Remove(from)
+			return err
+		}
+		if op.MtimeNs != 0 {
+			ts := []unix.Timespec{unix.NsecToTimespec(op.MtimeNs), unix.NsecToTimespec(op.MtimeNs)}
+			_ = unix.UtimesNanoAt(unix.AT_FDCWD, from, ts, unix.AT_SYMLINK_NOFOLLOW)
+		}
+		if isRealDir(p) {
+			_ = os.RemoveAll(p)
+		}
+		if err := os.Rename(from, p); err != nil {
+			_ = os.Remove(from)
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown op %q", op.Op)
+}
+
+// unixModeBits carries setuid, setgid and sticky from a raw mode into an
+// os.FileMode (the mount is nosuid either way; the bits are kept as stored).
+func unixModeBits(m uint32) os.FileMode {
+	var f os.FileMode
+	if m&unix.S_ISUID != 0 {
+		f |= os.ModeSetuid
+	}
+	if m&unix.S_ISGID != 0 {
+		f |= os.ModeSetgid
+	}
+	if m&unix.S_ISVTX != 0 {
+		f |= os.ModeSticky
+	}
+	return f
 }
 
 // volMountFlags are the mount flags of a volume.
@@ -421,6 +665,7 @@ func doVolUnmount(r req) resp {
 			return volFail(volErrMountFailed, fmt.Sprintf("umount %s: %v", mps[i], err))
 		}
 	}
+	_ = os.Remove(volViewPath(r.Serial)) // empty once its mount is gone
 	return resp{OK: true}
 }
 
