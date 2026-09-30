@@ -1198,7 +1198,7 @@ describe('backup_stale', () => {
     // two queries are the same WHERE clause; assert they stay that way rather
     // than trusting a comment.
     const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
-    const pred = /state = 'running' AND deleted_at IS NULL\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
+    const pred = /state = 'running' AND deleted_at IS NULL\s+AND runtime IN \$\{sql\(\[\.\.\.BACKUP_ELIGIBLE_RUNTIMES\]\)\}\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
     const hits = src.match(pred) ?? [];
     if (hits.length !== 2) {
       throw new Error(`expected the staleBackups count and staleBackupDetail to share one predicate, found ${hits.length} copies — they have drifted`);

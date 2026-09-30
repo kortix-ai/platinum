@@ -23,6 +23,7 @@ import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
+import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 
 export type Severity = 'critical' | 'warning';
 
@@ -852,9 +853,12 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // COALESCE(last_backup_at, created_at): a sandbox that has NEVER been backed
     // up is the worst case, not an excluded one, and its created_at is the right
     // clock for how long it has been unprotected. Exclusions mirror
-    // claimDueBackups exactly — interval 0 is an explicit opt-out and pool boxes
-    // are disposable — so this can never page about a sandbox the platform was
-    // never going to back up.
+    // claimDueBackups exactly — interval 0 is an explicit opt-out, pool boxes
+    // are disposable, and a runtime without snapshot support (cell, wasm) is
+    // never claimed — so this can never page about a sandbox the platform was
+    // never going to back up. Dev 2026-09-17→30: three running cells paged
+    // hourly for 13 days as "never backed up" because the runtime clause was
+    // missing here.
     //
     // THE CLOCK STARTS AT THE LATER OF THE LAST COPY AND THE LAST START, and
     // that GREATEST is the whole correction. What is at risk is WORK DONE SINCE
@@ -892,6 +896,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // the exact moment the deficit is being remedied.
     ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE state = 'running' AND deleted_at IS NULL
+          AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
           AND backup_interval_min > 0
           AND (metadata->>'pool') IS DISTINCT FROM 'true'
           AND GREATEST(COALESCE(last_backup_at, created_at),
@@ -1156,6 +1161,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                  AND c.finished_at > GREATEST(COALESCE(sandboxes.last_backup_at, sandboxes.created_at),
                                               COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true
        WHERE state = 'running' AND deleted_at IS NULL
+         AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
          AND backup_interval_min > 0
          AND (metadata->>'pool') IS DISTINCT FROM 'true'
          AND GREATEST(COALESCE(last_backup_at, created_at),
