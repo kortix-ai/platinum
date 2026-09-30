@@ -24,11 +24,14 @@ test('the timer runs the out-of-process script, capped and niced, and deploy-bun
   expect(svc).toMatch(/^Nice=\d+/m);
   expect(svc).toMatch(/^CPUQuota=/m);
   expect(svc).toMatch(/^MemoryMax=/m);
+  expect(svc).toMatch(/^OnFailure=platinum-cas-gc-alert\.service$/m);
   const timer = await read('../../../infra/systemd/platinum-cas-gc.timer');
   expect(timer).toMatch(/^OnCalendar=.*04:00:00 UTC/m);
   const bundle = await read('../../../infra/deploy-bundle.sh');
   expect(bundle).toContain('systemctl enable --now platinum-cas-gc.timer');
+  expect(bundle).toContain('infra/systemd/platinum-cas-gc-alert.service');
   const script = await read('../scripts/cas-sweep.ts');
   expect(script).toContain('runScheduledCasSweepOnce(');
   expect(script).toContain("PT_CAS_GC_ENABLED");
+  expect(script).toContain('initObservability(');
 });
