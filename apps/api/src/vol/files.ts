@@ -14,6 +14,7 @@ import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } f
 import { reserveStoredBytes, splitOverwritten, type Author } from './service';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
+import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
 
 export const MERGE_WAIT_MS = 30_000;
 
@@ -90,12 +91,17 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
     authorKind: author.kind, authorId: author.id, headKind: 'api',
   });
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
+  const overwrittenCount = Math.max(overwritten.length, Number(res.overwrittenCount ?? 0));
   console.log(`[perf] vol mutate ${vol.id} ${sub.outcome} prep=${tPrep}ms gateway=${tRun - tPrep}ms submit=${Date.now() - t0 - tRun}ms total=${Date.now() - t0}ms`);
   if (sub.outcome !== 'queued' || !sub.mergeJobId) {
-    return out({ commit_id: sub.commitId, outcome: sub.outcome, head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwritten.length });
+    return out({ commit_id: sub.commitId, outcome: sub.outcome, head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount });
   }
   const merged = await awaitMerge(vol.id, sub.mergeJobId, sub.commitId, MERGE_WAIT_MS);
-  return out(merged ? { commit_id: sub.commitId, ...merged } : { commit_id: sub.commitId, outcome: 'queued', head_commit_id: sub.headCommitId });
+  // What this request replaced on purpose (overwrite) stays in the answer
+  // next to what its merge replaced.
+  return out(merged
+    ? { commit_id: sub.commitId, ...merged, overwritten: [...overwritten, ...merged.overwritten], overwritten_count: overwrittenCount + merged.overwritten_count }
+    : { commit_id: sub.commitId, outcome: 'queued', head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount });
 }
 
 // ── reads ─────────────────────────────────────────────────────────────────
@@ -148,8 +154,9 @@ export function writeReservation(vol: Pick<VolumeRecord, 'maxBytes' | 'sizeGb'>,
 }
 
 export type MutateOp =
-  | { op: 'copy'; src: string; dst: string; recursive: boolean; overwrite: boolean }
-  | { op: 'move'; src: string; dst: string; overwrite: boolean }
+  // into: dst names a directory to put src in (it ended with '/').
+  | { op: 'copy'; src: string; dst: string; into?: boolean; recursive: boolean; overwrite: boolean }
+  | { op: 'move'; src: string; dst: string; into?: boolean; overwrite: boolean }
   | { op: 'remove'; path: string; recursive: boolean }
   | { op: 'mkdirs'; path: string };
 
@@ -195,26 +202,42 @@ export type UploadPlan = {
 /** Validate and normalize a plan body; throws VolConflict(400) on any bad field. */
 export function normalizePlan(body: any): UploadPlan {
   const bad = (m: string) => new VolConflict(400, 'bad_request', m);
-  if (!body || typeof body !== 'object') throw bad('body must be an object');
-  const files = Array.isArray(body.files) ? body.files : [];
-  const dirs = Array.isArray(body.dirs) ? body.dirs : [];
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('body must be an object');
+  if (body.files !== undefined && !Array.isArray(body.files)) throw bad('files must be an array');
+  if (body.dirs !== undefined && !Array.isArray(body.dirs)) throw bad('dirs must be an array');
+  const files = body.files ?? [];
+  const dirs = body.dirs ?? [];
+  // An empty plan still takes one of the org's upload slots until it lapses.
+  if (!files.length && !dirs.length) throw bad('an upload names at least one file or directory');
   if (files.length > UPLOAD_MAX_FILES) throw bad(`at most ${UPLOAD_MAX_FILES} files per upload`);
   let blocks = 0;
-  const outFiles = files.map((f: any) => {
-    if (!f || typeof f !== 'object') throw bad('each file must be an object');
-    const size = Number(f.size);
-    if (!Number.isSafeInteger(size) || size < 0) throw bad('file size must be a non-negative integer');
-    const list = Array.isArray(f.blocks) ? f.blocks : [];
+  const outFiles = files.map((f: any, i: number) => {
+    if (!f || typeof f !== 'object' || Array.isArray(f)) throw bad('each file must be an object');
+    if (typeof f.path !== 'string') throw bad(`files[${i}].path must be a string`);
+    const path = normalizeVolPath(f.path);
+    if (!path) throw bad(`files[${i}].path must name a file, not the root`);
+    assertNotLostFound(path);
+    const size = f.size;
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) throw bad(`files[${i}].size must be a non-negative integer`);
+    if (!Array.isArray(f.blocks)) throw bad(`files[${i}].blocks must be an array of sha256 hex strings`);
+    const list = f.blocks;
     if (list.length !== Math.ceil(size / 1_048_576)) throw bad(`file ${f.path}: expected ${Math.ceil(size / 1_048_576)} block hashes, got ${list.length}`);
     for (const s of list) if (typeof s !== 'string' || !/^[0-9a-f]{64}$/.test(s)) throw bad('block hashes must be lowercase sha256 hex');
     blocks += list.length;
     return {
-      path: apiPath(normalizeVolPath(f.path)), size, blocks: list,
-      mode: f.mode === undefined ? 0o644 : Number(f.mode), mtime: f.mtime === undefined ? Date.now() : Number(f.mtime),
+      path: apiPath(path), size, blocks: list,
+      mode: f.mode === undefined || f.mode === null ? 0o644 : parseModeValue(f.mode, `files[${i}].mode`),
+      mtime: f.mtime === undefined || f.mtime === null ? Date.now() : parseMtimeValue(f.mtime, `files[${i}].mtime`),
     };
   });
   if (blocks > UPLOAD_MAX_BLOCKS) throw bad(`at most ${UPLOAD_MAX_BLOCKS} blocks per upload`);
-  return { overwrite: body.overwrite === true, files: outFiles, dirs: dirs.map((d: any) => apiPath(normalizeVolPath(d))) };
+  const outDirs = dirs.map((d: any, i: number) => {
+    if (typeof d !== 'string') throw bad(`dirs[${i}] must be a string`);
+    const p = normalizeVolPath(d);
+    assertNotLostFound(p);
+    return apiPath(p);
+  });
+  return { overwrite: boolField(body.overwrite, 'overwrite'), files: outFiles, dirs: outDirs };
 }
 
 /** Other gateway hosts a plan may try when the volume's gateway is at its upload limit. */
@@ -301,6 +324,6 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
 export async function refForRead(vol: VolumeRecord, at: string | undefined): Promise<CommitRecord> {
   const { resolveRef } = await import('./service');
   const c = await resolveRef(vol, at);
-  if (!c) throw new VolConflict(404, 'not_found', `commit ${at ?? 'head'} not found`);
+  if (!c) throw new VolConflict(404, 'commit_not_found', `volume ${vol.name} has no commit or tag ${JSON.stringify(at ?? 'head')}`, { ref: at ?? 'head' });
   return c;
 }

@@ -348,18 +348,6 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
   }
 }
 
-export async function renameVolume(vol: VolumeRecord, name: string): Promise<VolumeRecord> {
-  if (vol.temporary) throw new VolConflict(400, 'bad_request', 'a temporary volume cannot be renamed');
-  if (!validVolumeName(name)) throw new VolConflict(400, 'bad_request', 'invalid volume name');
-  try {
-    const [row] = await db.update(volumes).set({ name, updatedAt: new Date() }).where(eq(volumes.id, vol.id)).returning();
-    return row;
-  } catch (e) {
-    if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
-    throw e;
-  }
-}
-
 /** Soft delete. Refused while any mount pins the volume; blocks are reclaimed by the sweep after 48 h. */
 export async function deleteVolume(vol: VolumeRecord): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
   return db.transaction(async (tx: Tx) => {
