@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -206,6 +207,17 @@ func volBootResult(op string, result any, stateUpdate map[string]any) any {
 		log.Printf("[host-agent] %s: guest caps after %s: %v", id, op, err)
 		return result
 	}
+	// A guest restored from memory (a resume, or a create from a captured
+	// template) runs whatever agent it had. Bring it onto the host's agent now,
+	// so what the CP records for it is what a mount here would find, and a
+	// stale negative never refuses a mount this host would have upgraded for.
+	if platformAgentEnabled() && !slices.Contains(caps, vold.GuestCap) {
+		uctx, ucancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if _, upgraded, uerr := ensureGuestAgentAfterBoot(uctx, id); uerr == nil {
+			caps = upgraded
+		}
+		ucancel()
+	}
 	return volWithCaps(result, caps)
 }
 
@@ -266,7 +278,7 @@ func volAfterBoot(ctx context.Context, sandboxID string) *volBootRefused {
 	if len(disks) == 0 {
 		return nil
 	}
-	supported, caps, cerr := volGuestSupport(ctx, sandboxID)
+	supported, caps, cerr := volEnsureGuestSupport(ctx, sandboxID, false)
 	steps.mark("caps")
 	var refused *volBootRefused
 	if cerr == nil && !supported {
@@ -519,7 +531,11 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	rollback := func() {
 		_, _ = c.Close(context.Background(), p.Mount.MountID, p.Mount.Generation, true, false)
 	}
-	ok, caps, cerr := volGuestSupport(ctx, p.SandboxID)
+	ok, caps, cerr := volEnsureGuestSupport(ctx, p.SandboxID, true)
+	if errors.Is(cerr, errGuestBusy) {
+		rollback()
+		return nil, cerr
+	}
 	if cerr == nil && !ok {
 		rollback()
 		ue := volUnsupportedErr()

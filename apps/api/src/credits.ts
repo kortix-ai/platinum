@@ -330,15 +330,26 @@ export async function useCredits(args: {
 
 // Recent ledger rows for an org (newest first). Surfaces type/reason/external_ref
 // so a customer can tell a usage debit from a refund clawback.
-export async function getLedger(orgId: string, limit = 50): Promise<any[]> {
-  const lim = Math.min(Math.max(1, limit), 500);
+// `offset` and `types` page and filter the dashboard's activity list. `types`
+// must already be validated by the caller; an empty list means all.
+export async function getLedger(
+  orgId: string,
+  limit = 50,
+  opts: { offset?: number; types?: readonly LedgerType[] } = {},
+): Promise<any[]> {
+  const lim = Math.min(Math.max(1, limit), 501);
+  const off = Math.max(0, Math.trunc(opts.offset ?? 0));
+  const types = opts.types ?? [];
+  const typeFilter = types.length
+    ? sql`AND type IN (${sql.join(types.map((t) => sql`${t}`), sql`, `)})`
+    : sql``;
   const rows = await db.execute(sql`
     SELECT id, amount_micros, balance_after_micros, type, description, reason,
            external_ref, created_at
       FROM credit_ledger
-     WHERE org_id = ${orgId}
-     ORDER BY created_at DESC
-     LIMIT ${lim}
+     WHERE org_id = ${orgId} ${typeFilter}
+     ORDER BY created_at DESC, id DESC
+     LIMIT ${lim} OFFSET ${off}
   `) as any[];
   return rows.map((r) => ({
     id: r.id,

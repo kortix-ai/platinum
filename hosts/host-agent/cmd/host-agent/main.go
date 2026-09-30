@@ -1053,6 +1053,14 @@ func main() {
 	// 1.57. Deletes reaped jaildirs off the heartbeat goroutine (see jail_trash.go).
 	// vms-trash is the queue; the loop's boot kick clears what a crash left behind.
 	go func() { defer guard("jailTrash"); jailTrashLoop(ctx) }()
+	// Built whether or not PT_PLATFORM_AGENT is on: a VM booted with it on
+	// another host restores here with the path in its saved config.
+	go func() {
+		defer guard("platformInitramfs")
+		if _, err := ensurePlatformInitramfs(); err != nil {
+			log.Printf("[host-agent] platform boot: initramfs: %v", err)
+		}
+	}()
 	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
 	// vmEntry we recovered above is leftover from prior runs and would slowly
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
@@ -5268,6 +5276,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		"--api-socket", apiSock,
 		"--kernel", kernelPath,
 	}
+	// PT_PLATFORM_AGENT: boot through the host's agent, not the template's
+	// (platform_boot.go).
+	args = append(args, platformBootArgs()...)
 	// Disks: CH takes ONE --disk flag with multiple space-separated specs.
 	// CH maps them to vda, vdb, vdc, ... in order.
 	//
@@ -6497,6 +6508,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// entitled to hold a credential for, and the "not in the map" path is
 	// exactly the one a stopped-then-deleted box takes.
 	zeroizeSandbox(sandboxID, "vm teardown")
+	forgetPlatformAgentState(sandboxID)
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	delete(vms, sandboxID)
