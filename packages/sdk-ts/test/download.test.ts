@@ -3,6 +3,9 @@
 // short file as the whole one.
 import { expect, test } from 'bun:test';
 import { Platinum, PlatinumConnectionError } from '../src/index.js';
+import { readResume } from '../src/download.js';
+
+readResume.backoffMs = 1;
 
 const VOL = { id: 'vol_01J0000000000000000000000A', name: 'data', temporary: false, head_commit_id: 'vc_1' };
 const FILE = Uint8Array.from({ length: 300_000 }, (_, i) => (i * 31) & 0xff);
