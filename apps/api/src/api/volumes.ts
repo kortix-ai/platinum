@@ -601,8 +601,18 @@ export const sandboxVolumesRoute = new Hono<Env>()
     }
     // Not attached to a running guest: its final commit already ran (parked)
     // or there is nothing to flush (pending, failed, lost). End the row.
+    // Every write below is guarded by the state read above: a start, stop or
+    // pull that moved the mount in between (a boot re-pointing it to pending,
+    // a stop parking it) must not be overwritten by a decision made on the
+    // state before it.
+    const changed = () => new VolConflict(409, 'mount_state_changed', 'the mount changed state while the detach was deciding; retry', { retryable: true });
     if (sbx.state !== 'running' || !sbx.hostId || !attached) {
-      await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() }).where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt)));
+      const ended = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
+      if (!ended.length) {
+        const [now] = await db.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
+        if (now && !now.ended) throw changed();
+      }
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
@@ -611,7 +621,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const id = await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
-      await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
+      const moved = await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() })
+        .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
+      if (!moved.length) throw changed(); // rolls the command back too
       return { cmdId: id, since: new Date(now) };
     });
     wakeHost(sbx.hostId);
