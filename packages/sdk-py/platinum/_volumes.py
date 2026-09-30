@@ -517,7 +517,12 @@ class Volume(_VolumeBase):
         return self
 
     def __exit__(self, *a: object) -> None:
-        self.close()
+        # Out of scope nothing can close it again: stop beating even when the
+        # close is refused (a mounted volume stays alive through its mount).
+        try:
+            self.close()
+        finally:
+            self._stop_heartbeat()
 
 
 class _VolumeUpload(VolumeUploader):
@@ -927,7 +932,11 @@ class AsyncVolume(_VolumeBase):
         return self
 
     async def __aexit__(self, *a: object) -> None:
-        await self.aclose()
+        # See Volume.__exit__.
+        try:
+            await self.aclose()
+        finally:
+            self._stop_heartbeat()
 
 
 class _AsyncVolumeUpload(VolumeUploader):
@@ -1122,7 +1131,7 @@ class _AsyncTempVolume:
 
     async def __aexit__(self, *a: object) -> None:
         if self._vol is not None:
-            await self._vol.aclose()
+            await self._vol.__aexit__(*a)
 
 
 class _AsyncVolumes:

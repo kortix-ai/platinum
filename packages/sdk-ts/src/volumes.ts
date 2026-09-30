@@ -789,7 +789,13 @@ export class Volume {
     this.stopHeartbeat();
   }
 
-  async [asyncDispose](): Promise<void> { await this.close(); }
+  /** Leaving an `await using` scope: close, and stop the heartbeat even when
+   *  the close is refused. Nothing can close this handle again, and a running
+   *  heartbeat would keep the volume for the life of the process; a mounted
+   *  one stays alive through its mount until it is detached. */
+  async [asyncDispose](): Promise<void> {
+    try { await this.close(); } finally { this.stopHeartbeat(); }
+  }
 }
 
 // ───────────────────────── pt.volumes ─────────────────────────

@@ -155,3 +155,18 @@ test('closing a mounted temporary volume is refused and keeps it heartbeating', 
   expect((vol as any)._heartbeat).toBeUndefined();
   expect(calls.filter((c) => c.startsWith('DELETE')).length).toBe(2);
 });
+
+test('leaving an `await using` scope stops the heartbeat even when the close is refused', async () => {
+  const fetch = (async (url: any, init?: any) => {
+    const p = new URL(String(url)).pathname;
+    if (init?.method === 'POST' && p === '/v1/volumes') return json(201, { ...VOL, temporary: true });
+    if (init?.method === 'DELETE') return json(409, { code: 'volume_busy', error: 'mounted', mounts: [] });
+    return json(200, {});
+  }) as typeof globalThis.fetch;
+  const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch });
+  const vol = await pt.volumes.temp();
+  // The handle is out of scope: nobody can close it again, so a heartbeat
+  // left running would keep the volume for the life of the process.
+  await expect((vol as any)[(Symbol as any).asyncDispose ?? Symbol.for('Symbol.asyncDispose')]()).rejects.toBeInstanceOf(VolumeBusyError);
+  expect((vol as any)._heartbeat).toBeUndefined();
+});
