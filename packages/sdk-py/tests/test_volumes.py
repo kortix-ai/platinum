@@ -10,7 +10,7 @@ import pytest
 
 from platinum import (
     AsyncPlatinum, Sandbox, CommitFailedError, ConflictError, Platinum, VolumeBusyError,
-    VolumeExistsError, QuotaExceededError,
+    VolumeExistsError, QuotaExceededError, VolumeNotFoundError, ValidationError,
 )
 
 MIB = 1_048_576
@@ -137,3 +137,59 @@ def test_commit_failed_is_retried_then_raised(monkeypatch):
         Sandbox(dn, "sbx_1").volumes.get("/data").commit()
     assert len(calls) == 4
     assert calls[0].url.raw_path == b"/v1/sandboxes/sbx_1/volumes/%2Fdata/commit"
+
+
+class FakeFiles:
+    """Answers files calls with a new head each time and pages listings."""
+
+    def __init__(self):
+        self.head = 1
+        self.calls = []
+
+    def __call__(self, r: httpx.Request) -> httpx.Response:
+        self.calls.append(r)
+        p = r.url.path
+        if p.endswith("/files") and r.method == "GET":
+            first = "cursor" not in r.url.params
+            e = [{"path": "/a" if first else "/b", "type": "file", "size": 1, "mtime": 0}]
+            return httpx.Response(200, json={"entries": e, "next_cursor": "c1" if first else None,
+                                             "commit_id": f"vc_{self.head}"})
+        if "/files" in p:
+            self.head += 1
+            h = f"vc_{self.head}"
+            return httpx.Response(200, json={"commit_id": h, "outcome": "fast", "head_commit_id": h,
+                                             "overwritten": [], "skipped": [], "overwritten_count": 0})
+        if p.endswith("X"):
+            return httpx.Response(404, json={"code": "volume_not_found", "error": "volume not found"})
+        if r.method == "POST" and p == "/v1/volumes":
+            return httpx.Response(400, json={"code": "bad_request", "error": 'sync_mode must be "drive" or "git"'})
+        return httpx.Response(200, json=VOL)
+
+
+def test_volume_handle_semantics():
+    fk = FakeFiles()
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(fk))
+    vol = dn.volumes.get("data")
+    # write takes text or bytes only
+    for bad in (5, {}, None, [1]):
+        with pytest.raises(TypeError):
+            vol.files.write("/x", bad)
+    assert not [c for c in fk.calls if c.method == "PUT"]
+    # head follows write, copy, move, remove
+    vol.files.write("/a", "x")
+    assert vol.head_commit_id == "vc_2"
+    vol.files.copy("/a", "/b")
+    vol.files.move("/b", "/c")
+    vol.files.remove("/c")
+    assert vol.head_commit_id == "vc_5"
+    # later list pages read the first page's commit
+    fk.head = 9
+    assert [e["path"] for e in vol.files.list("/")] == ["/a", "/b"]
+    pages = [c for c in fk.calls if c.url.path.endswith("/files") and c.method == "GET"]
+    assert "at" not in pages[0].url.params and pages[1].url.params["at"] == "vc_9"
+    # open by id never creates; a bad sync_mode is the server's ValidationError
+    with pytest.raises(VolumeNotFoundError):
+        dn.volumes.open("vol_" + "0" * 25 + "X")
+    assert fk.calls[-1].method == "GET"
+    with pytest.raises(ValidationError):
+        dn.volumes.create("v", sync_mode="bogus")

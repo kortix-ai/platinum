@@ -51,7 +51,8 @@ _LONG_CALL_S = 180.0
 
 _VOLUME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _VOLUME_ID = re.compile(r"^vol_[0-9A-HJKMNP-TV-Z]{26}$")
-_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Commit ids, tags and ``head``. Tags are at most 63 characters on the server.
+_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 
 _Data = Union[bytes, bytearray, memoryview, str]
 
@@ -118,6 +119,29 @@ def _range_header(offset: Optional[int], length: Optional[int]) -> Optional[Dict
 
 def _join(d: str, name: str) -> str:
     return f"/{name}" if d == "/" else f"{d.rstrip('/')}/{name}"
+
+
+def _write_body(data: Any) -> bytes:
+    """What ``files.write`` accepts: ``str`` (sent as UTF-8) or bytes-like.
+    Anything else is a TypeError, so ``write(p, 5)`` never lands five NUL bytes."""
+    if isinstance(data, str):
+        return data.encode()
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    raise TypeError(f"files.write: data must be str, bytes, bytearray or memoryview, got {type(data).__name__}")
+
+
+def _saw_head(vol: "_VolumeBase", r: Any) -> Dict[str, Any]:
+    """Keep ``head_commit_id`` current after a call that moved the head."""
+    out = dict(r)
+    if out.get("head_commit_id"):
+        vol._data["head_commit_id"] = out["head_commit_id"]
+    return out
+
+
+def _file_page(r: Any) -> Dict[str, Any]:
+    return {"entries": list(r.get("entries") or []), "next_cursor": r.get("next_cursor"),
+            "commit_id": r.get("commit_id")}
 
 
 def _files_query(path: str, recursive: bool, at: Optional[str], limit: Optional[int],
@@ -543,17 +567,27 @@ class _VolumeFiles:
 
     def list(self, path: str = "/", *, recursive: bool = False, at: Optional[str] = None,
              limit: Optional[int] = None) -> List[Dict[str, Any]]:
-        """Entries under ``path`` (all pages): ``[{path, type, size, mtime}]``."""
+        """Entries under ``path`` (all pages): ``[{path, type, size, mtime}]``.
+        Every page reads the commit the first page saw, so a write landing
+        mid-listing never shows a file twice or drops one."""
         out: List[Dict[str, Any]] = []
         cursor: Optional[str] = None
         while True:
-            r = self._c.request("GET", f"{self._v._base}/files", query=_files_query(path, recursive, at, limit, cursor))
-            out.extend(r.get("entries") or [])
-            cursor = r.get("next_cursor")
+            r = self.list_page(path, recursive=recursive, at=at, limit=limit, cursor=cursor)
+            out.extend(r["entries"])
+            cursor = r["next_cursor"]
             if limit is not None and len(out) >= limit:
                 return out[:limit]
             if not cursor:
                 return out
+            at = at or r["commit_id"]
+
+    def list_page(self, path: str = "/", *, recursive: bool = False, at: Optional[str] = None,
+                  limit: Optional[int] = None, cursor: Optional[str] = None) -> Dict[str, Any]:
+        """One page: ``{"entries", "next_cursor", "commit_id"}``. Pass
+        ``at=commit_id`` with the cursor to keep reading the same version."""
+        return _file_page(self._c.request("GET", f"{self._v._base}/files",
+                                          query=_files_query(path, recursive, at, limit, cursor)))
 
     def stat(self, path: str, *, at: Optional[str] = None) -> Dict[str, Any]:
         return dict(self._c.request("GET", f"{self._v._base}/files/stat", query={"path": _abs_path(path), "at": at}))
@@ -574,13 +608,13 @@ class _VolumeFiles:
         """Write one file as one commit. Bodies over 64 MiB switch to the upload
         protocol on their own, which also skips blocks the volume already has."""
         _abs_path(path)
-        body = data.encode() if isinstance(data, str) else bytes(data)
+        body = _write_body(data)
         if len(body) > VOLUME_MAX_PUT_BYTES:
             up = VolumeUploader().file(body, path, mode=mode)
             r = self._run_upload(up, overwrite, _BLOCK_PUT_CONCURRENCY)
             r.update({"path": path, "size": len(body)})
             return r
-        return dict(self._c.request(
+        return _saw_head(self._v, self._c.request(
             "PUT", f"{self._v._base}/files/content",
             query={"path": path, "overwrite": "true" if overwrite else "false", "mode": _octal(mode)},
             content=body, headers={"content-type": "application/octet-stream"},
@@ -649,15 +683,15 @@ class _VolumeFiles:
 
     def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
         """Copy within this volume. Whole 1 MiB blocks are shared, not copied."""
-        return dict(self._c.request("POST", f"{self._v._base}/files/copy", json={
+        return _saw_head(self._v, self._c.request("POST", f"{self._v._base}/files/copy", json={
             "src": _abs_path(src, "src"), "dst": _abs_path(dst, "dst"), "recursive": recursive, "overwrite": overwrite}))
 
     def move(self, src: str, dst: str, *, overwrite: bool = False) -> Dict[str, Any]:
-        return dict(self._c.request("POST", f"{self._v._base}/files/move", json={
+        return _saw_head(self._v, self._c.request("POST", f"{self._v._base}/files/move", json={
             "src": _abs_path(src, "src"), "dst": _abs_path(dst, "dst"), "overwrite": overwrite}))
 
     def remove(self, path: str, *, recursive: bool = False) -> Dict[str, Any]:
-        return dict(self._c.request("DELETE", f"{self._v._base}/files",
+        return _saw_head(self._v, self._c.request("DELETE", f"{self._v._base}/files",
                                     query={"path": _abs_path(path), "recursive": _flag(recursive)}))
 
 
@@ -695,11 +729,8 @@ class VolumeListing:
 
 
 def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
-    if sync_mode is None:
-        return {}
-    if sync_mode not in ("drive", "git"):
-        raise ValueError('sync_mode must be "drive" or "git"')
-    return {"sync_mode": sync_mode}
+    # The server validates the value (a bad one is a ValidationError, as in TS).
+    return {} if sync_mode is None else {"sync_mode": sync_mode}
 
 class _Volumes:
     def __init__(self, client: Any):
@@ -707,6 +738,8 @@ class _Volumes:
 
     def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
         """The volume called ``name``, created if it does not exist. ``sync_mode`` applies only when it is created (default ``"drive"``)."""
+        if _VOLUME_ID.match(str(name or "")):
+            return self.get(name)  # an id names an existing volume: missing is a 404, not a create
         return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
 
     def create(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
@@ -964,14 +997,19 @@ class _AsyncVolumeFiles:
         out: List[Dict[str, Any]] = []
         cursor: Optional[str] = None
         while True:
-            r = await self._c.request("GET", f"{self._v._base}/files",
-                                      query=_files_query(path, recursive, at, limit, cursor))
-            out.extend(r.get("entries") or [])
-            cursor = r.get("next_cursor")
+            r = await self.list_page(path, recursive=recursive, at=at, limit=limit, cursor=cursor)
+            out.extend(r["entries"])
+            cursor = r["next_cursor"]
             if limit is not None and len(out) >= limit:
                 return out[:limit]
             if not cursor:
                 return out
+            at = at or r["commit_id"]
+
+    async def list_page(self, path: str = "/", *, recursive: bool = False, at: Optional[str] = None,
+                        limit: Optional[int] = None, cursor: Optional[str] = None) -> Dict[str, Any]:
+        return _file_page(await self._c.request("GET", f"{self._v._base}/files",
+                                                query=_files_query(path, recursive, at, limit, cursor)))
 
     async def stat(self, path: str, *, at: Optional[str] = None) -> Dict[str, Any]:
         return dict(await self._c.request("GET", f"{self._v._base}/files/stat",
@@ -989,13 +1027,13 @@ class _AsyncVolumeFiles:
     async def write(self, path: str, data: _Data, *, overwrite: bool = True, mode: Optional[int] = None,
                     timeout: Optional[float] = None) -> Dict[str, Any]:
         _abs_path(path)
-        body = data.encode() if isinstance(data, str) else bytes(data)
+        body = _write_body(data)
         if len(body) > VOLUME_MAX_PUT_BYTES:
             up = VolumeUploader().file(body, path, mode=mode)
             r = await self._run_upload(up, overwrite, _BLOCK_PUT_CONCURRENCY)
             r.update({"path": path, "size": len(body)})
             return r
-        return dict(await self._c.request(
+        return _saw_head(self._v, await self._c.request(
             "PUT", f"{self._v._base}/files/content",
             query={"path": path, "overwrite": "true" if overwrite else "false", "mode": _octal(mode)},
             content=body, headers={"content-type": "application/octet-stream"},
@@ -1053,15 +1091,15 @@ class _AsyncVolumeFiles:
         return _upload_result(commits, len(up._files), counts[0], counts[1])
 
     async def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
-        return dict(await self._c.request("POST", f"{self._v._base}/files/copy", json={
+        return _saw_head(self._v, await self._c.request("POST", f"{self._v._base}/files/copy", json={
             "src": _abs_path(src, "src"), "dst": _abs_path(dst, "dst"), "recursive": recursive, "overwrite": overwrite}))
 
     async def move(self, src: str, dst: str, *, overwrite: bool = False) -> Dict[str, Any]:
-        return dict(await self._c.request("POST", f"{self._v._base}/files/move", json={
+        return _saw_head(self._v, await self._c.request("POST", f"{self._v._base}/files/move", json={
             "src": _abs_path(src, "src"), "dst": _abs_path(dst, "dst"), "overwrite": overwrite}))
 
     async def remove(self, path: str, *, recursive: bool = False) -> Dict[str, Any]:
-        return dict(await self._c.request("DELETE", f"{self._v._base}/files",
+        return _saw_head(self._v, await self._c.request("DELETE", f"{self._v._base}/files",
                                           query={"path": _abs_path(path), "recursive": _flag(recursive)}))
 
 
@@ -1121,6 +1159,8 @@ class _AsyncVolumes:
         self._c = client
 
     async def open(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+        if _VOLUME_ID.match(str(name or "")):
+            return await self.get(name)
         return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
 
     async def create(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:

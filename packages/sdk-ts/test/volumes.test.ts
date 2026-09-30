@@ -134,3 +134,70 @@ describe('volume errors are typed', () => {
     expect(urls[0]).toBe('http://t/v1/sandboxes/sbx_1/volumes/%2Fdata/commit');
   }, 20_000);
 });
+
+describe('volume handle', () => {
+  /** A fake that answers files calls with a new head each time and pages listings. */
+  function fake() {
+    const calls: Array<{ method: string; path: string; query: URLSearchParams; body?: unknown }> = [];
+    let head = 1;
+    const fetch = (async (url: any, init?: any) => {
+      const u = new URL(String(url));
+      calls.push({ method: init?.method ?? 'GET', path: u.pathname, query: u.searchParams, body: init?.body });
+      if (u.pathname.endsWith('/files') && (init?.method ?? 'GET') === 'GET') {
+        const cursor = u.searchParams.get('cursor');
+        return json(200, cursor
+          ? { entries: [{ path: '/b', type: 'file', size: 1, mtime: 0 }], next_cursor: null, commit_id: `vc_${head}` }
+          : { entries: [{ path: '/a', type: 'file', size: 1, mtime: 0 }], next_cursor: 'c1', commit_id: `vc_${head}` });
+      }
+      if (u.pathname.includes('/files')) {
+        head++;
+        return json(200, { commit_id: `vc_${head}`, outcome: 'fast', head_commit_id: `vc_${head}`, overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 1 });
+      }
+      if (u.pathname.startsWith('/v1/volumes/vol_') && u.pathname.endsWith('X')) return json(404, { code: 'volume_not_found', error: 'volume not found' });
+      return json(200, VOL);
+    }) as typeof fetch;
+    return { dn: new Platinum({ token: 't', apiUrl: 'http://t', fetch }), calls, bump: () => head++ };
+  }
+
+  test('write accepts text and bytes only', async () => {
+    const { dn, calls } = fake();
+    const vol = await dn.volumes.get('data');
+    for (const bad of [5, {}, null, [1, 2]]) {
+      await expect(vol.files.write('/x', bad as any)).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
+    await vol.files.write('/s', new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('hi')); c.close(); } }));
+    expect(new TextDecoder().decode(calls.at(-1)!.body as Uint8Array)).toBe('hi');
+  });
+
+  test('headCommitId follows write, copy, move and remove', async () => {
+    const { dn } = fake();
+    const vol = await dn.volumes.get('data');
+    await vol.files.write('/a', 'x');
+    expect(vol.headCommitId).toBe('vc_2');
+    await vol.files.copy('/a', '/b');
+    await vol.files.move('/b', '/c');
+    await vol.files.remove('/c');
+    expect(vol.headCommitId).toBe('vc_5');
+  });
+
+  test('later list pages read the commit the first page saw', async () => {
+    const { dn, calls, bump } = fake();
+    const vol = await dn.volumes.get('data');
+    bump();
+    const got = await vol.files.list('/');
+    expect(got.map((e) => e.path)).toEqual(['/a', '/b']);
+    const pages = calls.filter((c) => c.path.endsWith('/files'));
+    expect(pages[0].query.get('at')).toBeNull();
+    expect(pages[1].query.get('at')).toBe('vc_2');
+  });
+
+  test('open by id never creates, and a handle serializes', async () => {
+    const { dn, calls } = fake();
+    const e = await dn.volumes.open(`vol_${'0'.repeat(25)}X`).catch((x) => x);
+    expect(e.code).toBe('volume_not_found');
+    expect(calls.at(-1)!.method).toBe('GET');
+    const vol = await dn.volumes.get('data');
+    expect(JSON.parse(JSON.stringify(vol))).toEqual(VOL);
+  });
+});

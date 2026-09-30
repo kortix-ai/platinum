@@ -83,7 +83,10 @@ export interface VolumeCommit {
   volume_id: string;
   seq: number | null;
   on_head: boolean;
-  kind: 'fast' | 'merged' | 'init' | 'fork' | 'restore' | string;
+  /** How the commit landed: `init` (a new volume), `fast`/`api`/`import` on head,
+   *  `side` (a mount's commit that raced another writer; see `merge`), `merge`,
+   *  `orphan` (a deleted sandbox's final commit), `fork` or `restore`. */
+  kind: 'init' | 'fast' | 'api' | 'import' | 'merge' | 'side' | 'orphan' | 'fork' | 'restore' | (string & {});
   parent_id: string | null;
   base_id: string | null;
   merged_from: string[];
@@ -130,6 +133,9 @@ export interface VolumeLimits {
 }
 
 export interface VolumePage { volumes: Volume[]; nextCursor: string | null; }
+/** One page of `files.listPage()`. Pass `at: commitId` with `cursor` to keep
+ *  reading the same version while others write. */
+export interface VolumeFilePage { entries: VolumeFileEntry[]; nextCursor: string | null; commitId: string; }
 export interface VolumeHistoryPage { commits: VolumeCommit[]; nextCursor: string | null; }
 
 /** `files.write` answer: the commit plus what landed. `version` is absent when
@@ -168,7 +174,8 @@ const LONG_CALL_MS = 180_000;
 
 const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const VOLUME_ID = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
-const REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+// Commit ids, tags and `head`. Tags are at most 63 characters on the server.
+const REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 // `await using` needs the well-known symbol; older runtimes get the registered one.
 const asyncDispose: typeof Symbol.asyncDispose =
@@ -217,6 +224,24 @@ function octal(mode: number | string | undefined): string | undefined {
   if (mode === undefined) return undefined;
   if (typeof mode === 'string') return mode;
   return '0' + (mode & 0o7777).toString(8);
+}
+
+/** What `files.write` accepts: text (sent as UTF-8), bytes, a Blob, or a
+ *  stream (read to the end first). Anything else is a TypeError rather than
+ *  its `String()` form, so `write(p, 5)` or `write(p, {})` never lands "5" or
+ *  "[object Object]" on the volume. */
+export type VolumeWriteData = string | Uint8Array | ArrayBuffer | ArrayBufferView | Blob | ReadableStream<Uint8Array>;
+
+async function writeBody(data: unknown): Promise<Uint8Array | ArrayBuffer | Blob> {
+  if (typeof data === 'string') return new TextEncoder().encode(data);
+  if (data instanceof Uint8Array || data instanceof ArrayBuffer) return data;
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (typeof Blob !== 'undefined' && data instanceof Blob) return data;
+  if (typeof ReadableStream !== 'undefined' && data instanceof ReadableStream) {
+    return new Uint8Array(await new Response(data as ReadableStream<Uint8Array>).arrayBuffer());
+  }
+  const got = data === null ? 'null' : Array.isArray(data) ? 'an array' : typeof data;
+  throw new TypeError(`files.write: data must be a string, Uint8Array, ArrayBuffer, Blob or ReadableStream, got ${got}`);
 }
 
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
@@ -500,6 +525,15 @@ export class Volume {
   /** The last wire object this handle saw. */
   get data(): Readonly<VolumeData> { return this._data; }
 
+  /** `JSON.stringify(volume)` gives the wire object (the handle's client is left out). */
+  toJSON(): VolumeData { return { ...this._data }; }
+
+  /** Keep `headCommitId` current after a call that moved the head. */
+  private sawHead<T extends { head_commit_id?: string | null }>(r: T): T {
+    if (r && typeof r.head_commit_id === 'string' && r.head_commit_id) this._data = { ...this._data, head_commit_id: r.head_commit_id };
+    return r;
+  }
+
   private get base(): string { return `/v1/volumes/${volumeSegment(this._data.id)}`; }
 
   /** Re-read the volume (head, sizes, live mounts). */
@@ -575,19 +609,30 @@ export class Volume {
 
   // ── files (no sandbox needed) ──
   readonly files = {
-    /** Entries under `path` (all pages). */
+    /** Entries under `path` (all pages). Every page reads the commit the
+     *  first page saw, so a write landing mid-listing never shows a file
+     *  twice or drops one. */
     list: async (path = '/', opts?: { recursive?: boolean; at?: string; limit?: number }): Promise<VolumeFileEntry[]> => {
       const out: VolumeFileEntry[] = [];
       let cursor: string | undefined;
+      let at = opts?.at;
       for (;;) {
-        const r = await this.client.request<{ entries: VolumeFileEntry[]; next_cursor: string | null }>('GET', `${this.base}/files`, undefined, {
-          query: { path: absPath(path), recursive: opts?.recursive ? 'true' : undefined, at: opts?.at, limit: opts?.limit, cursor },
-        });
-        out.push(...(r.entries ?? []));
+        const r = await this.files.listPage(path, { recursive: opts?.recursive, at, limit: opts?.limit, cursor });
+        out.push(...r.entries);
         if (opts?.limit !== undefined && out.length >= opts.limit) return out.slice(0, opts.limit);
-        if (!r.next_cursor) return out;
-        cursor = r.next_cursor;
+        if (!r.nextCursor) return out;
+        cursor = r.nextCursor;
+        at ??= r.commitId || undefined;
       }
+    },
+
+    /** One page of entries under `path`, with the cursor for the next and the
+     *  commit it was read at. */
+    listPage: async (path = '/', opts?: { recursive?: boolean; at?: string; limit?: number; cursor?: string }): Promise<VolumeFilePage> => {
+      const r = await this.client.request<{ entries: VolumeFileEntry[]; next_cursor: string | null; commit_id?: string }>('GET', `${this.base}/files`, undefined, {
+        query: { path: absPath(path), recursive: opts?.recursive ? 'true' : undefined, at: opts?.at, limit: opts?.limit, cursor: opts?.cursor },
+      });
+      return { entries: r.entries ?? [], nextCursor: r.next_cursor ?? null, commitId: r.commit_id ?? '' };
     },
 
     stat: async (path: string, opts?: { at?: string }): Promise<VolumeStat> =>
@@ -610,20 +655,20 @@ export class Volume {
      * Write one file as one commit. Bodies over 64 MiB switch to the upload
      * protocol on their own, which also skips blocks the volume already has.
      */
-    write: async (path: string, data: Uint8Array | string | ArrayBuffer | Blob, opts?: VolumeWriteOptions): Promise<VolumeWriteResult> => {
+    write: async (path: string, data: VolumeWriteData, opts?: VolumeWriteOptions): Promise<VolumeWriteResult> => {
       absPath(path);
-      const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+      const bytes = await writeBody(data);
       const size = bytes instanceof Uint8Array ? bytes.byteLength : bytes instanceof ArrayBuffer ? bytes.byteLength : (bytes as Blob).size;
       if (size > VOLUME_MAX_PUT_BYTES) {
         const r = await this.files.upload((up) => { up.file(bytes as Uint8Array | ArrayBuffer | Blob, path, { mode: opts?.mode }); },
           { overwrite: opts?.overwrite ?? true });
         return { ...r, path, size };
       }
-      return this.client.request('PUT', `${this.base}/files/content`, undefined, {
+      return this.sawHead(await this.client.request<VolumeWriteResult>('PUT', `${this.base}/files/content`, undefined, {
         query: { path, overwrite: opts?.overwrite === false ? 'false' : 'true', mode: octal(opts?.mode) },
         rawBody: bytes, headers: { 'content-type': 'application/octet-stream' },
         timeoutMs: opts?.timeoutMs ?? Math.max(this.client.timeoutMs, LONG_CALL_MS), signal: opts?.signal,
-      });
+      }));
     },
 
     /**
@@ -642,19 +687,19 @@ export class Volume {
 
     /** Copy within this volume. Whole 1 MiB blocks are shared, not copied. */
     copy: async (src: string, dst: string, opts?: { recursive?: boolean; overwrite?: boolean }): Promise<CommitResult> =>
-      this.client.request('POST', `${this.base}/files/copy`, {
+      this.sawHead(await this.client.request<CommitResult>('POST', `${this.base}/files/copy`, {
         src: absPath(src, 'src'), dst: absPath(dst, 'dst'), recursive: !!opts?.recursive, overwrite: !!opts?.overwrite,
-      }),
+      })),
 
     move: async (src: string, dst: string, opts?: { overwrite?: boolean }): Promise<CommitResult> =>
-      this.client.request('POST', `${this.base}/files/move`, {
+      this.sawHead(await this.client.request<CommitResult>('POST', `${this.base}/files/move`, {
         src: absPath(src, 'src'), dst: absPath(dst, 'dst'), overwrite: !!opts?.overwrite,
-      }),
+      })),
 
     remove: async (path: string, opts?: { recursive?: boolean }): Promise<CommitResult> =>
-      this.client.request('DELETE', `${this.base}/files`, undefined, {
+      this.sawHead(await this.client.request<CommitResult>('DELETE', `${this.base}/files`, undefined, {
         query: { path: absPath(path), recursive: opts?.recursive ? 'true' : undefined },
-      }),
+      })),
   };
 
   private async rawRead(path: string, opts?: VolumeReadOptions): Promise<Response> {
@@ -821,6 +866,8 @@ export class Volumes {
 
   /** The volume called `name`, created if it does not exist. `syncMode` applies only when it is created (default `drive`). */
   async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
+    // An id can only name an existing volume: a missing one is a 404, not a create.
+    if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
     return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, opts?.syncMode ? { sync_mode: opts.syncMode } : {}));
   }
 
