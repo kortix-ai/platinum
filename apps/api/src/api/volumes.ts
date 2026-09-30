@@ -6,9 +6,9 @@
 // whole surface answers 404 as if it did not exist.
 
 import { Hono } from 'hono';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes, volumes, volumeMounts } from '../db/schema';
+import { sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { audit } from '../audit';
@@ -54,6 +54,8 @@ const MOUNT_WAIT_MS = 30_000;
 const RESPONSE_BUDGET_MS = 40_000;
 /** A detach answers 202 with its command id after this; its final commit keeps running on the host. */
 const DETACH_WAIT_MS = 25_000;
+/** Sandbox states whose mounts the host has already closed and parked (or never opened). */
+const SETTLED_STOPPED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
 const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId ? { kind: 'api_key', id: auth.apiKeyId } : { kind: 'user', id: auth.userId ?? null });
 
@@ -457,6 +459,20 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
   }
 }
 
+/**
+ * The commit this mount landed during a discarding detach, if any. A commit
+ * already running when the detach arrived finishes before the device closes;
+ * the answer names it rather than claim nothing was committed.
+ */
+async function commitLandedSince(m: { id: string; volumeId: string }, since: Date): Promise<CommitResultApi | null> {
+  const [row] = await db.select({ id: volumeCommits.id, onHead: volumeCommits.onHead }).from(volumeCommits)
+    .where(and(eq(volumeCommits.volumeId, m.volumeId), eq(volumeCommits.mountId, m.id), gte(volumeCommits.createdAt, since)))
+    .orderBy(desc(volumeCommits.createdAt)).limit(1);
+  if (!row) return null;
+  const [vol] = await db.select({ head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
+  return toCommitResult({ commit_id: row.id, outcome: row.onHead ? 'fast' : 'queued', head_commit_id: vol?.head ?? row.id });
+}
+
 /** HostCommitResult → CommitResult, waiting for the merge (until `deadline`) when the commit was queued. */
 async function hostCommitToApi(volumeId: string, r: any, deadline = Date.now() + 30_000): Promise<CommitResultApi | null> {
   if (!r || !r.commitId) return null;
@@ -562,19 +578,29 @@ export const sandboxVolumesRoute = new Hono<Env>()
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, status: 'error', metadata: { mount_id: m.id, unflushed: true } });
       throw new VolConflict(503, 'commit_failed', 'the mount has changes that are not yet committed; retry once they flush', { retryable: true });
     }
+    const attached = ['mounted', 'pulling', 'pending'].includes(m.state);
+    // A sandbox between states (stopping, starting, restoring) has a host
+    // command deciding this mount right now: a stop's final commit, a boot's
+    // device. Ended here, the row answered commit:null while the stop's
+    // final commit still landed, or left a booting guest a device nothing
+    // tracked. Once the sandbox settles the detach goes through.
+    if (attached && sbx.hostId && sbx.state !== 'running' && !SETTLED_STOPPED_STATES.has(sbx.state)) {
+      throw new VolConflict(409, 'sandbox_not_running', `the sandbox is ${sbx.state}; retry the detach once it is running or stopped`, { state: sbx.state, retryable: true });
+    }
     // Not attached to a running guest: its final commit already ran (parked)
     // or there is nothing to flush (pending, failed, lost). End the row.
-    if (sbx.state !== 'running' || !sbx.hostId || !['mounted', 'pulling', 'pending'].includes(m.state)) {
+    if (sbx.state !== 'running' || !sbx.hostId || !attached) {
       await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() }).where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt)));
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
-    const cmdId = await db.transaction(async (tx: any) => {
+    const { cmdId, since } = await db.transaction(async (tx: any) => {
+      const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
       const id = await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
       await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
-      return id;
+      return { cmdId: id, since: new Date(now) };
     });
     wakeHost(sbx.hostId);
     await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit } });
@@ -586,7 +612,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
       return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
     }
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
-    return c.json({ commit: await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit, deadline) });
+    const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit, deadline);
+    return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
   }))
 
   .post('/:id/volumes/:mount/commit', wrap(async (c) => {

@@ -592,16 +592,39 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, err
 	}
 	commit := !mi.ReadOnly && (p.Commit == nil || *p.Commit)
+	discard := p.Commit != nil && !*p.Commit
 	apiSock, err := volChAPISock(p.SandboxID)
 	running := err == nil && !mi.Closed
 	g := volGuest{}
+	// A discarding detach holds the mount's commits first. The guest unmount
+	// writes the page cache back, and that flush started a commit which then
+	// landed the very writes the caller asked to throw away. A commit already
+	// running when the hold lands still finishes; the close below waits for
+	// it, so it is on the volume before this command answers.
+	held := false
+	if discard && !mi.ReadOnly && !mi.Closed {
+		if err := c.Hold(ctx, p.MountID, mi.Generation, vold.MaxHold); err != nil {
+			log.Printf("[host-agent] %s: hold commits of %s for a discarding detach: %v", p.SandboxID, p.MountID, err)
+		} else {
+			held = true
+		}
+	}
+	release := func() {
+		if held {
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = c.Hold(rctx, p.MountID, mi.Generation, 0)
+			cancel()
+		}
+	}
 	// Unmount in the guest first: an open file refuses it before anything
 	// changed, and the final commit then captures a cleanly unmounted image.
 	if running {
 		if holders, err := g.Busy(ctx, p.SandboxID, mi.Device.Serial); err == nil && len(holders) > 0 {
+			release()
 			return nil, volBusy(holders)
 		}
 		if holders, err := g.Unmount(ctx, p.SandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+			release()
 			if len(holders) > 0 {
 				return nil, volBusy(holders)
 			}
@@ -634,7 +657,6 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 			log.Printf("[host-agent] %s: %v", p.SandboxID, err)
 		}
 	}
-	discard := p.Commit != nil && !*p.Commit
 	if _, err := c.Close(ctx, p.MountID, mi.Generation, discard, false); err != nil {
 		log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, err)
 	}
