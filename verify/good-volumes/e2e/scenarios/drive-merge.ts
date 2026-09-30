@@ -176,10 +176,15 @@ const rewriters: Scenario = {
   tags: ['multi-host', 'guest'], minHosts: 2,
   async run(ctx) {
     const v = await ctx.volume('st-merge', 'drive');
-    const ss = await Promise.all([0, 1, 0].map((host) => ctx.sandbox({ host, volumes: { [D]: { volume: v.name } } })));
-    const loop = (who: string) => `end=$(( $(date +%s) + 40 )); i=0; while [ $(date +%s) -lt $end ]; do i=$((i+1)); echo "${who}-$i" >> ${D}/events.log; echo "{\\"who\\":\\"${who}\\",\\"i\\":$i}" > ${D}/.state.tmp.${who} && mv ${D}/.state.tmp.${who} ${D}/state.json; sleep 0.2; done; echo done > /tmp/done`;
-    await Promise.all(ss.map((s, i) => ctx.api.startProcess(s.id, loop(`w${i}`))));
-    await ctx.until('the writers finish', async () => (await Promise.all(ss.map((s) => s.out('cat /tmp/done 2>/dev/null || true')))).every((x) => x === 'done'), 90_000, 2000);
+    // Three mounts: two in one sandbox (each its own drive mount) and one on the other host.
+    const [a, b] = await Promise.all([
+      ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name }, '/d2': { volume: v.name } } }),
+      ctx.sandbox({ host: 1, volumes: { [D]: { volume: v.name } } }),
+    ]);
+    const loop = (who: string, dir: string) => `end=$(( $(date +%s) + 40 )); i=0; while [ $(date +%s) -lt $end ]; do i=$((i+1)); echo "${who}-$i" >> ${dir}/events.log; echo "{\\"who\\":\\"${who}\\",\\"i\\":$i}" > ${dir}/.state.tmp.${who} && mv ${dir}/.state.tmp.${who} ${dir}/state.json; sleep 0.2; done; echo done > /tmp/done-${who}`;
+    const writers: Array<[Sandbox, string, string]> = [[a, 'w0', D], [a, 'w1', '/d2'], [b, 'w2', D]];
+    await Promise.all(writers.map(([s, who, dir]) => ctx.api.startProcess(s.id, loop(who, dir))));
+    await ctx.until('the writers finish', async () => (await Promise.all(writers.map(([s, who]) => s.out(`cat /tmp/done-${who} 2>/dev/null || true`)))).every((x) => x === 'done'), 90_000, 2000);
     await Bun.sleep(20_000);
     const names = (await ctx.api.lsAll(v.id, '/')).map((e) => e.path);
     const copiesOf = (stem: string) => names.filter((p) => p.startsWith(`/${stem} (conflict`));
