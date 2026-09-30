@@ -405,8 +405,13 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
+          // The device changed whatever else did, but only a pull still in
+          // charge ends as mounted: a detach that came in meanwhile (the host
+          // runs it next) keeps unmounting, or its refusal finds nothing to
+          // settle and a later stop ends the mount instead of parking it.
           await db.update(volumeMounts).set({
-            state: 'mounted', mountedCommitId: r.mountedCommitId ?? undefined,
+            state: sql`CASE WHEN ${volumeMounts.state} = 'unmounting' THEN 'unmounting' ELSE 'mounted' END`,
+            mountedCommitId: r.mountedCommitId ?? undefined,
             ...(r.generation ? { generation: Number(r.generation) } : {}),
             deviceId: r.deviceId ?? undefined, serial: r.serial ?? undefined,
             // What the device now serves: the head as of the request, or the

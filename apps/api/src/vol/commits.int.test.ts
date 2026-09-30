@@ -8,7 +8,7 @@
 // of the template's own bytes, with a negative that expires.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMergeJobId, newMountId, newVolumeId } from './paths';
 
 const pg = intPg();
@@ -236,4 +236,33 @@ dbTest('a deleted volume opens no upload intent', async () => {
   expect([r.status, (r.body as any).code]).toEqual([404, 'volume_not_found']);
   const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_commit_intents WHERE volume_id = ${v.id}`;
   expect(n).toBe(0);
+});
+
+dbTest('a pull that finishes inside a detach leaves the detach in charge, and a busy detach leaves a mount that parks at the next stop', async () => {
+  const { onVolCommandComplete } = await import('./hostApi');
+  const { reportMount } = await import('./mounts');
+  const v = await volume();
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId });
+  sandboxesMade.push(sbx);
+  const mount = newMountId();
+  // The pull route set pulling; the detach route then set unmounting and named its command.
+  const pull = await makeHostCommand(pg, { hostId, sandboxId: sbx }, { op: 'volume.pull', status: 'done' });
+  const detach = await makeHostCommand(pg, { hostId, sandboxId: sbx }, { op: 'volume.unmount', status: 'failed' });
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, command_id)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, 'unmounting', ${detach})`;
+  const cmd = (id: string, op: string) => ({ id, op, hostId, sandboxId: sbx, payload: { sandboxId: sbx, mountId: mount, head: { commitId: v.head } } });
+  // The host runs the pull first (one device swap at a time per sandbox).
+  await onVolCommandComplete(cmd(pull, 'volume.pull'), { status: 'done', result: { mountedCommitId: v.head, generation: 2, deviceId: 'd2', serial: 's2' } }, null);
+  let [row] = await pg`SELECT state, generation, command_id FROM volume_mounts WHERE id = ${mount}`;
+  expect([row!.state, row!.generation]).toEqual(['unmounting', 2]);
+  // Then the detach is refused: open files.
+  await onVolCommandComplete(cmd(detach, 'volume.unmount'), { status: 'failed', result: { code: 'volume_busy' }, errorMessage: 'open files' }, null);
+  [row] = await pg`SELECT state, command_id FROM volume_mounts WHERE id = ${mount}`;
+  expect([row!.state, row!.command_id]).toEqual(['mounted', null]);
+  // A stop: the mount parks for the next start instead of ending.
+  expect(await reportMount(hostId, mount, { state: 'unmounted', generation: 2 })).toBe(true);
+  [row] = await pg`SELECT state, unmounted_at FROM volume_mounts WHERE id = ${mount}`;
+  expect([row!.state, row!.unmounted_at]).toEqual(['parked', null]);
 });
