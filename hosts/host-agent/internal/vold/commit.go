@@ -1581,12 +1581,19 @@ func (m *Mount) makeDurable() error {
 // Close stops the device. A clean (or discarded) mount's state is removed;
 // a dirty one keeps its overlays and its commit loop until it flushes.
 func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
+	if o.Discard && !m.closed.Load() {
+		// Stop the commit loop before the mount reads as closed: a closed
+		// mount is never held, so a flush left by the guest unmount's
+		// writeback would otherwise commit the writes being discarded while
+		// the device stops. A commit already running finishes first.
+		m.stopLoop()
+	}
 	if m.closed.Swap(true) {
 		return nil
 	}
 	var err error
 	if m.dev != nil {
-		err = m.dev.Stop()
+		err = stopDevice(m.dev)
 		m.dev = nil
 	}
 	if m.device.NodePath != "" {

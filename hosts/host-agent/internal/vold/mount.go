@@ -672,6 +672,10 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 	}
 }
 
+// stopDevice stops a mount's ublk device (STOP_DEV then DEL_DEV, which can
+// take seconds); a test models a slow one.
+var stopDevice = func(d *ublk.Device) error { return d.Stop() }
+
 // MaxHold bounds a commit hold, whatever the caller asks.
 const MaxHold = 60 * time.Second
 
