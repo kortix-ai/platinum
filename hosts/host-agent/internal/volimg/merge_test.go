@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
 
-// tree spec: path -> "f:vid" | "d:vid" | "l:vid" | "l:vid:target" (symlink,
-// target "x" by default). The root "" is added as "d:root" when missing.
+// tree spec: path -> "f:vid" | "f:vid:size" (1 byte by default) | "d:vid" |
+// "l:vid" | "l:vid:target" (symlink, target "x" by default), the vid
+// optionally followed by "@<mtime ns>". The root "" is added as "d:root"
+// when missing.
 type spec map[string]string
 
 func vidOf(s string) (v [16]byte) { copy(v[:], s); return }
@@ -28,11 +32,16 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 		if !hasTarget {
 			target = "x"
 		}
-		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino}
+		vid, at, _ := strings.Cut(vid, "@")
+		mtime, _ := strconv.ParseInt(at, 10, 64)
+		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino, MtimeNs: mtime}
 		ino++
 		switch typ {
 		case "f":
-			e.Type, e.Mode = TypeFile, 0o100644
+			e.Type, e.Mode, e.Size = TypeFile, 0o100644, 1
+			if hasTarget {
+				e.Size, _ = strconv.ParseUint(target, 10, 64)
+			}
 		case "d":
 			e.Type, e.Mode = TypeDir, 0o40755
 		case "l":
@@ -285,6 +294,249 @@ func TestMergeRules(t *testing.T) {
 				t.Fatalf("skipped got %v want %v", g, w)
 			}
 		})
+	}
+}
+
+// Drive mode (and the SQLite unit in both modes). Conflict copies are
+// compared by the name they are copies of: "x (conflict …).txt" reads as
+// "x (conflict).txt". A job's vid is its Side; Same is what SameSQLite says.
+func TestDriveMergeRules(t *testing.T) {
+	type djob struct {
+		B, M spec
+		Side string
+		Same bool
+	}
+	cases := []struct {
+		name      string
+		git       bool
+		H         spec
+		jobs      []djob
+		want      spec
+		overwrote []string
+		skipped   []string
+	}{
+		{
+			name:      "a newer write keeps the path; head's older one goes aside",
+			H:         spec{"x.txt": "f:H@10"},
+			jobs:      []djob{{B: spec{"x.txt": "f:0"}, M: spec{"x.txt": "f:S@20"}, Side: "S"}},
+			want:      spec{"x.txt": "f:S", "x (conflict).txt": "f:H"},
+			overwrote: []string{"/x (conflict).txt conflict_copy"},
+		},
+		{
+			name:      "an older write merged later is the conflict copy",
+			H:         spec{"x.txt": "f:H@30"},
+			jobs:      []djob{{B: spec{"x.txt": "f:0"}, M: spec{"x.txt": "f:S@20"}, Side: "S"}},
+			want:      spec{"x.txt": "f:H", "x (conflict).txt": "f:S"},
+			overwrote: []string{"/x (conflict).txt conflict_copy"},
+		},
+		{
+			name: "four writers: the newest keeps the path whatever the merge order",
+			H:    spec{"x": "f:0"},
+			jobs: []djob{
+				{B: spec{"x": "f:0"}, M: spec{"x": "f:A@20"}, Side: "A"},
+				{B: spec{"x": "f:0"}, M: spec{"x": "f:B@40"}, Side: "B"},
+				{B: spec{"x": "f:0"}, M: spec{"x": "f:C@30"}, Side: "C"},
+				{B: spec{"x": "f:0"}, M: spec{"x": "f:D@10"}, Side: "D"},
+			},
+			want:      spec{"x": "f:B", "x (conflict)": "f:A|f:C|f:D"},
+			overwrote: []string{"/x (conflict) conflict_copy", "/x (conflict) conflict_copy", "/x (conflict) conflict_copy"},
+		},
+		{
+			name: "at the limit an older version is not kept",
+			H: spec{"x.log": "f:H@30", "x (conflict 2026-09-30 0800).log": "f:1", "x (conflict 2026-09-30 0801).log": "f:2",
+				"x (conflict 2026-09-30 0802 2).log": "f:3", "x (conflict 2026-09-30 0802).log-other": "f:4"},
+			jobs:    []djob{{B: spec{"x.log": "f:0"}, M: spec{"x.log": "f:S@20"}, Side: "S"}},
+			want:    spec{"x.log": "f:H", "x (conflict).log": "f:1|f:2|f:3", "x (conflict).log-other": "f:4"},
+			skipped: []string{"/x.log conflict_copy_limit"},
+		},
+		{
+			name: "at the limit a newer version replaces head's without a copy",
+			H: spec{"x.log": "f:H@10", "x (conflict 2026-09-30 0800).log": "f:1", "x (conflict 2026-09-30 0801).log": "f:2",
+				"x (conflict 2026-09-30 0802).log": "f:3"},
+			jobs:      []djob{{B: spec{"x.log": "f:0"}, M: spec{"x.log": "f:S@20"}, Side: "S"}},
+			want:      spec{"x.log": "f:S", "x (conflict).log": "f:1|f:2|f:3"},
+			overwrote: []string{"/x.log newer_remote_replaced"},
+		},
+		{
+			name:      "a conflict on a conflict copy is named after the original",
+			H:         spec{"x (conflict 2026-09-30 0817).txt": "f:H@10"},
+			jobs:      []djob{{B: spec{"x (conflict 2026-09-30 0817).txt": "f:0"}, M: spec{"x (conflict 2026-09-30 0817).txt": "f:S@20"}, Side: "S"}},
+			want:      spec{"x (conflict).txt": "f:H|f:S"},
+			overwrote: []string{"/x (conflict).txt conflict_copy"},
+		},
+		{
+			name: "sqlite: the newer writer's database moves whole; head's goes aside whole",
+			H:    spec{"exp.db": "f:H@10", "exp.db-wal": "f:H@10", "exp.db-shm": "f:H@10"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:S@20", "exp.db-shm": "f:S@20"}, Side: "S"}},
+			want: spec{"exp.db": "f:0", "exp.db-wal": "f:S", "exp.db-shm": "f:S",
+				"exp (conflict).db": "f:H", "exp (conflict).db-wal": "f:H"},
+			overwrote: []string{"/exp (conflict).db conflict_copy"},
+		},
+		{
+			name: "sqlite: an older writer's database is the conflict copy, whole and without -shm",
+			H:    spec{"exp.db": "f:H@30", "exp.db-wal": "f:H@30", "exp.db-shm": "f:H@30"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:S@20", "exp.db-shm": "f:S@20"}, Side: "S"}},
+			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H", "exp.db-shm": "f:H",
+				"exp (conflict).db": "f:0", "exp (conflict).db-wal": "f:S"},
+			overwrote: []string{"/exp (conflict).db conflict_copy"},
+		},
+		{
+			name: "sqlite: a reader that only opened the database changes nothing (-shm)",
+			H:    spec{"exp.db": "f:H", "exp.db-wal": "f:H", "exp.db-shm": "f:H"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:0", "exp.db-shm": "f:S@99"}, Side: "S"}},
+			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H", "exp.db-shm": "f:H"},
+		},
+		{
+			name: "sqlite: the empty -wal a reader's connection creates is no write",
+			H:    spec{"exp.db": "f:H@10", "exp.db-wal": "f:H@10"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:S@99:0", "exp.db-shm": "f:S@99"}, Side: "S"}},
+			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
+		},
+		{
+			name: "sqlite: a reader's checkpoint on close is no write, however new",
+			H:    spec{"exp.db": "f:H@10", "exp.db-wal": "f:H@10"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:S@99"}, Side: "S", Same: true}},
+			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
+		},
+		{
+			name:      "sqlite: a writer's checkpoint on close is its newer version",
+			H:         spec{"exp.db": "f:H@10", "exp.db-wal": "f:H@10"},
+			jobs:      []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:S@99"}, Side: "S"}},
+			want:      spec{"exp.db": "f:S", "exp (conflict).db": "f:H", "exp (conflict).db-wal": "f:H"},
+			overwrote: []string{"/exp (conflict).db conflict_copy"},
+		},
+		{
+			name: "sqlite: copies of head's versions and a dropped -wal are no write",
+			H:    spec{"exp.db": "f:H2", "exp.db-wal": "f:H2"},
+			jobs: []djob{{B: spec{"exp.db": "f:H1", "exp.db-wal": "f:H1"}, M: spec{"exp.db": "f:H1"}, Side: "S"}},
+			want: spec{"exp.db": "f:H2", "exp.db-wal": "f:H2"},
+		},
+		{
+			name: "sqlite: with head unchanged the job's version lands whole",
+			H:    spec{"d": "d:0", "d/exp.db": "f:0", "d/exp.db-wal": "f:0", "d/exp.db-shm": "f:0"},
+			jobs: []djob{{B: spec{"d": "d:0", "d/exp.db": "f:0", "d/exp.db-wal": "f:0", "d/exp.db-shm": "f:0"}, M: spec{"d": "d:0", "d/exp.db": "f:S"}, Side: "S"}},
+			want: spec{"d": "d:0", "d/exp.db": "f:S"},
+		},
+		{
+			name:      "sqlite: a job's db write never pairs with head's newer wal",
+			H:         spec{"exp.db": "f:0", "exp.db-wal": "f:H@30"},
+			jobs:      []djob{{B: spec{"exp.db": "f:0"}, M: spec{"exp.db": "f:S@20"}, Side: "S"}},
+			want:      spec{"exp.db": "f:0", "exp.db-wal": "f:H", "exp (conflict).db": "f:S"},
+			overwrote: []string{"/exp (conflict).db conflict_copy"},
+		},
+		{
+			name:    "sqlite: deleting a database head changed loses",
+			H:       spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
+			jobs:    []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{}, Side: "S"}},
+			want:    spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
+			skipped: []string{"/exp.db delete_lost_to_newer_remote"},
+		},
+		{
+			name: "sqlite: rm -rf of its directory removes it all",
+			H:    spec{"d": "d:0", "d/exp.db": "f:0", "d/exp.db-wal": "f:0", "d/exp.db-shm": "f:H"},
+			jobs: []djob{{B: spec{"d": "d:0", "d/exp.db": "f:0", "d/exp.db-wal": "f:0", "d/exp.db-shm": "f:0"}, M: spec{}, Side: "S"}},
+			want: spec{},
+		},
+		{
+			name:      "sqlite, git mode: the later commit's database replaces head's whole",
+			git:       true,
+			H:         spec{"exp.db": "f:H@30", "exp.db-wal": "f:H@30"},
+			jobs:      []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:S@20"}}},
+			want:      spec{"exp.db": "f:S"},
+			overwrote: []string{"/exp.db newer_remote_replaced"},
+		},
+		{
+			name:      "a lone sidecar-like name is a plain file",
+			H:         spec{"notes-journal": "f:H@30"},
+			jobs:      []djob{{B: spec{"notes-journal": "f:0"}, M: spec{"notes-journal": "f:S@20"}, Side: "S"}},
+			want:      spec{"notes-journal": "f:H", "notes-journal (conflict)": "f:S"},
+			overwrote: []string{"/notes-journal (conflict) conflict_copy"},
+		},
+	}
+	label := regexp.MustCompile(` \(conflict [^()]*\)`)
+	norm := func(s spec) spec {
+		out := spec{}
+		for p, v := range s {
+			if strings.Count(p, "(conflict") > 1 {
+				t.Fatalf("nested conflict name %q", p)
+			}
+			n := label.ReplaceAllString(p, " (conflict)")
+			if o, ok := out[n]; ok {
+				vs := append(strings.Split(o, "|"), v)
+				sort.Strings(vs)
+				v = strings.Join(vs, "|")
+			}
+			out[n] = v
+		}
+		return out
+	}
+	normReports := func(rs []Report) []string {
+		out := reports(rs)
+		for i := range out {
+			out[i] = label.ReplaceAllString(out[i], " (conflict)")
+		}
+		sort.Strings(out)
+		return out
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := NewMemStore()
+			h := NewHeadView(buildIndex(t, st, tc.H))
+			var over, skip []Report
+			for _, j := range tc.jobs {
+				b := buildIndex(t, st, j.B)
+				m := buildIndex(t, st, j.M)
+				changes, err := Diff(ctx, b, m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil }}
+				if j.Side != "" {
+					o.SideVid = vidOf(j.Side)
+				}
+				plan, err := PlanJobOpts(ctx, h, b, m, changes, "", o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				over = append(over, plan.Overwritten...)
+				skip = append(skip, plan.Skipped...)
+			}
+			delete(tc.want, "")
+			if got, want := norm(flatten(t, h)), norm(tc.want); !reflect.DeepEqual(got, want) {
+				t.Fatalf("final tree\n got %v\nwant %v", got, want)
+			}
+			if g, w := normReports(over), tc.overwrote; fmt.Sprint(g) != fmt.Sprint(w) {
+				t.Fatalf("overwritten got %v want %v", g, w)
+			}
+			if g, w := normReports(skip), tc.skipped; fmt.Sprint(g) != fmt.Sprint(w) {
+				t.Fatalf("skipped got %v want %v", g, w)
+			}
+		})
+	}
+}
+
+// A write's time is its mtime, held inside the window its commits vouch
+// for: never after the side commit was taken, never before its base.
+func TestWriteTimeIsClampedToTheCommitWindow(t *testing.T) {
+	vid := func(ms int64) (v [16]byte) {
+		v[0], v[1], v[2], v[3], v[4], v[5] = byte(ms>>40), byte(ms>>32), byte(ms>>24), byte(ms>>16), byte(ms>>8), byte(ms)
+		return v
+	}
+	const sec = int64(1e9)
+	side := vid(1_790_000_000_000) // taken at 1790000000 s
+	for _, tc := range []struct {
+		name      string
+		mtime, lo int64
+		want      int64
+	}{
+		{"inside the window", 1_789_999_990 * sec, 1_789_999_980 * sec, 1_789_999_990 * sec},
+		{"a guest clock ahead is held at the commit", 1_790_000_500 * sec, 0, 1_790_000_000*sec + 999_999},
+		{"touch -d into the past is held at the base", 1_000_000_000 * sec, 1_789_999_980 * sec, 1_789_999_980 * sec},
+	} {
+		if got := writeTime(&Entry{MtimeNs: tc.mtime, Vid: side}, tc.lo); got != tc.want {
+			t.Errorf("%s: writeTime = %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -30,8 +30,11 @@ import (
 //     verbs: atomic replace, mkdir, delete. Nothing is unmounted, so open
 //     files and working directories never block it.
 //  4. A path the guest changed after the commit in step 1 (it no longer
-//     matches M) is the user's newer work: a delete leaves it, and a write
-//     moves it aside to a conflict name before writing head's version.
+//     matches M) is the user's newer work and is left alone: the mount's
+//     next commit carries it, and the merge keeps the newer write at the
+//     path and the older one beside it. The sync itself never makes a
+//     conflict copy (it made a second copy of every conflict the merge
+//     had already kept).
 //  5. Every file written is recorded with vold as a copy of head's version
 //     (Adopt), so the mount's next commit neither re-sends it as its own
 //     change nor lets it replace anything newer.
@@ -67,6 +70,9 @@ var volSynced sync.Map // mountID -> map[string]volSyncedFile
 type volSyncedFile struct {
 	vid [16]byte
 	raw string
+	// fam: for a SQLite database, the vids of head's database, -wal and
+	// -journal whose committed content the sync wrote (vol_sync_sqlite.go).
+	fam [3][16]byte
 }
 
 func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
@@ -256,9 +262,15 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		_ = c.Hold(rctx, mountID, mi.Generation, 0)
 	}()
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	// SQLite databases are applied whole, one guarded set each
+	// (vol_sync_sqlite.go), never file by file.
+	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes)
+	if err != nil {
+		return nil, fmt.Errorf("sync: sqlite: %w", err)
+	}
 	var dels, writes []volimg.Change
 	for _, ch := range changes {
-		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) {
+		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) || fams.has(ch.Path) {
 			continue
 		}
 		if ch.Del {
@@ -275,9 +287,41 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	for _, ch := range changes {
 		paths = append(paths, ch.Path)
 	}
+	paths = append(paths, fams.paths()...)
 	locals, err := g.statAll(ctx, paths)
 	if err != nil {
 		return nil, err
+	}
+	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
+	done := synced.(map[string]volSyncedFile)
+	var mImg *volimg.ImageMap
+	sqlSrc := volSQLiteSrc{
+		m: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
+			if mImg == nil {
+				x, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(m))
+				if err != nil {
+					return nil, fmt.Errorf("sync: mount image: %w", err)
+				}
+				mImg = x
+			}
+			return newVolImageFile(ctx, gw, mi.OrgID, mImg, e), nil
+		},
+		h: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
+			x, err := img()
+			if err != nil {
+				return nil, fmt.Errorf("sync: head image: %w", err)
+			}
+			return newVolImageFile(ctx, gw, mi.OrgID, x, e), nil
+		},
+		stage: g.stageSQLite,
+		drop:  g.rmPaths,
+	}
+	var adopt []vold.AdoptEntry
+	famGone, famRest := fams.split()
+	if a, k, ad, err := g.applySQLite(ctx, famGone, locals, done, sqlSrc); err != nil {
+		return nil, err
+	} else {
+		applied, kept, adopt = applied+a, kept+k, append(adopt, ad...)
 	}
 	// Files are removed and replaced by one guarded batch per sync (see
 	// volGuardedOps): each op re-checks the path right before it acts, so a
@@ -317,16 +361,21 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		}
 		applied++
 	}
-	var adopt []vold.AdoptEntry
 	var fileWrites []volGuardOp
 	var fileVids [][16]byte
-	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
-	done := synced.(map[string]volSyncedFile)
 	for _, ch := range writes {
 		e := ch.M
 		local := locals[ch.Path]
 		if d, ok := done[ch.Path]; ok && e.Type == volimg.TypeFile && d.vid == e.Vid && local.raw != "" && local.raw == d.raw {
 			continue // already head's version, untouched since
+		}
+		if local.exists && !local.matches(ch.B) {
+			// Changed here since the commit (step 4): the guest's version
+			// stays for its next commit and the merge.
+			if !local.isDir || e.Type != volimg.TypeDir {
+				kept++
+			}
+			continue
 		}
 		if e.Type == volimg.TypeFile && (!local.exists || !local.isDir) && (local.raw != "" || !local.exists) {
 			// Staged now, swapped in by the guarded batch below.
@@ -343,29 +392,12 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 			expect := "MISSING"
 			if local.exists {
 				expect = local.raw
-				if !local.matches(ch.B) {
-					expect = "" // changed since the commit: the guest's version goes aside
-				}
 			}
-			fileWrites = append(fileWrites, volGuardOp{path: ch.Path, tmp: tmp, expect: expect, aside: volConflictName(ch.Path)})
+			fileWrites = append(fileWrites, volGuardOp{path: ch.Path, tmp: tmp, expect: expect})
 			fileVids = append(fileVids, e.Vid)
 			continue
 		}
-		if local.exists && !local.matches(ch.B) {
-			if local.isDir && e.Type == volimg.TypeDir {
-				continue // both have the directory
-			}
-			if local.isDir {
-				kept++ // a file over a directory the user fills: leave it
-				continue
-			}
-			// The user changed this path after the commit: keep their
-			// version under a conflict name, then write head's.
-			if err := g.moveAside(ctx, ch.Path); err != nil {
-				return nil, err
-			}
-			conflicts++
-		} else if local.exists && local.isDir != (e.Type == volimg.TypeDir) {
+		if local.exists && local.isDir != (e.Type == volimg.TypeDir) {
 			// Head turned a path the guest left alone from a file into a
 			// directory or back: clear it first. A directory that still
 			// holds the guest's own files is left as it is.
@@ -405,12 +437,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return nil, err
 	} else {
 		for i, r := range res {
-			switch {
-			case !r.done:
+			if !r.done {
 				kept++
 				continue
-			case r.movedAside:
-				conflicts++
 			}
 			applied++
 			adopt = append(adopt, vold.AdoptEntry{Path: fileWrites[i].path, Vid: volimg.VidString(fileVids[i]), Size: r.size, MtimeMs: r.mtimeMs})
@@ -418,6 +447,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 				done[fileWrites[i].path] = volSyncedFile{vid: fileVids[i], raw: r.raw}
 			}
 		}
+	}
+	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, sqlSrc); err != nil {
+		return nil, err
+	} else {
+		applied, kept, adopt = applied+a, kept+k, append(adopt, ad...)
 	}
 	steps.mark("apply")
 
@@ -763,25 +797,29 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 			continue
 		}
 		for j, line := range lines {
-			f := strings.SplitN(line, "|", 5)
-			if line == "MISSING" || len(f) < 4 {
-				out[part[j]] = volLocal{}
-				continue
-			}
-			size, _ := strconv.ParseInt(f[0], 10, 64)
-			ino, _ := strconv.ParseUint(f[1], 10, 64)
-			mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
-			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: strings.Join(f[:4], "|")}
-			if f[2] == "symbolic link" && len(f) == 5 {
-				l.isLink, l.target = true, f[4]
-			}
-			if perr == nil {
-				l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
-			}
-			out[part[j]] = l
+			out[part[j]] = volParseLocal(line)
 		}
 	}
 	return out, nil
+}
+
+// volParseLocal reads one line of statAll's batched stat.
+func volParseLocal(line string) volLocal {
+	f := strings.SplitN(line, "|", 5)
+	if line == "MISSING" || len(f) < 4 {
+		return volLocal{}
+	}
+	size, _ := strconv.ParseInt(f[0], 10, 64)
+	ino, _ := strconv.ParseUint(f[1], 10, 64)
+	mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
+	l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: strings.Join(f[:4], "|")}
+	if f[2] == "symbolic link" && len(f) == 5 {
+		l.isLink, l.target = true, f[4]
+	}
+	if perr == nil {
+		l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
+	}
+	return l
 }
 
 type volGuestFileReq struct {
@@ -912,36 +950,6 @@ func (g volGuestFS) symlink(ctx context.Context, p, target string) error {
 	return g.exec(ctx, "ln", "-sfn", target, g.abs(p))
 }
 
-// moveAside renames the guest's own version of p to a free conflict name.
-func (g volGuestFS) moveAside(ctx context.Context, p string) error {
-	dir, name := volimg.ParentOf(p), volimg.BaseOf(p)
-	stem, ext := name, ""
-	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
-		stem, ext = name[:i], name[i:]
-	}
-	tag := time.Now().UTC().Format("2006-01-02 1504")
-	for n := 1; n < 100; n++ {
-		label := "conflict " + tag
-		if n > 1 {
-			label += fmt.Sprintf(" %d", n)
-		}
-		suffix := " (" + label + ")" + ext
-		st := stem
-		if over := len(st) + len(suffix) - 255; over > 0 {
-			st = st[:max(len(st)-over, 0)]
-		}
-		cand := volimg.Join(dir, st+suffix)
-		l, err := g.stat(ctx, cand)
-		if err != nil {
-			return err
-		}
-		if !l.exists {
-			return g.exec(ctx, "mv", "-n", g.abs(p), g.abs(cand))
-		}
-	}
-	return fmt.Errorf("no free conflict name for %s", p)
-}
-
 // writeFile replaces p atomically with head's content and returns the
 // adoption record: the stat the file has once written.
 func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, body func(io.Writer) error) (vold.AdoptEntry, error) {
@@ -969,12 +977,12 @@ func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, bo
 // path's stat line with the one the sync decided on, and acts only if it is
 // unchanged, in one process a few microseconds before the rename or unlink:
 //
-//	D path expect           remove path if it is still expect
-//	W path tmp expect aside rename tmp over path; a path that is not expect
-//	                        (and exists) is moved to aside first, and when it
-//	                        cannot be, tmp is dropped and path left alone
+//	D path expect      remove path if it is still expect
+//	W path tmp expect  rename tmp over path if path is still expect
+//	                   (MISSING: absent); else tmp is dropped and the
+//	                   guest's newer version left alone
 //
-// It prints one line per op: DEL, KEPT, ERR, or "OK|MOVED <stat of tmp>".
+// It prints one line per op: DEL, KEPT, ERR, or "OK <stat of tmp>".
 // The stat of tmp is taken before the rename, so it is exactly what head's
 // version looks like in place (a rename keeps the inode and the mtime), and
 // a write the guest makes after it changes the mtime.
@@ -987,27 +995,23 @@ while [ $# -gt 0 ]; do
     if [ "$(st "$t")" = "$exp" ] && rm -f -- "$t"; then echo DEL; else echo KEPT; fi
     continue
   fi
-  tmp=$1; exp=$2; aside=$3; shift 3
+  tmp=$1; exp=$2; shift 2
   id=$(st "$tmp")
   if [ "$id" = MISSING ]; then echo ERR; continue; fi
-  cur=$(st "$t"); tag=OK
-  if [ "$cur" != MISSING ] && [ "$cur" != "$exp" ]; then
-    if [ -e "$aside" ] || ! mv -- "$t" "$aside"; then rm -f -- "$tmp"; echo KEPT; continue; fi
-    tag=MOVED
-  fi
-  if mv -f -- "$tmp" "$t"; then echo "$tag $id"; else rm -f -- "$tmp"; echo ERR; fi
+  if [ "$(st "$t")" != "$exp" ]; then rm -f -- "$tmp"; echo KEPT; continue; fi
+  if mv -f -- "$tmp" "$t"; then echo "OK $id"; else rm -f -- "$tmp"; echo ERR; fi
 done`
 
 type volGuardOp struct {
 	del               bool
 	path, tmp, expect string
-	aside             string // W only: where the guest's own version goes
 }
 
 type volGuardResult struct {
-	done, movedAside bool
-	size, mtimeMs    int64
-	raw              string // the stat line of the file as written (the batched stat's format)
+	tag           string // the script's answer: OK, DEL, KEPT, HELD, ERR
+	done          bool
+	size, mtimeMs int64
+	raw           string // the stat line of the file as written (the batched stat's format)
 }
 
 func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
@@ -1020,7 +1024,7 @@ func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardRe
 			if o.del {
 				args = append(args, "D", g.abs(o.path), o.expect)
 			} else {
-				args = append(args, "W", g.abs(o.path), g.abs(o.tmp), o.expect, g.abs(o.aside))
+				args = append(args, "W", g.abs(o.path), g.abs(o.tmp), o.expect)
 			}
 		}
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
@@ -1033,7 +1037,7 @@ func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardRe
 		}
 		for _, l := range lines {
 			tag, rest, _ := strings.Cut(l, " ")
-			res := volGuardResult{done: tag == "DEL" || tag == "OK" || tag == "MOVED", movedAside: tag == "MOVED"}
+			res := volGuardResult{done: tag == "DEL" || tag == "OK"}
 			if f := strings.SplitN(rest, "|", 4); len(f) == 4 {
 				res.raw = rest
 				res.size, _ = strconv.ParseInt(f[0], 10, 64)
@@ -1060,18 +1064,4 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 		return "", fmt.Errorf("guest write %s: %s", p, r.Error)
 	}
 	return tmp, g.chown(ctx, tmp, e)
-}
-
-// volConflictName is where a sync moves the guest's own version of p.
-func volConflictName(p string) string {
-	dir, name := volimg.ParentOf(p), volimg.BaseOf(p)
-	stem, ext := name, ""
-	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
-		stem, ext = name[:i], name[i:]
-	}
-	suffix := fmt.Sprintf(" (conflict %s %04x)%s", time.Now().UTC().Format("2006-01-02 1504"), time.Now().UnixNano()&0xffff, ext)
-	if over := len(stem) + len(suffix) - 255; over > 0 {
-		stem = stem[:max(len(stem)-over, 0)]
-	}
-	return volimg.Join(dir, stem+suffix)
 }
