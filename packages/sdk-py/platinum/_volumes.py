@@ -439,8 +439,10 @@ class Volume(_VolumeBase):
 
     def delete(self, *, missing_ok: bool = False) -> None:
         """Delete the volume. Raises :class:`VolumeBusyError` while it is mounted."""
-        self._stop_heartbeat()
         self._c.request("DELETE", self._base, query={"missing_ok": _flag(missing_ok)})
+        # Only once it is gone: a temporary volume whose delete was refused
+        # (VolumeBusyError while mounted) stays alive only while it heartbeats.
+        self._stop_heartbeat()
 
     def history(self, *, limit: Optional[int] = None, before: Optional[str] = None,
                 include_side: bool = False) -> Dict[str, Any]:
@@ -503,10 +505,13 @@ class Volume(_VolumeBase):
             self._hb_stop = None
 
     def close(self) -> None:
-        """Stop heartbeating and delete a temporary volume. Also run by ``with``."""
-        self._stop_heartbeat()
+        """Delete a temporary volume and stop heartbeating. Also run by ``with``.
+
+        A temporary volume that is still mounted is refused with
+        :class:`VolumeBusyError` and keeps heartbeating: detach it, then close again."""
         if self.temporary:
             self.delete(missing_ok=True)
+        self._stop_heartbeat()
 
     def __enter__(self) -> "Volume":
         return self
@@ -853,8 +858,9 @@ class AsyncVolume(_VolumeBase):
         return self
 
     async def delete(self, *, missing_ok: bool = False) -> None:
-        self._stop_heartbeat()
         await self._c.request("DELETE", self._base, query={"missing_ok": _flag(missing_ok)})
+        # Only once it is gone: see Volume.delete.
+        self._stop_heartbeat()
 
     async def history(self, *, limit: Optional[int] = None, before: Optional[str] = None,
                       include_side: bool = False) -> Dict[str, Any]:
@@ -909,10 +915,13 @@ class AsyncVolume(_VolumeBase):
             self._hb = None
 
     async def aclose(self) -> None:
-        """Stop heartbeating and delete a temporary volume. Also run by ``async with``."""
-        self._stop_heartbeat()
+        """Delete a temporary volume and stop heartbeating. Also run by ``async with``.
+
+        A temporary volume that is still mounted is refused with
+        :class:`VolumeBusyError` and keeps heartbeating: detach it, then close again."""
         if self.temporary:
             await self.delete(missing_ok=True)
+        self._stop_heartbeat()
 
     async def __aenter__(self) -> "AsyncVolume":
         return self

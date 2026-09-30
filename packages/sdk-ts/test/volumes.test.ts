@@ -134,3 +134,24 @@ describe('volume errors are typed', () => {
     expect(urls[0]).toBe('http://t/v1/sandboxes/sbx_1/volumes/%2Fdata/commit');
   }, 20_000);
 });
+
+test('closing a mounted temporary volume is refused and keeps it heartbeating', async () => {
+  let mounted = true;
+  const calls: string[] = [];
+  const fetch = (async (url: any, init?: any) => {
+    const p = new URL(String(url)).pathname;
+    calls.push(`${init?.method ?? 'GET'} ${p}`);
+    if (init?.method === 'POST' && p === '/v1/volumes') return json(201, { ...VOL, temporary: true });
+    if (init?.method === 'DELETE') return mounted ? json(409, { code: 'volume_busy', error: 'mounted', mounts: [] }) : new Response(null, { status: 204 });
+    return json(200, {});
+  }) as typeof globalThis.fetch;
+  const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch });
+  const vol = await pt.volumes.temp();
+  await expect(vol.close()).rejects.toBeInstanceOf(VolumeBusyError);
+  // Still beating: stopped here, the server would reap it 10 minutes after the detach.
+  expect((vol as any)._heartbeat).toBeDefined();
+  mounted = false;
+  await vol.close();
+  expect((vol as any)._heartbeat).toBeUndefined();
+  expect(calls.filter((c) => c.startsWith('DELETE')).length).toBe(2);
+});
