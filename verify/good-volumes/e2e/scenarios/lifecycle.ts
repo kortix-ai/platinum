@@ -155,7 +155,8 @@ const refusals: Scenario = {
     // /tmp is already a mount point in the guest: the path is the problem, not the service.
     let e: unknown = null;
     try { await ctx.api.attach(s.id, '/tmp', { volume: v.name }); } catch (x) { e = x; }
-    ctx.check(e instanceof ApiError && e.status >= 400 && e.status < 500, `attach at /tmp is refused with a 4xx (got ${e instanceof ApiError ? `${e.status} ${e.code}` : String(e)})`);
+    ctx.check(e instanceof ApiError && e.status === 409 && e.code === 'path_exists' && !/mount_path_in_use:/.test(e.message), `attach at /tmp is refused with 409 path_exists (got ${e instanceof ApiError ? `${e.status} ${e.code}` : String(e)})`);
+    if (e instanceof ApiError) ctx.log(`   attach /tmp: ${e.status} ${JSON.stringify(e.body).slice(0, 200)}`);
     ctx.eq((await ctx.api.sandboxMounts(s.id)).mounts.length, 0, 'the refused attach left no mount row');
 
     // A pull racing a detach: whichever loses answers without host internals.
@@ -163,6 +164,7 @@ const refusals: Scenario = {
       await ctx.api.attach(s.id, '/g', { volume: v.name });
       await s.sh(`echo ${i} > /g/race-${i}.txt`);
       const [pull, det] = await Promise.allSettled([ctx.api.mountPull(s.id, '/g'), ctx.api.detach(s.id, '/g', true)]);
+      ctx.log(`   race ${i}: pull ${pull.status === 'fulfilled' ? 'ok' : (pull.reason as ApiError).status + ' ' + (pull.reason as ApiError).code}, detach ${det.status === 'fulfilled' ? 'ok' : (det.reason as ApiError).status + ' ' + (det.reason as ApiError).code}`);
       for (const [what, r] of [['pull', pull], ['detach', det]] as const) {
         if (r.status === 'fulfilled') continue;
         const err = r.reason;
@@ -185,6 +187,7 @@ const refusals: Scenario = {
       const atAnswer = await volumeSha(ctx, v.id, `/discard-${i}.txt`);
       await Bun.sleep(6_000);
       const later = await volumeSha(ctx, v.id, `/discard-${i}.txt`);
+      ctx.log(`   discard ${i}: before=${before ? 'present' : 'absent'} at-answer=${atAnswer ? 'present' : 'absent'} later=${later ? 'present' : 'absent'} commit=${r.commit ? r.commit.commit_id : 'null'}`);
       ctx.eq(later, atAnswer, `nothing of the discarded mount lands after the detach answered (round ${i})`);
       if (before === null && atAnswer !== null) ctx.check(r.commit !== null, `a commit that landed during the detach is reported (round ${i}: ${JSON.stringify(r)})`);
       if (r.commit === null) ctx.check(atAnswer === before, `commit:null means the detach committed nothing (round ${i})`);
