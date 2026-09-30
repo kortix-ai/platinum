@@ -32,6 +32,7 @@ import {
   awaitMerge, commitUpload, listFiles, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
+import { lengthChecked } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
   mountScopeAllowed, volMountPayload,
@@ -324,7 +325,16 @@ export const volumesRoute = new Hono<Env>()
       const v = upstream.headers.get(h);
       if (v) headers.set(h, v);
     }
-    return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
+    // Bun drops Content-Length from a streamed response, so the body's exact
+    // length travels as X-Pt-Content-Length for clients to check, and a body
+    // that falls short aborts the connection rather than ending cleanly.
+    const declared = Number(upstream.headers.get('content-length') ?? NaN);
+    let body = upstream.body;
+    if (Number.isSafeInteger(declared) && declared >= 0) {
+      headers.set('x-pt-content-length', String(declared));
+      body = lengthChecked(upstream.body, declared, `read ${vol.id} ${c.req.query('path')}`);
+    }
+    return new Response(body, { status: upstream.status === 206 ? 206 : 200, headers });
   }))
 
   .put('/:v/files/content', wrap(async (c) => {

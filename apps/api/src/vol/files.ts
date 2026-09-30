@@ -125,6 +125,39 @@ export function readFile(vol: VolumeRecord, at: CommitRecord, path: string, rang
   });
 }
 
+/**
+ * A gateway body passed through with its length enforced. Bun frames a
+ * streamed response chunked and drops any Content-Length, so the 200 is on the
+ * wire before the first byte and the only failure signal left is a connection
+ * that closes before the last chunk. Bun gives exactly that when the stream
+ * errors, and the terminating chunk (a complete-looking body) when it ends.
+ * So a body that fails, ends short or runs long always errors here: a client
+ * can never take a truncated file for a whole one.
+ */
+export function lengthChecked(body: ReadableStream<Uint8Array> | null, expected: number, what: string): ReadableStream<Uint8Array> {
+  if (!body) {
+    return new ReadableStream({ start(c) { expected === 0 ? c.close() : c.error(new Error(`${what}: no body, ${expected} bytes expected`)); } });
+  }
+  const reader = body.getReader();
+  let got = 0;
+  const fail = (c: ReadableStreamDefaultController<Uint8Array>, why: string) => {
+    console.warn(`[vol] ${what}: aborting the response after ${got} of ${expected} bytes: ${why}`);
+    c.error(new Error(`${what}: ${why} after ${got} of ${expected} bytes`));
+    reader.cancel().catch(() => {});
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(c) {
+      const r = await reader.read().catch((e: any) => new Error(`upstream failed: ${e?.code ?? e?.message ?? e}`));
+      if (r instanceof Error) return fail(c, r.message);
+      if (r.done) return got === expected ? c.close() : fail(c, 'upstream ended early');
+      got += r.value.byteLength;
+      if (got > expected) return fail(c, 'upstream sent more than it declared');
+      c.enqueue(r.value);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
 // ── mutations ─────────────────────────────────────────────────────────────
 
 export function writeFile(vol: VolumeRecord, author: Author, path: string, body: ReadableStream<Uint8Array> | Uint8Array, opts: { overwrite: boolean; mode: number; contentLength?: number }) {
