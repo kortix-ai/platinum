@@ -124,3 +124,12 @@ func isTemplateVolumeRefusal(result any) bool {
 	r, ok := result.(map[string]any)
 	return ok && r["code"] == volTemplateLacksSupport
 }
+
+// isVolumeBusyRefusal: a pull, unmount or sync refused because the tenant's
+// own processes hold files open on the mount. The CP answers the tenant with
+// 409 (pull, unmount) or sends the sync again after the next head move or its
+// minute reconcile; nothing on the host is broken, so it does not page.
+func isVolumeBusyRefusal(result any) bool {
+	r, ok := result.(map[string]any)
+	return ok && r["code"] == "volume_busy"
+}
