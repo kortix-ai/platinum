@@ -36,8 +36,27 @@ import (
 //     (Adopt), so the mount's next commit neither re-sends it as its own
 //     change nor lets it replace anything newer.
 
-// volSyncLocks keeps one sync per mount at a time.
-var volSyncLocks sync.Map
+// volSyncRuns is the sync running on each mount. One runs at a time, and a
+// sync that arrives meanwhile does not wait behind it: it asks the running
+// one for another pass and finishes at once. Waiting, a burst of head moves
+// queued one sync per move, each held its sandbox busy (a delete of it was
+// deferred until the last gave up) and each spent the 2-minute timeout in
+// line. A pass reads the newest head, so one more pass covers the burst.
+var (
+	volSyncMu   sync.Mutex
+	volSyncRuns = map[string]*volSyncRun{}
+)
+
+type volSyncRun struct {
+	sandboxID string
+	cancel    context.CancelFunc
+	again     bool // another sync arrived while this one ran
+	ended     bool // the sandbox's delete cancelled it
+}
+
+// volSyncMaxPasses bounds one run under a steady stream of head moves; a
+// mount still behind after it is left to the next move or the reconcile.
+const volSyncMaxPasses = 3
 
 // volSynced is, per mount, what the last sync wrote at each path: head's
 // vid and the file's stat line right after. A path that still has both is
@@ -58,7 +77,39 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
 		return nil, fmt.Errorf("volume.sync: invalid payload")
 	}
-	res, err := volSync(ctx, p.SandboxID, p.MountID)
+	volSyncMu.Lock()
+	if r := volSyncRuns[p.MountID]; r != nil {
+		r.again = true
+		volSyncMu.Unlock()
+		return map[string]any{"coalesced": true}, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	run := &volSyncRun{sandboxID: p.SandboxID, cancel: cancel}
+	volSyncRuns[p.MountID] = run
+	volSyncMu.Unlock()
+	defer func() {
+		volSyncMu.Lock()
+		delete(volSyncRuns, p.MountID)
+		volSyncMu.Unlock()
+	}()
+	var res map[string]any
+	var err error
+	for pass := 1; ; pass++ {
+		res, err = volSync(ctx, p.SandboxID, p.MountID)
+		volSyncMu.Lock()
+		again := run.again && !run.ended && pass < volSyncMaxPasses
+		run.again = false
+		ended := run.ended
+		volSyncMu.Unlock()
+		if ended {
+			// The delete commits and closes the mount itself.
+			return map[string]any{"skipped": "sandbox_deleting"}, nil
+		}
+		if !again {
+			break
+		}
+	}
 	if err != nil && volMountGone(p.MountID) {
 		// The sandbox stopped or was deleted while this sync waited or ran:
 		// its close committed what the mount held and ended it (or left it
@@ -67,6 +118,22 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		return map[string]any{"skipped": "mount_ended"}, nil
 	}
 	return res, err
+}
+
+// volCancelSyncs cancels the syncs running on a sandbox's mounts, for its
+// delete, and reports whether there were any.
+func volCancelSyncs(sandboxID string) bool {
+	volSyncMu.Lock()
+	defer volSyncMu.Unlock()
+	found := false
+	for _, r := range volSyncRuns {
+		if r.sandboxID == sandboxID {
+			r.ended = true
+			r.cancel()
+			found = true
+		}
+	}
+	return found
 }
 
 // volMountGone reports whether vold no longer serves the mount to a VM:
@@ -94,9 +161,6 @@ const volSyncTimeout = 2 * time.Minute
 func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(ctx, volSyncTimeout)
 	defer cancel()
-	lk, _ := volSyncLocks.LoadOrStore(mountID, &sync.Mutex{})
-	lk.(*sync.Mutex).Lock()
-	defer lk.(*sync.Mutex).Unlock()
 	steps := newVolSteps()
 	var applied, conflicts, kept int
 	defer func() {
