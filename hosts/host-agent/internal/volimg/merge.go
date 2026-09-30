@@ -241,6 +241,14 @@ type PlanOpts struct {
 	// BaseVid is the vid of the commit the job was computed against: its
 	// writes all happened after it (the lower bound of writeTime).
 	BaseVid [16]byte
+	// Given (drive mode) is the head the job's mount last synced to (nil:
+	// none). A directory or symlink the side holds exactly as given (the
+	// same mode and owner, or the same target) is the sync's copy, not the
+	// user's change: applied, a copy of a directory another mount has since
+	// removed brought it back, and a copy of a link another mount has since
+	// repointed replaced or conflicted with the newer link. Files need no
+	// such rule: a copied file keeps head's vid (SideVid).
+	Given Tree
 	// SameSQLite reports whether the job's version of a SQLite database (M)
 	// holds the same committed content as the version it was given (B): a
 	// connection that only read it checkpointed its WAL or rolled back its
@@ -488,6 +496,24 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		p := pre(w.Path)
 		if o.SideVid != ([16]byte{}) && w.M.Type != TypeDir && w.M.Vid != o.SideVid {
 			continue // a copy of someone else's version, not this job's change
+		}
+		if o.KeepBoth && (w.M.Type == TypeDir || w.M.Type == TypeSymlink) {
+			// Drive mode: a directory whose times alone moved (its children
+			// changed) or a link as it was is no change of its own, and
+			// neither is the sync's copy of the head it was given. Applied,
+			// they brought back what another mount had since removed.
+			if w.B != nil && sameCopy(w.B, w.M) {
+				continue
+			}
+			if o.Given != nil {
+				g, ok, err := o.Given.Lookup(ctx, p)
+				if err != nil {
+					return nil, err
+				}
+				if ok && sameCopy(g, w.M) {
+					continue
+				}
+			}
 		}
 		// Ancestors, shallowest first (the root always exists).
 		if p != "" {
@@ -990,4 +1016,20 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		}
 	}
 	return puts, nil
+}
+
+// sameCopy reports whether m, a side's directory or symlink, is exactly g,
+// head's entry the sync copied in: a directory with the same mode and owner
+// (its times move with every child), a symlink with the same target.
+func sameCopy(g, m *Entry) bool {
+	if g.Type != m.Type {
+		return false
+	}
+	switch m.Type {
+	case TypeDir:
+		return g.Mode == m.Mode && g.UID == m.UID && g.GID == m.GID
+	case TypeSymlink:
+		return g.Target == m.Target
+	}
+	return false
 }
