@@ -1017,7 +1017,7 @@ class _Volumes:
         self._c = client
 
     def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """The volume called ``name``, created if it does not exist. ``sync_mode`` applies only when it is created (default ``"drive"``)."""
+        """The volume called ``name``, created (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
         return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))

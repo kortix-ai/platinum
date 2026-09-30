@@ -1070,7 +1070,7 @@ export class Volumes {
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created if it does not exist. `syncMode` applies only when it is created (default `drive`). */
+  /** The volume called `name`, created (in `drive` mode unless `syncMode` says otherwise) if it does not exist. With `syncMode`, an existing volume in the other mode is a 409 `sync_mode_mismatch`: switch it with `setSyncMode`. */
   async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
