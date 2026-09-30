@@ -729,9 +729,11 @@ export async function volumeMetricsLines(): Promise<string[]> {
       (SELECT count(*)::int FROM volume_mounts WHERE state = 'unflushed' AND unmounted_at IS NULL) AS unflushed,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(updated_at))::int, 0) FROM volume_mounts
         WHERE state = 'unflushed' AND unmounted_at IS NULL) AS unflushed_oldest_s,
-      (SELECT count(*)::int FROM volume_merge_jobs WHERE state IN ('pending','running')) AS merge_backlog,
-      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_merge_jobs
-        WHERE state IN ('pending','running')) AS merge_oldest_s,
+      (SELECT count(*)::int FROM volume_merge_jobs j WHERE j.state IN ('pending','running')
+        AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_backlog,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(j.created_at))::int, 0) FROM volume_merge_jobs j
+        WHERE j.state IN ('pending','running')
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_oldest_s,
       (SELECT count(*)::int FROM volume_merge_jobs j WHERE j.state = 'failed' AND j.superseded_at IS NULL
         AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_failed,
       (SELECT count(*)::int FROM volume_commits WHERE s3_written = false AND created_at < now() - interval '10 minutes') AS json_lag,

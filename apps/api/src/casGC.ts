@@ -495,6 +495,9 @@ async function deleteObjectsBatch(cfg: S3Cfg, keys: string[]): Promise<{ deleted
 export const TRASH_PURGE_MIN_AGE_DAYS = 7;
 const TRASH_PURGE_BATCH = 1000;
 export const TRASH_PURGE_REVALIDATE_MS = 60_000;
+// Trash shards listed and purged at once. Each holds one listing and at most
+// one DeleteObjects in flight, inside the per-bucket request budget.
+export const TRASH_PURGE_CONCURRENCY = 16;
 
 async function trashPurgeEnabled(): Promise<boolean> {
   if (process.env.PT_CAS_TRASH_PURGE === '1') return true;
@@ -681,6 +684,10 @@ export const MANIFEST_READ_ATTEMPTS = 6;
 // typically 1-4 MB) body, and memory is checked before every one.
 export const MANIFEST_FILL_CONCURRENCY = 16;
 let manifestFillConcurrency = MANIFEST_FILL_CONCURRENCY;
+// Manifests the fill may set aside after exhausting their retries, to re-read
+// one at a time once it drains. One more failure than this aborts on the spot,
+// so a bucket-wide outage still stops in minutes, not after 80 k timeouts.
+export const MANIFEST_DEFER_MAX = 32;
 /** Test seam: how many manifest reads the fill keeps in flight. */
 export function __setManifestFillConcurrency(n: number | null): void { manifestFillConcurrency = n ?? MANIFEST_FILL_CONCURRENCY; }
 
@@ -1679,17 +1686,22 @@ async function runCasChunkGcInner(
   // CONCURRENT, bounded. Prod 2026-09-29 read ~80 k live manifests (~73 GB)
   // one at a time: four hours in, one rootfs manifest timed out four times and
   // the night aborted fail-closed, having reclaimed nothing — the second night
-  // running. MANIFEST_FILL_CONCURRENCY readers share the list; the FIRST
-  // failure of any kind stops every reader and aborts exactly as before
-  // (fail-closed: an incomplete live set must never classify anything).
-  // Memory is still checked before every manifest; at most this many bounded
-  // bodies are in flight at once.
-  let fillNext = 0, fillDone = 0;
+  // running. MANIFEST_FILL_CONCURRENCY readers share the list; any other
+  // failure stops every reader and aborts exactly as before (fail-closed: an
+  // incomplete live set must never classify anything). Memory is still checked
+  // before every manifest; at most this many bounded bodies are in flight.
+  // The concurrent fill hit the same timeout on 2026-09-29 (`manifest request
+  // timed out after 30000ms`) and aborted the night on ONE manifest. A fetch
+  // that exhausts its retries is now deferred and re-read at concurrency 1,
+  // with a fresh budget, after the workers drain; only a failure there aborts.
+  let fillQueue = manifests, fillNext = 0, fillDone = 0;
   let fillStop: CasGcResult | null = null;
+  const deferred: LiveManifest[] = [];
+  let deferring = true;
   const fillWorker = async () => {
     while (!fillStop) {
       const i = fillNext++;
-      if (i >= manifests.length) return;
+      if (i >= fillQueue.length) return;
       const durationStop = sweepDurationAbort(t0);
       if (durationStop) {
         fillStop ??= { ...base, liveManifests: manifests.length,
@@ -1697,7 +1709,7 @@ async function runCasChunkGcInner(
           ms: Date.now() - t0 };
         return;
       }
-      const m = manifests[i]!;
+      const m = fillQueue[i]!;
       // Check before EVERY manifest, including the first. A sweep must yield
       // its headroom to serving requests before it starts another allocation.
       const stop = sweepMemoryAbort(await readOwnMemory());
@@ -1717,9 +1729,14 @@ async function runCasChunkGcInner(
           onRetry: (attempt, msg) => console.warn(`[cas-gc-s3] manifest ${m.key} attempt ${attempt} of ${MANIFEST_READ_ATTEMPTS}: ${msg} — retrying`),
         });
       } catch (e: any) {
+        if (deferring && deferred.length < MANIFEST_DEFER_MAX) {
+          deferred.push(m);
+          console.warn(`[cas-gc-s3] manifest ${m.key} failed every attempt, deferred to a retry after the fill: ${e?.message ?? e}`);
+          continue;
+        }
         // A manifest in OUR OWN bucket that we cannot read still aborts: the
         // live set would be incomplete and we would delete chunks in use.
-        fillStop ??= { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
+        fillStop ??= { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed${deferring ? '' : ' again on its deferred retry'} (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
         return;
       }
       if (fillStop) return;
@@ -1740,6 +1757,11 @@ async function runCasChunkGcInner(
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(manifestFillConcurrency, manifests.length)) }, fillWorker));
+  if (!fillStop && deferred.length) {
+    console.warn(`[cas-gc-s3] re-reading ${deferred.length} deferred manifest(s) one at a time`);
+    fillQueue = deferred; fillNext = 0; deferring = false;
+    await fillWorker();
+  }
   if (fillStop) return fillStop;
   // The fill parsed ~73 GB of manifest JSON; return that garbage before the
   // listing phases, so the memory guard (which reads the cgroup, freed-but-held
@@ -1794,61 +1816,88 @@ async function runCasChunkGcInner(
     let tScanned = 0, tPurgeable = 0, tPurgeableBytes = 0, tPurged = 0, tPurgedBytes = 0;
     let tStop: string | undefined;
     const now = Date.now();
-    const pending: Array<{ key: string; sha: string; size: number }> = [];
     let lastPurgeRevalidateAt = 0;
-    const purge = async (): Promise<string | undefined> => {
-      if (!pending.length || opts.dryRun) { pending.length = 0; return undefined; }
+    // One revalidation at a time, shared by every worker: at most once a
+    // minute, not per batch. Every purge candidate has sat in trash >=
+    // TRASH_PURGE_MIN_AGE_DAYS; a manifest that could still name it would have
+    // had to dedup onto it in chunks/ before the move, and no upload lives that
+    // long. The re-read is belt-and-braces here.
+    let revalidating: Promise<void> | null = null;
+    const freshLiveSet = async (): Promise<{ has(sha: string): boolean }> => {
+      if (Date.now() - lastPurgeRevalidateAt >= TRASH_PURGE_REVALIDATE_MS) {
+        revalidating ??= (async () => { await revalidate(); lastPurgeRevalidateAt = Date.now(); })()
+          .finally(() => { revalidating = null; });
+        await revalidating;
+      }
+      return relive;
+    };
+    const purge = async (pending: Array<{ key: string; sha: string; size: number }>): Promise<string | undefined> => {
+      if (!pending.length || opts.dryRun) return undefined;
       const fence = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
       if (fence) return fence;
-      // At most once a minute, not per batch. Every purge candidate has sat in
-      // trash >= TRASH_PURGE_MIN_AGE_DAYS; a manifest that could still name it
-      // would have had to dedup onto it in chunks/ before the move, and no
-      // upload lives that long. The re-read is belt-and-braces here, and per
-      // batch it was ~19 k live-manifest queries (~80 k rows each) a night.
-      let latest: { has(sha: string): boolean } = relive;
-      if (Date.now() - lastPurgeRevalidateAt >= TRASH_PURGE_REVALIDATE_MS) {
-        try { latest = await revalidate(); }
-        catch (e: any) { return `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`; }
-        lastPurgeRevalidateAt = Date.now();
-      }
+      let latest: { has(sha: string): boolean };
+      try { latest = await freshLiveSet(); }
+      catch (e: any) { return `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`; }
       const doomed = pending.filter((p) => !latest.has(p.sha));
       const res = await deleteObjectsBatch(cfg, doomed.map((p) => p.key));
       const failed = new Set(res.errors.map((e) => e.slice(0, e.lastIndexOf(': '))));
       for (const d of doomed) if (!failed.has(d.key)) { tPurged++; tPurgedBytes += d.size; }
       if (res.errors.length) console.warn(`[cas-gc-s3] trash purge: ${res.errors.length} key(s) refused, e.g. ${res.errors[0]}`);
-      pending.length = 0;
       return undefined;
     };
-    let after: string | undefined;
-    try {
-      for (;;) {
-        const durationStop = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
-        if (durationStop) { tStop = durationStop; break; }
-        const mem = sweepMemoryAbort(await readOwnMemory());
-        if (mem) { tStop = mem; break; }
-        const page: any = await defClient.list({ prefix: trashPrefix, maxKeys: 1000, ...(after ? { startAfter: after } : {}) });
-        const contents: any[] = page?.contents ?? [];
-        for (const obj of contents) {
-          const key: string = obj.key;
-          tScanned++;
-          const sha = key.slice(key.lastIndexOf('/') + 1);
-          const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-          if (!trashPurgeable({ sha, lastModifiedMs: lm }, (x) => live.has(x) || relive.has(x), now)) continue;
-          const size = typeof obj.size === 'number' ? obj.size : 0;
-          tPurgeable++; tPurgeableBytes += size;
-          pending.push({ key, sha, size });
-          if (pending.length >= TRASH_PURGE_BATCH) {
-            const stop = await purge();
-            if (stop) { tStop = stop; break; }
+    // SHARDED, CONCURRENT. Trash keys are <trash>/<sha[:2]>/<sha> (trashKeyFor),
+    // so the 256 two-hex prefixes partition it exactly. One listing and one
+    // DeleteObjects at a time managed ~170 objects/s on prod (2026-09-30: a
+    // third of 19.7 M in ten hours); TRASH_PURGE_CONCURRENCY shards at once
+    // divide that wall time without changing a single decision. A key outside
+    // a two-hex shard is never listed and so never purged — the safe direction.
+    const shards = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+    let nextShard = 0;
+    const purgeWorker = async () => {
+      while (!tStop) {
+        const i = nextShard++;
+        if (i >= shards.length) return;
+        const pending: Array<{ key: string; sha: string; size: number }> = [];
+        // Listed under trashPrefix itself (vol/gc.test.ts pins every LIST in
+        // this file to chunkPrefix or trashPrefix), starting just before this
+        // shard's first key and stopping at the first key past it.
+        const shardKeys = `${trashPrefix}${shards[i]!}/`;
+        let after: string = `${trashPrefix}${shards[i]!}`;
+        let leftShard = false;
+        for (;;) {
+          if (tStop) return;
+          const durationStop = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
+          if (durationStop) { tStop ??= durationStop; return; }
+          const mem = sweepMemoryAbort(await readOwnMemory());
+          if (mem) { tStop ??= mem; return; }
+          const page: any = await defClient.list({ prefix: trashPrefix, maxKeys: 1000, startAfter: after });
+          const contents: any[] = page?.contents ?? [];
+          for (const obj of contents) {
+            const key: string = obj.key;
+            if (!key.startsWith(shardKeys)) { leftShard = true; break; }
+            tScanned++;
+            const sha = key.slice(key.lastIndexOf('/') + 1);
+            const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
+            if (!trashPurgeable({ sha, lastModifiedMs: lm }, (x) => live.has(x) || relive.has(x), now)) continue;
+            const size = typeof obj.size === 'number' ? obj.size : 0;
+            tPurgeable++; tPurgeableBytes += size;
+            pending.push({ key, sha, size });
+            if (pending.length >= TRASH_PURGE_BATCH) {
+              const stop = await purge(pending.splice(0));
+              if (stop) { tStop ??= stop; return; }
+            }
           }
+          if (leftShard || !page?.isTruncated || !contents.length) break;
+          after = contents[contents.length - 1].key;
         }
-        if (tStop) break;
-        if (!page?.isTruncated || !contents.length) break;
-        after = contents[contents.length - 1].key;
+        const stop = await purge(pending.splice(0));
+        if (stop) { tStop ??= stop; return; }
       }
-      if (!tStop) tStop = await purge();
+    };
+    try {
+      await Promise.all(Array.from({ length: TRASH_PURGE_CONCURRENCY }, purgeWorker));
     } catch (e: any) {
-      tStop = `trash purge failed (stopped, fail-closed): ${e?.message ?? e}`;
+      tStop ??= `trash purge failed (stopped, fail-closed): ${e?.message ?? e}`;
     }
     Object.assign(trash, {
       trashScanned: tScanned, trashPurgeable: tPurgeable, trashPurgeableBytes: tPurgeableBytes,
@@ -2159,6 +2208,15 @@ export function startCasChunkGc(): void {
   // unsetting PT_S3_*, which is shared with templates and backups — so the only
   // lever during the OOM incident was a deploy. One env var is the difference
   // between "restart the CP with a flag" and "ship code at 4 AM".
+  // Checked before the out-of-process return: the oneshot sweep only logs when
+  // disabled, so this per-boot reminder is the one that reaches a human.
+  if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
+    capabilityLost('cas.gc.disabled',
+      'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
+      + 'this is set: host disks fill until builds and boots fail with ENOSPC, which presents as a host '
+      + 'fault rather than as configuration. Intended as a temporary incident lever — unset it.');
+    return;
+  }
   // OUT OF PROCESS by default. 2026-09-29: a sweep run on this process pinned
   // the API's single event loop — ~73 GB of live manifests parsed as JSON with
   // 16 reads in flight — and API p50 went from 38 ms to 3 s (p95 9.8 s) until
@@ -2170,13 +2228,6 @@ export function startCasChunkGc(): void {
   if (process.env.PT_CAS_GC_IN_PROCESS !== '1') {
     console.log('[cas-gc-s3] the nightly sweep runs out of process (platinum-cas-gc.timer); '
       + 'PT_CAS_GC_IN_PROCESS=1 runs it on this process instead');
-    return;
-  }
-  if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
-    capabilityLost('cas.gc.disabled',
-      'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
-      + 'this is set: host disks fill until builds and boots fail with ENOSPC, which presents as a host '
-      + 'fault rather than as configuration. Intended as a temporary incident lever — unset it.');
     return;
   }
   void preflightS3Access();
@@ -2287,10 +2338,10 @@ function reportAbort(reason: string | undefined): void {
     return;
   }
   capabilityLost('cas.gc.aborted',
-    `the S3 chunk sweep fail-closed and reclaimed nothing: ${why}. Dead chunks accumulate for as `
-    + 'long as this persists, and because the sweep is fail-closed it will keep aborting on its own '
-    + 'rather than recovering. First visible symptom is the object-storage bill or a host disk '
-    + 'filling, days later.',
+    `the S3 chunk sweep fail-closed and reclaimed nothing: ${why}. The next nightly run retries from `
+    + 'scratch, so a one-off object-store fault clears by itself; the same reason on consecutive nights '
+    + 'means it will not, and dead chunks accumulate meanwhile. First visible symptom is the '
+    + 'object-storage bill or a host disk filling, days later.',
     { reason: why });
 }
 

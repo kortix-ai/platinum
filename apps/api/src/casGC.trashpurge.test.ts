@@ -43,6 +43,8 @@ const trash = [
   { key: `t/chunks-trash/cc/${DEAD_YOUNG}`, size: 40, lastModified: new Date(now - 2 * DAY) },
   { key: `t/chunks-trash/dd/${RELIVE}`, size: 80, lastModified: new Date(now - 30 * DAY) },
   { key: `t/chunks-trash/ee/${DEAD_OLD2}`, size: 160, lastModified: new Date(now - 15 * DAY) },
+  { key: `t/chunks-trash/ee/${'e'.repeat(63)}f`, size: 320, lastModified: new Date(now - 15 * DAY) },
+  { key: `t/chunks-trash/ee/${'e'.repeat(62)}ff`, size: 640, lastModified: new Date(now - 15 * DAY) },
 ];
 mock.module('./db/client', () => ({ sql }));
 mock.module('./regions', () => ({ myDatacenters: () => null }));
@@ -64,9 +66,10 @@ mock.module('./s3', () => ({
           ? { contents: [{ key: `t/chunks/99/${'9'.repeat(64)}`, size: 1, lastModified: new Date(now - 30 * DAY) }], isTruncated: false }
           : { contents: [], isTruncated: false };
       }
-      // Two pages, so the purge has to follow startAfter.
-      const rest = trash.filter((t) => !o.startAfter || t.key > o.startAfter);
-      return { contents: rest.slice(0, 3), isTruncated: rest.length > 3 };
+      // Honour the prefix (the purge lists one two-hex shard at a time) and
+      // page by two, so the purge has to follow startAfter.
+      const rest = trash.filter((t) => t.key.startsWith(o.prefix) && (!o.startAfter || t.key > o.startAfter));
+      return { contents: rest.slice(0, 2), isTruncated: rest.length > 2 };
     },
   }),
 }));
@@ -83,26 +86,26 @@ afterAll(() => { server.stop(true); __setBatchDeleteImpl(null); delete process.e
 test('purges only old trash that no live manifest references', async () => {
   const r = await runCasChunkGc({ dryRun: false });
   expect(r.ran).toBe(true);
-  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/dd/${RELIVE}`, `t/chunks-trash/ee/${DEAD_OLD2}`].sort());
+  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/dd/${RELIVE}`, `t/chunks-trash/ee/${DEAD_OLD2}`, `t/chunks-trash/ee/${'e'.repeat(63)}f`, `t/chunks-trash/ee/${'e'.repeat(62)}ff`].sort());
   expect(deleted).not.toContain(`t/chunks-trash/aa/${LIVE}`);      // live: the reader's fallback
   expect(deleted).not.toContain(`t/chunks-trash/cc/${DEAD_YOUNG}`); // younger than the floor
-  expect(r.trashScanned).toBe(5);
-  expect(r.trashPurged).toBe(3);
-  expect(r.trashPurgedBytes).toBe(20 + 80 + 160);
+  expect(r.trashScanned).toBe(7);
+  expect(r.trashPurged).toBe(5);
+  expect(r.trashPurgedBytes).toBe(20 + 80 + 160 + 320 + 640);
 });
 
 test('A MANIFEST PUBLISHED DURING THE PURGE SPARES ITS CHUNKS', async () => {
   publishDuringPurge = true;
   const r = await runCasChunkGc({ dryRun: false });
   expect(deleted).not.toContain(`t/chunks-trash/dd/${RELIVE}`);
-  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/ee/${DEAD_OLD2}`].sort());
-  expect(r.trashPurged).toBe(2);
+  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/ee/${DEAD_OLD2}`, `t/chunks-trash/ee/${'e'.repeat(63)}f`, `t/chunks-trash/ee/${'e'.repeat(62)}ff`].sort());
+  expect(r.trashPurged).toBe(4);
 });
 
 test('a dry run reports the purge and deletes nothing', async () => {
   const r = await runCasChunkGc({ dryRun: true });
   expect(deleted).toEqual([]);
-  expect(r.trashPurgeable).toBe(3);
+  expect(r.trashPurgeable).toBe(5);
   expect(r.trashPurged).toBe(0);
 });
 
@@ -128,6 +131,11 @@ test('THE PURGE DOES NOT WAIT ON THE CHUNK PASS — a stopped chunk pass still p
   chunkPassBlocked = true; // a host lags cas_trash_v: the chunk pass's gate closes
   const r = await runCasChunkGc({ dryRun: false });
   expect(r.freed).toBe(0);
-  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/dd/${RELIVE}`, `t/chunks-trash/ee/${DEAD_OLD2}`].sort());
-  expect(r.trashPurged).toBe(3);
+  expect(deleted.sort()).toEqual([`t/chunks-trash/bb/${DEAD_OLD}`, `t/chunks-trash/dd/${RELIVE}`, `t/chunks-trash/ee/${DEAD_OLD2}`, `t/chunks-trash/ee/${'e'.repeat(63)}f`, `t/chunks-trash/ee/${'e'.repeat(62)}ff`].sort());
+  expect(r.trashPurged).toBe(5);
+});
+
+test('shards are purged concurrently and completely — every shard listed, none twice', async () => {
+  const r = await runCasChunkGc({ dryRun: true });
+  expect(r.trashScanned).toBe(7); // each key listed exactly once across 256 shard listings
 });
