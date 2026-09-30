@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // memStore is an in-memory BlockStore.
@@ -197,5 +198,61 @@ func TestLayeredWritesMatchModel(t *testing.T) {
 				t.Fatal("committed base diverges from model")
 			}
 		})
+	}
+}
+
+// A hold waits out the commit in flight and then holds for its whole
+// duration: a commit slower than the hold must not use it up, or a
+// cadence commit runs while the sync that asked for it applies.
+func TestHoldCountsFromAfterTheCommitInFlight(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.commitMu.Lock() // a commit in flight
+	returned := make(chan struct{})
+	go func() {
+		m.Hold(300 * time.Millisecond)
+		close(returned)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if !m.held(time.Now()) {
+		t.Fatal("no hold while waiting for the commit in flight: a cadence commit can start behind it")
+	}
+	time.Sleep(400 * time.Millisecond) // the commit outlasts the hold asked for
+	m.commitMu.Unlock()
+	<-returned
+	if !m.held(time.Now()) {
+		t.Fatal("the hold had lapsed when Hold returned")
+	}
+	if m.held(time.Now().Add(350 * time.Millisecond)) {
+		t.Fatal("the hold outlasts what was asked")
+	}
+
+	// A renewal of a live hold does not wait for a commit in flight.
+	m.commitMu.Lock()
+	renewed := make(chan struct{})
+	go func() {
+		m.Hold(time.Second)
+		close(renewed)
+	}()
+	select {
+	case <-renewed:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("a renewal waited for the commit in flight")
+	}
+	m.commitMu.Unlock()
+	m.Hold(0)
+
+	// Released while it waited (the sync gave up): it stays released.
+	m.commitMu.Lock()
+	returned = make(chan struct{})
+	go func() {
+		m.Hold(time.Second)
+		close(returned)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	m.Hold(0)
+	m.commitMu.Unlock()
+	<-returned
+	if m.held(time.Now()) {
+		t.Fatal("a released hold came back once the commit in flight ended")
 	}
 }

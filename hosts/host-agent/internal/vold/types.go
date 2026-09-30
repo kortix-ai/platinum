@@ -377,6 +377,10 @@ type AdoptEntry struct {
 	Vid     string `json:"vid"`
 	Size    int64  `json:"size"`
 	MtimeMs int64  `json:"mtimeMs"`
+	// Ino, when known, must match too: the sync gives a copy head's mtime,
+	// so size and mtime alone could also describe a file the guest wrote
+	// over it and dated back (a restore, rsync -t).
+	Ino uint64 `json:"ino,omitempty"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold
