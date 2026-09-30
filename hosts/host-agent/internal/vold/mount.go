@@ -675,13 +675,30 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 // MaxHold bounds a commit hold, whatever the caller asks.
 const MaxHold = 60 * time.Second
 
-// Hold keeps commits from starting for d (0 ends a hold).
+// Hold keeps commits from starting for d (0 ends a hold). A hold returns
+// once no commit is in flight: the sync that asked for it compares the
+// mount's base with the commit it diffed from, and a background commit
+// still uploading would land after that check with the guest's newest
+// writes, which the sync then also moves aside (two conflict copies of one
+// write).
 func (m *Mount) Hold(d time.Duration) {
 	if d <= 0 {
 		m.holdUntil.Store(0)
 		return
 	}
 	m.holdUntil.Store(time.Now().Add(min(d, MaxHold)).UnixNano())
+	m.commitMu.Lock()
+	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+}
+
+// cadenceCommit reports a commit the background cadence started, not a
+// caller: one a hold keeps from running.
+func (o CommitOpts) cadenceCommit() bool {
+	switch o.Reason {
+	case "background", "flush", "retry", "pending":
+		return true
+	}
+	return false
 }
 
 func (m *Mount) held(now time.Time) bool {

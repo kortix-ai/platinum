@@ -286,6 +286,11 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 			m.d.alert("vold.commit_panic", err, map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
 		}
 	}()
+	if o.cadenceCommit() && m.held(time.Now()) {
+		// The cadence decided before a hold began: it runs after the hold.
+		base := m.BaseRef()
+		return CommitResult{Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base}, nil
+	}
 	res, err = m.drainFrozen(ctx)
 	if err != nil {
 		return res, err
