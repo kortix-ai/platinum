@@ -259,7 +259,9 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       // A drive-mode sync diffs the mount's last commit against head: head
       // has to contain that commit first, or the mount's newest changes read
       // as deleted by head. Wait for the mount's own merges to land.
-      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => !(await mountMergePending(mountId)));
+      // null keeps waiting: waitUntil returns any other value at once, so a
+      // bare `false` for "still pending" ended the wait on its first read.
+      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true));
       if (!settled) out.unsettled = true;
     }
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, row.v.id)).limit(1);

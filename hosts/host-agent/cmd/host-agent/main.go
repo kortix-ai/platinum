@@ -2796,6 +2796,13 @@ func handle(ctx context.Context, c hostCommand) {
 		// since released it (post-resume steps) is still a command in flight, and
 		// a start that arrives after the second check waits on the lock and then
 		// finds the jail gone.
+		// A drive-mode sync is no reason to wait: the delete commits and
+		// closes the mounts itself. Cancel it and give it a moment to let go.
+		if volCancelSyncs(p.SandboxID) {
+			for deadline := time.Now().Add(5 * time.Second); sandboxBusyElsewhere(p.SandboxID) && time.Now().Before(deadline); {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
 		if sandboxBusyElsewhere(p.SandboxID) {
 			errMsg = sandboxDeleteDeferral(p.SandboxID)
 			break
@@ -4896,10 +4903,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// the floor, which the CP's cordon and disk alerts already report, and
 		// every due sandbox would otherwise page once per attempt. The CP files
 		// it warn. See isDataDiskHeadroomDeferral.
+		// AND a cas.gc that aborted fail-closed on an S3/CP timeout: nothing was
+		// deleted and the next run starts over. See isTransientCasGcAbort.
 		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
 			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) &&
-			!isTemplateVolumeRefusal(result) {
+			!isTransientCasGcAbort(c.Op, errMsg) && !isTemplateVolumeRefusal(result) && !isVolumeBusyRefusal(result) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {

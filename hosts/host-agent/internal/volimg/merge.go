@@ -275,7 +275,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			continue // R9
 		}
 		if d.B.Type != TypeDir {
-			if cur.Type == d.B.Type && cur.Vid == d.B.Vid {
+			if cur.Type == d.B.Type && (cur.Vid == d.B.Vid || sameLink(cur, d.B)) {
 				h.remove(p) // R7
 				plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 			} else {
@@ -455,6 +455,12 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		default:
 			// Both non-dirs: R2 when someone changed (or created) it after my base.
 			if w.B == nil || cur.Vid != w.B.Vid || cur.Type != w.B.Type {
+				if sameLink(&me, cur) {
+					// The same link. A symlink has no content vid, so a copy
+					// of head's link reads as this job's own; kept as a
+					// conflict, the copy synced back and conflicted again.
+					continue
+				}
 				if o.KeepBoth {
 					cp, err := conflictPath(ctx, h, p, me.Vid)
 					if err != nil {
@@ -473,6 +479,13 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: p, Entry: &me})
 	}
 	return plan, nil
+}
+
+// sameLink reports whether two entries are symlinks to the same target. A
+// link has no content vid: a mount's copy of head's link carries that
+// mount's vid, so comparing vids made the copy read as a different link.
+func sameLink(a, b *Entry) bool {
+	return a.Type == TypeSymlink && b.Type == TypeSymlink && a.Target == b.Target
 }
 
 // conflictPath names the copy of a conflicting file: "notes (conflict
