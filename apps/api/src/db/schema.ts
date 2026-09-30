@@ -3687,12 +3687,17 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
 // crossing down, and must re-arm only after the balance recovers.
 export const billingNotifications = pgTable('billing_notifications', {
   orgId:            text('org_id').notNull().references(() => bauthOrganization.id),
-  // 'balance_low' | 'credits_exhausted' | 'topup_failed' | 'topup_requires_action'
+  // 'balance_low' | 'credits_exhausted' | 'topup_failed' | 'topup_requires_action' | 'topup_cap_reached'
   kind:             text('kind').notNull(),
   notifiedAt:       timestamp('notified_at', { withTimezone: true }).defaultNow().notNull(),
   balanceAtNotify:  bigint('balance_at_notify', { mode: 'number' }),
   // Set when the condition clears, which re-arms the notification.
   clearedAt:        timestamp('cleared_at', { withTimezone: true }),
+  // Auto top-up pause notices only: when the email went out, and when it was last
+  // tried. A claimed notice with no deliveredAt is retried by the sweep, so a mail
+  // outage delays the notice instead of losing it. NULL on every other kind.
+  deliveredAt:          timestamp('delivered_at', { withTimezone: true }),
+  deliveryAttemptedAt:  timestamp('delivery_attempted_at', { withTimezone: true }),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.kind] }),
 }));
