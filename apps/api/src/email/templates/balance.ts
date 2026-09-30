@@ -12,6 +12,11 @@
 //                        now, and running ones are STOPPED (never deleted, disk
 //                        kept) once the negative-grace window expires — so this
 //                        mail carries the deadline.
+//   topup_paused       — auto top-up stopped charging the saved card: a decline,
+//                        a card that needs authentication, or the daily limit.
+//                        Sent by autoTopup.ts when the pause is recorded, so an
+//                        unattended workload hears about it before the balance
+//                        runs out rather than after.
 //
 // The hero mirrors usageLimit.ts: a flat banner tinted by severity, carrying a
 // square badge with a severity glyph, the balance and the level.
@@ -31,6 +36,19 @@ export type BalanceEmailProps =
       graceMinutes: number;
       /** negative_since + graceMinutes, ISO. Null when the clock hasn't started. */
       graceDeadlineIso: string | null;
+      manageUrl: string;
+      recipientEmail: string;
+    }
+  | {
+      kind: 'topup_paused';
+      balanceUsd: number;
+      /** What happened, in the customer's terms. */
+      cause: 'authentication' | 'card' | 'daily_cap' | 'other';
+      /** Server reason text, shown verbatim as the detail line. */
+      reason: string;
+      /** daily_cap only: the limit, and roughly when charging resumes (ISO). */
+      dailyCapUsd?: number;
+      resumesAtIso?: string | null;
       manageUrl: string;
       recipientEmail: string;
     };
@@ -85,32 +103,63 @@ type Sev = { color: string; tint: string; rgb: string; glyph: string; label: str
 const SEV = {
   amber: { color: '#fde08a', tint: '#343024', rgb: '245,158,11', glyph: '◔', label: 'Low credits' },
   block: { color: '#dc2626', tint: '#2f1214', rgb: '220,38,38',  glyph: '⊘', label: 'Credits exhausted' },
+  paused: { color: '#fde08a', tint: '#343024', rgb: '245,158,11', glyph: '‖', label: 'Auto top-up paused' },
 } satisfies Record<string, Sev>;
+
+/** What each pause means and what, if anything, the customer has to do. */
+function pausedCopy(p: Extract<BalanceEmailProps, { kind: 'topup_paused' }>): { subject: string; heading: string; body: string; preview: string; cta: string } {
+  const bal = `<span style="color:${C.text};">${usd(p.balanceUsd)}</span>`;
+  if (p.cause === 'daily_cap') {
+    const cap = p.dailyCapUsd != null ? usd(p.dailyCapUsd) : 'its daily maximum';
+    const when = p.resumesAtIso ? ` from about <span style="color:${C.text};">${esc(stampUtc(p.resumesAtIso))}</span>` : '';
+    return {
+      subject: 'Auto top-up reached its daily limit',
+      heading: 'Auto top-up reached its daily limit',
+      body: `Auto top-up has charged ${esc(cap)} in the last 24 hours, the most it will charge in one day. It resumes on its own${when}; there is nothing to turn back on. Your balance is ${bal}. If it runs out before then, add credits manually.`,
+      preview: `Auto top-up charged its ${cap} daily maximum and resumes on its own. Balance ${usd(p.balanceUsd)}.`,
+      cta: 'Review billing',
+    };
+  }
+  const fix = p.cause === 'authentication'
+    ? 'Your bank asked for the card to be authenticated, which an automatic charge cannot do. Add the card again under Payment methods (you authenticate it as you add it), then turn auto top-up back on.'
+    : p.cause === 'card'
+      ? 'The card was declined, so we stopped retrying it. Add a working card under Payment methods, then turn auto top-up back on.'
+      : 'Check the saved card under Payment methods, then turn auto top-up back on.';
+  return {
+    subject: 'Auto top-up is paused — action needed',
+    heading: 'Auto top-up is paused',
+    body: `We could not charge your saved card (${esc(p.reason)}), so auto top-up has stopped and will not retry on its own. Your balance is ${bal}. ${fix}`,
+    preview: `We could not charge your saved card and auto top-up has stopped. Balance ${usd(p.balanceUsd)}.`,
+    cta: 'Fix payment method',
+  };
+}
 
 export function renderBalanceEmail(p: BalanceEmailProps): { subject: string; html: string; text: string } {
   const exhausted = p.kind === 'credits_exhausted';
-  const s = exhausted ? SEV.block : SEV.amber;
+  const paused = p.kind === 'topup_paused' ? pausedCopy(p) : null;
+  const s = exhausted ? SEV.block : paused ? SEV.paused : SEV.amber;
 
-  const subject = exhausted
+  const subject = paused ? paused.subject : exhausted
     ? 'Out of credits — new sandboxes are blocked'
     : `Low credits — ${usd(p.balanceUsd)} remaining`;
 
-  const heading = exhausted ? 'Your credit balance is exhausted' : 'Your credit balance is running low';
+  const heading = paused ? paused.heading : exhausted ? 'Your credit balance is exhausted' : 'Your credit balance is running low';
 
-  const eyebrow = exhausted ? 'Credits exhausted' : 'Low credits';
+  const eyebrow = paused ? 'Auto top-up' : exhausted ? 'Credits exhausted' : 'Low credits';
+  const ctaLabel = paused ? paused.cta : 'Add credits';
 
   // What happens next, in plain terms. The stop/delete distinction is the single
   // most important sentence in this email: sandboxes are STOPPED, disk is kept,
   // and a top-up brings them back — nothing is ever deleted for non-payment.
-  const graceLine = exhausted
+  const graceLine = p.kind === 'credits_exhausted'
     ? (p.graceDeadlineIso
         ? `Running sandboxes keep going for another ${esc(humanMinutes(p.graceMinutes))} — until <span style="color:${C.text};">${esc(stampUtc(p.graceDeadlineIso))}</span> — and are then <span style="color:${C.text};">stopped</span>.`
         : `Running sandboxes are <span style="color:${C.text};">stopped</span> once the ${esc(humanMinutes(p.graceMinutes))} grace window from going negative expires.`)
     : '';
 
-  const body = exhausted
+  const body = paused ? paused.body : p.kind === 'credits_exhausted'
     ? `Your balance is <span style="color:${C.text};">${usd(p.balanceUsd)}</span>. New sandboxes, starts, resumes, clones and forks are refused until you add credits. ${graceLine}`
-    : `Your balance is <span style="color:${C.text};">${usd(p.balanceUsd)}</span>, below the <span style="color:${C.text};">${usd(p.thresholdUsd)}</span> low-credit threshold. Nothing is blocked yet — at ${usd(0)} new sandboxes are refused and running ones are stopped after a grace window.`;
+    : p.kind === 'balance_low' ? `Your balance is <span style="color:${C.text};">${usd(p.balanceUsd)}</span>, below the <span style="color:${C.text};">${usd(p.thresholdUsd)}</span> low-credit threshold. Nothing is blocked yet — at ${usd(0)} new sandboxes are refused and running ones are stopped after a grace window.` : '';
 
   // Reassurance block, exhausted only. Data loss is the fear this defuses.
   const reassure = exhausted
@@ -121,9 +170,9 @@ export function renderBalanceEmail(p: BalanceEmailProps): { subject: string; htm
 
   // Preview line — the balance and what it means, since the subject already
   // carries the headline.
-  const preview = exhausted
+  const preview = paused ? paused.preview : p.kind === 'credits_exhausted'
     ? `Balance ${usd(p.balanceUsd)}. Running sandboxes are stopped after the grace window, never deleted, and the disk is kept.`
-    : `Balance ${usd(p.balanceUsd)}, below your ${usd(p.thresholdUsd)} low-credit threshold. Nothing is blocked yet; at ${usd(0)} new sandboxes are refused.`;
+    : p.kind === 'balance_low' ? `Balance ${usd(p.balanceUsd)}, below your ${usd(p.thresholdUsd)} low-credit threshold. Nothing is blocked yet; at ${usd(0)} new sandboxes are refused.` : '';
 
   const url = esc(p.manageUrl);
   const to = esc(p.recipientEmail);
@@ -189,7 +238,7 @@ ${preheader(preview)}
         <!-- CTA -->
         <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;">
           <tr><td bgcolor="${C.metalA}" style="background:${C.metalA};background-color:${C.metalA};border-radius:0;">
-            <a href="${url}" target="_blank" style="display:inline-block;padding:12px 22px;font-family:${MONO};font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#0a0a0c;text-decoration:none;">Add credits</a>
+            <a href="${url}" target="_blank" style="display:inline-block;padding:12px 22px;font-family:${MONO};font-size:12px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#0a0a0c;text-decoration:none;">${esc(ctaLabel)}</a>
           </td></tr>
         </table>
         <p style="font-family:${MONO};font-size:12px;line-height:1.6;color:${C.faint};margin:0 0 4px;">Or paste this link into your browser:</p>
@@ -216,7 +265,7 @@ ${preheader(preview)}
         'Stopped sandboxes are never deleted for non-payment: the disk is kept and each one starts again where it left off as soon as the balance is positive.', '',
         `Add credits: ${p.manageUrl}`,
       ].join('\n')
-    : [heading, '', stripped(body), '', `Add credits: ${p.manageUrl}`].join('\n');
+    : [heading, '', stripped(body), '', `${ctaLabel}: ${p.manageUrl}`].join('\n');
 
   return { subject, html, text };
 }
