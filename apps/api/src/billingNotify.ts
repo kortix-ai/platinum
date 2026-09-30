@@ -427,3 +427,48 @@ async function deliver(n: BalanceNotification): Promise<void> {
     }));
   }
 }
+
+// ── auto top-up pauses ──────────────────────────────────────────────────────
+// Unlike the balance notices above, these are NOT gated on enforcement: a pause
+// means a charge the customer asked for did not happen, which matters whether or
+// not a negative balance would block them. The caller (autoTopup.ts) has already
+// claimed the (org, kind) row, so this only delivers.
+
+export type TopupPauseCause = 'authentication' | 'card' | 'daily_cap' | 'other';
+
+export async function deliverTopupPaused(n: {
+  orgId: string; cause: TopupPauseCause; reason: string; balanceMicros: number;
+  dailyCapUsd?: number; resumesAtIso?: string | null;
+}): Promise<void> {
+  try {
+    const balanceUsd = n.balanceMicros / 1_000_000;
+    fireWebhook(n.orgId, 'billing.auto_topup_paused', {
+      cause: n.cause,
+      reason: n.reason,
+      balance_micros: n.balanceMicros,
+      balance_usd: balanceUsd,
+      // Only a daily-limit pause lifts itself; every other one waits for the
+      // customer to fix the card and turn auto top-up back on.
+      resumes_automatically: n.cause === 'daily_cap',
+      ...(n.cause === 'daily_cap' ? { daily_cap_usd: n.dailyCapUsd ?? null, resumes_at: n.resumesAtIso ?? null } : {}),
+    });
+    const emails = await billingContactEmails(n.orgId);
+    if (!emails.length) {
+      console.warn(`[billing-notify] ${n.orgId}/auto_topup_paused: no owner/admin email — webhook only`);
+      return;
+    }
+    for (let i = 0; i < emails.length; i += SEND_CONCURRENCY) {
+      await Promise.all(emails.slice(i, i + SEND_CONCURRENCY).map((to) => {
+        const m = renderBalanceEmail({
+          kind: 'topup_paused', balanceUsd, cause: n.cause, reason: n.reason,
+          dailyCapUsd: n.dailyCapUsd, resumesAtIso: n.resumesAtIso ?? null,
+          manageUrl: manageUrl(), recipientEmail: to,
+        });
+        return sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'billing-topup' })
+          .catch(() => ({ sent: false }));
+      }));
+    }
+  } catch (e: any) {
+    console.warn(`[billing-notify] ${n.orgId}/auto_topup_paused: ${e?.message ?? e}`);
+  }
+}

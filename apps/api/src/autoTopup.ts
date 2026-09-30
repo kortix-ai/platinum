@@ -64,6 +64,7 @@ import { getPaymentMethodById, markPaymentMethodGone } from './paymentMethods';
 import { billingAudit } from './billingOrders';
 import { attachInvoiceToAttempt, invoicePaymentIntentId, upsertInvoice } from './billingInvoices';
 import { maybeEvaluateOrg } from './tierUpgrade';
+import { deliverTopupPaused, type TopupPauseCause } from './billingNotify';
 
 export type AttemptState = 'pending' | 'processing' | 'succeeded' | 'failed' | 'requires_action' | 'canceled';
 
@@ -284,6 +285,11 @@ async function findCandidates(cfg: TopupConfig): Promise<Candidate[]> {
                  OR ta.created_at > now() - make_interval(mins => ${cfg.cooldownMin}::int)))
        AND (SELECT COUNT(*) FROM topup_attempts ta
              WHERE ta.org_id = ca.org_id AND ta.created_at > now() - interval '24 hours') < ${cfg.maxAttempts}
+       -- Paused on the daily cap: no room left for a minimum top-up.
+       AND (${cfg.dailyCapCents}::bigint = 0
+            OR (SELECT COALESCE(SUM(ta.charge_cents), 0) FROM topup_attempts ta
+                 WHERE ta.org_id = ca.org_id AND ta.state = 'succeeded'
+                   AND ta.created_at > now() - interval '24 hours') + ${capFloorCents(cfg)} <= ${cfg.dailyCapCents})
      ORDER BY ca.balance_micros ASC
      LIMIT ${MAX_ORGS_PER_CYCLE}
   `) as any[];
@@ -485,7 +491,7 @@ async function voidInvoiceBestEffort(orgId: string, invoiceId: string | null): P
  *  the transaction — suspendAutoTopup() writes the very row we hold locked, from a
  *  different pooled connection, which would deadlock against ourselves. */
 type ClaimDecision =
-  | { kind: 'claimed'; chargeCents: number; creditMicros: number }
+  | { kind: 'claimed'; chargeCents: number; creditMicros: number; capReachedAfter: boolean }
   | { kind: 'skipped' }
   | { kind: 'cap_exhausted'; chargedCents24h: number; wouldChargeCents: number; remainingCents: number };
 
@@ -560,12 +566,18 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
   }
 
   if (decision.kind === 'cap_exhausted') {
+    // THE DAILY-CAP CONTRACT: the cap bounds money per rolling 24h; it is not a
+    // failure. Charging pauses and resumes by itself once the window frees
+    // enough headroom for a minimum top-up — the customer is told once, and has
+    // nothing to re-enable. It used to SUSPEND, which needed a manual re-enable,
+    // and a re-enable inside the same window simply suspended again.
+    // (findCandidates already skips capped accounts; reaching here means the cap
+    // filled between that read and this lock.)
     console.warn(
-      `[topup] org=${orgId} suspend: daily cap exhausted (charged ${decision.chargedCents24h}¢ of ` +
-      `${cfg.dailyCapCents}¢, ${decision.remainingCents}¢ left)`,
+      `[topup] org=${orgId} paused: daily cap reached (charged ${decision.chargedCents24h}¢ of ` +
+      `${cfg.dailyCapCents}¢, ${decision.remainingCents}¢ left) — resumes when the 24h window frees headroom`,
     );
-    await suspendAutoTopup(orgId, 'daily cap exceeded');
-    await notifySuspended(orgId, 'daily cap exceeded');
+    await notifyCapReached(orgId, cfg);
     await billingAudit({
       orgId,
       action: 'billing.topup_daily_cap',
@@ -617,6 +629,7 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
     }
     if (charged.status === 'paid') {
       await settleSucceeded(orgId, attemptId, charged.piId, creditMicros, chargeCents);
+      if (decision.capReachedAfter) await notifyCapReached(orgId, cfg);
       return 'charged';
     }
     // Not paid, and Stripe did not throw. The invoice status alone cannot tell
@@ -658,6 +671,7 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
 
   if (pi?.status === 'succeeded') {
     await settleSucceeded(orgId, attemptId, pi.id, creditMicros, chargeCents);
+    if (decision.capReachedAfter) await notifyCapReached(orgId, cfg);
     return 'charged';
   }
   // Stripe normally THROWS authentication_required for off_session; a returned
@@ -752,8 +766,7 @@ async function claimUnderLock(
   let capClamped = false;
   if (cfg.dailyCapCents > 0) {
     const remaining = cfg.dailyCapCents - g.chargedCents24h;
-    const floorCents = Math.max(STRIPE_MIN_CENTS, Math.ceil(cfg.minMicros / 10_000));
-    if (remaining < floorCents) {
+    if (remaining < capFloorCents(cfg)) {
       return {
         kind: 'cap_exhausted',
         chargedCents24h: g.chargedCents24h,
@@ -790,7 +803,16 @@ async function claimUnderLock(
       ${chargeCents}, ${creditMicros}, ${idempotencyKey}, ${card.id}, now(), now()
     )
   `);
-  return { kind: 'claimed', chargeCents, creditMicros };
+  // Whether this charge leaves too little of the day's cap for another minimum
+  // top-up: the sweep tells the customer auto top-up is done for the day.
+  const capReachedAfter = cfg.dailyCapCents > 0
+    && cfg.dailyCapCents - (g.chargedCents24h + chargeCents) < capFloorCents(cfg);
+  return { kind: 'claimed', chargeCents, creditMicros, capReachedAfter };
+}
+
+/** The smallest charge worth making: Stripe's floor, or the configured minimum. */
+function capFloorCents(cfg: TopupConfig): number {
+  return Math.max(STRIPE_MIN_CENTS, Math.ceil(cfg.minMicros / 10_000));
 }
 
 interface Guards {
@@ -854,6 +876,7 @@ async function settleSucceeded(
   `);
   await clearNotification(orgId, 'topup_failed');
   await clearNotification(orgId, 'topup_requires_action');
+  await clearNotification(orgId, 'topup_cap_reached');
   console.log(
     `[topup] org=${orgId} attempt=${attemptId} CHARGED ${chargeCents}¢ → +${creditMicros}µ$ ` +
     `applied=${res.applied} balance=${res.balanceMicros}µ$ pi=${piId}`,
@@ -1114,6 +1137,7 @@ export async function recoverAutoTopup(orgId: string): Promise<{ cleared: boolea
   await clearAutoTopupSuspension(orgId);
   await clearNotification(orgId, 'topup_failed');
   await clearNotification(orgId, 'topup_requires_action');
+  await clearNotification(orgId, 'topup_cap_reached');
   if (canceled.length) {
     console.log(`[topup] org=${orgId} recovery: suspension cleared, ${canceled.length} stuck attempt(s) canceled`);
   }
@@ -1539,10 +1563,16 @@ export async function lastAttempt(orgId: string): Promise<null | {
 // the condition resolves so the next failure notifies again. Writing the row is
 // all this file does — delivery belongs to whoever owns the email surface.
 
-async function notifySuspended(orgId: string, reason: string, kind = 'topup_failed'): Promise<void> {
+async function notifySuspended(
+  orgId: string, reason: string, kind = 'topup_failed',
+  extra: { cause?: TopupPauseCause; dailyCapUsd?: number; resumesAtIso?: string | null } = {},
+): Promise<void> {
   try {
     const acct = await getAccount(orgId);
-    await db.execute(sql`
+    // The claim decides who delivers: only the write that actually (re)armed the
+    // row returns it, so one pause is one email however many paths report it,
+    // and a pause that persists re-mails at most once a day.
+    const claimed = await db.execute(sql`
       INSERT INTO billing_notifications (org_id, kind, notified_at, balance_at_notify, cleared_at)
       VALUES (${orgId}, ${kind}, now(), ${acct.balanceMicros}, NULL)
       ON CONFLICT (org_id, kind) DO UPDATE SET
@@ -1551,11 +1581,71 @@ async function notifySuspended(orgId: string, reason: string, kind = 'topup_fail
         cleared_at = NULL
       WHERE billing_notifications.cleared_at IS NOT NULL
          OR billing_notifications.notified_at < now() - interval '24 hours'
-    `);
+      RETURNING org_id
+    `) as any[];
+    if (!claimed.length) return;
     console.log(`[topup] org=${orgId} notification armed kind=${kind} reason="${reason}"`);
+    const cause: TopupPauseCause = extra.cause
+      ?? (kind === 'topup_requires_action' ? 'authentication'
+        : /declin|card|payment could not/i.test(reason) ? 'card' : 'other');
+    void deliverTopupPaused({
+      orgId, cause, reason, balanceMicros: acct.balanceMicros,
+      dailyCapUsd: extra.dailyCapUsd, resumesAtIso: extra.resumesAtIso,
+    });
   } catch (e: any) {
     console.warn(`[topup] notification write failed org=${orgId} kind=${kind}: ${e?.message ?? e}`);
   }
+}
+
+/** Auto top-up has used the day's cap. Not a suspension: it resumes by itself. */
+async function notifyCapReached(orgId: string, cfg: TopupConfig): Promise<void> {
+  const resumesAt = await capResumesAt(orgId, cfg);
+  await notifySuspended(orgId, 'daily limit reached', 'topup_cap_reached', {
+    cause: 'daily_cap', dailyCapUsd: cfg.dailyCapCents / 100, resumesAtIso: resumesAt,
+  });
+}
+
+/**
+ * When the rolling 24h window will next have room for a minimum top-up: walk the
+ * window's succeeded charges oldest first until enough of them have aged out.
+ * Null when there is no cap, or no succeeded charge to age out.
+ */
+async function capResumesAt(orgId: string, cfg: TopupConfig): Promise<string | null> {
+  if (cfg.dailyCapCents <= 0) return null;
+  try {
+    const rows = await db.execute(sql`
+      SELECT created_at + interval '24 hours' AS frees_at, charge_cents
+        FROM topup_attempts
+       WHERE org_id = ${orgId} AND state = 'succeeded' AND created_at > now() - interval '24 hours'
+       ORDER BY created_at
+    `) as any[];
+    let used = rows.reduce((t, r) => t + Number(r.charge_cents), 0);
+    for (const r of rows) {
+      used -= Number(r.charge_cents);
+      if (cfg.dailyCapCents - used >= capFloorCents(cfg)) return new Date(r.frees_at).toISOString();
+    }
+    return null;
+  } catch { return null; }
+}
+
+/**
+ * What the billing API shows next to the org's own settings: whether automatic
+ * charging is live on this deployment at all, and where the org stands against
+ * the daily cap. Without `available`, a customer could turn auto top-up on and
+ * be told it was active while the sweep never ran.
+ */
+export async function autoTopupStatus(orgId: string): Promise<{
+  available: boolean; dailyCapUsd: number | null; charged24hUsd: number; capPausedUntil: string | null;
+}> {
+  const cfg = readConfig();
+  const g = await readGuards(db, orgId, cfg.cooldownMin);
+  const capped = cfg.dailyCapCents > 0 && cfg.dailyCapCents - g.chargedCents24h < capFloorCents(cfg);
+  return {
+    available: cfgBool(K.AUTO_TOPUP),
+    dailyCapUsd: cfg.dailyCapCents > 0 ? cfg.dailyCapCents / 100 : null,
+    charged24hUsd: g.chargedCents24h / 100,
+    capPausedUntil: capped ? await capResumesAt(orgId, cfg) : null,
+  };
 }
 
 async function clearNotification(orgId: string, kind: string): Promise<void> {

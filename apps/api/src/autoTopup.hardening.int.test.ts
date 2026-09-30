@@ -43,6 +43,15 @@ mock.module('./stripe', () => ({
   }),
 }));
 
+// Capture outbound mail instead of sending it.
+const sent: any[] = [];
+mock.module('./email/client', () => ({
+  sendEmail: async (m: any) => { sent.push(m); return { sent: true }; },
+  appBaseUrl: () => 'http://localhost:3000',
+  emailEnabled: () => true,
+  emailFrom: () => ({ email: 'noreply@platinum.dev', name: 'Platinum' }),
+}));
+
 const cfg = { ...(await import('./config')) };
 const cfgOverride: Record<string, number> = {
   'billing.auto_topup_min_amount_usd': 5,
@@ -225,4 +234,35 @@ dbTest('the reaper reading back a transiently declined PaymentIntent does not su
   const [a] = (await pg!`SELECT state FROM topup_attempts WHERE id = ${id}`) as any[];
   expect(a.state).toBe('failed');
   expect(await suspendedOf(org)).toBe(false);
+});
+
+dbTest('a pause emails the billing contacts once, and not again while it persists', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  const uid = `usr_hard_${RUN}_${Math.random().toString(36).slice(2, 8)}`;
+  const email = `${uid}@example.test`;
+  await pg!`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at)
+            VALUES (${uid}, 'Owner', ${email}, true, now(), now())`;
+  await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+            VALUES (${'mem_' + uid}, ${org}, ${uid}, 'owner', now())`;
+  const decline = (id: string, evt: string) => reconcileTopupFailed({
+    id: `pi_hard_${RUN}_${evt}`, metadata: { org_id: org, topup_attempt_id: id },
+    last_payment_error: { code: 'card_declined', decline_code: 'insufficient_funds' },
+  }, evt);
+  const before = sent.length;
+
+  await decline(await strandedAttempt(org, card, 1), 'evt_mail_1');
+  await new Promise((r) => setTimeout(r, 50));             // delivery is fire-and-forget
+  const mine = () => sent.slice(before).filter((m) => m.to === email);
+  expect(mine()).toHaveLength(1);
+  expect(mine()[0].subject).toContain('Auto top-up is paused');
+
+  // A second decline reported for the same pause does not mail again.
+  await pg!`UPDATE topup_attempts SET state = 'failed' WHERE org_id = ${org}`;
+  await decline(await strandedAttempt(org, card, 1), 'evt_mail_2');
+  await new Promise((r) => setTimeout(r, 50));
+  expect(mine()).toHaveLength(1);
+
+  await pg!`DELETE FROM bauth_member WHERE user_id = ${uid}`;
+  await pg!`DELETE FROM bauth_user WHERE id = ${uid}`;
 });

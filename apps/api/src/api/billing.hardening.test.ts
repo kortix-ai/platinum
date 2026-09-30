@@ -181,6 +181,7 @@ mock.module('../paymentMethods', () => ({
 mock.module('../autoTopup', () => ({
   topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 }),
   recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return { cleared: true, canceled: 0 }; },
+  autoTopupStatus: async () => ({ available: true, dailyCapUsd: 500, charged24hUsd: 0, capPausedUntil: null }),
 }));
 
 const { billingRoute, finiteInt } = await import('./billing');
@@ -497,6 +498,11 @@ test('GET /account returns the full contract the dashboard codes against', async
       amount_usd: 50,
       payment_method: { brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2030 },
       suspended_reason: 'card declined (expired_card)',
+      // Deployment-level state, so the panel never calls a dormant sweep "active".
+      available: true,
+      daily_cap_usd: 500,
+      charged_24h_usd: 0,
+      paused_until: null,
       min_usd: 5,
       max_usd: 2000,
       min_gap_usd: 10,
