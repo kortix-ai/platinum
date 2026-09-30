@@ -346,10 +346,29 @@ func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.Hea
 	return g.mergeJob(ctx, s, view, job, sub, in, given)
 }
 
-// givenCommit is a job's Given head, loaded once per batch.
+// givenCommit is a job's Given head, loaded once per batch (img on demand).
 type givenCommit struct {
 	idx *volimg.Index
 	img *volimg.Layered
+}
+
+// lazyTree is a volimg.Tree loaded on its first lookup.
+type lazyTree func() (volimg.Tree, error)
+
+func (t lazyTree) Lookup(ctx context.Context, p string) (*volimg.Entry, bool, error) {
+	tr, err := t()
+	if err != nil {
+		return nil, false, err
+	}
+	return tr.Lookup(ctx, p)
+}
+
+func (t lazyTree) Children(ctx context.Context, dir, after string, limit int) ([]volimg.Entry, error) {
+	tr, err := t()
+	if err != nil {
+		return nil, err
+	}
+	return tr.Children(ctx, dir, after, limit)
 }
 
 func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput, given map[string]*givenCommit) (*JobResult, error) {
@@ -357,6 +376,30 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	b, m, sideMap := in.b, in.m, in.sideMap
 	side := volimg.NewLayered(ctx, st, s.org, sideMap, 1)
 	var base *volimg.Layered
+	// The head the mount last synced to, loaded once per batch: its index
+	// on first use, its image only for a SQLite comparison.
+	loadGiven := func() (*givenCommit, error) {
+		if gc := given[job.Given.CommitID]; gc != nil {
+			return gc, nil
+		}
+		idx, err := volimg.LoadIndex(ctx, st, s.org, s.vol, *job.Given)
+		if err != nil {
+			return nil, fmt.Errorf("given index: %w", err)
+		}
+		gc := &givenCommit{idx: idx}
+		given[job.Given.CommitID] = gc
+		return gc, nil
+	}
+	var givenTree volimg.Tree
+	if job.KeepBoth && job.Given != nil {
+		givenTree = lazyTree(func() (volimg.Tree, error) {
+			gc, err := loadGiven()
+			if err != nil {
+				return nil, err
+			}
+			return gc.idx, nil
+		})
+	}
 	sameSQLite := func(ctx context.Context, be, me volimg.SQLiteEntries) (bool, error) {
 		if base == nil {
 			bm, err := volimg.LoadImageAt(volimg.WithVolume(ctx, s.vol), st, s.org, in.bImg.dir, in.bImg.sha)
@@ -369,18 +412,16 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			return same, err
 		}
 		// The version the mount's last sync gave it, from that head.
-		gc := given[job.Given.CommitID]
-		if gc == nil {
-			idx, err := volimg.LoadIndex(ctx, st, s.org, s.vol, *job.Given)
-			if err != nil {
-				return false, fmt.Errorf("given index: %w", err)
-			}
+		gc, err := loadGiven()
+		if err != nil {
+			return false, err
+		}
+		if gc.img == nil {
 			gm, err := volimg.LoadImage(ctx, st, s.org, s.vol, *job.Given)
 			if err != nil {
 				return false, fmt.Errorf("given image: %w", err)
 			}
-			gc = &givenCommit{idx: idx, img: volimg.NewLayered(ctx, st, s.org, gm, 1)}
-			given[job.Given.CommitID] = gc
+			gc.img = volimg.NewLayered(ctx, st, s.org, gm, 1)
 		}
 		ge := volimg.SQLiteEntries{Path: me.Path}
 		mem := volimg.SQLiteMembers(volimg.Join(sub, me.Path))
@@ -397,7 +438,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	}
 	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, volimg.PlanOpts{
 		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),
-		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite})
+		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, Given: givenTree})
 	if err != nil {
 		return nil, err
 	}

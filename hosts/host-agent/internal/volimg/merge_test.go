@@ -302,9 +302,10 @@ func TestMergeRules(t *testing.T) {
 // "x (conflict).txt". A job's vid is its Side; Same is what SameSQLite says.
 func TestDriveMergeRules(t *testing.T) {
 	type djob struct {
-		B, M spec
-		Side string
-		Same bool
+		B, M  spec
+		Side  string
+		Same  bool
+		Given spec // the head the job's mount last synced to
 	}
 	cases := []struct {
 		name      string
@@ -452,6 +453,43 @@ func TestDriveMergeRules(t *testing.T) {
 			want:      spec{"notes-journal": "f:H", "notes-journal (conflict)": "f:S"},
 			overwrote: []string{"/notes-journal (conflict) conflict_copy"},
 		},
+		{
+			name: "a directory whose times alone moved does not bring back one head removed",
+			H:    spec{},
+			jobs: []djob{{B: spec{"d": "d:0", "d/x": "f:0", "d/y": "f:0"}, M: spec{"d": "d:S@50", "d/y": "f:0"}, Side: "S"}},
+			want: spec{},
+		},
+		{
+			name: "the sync's copy of a directory does not bring back one head removed",
+			H:    spec{},
+			jobs: []djob{{B: spec{}, M: spec{"d": "d:G", "d/e": "d:G"}, Side: "S", Given: spec{"d": "d:G", "d/e": "d:G"}}},
+			want: spec{},
+		},
+		{
+			name: "a write inside the sync's copy of a removed directory brings the directory back",
+			H:    spec{},
+			jobs: []djob{{B: spec{}, M: spec{"d": "d:G", "d/new": "f:S"}, Side: "S", Given: spec{"d": "d:G"}}},
+			want: spec{"d": "d:G", "d/new": "f:S"},
+		},
+		{
+			name: "the sync's copy of a link does not undo head's newer link",
+			H:    spec{"ln": "l:H@90:new"},
+			jobs: []djob{{B: spec{}, M: spec{"ln": "l:S@80:old"}, Side: "S", Given: spec{"ln": "l:G:old"}}},
+			want: spec{"ln": "l:H"},
+		},
+		{
+			name: "the sync's copy of a link does not bring back one head removed",
+			H:    spec{},
+			jobs: []djob{{B: spec{}, M: spec{"ln": "l:S:old"}, Side: "S", Given: spec{"ln": "l:G:old"}}},
+			want: spec{},
+		},
+		{
+			name:      "a link the mount repointed itself is its change",
+			H:         spec{"ln": "l:H@10:new"},
+			jobs:      []djob{{B: spec{}, M: spec{"ln": "l:S@80:mine"}, Side: "S", Given: spec{"ln": "l:G:old"}}},
+			want:      spec{"ln": "l:S", "ln (conflict)": "l:H"},
+			overwrote: []string{"/ln (conflict) conflict_copy"},
+		},
 	}
 	label := regexp.MustCompile(` \(conflict [^()]*\)`)
 	norm := func(s spec) spec {
@@ -494,6 +532,9 @@ func TestDriveMergeRules(t *testing.T) {
 				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil }}
 				if j.Side != "" {
 					o.SideVid = vidOf(j.Side)
+				}
+				if j.Given != nil {
+					o.Given = buildIndex(t, st, j.Given)
 				}
 				plan, err := PlanJobOpts(ctx, h, b, m, changes, "", o)
 				if err != nil {
