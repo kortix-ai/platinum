@@ -180,6 +180,38 @@ dbTest('guest caps: only a template\'s own boot counts, and a negative expires',
   expect(await templateVolumeSupport(tpl)).toBe(true);
 });
 
+dbTest('a new mount waits for a deleted writer\'s last commit, never for a live one\'s', async () => {
+  const { departingWriters, onSandboxState, waitForDepartingWriters } = await import('./mounts');
+  const { notifyVol, headKey } = await import('./events');
+  const v = await volume();
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId });
+  sandboxesMade.push(sbx);
+  const mount = newMountId(), side = newCommitId(), job = newMergeJobId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, 'mounted')`;
+  await commit(v.id, { id: side, baseId: v.head, mountId: mount });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${job}, ${v.id}, ${side}, 'pending')`;
+  // A busy shared volume: its live writer's merges hold no mount up.
+  expect(await departingWriters(v.id)).toEqual({ mounts: 0, merges: 0 });
+  // DELETE returned; the host has not run the final commit yet.
+  await pg`UPDATE sandboxes SET state = 'stopping', deleted_at = now() WHERE id = ${sbx}`;
+  expect(await departingWriters(v.id)).toEqual({ mounts: 1, merges: 1 });
+  // The host finished the delete; the final commit is still in the merge queue.
+  await onSandboxState(sbx, 'deleted');
+  expect(await departingWriters(v.id)).toEqual({ mounts: 0, merges: 1 });
+  const landed = setTimeout(async () => {
+    await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
+    notifyVol(headKey(v.id));
+  }, 300);
+  const t0 = Date.now();
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 5_000)).toBe(true);
+  expect(Date.now() - t0).toBeLessThan(2_000);
+  clearTimeout(landed);
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 5_000)).toBe(false);
+});
+
 dbTest('a lost host ends its live mounts but keeps the unflushed ones', async () => {
   const { markHostMountsLost } = await import('./mounts');
   const v = await volume();

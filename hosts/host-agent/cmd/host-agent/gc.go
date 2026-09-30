@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -428,6 +429,24 @@ func fetchManifestChunks(ctx context.Context, bucket, key string) ([]string, err
 		lastErr = err
 	}
 	return nil, fmt.Errorf("after %d attempts: %w", casGCManifestFetchTries, lastErr)
+}
+
+// isTransientCasGcAbort reports a cas.gc that aborted fail-closed because S3
+// or the CP timed out while the live set was being built. Nothing was deleted
+// and the next run starts over, so it is logged but does not page. Prod
+// 2026-09-27..30: once a night near 00:15Z every host spent its full retry
+// budget on one manifest, aborted and paged, and the next run half an hour
+// later succeeded everywhere. The control plane mirrors this
+// (isTransientCasGcAbort in apps/api/src/buildRetry.ts); keep both narrow and
+// byte-identical: a missing or undecodable manifest, or an empty live set,
+// still pages, and a GC that never recovers pages as cas_gc_stuck.
+var (
+	casGCAbortRe     = regexp.MustCompile(`^cas\.gc: (get manifest \S+ \(abort, fail-closed\)|fetch live-manifest list from CP): `)
+	casGCTransientRe = regexp.MustCompile(`context deadline exceeded|i/o timeout|connection reset by peer|TLS handshake timeout|SlowDown`)
+)
+
+func isTransientCasGcAbort(op, errMsg string) bool {
+	return op == "cas.gc" && casGCAbortRe.MatchString(errMsg) && casGCTransientRe.MatchString(errMsg)
 }
 
 // getManifestChunksOnce performs a single get+read+decode of a manifest object.

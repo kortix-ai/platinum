@@ -36,8 +36,27 @@ import (
 //     (Adopt), so the mount's next commit neither re-sends it as its own
 //     change nor lets it replace anything newer.
 
-// volSyncLocks keeps one sync per mount at a time.
-var volSyncLocks sync.Map
+// volSyncRuns is the sync running on each mount. One runs at a time, and a
+// sync that arrives meanwhile does not wait behind it: it asks the running
+// one for another pass and finishes at once. Waiting, a burst of head moves
+// queued one sync per move, each held its sandbox busy (a delete of it was
+// deferred until the last gave up) and each spent the 2-minute timeout in
+// line. A pass reads the newest head, so one more pass covers the burst.
+var (
+	volSyncMu   sync.Mutex
+	volSyncRuns = map[string]*volSyncRun{}
+)
+
+type volSyncRun struct {
+	sandboxID string
+	cancel    context.CancelFunc
+	again     bool // another sync arrived while this one ran
+	ended     bool // the sandbox's delete cancelled it
+}
+
+// volSyncMaxPasses bounds one run under a steady stream of head moves; a
+// mount still behind after it is left to the next move or the reconcile.
+const volSyncMaxPasses = 3
 
 // volSynced is, per mount, what the last sync wrote at each path: head's
 // vid and the file's stat line right after. A path that still has both is
@@ -58,8 +77,81 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
 		return nil, fmt.Errorf("volume.sync: invalid payload")
 	}
-	return volSync(ctx, p.SandboxID, p.MountID)
+	volSyncMu.Lock()
+	if r := volSyncRuns[p.MountID]; r != nil {
+		r.again = true
+		volSyncMu.Unlock()
+		return map[string]any{"coalesced": true}, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	run := &volSyncRun{sandboxID: p.SandboxID, cancel: cancel}
+	volSyncRuns[p.MountID] = run
+	volSyncMu.Unlock()
+	defer func() {
+		volSyncMu.Lock()
+		delete(volSyncRuns, p.MountID)
+		volSyncMu.Unlock()
+	}()
+	var res map[string]any
+	var err error
+	for pass := 1; ; pass++ {
+		res, err = volSync(ctx, p.SandboxID, p.MountID)
+		volSyncMu.Lock()
+		again := run.again && !run.ended && pass < volSyncMaxPasses
+		run.again = false
+		ended := run.ended
+		volSyncMu.Unlock()
+		if ended {
+			// The delete commits and closes the mount itself.
+			return map[string]any{"skipped": "sandbox_deleting"}, nil
+		}
+		if !again {
+			break
+		}
+	}
+	if err != nil && volMountGone(p.MountID) {
+		// The sandbox stopped or was deleted while this sync waited or ran:
+		// its close committed what the mount held and ended it (or left it
+		// flushing), and the next start mounts at head. Nothing is behind.
+		log.Printf("[host-agent] %s: volume.sync %s: mount ended under the sync (%v); nothing to sync", p.SandboxID, p.MountID, err)
+		return map[string]any{"skipped": "mount_ended"}, nil
+	}
+	return res, err
 }
+
+// volCancelSyncs cancels the syncs running on a sandbox's mounts, for its
+// delete, and reports whether there were any.
+func volCancelSyncs(sandboxID string) bool {
+	volSyncMu.Lock()
+	defer volSyncMu.Unlock()
+	found := false
+	for _, r := range volSyncRuns {
+		if r.sandboxID == sandboxID {
+			r.ended = true
+			r.cancel()
+			found = true
+		}
+	}
+	return found
+}
+
+// volMountGone reports whether vold no longer serves the mount to a VM:
+// forgotten (a clean close retires it at once) or closed and flushing.
+func volMountGone(mountID string) bool {
+	c := volClient()
+	if c == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mi, err := c.Mount(ctx, mountID, 0)
+	return errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed)
+}
+
+// volSyncUnsettledMsg is the retryable give-up of a sync whose mount's own
+// commit is still merging; buildfault.go keeps it from paging.
+const volSyncUnsettledMsg = "sync: this mount's last commit is still merging; retrying"
 
 // volSyncTimeout bounds one sync end to end: a sync that cannot finish
 // (a merge that does not land, a guest that does not answer) gives up and
@@ -69,9 +161,6 @@ const volSyncTimeout = 2 * time.Minute
 func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(ctx, volSyncTimeout)
 	defer cancel()
-	lk, _ := volSyncLocks.LoadOrStore(mountID, &sync.Mutex{})
-	lk.(*sync.Mutex).Lock()
-	defer lk.(*sync.Mutex).Unlock()
 	steps := newVolSteps()
 	var applied, conflicts, kept int
 	defer func() {
@@ -116,7 +205,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return nil, fmt.Errorf("sync: head: %v", err)
 	}
 	if hr.Unsettled {
-		return nil, &vold.CodedError{Code: "commit_failed", Msg: "sync: this mount's last commit is still merging; retrying", Retryable: true}
+		return nil, &vold.CodedError{Code: "commit_failed", Msg: volSyncUnsettledMsg, Retryable: true}
 	}
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}
@@ -360,6 +449,9 @@ type volLocal struct {
 	// raw is the batched stat line, the exact state the guarded batch
 	// compares against ("" when only the per-file stat answered).
 	raw string
+	// A symlink (batched stat only) and where it points.
+	isLink bool
+	target string
 }
 
 // matches reports whether the guest still holds exactly what the index
@@ -372,6 +464,13 @@ func (l volLocal) matches(e *volimg.Entry) bool {
 	}
 	if !l.exists || l.isDir != (e.Type == volimg.TypeDir) {
 		return false
+	}
+	if l.isLink || (l.raw != "" && e.Type == volimg.TypeSymlink) {
+		// A link is its target. The sync writes head's links without
+		// adopting them, so the inode and mtime are this guest's own and
+		// never head's: compared, every copied link read as the user's
+		// newer work and went aside as a conflict.
+		return l.isLink && e.Type == volimg.TypeSymlink && l.target == e.Target
 	}
 	if l.isDir {
 		return true
@@ -395,7 +494,9 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 	const chunk = 400
 	for i := 0; i < len(paths); i += chunk {
 		part := paths[i:min(i+chunk, len(paths))]
-		args := []string{"sh", "-c", `for p in "$@"; do stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null || echo MISSING; done`, "sh"}
+		// A symlink's line gets "|<target>" appended; raw stays the stat
+		// part, which is what the guarded batch compares.
+		args := []string{"sh", "-c", `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`, "sh"}
 		for _, p := range part {
 			args = append(args, g.abs(p))
 		}
@@ -412,15 +513,18 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 			continue
 		}
 		for j, line := range lines {
-			f := strings.SplitN(line, "|", 4)
-			if line == "MISSING" || len(f) != 4 {
+			f := strings.SplitN(line, "|", 5)
+			if line == "MISSING" || len(f) < 4 {
 				out[part[j]] = volLocal{}
 				continue
 			}
 			size, _ := strconv.ParseInt(f[0], 10, 64)
 			ino, _ := strconv.ParseUint(f[1], 10, 64)
 			mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
-			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: line}
+			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: strings.Join(f[:4], "|")}
+			if f[2] == "symbolic link" && len(f) == 5 {
+				l.isLink, l.target = true, f[4]
+			}
 			if perr == nil {
 				l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
 			}

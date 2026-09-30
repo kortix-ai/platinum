@@ -214,6 +214,9 @@ func startVsockRPCProxy(addr string) {
 			body = append(frame, tail...)
 		}
 
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
@@ -300,6 +303,9 @@ func startVsockRPCProxy(addr string) {
 			return
 		}
 
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
@@ -362,6 +368,9 @@ func startVsockRPCProxy(addr string) {
 		}
 		defer clientConn.Close()
 
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
 		vsockConn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			_, _ = brw.Writer.WriteString("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
