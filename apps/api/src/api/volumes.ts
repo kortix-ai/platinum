@@ -464,7 +464,7 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
     case 'mount_path_not_directory': return new VolConflict(409, 'not_a_directory', stripCode(msg, r.code));
     case 'mount_path_invalid': return new VolConflict(400, 'bad_request', stripCode(msg, r.code));
     // A detach, stop or delete took the mount while this command waited.
-    case 'mount_gone': return new VolConflict(404, 'not_found', 'the mount was detached, or its sandbox stopped, while the operation waited');
+    case 'mount_gone': return new VolConflict(404, 'mount_not_found', 'the mount was detached, or its sandbox stopped, while the operation waited');
     case 'commit_failed': return new VolConflict(503, 'commit_failed', 'the commit did not complete; retry', { retryable: true });
     default: return fallback === 'commit_failed'
       ? new VolConflict(503, 'commit_failed', 'the volume operation did not complete; retry', { retryable: true })
