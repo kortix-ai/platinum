@@ -2,6 +2,8 @@
 // the client as a complete-looking 200: Bun frames the response chunked, so
 // the stream has to error (connection closed before the last chunk) rather
 // than end (terminating chunk). Runs a real Bun.serve and a real client.
+// Needs the pinned CP runtime (Bun 1.4.2): Bun 1.3 answers an errored
+// response stream with the terminating chunk, a silently short body.
 import { afterAll, expect, test } from 'bun:test';
 import { lengthChecked } from './files';
 
