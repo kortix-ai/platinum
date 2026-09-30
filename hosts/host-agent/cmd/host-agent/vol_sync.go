@@ -515,16 +515,31 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// Deletes deepest first, then directories shallowest first (batch 1);
 	// files are staged into the directories that now exist, then renamed
 	// into place with the symlinks (batch 2).
+	//
+	// SQLite: a database never pairs with the other version of its -wal or
+	// -journal. When both change, the old sidecar goes in batch 1 (the
+	// database alone is its last checkpoint) and the new one lands after the
+	// database. "-shm" is never touched: readers map it and SQLite rebuilds it.
 	var dels, writes []volimg.Change
+	fileChanged := map[string]bool{}
 	for _, ch := range changes {
-		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) {
+		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) || strings.HasSuffix(ch.Path, "-shm") {
 			continue
 		}
 		if ch.Del {
 			dels = append(dels, ch)
 		} else {
 			writes = append(writes, ch)
+			fileChanged[ch.Path] = ch.M.Type == volimg.TypeFile
 		}
+	}
+	pairedSidecar := func(p string) bool {
+		for _, s := range []string{"-wal", "-journal"} {
+			if strings.HasSuffix(p, s) && fileChanged[strings.TrimSuffix(p, s)] {
+				return true
+			}
+		}
+		return false
 	}
 	sort.SliceStable(dels, func(i, j int) bool { return volimg.Depth(dels[i].Path) > volimg.Depth(dels[j].Path) })
 	sort.SliceStable(writes, func(i, j int) bool { return volimg.Depth(writes[i].Path) < volimg.Depth(writes[j].Path) })
@@ -532,6 +547,11 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	var files []*volimg.Entry
 	for _, ch := range dels {
 		first = append(first, volApplyOp{Op: "rm", Path: ch.Path})
+	}
+	for _, ch := range writes {
+		if fileChanged[ch.Path] && pairedSidecar(ch.Path) {
+			first = append(first, volApplyOp{Op: "rm", Path: ch.Path})
+		}
 	}
 	for _, ch := range writes {
 		e := ch.M
@@ -605,6 +625,8 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		staged = append(staged, tmp)
 		second = append(second, volApplyOp{Op: "rename", Path: e.Path, From: tmp, Mode: e.Mode & 0o7777, UID: int(e.UID), GID: int(e.GID), MtimeNs: e.MtimeNs})
 	}
+	// A database's new -wal or -journal lands after the database.
+	sort.SliceStable(second, func(i, j int) bool { return !pairedSidecar(second[i].Path) && pairedSidecar(second[j].Path) })
 	steps.mark("stage")
 	if err := apply(second); err != nil {
 		dropStaged()
