@@ -55,7 +55,9 @@ type Policy struct {
 // inline commit metadata, the meta-flushed and blocks-flushed reports, GET
 // vol/meta fallbacks, intent-less commits, volume.flush_l2 and the guest
 // sync before a freeze. 3 adds volume.sync (drive mode) and adopted files.
-const VolCapability = 3
+// 4: sandbox.restore commits and closes the old guest's mounts and boots
+// the restored guest with the volMounts it carries.
+const VolCapability = 4
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's

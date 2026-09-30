@@ -338,7 +338,8 @@ systemctl enable --now platinum-alert-cron.timer
 # pinned the API event loop at prod size (2026-09-29). The CP's scheduler is off
 # unless PT_CAS_GC_IN_PROCESS=1; this timer is what runs the nightly sweep.
 install -m 0644 /opt/platinum/infra/systemd/platinum-cas-gc.service \
-  /opt/platinum/infra/systemd/platinum-cas-gc.timer /etc/systemd/system/
+  /opt/platinum/infra/systemd/platinum-cas-gc.timer \
+  /opt/platinum/infra/systemd/platinum-cas-gc-alert.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now platinum-cas-gc.timer
 

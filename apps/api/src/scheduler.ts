@@ -503,6 +503,7 @@ async function tryAllocateOnAnyHost(
   requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
   vol: VolRequirement = NO_VOL,
+  preferHostId: string | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -619,6 +620,14 @@ async function tryAllocateOnAnyHost(
               THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}
+        -- Volume locality: the host that last mounted the sandbox's volumes
+        -- still holds their blocks in its local cache; anywhere else the
+        -- first reads fetch them lazily (up to 7-9 s for a build-heavy
+        -- session). Below template locality, whose miss can cost a full
+        -- materialize, and above queue depth and the lottery, which would
+        -- otherwise scatter a volume's sessions across the fleet. A soft key
+        -- like the others: the WHERE above already decided eligibility.
+        ${preferHostId ? sql`(id = ${preferHostId}) DESC,` : sql``}
         -- Placement lottery, weighted by the resource that actually RUNS OUT.
         --
         -- This used to square the CPU-idle term and multiply it by free-RAM%:
@@ -766,6 +775,9 @@ export async function schedule(
     // the volumes' object store (hosts.vol_config_fingerprint).
     minVolV?: number;
     volFingerprint?: string | null;
+    // The host that last mounted those volumes (mounts.ts volumeAffinityHost):
+    // preferred among the eligible hosts, never required.
+    preferHostId?: string | null;
     // Execution backend to place for (src/runtimes.ts). Omitted = 'microvm',
     // which is every sandbox today and every host's only runner, so the gate
     // this feeds is inert until a second backend lands.
@@ -800,9 +812,10 @@ export async function schedule(
   const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const vol = volRequirement(req);
+  const preferHost = req.preferHostId && req.preferHostId.length ? req.preferHostId : null;
 
   let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol,
+    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost,
   );
   if (!row) {
     // Catch the burst case where capacity was just released but
@@ -826,7 +839,7 @@ export async function schedule(
     }
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol,
+      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost,
     );
     if (!row) return null;
   }

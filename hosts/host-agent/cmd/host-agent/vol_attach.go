@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -206,6 +207,17 @@ func volBootResult(op string, result any, stateUpdate map[string]any) any {
 		log.Printf("[host-agent] %s: guest caps after %s: %v", id, op, err)
 		return result
 	}
+	// A guest restored from memory (a resume, or a create from a captured
+	// template) runs whatever agent it had. Bring it onto the host's agent now,
+	// so what the CP records for it is what a mount here would find, and a
+	// stale negative never refuses a mount this host would have upgraded for.
+	if platformAgentEnabled() && !slices.Contains(caps, vold.GuestCap) {
+		uctx, ucancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if _, upgraded, uerr := ensureGuestAgentAfterBoot(uctx, id); uerr == nil {
+			caps = upgraded
+		}
+		ucancel()
+	}
 	return volWithCaps(result, caps)
 }
 
@@ -266,7 +278,7 @@ func volAfterBoot(ctx context.Context, sandboxID string) *volBootRefused {
 	if len(disks) == 0 {
 		return nil
 	}
-	supported, caps, cerr := volGuestSupport(ctx, sandboxID)
+	supported, caps, cerr := volEnsureGuestSupport(ctx, sandboxID, false)
 	steps.mark("caps")
 	var refused *volBootRefused
 	if cerr == nil && !supported {
@@ -321,6 +333,19 @@ func volAbortBoot(sandboxID string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		_, _ = c.Close(ctx, d.Mount.MountID, d.Mount.Generation, true, false)
 		cancel()
+	}
+}
+
+// volAbortBootReport is volAbortBoot for a boot that goes on without the
+// devices: each mount is reported unmounted, which parks it (the sandbox is
+// alive), so the next start remounts it at head.
+func volAbortBootReport(sandboxID, why string) {
+	volBootMu.Lock()
+	disks := volBootDisks[sandboxID]
+	volBootMu.Unlock()
+	volAbortBoot(sandboxID)
+	for _, d := range disks {
+		volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "unmounted", Generation: d.Mount.Generation, Error: why})
 	}
 }
 
@@ -506,7 +531,11 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	rollback := func() {
 		_, _ = c.Close(context.Background(), p.Mount.MountID, p.Mount.Generation, true, false)
 	}
-	ok, caps, cerr := volGuestSupport(ctx, p.SandboxID)
+	ok, caps, cerr := volEnsureGuestSupport(ctx, p.SandboxID, true)
+	if errors.Is(cerr, errGuestBusy) {
+		rollback()
+		return nil, cerr
+	}
 	if cerr == nil && !ok {
 		rollback()
 		ue := volUnsupportedErr()
@@ -1150,6 +1179,24 @@ func volPullAfterRestore(sandboxID string, metas []volMeta) {
 		}
 		if id, _ := out["mountedCommitId"].(string); id != m.Commit.CommitID {
 			log.Printf("[host-agent] %s: %s moved to head %s after resume", sandboxID, m.Mount.MountID, id)
+		}
+	}
+}
+
+// volPullToHead pulls each mount of a boot to the volume's head, for a boot
+// whose devices opened at a head read before the old guest's final commit.
+// A pull of a mount already at head is a lookup and nothing else.
+func volPullToHead(sandboxID string, mounts []vold.VolMount) {
+	for _, m := range mounts {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		out, err := volPull(ctx, sandboxID, m.MountID, nil)
+		cancel()
+		if err != nil {
+			log.Printf("[host-agent] %s: pull %s after boot: %v", sandboxID, m.MountID, err)
+			continue
+		}
+		if id, _ := out["mountedCommitId"].(string); id != m.Commit.CommitID {
+			log.Printf("[host-agent] %s: %s moved to head %s after boot", sandboxID, m.MountID, id)
 		}
 	}
 }

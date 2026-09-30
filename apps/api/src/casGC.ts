@@ -684,6 +684,10 @@ export const MANIFEST_READ_ATTEMPTS = 6;
 // typically 1-4 MB) body, and memory is checked before every one.
 export const MANIFEST_FILL_CONCURRENCY = 16;
 let manifestFillConcurrency = MANIFEST_FILL_CONCURRENCY;
+// Manifests the fill may set aside after exhausting their retries, to re-read
+// one at a time once it drains. One more failure than this aborts on the spot,
+// so a bucket-wide outage still stops in minutes, not after 80 k timeouts.
+export const MANIFEST_DEFER_MAX = 32;
 /** Test seam: how many manifest reads the fill keeps in flight. */
 export function __setManifestFillConcurrency(n: number | null): void { manifestFillConcurrency = n ?? MANIFEST_FILL_CONCURRENCY; }
 
@@ -1682,17 +1686,22 @@ async function runCasChunkGcInner(
   // CONCURRENT, bounded. Prod 2026-09-29 read ~80 k live manifests (~73 GB)
   // one at a time: four hours in, one rootfs manifest timed out four times and
   // the night aborted fail-closed, having reclaimed nothing — the second night
-  // running. MANIFEST_FILL_CONCURRENCY readers share the list; the FIRST
-  // failure of any kind stops every reader and aborts exactly as before
-  // (fail-closed: an incomplete live set must never classify anything).
-  // Memory is still checked before every manifest; at most this many bounded
-  // bodies are in flight at once.
-  let fillNext = 0, fillDone = 0;
+  // running. MANIFEST_FILL_CONCURRENCY readers share the list; any other
+  // failure stops every reader and aborts exactly as before (fail-closed: an
+  // incomplete live set must never classify anything). Memory is still checked
+  // before every manifest; at most this many bounded bodies are in flight.
+  // The concurrent fill hit the same timeout on 2026-09-29 (`manifest request
+  // timed out after 30000ms`) and aborted the night on ONE manifest. A fetch
+  // that exhausts its retries is now deferred and re-read at concurrency 1,
+  // with a fresh budget, after the workers drain; only a failure there aborts.
+  let fillQueue = manifests, fillNext = 0, fillDone = 0;
   let fillStop: CasGcResult | null = null;
+  const deferred: LiveManifest[] = [];
+  let deferring = true;
   const fillWorker = async () => {
     while (!fillStop) {
       const i = fillNext++;
-      if (i >= manifests.length) return;
+      if (i >= fillQueue.length) return;
       const durationStop = sweepDurationAbort(t0);
       if (durationStop) {
         fillStop ??= { ...base, liveManifests: manifests.length,
@@ -1700,7 +1709,7 @@ async function runCasChunkGcInner(
           ms: Date.now() - t0 };
         return;
       }
-      const m = manifests[i]!;
+      const m = fillQueue[i]!;
       // Check before EVERY manifest, including the first. A sweep must yield
       // its headroom to serving requests before it starts another allocation.
       const stop = sweepMemoryAbort(await readOwnMemory());
@@ -1720,9 +1729,14 @@ async function runCasChunkGcInner(
           onRetry: (attempt, msg) => console.warn(`[cas-gc-s3] manifest ${m.key} attempt ${attempt} of ${MANIFEST_READ_ATTEMPTS}: ${msg} — retrying`),
         });
       } catch (e: any) {
+        if (deferring && deferred.length < MANIFEST_DEFER_MAX) {
+          deferred.push(m);
+          console.warn(`[cas-gc-s3] manifest ${m.key} failed every attempt, deferred to a retry after the fill: ${e?.message ?? e}`);
+          continue;
+        }
         // A manifest in OUR OWN bucket that we cannot read still aborts: the
         // live set would be incomplete and we would delete chunks in use.
-        fillStop ??= { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
+        fillStop ??= { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed${deferring ? '' : ' again on its deferred retry'} (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
         return;
       }
       if (fillStop) return;
@@ -1743,6 +1757,11 @@ async function runCasChunkGcInner(
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(manifestFillConcurrency, manifests.length)) }, fillWorker));
+  if (!fillStop && deferred.length) {
+    console.warn(`[cas-gc-s3] re-reading ${deferred.length} deferred manifest(s) one at a time`);
+    fillQueue = deferred; fillNext = 0; deferring = false;
+    await fillWorker();
+  }
   if (fillStop) return fillStop;
   // The fill parsed ~73 GB of manifest JSON; return that garbage before the
   // listing phases, so the memory guard (which reads the cgroup, freed-but-held
@@ -1769,7 +1788,16 @@ async function runCasChunkGcInner(
   relive.seal();
   const revalidate = async () => {
     const now = await liveManifestKeys();
-    let added = 0;
+    // READ everything first, APPLY it in one synchronous block. relive is read
+    // concurrently — the trash purge's shard workers look SHAs up while one of
+    // them revalidates — and ShaPrefixSet refuses has() between add() and
+    // seal(). Adding as each manifest arrived left it unsealed across the
+    // awaits: prod 2026-09-30 13:16, a worker's lookup hit that window and the
+    // purge stopped fail-closed. With no await between the first add() and
+    // seal(), no other task can observe the set half-built. ingestedAt moves in
+    // the same block, so a revalidation that fails part way records nothing and
+    // the next one re-reads every manifest it did not finish.
+    const fresh: Array<{ key: string; publishedAt: number | null; shas: string[] }> = [];
     for (const m of now) {
       if (m.bucket && m.bucket !== cfg.bucket) continue;
       if (!isNewReference(m, ingestedAt)) continue;
@@ -1777,13 +1805,13 @@ async function runCasChunkGcInner(
       if (memoryStop) throw new Error(memoryStop);
       const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
       if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
-      for (const sha of chunks) if (typeof sha === 'string') { relive.add(sha); added++; }
-      ingestedAt.set(m.key, m.publishedAt);
+      fresh.push({ key: m.key, publishedAt: m.publishedAt, shas: chunks.filter((x: unknown): x is string => typeof x === 'string') });
     }
-    if (added) {
-      relive.seal();
-      console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
-    }
+    let added = 0;
+    for (const f of fresh) { for (const sha of f.shas) relive.add(sha); added += f.shas.length; }
+    if (added) relive.seal();
+    for (const f of fresh) ingestedAt.set(f.key, f.publishedAt);
+    if (added) console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
     return relive;
   };
   // 2b) TRASH PURGE, BEFORE the chunk pass. Same live set, same revalidation,
@@ -2189,6 +2217,15 @@ export function startCasChunkGc(): void {
   // unsetting PT_S3_*, which is shared with templates and backups — so the only
   // lever during the OOM incident was a deploy. One env var is the difference
   // between "restart the CP with a flag" and "ship code at 4 AM".
+  // Checked before the out-of-process return: the oneshot sweep only logs when
+  // disabled, so this per-boot reminder is the one that reaches a human.
+  if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
+    capabilityLost('cas.gc.disabled',
+      'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
+      + 'this is set: host disks fill until builds and boots fail with ENOSPC, which presents as a host '
+      + 'fault rather than as configuration. Intended as a temporary incident lever — unset it.');
+    return;
+  }
   // OUT OF PROCESS by default. 2026-09-29: a sweep run on this process pinned
   // the API's single event loop — ~73 GB of live manifests parsed as JSON with
   // 16 reads in flight — and API p50 went from 38 ms to 3 s (p95 9.8 s) until
@@ -2200,13 +2237,6 @@ export function startCasChunkGc(): void {
   if (process.env.PT_CAS_GC_IN_PROCESS !== '1') {
     console.log('[cas-gc-s3] the nightly sweep runs out of process (platinum-cas-gc.timer); '
       + 'PT_CAS_GC_IN_PROCESS=1 runs it on this process instead');
-    return;
-  }
-  if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
-    capabilityLost('cas.gc.disabled',
-      'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
-      + 'this is set: host disks fill until builds and boots fail with ENOSPC, which presents as a host '
-      + 'fault rather than as configuration. Intended as a temporary incident lever — unset it.');
     return;
   }
   void preflightS3Access();
@@ -2317,10 +2347,10 @@ function reportAbort(reason: string | undefined): void {
     return;
   }
   capabilityLost('cas.gc.aborted',
-    `the S3 chunk sweep fail-closed and reclaimed nothing: ${why}. Dead chunks accumulate for as `
-    + 'long as this persists, and because the sweep is fail-closed it will keep aborting on its own '
-    + 'rather than recovering. First visible symptom is the object-storage bill or a host disk '
-    + 'filling, days later.',
+    `the S3 chunk sweep fail-closed and reclaimed nothing: ${why}. The next nightly run retries from `
+    + 'scratch, so a one-off object-store fault clears by itself; the same reason on consecutive nights '
+    + 'means it will not, and dead chunks accumulate meanwhile. First visible symptom is the '
+    + 'object-storage bill or a host disk filling, days later.',
     { reason: why });
 }
 
