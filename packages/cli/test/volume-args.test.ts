@@ -2,6 +2,7 @@
 // NAME:/path sends a local file somewhere else. Both are table-driven here.
 import { describe, test, expect } from 'bun:test';
 import { parseRemote, parseVolumeFlag } from '../src/commands/volume';
+import { execCommand } from '../src/commands/sandbox';
 
 describe('parseRemote', () => {
   const cases: Array<[string, unknown]> = [
@@ -29,4 +30,14 @@ describe('parseVolumeFlag', () => {
   for (const bad of ['data', 'data:/d:rx', 'data:/d:subdir=rel', '../x:/d']) {
     test(`rejects ${bad}`, () => expect(() => parseVolumeFlag(bad)).toThrow());
   }
+});
+
+describe('sandbox exec operands', () => {
+  const cases: Array<[string[], string]> = [
+    [['sbx', 'echo hi | tr a-z A-Z'], 'echo hi | tr a-z A-Z'],   // one operand: a shell line, as written
+    [['sbx', 'echo', 'hi', 'there'], 'echo hi there'],           // several: every word runs
+    [['sbx', 'sh', '-c', 'echo a b'], "sh -c 'echo a b'"],
+    [['sbx', 'printf', "it's"], "printf 'it'\\''s'"],
+  ];
+  for (const [argv, want] of cases) test(argv.slice(1).join(' '), () => expect(execCommand({ _: argv, command: argv[1] })).toBe(want));
 });

@@ -197,15 +197,26 @@ const create = defineCommand({
   }),
 });
 
+const shellQuote = (w: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`);
+
+/** One quoted operand is a shell command line, run as written. Several are a
+ *  program and its arguments: each is quoted, so `exec ID echo hi there` and
+ *  `exec ID -- sh -c "echo a b"` run exactly those words, not just the first. */
+export function execCommand(args: { _?: unknown[]; command?: unknown }): string {
+  const words = (Array.isArray(args._) ? args._ : []).slice(1).map(String);
+  if (words.length <= 1) return String(args.command);
+  return words.map(shellQuote).join(' ');
+}
+
 const exec = defineCommand({
-  meta: { name: 'exec', description: 'Run a command inside a sandbox.' },
+  meta: { name: 'exec', description: "Run a command inside a sandbox: `pt sandbox exec ID 'cmd | pipe'` or `pt sandbox exec ID -- cmd arg…`." },
   args: {
     ...GLOBAL_ARGS,
     id: { type: 'positional', required: true, description: 'Sandbox id' },
-    command: { type: 'positional', required: true, description: 'Command to run (quote it)' },
+    command: { type: 'positional', required: true, description: 'A shell command (one quoted string), or a program and its arguments (put -- first when they have flags)' },
   },
   run: handler(async (ctx, args) => {
-    const raw = await ctx.client.post(`/v1/sandboxes/${args.id}/exec`, { cmd: ['sh', '-c', String(args.command)] });
+    const raw = await ctx.client.post(`/v1/sandboxes/${args.id}/exec`, { cmd: ['sh', '-c', execCommand(args)] });
     const r = raw?.result ?? raw ?? {};   // exec wraps its result: { result: { stdout, exit_code } }
     if (r.stdout) process.stdout.write(r.stdout);
     if (r.stderr) process.stderr.write(r.stderr);
