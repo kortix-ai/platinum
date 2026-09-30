@@ -36,16 +36,20 @@ const state: any = {
   customerUpdates: [] as any[],
 };
 
-mock.module('./db/client', () => ({
-  db: {
+mock.module('./db/client', () => {
+  const db: any = {
     execute: async (q: any) => {
       const r = rendered(q);
       state.queries.push(r);
       for (const h of state.handlers) if (r.sql.includes(h.match)) return h.rows;
       return [];
     },
-  },
-}));
+  };
+  // Card mutations run under a per-org lock in a transaction; the fake runs
+  // the body inline against the same query log.
+  db.transaction = async (fn: any) => fn(db);
+  return { db };
+});
 
 // paymentMethods fires the tier evaluator after saving a card; stub it so the real
 // engine (which imports addCredits from the mocked ./credits below) isn't loaded.
@@ -187,9 +191,10 @@ test('is_default is computed as "the org has no other active card"', async () =>
   state.handlers = [{ match: 'INSERT INTO billing_payment_methods', rows: [ROW] }];
   await recordPaymentMethod({ orgId: 'org_a', stripePaymentMethodId: 'pm_stripe1', stripeCustomerId: 'cus_1' });
   expect(state.queries[0].sql).toContain('NOT EXISTS');
-  // The new default demotes the others, so exactly one survives even if two
-  // concurrent checkouts both saw NOT EXISTS as true.
-  expect(state.queries[1].sql).toContain('SET is_default = false');
+  // Two concurrent first cards can both see NOT EXISTS as true, so the insert is
+  // followed by a heal, under the org's card lock, that leaves exactly one default.
+  expect(state.queries.some((q: any) => q.sql.includes('pg_advisory_xact_lock'))).toBe(true);
+  expect(state.queries.some((q: any) => q.sql.includes('ORDER BY is_default DESC'))).toBe(true);
 });
 
 test('a pm_ id already owned by ANOTHER org is REFUSED, not silently rewritten', async () => {
@@ -502,7 +507,9 @@ test('any OTHER Stripe error aborts the detach (the local row must not diverge s
 
 test('removing the default promotes a remaining card so the org is never default-less', async () => {
   await detachPaymentMethod('org_a', CARD);
-  expect(state.queries.some((q: any) => q.sql.includes('SET is_default = true'))).toBe(true);
+  // Decided under the card lock, not from the caller's copy of the card.
+  expect(state.queries.some((q: any) => q.sql.includes('pg_advisory_xact_lock'))).toBe(true);
+  expect(state.queries.some((q: any) => q.sql.includes('ORDER BY is_default DESC'))).toBe(true);
 });
 
 test('removing a non-default card does not touch defaults', async () => {
