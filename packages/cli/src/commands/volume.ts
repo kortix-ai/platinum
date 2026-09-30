@@ -27,7 +27,10 @@ import { CliError, type Ctx } from '../context';
 const VOLUME_NAME = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62})$/;
 // NAME:/path. A local path that happens to look like this is written ./NAME:/path.
 const REMOTE = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62}):(\/.*)?$/;
-const MAX_PUT = 64 * 1_048_576;
+// Files above this go through the upload protocol (1 MiB blocks, each
+// retried, paced to the link) rather than one PUT that has to finish inside
+// the edge's ~100 s origin timeout. Same as the SDK's VOLUME_MAX_PUT_BYTES.
+const MAX_PUT = 8 * 1_048_576;
 /** Files fetched at once by a tree download. */
 const DOWNLOAD_CONCURRENCY = 8;
 const COMMIT_ID = /^vc_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -182,6 +185,28 @@ async function call<T>(fn: () => Promise<T>): Promise<T> {
       for (const m of mounts) process.stderr.write(`  ${m.sandbox_id}:${m.mount_path}${m.read_only ? ' (ro)' : ''}  ${paint.dim(`pt vol detach ${m.sandbox_id}:${m.mount_path}`)}\n`);
     }
     throw e;
+  }
+}
+
+/**
+ * Ctrl-C during an upload aborts it, and the SDK cancels its plan so it holds
+ * none of the org's upload slots; then exit 130. A second Ctrl-C quits at once.
+ */
+async function interruptible<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ctl = new AbortController();
+  const onInt = () => {
+    if (ctl.signal.aborted) process.exit(130);
+    process.stderr.write('\n' + paint.yellow('! ') + 'interrupted: cancelling the upload (Ctrl-C again to quit now)\n');
+    ctl.abort();
+  };
+  process.on('SIGINT', onInt);
+  try {
+    return await fn(ctl.signal);
+  } catch (e) {
+    if (ctl.signal.aborted) process.exit(130);
+    throw e;
+  } finally {
+    process.off('SIGINT', onInt);
   }
 }
 
@@ -490,14 +515,14 @@ const cp = defineCommand({
           const got = await downloadTree(from, s.path, stage, st.commit_id);
           warnSkipped('symlinks or special files', got.skipped);
           const target = await remoteTarget(to, d.path, posix.basename(s.path) || s.volume);
-          const r = await call(() => to.files.upload((up) => { up.dir(stage, target); }, { overwrite }));
+          const r = await interruptible((signal) => call(() => to.files.upload((up) => { up.dir(stage, target); }, { overwrite, signal })));
           return reportCommit(ctx, `${src} → ${d.volume}:${target} (${r.files} files, ${size(r.uploaded_bytes)} sent)`, r, { dst: target });
         }
         if (st.type !== 'file') throw new CliError(`${src} is a ${st.type}; only files and directories are copied`);
         const local = join(stage, 'f');
         await download(from, s.path, local, st.commit_id, st);
         const target = await remoteTarget(to, d.path, posix.basename(s.path));
-        const r = await call(() => to.files.upload((up) => { up.file(local, target); }, { overwrite }));
+        const r = await interruptible((signal) => call(() => to.files.upload((up) => { up.file(local, target); }, { overwrite, signal })));
         return reportCommit(ctx, `${src} → ${d.volume}:${target}`, r, { dst: target });
       } finally {
         rmSync(stage, { recursive: true, force: true });
@@ -513,7 +538,7 @@ const cp = defineCommand({
           throw new CliError(`${dst} is a directory; stdin needs a file name`, `e.g. ${d.volume}:${posix.join(d.path, 'stdin.txt')}`);
         }
         const bytes = new Uint8Array(readFileSync(0));
-        const r = await call(() => v.files.write(d.path, bytes, { overwrite }));
+        const r = await interruptible((signal) => call(() => v.files.write(d.path, bytes, { overwrite, signal })));
         return reportCommit(ctx, `stdin → ${dst} (${size(bytes.byteLength)})`, r);
       }
       if (!existsSync(src)) throw new CliError(`${src}: no such file or directory`);
@@ -522,7 +547,7 @@ const cp = defineCommand({
         const target = await remoteTarget(v, d.path, basename(src.replace(/\/+$/, '')));
         warnSkipped('symlinks or special files', unsupportedLocal(src));
         const sp = spinner(`uploading ${src}`);
-        const r = await call(() => v.files.upload((up) => { up.dir(src, target); }, { overwrite })).finally(() => sp.stop());
+        const r = await interruptible((signal) => call(() => v.files.upload((up) => { up.dir(src, target); }, { overwrite, signal }))).finally(() => sp.stop());
         return reportCommit(ctx, `${src} → ${d.volume}:${target} (${r.files} files, ${size(r.uploaded_bytes)} sent, ${r.commits.length} commit${r.commits.length === 1 ? '' : 's'})`, r, { dst: target });
       }
       if (!statSync(src).isFile()) throw new CliError(`${src} is not a regular file`);
@@ -530,10 +555,10 @@ const cp = defineCommand({
       const bytesOnDisk = statSync(src).size;
       if (bytesOnDisk > MAX_PUT) {
         const sp = spinner(`uploading ${src}`);
-        const r = await call(() => v.files.upload((up) => { up.file(src, target); }, { overwrite })).finally(() => sp.stop());
+        const r = await interruptible((signal) => call(() => v.files.upload((up) => { up.file(src, target); }, { overwrite, signal }))).finally(() => sp.stop());
         return reportCommit(ctx, `${src} → ${d.volume}:${target} (${size(bytesOnDisk)}, ${size(r.uploaded_bytes)} sent)`, r, { dst: target });
       }
-      const r = await call(() => v.files.write(target, new Uint8Array(readFileSync(src)), { overwrite, mode: statSync(src).mode & 0o7777 }));
+      const r = await interruptible((signal) => call(() => v.files.write(target, new Uint8Array(readFileSync(src)), { overwrite, mode: statSync(src).mode & 0o7777, signal })));
       return reportCommit(ctx, `${src} → ${d.volume}:${target} (${size(bytesOnDisk)})`, r, { dst: target });
     }
 

@@ -144,6 +144,7 @@ func (v *GrantVerifier) Verify(token string) (GrantClaims, error) {
 //	POST uploads                     PlanReq
 //	PUT  uploads/<id>/blocks/<sha>
 //	POST uploads/<id>/commit         UploadCommitReq
+//	DELETE uploads/<id>
 //
 // The org and volume come from the grant. JSON is camelCase like every
 // host payload; the CP maps it onto the public snake_case shapes.
@@ -346,6 +347,15 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if err = g.UploadBlock(ctx, org, vol, parts[0], parts[2], r.Body); err == nil {
 				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		case r.Method == http.MethodDelete && len(parts) == 1:
+			if org, vol, err = g.authorize(r, org, vol, "write"); err != nil {
+				break
+			}
+			var res *UploadCancelResult
+			if res, err = g.UploadCancel(parts[0], org, vol); err == nil {
+				writeJSON(w, 200, res)
 				return
 			}
 		case r.Method == http.MethodPost && len(parts) == 2 && parts[1] == "commit":

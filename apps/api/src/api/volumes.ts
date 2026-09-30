@@ -29,7 +29,7 @@ import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport } from '../vol/mounts';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, commitUpload, listFiles, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import {
@@ -361,6 +361,15 @@ export const volumesRoute = new Hono<Env>()
     const plan = normalizePlan(await c.req.json().catch(() => null));
     const r = await planUpload(vol, plan);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
+    return c.json(r);
+  }))
+
+  .get('/:v/files/upload', wrap(async (c) => c.json(await listUploads(await loadVolume(c)))))
+
+  .delete('/:v/files/upload/:uploadId', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const r = await cancelUpload(vol, c.req.param('uploadId'));
+    await audit(c, 'volume.upload.cancel', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, staged_bytes: r.staged_bytes } });
     return c.json(r);
   }))
 

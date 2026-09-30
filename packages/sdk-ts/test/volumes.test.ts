@@ -77,6 +77,53 @@ describe('volume upload round-trips bytes', () => {
   }
 });
 
+// A slow or flaky link: every block fails once (a 503, then a dropped
+// connection) and the org's upload slots are full for the first plan. The
+// upload must still land every byte, sending each block until it sticks.
+test('an upload retries refused plans and failed blocks, one block at a time', async () => {
+  const gw = gateway();
+  const failedOnce = new Set<string>();
+  let refusedPlans = 0;
+  const flaky = (async (url: any, init?: any) => {
+    const p = new URL(String(url)).pathname;
+    if (p.endsWith('/files/upload') && init?.method === 'POST' && refusedPlans++ === 0) {
+      return new Response(JSON.stringify({ code: 'rate_limited', retryable: true }), { status: 429, headers: { 'retry-after': '1' } });
+    }
+    if (p.includes('/blocks/') && !failedOnce.has(p)) {
+      failedOnce.add(p);
+      if (failedOnce.size % 2) return json(503, { code: 'unavailable' });
+      throw new TypeError('socket hang up');
+    }
+    return gw.fetch(url, init);
+  }) as typeof fetch;
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: flaky });
+  const vol = await dn.volumes.get('data');
+  const want = cat([fill(MIB, 'a'), fill(MIB, 'b'), fill(10, 'c')]);
+  const r = await vol.files.upload((up) => { up.file(want, '/big'); });
+  expect(r.uploaded_blocks).toBe(3);
+  expect(gw.files.get('/big')).toEqual(want);
+  expect(refusedPlans).toBe(2);
+}, 30_000);
+
+// A failed upload gives its plan back instead of holding an org upload slot
+// (and its reserved bytes) until the plan lapses.
+test('a failed upload cancels its plan', async () => {
+  const gw = gateway();
+  const calls: string[] = [];
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+    const p = new URL(String(url)).pathname;
+    calls.push(`${init?.method ?? 'GET'} ${p}`);
+    if (p.includes('/blocks/')) return json(400, { code: 'bad_request', error: 'hash mismatch' });
+    if (init?.method === 'DELETE') return json(200, { upload_id: 'vu_1', cancelled: true, staged_bytes: 0 });
+    return gw.fetch(url, init);
+  }) as typeof fetch });
+  const vol = await dn.volumes.get('data');
+  const e = await vol.files.upload((up) => { up.file(fill(10, 'x'), '/x'); }).catch((x) => x);
+  expect(e.status).toBe(400);
+  expect(calls).toContain(`DELETE /v1/volumes/${VOL.id}/files/upload/vu_1`);
+  expect(calls.filter((c) => c.includes('/blocks/')).length).toBe(1);
+});
+
 test('a directory upload never follows a symlink out of the tree', async () => {
   const gw = gateway();
   const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });

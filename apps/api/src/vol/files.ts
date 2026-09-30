@@ -5,13 +5,13 @@
 // lost the race to a mount commit becomes a side commit and is merged; the
 // request waits (up to 30 s) for that merge so the caller sees the final head.
 
-import { and, eq } from 'drizzle-orm';
+import { and, eq, gt, isNotNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumes, volumeCommitIntents } from '../db/schema';
 import { newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
-import { reserveStoredBytes, splitOverwritten, type Author } from './service';
+import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 
@@ -59,7 +59,7 @@ export async function awaitMerge(volumeId: string, jobId: string, commitId: stri
  * the gateway build the image, CAS it onto the head, and wait for a merge when
  * the head moved underneath.
  */
-async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string }, adding = 0): Promise<CommitResultApi & { extra: MutationResult }> {
+async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string; uploadIntent?: boolean }, adding = 0): Promise<CommitResultApi & { extra: MutationResult }> {
   const t0 = Date.now();
   const base = preset?.base ?? await headOf(vol);
   const commitId = preset?.commitId ?? newCommitId();
@@ -85,6 +85,7 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
   }
   const sub = await submitCommit({
     volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, intentId: intent.intentId,
+    requireActiveIntent: preset?.uploadIntent === true,
     imageSha: res.commit.imageSha, indexSha: res.commit.indexSha, sizeBytes: Number(res.commit.sizeBytes),
     logicalBytes: Number(res.logicalBytes ?? 0), fileCount: Number(res.fileCount ?? 0), stats: res.stats ?? {},
     authorKind: author.kind, authorId: author.id, headKind: 'api',
@@ -221,22 +222,103 @@ export function normalizePlan(body: any): UploadPlan {
 const UPLOAD_SPREAD = 2;
 
 /**
+ * A plan's gateway forgets it after 15 minutes unused (2 hours at most), so
+ * its intent (and the bytes it reserves) lapses on the same clock rather
+ * than the 2 h commit lease: each block renews it.
+ */
+export const UPLOAD_LEASE_MS = 16 * 60_000;
+const UPLOAD_LEASE_RENEW_MS = 10 * 60_000;
+const UPLOAD_MAX_LIFETIME_MS = 2 * 3_600_000 + 60_000;
+const BLOCK_BYTES = 1_048_576;
+
+/**
+ * What a plan can still write: the raw bytes of the distinct blocks the
+ * store lacks. A re-upload of bytes the org already holds writes nothing.
+ */
+export function missingBytes(plan: Pick<UploadPlan, 'files'>, missing: string[]): number {
+  const want = new Set(missing);
+  const seen = new Set<string>();
+  let n = 0;
+  for (const f of plan.files) {
+    f.blocks.forEach((sha, k) => {
+      if (!want.has(sha) || seen.has(sha)) return;
+      seen.add(sha);
+      n += Math.min(BLOCK_BYTES, f.size - k * BLOCK_BYTES);
+    });
+  }
+  // A sha the plan does not name (never expected) counts as a whole block.
+  return n + (want.size - seen.size) * BLOCK_BYTES;
+}
+
+type UploadIntent = { id: string; hostId: string; commitId: string; state: string; createdAt: Date; leaseExpiresAt: Date; pendingBytes: number };
+
+/**
  * A plan's blocks and its commit must reach the gateway that holds it in
  * memory, which is not always the volume's gateway: when that one is full, a
  * plan spreads to another healthy host on the same object store. The intent
  * remembers where it landed.
  */
-async function uploadHost(vol: VolumeRecord, uploadId: string): Promise<string | undefined> {
-  const [row] = await db.select({ hostId: volumeCommitIntents.hostId }).from(volumeCommitIntents)
+async function uploadIntent(vol: VolumeRecord, uploadId: string): Promise<UploadIntent | undefined> {
+  const [row] = await db.select({
+    id: volumeCommitIntents.id, hostId: volumeCommitIntents.hostId, commitId: volumeCommitIntents.commitId, state: volumeCommitIntents.state,
+    createdAt: volumeCommitIntents.createdAt, leaseExpiresAt: volumeCommitIntents.leaseExpiresAt, pendingBytes: volumeCommitIntents.pendingBytes,
+  }).from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.volumeId, vol.id), eq(volumeCommitIntents.uploadId, uploadId))).limit(1);
-  return row?.hostId;
+  return row;
+}
+
+/** Keep a plan's intent alive while its blocks keep arriving, up to the gateway's lifetime for it. */
+async function renewUploadLease(it: UploadIntent | undefined): Promise<void> {
+  if (!it || it.state !== 'active') return;
+  const now = Date.now();
+  if (it.leaseExpiresAt.getTime() - now > UPLOAD_LEASE_RENEW_MS) return;
+  const until = Math.min(now + UPLOAD_LEASE_MS, it.createdAt.getTime() + UPLOAD_MAX_LIFETIME_MS);
+  if (until <= it.leaseExpiresAt.getTime()) return;
+  await db.update(volumeCommitIntents).set({ leaseExpiresAt: new Date(until) })
+    .where(and(eq(volumeCommitIntents.id, it.id), eq(volumeCommitIntents.state, 'active')));
+}
+
+/**
+ * End a plan without a commit. What it staged stays in the org's store until
+ * the sweep, so that much stays reserved (for 48 h, PENDING_RESERVED); a
+ * plan that staged nothing reserves nothing. `staged` null keeps the
+ * reservation as planned (the gateway could not say). The gateway's count
+ * includes blocks still being stored when the plan ended, and no block
+ * starts after it, so it is never below what the plan leaves behind.
+ *
+ * Returns the intent's state afterwards: 'released' when this (or an earlier
+ * cancel) ended it, 'done' when its commit landed first.
+ */
+export async function endUploadIntent(intentId: string, staged: number | null): Promise<string | undefined> {
+  const ended = await db.update(volumeCommitIntents).set({
+    state: 'released', finishedAt: new Date(),
+    ...(staged === null ? {} : { pendingBytes: sql`LEAST(${volumeCommitIntents.pendingBytes}, ${Math.max(0, Math.floor(staged))})` }),
+  }).where(and(eq(volumeCommitIntents.id, intentId), eq(volumeCommitIntents.state, 'active'))).returning({ state: volumeCommitIntents.state });
+  if (ended.length) return 'released';
+  const [row] = await db.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents).where(eq(volumeCommitIntents.id, intentId)).limit(1);
+  return row?.state;
+}
+
+/** A plan that was cancelled or lapsed: its blocks and commit are refused, as the gateway would. */
+function uploadEnded(): VolConflict {
+  return new VolConflict(404, 'not_found', 'upload not found or expired: it was cancelled or has ended');
+}
+
+/** The per-org slot refusal, in the public shape: which uploads hold the slots. */
+function orgUploadsFull(e: GatewayError): GatewayError {
+  const { uploads, nextLapseSeconds, ...rest } = e.extra as Record<string, any>;
+  return new GatewayError(e.status, e.code, e.message, {
+    ...rest,
+    next_lapse_seconds: Number(nextLapseSeconds ?? 0),
+    uploads: (Array.isArray(uploads) ? uploads : []).map((u: any) => ({ upload_id: u.uploadId, volume_id: u.volume, expires_at: u.expiresAt })),
+  });
 }
 
 export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
   // A plan stages its blocks in the org namespace before any commit exists,
-  // so it is bounded by what the volume could ever hold, and its bytes are
-  // reserved against the stored-bytes budget until it commits (or for 48 h
-  // after it lapses, while its staged blocks wait for the sweep).
+  // so it is bounded by what the volume could ever hold, and the blocks it
+  // can write are reserved against the stored-bytes budget until it commits
+  // (or, what it really staged, for 48 h after it ends without one).
   const total = plan.files.reduce((a, f) => a + f.size, 0);
   const maxBytes = Number(vol.maxBytes ?? 0);
   if (maxBytes > 0 && total > maxBytes) {
@@ -246,8 +328,10 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
   const commitId = newCommitId();
   const gw = await ensureGateway(vol);
   // The blocks start arriving before the commit exists; the intent is what
-  // keeps the sweep off them.
-  const { intentId } = await reserveStoredBytes(vol, total, { hostId: gw.id, commitId, baseCommitId: base.id });
+  // keeps the sweep off them. It opens before the gateway plans (reserving
+  // nothing yet, but refusing an org already past its budget), and reserves
+  // once the gateway has said which blocks the store lacks.
+  const { intentId } = await reserveStoredBytes(vol, 0, { hostId: gw.id, commitId, baseCommitId: base.id, leaseMs: UPLOAD_LEASE_MS });
   const body = { json: { base: refOf(base), commitId, ...plan }, write: true, timeoutMs: 120_000 };
   let hostId = gw.id;
   let r: any;
@@ -270,31 +354,130 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
     }
   } catch (e) {
     await finishIntent(intentId, 'released').catch(() => {});
+    if (e instanceof GatewayError && e.status === 429 && e.extra?.reason === 'org_uploads') throw orgUploadsFull(e);
     throw e;
   }
-  await db.update(volumeCommitIntents).set({ uploadId: String(r.uploadId), hostId }).where(eq(volumeCommitIntents.id, intentId));
+  const uploadId = String(r.uploadId);
+  const missing = (r.missing ?? []) as string[];
+  const reserve = missingBytes(plan, missing);
+  try {
+    await db.transaction(async (tx: any) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
+      await assertStoredBudget(vol, reserve, tx);
+      await tx.update(volumeCommitIntents).set({ uploadId, hostId, pendingBytes: reserve }).where(eq(volumeCommitIntents.id, intentId));
+    });
+  } catch (e) {
+    await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId, timeoutMs: 30_000 }).catch(() => {});
+    await finishIntent(intentId, 'released').catch(() => {});
+    throw e;
+  }
   return {
-    upload_id: r.uploadId as string, missing: (r.missing ?? []) as string[],
-    expires_at: r.expiresAt ?? new Date(Date.now() + 3_600_000).toISOString(),
+    upload_id: uploadId, missing,
+    expires_at: r.expiresAt ?? new Date(Date.now() + UPLOAD_LEASE_MS).toISOString(),
+    reserved_bytes: reserve,
   };
 }
 
 export async function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: string, body: Uint8Array) {
-  return gatewayCall(vol, 'PUT', `uploads/${encodeURIComponent(uploadId)}/blocks/${sha}`, {
-    body, write: true, timeoutMs: 120_000, hostId: await uploadHost(vol, uploadId),
+  const it = await uploadIntent(vol, uploadId);
+  // Its reservation is settled once it ends: nothing more may be staged.
+  if (it && it.state !== 'active') throw uploadEnded();
+  const r = await gatewayCall(vol, 'PUT', `uploads/${encodeURIComponent(uploadId)}/blocks/${sha}`, {
+    body, write: true, timeoutMs: 120_000, hostId: it?.hostId,
   });
+  await renewUploadLease(it).catch(() => {});
+  return r;
 }
 
 export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string) {
   // The gateway answers with the plan's base and the commit id minted at plan
   // time; mutate() then CASes against exactly that base.
-  const built: MutationResult = await gatewayCall(vol, 'POST', `uploads/${encodeURIComponent(uploadId)}/commit`, {
-    json: {}, write: true, timeoutMs: 600_000, hostId: await uploadHost(vol, uploadId),
-  });
+  const it = await uploadIntent(vol, uploadId);
+  if (it?.state === 'done') {
+    // Committed already (a retry whose first answer was lost): the same
+    // answer, not a 404 that would make the client plan it all again.
+    const c = await commitById(it.commitId);
+    if (c && c.volumeId === vol.id) {
+      return {
+        commit_id: c.id, outcome: c.onHead ? 'fast' as const : 'queued' as const, head_commit_id: (await headOf(vol)).id,
+        // The file count is the gateway's, not recorded: left out.
+        overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 0, extra: null as MutationResult | null, files: undefined as number | undefined,
+      };
+    }
+  }
+  if (it && it.state !== 'active') throw uploadEnded();
+  // The intent keeps the sweep off the plan's staged blocks: it must outlive
+  // the gateway building the commit, however near its lease was to lapsing.
+  if (it) await renewUploadCommitLease(it.id);
+  let built: MutationResult;
+  try {
+    built = await gatewayCall(vol, 'POST', `uploads/${encodeURIComponent(uploadId)}/commit`, {
+      json: {}, write: true, timeoutMs: UPLOAD_COMMIT_TIMEOUT_MS, hostId: it?.hostId,
+    });
+  } catch (e) {
+    // Refused for good (a path conflict or a full volume against the plan's
+    // base): the gateway dropped the plan, so its slot is free and only what
+    // it staged stays reserved. An incomplete upload or a transient error
+    // keeps both, and the client may send what is missing and commit again.
+    if (e instanceof GatewayError && e.extra?.uploadReleased === true) {
+      const { uploadReleased: _r, stagedBytes, ...rest } = e.extra as Record<string, unknown>;
+      if (it) await endUploadIntent(it.id, Number(stagedBytes ?? 0)).catch(() => {});
+      throw new GatewayError(e.status, e.code, e.message, { ...rest, upload_released: true });
+    }
+    throw e;
+  }
   const base = built.base?.commitId ? await commitById(built.base.commitId) : null;
   if (!base || base.volumeId !== vol.id) throw new VolConflict(503, 'unavailable', 'the upload does not name its base commit');
-  const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId });
+  const res = await mutate(vol, author, async () => built, { base, commitId: built.commit.commitId, uploadIntent: true });
   return { ...res, files: Number(built.files ?? 0) };
+}
+
+const UPLOAD_COMMIT_TIMEOUT_MS = 600_000;
+
+async function renewUploadCommitLease(intentId: string): Promise<void> {
+  const until = new Date(Date.now() + UPLOAD_COMMIT_TIMEOUT_MS + 60_000);
+  await db.update(volumeCommitIntents).set({ leaseExpiresAt: sql`GREATEST(${volumeCommitIntents.leaseExpiresAt}, ${until})` })
+    .where(and(eq(volumeCommitIntents.id, intentId), eq(volumeCommitIntents.state, 'active')));
+}
+
+/**
+ * Cancel a plan: its gateway slot is freed at once, and only the bytes it
+ * really staged stay reserved. Cancelling one that already ended is a no-op;
+ * one that committed cannot be cancelled.
+ */
+export async function cancelUpload(vol: VolumeRecord, uploadId: string) {
+  const it = await uploadIntent(vol, uploadId);
+  if (!it) throw new VolConflict(404, 'not_found', 'upload not found');
+  if (it.state === 'done') throw new VolConflict(409, 'conflict', 'the upload already committed');
+  let staged: number | null = null;
+  if (it.state === 'active') {
+    try {
+      const r = await gatewayCall(vol, 'DELETE', `uploads/${encodeURIComponent(uploadId)}`, { write: true, hostId: it.hostId, timeoutMs: 30_000 });
+      staged = Number(r?.stagedBytes ?? 0);
+    } catch (e) {
+      // Gone already (lapsed, or its gateway restarted), or on a host that
+      // cannot be reached: it cannot commit any more either way.
+      if (!(e instanceof GatewayError) || (e.status !== 404 && e.status !== 503)) throw e;
+    }
+    if (await endUploadIntent(it.id, staged) === 'done') throw new VolConflict(409, 'conflict', 'the upload already committed');
+  }
+  return { upload_id: uploadId, cancelled: true, staged_bytes: staged };
+}
+
+/** Uploads planned on this volume that have not committed, been cancelled or lapsed. */
+export async function listUploads(vol: VolumeRecord) {
+  const rows = await db.select({
+    uploadId: volumeCommitIntents.uploadId, createdAt: volumeCommitIntents.createdAt,
+    leaseExpiresAt: volumeCommitIntents.leaseExpiresAt, pendingBytes: volumeCommitIntents.pendingBytes,
+  }).from(volumeCommitIntents).where(and(
+    eq(volumeCommitIntents.volumeId, vol.id), eq(volumeCommitIntents.state, 'active'),
+    isNotNull(volumeCommitIntents.uploadId), gt(volumeCommitIntents.leaseExpiresAt, new Date()),
+  )).orderBy(volumeCommitIntents.createdAt).limit(100);
+  return {
+    uploads: rows.map((u: any) => ({
+      upload_id: u.uploadId, created_at: u.createdAt.toISOString(), expires_at: u.leaseExpiresAt.toISOString(), reserved_bytes: Number(u.pendingBytes),
+    })),
+  };
 }
 
 /** Normalize an optional commit ref query (`at`) for reads. */

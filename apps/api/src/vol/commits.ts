@@ -60,8 +60,10 @@ export async function beginIntent(args: {
   volumeId: string; orgId: string; hostId: string; mountId?: string | null; commitId: string; baseCommitId?: string | null;
   /** Bytes reserved against the stored-bytes budget while the intent is open (file writes and upload plans). */
   pendingBytes?: number;
+  /** Lease length; default intentLeaseMs(). An upload plan's lapses with the plan on its gateway. */
+  leaseMs?: number;
 }, ex: Tx = db): Promise<{ intentId: string; leaseExpiresAt: Date }> {
-  const leaseExpiresAt = new Date(Date.now() + intentLeaseMs());
+  const leaseExpiresAt = new Date(Date.now() + (args.leaseMs ?? intentLeaseMs()));
   const [existing] = await ex.select().from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.commitId, args.commitId), eq(volumeCommitIntents.volumeId, args.volumeId))).limit(1);
   if (existing) {
@@ -92,6 +94,13 @@ export type SubmitArgs = {
   commitId: string;
   baseCommitId: string | null;
   intentId?: string | null;
+  /**
+   * The commit lands only while its intent is still active: an upload plan
+   * that was cancelled (or lapsed, and may have lost its staged blocks to the
+   * sweep) is refused. The check and the intent's end commit together, so a
+   * concurrent cancel and commit cannot both succeed.
+   */
+  requireActiveIntent?: boolean;
   mountId?: string | null;
   sandboxId?: string | null;
   subPath?: string;
@@ -141,6 +150,13 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
+    if (args.requireActiveIntent && args.intentId) {
+      const [it] = await tx.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents)
+        .where(eq(volumeCommitIntents.id, args.intentId)).limit(1).for('update');
+      if (it?.state !== 'active') {
+        throw new VolConflict(404, 'not_found', 'upload not found or expired: it was cancelled or has ended');
+      }
+    }
 
     const base = args.baseCommitId ? await commitById(args.baseCommitId, tx) : null;
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {

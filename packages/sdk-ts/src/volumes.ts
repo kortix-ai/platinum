@@ -17,7 +17,8 @@
 // File calls need no sandbox: they are served by the volume's gateway host.
 
 import {
-  PlatinumError, ValidationError, CommitFailedError, errorFromResponse,
+  PlatinumError, ValidationError, NotFoundError, CommitFailedError, RateLimitError, PlatinumTimeoutError,
+  PlatinumConnectionError, errorFromResponse,
 } from './errors.js';
 // Type-only: keeps this module out of a runtime import cycle with index.ts.
 import type { Platinum } from './index.js';
@@ -165,12 +166,28 @@ export interface PullResult {
 
 /** Volume block size and upload chunk size: 1 MiB. */
 export const VOLUME_BLOCK_SIZE = 1_048_576;
-/** Largest single `files.write` body; anything bigger goes through upload. */
-export const VOLUME_MAX_PUT_BYTES = 64 * 1_048_576;
+/**
+ * Largest body `files.write` sends as one request; anything bigger goes
+ * through the upload protocol (1 MiB blocks, each retried on its own). One
+ * request has to finish inside the edge's ~100 s origin timeout, which 8 MiB
+ * does down to ~100 KB/s. The server itself accepts up to 64 MiB.
+ */
+export const VOLUME_MAX_PUT_BYTES = 8 * 1_048_576;
 const PLAN_MAX_FILES = 10_000;
 const PLAN_MAX_BLOCKS = 1_000_000;
 const BLOCK_PUT_CONCURRENCY = 16;
 const COMMIT_RETRIES = 3;
+/** Attempts per block (and per refused plan or commit call) before an upload gives up. */
+const UPLOAD_RETRIES = 8;
+const RETRY_WAIT_CAP_MS = 30_000;
+/** How long a plan waits, in all, for one of the org's upload slots to free up. */
+const PLAN_WAIT_BUDGET_MS = 10 * 60_000;
+/** Blocks in flight before the link's speed is known. */
+const SLOW_START_BLOCKS = 4;
+/** Aim for each block to take about this long, so a slow link runs fewer at once. */
+const TARGET_BLOCK_MS = 20_000;
+const BLOCK_TIMEOUT_MIN_MS = 60_000;
+const BLOCK_TIMEOUT_MAX_MS = 300_000;
 const TEMP_HEARTBEAT_MS = 30_000;
 const LONG_CALL_MS = 180_000;
 
@@ -259,6 +276,107 @@ async function withCommitRetry<T>(fn: () => Promise<T>): Promise<T> {
       await sleep(Math.max(hinted, 500 * 2 ** attempt));
     }
   }
+}
+
+// ── upload pacing and retries ──
+
+function abortedError(): PlatinumConnectionError {
+  return new PlatinumConnectionError(undefined, 'upload aborted by caller');
+}
+
+function sleepFor(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortedError());
+    const onAbort = () => { clearTimeout(t); reject(abortedError()); };
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** A request the server refused without doing it (429, or a 503 with a code): safe to send again. */
+function refused(e: unknown): boolean {
+  return e instanceof RateLimitError || (e instanceof PlatinumError && e.status === 503 && !(e instanceof CommitFailedError));
+}
+
+/** A block PUT that may succeed if sent again: refused, timed out, cut off, or a 5xx from the API or the edge. */
+function transient(e: unknown): boolean {
+  if (e instanceof PlatinumTimeoutError || e instanceof PlatinumConnectionError) return true;
+  return refused(e) || (e instanceof PlatinumError && [500, 502, 503, 504, 520, 521, 522, 523, 524].includes(e.status));
+}
+
+/** The server's Retry-After (header or body), else exponential backoff with jitter. */
+function retryWaitMs(e: unknown, attempt: number): number {
+  const b = (e instanceof PlatinumError ? e.body : null) as Record<string, unknown> | null;
+  const hinted = (e as { retryAfterSeconds?: number }).retryAfterSeconds
+    ?? Number(b && typeof b === 'object' ? (b.retryAfterSeconds ?? b.retry_after ?? NaN) : NaN);
+  const back = Math.min(RETRY_WAIT_CAP_MS, 500 * 2 ** attempt) * (0.5 + Math.random() / 2);
+  return Number.isFinite(hinted) && hinted > 0 ? Math.min(RETRY_WAIT_CAP_MS, hinted * 1000) : back;
+}
+
+/**
+ * Retry calls the server refused (429/503), for up to budgetMs in all, and
+ * up to `dropped` whose connection was refused or cut (the API restarting).
+ */
+async function whileRefused<T>(fn: () => Promise<T>, budgetMs: number, signal?: AbortSignal, dropped = 0): Promise<T> {
+  const until = Date.now() + budgetMs;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (signal?.aborted) throw abortedError();
+      const wait = retryWaitMs(e, attempt);
+      const cut = e instanceof PlatinumConnectionError && dropped-- > 0;
+      if ((!refused(e) && !cut) || Date.now() + wait > until) throw e;
+      await sleepFor(wait, signal);
+    }
+  }
+}
+
+/**
+ * How many blocks go at once and how long each may take. The link's speed is
+ * measured as blocks land: a slow uplink runs fewer blocks at once (each
+ * should take about TARGET_BLOCK_MS), and a block's timeout follows from how
+ * long it should take, so a 250 KB/s link neither times out 16 parallel
+ * blocks nor waits minutes on a dead one. A timeout halves the width.
+ */
+class UploadPacer {
+  private inFlight = 0;
+  private cap: number;
+  private waiters: Array<() => void> = [];
+  private bytes = 0;
+  private readonly t0 = Date.now();
+  constructor(private readonly max: number) { this.cap = Math.min(max, SLOW_START_BLOCKS); }
+
+  private rate(): number { return this.bytes > 0 ? this.bytes / Math.max(1, Date.now() - this.t0) : 0; } // bytes per ms
+
+  width(): number {
+    const r = this.rate();
+    const bySpeed = r > 0 ? Math.floor((r * TARGET_BLOCK_MS) / VOLUME_BLOCK_SIZE) : this.cap;
+    return Math.max(1, Math.min(this.max, this.cap, Math.max(1, bySpeed)));
+  }
+
+  timeoutMs(len: number): number {
+    const r = this.rate();
+    const expect = r > 0 ? (this.width() * len) / r : 0;
+    return Math.round(Math.min(BLOCK_TIMEOUT_MAX_MS, Math.max(BLOCK_TIMEOUT_MIN_MS, 4 * expect)));
+  }
+
+  async acquire(): Promise<void> {
+    while (this.inFlight >= this.width()) await new Promise<void>((r) => this.waiters.push(r));
+    this.inFlight++;
+  }
+
+  release(): void {
+    this.inFlight--;
+    this.waiters.splice(0).forEach((w) => w());
+  }
+
+  landed(len: number): void {
+    this.bytes += len;
+    if (this.cap < this.max) this.cap++;
+  }
+
+  stalled(): void { this.cap = Math.max(1, Math.floor(this.cap / 2)); }
 }
 
 type NodeHash = { update(b: Uint8Array): NodeHash; digest(enc: 'hex'): string };
@@ -475,12 +593,18 @@ async function hashBlocks(f: PlannedFile): Promise<string[]> {
   return out;
 }
 
+// After a failure no new item starts, and the ones in flight finish before the
+// first error is thrown, so nothing is still sending when the caller cancels.
 async function pool<T>(items: T[], limit: number, fn: (t: T) => Promise<void>): Promise<void> {
   let next = 0;
+  let failed = null as { e: unknown } | null;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) await fn(items[next++]);
+    while (next < items.length && !failed) {
+      try { await fn(items[next++]); } catch (e) { failed ??= { e }; }
+    }
   });
   await Promise.all(workers);
+  if (failed) throw failed.e;
 }
 
 // ───────────────────────── Volume ─────────────────────────
@@ -491,6 +615,25 @@ export interface VolumeReadOptions {
   /** Byte window: `offset` onward, `length` bytes (to EOF when omitted). */
   range?: { offset: number; length?: number };
   signal?: AbortSignal;
+}
+
+export interface VolumeUploadOptions {
+  /** Default false: an existing path fails the batch with `path_exists`. */
+  overwrite?: boolean;
+  /** Most blocks in flight at once (default 16); fewer on a slow link. */
+  concurrency?: number;
+  /** Aborts the upload and cancels its plan. */
+  signal?: AbortSignal;
+}
+
+/** An upload plan that is still open (`files.uploads()`). */
+export interface VolumeUploadInfo {
+  upload_id: string;
+  created_at: string;
+  /** When it lapses unless more blocks arrive. */
+  expires_at: string;
+  /** Bytes held against the volume's stored-bytes budget: the blocks it still has to send. */
+  reserved_bytes: number;
 }
 
 export interface VolumeWriteOptions {
@@ -654,8 +797,9 @@ export class Volume {
       (await this.rawRead(path, opts)).text(),
 
     /**
-     * Write one file as one commit. Bodies over 64 MiB switch to the upload
-     * protocol on their own, which also skips blocks the volume already has.
+     * Write one file as one commit. Bodies over 8 MiB (VOLUME_MAX_PUT_BYTES)
+     * switch to the upload protocol on their own, which also skips blocks the
+     * volume already has and survives a slow or flaky link.
      */
     write: async (path: string, data: VolumeWriteData, opts?: VolumeWriteOptions): Promise<VolumeWriteResult> => {
       absPath(path);
@@ -663,7 +807,7 @@ export class Volume {
       const size = bytes instanceof Uint8Array ? bytes.byteLength : bytes instanceof ArrayBuffer ? bytes.byteLength : (bytes as Blob).size;
       if (size > VOLUME_MAX_PUT_BYTES) {
         const r = await this.files.upload((up) => { up.file(bytes as Uint8Array | ArrayBuffer | Blob, path, { mode: opts?.mode }); },
-          { overwrite: opts?.overwrite ?? true });
+          { overwrite: opts?.overwrite ?? true, signal: opts?.signal });
         return { ...r, path, size };
       }
       return this.sawHead(await this.client.request<VolumeWriteResult>('PUT', `${this.base}/files/content`, undefined, {
@@ -683,9 +827,24 @@ export class Volume {
      *     }, { overwrite: true });
      *
      * Without `overwrite`, an existing path fails the whole batch with `path_exists`.
+     *
+     * Each block is retried on its own (timeouts, dropped connections, 429
+     * and 5xx), and fewer go at once on a slow link. A plan refused because
+     * the org's upload slots are all taken waits for one (up to 10 minutes).
+     * If the upload fails or `signal` aborts it, its plan is cancelled so it
+     * holds no slot and reserves no bytes.
      */
-    upload: async (fill: (up: VolumeUploader) => void | Promise<void>, opts?: { overwrite?: boolean; concurrency?: number }): Promise<VolumeUploadResult> =>
+    upload: async (fill: (up: VolumeUploader) => void | Promise<void>, opts?: VolumeUploadOptions): Promise<VolumeUploadResult> =>
       this.runUpload(fill, opts),
+
+    /** Uploads planned on this volume that have not committed, been cancelled or lapsed. */
+    uploads: async (): Promise<VolumeUploadInfo[]> =>
+      (await this.client.request<{ uploads: VolumeUploadInfo[] }>('GET', `${this.base}/files/upload`)).uploads ?? [],
+
+    /** Cancel an upload plan: frees its slot and its reserved bytes. Cancelling one that already ended is a no-op. */
+    cancelUpload: async (uploadId: string): Promise<void> => {
+      await this.client.request('DELETE', `${this.base}/files/upload/${resourceIdSegment(uploadId, 'upload id')}`);
+    },
 
     /** Copy within this volume. Whole 1 MiB blocks are shared, not copied. */
     copy: async (src: string, dst: string, opts?: { recursive?: boolean; overwrite?: boolean }): Promise<CommitResult> =>
@@ -726,7 +885,7 @@ export class Volume {
     return res;
   }
 
-  private async runUpload(fill: (up: VolumeUploader) => void | Promise<void>, opts?: { overwrite?: boolean; concurrency?: number }): Promise<VolumeUploadResult> {
+  private async runUpload(fill: (up: VolumeUploader) => void | Promise<void>, opts?: VolumeUploadOptions): Promise<VolumeUploadResult> {
     const up = new VolumeUploader();
     await fill(up);
     const files: PlannedFile[] = [];
@@ -753,11 +912,15 @@ export class Volume {
     }
     if (cur.length || batches.length === 0) batches.push(cur);
 
+    const signal = opts?.signal;
     const concurrency = Math.max(1, opts?.concurrency ?? BLOCK_PUT_CONCURRENCY);
+    const pacer = new UploadPacer(concurrency);
+    const long = { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS), signal };
     const commits: CommitResult[] = [];
     let uploadedBlocks = 0;
     let uploadedBytes = 0;
     for (let i = 0; i < batches.length; i++) {
+      if (signal?.aborted) throw abortedError();
       const batch = batches[i];
       // Where each block's bytes live, so a missing sha can be read back.
       const where = new Map<string, { f: PlannedFile; off: number; len: number }>();
@@ -769,44 +932,85 @@ export class Volume {
         });
         planFiles[idx] = { path: f.path, size: f.size, mode: f.mode, mtime: f.mtime, blocks };
       });
-      const plan = await this.client.request<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
-        overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
-      }, { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS) });
-      const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
 
-      const putBlocks = async (shas: string[]) => {
-        await pool([...new Set(shas)], concurrency, async (sha) => {
-          const w = where.get(sha);
-          if (!w) throw new PlatinumError(0, { sha }, `server asked for block ${sha} that is not in this upload`, 'bad_request');
-          const bytes = await readSlice(w.f.source, w.off, w.len);
-          await this.client.request('PUT', `${this.base}/files/upload/${uploadId}/blocks/${resourceIdSegment(sha, 'block sha')}`, undefined, {
-            rawBody: bytes, headers: { 'content-type': 'application/octet-stream' },
-          });
-          uploadedBlocks++;
-          uploadedBytes += w.len;
-        });
+      const putBlock = async (uploadId: string, sha: string) => {
+        const w = where.get(sha);
+        if (!w) throw new PlatinumError(0, { sha }, `server asked for block ${sha} that is not in this upload`, 'bad_request');
+        const route = `${this.base}/files/upload/${uploadId}/blocks/${resourceIdSegment(sha, 'block sha')}`;
+        for (let attempt = 0; ; attempt++) {
+          await pacer.acquire();
+          let err: unknown = null;
+          try {
+            const bytes = await readSlice(w.f.source, w.off, w.len);
+            await this.client.request('PUT', route, undefined, {
+              rawBody: bytes, headers: { 'content-type': 'application/octet-stream' }, timeoutMs: pacer.timeoutMs(w.len), signal,
+            });
+            pacer.landed(w.len);
+          } catch (e) {
+            err = e;
+          } finally {
+            pacer.release();
+          }
+          if (err === null) {
+            uploadedBlocks++;
+            uploadedBytes += w.len;
+            return;
+          }
+          if (signal?.aborted) throw abortedError();
+          if (!transient(err) || attempt + 1 >= UPLOAD_RETRIES) throw err;
+          if (err instanceof PlatinumTimeoutError || err instanceof PlatinumConnectionError) pacer.stalled();
+          await sleepFor(retryWaitMs(err, attempt), signal);
+        }
       };
-      await putBlocks(plan.missing ?? []);
+      const putBlocks = (uploadId: string, shas: string[]) => pool([...new Set(shas)], concurrency, (sha) => putBlock(uploadId, sha));
 
+      // A gateway restart loses the plan (404): plan again; the blocks already
+      // stored are not sent twice. Planning again goes on while each plan has
+      // less left to send than the one before, and three times without that.
       let result: CommitResult & { files?: number } | undefined;
-      for (let attempt = 0; ; attempt++) {
+      let left = Infinity;
+      for (let stale = 0; !result;) {
+        const plan = await whileRefused(() => this.client.request<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
+          overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
+        }, long), PLAN_WAIT_BUDGET_MS, signal, 3);
+        const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
+        stale = (plan.missing ?? []).length < left ? 0 : stale + 1;
+        left = (plan.missing ?? []).length;
         try {
-          result = await withCommitRetry(() => this.client.request<CommitResult & { files?: number }>('POST',
-            `${this.base}/files/upload/${uploadId}/commit`, {}, { timeoutMs: Math.max(this.client.timeoutMs, LONG_CALL_MS) }));
-          break;
+          await putBlocks(uploadId, plan.missing ?? []);
+          for (let attempt = 0; ; attempt++) {
+            try {
+              result = await withCommitRetry(() => whileRefused(() => this.client.request<CommitResult & { files?: number }>('POST',
+                `${this.base}/files/upload/${uploadId}/commit`, {}, long), RETRY_WAIT_CAP_MS * UPLOAD_RETRIES, signal));
+              break;
+            } catch (e) {
+              // A block that went missing between plan and commit (for example a
+              // GC race) is named in `missing`; send those and commit again.
+              const missing = e instanceof ValidationError ? (e.body as { missing?: string[] } | null)?.missing : undefined;
+              if (!missing?.length || attempt >= 2) throw e;
+              await putBlocks(uploadId, missing);
+            }
+          }
         } catch (e) {
-          // A block that went missing between plan and commit (for example a
-          // GC race) is named in `missing`; send those and commit again.
-          const missing = e instanceof ValidationError ? (e.body as { missing?: string[] } | null)?.missing : undefined;
-          if (!missing?.length || attempt >= 2) throw e;
-          await putBlocks(missing);
+          const lost = e instanceof NotFoundError && e.code === 'not_found';
+          const released = e instanceof PlatinumError && (e.body as { upload_released?: boolean } | null)?.upload_released === true;
+          // A failed or aborted upload must not hold one of the org's upload
+          // slots, or its reserved bytes, until the plan lapses; a lost one is
+          // closed too, so it stops being listed as open.
+          if (!released) await this.cancelPlan(uploadId);
+          if (!lost || signal?.aborted || stale >= 3) throw signal?.aborted ? abortedError() : e;
         }
       }
-      commits.push(result);
+      commits.push(result!);
     }
     const last = commits[commits.length - 1];
     this._data = { ...this._data, head_commit_id: last.head_commit_id ?? this._data.head_commit_id };
     return { ...last, files: files.length, uploaded_blocks: uploadedBlocks, uploaded_bytes: uploadedBytes, commits };
+  }
+
+  /** Best effort, never with the caller's (maybe aborted) signal. */
+  private async cancelPlan(uploadId: string): Promise<void> {
+    await this.client.request('DELETE', `${this.base}/files/upload/${uploadId}`, undefined, { timeoutMs: 15_000 }).catch(() => {});
   }
 
   // ── temporary volumes ──
