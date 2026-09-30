@@ -131,7 +131,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
       passwordResetEnabled: !!process.env.PT_SMTP_URL,
-      // Mailtrap configured → invites are emailed. When false, the dashboard
+      // An email provider configured → invites are emailed. When false, the dashboard
       // shows the copy-link fallback instead of promising "we emailed them".
       emailEnabled: emailEnabled(),
       oauthProviders,
