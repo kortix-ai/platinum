@@ -725,7 +725,7 @@ func volApplySQLite(root, p string, op volApplyOp, mode os.FileMode) error {
 		}
 		cur := op
 		cur.MtimeNs = fi.ModTime().UnixNano()
-		if err := put(op.Old, p, cur, fi.Mode().Perm()|unixModeBits(uint32(fi.Mode()))); err != nil {
+		if err := put(op.Old, p, cur, fi.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky)); err != nil {
 			return fail(err)
 		}
 	} else {

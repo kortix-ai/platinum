@@ -495,34 +495,58 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if view == "" {
 		return volPullView(ctx, sandboxID, mountID)
 	}
-	// One device change at a time: an explicit pull swaps this disk.
-	lk, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
-	lk.(*sync.Mutex).Lock()
-	locked := true
-	defer func() {
-		if locked {
-			lk.(*sync.Mutex).Unlock()
-		}
-	}()
 	c := volClient()
 	gw := volGW.Load()
 	if c == nil || gw == nil {
 		return nil, errVolUnavailable
 	}
+	st := gw.BlockStore()
+	// The unfinished catch-ups to retrace (mountState.Toward). Too many, or
+	// one whose commit is gone (retention dropped it), and the view gets
+	// head's disk instead, unless something holds it open: then the rest
+	// are retraced, which is the best this view can do until it lets go.
+	towardIdx := map[string]*volimg.Index{}
+	swap := len(mi.Toward) >= volViewMaxToward
+	for _, t := range mi.Toward {
+		if swap {
+			break
+		}
+		x, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(t))
+		if errors.Is(err, volimg.ErrNotFound) {
+			swap = true
+			break
+		} else if err != nil {
+			return nil, fmt.Errorf("sync: unfinished catch-up's index: %w", err)
+		}
+		towardIdx[t.CommitID] = x
+	}
+	if swap {
+		log.Printf("[host-agent] %s: sync %s: %d unfinished catch-ups; swapping the view's disk", sandboxID, mountID, len(mi.Toward))
+		out, err := volPullView(ctx, sandboxID, mountID)
+		var ce *vold.CodedError
+		if !errors.As(err, &ce) || ce.Code != "volume_busy" {
+			return out, err
+		}
+		log.Printf("[host-agent] %s: sync %s: the view is held open (%v); retracing what can be", sandboxID, mountID, err)
+		for _, t := range mi.Toward {
+			if towardIdx[t.CommitID] != nil {
+				continue
+			}
+			if x, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(t)); err == nil {
+				towardIdx[t.CommitID] = x
+			}
+		}
+	}
+	// One device change at a time: an explicit pull swaps this disk.
+	lk, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	lk.(*sync.Mutex).Lock()
+	defer lk.(*sync.Mutex).Unlock()
 	if cur, err := c.Mount(ctx, mountID, 0); err != nil {
 		return nil, err
 	} else if cur.Generation != mi.Generation || cur.Closed {
 		return nil, &vold.CodedError{Code: "commit_failed", Msg: "sync: the mount changed device meanwhile; retrying", Retryable: true}
 	} else {
 		mi = cur
-	}
-	if len(mi.Toward) >= volViewMaxToward {
-		// Catch-ups kept failing part way: rather than retrace them all,
-		// the view gets head's disk.
-		log.Printf("[host-agent] %s: sync %s: %d unfinished catch-ups; swapping the view's disk", sandboxID, mountID, len(mi.Toward))
-		lk.(*sync.Mutex).Unlock()
-		locked = false
-		return volPullView(ctx, sandboxID, mountID)
 	}
 	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
 	if err != nil || hr.Head.ImageSha == "" {
@@ -543,7 +567,6 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		return out, nil
 	}
 
-	st := gw.BlockStore()
 	sIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(shown))
 	if err != nil {
 		return nil, fmt.Errorf("sync: view index: %w", err)
@@ -552,18 +575,13 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if err != nil {
 		return nil, fmt.Errorf("sync: head index: %w", err)
 	}
-	var towardIdx []*volimg.Index
+	var toward []*volimg.Index
 	for _, t := range mi.Toward {
-		if t.CommitID == h.CommitID || t.CommitID == shown.CommitID {
-			continue // its paths are in the diff to head already
+		if x := towardIdx[t.CommitID]; x != nil && t.CommitID != h.CommitID && t.CommitID != shown.CommitID {
+			toward = append(toward, x) // (head's and the shown commit's paths are in the diff already)
 		}
-		x, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(t))
-		if err != nil {
-			return nil, fmt.Errorf("sync: unfinished catch-up's index: %w", err)
-		}
-		towardIdx = append(towardIdx, x)
 	}
-	changes, err := volViewChanges(ctx, sIdx, hIdx, towardIdx)
+	changes, err := volViewChanges(ctx, sIdx, hIdx, toward)
 	if err != nil {
 		return nil, fmt.Errorf("sync: diff: %w", err)
 	}

@@ -213,6 +213,10 @@ func (m *Mount) SetMounted(ref CommitRef) error {
 	return m.saveStateLocked()
 }
 
+// maxToward bounds mountState.Toward (the host swaps the view's disk long
+// before, unless something holds the view open all along).
+const maxToward = 64
+
 // AddToward records, before a view's catch-up writes anything, the commit
 // it moves toward (mountState.Toward).
 func (m *Mount) AddToward(ref CommitRef) error {
@@ -225,6 +229,9 @@ func (m *Mount) AddToward(ref CommitRef) error {
 		if t.CommitID == ref.CommitID {
 			return nil
 		}
+	}
+	if len(m.st.Toward) >= maxToward {
+		return fmt.Errorf("vold: %d catch-ups of this view did not finish; it needs a disk swap", len(m.st.Toward))
 	}
 	m.st.Toward = append(m.st.Toward, ref)
 	return m.saveStateLocked()
