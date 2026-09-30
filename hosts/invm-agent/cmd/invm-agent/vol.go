@@ -463,6 +463,10 @@ func volMountView(d volDisk, view, mountPath string, mounts []mountEntry) resp {
 //	symlink  make path a symlink to target, by rename over what is there
 //	rename   move from (a file staged by replace_file) over path, after
 //	         giving it owner, mode and mtime: the swap is one rename
+//	sqlite   bring the SQLite database at path, with its -wal, -journal and
+//	         -shm, to from (a staged database file; "" removes it) so that
+//	         no step pairs a database with another version's sidecar (see
+//	         volApplySQLite)
 type volApplyOp struct {
 	Op      string `json:"op"`
 	Path    string `json:"path"`
@@ -472,6 +476,20 @@ type volApplyOp struct {
 	UID     int    `json:"uid,omitempty"`
 	GID     int    `json:"gid,omitempty"`
 	MtimeNs int64  `json:"mtime_ns,omitempty"`
+
+	// sqlite only. Old: the shown version's committed content as one
+	// staged file, used when the view still has that version's sidecars.
+	// Sides: the sizes of the shown version's -wal and -journal (-1:
+	// absent), which the view's must have to be taken for them. Plain: the
+	// shown version's sidecars add nothing to its database file. Exact:
+	// the files do not read as SQLite, so head's are written as they are,
+	// Wal and Journal being its staged sidecars.
+	Old     string  `json:"old,omitempty"`
+	Sides   []int64 `json:"sides,omitempty"`
+	Plain   bool    `json:"plain,omitempty"`
+	Exact   bool    `json:"exact,omitempty"`
+	Wal     string  `json:"wal,omitempty"`
+	Journal string  `json:"journal,omitempty"`
 }
 
 // volMaxApplyOps bounds one vol_apply request.
@@ -526,7 +544,7 @@ func volApplyPath(root, rel string) (string, error) {
 func volApplyOne(root string, op volApplyOp) error {
 	p, err := volApplyPath(root, op.Path)
 	if err != nil {
-		if op.Op == "rm" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+		if (op.Op == "rm" || (op.Op == "sqlite" && op.From == "")) && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
 			return nil // nothing there to remove
 		}
 		return err
@@ -567,36 +585,163 @@ func volApplyOne(root string, op volApplyOp) error {
 		}
 		return nil
 	case "rename":
-		from, err := volApplyPath(root, op.From)
+		return volApplyStaged(root, op.From, p, op, mode)
+	case "sqlite":
+		return volApplySQLite(root, p, op, mode)
+	}
+	return fmt.Errorf("unknown op %q", op.Op)
+}
+
+// volApplyStaged gives a staged file (from, relative to root) owner, mode and
+// mtime, and renames it over p. It is removed on a failure.
+func volApplyStaged(root, fromRel, p string, op volApplyOp, mode os.FileMode) error {
+	from, err := volApplyPath(root, fromRel)
+	if err != nil {
+		return err
+	}
+	if filepath.Dir(from) != filepath.Dir(p) {
+		return fmt.Errorf("rename %q: staged in another directory", fromRel)
+	}
+	if err := os.Lchown(from, op.UID, op.GID); err != nil {
+		_ = os.Remove(from)
+		return err
+	}
+	if err := os.Chmod(from, mode); err != nil {
+		_ = os.Remove(from)
+		return err
+	}
+	if op.MtimeNs != 0 {
+		ts := []unix.Timespec{unix.NsecToTimespec(op.MtimeNs), unix.NsecToTimespec(op.MtimeNs)}
+		_ = unix.UtimesNanoAt(unix.AT_FDCWD, from, ts, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	if fi, err := os.Lstat(p); err == nil && fi.IsDir() {
+		_ = os.RemoveAll(p)
+	}
+	if err := os.Rename(from, p); err != nil {
+		_ = os.Remove(from)
+		return err
+	}
+	return nil
+}
+
+// volApplySQLite brings a SQLite database to head's version. A database file
+// with the other version's -wal or -journal beside it is a corrupt database
+// (a hot journal is rolled back into it, WAL frames are laid over it), so
+// every step leaves a whole database or none:
+//
+//   - With the view's sidecars the shown version's (Sides), Old (that
+//     version's committed content, which its sidecars add nothing to) is
+//     renamed over the database, or with Plain nothing is needed; then the
+//     sidecars go, then from is renamed in.
+//   - Otherwise (head removes the database, files that are not SQLite,
+//     sidecars the shown version does not have) the database goes first:
+//     SQLite discards the sidecars of a database that is not there. Then
+//     the sidecars, then head's files.
+//
+// "-shm" goes too: nobody writes to a read-only view, and a stale one beside
+// the new database would mislead a reader.
+func volApplySQLite(root, p string, op volApplyOp, mode os.FileMode) error {
+	wal, jr, shm := p+"-wal", p+"-journal", p+"-shm"
+	var staged []string
+	for _, rel := range []string{op.From, op.Old, op.Wal, op.Journal} {
+		if rel == "" {
+			continue
+		}
+		f, err := volApplyPath(root, rel)
+		if err == nil && filepath.Dir(f) != filepath.Dir(p) {
+			err = fmt.Errorf("sqlite %q: staged in another directory", rel)
+		}
 		if err != nil {
+			for _, s := range staged {
+				_ = os.Remove(s)
+			}
 			return err
 		}
-		if filepath.Dir(from) != filepath.Dir(p) {
-			return fmt.Errorf("rename %q: staged in another directory", op.From)
+		staged = append(staged, f)
+	}
+	fail := func(err error) error {
+		for _, s := range staged {
+			_ = os.Remove(s)
 		}
-		if err := os.Lchown(from, op.UID, op.GID); err != nil {
-			_ = os.Remove(from)
-			return err
-		}
-		if err := os.Chmod(from, mode); err != nil {
-			_ = os.Remove(from)
-			return err
-		}
-		if op.MtimeNs != 0 {
-			ts := []unix.Timespec{unix.NsecToTimespec(op.MtimeNs), unix.NsecToTimespec(op.MtimeNs)}
-			_ = unix.UtimesNanoAt(unix.AT_FDCWD, from, ts, unix.AT_SYMLINK_NOFOLLOW)
-		}
-		if isRealDir(p) {
-			_ = os.RemoveAll(p)
-		}
-		if err := os.Rename(from, p); err != nil {
-			_ = os.Remove(from)
+		return err
+	}
+	rm := func(q string) error {
+		defer volSQLiteStep()
+		if err := os.Remove(q); err != nil && !os.IsNotExist(err) {
+			if fi, lerr := os.Lstat(q); lerr == nil && fi.IsDir() {
+				return os.RemoveAll(q)
+			}
 			return err
 		}
 		return nil
 	}
-	return fmt.Errorf("unknown op %q", op.Op)
+	put := func(rel, q string, op volApplyOp, mode os.FileMode) error {
+		defer volSQLiteStep()
+		return volApplyStaged(root, rel, q, op, mode)
+	}
+	exists := func(q string) bool {
+		_, err := os.Lstat(q)
+		return err == nil
+	}
+	sizeIs := func(q string, n int64) bool {
+		fi, err := os.Lstat(q)
+		if n < 0 {
+			return err != nil && os.IsNotExist(err)
+		}
+		return err == nil && fi.Mode().IsRegular() && fi.Size() == n
+	}
+	side := exists(wal) || exists(jr)
+	asShown := len(op.Sides) == 2 && sizeIs(wal, op.Sides[0]) && sizeIs(jr, op.Sides[1]) && exists(p)
+	dropOld := func() {
+		if op.Old != "" {
+			_ = os.Remove(filepath.Join(root, op.Old))
+		}
+	}
+	if op.From == "" || op.Exact || (side && !(asShown && (op.Old != "" || op.Plain))) {
+		dropOld()
+		for _, q := range []string{p, wal, jr, shm} {
+			if err := rm(q); err != nil {
+				return fail(err)
+			}
+		}
+		if op.Exact {
+			for _, x := range [][2]string{{op.Wal, wal}, {op.Journal, jr}} {
+				if x[0] != "" {
+					if err := put(x[0], x[1], op, mode); err != nil {
+						return fail(err)
+					}
+				}
+			}
+		}
+		if op.From == "" {
+			return nil
+		}
+		return put(op.From, p, op, mode)
+	}
+	if side && op.Old != "" {
+		fi, err := os.Stat(p)
+		if err != nil {
+			return fail(err)
+		}
+		cur := op
+		cur.MtimeNs = fi.ModTime().UnixNano()
+		if err := put(op.Old, p, cur, fi.Mode().Perm()|unixModeBits(uint32(fi.Mode()))); err != nil {
+			return fail(err)
+		}
+	} else {
+		dropOld()
+	}
+	for _, q := range []string{wal, jr, shm} {
+		if err := rm(q); err != nil {
+			return fail(err)
+		}
+	}
+	return put(op.From, p, op, mode)
 }
+
+// volSQLiteStep runs after each step volApplySQLite takes (tests look at
+// the files between steps).
+var volSQLiteStep = func() {}
 
 // unixModeBits carries setuid, setgid and sticky from a raw mode into an
 // os.FileMode (the mount is nosuid either way; the bits are kept as stored).

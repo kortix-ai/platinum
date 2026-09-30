@@ -31,7 +31,8 @@ type volGuestReq struct {
 }
 
 // volApplyOp is one file change vol_apply makes under a view path (see the
-// in-VM agent's vol.go): rm, mkdir, symlink, or rename a staged file over path.
+// in-VM agent's vol.go): rm, mkdir, symlink, rename a staged file over path,
+// or sqlite: bring a SQLite database and its sidecars to a staged version.
 type volApplyOp struct {
 	Op      string `json:"op"`
 	Path    string `json:"path"`
@@ -41,6 +42,14 @@ type volApplyOp struct {
 	UID     int    `json:"uid,omitempty"`
 	GID     int    `json:"gid,omitempty"`
 	MtimeNs int64  `json:"mtime_ns,omitempty"`
+
+	// sqlite only (see the in-VM agent's volApplySQLite).
+	Old     string  `json:"old,omitempty"`
+	Sides   []int64 `json:"sides,omitempty"`
+	Plain   bool    `json:"plain,omitempty"`
+	Exact   bool    `json:"exact,omitempty"`
+	Wal     string  `json:"wal,omitempty"`
+	Journal string  `json:"journal,omitempty"`
 }
 
 type volGuestResp struct {
