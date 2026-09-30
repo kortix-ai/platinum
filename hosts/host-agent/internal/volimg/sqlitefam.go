@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -72,6 +73,38 @@ func SQLiteMembers(db string) [4]string {
 // IsSQLiteShm reports a "-shm" sidecar.
 func IsSQLiteShm(p string) bool { return strings.HasSuffix(p, "-shm") && len(BaseOf(p)) > 4 }
 
+// SQLiteCanonVid is the vid a drive sync records a SQLiteImage of version h
+// (the database, -wal and -journal entries; nil: absent) with. A version with
+// no sidecar is its database file, and keeps its vid. Otherwise the image is
+// bytes no commit wrote, so it gets a vid of its own, derived from the
+// members' (the same version always gives the same one): it tells the next
+// sync the guest holds that version's content already, and it is never the
+// mount's own vid, so a merge never takes it for the mount's write. Its time
+// is the newest member's.
+func SQLiteCanonVid(h [3]*Entry) [16]byte {
+	var out [16]byte
+	if h[1] == nil && h[2] == nil {
+		if h[0] != nil {
+			out = h[0].Vid
+		}
+		return out
+	}
+	sum := sha256.New()
+	for _, e := range h {
+		var v [16]byte
+		if e != nil {
+			v = e.Vid
+			if string(v[:6]) > string(out[:6]) {
+				copy(out[:6], v[:6])
+			}
+		}
+		sum.Write(v[:])
+	}
+	sum.Write([]byte("sqlite-committed"))
+	copy(out[6:], sum.Sum(nil))
+	return out
+}
+
 // SQLiteFile is one member's content.
 type SQLiteFile interface {
 	ReadAt(p []byte, off int64) (int, error)
@@ -120,6 +153,51 @@ func SQLiteSame(a, b SQLiteFiles) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// SQLiteImage is a database's committed content as one self-contained
+// database file: its WAL's committed frames applied, or its hot journal
+// rolled back, cut to the size that left it. It is what a connection's full
+// checkpoint or rollback writes into the database file, so it pairs with no
+// sidecar and with every sidecar of its own version: a WAL whose frames it
+// already holds, or a journal whose pages it already has, adds nothing.
+type SQLiteImage struct {
+	v *sqlView
+	// Size is the file's length.
+	Size int64
+	// Alone: the image is byte for byte the version's database file (its
+	// sidecars hold no committed page it lacks).
+	Alone bool
+}
+
+// SQLiteCommitted reads a version's committed content (see SQLiteImage).
+// ErrNotSQLite: the files do not read as one database this models.
+func SQLiteCommitted(f SQLiteFiles) (*SQLiteImage, error) {
+	v, err := sqliteView(f)
+	if err != nil {
+		return nil, err
+	}
+	size := v.nPages * int64(v.pageSize)
+	return &SQLiteImage{v: v, Size: size, Alone: f.DB != nil && len(v.over) == 0 && size == f.DB.Size()}, nil
+}
+
+// Write writes the image. rollbackMode rewrites a WAL-mode header to the
+// rollback journal's: a reader that cannot create the -wal and -shm (a
+// read-only mount) opens only such a database. Its pages are the same.
+func (c *SQLiteImage) Write(w io.Writer, rollbackMode bool) error {
+	p := make([]byte, c.v.pageSize)
+	for pg := uint32(1); int64(pg) <= c.v.nPages; pg++ {
+		if err := c.v.page(pg, p); err != nil {
+			return err
+		}
+		if pg == 1 && rollbackMode && len(p) >= 20 && p[18] == 2 && p[19] == 2 {
+			p[18], p[19] = 1, 1
+		}
+		if _, err := w.Write(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // pageSrc is where a page's committed bytes are.

@@ -1,28 +1,58 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volgw"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Drive sync of SQLite databases (see volimg/sqlitefam.go). A database and
-// its -wal and -journal reach the guest as one guarded set, never file by
-// file, and in an order where every intermediate state is a whole database:
-// the old sidecars go first (the database alone is its last checkpoint),
-// then the database, then the new sidecars. A reader that opens it
-// meanwhile sees an older database or the new one, never a mix it would
-// checkpoint into the file. The set is applied only if every member is
-// still what the guest committed: a guest writing the database keeps its
-// own (its next commit and the merge decide). "-shm" is never written or
-// removed: the guest's connections map it, and SQLite rebuilds it.
+// its -wal, -journal and -shm reach the guest as one guarded set, never file
+// by file, and no two of its files ever come from different versions: a
+// hot journal next to the next version's database would be rolled back into
+// it, a WAL's frames laid over it, and a reader would see or keep a corrupt
+// database. So head's version reaches the guest as ONE file, its committed
+// content (volimg.SQLiteImage: the WAL checkpointed, a hot journal rolled
+// back), and never with a sidecar. The steps, each a rename or an unlink
+// the guest's filesystem makes atomically, so a reader or a crash between
+// any two finds a whole database:
+//
+//  1. The guest's own version, when its sidecars add to its database file
+//     (committed WAL frames, a hot journal), first becomes one file too: its
+//     committed content renamed over the database. Beside its old sidecars
+//     it is still the same database (a checkpoint or rollback of it writes
+//     only what it already holds), and without them as well.
+//  2. Its -wal and -journal go. Removing a hot journal before step 1 would
+//     have committed the transaction it undoes.
+//  3. Head's committed content is renamed over the database. A database
+//     head removed goes first instead, then its sidecars: SQLite discards
+//     the sidecars of a database that is not there.
+//
+// "-shm" is never written or removed: SQLite rebuilds it when the first
+// connection opens the database (none is open: see below).
+//
+// A set runs only while every member is still what the guest committed (a
+// guest writing the database keeps its own: its next commit and the merge
+// decide), re-checked right before each step, and while no process in the
+// guest holds a member open. A connection open across the steps would go on
+// using the files it opened: its writes would land in an unlinked file, its
+// rollback journal or its checkpoint's WAL delete would reach the new
+// database by name. A database in use is left for a sync after it closes.
+//
+// Head's content is recorded with vold (Adopt) under volimg.SQLiteCanonVid:
+// the next commit of the mount does not send it as its own write, and the
+// next sync sees the guest already holds it.
 
 // volSQLiteFam is one database among a sync's changes: its database, -wal
 // and -journal entries in the guest's commit (m) and in head (h).
@@ -139,92 +169,244 @@ func (f volSQLiteFams) split() (gone, rest []*volSQLiteFam) {
 	return gone, rest
 }
 
-// volSQLiteSet is one database's guarded set: every guard must hold, then
-// the acts run in order (rm path, or mv tmp over path).
+// volSQLiteSrc gives the contents of the versions a sync moves databases
+// between (M, the guest's last commit, and head) and stages a file in the
+// guest.
+type volSQLiteSrc struct {
+	m, h  func(e *volimg.Entry) (volimg.SQLiteFile, error)
+	stage func(ctx context.Context, p string, e *volimg.Entry, mtimeNs int64, body func(io.Writer) error) (string, error)
+	// drop removes staged files a set will not use.
+	drop func(ctx context.Context, tmps []string) error
+}
+
+// volSQLiteSet is one database's guarded set: no member may be held open,
+// every guard must hold, then the acts run in order while each finds its
+// path as expected.
 type volSQLiteSet struct {
+	key    string
+	held   []string    // members a process holding open keeps the set back
 	guards [][2]string // path, expected stat line (MISSING: absent)
 	acts   []volSQLiteAct
+	fam    [3][16]byte // head's member vids (volSyncedFile.fam)
 }
 
 type volSQLiteAct struct {
 	rm        bool
 	path, tmp string
-	vid       [16]byte // mv: head's version it writes
+	// expect is the path's stat line right before the act (MISSING:
+	// absent); "@" is whatever the set's previous rename put there.
+	expect string
+	vid    [16]byte // adopted with this vid once in place (zero: not)
+}
+
+func (s *volSQLiteSet) tmps() []string {
+	var out []string
+	for _, a := range s.acts {
+		if !a.rm {
+			out = append(out, a.tmp)
+		}
+	}
+	return out
+}
+
+func volSQLiteFamVids(es [3]*volimg.Entry) (v [3][16]byte) {
+	for i, e := range es {
+		if e != nil {
+			v[i] = e.Vid
+		}
+	}
+	return v
+}
+
+// planSQLite decides one database's set. nil: nothing to do (the guest
+// holds head's content, or nothing differs); kept: the guest changed a
+// member since its commit, and its version stays. Files it stages belong to
+// the returned set.
+func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal, done map[string]volSyncedFile, src volSQLiteSrc) (set *volSQLiteSet, kept bool, err error) {
+	mem := volimg.SQLiteMembers(f.key)
+	var l [3]volLocal
+	for i := range l {
+		l[i] = locals[mem[i]]
+	}
+	sidecars := l[1].exists || l[2].exists
+	fam, hv := volSQLiteFamVids(f.h), volimg.SQLiteCanonVid(f.h)
+	if d, ok := done[f.key]; ok && f.h[0] != nil && d.fam == fam && d.raw != "" && l[0].raw == d.raw && !sidecars {
+		return nil, false, nil // this sync's copy of head's version, untouched since
+	}
+	for i := 0; i < 3; i++ {
+		if !l[i].matches(f.m[i]) || (l[i].exists && l[i].raw == "") {
+			return nil, true, nil // changed here since the commit, or not guardable
+		}
+	}
+	if f.h[0] != nil && f.m[0] != nil && f.m[0].Vid == hv && !sidecars {
+		return nil, false, nil // the guest's commit holds head's content
+	}
+	set = &volSQLiteSet{key: f.key, fam: fam}
+	defer func() {
+		if err != nil || set == nil || len(set.acts) == 0 {
+			if set != nil {
+				_ = src.drop(ctx, set.tmps())
+			}
+			set = nil
+		}
+	}()
+	var expect [3]string
+	for i := 0; i < 3; i++ {
+		expect[i] = "MISSING"
+		if l[i].exists {
+			expect[i] = l[i].raw
+		}
+		set.guards = append(set.guards, [2]string{mem[i], expect[i]})
+	}
+	set.held = mem[:]
+	rm := func(i int) {
+		if l[i].exists {
+			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[i], expect: expect[i]})
+		}
+	}
+	if f.h[0] == nil {
+		// Head removed the database: it goes first, then its sidecars.
+		rm(0)
+		rm(1)
+		rm(2)
+		return set, false, nil
+	}
+	hImg, err := volSQLiteImage(src.h, f.h)
+	if errors.Is(err, volimg.ErrNotSQLite) {
+		return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
+	} else if err != nil {
+		return set, false, err
+	}
+	dbExpect := expect[0]
+	if sidecars {
+		if l[0].exists {
+			oImg, err := volSQLiteImage(src.m, f.m)
+			if errors.Is(err, volimg.ErrNotSQLite) {
+				return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
+			} else if err != nil {
+				return set, false, err
+			}
+			if !oImg.Alone {
+				tmp, err := src.stage(ctx, mem[0], volSQLiteTemplate(f.m[0], oImg.Size), f.m[0].MtimeNs, func(w io.Writer) error { return oImg.Write(w, false) })
+				if err != nil {
+					return set, false, err
+				}
+				set.acts = append(set.acts, volSQLiteAct{path: mem[0], tmp: tmp, expect: expect[0]})
+				dbExpect = "@"
+			}
+		}
+		rm(1)
+		rm(2)
+	}
+	var mtime int64
+	for _, e := range f.h {
+		if e != nil {
+			mtime = max(mtime, e.MtimeNs)
+		}
+	}
+	tmp, err := src.stage(ctx, mem[0], volSQLiteTemplate(f.h[0], hImg.Size), mtime, func(w io.Writer) error { return hImg.Write(w, false) })
+	if err != nil {
+		return set, false, err
+	}
+	set.acts = append(set.acts, volSQLiteAct{path: mem[0], tmp: tmp, expect: dbExpect, vid: hv})
+	return set, false, nil
+}
+
+// planSQLiteFiles is the set of a database whose files do not read as
+// SQLite (an encrypted one, or files that only look like one's): head's
+// members exactly, and every sidecar changed while the database file is
+// absent, so no state pairs one version's database with another's sidecar.
+func planSQLiteFiles(ctx context.Context, set *volSQLiteSet, f *volSQLiteFam, l [3]volLocal, expect [3]string, src volSQLiteSrc) error {
+	mem := volimg.SQLiteMembers(f.key)
+	set.acts = nil
+	same := func(i int) bool { return f.m[i] != nil && f.h[i] != nil && f.m[i].Vid == f.h[i].Vid }
+	stage := func(i int, exp string) error {
+		tmp, err := src.stage(ctx, mem[i], f.h[i], f.h[i].MtimeNs, func(w io.Writer) error {
+			r, err := src.h(f.h[i])
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(w, io.NewSectionReader(r, 0, r.Size()))
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		set.acts = append(set.acts, volSQLiteAct{path: mem[i], tmp: tmp, expect: exp, vid: f.h[i].Vid})
+		return nil
+	}
+	if !l[1].exists && !l[2].exists && f.h[1] == nil && f.h[2] == nil {
+		if same(0) {
+			return nil
+		}
+		return stage(0, expect[0])
+	}
+	current := same(0)
+	for i := 1; i < 3; i++ {
+		current = current && ((f.m[i] == nil && f.h[i] == nil) || same(i))
+	}
+	if current {
+		return nil
+	}
+	if l[0].exists {
+		set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[0], expect: expect[0]})
+	}
+	for i := 1; i < 3; i++ {
+		if l[i].exists && !same(i) {
+			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[i], expect: expect[i]})
+		}
+	}
+	for i := 1; i < 3; i++ {
+		if f.h[i] != nil && !same(i) {
+			if err := stage(i, "MISSING"); err != nil {
+				return err
+			}
+		}
+	}
+	return stage(0, "MISSING")
+}
+
+// volSQLiteTemplate is e with the size of the file staged for it.
+func volSQLiteTemplate(e *volimg.Entry, size int64) *volimg.Entry {
+	t := *e
+	t.Size = uint64(size)
+	return &t
+}
+
+// volSQLiteImage reads one version's committed content.
+func volSQLiteImage(read func(*volimg.Entry) (volimg.SQLiteFile, error), es [3]*volimg.Entry) (*volimg.SQLiteImage, error) {
+	var fs [3]volimg.SQLiteFile
+	for i, e := range es {
+		if e == nil {
+			continue
+		}
+		r, err := read(e)
+		if err != nil {
+			return nil, err
+		}
+		fs[i] = r
+	}
+	return volimg.SQLiteCommitted(volimg.SQLiteFiles{DB: fs[0], WAL: fs[1], Journal: fs[2]})
 }
 
 // applySQLite brings each database to head's version as one guarded set.
-// body returns the reader of a head entry's content.
 func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, locals map[string]volLocal,
-	done map[string]volSyncedFile, body func(*volimg.Entry) (func(io.Writer) error, error)) (applied, kept int, adopt []vold.AdoptEntry, err error) {
-	var sets []volSQLiteSet
+	done map[string]volSyncedFile, src volSQLiteSrc) (applied, kept int, adopt []vold.AdoptEntry, err error) {
+	var sets []*volSQLiteSet
 	for _, f := range fams {
-		mem := volimg.SQLiteMembers(f.key)
-		var set volSQLiteSet
-		var need [3]bool
-		ok, todo := true, false
-		for i := 0; i < 3 && ok; i++ {
-			p, l, he := mem[i], locals[mem[i]], f.h[i]
-			if d, hit := done[p]; hit && he != nil && d.vid == he.Vid && l.raw != "" && l.raw == d.raw {
-				set.guards = append(set.guards, [2]string{p, l.raw}) // head's version already
-				continue
+		set, k, err := planSQLite(ctx, f, locals, done, src)
+		if err != nil {
+			for _, s := range sets {
+				_ = src.drop(ctx, s.tmps())
 			}
-			if he == nil && !l.exists {
-				set.guards = append(set.guards, [2]string{p, "MISSING"})
-				continue
-			}
-			if !l.matches(f.m[i]) || (l.exists && l.raw == "") {
-				ok = false // changed here since the commit, or not guardable
-				break
-			}
-			exp := "MISSING"
-			if l.exists {
-				exp = l.raw
-			}
-			set.guards = append(set.guards, [2]string{p, exp})
-			if he != nil && f.m[i] != nil && he.Vid == f.m[i].Vid {
-				continue // the guest has head's version of this member
-			}
-			need[i], todo = true, true
+			return applied, kept, adopt, err
 		}
-		if !ok {
+		if k {
 			kept++
-			continue
 		}
-		if !todo {
-			continue
+		if set != nil {
+			sets = append(sets, set)
 		}
-		stage := func(i int) error {
-			rd, err := body(f.h[i])
-			if err != nil {
-				return err
-			}
-			tmp, err := g.stage(ctx, mem[i], f.h[i], rd)
-			if err != nil {
-				return err
-			}
-			set.acts = append(set.acts, volSQLiteAct{path: mem[i], tmp: tmp, vid: f.h[i].Vid})
-			return nil
-		}
-		for i := 1; i < 3; i++ {
-			if need[i] && locals[mem[i]].exists {
-				set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[i]})
-			}
-		}
-		if need[0] {
-			if f.h[0] == nil {
-				set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[0]})
-			} else if err := stage(0); err != nil {
-				return applied, kept, adopt, err
-			}
-		}
-		for i := 1; i < 3; i++ {
-			if need[i] && f.h[i] != nil {
-				if err := stage(i); err != nil {
-					return applied, kept, adopt, err
-				}
-			}
-		}
-		sets = append(sets, set)
 	}
 	res, err := g.guardedSets(ctx, sets)
 	if err != nil {
@@ -234,16 +416,19 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		all := true
 		for j, a := range set.acts {
 			r := res[i][j]
+			if r.tag == "HELD" && j == 0 {
+				log.Printf("[host-agent] %s: sync: %s is open in the guest; it stays at the guest's version", g.sandboxID, set.key)
+			}
 			if !r.done {
 				all = false
 				continue
 			}
-			if a.rm {
+			if a.rm || a.vid == ([16]byte{}) {
 				continue
 			}
 			adopt = append(adopt, vold.AdoptEntry{Path: a.path, Vid: volimg.VidString(a.vid), Size: r.size, MtimeMs: r.mtimeMs})
-			if r.raw != "" {
-				done[a.path] = volSyncedFile{vid: a.vid, raw: r.raw}
+			if a.path == set.key && r.raw != "" {
+				done[set.key] = volSyncedFile{vid: a.vid, raw: r.raw, fam: set.fam}
 			}
 		}
 		if all {
@@ -255,82 +440,233 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 	return applied, kept, adopt, nil
 }
 
-// volSQLiteScript runs guarded sets: "<nguards> <nacts>", the guards as
-// "path expect" pairs, the acts as "R path -" or "M path tmp". A set whose
-// guards all hold runs its acts in order and stops at the first failure
-// (every prefix of the order is a whole database); otherwise it drops its
-// temp files. One line per act: DEL, KEPT, ERR, or "OK <stat of tmp>".
+// volSQLiteScript runs guarded sets. Each is "<nheld> <nguards> <nacts>",
+// the member paths to check for holders, the guards as "path expect" pairs,
+// then the acts as "R path - expect" or "M path tmp expect" (expect "@": the
+// stat line of what this set's previous rename put at path). A set runs
+// only if no process holds a member open (by device and inode, over every
+// open file in /proc: a process in another mount namespace counts too) and
+// every guard holds; then its acts run in order, each only while its path is
+// as expected, and it stops at the first that is not (every prefix of the
+// order is a whole database). A set that does not run drops its temp files.
+// One line per act: DEL, "OK <stat of tmp>", KEPT, HELD or ERR.
 const volSQLiteScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
+open=$(stat -L -c '%d:%i' /proc/[0-9]*/fd/* 2>/dev/null)
+isopen() {
+  id=$(stat -c '%d:%i' -- "$1" 2>/dev/null) || return 1
+  [ -z "$open" ] && return 0
+  printf '%s\n' "$open" | grep -qxF -- "$id"
+}
 while [ $# -gt 0 ]; do
-  ng=$1; na=$2; shift 2; ok=1
+  nh=$1; ng=$2; na=$3; shift 3; ok=1; why=KEPT; last=
+  while [ "$nh" -gt 0 ]; do
+    if [ $ok = 1 ] && isopen "$1"; then ok=0; why=HELD; fi
+    shift; nh=$((nh-1))
+  done
   while [ "$ng" -gt 0 ]; do
-    [ "$(st "$1")" = "$2" ] || ok=0
+    if [ $ok = 1 ] && [ "$(st "$1")" != "$2" ]; then ok=0; fi
     shift 2; ng=$((ng-1))
   done
   while [ "$na" -gt 0 ]; do
-    k=$1; p=$2; tmp=$3; shift 3; na=$((na-1))
-    if [ $ok = 0 ]; then [ "$k" = M ] && rm -f -- "$tmp"; echo KEPT; continue; fi
+    k=$1; p=$2; tmp=$3; exp=$4; shift 4; na=$((na-1))
+    [ "$exp" = @ ] && exp=$last
+    if [ $ok = 1 ] && [ "$(st "$p")" != "$exp" ]; then ok=0; why=KEPT; fi
+    if [ $ok = 0 ]; then [ "$k" = M ] && rm -f -- "$tmp"; echo $why; continue; fi
     if [ "$k" = R ]; then
-      if rm -f -- "$p"; then echo DEL; else ok=0; echo ERR; fi
+      if rm -f -- "$p"; then echo DEL; else ok=0; why=KEPT; echo ERR; fi
       continue
     fi
     id=$(st "$tmp")
-    if [ "$id" = MISSING ]; then ok=0; echo ERR; continue; fi
-    if mv -f -- "$tmp" "$p"; then echo "OK $id"; else rm -f -- "$tmp"; ok=0; echo ERR; fi
+    if [ "$id" = MISSING ]; then ok=0; why=KEPT; echo ERR; continue; fi
+    if mv -f -- "$tmp" "$p"; then last=$id; echo "OK $id"; else rm -f -- "$tmp"; ok=0; why=KEPT; echo ERR; fi
   done
 done`
 
-func (g volGuestFS) guardedSets(ctx context.Context, sets []volSQLiteSet) ([][]volGuardResult, error) {
-	out := make([][]volGuardResult, 0, len(sets))
-	for i := 0; i < len(sets); {
-		args := []string{"sh", "-c", volSQLiteScript, "sh"}
-		lines, j := 0, i
-		for ; j < len(sets) && (j == i || lines+len(sets[j].acts) <= 150); j++ {
-			s := sets[j]
-			lines += len(s.acts)
-			args = append(args, strconv.Itoa(len(s.guards)), strconv.Itoa(len(s.acts)))
-			for _, gd := range s.guards {
-				args = append(args, g.abs(gd[0]), gd[1])
+// volSQLiteArgs renders sets as volSQLiteScript's arguments, abs mapping a
+// mount path to the guest's.
+func volSQLiteArgs(sets []*volSQLiteSet, abs func(string) string) (args []string, lines int) {
+	for _, s := range sets {
+		lines += len(s.acts)
+		args = append(args, strconv.Itoa(len(s.held)), strconv.Itoa(len(s.guards)), strconv.Itoa(len(s.acts)))
+		for _, p := range s.held {
+			args = append(args, abs(p))
+		}
+		for _, gd := range s.guards {
+			args = append(args, abs(gd[0]), gd[1])
+		}
+		for _, a := range s.acts {
+			if a.rm {
+				args = append(args, "R", abs(a.path), "-", a.expect)
+			} else {
+				args = append(args, "M", abs(a.path), abs(a.tmp), a.expect)
 			}
-			for _, a := range s.acts {
-				if a.rm {
-					args = append(args, "R", g.abs(a.path), "-")
-				} else {
-					args = append(args, "M", g.abs(a.path), g.abs(a.tmp))
+		}
+	}
+	return args, lines
+}
+
+// volSQLiteResults reads volSQLiteScript's answer for sets.
+func volSQLiteResults(sets []*volSQLiteSet, stdout string) ([][]volGuardResult, error) {
+	var got []string
+	if t := strings.TrimRight(stdout, "\n"); t != "" {
+		got = strings.Split(t, "\n")
+	}
+	n := 0
+	for _, s := range sets {
+		n += len(s.acts)
+	}
+	if len(got) != n {
+		return nil, fmt.Errorf("%d of %d answers", len(got), n)
+	}
+	out := make([][]volGuardResult, 0, len(sets))
+	for _, s := range sets {
+		res := make([]volGuardResult, len(s.acts))
+		for k := range res {
+			tag, rest, _ := strings.Cut(got[0], " ")
+			got = got[1:]
+			res[k].tag = tag
+			res[k].done = tag == "DEL" || tag == "OK"
+			if f := strings.SplitN(rest, "|", 4); len(f) == 4 {
+				res[k].raw = rest
+				res[k].size, _ = strconv.ParseInt(f[0], 10, 64)
+				if mt, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3]); err == nil {
+					res[k].mtimeMs = mt.UnixMilli()
 				}
 			}
 		}
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+func (g volGuestFS) guardedSets(ctx context.Context, sets []*volSQLiteSet) ([][]volGuardResult, error) {
+	out := make([][]volGuardResult, 0, len(sets))
+	for i := 0; i < len(sets); {
+		lines, j := 0, i
+		for ; j < len(sets) && (j == i || lines+len(sets[j].acts) <= 150); j++ {
+			lines += len(sets[j].acts)
+		}
+		part := sets[i:j]
+		i = j
 		if lines == 0 {
-			for ; i < j; i++ {
+			for range part {
 				out = append(out, nil)
 			}
 			continue
 		}
-		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
+		args, _ := volSQLiteArgs(part, g.abs)
+		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: append([]string{"sh", "-c", volSQLiteScript, "sh"}, args...), TimeoutMs: 60_000}, nil, 65*time.Second)
 		if err != nil {
 			return nil, err
 		}
-		got := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
-		if r.ExitCode != 0 || len(got) != lines {
-			return nil, fmt.Errorf("guest sync sqlite batch: exit %d, %d of %d answers: %s", r.ExitCode, len(got), lines, strings.TrimSpace(r.Stderr))
+		if r.ExitCode != 0 {
+			return nil, fmt.Errorf("guest sync sqlite batch: exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
 		}
-		for ; i < j; i++ {
-			res := make([]volGuardResult, len(sets[i].acts))
-			for k := range res {
-				tag, rest, _ := strings.Cut(got[0], " ")
-				got = got[1:]
-				res[k].done = tag == "DEL" || tag == "OK"
-				if f := strings.SplitN(rest, "|", 4); len(f) == 4 {
-					res[k].raw = rest
-					res[k].size, _ = strconv.ParseInt(f[0], 10, 64)
-					if mt, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3]); err == nil {
-						res[k].mtimeMs = mt.UnixMilli()
-					}
-				}
-			}
-			out = append(out, res)
+		res, err := volSQLiteResults(part, r.Stdout)
+		if err != nil {
+			return nil, fmt.Errorf("guest sync sqlite batch: %v: %s", err, strings.TrimSpace(r.Stderr))
 		}
+		out = append(out, res...)
 	}
 	return out, nil
+}
+
+// stageSQLite stages a database file for a set: head's owner and mode, and
+// the given mtime (0: now).
+func (g volGuestFS) stageSQLite(ctx context.Context, p string, e *volimg.Entry, mtimeNs int64, body func(io.Writer) error) (string, error) {
+	tmp, err := g.stage(ctx, p, e, body)
+	if err != nil {
+		if tmp != "" {
+			_ = g.rmPaths(ctx, []string{tmp})
+		}
+		return "", err
+	}
+	if mtimeNs <= 0 {
+		return tmp, nil
+	}
+	sec, nsec := mtimeNs/1e9, mtimeNs%1e9
+	_ = g.exec(ctx, "sh", "-c", `touch -m -d "$1" -- "$3" 2>/dev/null || touch -m -d "$2" -- "$3" 2>/dev/null; exit 0`, "sh",
+		fmt.Sprintf("@%d.%09d", sec, nsec), fmt.Sprintf("@%d", sec), g.abs(tmp))
+	return tmp, nil
+}
+
+// rmPaths removes files under the mount, best effort.
+func (g volGuestFS) rmPaths(ctx context.Context, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	args := []string{"rm", "-f", "--"}
+	for _, p := range paths {
+		args = append(args, g.abs(p))
+	}
+	return g.exec(ctx, args...)
+}
+
+// volImageFile reads one file of an image through the gateway, a window at
+// a time: a database is read a page at a time.
+type volImageFile struct {
+	ctx  context.Context
+	gw   *volgw.Gateway
+	org  string
+	img  *volimg.ImageMap
+	e    *volimg.Entry
+	wins []volImageWin
+}
+
+type volImageWin struct {
+	off int64
+	b   []byte
+}
+
+const (
+	volImageWinSize = 1 << 20
+	volImageWins    = 8
+)
+
+func newVolImageFile(ctx context.Context, gw *volgw.Gateway, org string, img *volimg.ImageMap, e *volimg.Entry) *volImageFile {
+	return &volImageFile{ctx: ctx, gw: gw, org: org, img: img, e: e}
+}
+
+func (f *volImageFile) Size() int64 { return int64(f.e.Size) }
+
+func (f *volImageFile) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
+	for n < len(p) {
+		pos := off + int64(n)
+		if pos >= f.Size() {
+			return n, io.EOF
+		}
+		w, err := f.window(pos / volImageWinSize * volImageWinSize)
+		if err != nil {
+			return n, err
+		}
+		c := copy(p[n:], w.b[pos-w.off:])
+		if c == 0 {
+			return n, io.ErrUnexpectedEOF
+		}
+		n += c
+	}
+	return n, nil
+}
+
+func (f *volImageFile) window(off int64) (volImageWin, error) {
+	for i, w := range f.wins {
+		if w.off == off {
+			copy(f.wins[1:i+1], f.wins[:i])
+			f.wins[0] = w
+			return w, nil
+		}
+	}
+	var b bytes.Buffer
+	if err := f.gw.Read(f.ctx, f.org, f.img, f.e, off, volImageWinSize, &b); err != nil {
+		return volImageWin{}, err
+	}
+	w := volImageWin{off: off, b: b.Bytes()}
+	if len(f.wins) < volImageWins {
+		f.wins = append(f.wins, volImageWin{})
+	}
+	copy(f.wins[1:], f.wins[:len(f.wins)-1])
+	f.wins[0] = w
+	return w, nil
 }

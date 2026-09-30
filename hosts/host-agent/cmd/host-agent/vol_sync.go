@@ -74,6 +74,9 @@ var volSynced sync.Map // mountID -> map[string]volSyncedFile
 type volSyncedFile struct {
 	vid [16]byte
 	raw string
+	// fam: for a SQLite database, the vids of head's database, -wal and
+	// -journal whose committed content the sync wrote (vol_sync_sqlite.go).
+	fam [3][16]byte
 }
 
 func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
@@ -314,16 +317,31 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	}
 	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
 	done := synced.(map[string]volSyncedFile)
-	headBody := func(e *volimg.Entry) (func(io.Writer) error, error) {
-		x, err := img()
-		if err != nil {
-			return nil, fmt.Errorf("sync: head image: %w", err)
-		}
-		return func(w io.Writer) error { return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w) }, nil
+	var mImg *volimg.ImageMap
+	sqlSrc := volSQLiteSrc{
+		m: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
+			if mImg == nil {
+				x, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(m))
+				if err != nil {
+					return nil, fmt.Errorf("sync: mount image: %w", err)
+				}
+				mImg = x
+			}
+			return newVolImageFile(ctx, gw, mi.OrgID, mImg, e), nil
+		},
+		h: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
+			x, err := img()
+			if err != nil {
+				return nil, fmt.Errorf("sync: head image: %w", err)
+			}
+			return newVolImageFile(ctx, gw, mi.OrgID, x, e), nil
+		},
+		stage: g.stageSQLite,
+		drop:  g.rmPaths,
 	}
 	var adopt []vold.AdoptEntry
 	famGone, famRest := fams.split()
-	if a, k, ad, err := g.applySQLite(ctx, famGone, locals, done, headBody); err != nil {
+	if a, k, ad, err := g.applySQLite(ctx, famGone, locals, done, sqlSrc); err != nil {
 		return nil, err
 	} else {
 		applied, kept, adopt = applied+a, kept+k, append(adopt, ad...)
@@ -458,7 +476,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		}
 		i = j
 	}
-	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, headBody); err != nil {
+	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, sqlSrc); err != nil {
 		return nil, err
 	} else {
 		applied, kept, adopt = applied+a, kept+k, append(adopt, ad...)
@@ -564,25 +582,29 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 			continue
 		}
 		for j, line := range lines {
-			f := strings.SplitN(line, "|", 5)
-			if line == "MISSING" || len(f) < 4 {
-				out[part[j]] = volLocal{}
-				continue
-			}
-			size, _ := strconv.ParseInt(f[0], 10, 64)
-			ino, _ := strconv.ParseUint(f[1], 10, 64)
-			mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
-			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: strings.Join(f[:4], "|")}
-			if f[2] == "symbolic link" && len(f) == 5 {
-				l.isLink, l.target = true, f[4]
-			}
-			if perr == nil {
-				l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
-			}
-			out[part[j]] = l
+			out[part[j]] = volParseLocal(line)
 		}
 	}
 	return out, nil
+}
+
+// volParseLocal reads one line of statAll's batched stat.
+func volParseLocal(line string) volLocal {
+	f := strings.SplitN(line, "|", 5)
+	if line == "MISSING" || len(f) < 4 {
+		return volLocal{}
+	}
+	size, _ := strconv.ParseInt(f[0], 10, 64)
+	ino, _ := strconv.ParseUint(f[1], 10, 64)
+	mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
+	l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: strings.Join(f[:4], "|")}
+	if f[2] == "symbolic link" && len(f) == 5 {
+		l.isLink, l.target = true, f[4]
+	}
+	if perr == nil {
+		l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
+	}
+	return l
 }
 
 type volGuestFileReq struct {
@@ -771,6 +793,7 @@ type volGuardOp struct {
 }
 
 type volGuardResult struct {
+	tag           string // the script's answer: OK, DEL, KEPT, HELD, ERR
 	done          bool
 	size, mtimeMs int64
 	raw           string // the stat line of the file as written (the batched stat's format)

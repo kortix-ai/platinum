@@ -1,73 +1,307 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// The guarded set the drive sync runs in the guest: all of a database's
-// files change, in order, or none do (and the staged files are dropped).
-func TestVolSQLiteScriptAppliesAWholeSetOrNothing(t *testing.T) {
+// The drive sync's SQLite sets, run the way the guest runs them (sh and
+// coreutils over a directory standing in for the mount) and read back by
+// real SQLite (python3's module): a reader that opens the database between
+// any two steps, or after a crash at any point, finds either the guest's
+// committed version or head's, whole.
+
+const sqliteFixtures = "../../internal/volimg/testdata/sqlite/"
+
+func sqliteFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(sqliteFixtures + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// sqliteRows opens a copy of dir's database x.db (with its -wal and
+// -journal, as a reader in the guest would find them) and returns its row
+// count, or "none" when there is no database file.
+func sqliteRows(t *testing.T, dir string) string {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, "x.db")); err != nil {
+		return "none"
+	}
+	cp := t.TempDir()
+	for _, s := range []string{"", "-wal", "-journal"} {
+		if b, err := os.ReadFile(filepath.Join(dir, "x.db"+s)); err == nil {
+			if err := os.WriteFile(filepath.Join(cp, "x.db"+s), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	out, err := exec.Command("python3", "-c", `import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+ok=c.execute("pragma integrity_check").fetchone()[0]
+print(c.execute("select count(*) from t").fetchone()[0] if ok=="ok" else "corrupt: "+ok)`, filepath.Join(cp, "x.db")).CombinedOutput()
+	if err != nil {
+		return "error: " + strings.TrimSpace(string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func needPython3SQLite(t *testing.T) {
+	if err := exec.Command("python3", "-c", "import sqlite3").Run(); err != nil {
+		t.Skip("needs python3 with sqlite3")
+	}
+}
+
+// sqliteRig is a guest mount in a directory, and the M and head versions of
+// its database x.db.
+type sqliteRig struct {
+	t    *testing.T
+	dir  string
+	g    volGuestFS
+	body map[*volimg.Entry][]byte
+	n    int
+}
+
+func newSQLiteRig(t *testing.T) *sqliteRig {
 	d := t.TempDir()
-	put := func(name, body string) string {
-		p := filepath.Join(d, name)
-		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return p
+	return &sqliteRig{t: t, dir: d, g: volGuestFS{root: d}, body: map[*volimg.Entry][]byte{}}
+}
+
+// local writes a guest file and returns M's entry for it (what the guest's
+// last commit recorded: exactly this file).
+func (r *sqliteRig) local(name string, b []byte, vid string) *volimg.Entry {
+	p := filepath.Join(r.dir, name)
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		r.t.Fatal(err)
 	}
-	stat := func(p string) string {
-		out, err := exec.Command("sh", "-c", `stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING`, "sh", p).Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strings.TrimSpace(string(out))
+	l := r.stat(name)
+	e := &volimg.Entry{Path: name, Type: volimg.TypeFile, Mode: 0o100644, Size: uint64(len(b)), MtimeNs: l.mtimeNs, Ino: l.ino, Vid: sqliteVid(vid)}
+	r.body[e] = b
+	return e
+}
+
+// head is head's entry for a file with content b.
+func (r *sqliteRig) head(name string, b []byte, vid string) *volimg.Entry {
+	e := &volimg.Entry{Path: name, Type: volimg.TypeFile, Mode: 0o100644, Size: uint64(len(b)), MtimeNs: time.Now().UnixNano(), Vid: sqliteVid(vid)}
+	r.body[e] = b
+	return e
+}
+
+func sqliteVid(s string) (v [16]byte) {
+	copy(v[:], s)
+	return v
+}
+
+func (r *sqliteRig) stat(name string) volLocal {
+	out, err := exec.Command("sh", "-c", `stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING`, "sh", filepath.Join(r.dir, name)).Output()
+	if err != nil {
+		r.t.Fatal(err)
 	}
-	read := func(name string) string {
-		b, err := os.ReadFile(filepath.Join(d, name))
-		if os.IsNotExist(err) {
-			return "-"
-		}
-		return string(b)
+	return volParseLocal(strings.TrimSpace(string(out)))
+}
+
+func (r *sqliteRig) locals() map[string]volLocal {
+	out := map[string]volLocal{}
+	for _, p := range volimg.SQLiteMembers("x.db") {
+		out[p] = r.stat(p)
 	}
-	run := func(args ...string) []string {
-		out, err := exec.Command("sh", append([]string{"-c", volSQLiteScript, "sh"}, args...)...).Output()
-		if err != nil {
-			t.Fatal(err)
+	return out
+}
+
+func (r *sqliteRig) src() volSQLiteSrc {
+	read := func(e *volimg.Entry) (volimg.SQLiteFile, error) {
+		b, ok := r.body[e]
+		if !ok {
+			return nil, fmt.Errorf("no content for %s", e.Path)
 		}
-		return strings.Split(strings.TrimSpace(string(out)), "\n")
+		return &volimg.BytesFile{Data: b}, nil
+	}
+	return volSQLiteSrc{m: read, h: read,
+		stage: func(ctx context.Context, p string, e *volimg.Entry, mtimeNs int64, body func(io.Writer) error) (string, error) {
+			r.n++
+			tmp := fmt.Sprintf(".pt-repl.sync%d.tmp", r.n)
+			f, err := os.Create(filepath.Join(r.dir, tmp))
+			if err != nil {
+				return "", err
+			}
+			defer f.Close()
+			if err := body(f); err != nil {
+				return "", err
+			}
+			if mtimeNs > 0 {
+				mt := time.Unix(0, mtimeNs)
+				_ = os.Chtimes(f.Name(), mt, mt)
+			}
+			return tmp, nil
+		},
+		drop: func(ctx context.Context, tmps []string) error {
+			for _, p := range tmps {
+				_ = os.Remove(filepath.Join(r.dir, p))
+			}
+			return nil
+		},
+	}
+}
+
+// run runs sets through volSQLiteScript in the directory.
+func (r *sqliteRig) run(sets []*volSQLiteSet) [][]volGuardResult {
+	args, _ := volSQLiteArgs(sets, r.g.abs)
+	out, err := exec.Command("sh", append([]string{"-c", volSQLiteScript, "sh"}, args...)...).Output()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	res, err := volSQLiteResults(sets, string(out))
+	if err != nil {
+		r.t.Fatalf("%v: %q", err, out)
+	}
+	return res
+}
+
+func TestVolSQLiteSetKeepsAWholeDatabaseAtEveryStep(t *testing.T) {
+	needPython3SQLite(t)
+	type ver map[string]string // member suffix -> fixture ("" absent)
+	for _, tc := range []struct {
+		name          string
+		guest, head   ver
+		before, after string // committed rows
+	}{
+		{"a hot journal to a WAL", ver{"": "rb.db", "-journal": "rb.db-journal"}, ver{"": "wal.db", "-wal": "wal.db-wal"}, "20", "12"},
+		{"a WAL to a hot journal", ver{"": "wal.db", "-wal": "wal.db-wal"}, ver{"": "rb.db", "-journal": "rb.db-journal"}, "12", "20"},
+		{"a WAL to a checkpointed database", ver{"": "wal.db", "-wal": "wal.db-wal"}, ver{"": "wal-more.db"}, "12", "13"},
+		{"a database to a WAL", ver{"": "wal-more.db"}, ver{"": "wal.db", "-wal": "wal.db-wal"}, "13", "12"},
+		{"a hot journal to no database", ver{"": "rb.db", "-journal": "rb.db-journal"}, ver{}, "20", "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Every crash point: the first k acts ran, the rest never did.
+			for k := 0; ; k++ {
+				r := newSQLiteRig(t)
+				f := &volSQLiteFam{key: "x.db"}
+				for i, s := range []string{"", "-wal", "-journal"} {
+					if fx := tc.guest[s]; fx != "" {
+						f.m[i] = r.local("x.db"+s, sqliteFixture(t, fx), "vc-guest")
+					}
+					if fx := tc.head[s]; fx != "" {
+						f.h[i] = r.head("x.db"+s, sqliteFixture(t, fx), "vc-head")
+					}
+				}
+				if got := sqliteRows(t, r.dir); got != tc.before {
+					t.Fatalf("the guest's database reads %s rows, want %s", got, tc.before)
+				}
+				set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+				if err != nil || kept || set == nil {
+					t.Fatalf("plan: %v kept=%v set=%v", err, kept, set)
+				}
+				if k > len(set.acts) {
+					break
+				}
+				cut := *set
+				cut.acts = set.acts[:k]
+				res := r.run([]*volSQLiteSet{&cut})
+				for j, x := range res[0] {
+					if !x.done {
+						t.Fatalf("act %d of %d: %s", j, k, x.tag)
+					}
+				}
+				got := sqliteRows(t, r.dir)
+				if k < len(set.acts) && got != tc.before && got != tc.after {
+					t.Fatalf("after %d of %d steps a reader finds %s rows; the versions have %s and %s", k, len(set.acts), got, tc.before, tc.after)
+				}
+				if k == len(set.acts) {
+					if got != tc.after {
+						t.Fatalf("applied: %s rows, want %s", got, tc.after)
+					}
+					for _, s := range []string{"-wal", "-journal"} {
+						if r.stat("x.db" + s).exists {
+							t.Fatalf("applied: x.db%s left beside head's database", s)
+						}
+					}
+					if last := set.acts[len(set.acts)-1]; tc.after != "none" && last.vid != volimg.SQLiteCanonVid(f.h) {
+						t.Fatalf("head's content is recorded as %x, want %x", last.vid, volimg.SQLiteCanonVid(f.h))
+					}
+				}
+			}
+		})
+	}
+}
+
+// A database a process in the guest holds open, or a member the guest
+// changed after its commit, keeps the guest's version: nothing moves and
+// the staged files go. The guest's commit of head's content is at head.
+func TestVolSQLiteSetLeavesADatabaseInUse(t *testing.T) {
+	needPython3SQLite(t)
+	r := newSQLiteRig(t)
+	f := &volSQLiteFam{key: "x.db"}
+	f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+	f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+	f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+	plan := func() *volSQLiteSet {
+		set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+		if err != nil || kept || set == nil {
+			t.Fatalf("plan: %v kept=%v", err, kept)
+		}
+		return set
+	}
+	tmps := func() []string {
+		m, _ := filepath.Glob(filepath.Join(r.dir, ".pt-repl.*"))
+		return m
 	}
 
-	db, wal := put("x.db", "db0"), put("x.db-wal", "wal0")
-	tdb, twal := put(".pt-repl.a.tmp", "db1"), put(".pt-repl.b.tmp", "wal1")
-	guards := []string{db, stat(db), wal, stat(wal), filepath.Join(d, "x.db-journal"), "MISSING"}
-	acts := []string{"R", wal, "-", "M", db, tdb, "M", wal, twal}
-
-	// The guest wrote its WAL since the guards were taken: nothing moves.
-	put("x.db-wal", "wal0 and a new frame")
-	got := run(append(append([]string{"3", "3"}, guards[:4]...), append(guards[4:], acts...)...)...)
-	if strings.Join(got, ",") != "KEPT,KEPT,KEPT" || read("x.db") != "db0" || read("x.db-wal") != "wal0 and a new frame" ||
-		read(".pt-repl.a.tmp") != "-" || read(".pt-repl.b.tmp") != "-" {
-		t.Fatalf("changed set: %v db=%q wal=%q", got, read("x.db"), read("x.db-wal"))
+	// A reader with the database open (a connection keeps its file open).
+	set := plan()
+	py := exec.Command("python3", "-c", `import sqlite3,sys,time
+c=sqlite3.connect(sys.argv[1]); c.execute("select count(*) from t").fetchone()
+print("open", flush=True); sys.stdin.read()`, filepath.Join(r.dir, "x.db"))
+	in, _ := py.StdinPipe()
+	out, _ := py.StdoutPipe()
+	if err := py.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := bufio.NewReader(out).ReadString('\n'); l != "open\n" {
+		t.Fatalf("reader: %q", l)
+	}
+	res := r.run([]*volSQLiteSet{set})
+	in.Close()
+	_ = py.Wait()
+	if res[0][0].tag != "HELD" || sqliteRows(t, r.dir) != "13" || len(tmps()) != 0 {
+		t.Fatalf("held: %+v rows=%s tmps=%v", res, sqliteRows(t, r.dir), tmps())
 	}
 
-	// Unchanged: the old WAL goes, then the database, then the new WAL.
-	tdb, twal = put(".pt-repl.a.tmp", "db1"), put(".pt-repl.b.tmp", "wal1")
-	guards[3] = stat(wal)
-	got = run(append(append([]string{"3", "3"}, guards...), "R", wal, "-", "M", db, tdb, "M", wal, twal)...)
-	if len(got) != 3 || got[0] != "DEL" || !strings.HasPrefix(got[1], "OK ") || !strings.HasPrefix(got[2], "OK ") ||
-		read("x.db") != "db1" || read("x.db-wal") != "wal1" {
-		t.Fatalf("applied set: %v db=%q wal=%q", got, read("x.db"), read("x.db-wal"))
+	// The guest wrote the database after the plan.
+	set = plan()
+	if err := os.WriteFile(filepath.Join(r.dir, "x.db-journal"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = r.run([]*volSQLiteSet{set})
+	if res[0][0].tag != "KEPT" || sqliteRows(t, r.dir) != "13" || len(tmps()) != 0 {
+		t.Fatalf("changed: %+v rows=%s tmps=%v", res, sqliteRows(t, r.dir), tmps())
+	}
+	_ = os.Remove(filepath.Join(r.dir, "x.db-journal"))
+
+	// Unheld and unchanged: head's content lands.
+	res = r.run([]*volSQLiteSet{plan()})
+	if !res[0][0].done || sqliteRows(t, r.dir) != "12" || len(tmps()) != 0 {
+		t.Fatalf("applied: %+v rows=%s tmps=%v", res, sqliteRows(t, r.dir), tmps())
 	}
 
-	// A staged file that vanished stops the set where it is: the database
-	// is replaced, the WAL after it is not written.
-	tdb = put(".pt-repl.a.tmp", "db2")
-	got = run("1", "2", db, stat(db), "M", db, tdb, "M", wal, filepath.Join(d, ".pt-repl.gone.tmp"))
-	if strings.Join(got[1:], ",") != "ERR" || read("x.db") != "db2" || read("x.db-wal") != "wal1" {
-		t.Fatalf("stopped set: %v", got)
+	// The mount's next commit records it with head's content vid: nothing
+	// left to do, with no content read.
+	l := r.stat("x.db")
+	f.m[0] = &volimg.Entry{Path: "x.db", Type: volimg.TypeFile, Size: uint64(l.size), MtimeNs: l.mtimeNs, Ino: l.ino, Vid: volimg.SQLiteCanonVid(f.h)}
+	src := r.src()
+	src.h = func(*volimg.Entry) (volimg.SQLiteFile, error) { return nil, fmt.Errorf("read") }
+	if set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, src); set != nil || kept || err != nil {
+		t.Fatalf("at head already: %+v %v %v", set, kept, err)
 	}
 }
