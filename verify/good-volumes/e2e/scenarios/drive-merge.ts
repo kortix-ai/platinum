@@ -113,10 +113,15 @@ const sqliteReader: Scenario = {
 
     const check = `python3 -c "import sqlite3; c=sqlite3.connect('${D}/exp.db'); print(c.execute('pragma integrity_check').fetchone()[0], c.execute('select count(*) from m').fetchone()[0])"`;
     ctx.eq(await w.out(check), `ok ${n}`, 'the writer\'s own database is whole and holds every row');
-    await ctx.until('head holds every row', async () => {
-      const h = await headDb(ctx, v.id, 'exp.db');
-      return h && h.ok === 'ok' && h.rows === n ? h : null;
-    }, SYNC_MS, 2000);
+    let seen = '';
+    await ctx.until(`head holds every row`, async () => {
+      const h = await headDb(ctx, v.id, 'exp.db').catch((e) => (e instanceof ApiError ? Promise.reject(e) : null));
+      if (h) {
+        ctx.check(h.ok === 'ok' && h.rows >= last, `head ${h.commit} is whole and kept its rows (${h.ok}, ${h.rows} after ${last})`);
+        seen = `${h.commit}:${h.rows}`;
+      }
+      return h && h.rows === n ? h : null;
+    }, SYNC_MS, 2000).catch((e) => { throw new Error(`${e.message} (last head ${seen}, want ${n})`); });
     await ctx.until('the reader\'s copy holds every row', async () => (await r.out(check)) === `ok ${n}`, SYNC_MS, 2000);
 
     const log = (await r.out('cat /tmp/r.log')).split('\n').filter(Boolean).map((l) => JSON.parse(l));

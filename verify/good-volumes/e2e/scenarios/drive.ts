@@ -1,6 +1,7 @@
 // Drive mode: mounts stay in step on their own. No pull anywhere below.
 import { type Scenario } from '../lib/harness';
 import { guestWrite, snapshot } from '../lib/util';
+import { driveMergeScenarios } from './drive-merge';
 
 const D = '/data';
 const SYNC_MS = 45_000;
@@ -68,4 +69,4 @@ const drive: Scenario = {
   },
 };
 
-export const driveScenarios: Scenario[] = [drive];
+export const driveScenarios: Scenario[] = [drive, ...driveMergeScenarios];
