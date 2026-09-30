@@ -2,6 +2,8 @@
 Description=Platinum CAS chunk GC — nightly sweep, out of the API process
 After=network-online.target
 Wants=network-online.target
+# A run that dies (throw, OOM kill at MemoryMax, timeout) cannot report itself.
+OnFailure=platinum-cas-gc-alert.service
 
 [Service]
 Type=oneshot

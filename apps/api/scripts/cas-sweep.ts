@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { loadConfig } from '../src/config';
 import { runScheduledCasSweepOnce } from '../src/casGC';
+import { initObservability, flushSentry } from '../src/observability';
 
 const STATE = process.env.PT_CAS_GC_STATE_FILE ?? '/var/lib/platinum-cas-gc/state.json';
 
@@ -26,6 +27,10 @@ if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
 
 let prior = 0;
 try { prior = Number(JSON.parse(readFileSync(STATE, 'utf8'))?.memStreak) || 0; } catch { /* first run */ }
+
+// Every capability-lost alert the sweep raises goes through Sentry; without
+// this they reach only the journal. Flushed before each exit below.
+initObservability({ release: 'cas-sweep' });
 
 try {
   await loadConfig();
@@ -38,8 +43,10 @@ try {
     console.warn(`[cas-gc-s3] could not persist sweep state: ${e?.message ?? e}`);
   }
   console.log(`[cas-gc-s3] run finished in ${Math.round((Date.now() - t0) / 60000)} min: ${JSON.stringify(result)}`);
+  await flushSentry(5000);
   process.exit(0);
 } catch (e: any) {
   console.error(`[cas-gc-s3] run errored: ${e?.stack ?? e}`);
+  await flushSentry(5000);
   process.exit(1);
 }
