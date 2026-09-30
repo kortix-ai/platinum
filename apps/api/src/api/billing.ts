@@ -25,7 +25,7 @@ import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
-import { getAccount, getLedger, LEDGER_TYPES, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
+import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
 import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
@@ -37,7 +37,7 @@ import {
   cardPublic, claimCardFromSetupSession, detachPaymentMethod, getPaymentMethod, getPaymentMethodById,
   listPaymentMethods, listPaymentMethodsPage, setDefaultPaymentMethod, syncPaymentMethodsFromStripe,
 } from '../paymentMethods';
-import { recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
+import { autoTopupStatus, recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
 import { getTierStatus } from '../tierUpgrade';
 import { err } from '../apiError';
 import { audit } from '../audit';
@@ -104,6 +104,9 @@ export function finiteInt(
 }
 
 const LEDGER_LIMIT = { min: 1, max: 500 } as const;
+// The only values ?type= may filter the ledger on. Kept here, not exported from
+// credits.ts, so suites that mock that module need nothing new.
+const LEDGER_TYPES = new Set<LedgerType>(['purchase', 'usage', 'grant', 'refund', 'dispute', 'topup', 'admin_adjustment', 'promotion']);
 /** Stripe's invoice statuses — the only values ?status= may filter on. */
 const INVOICE_STATUSES = new Set(['draft', 'open', 'paid', 'void', 'uncollectible']);
 // A `since_ms` past now() would only ever select an empty window; clamping there
@@ -211,6 +214,32 @@ function redactForRole(body: any, auth: AuthCtx): any {
   return body;
 }
 
+
+// Deployment-level auto top-up state, next to the org's own settings.
+//   available        — automatic charging is live here. False means saved
+//                      settings are kept but no card is charged yet, and the
+//                      dashboard must not describe top-ups as active.
+//   daily_cap_usd    — the most auto top-up charges in any rolling 24h (null = no cap).
+//   charged_24h_usd  — how much of that the org has used.
+//   paused_until     — set while the cap is used up: charging resumes by itself then.
+//
+// Fail-soft: the account view also carries the balance and credit packs every
+// member reads, so a failed status lookup omits these four fields instead of
+// failing the whole response.
+async function statusFields(orgId: string) {
+  try {
+    const s = await autoTopupStatus(orgId);
+    return {
+      available: s.available,
+      daily_cap_usd: s.dailyCapUsd,
+      charged_24h_usd: s.charged24hUsd,
+      paused_until: s.capPausedUntil,
+    };
+  } catch (e: any) {
+    console.warn(`[billing] auto top-up status failed for ${orgId}: ${e?.message ?? e}`);
+    return {};
+  }
+}
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/account', async (c) => {
@@ -223,6 +252,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const enforced = await billingEnforcedFor(auth.orgId);
     const cards = await listPaymentMethods(auth.orgId);
     const bounds = topupBoundsUsd();
+    const status = await statusFields(auth.orgId);
     // The card auto top-up is actually pointed at, and only while it is still
     // chargeable: a detached row would render as a working funding source in the
     // UI when the next sweep is going to suspend on it.
@@ -245,6 +275,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? { brand: atCard.brand, last4: atCard.last4, exp_month: atCard.expMonth, exp_year: atCard.expYear }
           : null,
         suspended_reason: acct.autoTopupSuspendedReason ?? null,
+        ...status,
         min_usd: bounds.min_usd,
         max_usd: bounds.max_usd,
         min_gap_usd: bounds.min_gap_usd,
@@ -740,7 +771,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Comma list; unknown values are dropped rather than 400'd, so a filter the
     // server does not know yet widens the result instead of breaking the page.
     const types = String(c.req.query('type') ?? '').split(',')
-      .map((t) => t.trim()).filter((t): t is LedgerType => (LEDGER_TYPES as readonly string[]).includes(t));
+      .map((t) => t.trim()).filter((t): t is LedgerType => LEDGER_TYPES.has(t as LedgerType));
     // One extra row answers "is there a next page" without a COUNT over what
     // can be a very long per-org history.
     const pageSize = limit ?? 50;
@@ -1022,6 +1053,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? { brand: card.brand, last4: card.last4, exp_month: card.expMonth, exp_year: card.expYear }
           : null,
         suspended_reason: after.autoTopupSuspendedReason ?? null,
+        ...(await statusFields(auth.orgId)),
         min_usd: bounds.min_usd,
         max_usd: bounds.max_usd,
         min_gap_usd: bounds.min_gap_usd,

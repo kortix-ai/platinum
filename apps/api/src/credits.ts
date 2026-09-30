@@ -330,12 +330,8 @@ export async function useCredits(args: {
 
 // Recent ledger rows for an org (newest first). Surfaces type/reason/external_ref
 // so a customer can tell a usage debit from a refund clawback.
-export const LEDGER_TYPES: readonly LedgerType[] = [
-  'purchase', 'usage', 'grant', 'refund', 'dispute', 'topup', 'admin_adjustment', 'promotion',
-];
-
 // `offset` and `types` page and filter the dashboard's activity list. `types`
-// must already be validated against LEDGER_TYPES; an empty list means all.
+// must already be validated by the caller; an empty list means all.
 export async function getLedger(
   orgId: string,
   limit = 50,

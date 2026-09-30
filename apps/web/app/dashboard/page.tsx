@@ -1153,6 +1153,7 @@ function Login({ onAuthed }) {
   const [mode, setMode] = useState(initialMode);   // 'login' | 'signup' | 'forgot'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
   const [showPw, setShowPw] = useState(false);
   const [name, setName] = useState('');
   const [err, setErr] = useState('');
@@ -1293,7 +1294,10 @@ function Login({ onAuthed }) {
     ),
   );
 
-  const canCreds = email && password && (mode !== 'signup' || password.length >= 8);
+  // Sign-up asks for the password twice: a typo there is otherwise a locked
+  // account, and password reset is not available on every deployment.
+  const pwMismatch = mode === 'signup' && confirmPw !== '' && confirmPw !== password;
+  const canCreds = email && password && (mode !== 'signup' || (password.length >= 8 && confirmPw === password));
 
   return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
@@ -1334,6 +1338,12 @@ function Login({ onAuthed }) {
         autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
         reveal: true, revealed: showPw, onToggleReveal: () => setShowPw(v => !v),
       }),
+      mode === 'signup' && fld('Confirm password', 'password', confirmPw, setConfirmPw, {
+        onSubmit: () => canCreds && submitCreds('sign-up/email'),
+        autoComplete: 'new-password',
+        reveal: true, revealed: showPw, onToggleReveal: () => setShowPw(v => !v),
+      }),
+      pwMismatch && h('div', { className: 'text-[12px] text-red-400 -mt-2 mb-3' }, 'Passwords don\'t match.'),
 
       mode === 'login' && passwordResetEnabled && h('div', { className: 'text-right -mt-1 mb-3' },
         h('a', {
@@ -5040,6 +5050,13 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // does have a card on file.
   const noCards = noCardKnown && cards != null && cards.length === 0;
   const suspended = atCfg?.suspended_reason ? String(atCfg.suspended_reason) : '';
+  // Automatic charging is not live on this deployment yet: settings are kept but
+  // no card is charged, so nothing may call it "active". Strict false, so an
+  // older server that omits the field never shows the notice.
+  const atUnavailable = atCfg?.available === false;
+  // The daily cap is used up; charging resumes by itself at paused_until.
+  const capPausedUntil = atCfg?.paused_until ? new Date(atCfg.paused_until) : null;
+  const dailyCapUsd = atCfg?.daily_cap_usd != null && Number.isFinite(Number(atCfg.daily_cap_usd)) ? Number(atCfg.daily_cap_usd) : null;
   // Dirty is now purely about the two VALUES. There is no master checkbox left to
   // stage an on/off flip: the buttons carry the intent, so `at.enabled` only ever
   // holds what the server last said and can never diverge from `seed`.
@@ -5280,6 +5297,17 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     return p ? { usd: Number(p.usd), body: { pack_id: p.id } } : null;
   };
   const picked = resolve();
+  // Why a typed custom amount is not buyable, in words. Empty is not an error.
+  const customMin = customOk ? Number(custom.min_usd) : 0;
+  const customMax = customOk ? Number(custom.max_usd) : 0;
+  const customErr = (() => {
+    if (sel !== 'custom' || !customOk || String(customUsd).trim() === '') return '';
+    const amt = parseFloat(customUsd);
+    if (!Number.isFinite(amt)) return 'Enter a dollar amount.';
+    if (amt < customMin) return `Minimum is $${customMin.toLocaleString()}.`;
+    if (amt > customMax) return `Maximum is $${customMax.toLocaleString()}.`;
+    return '';
+  })();
 
   const buy = async () => {
     if (!picked) return;
@@ -5338,10 +5366,11 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // spend, whether auto top-up is armed). Below it, the two things you DO
   // (buy once, or set the standing top-up) sit in one column beside the cards
   // they charge. The full history closes the page.
-  const atState = !seed.enabled ? 'off' : suspended ? 'paused' : hasCard ? 'active' : 'needs a card';
+  const atState = !seed.enabled ? 'off' : suspended ? 'paused' : !hasCard ? 'needs a card'
+    : atUnavailable ? 'not live yet' : capPausedUntil ? 'daily limit reached' : 'active';
   const atTone = atState === 'active' ? 'text-emerald-400'
     : atState === 'paused' ? 'text-red-400'
-      : atState === 'needs a card' ? 'text-amber-400' : 'text-zinc-500';
+      : atState === 'off' ? 'text-zinc-500' : 'text-amber-400';
   const showMoney = canManage && !payUnavailable;
   const spendTotal = spend?.total;
   const fmtSpend = (n) => '$' + (n > 0 && n < 1 ? n.toFixed(4) : fmtUsd(n));
@@ -5410,18 +5439,27 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
             packs !== null && customOk && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), 'aria-pressed': sel === 'custom', className: 'billing-amount px-3 py-3 text-left', title: `$${custom.min_usd}–$${custom.max_usd}` },
               h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom')),
           ),
-          sel === 'custom' && customOk && h('div', { className: 'relative mt-2 max-w-[220px]' },
-            h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-            h('input', {
-              type: 'number', min: custom.min_usd, max: custom.max_usd, step: '1', autoFocus: true,
-              value: customUsd, onChange: e => setCustomUsd(e.target.value),
-              onKeyDown: e => { if (e.key === 'Enter' && picked && !busy) buy(); },
-              placeholder: `${custom.min_usd}–${custom.max_usd}`, 'aria-label': 'Custom amount in dollars', className: 'input', style: { paddingLeft: '1.5rem' },
-            }),
+          // The allowed range sits beside the field at all times, and turns
+          // amber naming the broken bound, so an out-of-range amount is never
+          // just a silently disabled button.
+          sel === 'custom' && customOk && h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 mt-2' },
+            h('div', { className: 'relative w-[220px]' },
+              h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+              h('input', {
+                type: 'number', min: custom.min_usd, max: custom.max_usd, step: '1', autoFocus: true,
+                value: customUsd, onChange: e => setCustomUsd(e.target.value),
+                onKeyDown: e => { if (e.key === 'Enter' && picked && !busy) buy(); },
+                placeholder: String(custom.min_usd), 'aria-label': 'Custom amount in dollars', 'aria-invalid': !!customErr,
+                className: 'input', style: { paddingLeft: '1.5rem' },
+              }),
+            ),
+            h('span', { className: 'text-[12px] tabular-nums ' + (customErr ? 'text-amber-400' : 'text-zinc-500') },
+              customErr || `$${customMin.toLocaleString()} – $${customMax.toLocaleString()}`),
           ),
           h('div', { className: 'flex flex-wrap items-center gap-3 mt-3' },
             h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary' },
-              busy ? 'redirecting…' : (picked ? `Add $${fmtUsd(picked.usd)}` : 'Select an amount')),
+              busy ? 'redirecting…' : picked ? `Add $${fmtUsd(picked.usd)}`
+                : sel !== 'custom' ? 'Select an amount' : String(customUsd).trim() === '' ? 'Enter an amount' : 'Add credits'),
             h('span', { className: 'text-[11px] text-zinc-600' }, 'Checkout by Stripe'),
           ),
         )),
@@ -5514,15 +5552,41 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     cardRef: autoRef,
     meta: atBusy ? h('span', { className: 'text-[11px] text-zinc-500' }, 'saving…')
       : atDirty ? h('span', { className: 'text-[11px] text-amber-400' }, 'not saved yet') : null,
+    // On/off is ONE control in ONE place: the header, where Add card sits next
+    // door. It never jumps between the header and the input row. Turn on saves
+    // the pair typed below; Turn off resends the STORED pair, never the raw
+    // inputs.
+    actions: !noCards && (seed.enabled
+      ? h('button', { type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy, className: 'btn-secondary' },
+          'Turn off')
+      : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy || !!atErr, className: 'btn-primary' },
+          atBusy ? 'saving…' : 'Turn on')),
   },
     // Suspension is a stop, not a warning — show it first and name the one
     // recovery step that applies.
     suspended && h('div', { className: 'mb-3 frame border-red-900/60 bg-red-950/15 px-3 py-2.5' },
       h('div', { className: 'text-[12px] text-red-300' }, 'Paused. ', h('span', { className: 'text-red-400/90' }, suspendedFix)),
-      needsAuth || cardIssue
-        ? h('button', { type: 'button', onClick: focusCards, className: 'btn-secondary mt-2.5' }, 'Go to payment methods')
-        : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-secondary mt-2.5' },
-            atBusy ? 'saving…' : 'Turn auto top-up back on'),
+      // Both actions, always. The copy tells a card-problem customer to fix
+      // the card THEN turn auto top-up back on; offering only the card link
+      // left no way back short of deactivating and activating again.
+      h('div', { className: 'flex flex-wrap gap-2 mt-2.5' },
+        (needsAuth || cardIssue) && h('button', { type: 'button', onClick: focusCards, className: 'btn-secondary' }, 'Go to payment methods'),
+        h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-secondary' },
+          atBusy ? 'saving…' : 'Turn auto top-up back on'),
+      ),
+    ),
+    // Not charging yet: settings are kept but no card is charged, so nothing
+    // may call it active. The daily cap is used up: it resumes on its own.
+    seed.enabled && !suspended && atUnavailable && h('div', { className: 'mb-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5' },
+      h('div', { className: 'text-[12px] text-amber-300' }, 'Automatic top-ups are not live yet.'),
+      h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
+        'Your settings are saved and no card is charged until they go live. Until then, add credits manually when the balance runs low.'),
+    ),
+    seed.enabled && !suspended && !atUnavailable && capPausedUntil && h('div', { className: 'mb-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5' },
+      h('div', { className: 'text-[12px] text-amber-300' },
+        'Daily limit reached' + (dailyCapUsd != null ? ` ($${fmtUsd(dailyCapUsd)} in 24 hours)` : '') + '.'),
+      h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
+        'Auto top-up resumes on its own around ' + capPausedUntil.toLocaleString() + '. Nothing to turn back on.'),
     ),
     // No card on file: nothing to configure, so no inputs. Same conservative
     // detection as everywhere else (`noCards`), and no second Add card button:
@@ -5547,24 +5611,11 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
                   // Snap up on the way OUT, never mid-keystroke.
                   onBlur: onTargetBlur,
                   placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
-            // OFF → start it. ON + edited → save, stop still one click away.
-            // ON + untouched → only the quiet stop. Deactivate resends the
-            // STORED pair, never the raw inputs.
-            !seed.enabled
-              ? h('button', {
-                  type: 'button', onClick: () => saveAutoTopup(true),
-                  disabled: atBusy || !!atErr, className: 'btn-primary',
-                }, atBusy ? 'saving…' : 'Turn on')
-              : h(React.Fragment, null,
-                  atDirty && h('button', {
-                    type: 'button', onClick: () => saveAutoTopup(true),
-                    disabled: atBusy || !!atErr, className: 'btn-primary',
-                  }, atBusy ? 'saving…' : 'Save'),
-                  h('button', {
-                    type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy,
-                    className: 'btn-ghost text-[12px]',
-                  }, 'Turn off'),
-                ),
+            // Only while running and edited: apply the new pair.
+            seed.enabled && atDirty && h('button', {
+              type: 'button', onClick: () => saveAutoTopup(true),
+              disabled: atBusy || !!atErr, className: 'btn-primary',
+            }, atBusy ? 'saving…' : 'Save'),
           ),
           atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, atErrShown),
         ),
