@@ -241,6 +241,17 @@ type PlanOpts struct {
 	// BaseVid is the vid of the commit the job was computed against: its
 	// writes all happened after it (the lower bound of writeTime).
 	BaseVid [16]byte
+	// SameSQLite reports whether the job's version of a SQLite database (M)
+	// holds the same committed content as the version it was given (B): a
+	// connection that only read it checkpointed its WAL or rolled back its
+	// hot journal. nil: never.
+	SameSQLite func(ctx context.Context, b, m SQLiteEntries) (bool, error)
+}
+
+// SQLiteEntries is one side's version of a SQLite database: the database,
+// its WAL and its journal (nil: absent). Paths are the job's (relative).
+type SQLiteEntries struct {
+	DB, WAL, Journal *Entry
 }
 
 // vidNs is the creation time of the commit a vid names (its ULID time), or
@@ -285,8 +296,19 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		}
 		valid = append(valid, c)
 	}
+	// SQLite databases are decided whole (sqlitefam.go), not file by file.
+	fams, err := sqliteFamilies(ctx, h, b, m, valid, pre)
+	if err != nil {
+		return nil, err
+	}
 	var dels, writes []Change
 	for _, c := range valid {
+		if fams[c.Path] {
+			continue
+		}
+		if db, ok := SQLiteSidecar(c.Path); ok && fams[db] {
+			continue
+		}
 		if c.Del {
 			dels = append(dels, c)
 		} else {
@@ -307,6 +329,23 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		}
 		return writes[i].Path < writes[j].Path
 	})
+
+	// SQLite databases first: what they remove or move aside goes before the
+	// deletes (an rm -rf of their directory then finds it empty), what they
+	// write goes after the other writes (their directory exists by then).
+	var famPuts []*Entry
+	keys := make([]string, 0, len(fams))
+	for k := range fams {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		puts, err := planSQLite(ctx, h, b, m, plan, k, pre, o)
+		if err != nil {
+			return nil, err
+		}
+		famPuts = append(famPuts, puts...)
+	}
 
 	for _, d := range dels {
 		p := pre(d.Path)
@@ -538,6 +577,17 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		h.put(&me)
 		plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: p, Entry: &me})
 	}
+
+	for _, e := range famPuts {
+		parts := strings.Split(e.Path, "/")
+		for i := 1; i < len(parts); i++ {
+			if err := ensureDir(strings.Join(parts[:i], "/")); err != nil {
+				return nil, err
+			}
+		}
+		h.put(e)
+		plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: e.Path, Entry: e})
+	}
 	return plan, nil
 }
 
@@ -659,4 +709,266 @@ func maxLen(ss []string) (n int) {
 		n = max(n, len(s))
 	}
 	return n
+}
+
+// sqliteSide is one side's version of a database: the entries of the
+// database, its -wal, -journal and -shm (nil: absent).
+type sqliteSide [4]*Entry
+
+func lookupSide(ctx context.Context, t Tree, paths [4]string) (s sqliteSide, err error) {
+	for i, p := range paths {
+		e, ok, err := t.Lookup(ctx, p)
+		if err != nil {
+			return s, err
+		}
+		if ok {
+			s[i] = e
+		}
+	}
+	return s, nil
+}
+
+func sameVersion(a, b *Entry) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Type == b.Type && a.Vid == b.Vid
+}
+
+// same compares the database, -wal and -journal; -shm is never content.
+func (s sqliteSide) same(o sqliteSide) bool {
+	for i := 0; i < 3; i++ {
+		if !sameVersion(s[i], o[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s sqliteSide) empty() bool { return s[0] == nil && s[1] == nil && s[2] == nil }
+
+// vid names the version for its conflict copy: the database's own.
+func (s sqliteSide) vid() [16]byte {
+	for i := 0; i < 3; i++ {
+		if s[i] != nil {
+			return s[i].Vid
+		}
+	}
+	return [16]byte{}
+}
+
+// writeTime is the side's newest write (see writeTime); own entries (the
+// job's, sideVid) are bounded below by lo.
+func (s sqliteSide) writeTime(sideVid [16]byte, lo int64) (t int64) {
+	for i := 0; i < 3; i++ {
+		if e := s[i]; e != nil {
+			l := int64(0)
+			if e.Vid == sideVid {
+				l = lo
+			}
+			t = max(t, writeTime(e, l))
+		}
+	}
+	return t
+}
+
+// sqliteFamilies finds the SQLite databases a job touches, by their path
+// (relative): one with a changed sidecar, or a changed file with a -wal or
+// -journal beside it in M or in head. A family needs the database file on
+// some side, and every member present on any side a regular file; anything
+// else stays per file (a lone "notes-journal" is just a file).
+func sqliteFamilies(ctx context.Context, h *HeadView, b, m Tree, cs []Change, pre func(string) string) (map[string]bool, error) {
+	cand := map[string]bool{}
+	for _, c := range cs {
+		if db, ok := SQLiteSidecar(c.Path); ok {
+			cand[db] = true
+			continue
+		}
+		e := c.M
+		if e == nil {
+			e = c.B
+		}
+		if e == nil || e.Type != TypeFile || cand[c.Path] {
+			continue
+		}
+		for _, s := range sqliteSidecars[:2] {
+			_, inM, err := m.Lookup(ctx, c.Path+s)
+			if err != nil {
+				return nil, err
+			}
+			_, inH, err := h.Lookup(ctx, pre(c.Path+s))
+			if err != nil {
+				return nil, err
+			}
+			if inM || inH {
+				cand[c.Path] = true
+				break
+			}
+		}
+	}
+	out := map[string]bool{}
+next:
+	for k := range cand {
+		if k == "" || !ValidIndexPath(k) {
+			continue
+		}
+		rel := SQLiteMembers(k)
+		abs := rel
+		for i := range abs {
+			abs[i] = pre(abs[i])
+		}
+		hasDB := false
+		for _, side := range []struct {
+			t     Tree
+			paths [4]string
+		}{{b, rel}, {m, rel}, {h, abs}} {
+			s, err := lookupSide(ctx, side.t, side.paths)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range s {
+				if e != nil && e.Type != TypeFile {
+					continue next
+				}
+			}
+			hasDB = hasDB || s[0] != nil
+		}
+		if hasDB {
+			out[k] = true
+		}
+	}
+	return out, nil
+}
+
+// planSQLite decides one SQLite database k (relative) as a unit: every
+// member comes from the job or every member stays head's, never a mix. It
+// emits the removals and moves, and returns the entries to write once the
+// other writes are done.
+//
+//   - A change to -shm alone (a reader opened the database) is no write.
+//   - A job whose members are copies of head's versions (a drive sync wrote
+//     them) and deletions only, or whose version is a checkpoint or rollback
+//     of the one it was given (o.SameSQLite), made no transaction: dropped.
+//   - Deleting the database loses to a newer remote change (R8).
+//   - Otherwise, when head changed it since the job's base, the later
+//     commit wins in git mode, and the newer write wins in drive mode, the
+//     older version kept beside it whole as one conflict copy
+//     ("x (conflict …).db" with its "-wal" and "-journal"; never "-shm").
+func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k string, pre func(string) string, o PlanOpts) ([]*Entry, error) {
+	rel := SQLiteMembers(k)
+	var abs [4]string
+	for i := range rel {
+		abs[i] = pre(rel[i])
+	}
+	bs, err := lookupSide(ctx, b, rel)
+	if err != nil {
+		return nil, err
+	}
+	ms, err := lookupSide(ctx, m, rel)
+	if err != nil {
+		return nil, err
+	}
+	hs, err := lookupSide(ctx, h, abs)
+	if err != nil {
+		return nil, err
+	}
+	if bs.same(ms) || ms.same(hs) {
+		return nil, nil // only -shm changed, or head holds this version already
+	}
+	own := false
+	for i := 0; i < 3; i++ {
+		if e := ms[i]; e != nil && !sameVersion(bs[i], e) && (o.SideVid == ([16]byte{}) || e.Vid == o.SideVid) {
+			own = true
+		}
+	}
+	deleted := ms.empty() && !bs.empty()
+	if !own && !deleted {
+		return nil, nil
+	}
+	if own && o.SameSQLite != nil && !bs.empty() {
+		same, err := o.SameSQLite(ctx, SQLiteEntries{bs[0], bs[1], bs[2]}, SQLiteEntries{ms[0], ms[1], ms[2]})
+		if err != nil {
+			return nil, err
+		}
+		if same {
+			return nil, nil
+		}
+	}
+	remote := !bs.same(hs)
+	if deleted {
+		if remote && !hs.empty() {
+			plan.skip(abs[0], ReasonDeleteLost) // R8
+			return nil, nil
+		}
+		for i, e := range hs {
+			if e != nil {
+				h.remove(abs[i]) // R7
+				plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: abs[i]})
+			}
+		}
+		return nil, nil
+	}
+	lo := vidNs(o.BaseVid)
+	if remote && !hs.empty() && o.KeepBoth && ms.writeTime(o.SideVid, lo) < hs.writeTime(o.SideVid, 0) {
+		// Head's is the newer write: the job's version is the conflict copy.
+		cp, ok, err := conflictCopyPath(ctx, h, abs[0], ms.vid(), sqliteSidecars[:2], true)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			plan.skip(abs[0], ReasonConflictLimit)
+			return nil, nil
+		}
+		plan.over(cp, ReasonConflictCopy)
+		var puts []*Entry
+		for i := 0; i < 3; i++ {
+			if ms[i] != nil {
+				e := *ms[i]
+				e.Path = cp + strings.TrimPrefix(rel[i], k)
+				puts = append(puts, &e)
+			}
+		}
+		return puts, nil
+	}
+	switch {
+	case remote && hs.empty():
+		plan.over(abs[0], ReasonResurrected) // R1
+	case remote && o.KeepBoth:
+		// The job's is the newer write: head's version moves aside whole.
+		cp, ok, err := conflictCopyPath(ctx, h, abs[0], hs.vid(), sqliteSidecars[:2], true)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			plan.over(abs[0], ReasonNewerRemoteReplaced)
+			break
+		}
+		for i := 0; i < 3; i++ {
+			if hs[i] == nil {
+				continue
+			}
+			moved := *hs[i]
+			moved.Path = cp + strings.TrimPrefix(rel[i], k)
+			h.remove(abs[i])
+			h.put(&moved)
+			plan.Actions = append(plan.Actions, Action{Kind: ActMove, Path: abs[i], Dst: moved.Path, Entry: &moved})
+			hs[i] = nil
+		}
+		plan.over(cp, ReasonConflictCopy)
+	case remote:
+		plan.over(abs[0], ReasonNewerRemoteReplaced) // git mode: the later commit wins
+	}
+	var puts []*Entry
+	for i := range ms {
+		switch {
+		case ms[i] == nil && hs[i] != nil:
+			h.remove(abs[i])
+			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: abs[i]})
+		case ms[i] != nil && !sameVersion(hs[i], ms[i]):
+			e := *ms[i]
+			e.Path = abs[i]
+			puts = append(puts, &e)
+		}
+	}
+	return puts, nil
 }

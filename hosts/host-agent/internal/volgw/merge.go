@@ -201,10 +201,14 @@ func logPanic(where string, err error) {
 // jobInput is what one merge job needs before it touches the head.
 type jobInput struct {
 	b, m    *volimg.Index
+	bImg    imageAt // where the content b's entries describe lives
 	sideMap *volimg.ImageMap
 	changes []volimg.Change
 	err     error
 }
+
+// imageAt names an image by its directory and, when known, its sha.
+type imageAt struct{ dir, sha string }
 
 // loadJobs loads every job's inputs concurrently: its base and side indexes
 // and side image in parallel, then the index pages the diff reads.
@@ -244,7 +248,7 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 	go func() {
 		defer wg.Done()
 		defer volimg.Catch(&bErr)
-		in.b, bErr = g.jobBaseIndex(ctx, s, job, sub)
+		in.b, in.bImg, bErr = g.jobBaseIndex(ctx, s, job, sub)
 	}()
 	go func() {
 		defer wg.Done()
@@ -340,12 +344,24 @@ func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.Hea
 func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (*JobResult, error) {
 	st := g.cfg.Store
 	b, m, sideMap := in.b, in.m, in.sideMap
+	side := volimg.NewLayered(ctx, st, s.org, sideMap, 1)
+	var base *volimg.Layered
+	sameSQLite := func(ctx context.Context, be, me volimg.SQLiteEntries) (bool, error) {
+		if base == nil {
+			bm, err := volimg.LoadImageAt(volimg.WithVolume(ctx, s.vol), st, s.org, in.bImg.dir, in.bImg.sha)
+			if err != nil {
+				return false, fmt.Errorf("base image: %w", err)
+			}
+			base = volimg.NewLayered(ctx, st, s.org, bm, 1)
+		}
+		return sqliteSame(base, side, be, me)
+	}
 	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, volimg.PlanOpts{
-		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID), KeepBoth: job.KeepBoth})
+		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),
+		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite})
 	if err != nil {
 		return nil, err
 	}
-	side := volimg.NewLayered(ctx, st, s.org, sideMap, 1)
 	blockSHA := func(i int64) (volimg.SHA, bool) {
 		sha, _ := sideMap.BlockSHA(i)
 		return sha, true // a hole shares as a hole
@@ -396,20 +412,26 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 // the chain before the mount's first derivation), and a side commit of the
 // mount shares most of its entries (same path, vid and inode) with the side
 // commit being merged, where a full-volume index matches one only by chance.
-func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, sub string) (*volimg.Index, error) {
+//
+// It also says where the content B's entries describe lives: the derived
+// image for a derived index, the base's own image otherwise (a re-rooted
+// index keeps the full image's extents).
+func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, sub string) (*volimg.Index, imageAt, error) {
 	st := g.cfg.Store
+	own := imageAt{volimg.RefDir(s.org, s.vol, job.Base), job.Base.ImageSha}
 	if sub == "" || job.Base.SubPath != "" || (job.BaseSide != nil && *job.BaseSide) {
-		return volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
+		x, err := volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
+		return x, own, err
 	}
 	dir := volimg.SubDir(s.org, s.vol, job.Base.CommitID, sub)
 	if x, err := volimg.LoadIndexAt(ctx, st, s.org, dir, ""); err == nil {
-		return x, nil
+		return x, imageAt{dir: dir}, nil
 	} else if !errors.Is(err, volimg.ErrNotFound) {
-		return nil, err
+		return nil, own, err
 	}
 	plain, err := volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
 	if err != nil {
-		return nil, err
+		return nil, own, err
 	}
 	if job.BaseSide == nil {
 		// Only a CP that predates baseSide gets here; the heuristic can
@@ -417,13 +439,69 @@ func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, su
 		log.Printf("[volgw] merge job %s: no baseSide from the control plane; telling base %s apart by content", job.JobID, job.Base.CommitID)
 		side, err := g.looksLikeSideBase(ctx, s, job, sub, plain)
 		if err != nil {
-			return nil, err
+			return nil, own, err
 		}
 		if side {
-			return plain, nil
+			return plain, own, nil
 		}
 	}
-	return rerootIndex(ctx, st, s.org, plain, sub)
+	x, err := rerootIndex(ctx, st, s.org, plain, sub)
+	return x, own, err
+}
+
+// maxSQLiteCompare bounds the bytes one SQLite comparison reads. A bigger
+// database a mount changed is taken as written (last write wins decides it).
+const maxSQLiteCompare = 256 << 20
+
+// sqliteSame compares a job's version of a SQLite database with its base's
+// (volimg.SQLiteSame), reading B from base and M from the side image.
+func sqliteSame(base, side *volimg.Layered, b, m volimg.SQLiteEntries) (bool, error) {
+	var total int64
+	files := func(img *volimg.Layered, e volimg.SQLiteEntries) volimg.SQLiteFiles {
+		c := &cachedImage{img: img, blocks: map[int64][]byte{}}
+		f := func(x *volimg.Entry) volimg.SQLiteFile {
+			if x == nil || x.Type != volimg.TypeFile {
+				return nil
+			}
+			total += int64(x.Size)
+			return &volimg.ImageFile{Img: c, Entry: x}
+		}
+		return volimg.SQLiteFiles{DB: f(e.DB), WAL: f(e.WAL), Journal: f(e.Journal)}
+	}
+	bf, mf := files(base, b), files(side, m)
+	if total > maxSQLiteCompare {
+		return false, nil
+	}
+	return volimg.SQLiteSame(bf, mf)
+}
+
+// cachedImage reads an image through the last few whole blocks it read: a
+// database comparison reads a block's pages one at a time.
+type cachedImage struct {
+	img    *volimg.Layered
+	blocks map[int64][]byte
+	order  []int64
+}
+
+func (c *cachedImage) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
+	for n < len(p) {
+		i, bo := (off+int64(n))/volimg.BlockSize, (off+int64(n))%volimg.BlockSize
+		b, ok := c.blocks[i]
+		if !ok {
+			b = make([]byte, volimg.BlockSize)
+			if _, err := c.img.ReadAt(b, i*volimg.BlockSize); err != nil {
+				return n, err
+			}
+			c.blocks[i] = b
+			if c.order = append(c.order, i); len(c.order) > 16 {
+				delete(c.blocks, c.order[0])
+				c.order = c.order[1:]
+			}
+		}
+		n += copy(p[n:], b[bo:])
+	}
+	return n, nil
 }
 
 // looksLikeSideBase decides, from content, whether a base with no derived

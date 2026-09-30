@@ -288,13 +288,14 @@ func TestMergeRules(t *testing.T) {
 	}
 }
 
-// Drive mode. Conflict copies are
+// Drive mode (and the SQLite unit in both modes). Conflict copies are
 // compared by the name they are copies of: "x (conflict …).txt" reads as
-// "x (conflict).txt". A job's vid is its Side.
+// "x (conflict).txt". A job's vid is its Side; Same is what SameSQLite says.
 func TestDriveMergeRules(t *testing.T) {
 	type djob struct {
 		B, M spec
 		Side string
+		Same bool
 	}
 	cases := []struct {
 		name      string
@@ -354,6 +355,88 @@ func TestDriveMergeRules(t *testing.T) {
 			want:      spec{"x (conflict).txt": "f:H|f:S"},
 			overwrote: []string{"/x (conflict).txt conflict_copy"},
 		},
+		{
+			name: "sqlite: the newer writer's database moves whole; head's goes aside whole",
+			H:    spec{"exp.db": "f:H@10", "exp.db-wal": "f:H@10", "exp.db-shm": "f:H@10"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:S@20", "exp.db-shm": "f:S@20"}, Side: "S"}},
+			want: spec{"exp.db": "f:0", "exp.db-wal": "f:S", "exp.db-shm": "f:S",
+				"exp (conflict).db": "f:H", "exp (conflict).db-wal": "f:H"},
+			overwrote: []string{"/exp (conflict).db conflict_copy"},
+		},
+		{
+			name: "sqlite: an older writer's database is the conflict copy, whole and without -shm",
+			H:    spec{"exp.db": "f:H@30", "exp.db-wal": "f:H@30", "exp.db-shm": "f:H@30"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:S@20", "exp.db-shm": "f:S@20"}, Side: "S"}},
+			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H", "exp.db-shm": "f:H",
+				"exp (conflict).db": "f:0", "exp (conflict).db-wal": "f:S"},
+			overwrote: []string{"/exp (conflict).db conflict_copy"},
+		},
+		{
+			name: "sqlite: a reader that only opened the database changes nothing (-shm)",
+			H:    spec{"exp.db": "f:H", "exp.db-wal": "f:H", "exp.db-shm": "f:H"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:0", "exp.db-shm": "f:S@99"}, Side: "S"}},
+			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H", "exp.db-shm": "f:H"},
+		},
+		{
+			name: "sqlite: a reader's checkpoint on close is no write, however new",
+			H:    spec{"exp.db": "f:H@10", "exp.db-wal": "f:H@10"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:S@99"}, Side: "S", Same: true}},
+			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
+		},
+		{
+			name:      "sqlite: a writer's checkpoint on close is its newer version",
+			H:         spec{"exp.db": "f:H@10", "exp.db-wal": "f:H@10"},
+			jobs:      []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:S@99"}, Side: "S"}},
+			want:      spec{"exp.db": "f:S", "exp (conflict).db": "f:H", "exp (conflict).db-wal": "f:H"},
+			overwrote: []string{"/exp (conflict).db conflict_copy"},
+		},
+		{
+			name: "sqlite: copies of head's versions and a dropped -wal are no write",
+			H:    spec{"exp.db": "f:H2", "exp.db-wal": "f:H2"},
+			jobs: []djob{{B: spec{"exp.db": "f:H1", "exp.db-wal": "f:H1"}, M: spec{"exp.db": "f:H1"}, Side: "S"}},
+			want: spec{"exp.db": "f:H2", "exp.db-wal": "f:H2"},
+		},
+		{
+			name: "sqlite: with head unchanged the job's version lands whole",
+			H:    spec{"d": "d:0", "d/exp.db": "f:0", "d/exp.db-wal": "f:0", "d/exp.db-shm": "f:0"},
+			jobs: []djob{{B: spec{"d": "d:0", "d/exp.db": "f:0", "d/exp.db-wal": "f:0", "d/exp.db-shm": "f:0"}, M: spec{"d": "d:0", "d/exp.db": "f:S"}, Side: "S"}},
+			want: spec{"d": "d:0", "d/exp.db": "f:S"},
+		},
+		{
+			name:      "sqlite: a job's db write never pairs with head's newer wal",
+			H:         spec{"exp.db": "f:0", "exp.db-wal": "f:H@30"},
+			jobs:      []djob{{B: spec{"exp.db": "f:0"}, M: spec{"exp.db": "f:S@20"}, Side: "S"}},
+			want:      spec{"exp.db": "f:0", "exp.db-wal": "f:H", "exp (conflict).db": "f:S"},
+			overwrote: []string{"/exp (conflict).db conflict_copy"},
+		},
+		{
+			name:    "sqlite: deleting a database head changed loses",
+			H:       spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
+			jobs:    []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{}, Side: "S"}},
+			want:    spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
+			skipped: []string{"/exp.db delete_lost_to_newer_remote"},
+		},
+		{
+			name: "sqlite: rm -rf of its directory removes it all",
+			H:    spec{"d": "d:0", "d/exp.db": "f:0", "d/exp.db-wal": "f:0", "d/exp.db-shm": "f:H"},
+			jobs: []djob{{B: spec{"d": "d:0", "d/exp.db": "f:0", "d/exp.db-wal": "f:0", "d/exp.db-shm": "f:0"}, M: spec{}, Side: "S"}},
+			want: spec{},
+		},
+		{
+			name:      "sqlite, git mode: the later commit's database replaces head's whole",
+			git:       true,
+			H:         spec{"exp.db": "f:H@30", "exp.db-wal": "f:H@30"},
+			jobs:      []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:S@20"}}},
+			want:      spec{"exp.db": "f:S"},
+			overwrote: []string{"/exp.db newer_remote_replaced"},
+		},
+		{
+			name:      "a lone sidecar-like name is a plain file",
+			H:         spec{"notes-journal": "f:H@30"},
+			jobs:      []djob{{B: spec{"notes-journal": "f:0"}, M: spec{"notes-journal": "f:S@20"}, Side: "S"}},
+			want:      spec{"notes-journal": "f:H", "notes-journal (conflict)": "f:S"},
+			overwrote: []string{"/notes-journal (conflict) conflict_copy"},
+		},
 	}
 	label := regexp.MustCompile(` \(conflict [^()]*\)`)
 	norm := func(s spec) spec {
@@ -393,7 +476,7 @@ func TestDriveMergeRules(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				o := PlanOpts{KeepBoth: !tc.git}
+				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil }}
 				if j.Side != "" {
 					o.SideVid = vidOf(j.Side)
 				}
