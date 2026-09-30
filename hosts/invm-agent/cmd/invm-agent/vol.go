@@ -680,6 +680,9 @@ func doVolFreeze(r req) resp {
 	if volFrozen[r.Serial] != nil {
 		return volFail(volErrFreezeFailed, "already frozen")
 	}
+	// A freeze made through --vol-exec before this agent took over may still
+	// have a watchdog waiting; it must not thaw this one.
+	volLegacyDisarm(r.Serial)
 	f, err := os.Open(mp)
 	if err != nil {
 		return volFail(volErrFreezeFailed, "open "+mp+": "+err.Error())
@@ -717,6 +720,7 @@ func doVolThaw(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
 	}
+	volLegacyDisarm(r.Serial)
 	volFreezeMu.Lock()
 	if volFrozen[r.Serial] != nil {
 		err := volThawLocked(r.Serial)
@@ -748,6 +752,7 @@ func doVolThaw(r req) resp {
 // volThawSerial thaws serial if this agent froze it, and otherwise issues a
 // best-effort FITHAW on mp. Used before an unmount.
 func volThawSerial(serial, mp string) {
+	volLegacyDisarm(serial)
 	volFreezeMu.Lock()
 	defer volFreezeMu.Unlock()
 	if volFrozen[serial] != nil {

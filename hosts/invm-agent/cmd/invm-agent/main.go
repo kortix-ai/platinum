@@ -217,6 +217,9 @@ func main() {
 	// The same binary is the in-guest `pt vol` helper (volhelper.go). Also
 	// answered before any side effect: it is a short-lived client, not an agent.
 	maybeRunVolHelper()
+	// Short-lived helpers the host runs through an older agent's exec
+	// (legacy.go). Also before any side effect.
+	maybeRunLegacyEntry()
 
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
