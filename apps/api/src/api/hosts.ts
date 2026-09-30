@@ -5257,13 +5257,16 @@ export function reapBatch(reapable: string[]): string[] {
 // head move. Fifteen seconds covers a pick the heartbeat has not seen yet.
 const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.gateway.subimage'];
 async function failCommandsOfDeadAgent(hostId: string, held: string[]): Promise<void> {
+  // A bare JS array binds as a record, not text[] ("cannot cast type record
+  // to text[]"); pass a Postgres array literal like the reap queries above.
+  const heldLit = `{${held.join(',')}}`;
   try {
     await db.execute(sql`
       UPDATE host_commands SET status = 'failed', finished_at = now(),
              error_message = 'host agent restarted while this was running'
        WHERE host_id = ${hostId} AND status = 'in_progress' AND picked_at < now() - interval '15 seconds'
          AND op IN (${sql.join(DIES_WITH_AGENT.map((o) => sql`${o}`), sql`, `)})
-         AND NOT (id = ANY(${held}::text[]))
+         AND NOT (id = ANY(${heldLit}::text[]))
     `);
   } catch (e: any) {
     console.warn(`[hosts] fail commands of the previous agent on ${hostId}: ${e?.message ?? e}`);
