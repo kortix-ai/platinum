@@ -393,7 +393,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
             deviceId: r.deviceId ?? undefined, serial: r.serial ?? undefined,
             // What the device now serves: the head as of the request, or the
             // mount's own commit when the pull committed and landed fast.
-            baseCommitId: r.mountedCommitId ?? p.head?.commitId ?? undefined, updatedAt: now,
+            baseCommitId: r.mountedCommitId ?? p.head?.commitId ?? undefined, error: null, updatedAt: now,
           }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else {
           await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })

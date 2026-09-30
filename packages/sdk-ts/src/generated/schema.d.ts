@@ -1307,6 +1307,8 @@ export interface components {
             last_commit_at?: string | null;
             dirty_bytes?: number;
             unflushed?: boolean;
+            /** @description Why the mount could not last catch up, commit or pull; null when the last attempt worked. */
+            error?: string | null;
             created_at?: string;
         };
         VolumeTag: {

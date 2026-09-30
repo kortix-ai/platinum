@@ -328,6 +328,7 @@ export const COMPONENTS: Record<string, JSON> = {
       base_commit_id: { type: ['string', 'null'] }, mounted_commit_id: { type: ['string', 'null'] },
       last_commit_id: { type: ['string', 'null'] }, last_commit_at: { type: ['string', 'null'] },
       dirty_bytes: { type: 'integer' }, unflushed: { type: 'boolean' },
+      error: { type: ['string', 'null'], description: 'Why the mount could not last catch up, commit or pull; null when the last attempt worked.' },
       created_at: { type: 'string' },
     },
     required: ['id', 'sandbox_id', 'volume_id', 'mount_path', 'read_only', 'state'],
