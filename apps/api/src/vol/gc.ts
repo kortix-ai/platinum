@@ -23,7 +23,7 @@ import { VolConflict, type CommitRecord } from './commits';
 import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { notifyVol, subimageKey } from './events';
-import { markHostMountsLost } from './mounts';
+import { departingWaits, markHostMountsLost } from './mounts';
 import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
 import { eachLimit, sweepSharded, SweepAbort, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
@@ -749,6 +749,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
   const age = (t?: number) => (t === undefined ? -1 : Math.max(0, Math.round((Date.now() - t) / 1000)));
   const g = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, `${name} ${v}`];
+  const counter = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} counter`, `${name} ${v}`];
   return [
     ...g('aec_vol_volumes', 'Live v1 volumes', Number(r?.volumes ?? 0)),
     ...g('aec_vol_mounts_unflushed', 'Mounts whose final commit has not landed (the host keeps the overlay and retries)', Number(r?.unflushed ?? 0)),
@@ -765,5 +766,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...g('aec_vol_sweep_last_success_age_s', 'Seconds since the block sweep (billing and reclaim) last completed; -1 = never', age(sweep.lastSuccessAt)),
     ...g('aec_vol_sweep_aborted_orgs', 'Orgs whose last block sweep aborted (nothing reclaimed or billed for them)', Number(sweep.abortedCount ?? 0)),
     ...g('aec_vol_retention_last_success_age_s', 'Seconds since commit retention last completed; -1 = never', age(retention.lastSuccessAt)),
+    ...counter('aec_vol_mount_departing_waits_total', 'Mounts that waited for a departing writer\'s last commit to reach the head (this process)', departingWaits.waited),
+    ...counter('aec_vol_mount_departing_timeouts_total', 'Of those, mounts that went ahead at the wait bound with the writer still outstanding', departingWaits.timedOut),
   ];
 }

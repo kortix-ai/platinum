@@ -25,6 +25,9 @@ type volGuestReq struct {
 	MountPath       string `json:"mount_path,omitempty"`
 	ReadOnly        bool   `json:"read_only,omitempty"`
 	FreezeTimeoutMs int    `json:"freeze_timeout_ms,omitempty"`
+	// agent_upgrade: the staged binary and its digest (platform_boot.go).
+	Path   string `json:"path,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 // volApplyOp is one file change vol_apply makes under a view path (see the
@@ -52,6 +55,8 @@ type volGuestResp struct {
 	Holders []vold.Holder `json:"holders,omitempty"`
 	Device  string        `json:"device,omitempty"`
 	Caps    []string      `json:"caps,omitempty"`
+	// agent_info: the digest of the binary the guest is running.
+	ImageSHA256 string `json:"image_sha256,omitempty"`
 }
 
 func volGuestCall(ctx context.Context, sandboxID string, r volGuestReq, timeout time.Duration) (volGuestResp, error) {
