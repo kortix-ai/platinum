@@ -734,8 +734,15 @@ func (m *Mount) Hold(d time.Duration) {
 		return
 	}
 	d = min(d, MaxHold)
+	renew := m.held(time.Now())
 	m.holdUntil.Store(time.Now().Add(d).UnixNano()) // no cadence commit starts meanwhile
 	m.holdMu.Unlock()
+	if renew {
+		// A renewal: the hold kept cadence commits out already, and an
+		// explicit commit running under it is not waited for (the sync
+		// would wait for it to release the hold).
+		return
+	}
 	m.commitMu.Lock()
 	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
 	// The hold counts from now: a commit slower than it would otherwise

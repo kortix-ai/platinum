@@ -226,6 +226,21 @@ func TestHoldCountsFromAfterTheCommitInFlight(t *testing.T) {
 		t.Fatal("the hold outlasts what was asked")
 	}
 
+	// A renewal of a live hold does not wait for a commit in flight.
+	m.commitMu.Lock()
+	renewed := make(chan struct{})
+	go func() {
+		m.Hold(time.Second)
+		close(renewed)
+	}()
+	select {
+	case <-renewed:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("a renewal waited for the commit in flight")
+	}
+	m.commitMu.Unlock()
+	m.Hold(0)
+
 	// Released while it waited (the sync gave up): it stays released.
 	m.commitMu.Lock()
 	returned = make(chan struct{})
