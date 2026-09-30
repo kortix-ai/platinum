@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
@@ -13,7 +13,7 @@ import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } 
 import { resolveVolume, LIVE_MOUNT_STATES } from './service';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
-import { notifyVol, mountKey, subimageKey, waitUntil } from './events';
+import { notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
 import { VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 
@@ -162,9 +162,16 @@ const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MA
  */
 export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number }): Promise<PreparedMount[]> {
   const out: PreparedMount[] = [];
+  const settleBy = Date.now() + DEPARTING_WAIT_MS;
   for (const s of specs) {
     let vol = await resolveVolume(orgId, s.volume);
     if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
+    // The head is read below: let a writer that is leaving land first, then
+    // re-read the volume whether or not there was anything to wait for. A
+    // departing writer can land between the read above and the check, which
+    // then finds nothing in flight while `vol` still holds the older head.
+    await waitForDepartingWriters(vol, settleBy - Date.now());
+    vol = (await resolveVolume(orgId, s.volume)) ?? vol;
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
     if (s.subdir) {
       const { ensureDir } = await import('./files');
@@ -183,6 +190,65 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
   return out;
 }
 
+/** How long a new mount waits for a departing writer's last commit to reach the head. */
+export const DEPARTING_WAIT_MS = 15_000;
+/** A departure older than this is stuck, not in flight: waiting on it would only slow every mount. */
+const DEPARTING_MAX_AGE_S = 120;
+/** Mounts that waited for a departing writer, and those that gave up at the bound (the /metrics scrape). */
+export const departingWaits = { waited: 0, timedOut: 0 };
+
+/**
+ * Read/write writers leaving this volume whose last data is not on the head
+ * yet: a mount of a sandbox that was deleted or is stopping, a mount being
+ * detached or retrying a failed final commit, and a queued merge of a side
+ * commit whose mount is no longer live. A DELETE returns before its final
+ * commit lands, so a mount opened in that window would start at the head from
+ * before it and never see those writes. A merge from a live mount is not
+ * departing: a busy shared volume must never hold a mount up.
+ */
+export async function departingWriters(volumeId: string): Promise<{ mounts: number; merges: number }> {
+  const [r] = await db.execute(sql`
+    SELECT
+      (SELECT count(*)::int FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+        WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL AND m.read_only = false
+          AND ((m.state IN ('unmounting', 'unflushed') AND m.updated_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S}))
+            OR (m.state IN ('pending', 'mounted', 'pulling')
+              AND (s.deleted_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
+                OR (s.deleted_at IS NULL AND s.state IN ('stopping', 'archiving')))))) AS mounts,
+      (SELECT count(*)::int FROM volume_merge_jobs j
+         JOIN volume_commits c ON c.id = j.side_commit_id
+         LEFT JOIN volume_mounts m ON m.id = c.mount_id
+         LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+        WHERE j.volume_id = ${volumeId} AND j.state IN ('pending', 'running') AND c.mount_id IS NOT NULL
+          AND j.created_at > now() - make_interval(secs => ${DEPARTING_MAX_AGE_S})
+          AND NOT COALESCE(m.unmounted_at IS NULL AND m.state IN ('pending', 'mounted', 'pulling')
+            AND s.deleted_at IS NULL AND s.state NOT IN ('stopping', 'archiving'), false)) AS merges
+  `) as any[];
+  return { mounts: Number(r?.mounts ?? 0), merges: Number(r?.merges ?? 0) };
+}
+
+/**
+ * Wait, at most `timeoutMs`, until no writer is leaving `vol` (departingWriters).
+ * True when it waited at all, so the caller re-reads the head. At the bound
+ * the mount goes ahead at the head as it stands, logged and counted.
+ */
+export async function waitForDepartingWriters(vol: { id: string; name: string }, timeoutMs: number): Promise<boolean> {
+  const first = await departingWriters(vol.id);
+  if (!first.mounts && !first.merges) return false;
+  departingWaits.waited++;
+  const started = Date.now();
+  let last = first;
+  const done = await waitUntil(headKey(vol.id), Math.max(0, timeoutMs), async () => {
+    last = await departingWriters(vol.id);
+    return !last.mounts && !last.merges ? true : null;
+  }, 250);
+  if (!done) {
+    departingWaits.timedOut++;
+    console.warn(`[vol] mount of ${vol.name} (${vol.id}) goes ahead after ${Date.now() - started} ms with ${last.mounts} departing mount(s) and ${last.merges} merge(s) still outstanding`);
+  }
+  return true;
+}
+
 /** Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes' object store. */
 export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): { minVolV: number; volFingerprint: string | null } {
   if (!prepared.length) return { minVolV: 0, volFingerprint: null };
@@ -190,6 +256,20 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): { minVol
   if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
   const fp = [...fps][0] || null;
   return { minVolV: 1, volFingerprint: fp };
+}
+
+/**
+ * The host that most recently mounted any of these volumes. Its local cache
+ * likely still holds their blocks, so the scheduler prefers it among the hosts
+ * that pass every hard constraint; one that is full, cordoned or elsewhere
+ * just loses the preference.
+ */
+export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }>): Promise<string | null> {
+  if (!prepared.length) return null;
+  const [row] = await db.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
+    .where(and(inArray(volumeMounts.volumeId, [...new Set(prepared.map((p) => p.vol.id))]), isNotNull(volumeMounts.hostId)))
+    .orderBy(desc(volumeMounts.updatedAt)).limit(1);
+  return row?.hostId ?? null;
 }
 
 /** The same requirement for an existing sandbox, from its live mount rows. */
@@ -563,19 +643,21 @@ export async function hostCanMount(hostId: string, fingerprint: string | null): 
  */
 export async function onSandboxState(sandboxId: string, state: string): Promise<void> {
   const now = new Date();
-  let changed: Array<{ id: string }> = [];
+  let changed: Array<{ id: string; volumeId: string }> = [];
   if (state === 'stopped' || state === 'paused' || state === 'archived' || state === 'failed-start') {
     changed = await db.update(volumeMounts).set({ state: 'parked', updatedAt: now })
       .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
         inArray(volumeMounts.state, ['pending', 'mounted', 'pulling', 'unmounting'])))
-      .returning({ id: volumeMounts.id });
+      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId });
   } else if (state === 'deleted') {
     changed = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now })
       .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
         notInArray(volumeMounts.state, ['unflushed'])))
-      .returning({ id: volumeMounts.id });
+      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId });
   }
   for (const r of changed) notifyVol(mountKey(r.id));
+  // A mount waiting on this writer to leave (waitForDepartingWriters) looks again.
+  for (const v of new Set(changed.map((r) => r.volumeId))) notifyVol(headKey(v));
 }
 
 /**
@@ -657,5 +739,6 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // A live mount report keeps a temporary volume alive, like a heartbeat.
   await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));
   notifyVol(mountKey(mountId));
+  if (state !== 'mounted') notifyVol(headKey(row.m.volumeId));
   return true;
 }
