@@ -1,5 +1,20 @@
 # @platinum-dev/sdk changelog
 
+## 0.8.0
+
+### Added
+- `syncMode` on `volumes.open/create` and `volumes.setSyncMode()` (published 0.7.0 did not send it).
+- `files.listPage()`: one page of a listing with its cursor and commit id.
+- `Volume.toJSON()`: `JSON.stringify(volume)` gives the wire object.
+
+### Fixed
+- `files.write` takes a string, bytes, a Blob or a ReadableStream and throws `TypeError`
+  for anything else (a number used to be written as its text).
+- `headCommitId` follows `files.write/copy/move/remove`.
+- `files.list` reads every page at the first page's commit.
+- `volumes.open('vol_…')` of a missing id is a `VolumeNotFoundError`, not a validation error.
+- Tags and refs are limited to 63 characters, as on the server; `VolumeCommit.kind` lists the kinds the server sends.
+
 ## 0.7.0
 
 ### Added

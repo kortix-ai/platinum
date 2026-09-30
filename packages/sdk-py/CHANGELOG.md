@@ -1,5 +1,20 @@
 # platinum-sdk changelog
 
+## 0.6.0
+
+### Added
+- `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()` (published 0.5.0 did not have them).
+- `files.list_page()`: one page of a listing with its cursor and commit id.
+
+### Fixed
+- `files.write` takes `str` or bytes-like data and raises `TypeError` for anything else
+  (an int used to be written as that many NUL bytes).
+- `head_commit_id` follows `files.write/copy/move/remove`.
+- `files.list` reads every page at the first page's commit.
+- `volumes.open("vol_…")` of a missing id raises `VolumeNotFoundError`.
+- A bad `sync_mode` is the server's `ValidationError` (was a client-side `ValueError`), as in TS.
+- Tags and refs are limited to 63 characters, as on the server.
+
 ## 0.5.0
 
 ### Added
