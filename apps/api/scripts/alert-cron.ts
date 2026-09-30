@@ -1420,8 +1420,10 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['volMergeFailed', sql`SELECT count(*)::int AS n FROM volume_merge_jobs j
         WHERE j.state = 'failed' AND j.superseded_at IS NULL
           AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
-    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) AS n
-        FROM volume_merge_jobs WHERE state IN ('pending', 'running')`],
+    // A deleted volume's jobs never merge and nobody waits on them.
+    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(j.created_at))::int, 0) AS n
+        FROM volume_merge_jobs j WHERE j.state IN ('pending', 'running')
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
     ['volSweepStaleSec', sql`
       SELECT (CASE WHEN NOT EXISTS (SELECT 1 FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL
                                      AND created_at < now() - make_interval(hours => ${cfg.volSweepStaleHours}))
