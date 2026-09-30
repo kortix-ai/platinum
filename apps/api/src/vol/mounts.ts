@@ -166,8 +166,12 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
   for (const s of specs) {
     let vol = await resolveVolume(orgId, s.volume);
     if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
-    // The head is read below: let a writer that is leaving land first.
-    if (await waitForDepartingWriters(vol, settleBy - Date.now())) vol = (await resolveVolume(orgId, s.volume)) ?? vol;
+    // The head is read below: let a writer that is leaving land first, then
+    // re-read the volume whether or not there was anything to wait for. A
+    // departing writer can land between the read above and the check, which
+    // then finds nothing in flight while `vol` still holds the older head.
+    await waitForDepartingWriters(vol, settleBy - Date.now());
+    vol = (await resolveVolume(orgId, s.volume)) ?? vol;
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
     if (s.subdir) {
       const { ensureDir } = await import('./files');
