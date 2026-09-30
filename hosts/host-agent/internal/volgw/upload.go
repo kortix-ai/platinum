@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -86,6 +87,7 @@ type uploadState struct {
 	lens         map[volimg.SHA]int32 // sha -> chunk length
 	mu           sync.Mutex
 	missing      map[volimg.SHA]bool
+	staged       int64 // bytes of missing chunks this plan has stored so far
 	expires      time.Time
 	deadline     time.Time // expires never passes it
 	used         time.Time // last use, for fair eviction
@@ -122,8 +124,7 @@ func (t *uploadTable) add(st *uploadState) error {
 		}
 	}
 	if perOrg >= maxUploadsPerOrg {
-		return apiErr(429, "rate_limited", fmt.Sprintf("at most %d uploads in progress per organization; commit or let one expire first", maxUploadsPerOrg),
-			map[string]any{"retryable": true, "reason": "org_uploads", "retryAfterSeconds": 30})
+		return t.orgFullLocked(st.org, now)
 	}
 	for len(t.m) >= maxUploadsTotal || t.blocks+st.nblocks > maxLiveBlocks {
 		v := t.fairVictimLocked(st)
@@ -141,6 +142,35 @@ func (t *uploadTable) add(st *uploadState) error {
 	t.m[st.id] = st
 	t.blocks += st.nblocks
 	return nil
+}
+
+// orgFullLocked is the refusal for an org holding every one of its upload
+// slots on this gateway. A slot frees when its upload commits, is cancelled,
+// fails for good, or lapses unused; the refusal names the org's plans and
+// when the next one lapses, and asks the client to look again shortly
+// (another upload may finish at any time) rather than promising a slot.
+func (t *uploadTable) orgFullLocked(org string, now time.Time) *Error {
+	type held struct {
+		ID        string    `json:"uploadId"`
+		Volume    string    `json:"volume"`
+		ExpiresAt time.Time `json:"expiresAt"`
+	}
+	var mine []held
+	for _, u := range t.m {
+		if u.org == org {
+			mine = append(mine, held{u.id, u.vol, u.expires})
+		}
+	}
+	sort.Slice(mine, func(i, j int) bool { return mine[i].ExpiresAt.Before(mine[j].ExpiresAt) })
+	lapse := 0
+	if len(mine) > 0 {
+		lapse = int(max(0, mine[0].ExpiresAt.Sub(now).Seconds()+1))
+	}
+	return apiErr(429, "rate_limited",
+		fmt.Sprintf("at most %d uploads in progress per organization; the next one lapses in %d s unless it is used. Commit or cancel an upload you no longer need, or retry shortly",
+			maxUploadsPerOrg, lapse),
+		map[string]any{"retryable": true, "reason": "org_uploads", "retryAfterSeconds": min(max(lapse, 1), 15),
+			"nextLapseSeconds": lapse, "uploads": mine})
 }
 
 // fairVictimLocked picks the plan to give up for st when a gateway cap is
@@ -205,6 +235,20 @@ func (t *uploadTable) remove(id string) {
 		delete(t.m, id)
 		t.blocks -= u.nblocks
 	}
+}
+
+// take removes and returns the org's plan id, or not_found.
+func (t *uploadTable) take(id, org, vol string) (*uploadState, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sweepLocked(time.Now())
+	u, ok := t.m[id]
+	if !ok || u.org != org || u.vol != vol {
+		return nil, apiErr(404, "not_found", "upload not found or expired", nil)
+	}
+	delete(t.m, id)
+	t.blocks -= u.nblocks
+	return u, nil
 }
 
 func (t *uploadTable) get(id, org, vol string) (*uploadState, error) {
@@ -448,9 +492,56 @@ func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, shaHex string, 
 		return err
 	}
 	st.mu.Lock()
+	if st.missing[sha] {
+		st.staged += int64(n)
+	}
 	delete(st.missing, sha)
 	st.mu.Unlock()
 	return nil
+}
+
+// UploadCancelResult answers DELETE uploads/<id>.
+type UploadCancelResult struct {
+	// Bytes of chunks the plan stored before it ended. They stay in the org
+	// store until the sweep reclaims them (a chunk is shared by sha, so it is
+	// never deleted here).
+	StagedBytes int64 `json:"stagedBytes"`
+}
+
+// UploadCancel ends a plan without a commit and frees its slot.
+func (g *Gateway) UploadCancel(id, org, vol string) (*UploadCancelResult, error) {
+	st, err := g.uploads.take(id, org, vol)
+	if err != nil {
+		return nil, err
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return &UploadCancelResult{StagedBytes: st.staged}, nil
+}
+
+// releaseOnRefusal ends a plan whose commit was refused for good: a path
+// conflict or a bad block against the plan's own fixed base fails the same
+// way on every retry, so the plan would only hold its slot until it lapsed.
+// An incomplete upload (blocks still missing) and store or host errors stay
+// retryable and keep the plan. The error says the plan is gone and what it
+// staged, so the caller can release its reservation and plan again.
+func (g *Gateway) releaseOnRefusal(id string, st *uploadState, err error) error {
+	var ae *Error
+	if err == nil || !errors.As(err, &ae) || ae.Status < 400 || ae.Status >= 500 || ae.Status == 429 {
+		return err
+	}
+	if _, incomplete := ae.Extra["missing"]; incomplete {
+		return err
+	}
+	g.uploads.remove(id)
+	st.mu.Lock()
+	staged := st.staged
+	st.mu.Unlock()
+	extra := map[string]any{"uploadReleased": true, "stagedBytes": staged}
+	for k, v := range ae.Extra {
+		extra[k] = v
+	}
+	return &Error{Status: ae.Status, Code: ae.Code, Msg: ae.Msg, Extra: extra}
 }
 
 // UploadCommitReq is POST uploads/<id>/commit.
@@ -473,14 +564,23 @@ func (g *Gateway) UploadCommit(ctx context.Context, id string, r UploadCommitReq
 	if err != nil {
 		return nil, err
 	}
+	res, err := g.uploadCommit(ctx, id, st, r)
+	return res, g.releaseOnRefusal(id, st, err)
+}
+
+func (st *uploadState) missingNow() []volimg.SHA {
 	st.mu.Lock()
-	var still []volimg.SHA
+	defer st.mu.Unlock()
+	out := make([]volimg.SHA, 0, len(st.missing))
 	for s := range st.missing {
-		still = append(still, s)
+		out = append(out, s)
 	}
-	st.mu.Unlock()
+	return out
+}
+
+func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, r UploadCommitReq) (*UploadCommitResult, error) {
 	var missing []string
-	for _, s := range still {
+	for _, s := range st.missingNow() {
 		ok, err := g.cfg.Store.Has(ctx, r.Org, s.String())
 		if err != nil {
 			return nil, err

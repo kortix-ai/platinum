@@ -167,3 +167,90 @@ func TestUploadLifetimeIsBounded(t *testing.T) {
 }
 
 func orgName(i int) string { return "org" + string(rune('a'+i%26)) + string(rune('a'+i/26)) }
+
+// A cancelled plan frees its org slot at once and reports only the bytes it
+// really stored: a plan whose blocks the store already held staged nothing.
+func TestUploadCancelFreesSlotAndReportsStaged(t *testing.T) {
+	st := volimg.NewMemStore()
+	g, err := New(Config{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	known := bytes.Repeat([]byte{7}, 100)
+	knownSha, _, _ := st.Put(ctx, "org", known)
+	fresh := bytes.Repeat([]byte{8}, 300)
+	freshSha := volimg.Sum(fresh).String()
+	var ids []string
+	for i := 0; i < maxUploadsPerOrg; i++ {
+		resp, err := g.UploadPlan(ctx, planFor(UploadFile{Path: "/k", Size: 100, Blocks: []string{knownSha}}))
+		if err != nil {
+			t.Fatalf("plan %d: %v", i, err)
+		}
+		ids = append(ids, resp.UploadID)
+	}
+	_, err = g.UploadPlan(ctx, planFor(UploadFile{Path: "/k", Size: 100, Blocks: []string{knownSha}}))
+	var ae *Error
+	if !errors.As(err, &ae) || ae.Code != "rate_limited" || ae.Extra["retryAfterSeconds"].(int) > 15 || ae.Extra["uploads"] == nil {
+		t.Fatalf("plan over the org cap: %v %v", err, ae)
+	}
+	if r, err := g.UploadCancel(ids[0], "org", "vol"); err != nil || r.StagedBytes != 0 {
+		t.Fatalf("cancel of an all-known plan: %+v %v", r, err)
+	}
+	if _, err := g.UploadCancel(ids[0], "org", "vol"); codeOf(err) != "not_found" {
+		t.Fatalf("second cancel: %v", err)
+	}
+	resp, err := g.UploadPlan(ctx, planFor(UploadFile{Path: "/f", Size: 300, Blocks: []string{freshSha}}))
+	if err != nil || len(resp.Missing) != 1 {
+		t.Fatalf("plan after a cancel: %v %v", resp, err)
+	}
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, bytes.NewReader(fresh)); err != nil {
+		t.Fatal(err)
+	}
+	// A resent block is not staged twice.
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, bytes.NewReader(fresh)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.UploadCancel(resp.UploadID, "other", "vol"); codeOf(err) != "not_found" {
+		t.Fatalf("another org cancelled the plan: %v", err)
+	}
+	if r, err := g.UploadCancel(resp.UploadID, "org", "vol"); err != nil || r.StagedBytes != 300 {
+		t.Fatalf("cancel after one block: %+v %v", r, err)
+	}
+}
+
+// A commit refused for good (a path conflict against the plan's fixed base)
+// gives the slot back; an incomplete upload or a store error keeps the plan
+// so the client can send what is missing, or retry.
+func TestRefusedUploadCommitReleasesPlan(t *testing.T) {
+	g, err := New(Config{Store: volimg.NewMemStore()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		err     error
+		release bool
+	}{
+		{notADir("a"), true},
+		{apiErr(403, "quota_exceeded", "the volume is full", nil), true},
+		{apiErr(400, "bad_request", "upload incomplete", map[string]any{"missing": []string{"x"}}), false},
+		{apiErr(503, "unavailable", "store down", nil), false},
+		{errors.New("connection reset"), false},
+	}
+	for _, c := range cases {
+		st := &uploadState{id: volimg.NewID("vu"), org: "org", vol: "vol", expires: time.Now().Add(uploadTTL), staged: 42}
+		if err := g.uploads.add(st); err != nil {
+			t.Fatal(err)
+		}
+		out := g.releaseOnRefusal(st.id, st, c.err)
+		_, err := g.uploads.get(st.id, "org", "vol")
+		if released := err != nil; released != c.release {
+			t.Fatalf("%v: released=%v", c.err, released)
+		}
+		var ae *Error
+		if c.release && (!errors.As(out, &ae) || ae.Extra["uploadReleased"] != true || ae.Extra["stagedBytes"] != int64(42)) {
+			t.Fatalf("%v: release not reported: %v", c.err, out)
+		}
+		g.uploads.remove(st.id)
+	}
+}
