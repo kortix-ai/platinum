@@ -194,6 +194,20 @@ const refusals: Scenario = {
       // request); when the detach saw it land, it names it.
       if (r.commit !== null) ctx.check(atAnswer !== null, `a reported commit holds the write (round ${i}: ${JSON.stringify(r)})`);
     }
+
+    // Discarded at once, in a drive volume (its commits land on head): the
+    // only flush is the guest unmount's own writeback, which the hold keeps
+    // from committing even while the device stops. Nothing lands, nothing is
+    // reported.
+    const dv = await volume(ctx, 'dis', 'drive');
+    for (let i = 0; i < 10; i++) {
+      await ctx.api.attach(s.id, '/q', { volume: dv.name });
+      await s.sh(`echo now-${i} > /q/now-${i}.txt`);
+      const r = await ctx.api.detach(s.id, '/q', false);
+      await Bun.sleep(1_500);
+      const sha = await volumeSha(ctx, dv.id, `/now-${i}.txt`);
+      ctx.check(r.commit === null && sha === null, `an immediate discard lands nothing (round ${i}: commit=${r.commit ? r.commit.commit_id : 'null'}, file ${sha ? 'present' : 'absent'})`);
+    }
   },
 };
 
