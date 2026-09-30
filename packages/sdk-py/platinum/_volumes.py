@@ -562,9 +562,9 @@ class _VolumeFiles:
              length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """A file's bytes, or the window ``[offset, offset+length)``. Symlinks
         are never followed (``not_a_file``)."""
-        return bytes(self._c.request("GET", f"{self._v._base}/files/content",
-                                     query={"path": _abs_path(path), "at": at},
-                                     headers=_range_header(offset, length), raw=True, timeout=timeout))
+        return _read_whole(lambda: self._c.request(
+            "GET", f"{self._v._base}/files/content", query={"path": _abs_path(path), "at": at},
+            headers=_range_header(offset, length), raw_response=True, timeout=timeout), path)
 
     def read_text(self, path: str, *, at: Optional[str] = None, encoding: str = "utf-8") -> str:
         return self.read(path, at=at).decode(encoding)
@@ -979,9 +979,9 @@ class _AsyncVolumeFiles:
 
     async def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
                    length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
-        return bytes(await self._c.request("GET", f"{self._v._base}/files/content",
-                                           query={"path": _abs_path(path), "at": at},
-                                           headers=_range_header(offset, length), raw=True, timeout=timeout))
+        return await _aread_whole(lambda: self._c.request(
+            "GET", f"{self._v._base}/files/content", query={"path": _abs_path(path), "at": at},
+            headers=_range_header(offset, length), raw_response=True, timeout=timeout), path)
 
     async def read_text(self, path: str, *, at: Optional[str] = None, encoding: str = "utf-8") -> str:
         return (await self.read(path, at=at)).decode(encoding)
@@ -1196,3 +1196,46 @@ class _AsyncSandboxVolumes:
     def get(self, path: str) -> AsyncSandboxVolume:
         """A handle for the mount at ``path`` (no request is made)."""
         return AsyncSandboxVolume(self._c, self._id, path)
+
+
+# ── file reads that are never short ──
+#
+# The server streams a file read with its exact length in X-Pt-Content-Length
+# (a streamed response carries no Content-Length). A connection that breaks
+# mid-body raises PlatinumConnectionError from the request, and a body shorter
+# than the header is refused here: either way the read is sent again, and after
+# _READ_ATTEMPTS a short file is an error, never a return value.
+
+from . import PlatinumConnectionError  # noqa: E402
+
+_READ_ATTEMPTS = 3
+
+
+def _whole_body(r: Any, path: str) -> bytes:
+    body = r.content
+    declared = r.headers.get("x-pt-content-length")
+    if declared is not None and declared.isdigit() and len(body) != int(declared):
+        raise PlatinumConnectionError(None, f"read {path}: got {len(body)} of {declared} bytes")
+    return bytes(body)
+
+
+def _read_whole(send: Callable[[], Any], path: str) -> bytes:
+    for attempt in range(_READ_ATTEMPTS):
+        try:
+            return _whole_body(send(), path)
+        except PlatinumConnectionError:
+            if attempt == _READ_ATTEMPTS - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+async def _aread_whole(send: Callable[[], Any], path: str) -> bytes:
+    for attempt in range(_READ_ATTEMPTS):
+        try:
+            return _whole_body(await send(), path)
+        except PlatinumConnectionError:
+            if attempt == _READ_ATTEMPTS - 1:
+                raise
+            await asyncio.sleep(0.5 * (attempt + 1))
+    raise AssertionError("unreachable")
