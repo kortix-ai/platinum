@@ -62,7 +62,48 @@ const roCatchup: Scenario = {
     ctx.check(!m.error, `the mount reports no error (${m.error})`);
     const wr = await r.sh('echo x > /ro/nope 2>&1', { allowFail: true });
     ctx.check(wr.exit_code !== 0, 'the read-only mount still refuses writes');
+    // Guest root can remount the view read/write; what it writes stays in
+    // this sandbox and never reaches the volume.
+    await r.sh('mount -o remount,rw /ro 2>/dev/null && echo rogue > /ro/rogue.txt; mount -o remount,ro /ro 2>/dev/null; true');
+    await w.sh('echo last > /data/probe/last.txt && sync');
+    await w.commit('/data');
+    await ctx.until('the read-only mount catches up once more', async () => (await cat(r, '/ro/probe/last.txt')) === 'last', SYNC_MS, 500);
+    ctx.check(!(await ctx.api.stat(v.id, '/rogue.txt').catch(() => null)), 'nothing written through the read-only mount reaches the volume');
   },
 };
 
-export const driveRoScenarios: Scenario[] = [roCatchup];
+const roStopStart: Scenario = {
+  id: 'ro02-drive-ro-stop-start',
+  title: 'drive mode: a read-only mount that caught up comes back from a stop with its processes, its files and its catch-up',
+  tags: ['multi-host', 'guest', 'slow'], minHosts: 2,
+  async run(ctx) {
+    const v = await ctx.volume('st-ro2', 'drive');
+    const [w, r] = await Promise.all([
+      ctx.sandbox({ host: 0, volumes: { '/data': { volume: v.name } } }),
+      ctx.sandbox({ host: 1, volumes: { '/ro': { volume: v.name, read_only: true } as any } }),
+    ]);
+    await w.sh('mkdir -p /data/d && for i in 1 2 3 4 5; do head -c 200000 /dev/urandom > /data/d/f$i; done; sync');
+    await w.commit('/data');
+    const sums = (s: Sandbox, dir: string) => s.out(`cd ${dir}/d 2>/dev/null && sha256sum f1 f2 f3 f4 f5 | cut -c1-16 | tr '\\n' ' ' || true`);
+    const want = await sums(w, '/data');
+    await ctx.until('the read-only mount caught up', async () => (await sums(r, '/ro')) === want, SYNC_MS, 1000);
+    await ctx.api.startProcess(r.id, 'sleep 900', '/ro/d');
+    const pid = (await ctx.until('a process sits in /ro/d', async () => (await pidsWithCwd(r, '/ro/d')).split('\n').filter(Boolean)[0], 20_000, 500))!;
+
+    await ctx.api.lifecycle(r.id, 'stop'); await ctx.waitState(r.id, 'stopped', 120_000);
+    await w.sh('echo while-stopped > /data/d/after.txt && head -c 100000 /dev/urandom > /data/d/f2 && sync');
+    await w.commit('/data');
+    await ctx.api.lifecycle(r.id, 'start'); await ctx.waitState(r.id, 'running', 120_000);
+    ctx.eq(await r.out(`test -d /proc/${pid} && echo alive || echo gone`), 'alive', 'the process in the mount came back with the memory image');
+    const want2 = await sums(w, '/data');
+    await ctx.until('the resumed read-only mount catches up', async () => (await cat(r, '/ro/d/after.txt')) === 'while-stopped' && (await sums(r, '/ro')) === want2, SYNC_MS, 1000);
+    ctx.eq(await r.out(`cat /proc/${pid}/cwd/after.txt`), 'while-stopped', 'the resumed process sees the catch-up through its cwd');
+    const m = await ctx.api.sandboxMount(r.id, '/ro') as any;
+    ctx.eq(m.state, 'mounted', 'the mount is mounted');
+    ctx.check(!m.error, `the mount reports no error (${m.error})`);
+    const wr = await r.sh('echo x > /ro/d/nope 2>&1', { allowFail: true });
+    ctx.check(wr.exit_code !== 0, 'the read-only mount still refuses writes');
+  },
+};
+
+export const driveRoScenarios: Scenario[] = [roCatchup, roStopStart];
