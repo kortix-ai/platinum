@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 // A promotion waits for THIS run ID and THIS SHA, rather than a branch status
 // which another deployment could overwrite. The token is environment-only.
-export async function dispatch({ url, token, workflow, ref, sha, inputs = {}, wait = false, timeoutMs = 90 * 60_000, pollMs = 2000 }) {
+export async function dispatch({ url, token, workflow, ref, sha, inputs = {}, wait = false, timeoutMs = 90 * 60_000, pollMs = 2000, bindRetryMs = 60_000, bindRetryEveryMs = 3000 }) {
   if (!url || !token) throw new Error('PLATINUM_CI_URL and PLATINUM_CI_TOKEN are required');
   const base = url.replace(/\/+$/, '');
   const request = async (path, body) => {
@@ -14,10 +14,27 @@ export async function dispatch({ url, token, workflow, ref, sha, inputs = {}, wa
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!response.ok) throw new Error(`Platinum CI ${path}: HTTP ${response.status}`);
+    if (!response.ok) {
+      const err = new Error(`Platinum CI ${path}: HTTP ${response.status}`);
+      err.status = response.status;
+      throw err;
+    }
     return response.json();
   };
-  const queued = await request('/dispatch', { workflow, ref, sha, inputs });
+  // A promotion pushes the branch and dispatches its deploy seconds later. The
+  // controller answers 409 "branch no longer names the requested SHA" until its
+  // read of the branch head catches up with that push — prod 2026-09-30 11:39,
+  // promote-staging failed 1.6 s after its own fast-forward. Retry 409 for a
+  // bounded time; a branch that really moved still fails once the window ends.
+  const bindDeadline = Date.now() + bindRetryMs;
+  let queued;
+  for (;;) {
+    try { queued = await request('/dispatch', { workflow, ref, sha, inputs }); break; }
+    catch (e) {
+      if (e?.status !== 409 || Date.now() >= bindDeadline) throw e;
+      await sleep(bindRetryEveryMs);
+    }
+  }
   if (!/^[a-f0-9]{32}$/.test(queued.id) || !/^[a-f0-9]{40}$/.test(queued.sha) || (sha && queued.sha !== sha)) throw new Error('Dispatch did not bind the requested SHA');
   const runUrl = `${base}/runs/${queued.id}`;
   if (!wait) return { ...queued, url: runUrl };

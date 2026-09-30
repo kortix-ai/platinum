@@ -16,7 +16,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -3569,6 +3569,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || isGuestIpConflict(body.errorMessage)
         || isSelfHealingCaptureRefusal(origCmd.op, body.errorMessage)
         || isDataDiskHeadroomDeferral(origCmd.op, body.errorMessage)
+        || isTransientCasGcAbort(origCmd.op, body.errorMessage)
         || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs));
       const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
       recordHostEvent({
@@ -5257,13 +5258,16 @@ export function reapBatch(reapable: string[]): string[] {
 // head move. Fifteen seconds covers a pick the heartbeat has not seen yet.
 const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.gateway.subimage'];
 async function failCommandsOfDeadAgent(hostId: string, held: string[]): Promise<void> {
+  // A bare JS array binds as a record, not text[] ("cannot cast type record
+  // to text[]"); pass a Postgres array literal like the reap queries above.
+  const heldLit = `{${held.join(',')}}`;
   try {
     await db.execute(sql`
       UPDATE host_commands SET status = 'failed', finished_at = now(),
              error_message = 'host agent restarted while this was running'
        WHERE host_id = ${hostId} AND status = 'in_progress' AND picked_at < now() - interval '15 seconds'
          AND op IN (${sql.join(DIES_WITH_AGENT.map((o) => sql`${o}`), sql`, `)})
-         AND NOT (id = ANY(${held}::text[]))
+         AND NOT (id = ANY(${heldLit}::text[]))
     `);
   } catch (e: any) {
     console.warn(`[hosts] fail commands of the previous agent on ${hostId}: ${e?.message ?? e}`);
