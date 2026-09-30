@@ -75,7 +75,16 @@ type mountState struct {
 	// Synced is set when a closed mount's overlays were made durable: they
 	// survive a host reboot and keep retrying their commit after it.
 	Synced bool `json:"synced,omitempty"`
+	// LocalWrites: a read-only mount shown through a guest view (VolMount.View).
+	// Its device takes writes into an overlay that is never committed: a
+	// drive-mode catch-up writes head's files through it. MountedCommit is
+	// then the commit whose files the view shows.
+	LocalWrites bool `json:"localWrites,omitempty"`
 }
+
+// writable reports whether the device takes writes: every read/write mount,
+// and a read-only view (its writes stay on this host).
+func (s *mountState) writable() bool { return !s.ReadOnly || s.LocalWrites }
 
 // pendingJob is one queued side commit of the mount.
 type pendingJob struct {
@@ -186,6 +195,17 @@ func (m *Mount) SandboxID() string { return m.st.SandboxID }
 
 // ReadOnly reports whether the mount is read-only.
 func (m *Mount) ReadOnly() bool { return m.st.ReadOnly }
+
+// SetMounted records the commit whose files a read-only view now shows.
+func (m *Mount) SetMounted(ref CommitRef) error {
+	if !m.st.LocalWrites {
+		return ErrReadOnly
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	m.st.MountedCommit = ref
+	return m.saveStateLocked()
+}
 
 // MountPath is the guest mount path.
 func (m *Mount) MountPath() string { return m.st.MountPath }

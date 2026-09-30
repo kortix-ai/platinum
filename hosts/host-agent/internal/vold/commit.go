@@ -35,6 +35,12 @@ type CloseOpts struct {
 	// Discard drops uncommitted data. Without it a mount that is still dirty
 	// keeps its overlays and keeps retrying its commit with the device gone.
 	Discard bool
+	// KeepView keeps a read-only view's overlay after a stop that saved the
+	// guest's memory: that memory holds the view's filesystem as the overlay
+	// has it, so only a reopen of this generation on this host can resume it.
+	// Without it a view's overlay goes with the close, as a read-only
+	// mount's device always did.
+	KeepView bool
 }
 
 type commitWaiter struct {
@@ -85,7 +91,7 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 // the caller must not let a memory resume open this mount at the stop's
 // commit.
 func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGuest bool), frozen bool, err error) {
-	if m.st.ReadOnly {
+	if m.st.ReadOnly && !m.st.LocalWrites {
 		return func(bool) {}, true, nil
 	}
 	m.freezeMu.Lock()
@@ -99,7 +105,9 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		log.Printf("[vold] %s pause freeze: %v; no epoch taken", m.key(), ferr)
 		return func(bool) {}, false, nil
 	}
-	_, err = m.switchEpoch(false)
+	if !m.st.ReadOnly {
+		_, err = m.switchEpoch(false)
+	}
 	thaw = func(thawGuest bool) {
 		defer m.freezeMu.Unlock()
 		if thawGuest {
@@ -1296,7 +1304,7 @@ func (m *Mount) flushDebounce() time.Duration {
 func (m *Mount) loop() {
 	defer close(m.loopDone)
 	if m.st.ReadOnly {
-		<-m.stopCh
+		m.viewLoop()
 		return
 	}
 	var (
@@ -1582,6 +1590,11 @@ func (m *Mount) makeDurable() error {
 // a dirty one keeps its overlays and its commit loop until it flushes.
 func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 	if m.closed.Swap(true) {
+		if o.Discard && m.st.LocalWrites {
+			// A view kept for a resume that will not come.
+			m.stopLoop()
+			m.d.retire(m)
+		}
 		return nil
 	}
 	var err error
@@ -1595,6 +1608,14 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 	m.stMu.Lock()
 	m.markClosedLocked()
 	m.stMu.Unlock()
+	if o.KeepView && m.st.LocalWrites && !o.Discard {
+		// Durable like any closed overlay, so a reboot of this host keeps it
+		// for the resume too. Its loop drops it once the sandbox is gone.
+		if serr := m.makeDurable(); serr != nil {
+			log.Printf("[vold] %s make the kept view durable: %v", m.key(), serr)
+		}
+		return err
+	}
 	if o.Discard || m.st.ReadOnly || m.settled() {
 		m.stopLoop()
 		m.d.retire(m)
@@ -1728,4 +1749,31 @@ func (e *epoch) dirtyExtents() []Extent {
 	}
 	sort.Slice(ex, func(i, j int) bool { return ex[i].Off < ex[j].Off })
 	return ex
+}
+
+// viewLoop is a read-only mount's loop: there is nothing to commit. A view
+// kept closed for a memory resume is dropped once its sandbox's directory is
+// gone (the sandbox was deleted or archived), since nothing can resume it.
+func (m *Mount) viewLoop() {
+	if !m.st.LocalWrites {
+		<-m.stopCh
+		return
+	}
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-t.C:
+		}
+		if !m.closed.Load() || m.reopened.Load() || m.st.JailDir == "" {
+			continue
+		}
+		if _, err := os.Stat(m.st.JailDir); errors.Is(err, os.ErrNotExist) {
+			log.Printf("[vold] %s: the kept view's sandbox is gone; dropping it", m.key())
+			m.d.retire(m)
+			return
+		}
+	}
 }

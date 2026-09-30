@@ -22,6 +22,9 @@ const (
 	PauseFreezeHold  = 30 * time.Second
 
 	GuestCap = "vol1"
+	// GuestViewCap: the guest mounts a read-only mount as a view of a
+	// writable device and applies file changes under it (vol_apply).
+	GuestViewCap = "vol1.roview"
 )
 
 // CommitRef names an image. Matches the host_commands payload type.
@@ -105,6 +108,10 @@ type VolMount struct {
 	// head), or fails with generation_gone when there is none.
 	Reopen   bool      `json:"reopen,omitempty"`
 	Fallback *VolMount `json:"fallback,omitempty"`
+	// View: a read-only mount of a drive-mode volume. Its device is writable
+	// (the guest shows it read-only), so head's changes can be written into
+	// it file by file; nothing written there is ever committed.
+	View bool `json:"view,omitempty"`
 }
 
 // MountSpec is what Daemon.Open needs: the mount plus where its sandbox lives.
@@ -182,6 +189,8 @@ type GuestMountReq struct {
 	Serial    string `json:"serial"`
 	MountPath string `json:"mountPath"`
 	ReadOnly  bool   `json:"readOnly"`
+	// View: mount a read-only view of a writable device (GuestViewCap).
+	View bool `json:"view,omitempty"`
 }
 
 // Control plane requests and responses (section 6 of the volumes contract).
