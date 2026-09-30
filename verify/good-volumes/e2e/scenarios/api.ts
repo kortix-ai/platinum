@@ -166,12 +166,15 @@ const sandboxSide: Scenario = {
     ctx.check(ro.exit_code !== 0, 'the read_only:true mount refuses writes');
 
     // A noop commit after the head moved answers with the head as it is.
-    await s.sh('echo one > /data/one.txt && sync');
-    await s.commit('/data');
+    await s.sh('echo one > /data/one.txt && mkdir -p /data/sub && echo s > /data/sub/s.txt && sync');
+    const fast = await s.commit('/data');
+    ctx.eq(fast.outcome, 'fast', 'the first mount commit is fast');
+    ctx.eq((await ctx.api.getVolume(v.id)).file_count, (await ctx.api.lsAll(v.id)).length, 'a mount commit counts the listing, like a gateway commit');
     await ctx.api.write(v.id, '/api.txt', 'api');
     await s.sh('echo two > /data/two.txt && sync');
     await s.commit('/data');
     await ctx.until('the merge lands', async () => (await snapshot(ctx.api, v.id))['/two.txt'] === 'two\n', 30_000, 500);
+    ctx.eq((await ctx.api.getVolume(v.id)).file_count, (await ctx.api.lsAll(v.id)).length, 'a merge commit counts the listing');
     const noop = await s.commit('/data');
     ctx.eq(noop.head_commit_id, (await ctx.api.getVolume(v.id)).head_commit_id, 'a noop commit reports the current head');
 
