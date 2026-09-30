@@ -126,36 +126,20 @@ export function readFile(vol: VolumeRecord, at: CommitRecord, path: string, rang
 }
 
 /**
- * A gateway body passed through with its length enforced. Bun frames a
- * streamed response chunked and drops any Content-Length, so the 200 is on the
- * wire before the first byte and the only failure signal left is a connection
- * that closes before the last chunk. Bun gives exactly that when the stream
- * errors, and the terminating chunk (a complete-looking body) when it ends.
- * So a body that fails, ends short or runs long always errors here: a client
- * can never take a truncated file for a whole one.
+ * The client's answer to a content read: the gateway's own body stream, with
+ * its exact length in X-Pt-Content-Length. Bun frames a streamed response
+ * chunked and drops any Content-Length, so the 200 is on the wire before the
+ * first byte and the only failure signal left is a connection closed before
+ * the last chunk. Bun gives exactly that when the fetch body it is passing
+ * through fails, and Bun's fetch fails a body that ends short of the
+ * gateway's Content-Length or is reset. The body is never re-wrapped in a JS
+ * stream: one that errors as Bun starts the response can leave the
+ * connection open with no end at all (Bun 1.4.2, ~0.5% of early errors).
  */
-export function lengthChecked(body: ReadableStream<Uint8Array> | null, expected: number, what: string): ReadableStream<Uint8Array> {
-  if (!body) {
-    return new ReadableStream({ start(c) { expected === 0 ? c.close() : c.error(new Error(`${what}: no body, ${expected} bytes expected`)); } });
-  }
-  const reader = body.getReader();
-  let got = 0;
-  const fail = (c: ReadableStreamDefaultController<Uint8Array>, why: string) => {
-    console.warn(`[vol] ${what}: aborting the response after ${got} of ${expected} bytes: ${why}`);
-    c.error(new Error(`${what}: ${why} after ${got} of ${expected} bytes`));
-    reader.cancel().catch(() => {});
-  };
-  return new ReadableStream<Uint8Array>({
-    async pull(c) {
-      const r = await reader.read().catch((e: any) => new Error(`upstream failed: ${e?.code ?? e?.message ?? e}`));
-      if (r instanceof Error) return fail(c, r.message);
-      if (r.done) return got === expected ? c.close() : fail(c, 'upstream ended early');
-      got += r.value.byteLength;
-      if (got > expected) return fail(c, 'upstream sent more than it declared');
-      c.enqueue(r.value);
-    },
-    cancel(reason) { return reader.cancel(reason); },
-  });
+export function contentResponse(upstream: Response, headers: Headers): Response {
+  const declared = upstream.headers.get('content-length');
+  if (declared !== null && /^[0-9]+$/.test(declared)) headers.set('x-pt-content-length', declared);
+  return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
 }
 
 // ── mutations ─────────────────────────────────────────────────────────────
