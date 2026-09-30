@@ -4465,11 +4465,11 @@ const USAGE_METRICS = [
     axis: v => '$' + (Number(v) < 1 ? Number(v).toFixed(3) : Number(v).toFixed(2)),
     tip:  v => '$' + Number(v).toFixed(4) },
   { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#2563eb',
-    axis: v => usageShortNum(v),
-    tip:  v => Number(v).toLocaleString() + ' core·s' },
-  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#059669',
-    axis: v => usageShortNum(v),
-    tip:  v => Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 }) + ' GiB·s' },
+    axis: v => usageShortNum(Number(v) / 3600),
+    tip:  v => fmtQty(Number(v) / 3600) + ' core-hours' },
+  { key: 'ram',  label: 'Memory',  field: 'ram_gib_seconds', color: '#059669',
+    axis: v => usageShortNum(Number(v) / 3600),
+    tip:  v => fmtQty(Number(v) / 3600) + ' GiB-hours' },
   { key: 'requests', label: 'Requests', field: 'requests', color: '#d97706',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString() + ' requests' },
@@ -4544,7 +4544,7 @@ function UsageHistoryChart({ api, authedAt }) {
     const sinceMs = Date.now() - range.windowMs;
     api.get(`/v1/billing/usage?series=${range.bucket}&since_ms=${sinceMs}`)
       .then(r => { if (alive) setSeries(r); })
-      .catch(e => { if (alive) setErr(String(e?.message || e)); });
+      .catch(() => { if (alive) setErr('Usage history is unavailable right now.'); });
     return () => { alive = false; };
   }, [api, authedAt, rangeIdx]);
 
@@ -4708,9 +4708,11 @@ const LEDGER_FILTERS = [
   { key: 'credits',   label: 'Credits',      types: 'grant,promotion,admin_adjustment' },
   { key: 'refunds',   label: 'Refunds',      types: 'refund,dispute' },
 ];
+// Our own words per entry type. The row's server-side description and reason
+// are NOT shown: adjustments and grants can carry operator notes.
 const LEDGER_TYPE_LABEL = {
-  purchase: 'purchase', topup: 'auto top-up', usage: 'usage', grant: 'credit',
-  promotion: 'promo', admin_adjustment: 'adjustment', refund: 'refund', dispute: 'dispute',
+  purchase: 'Credit purchase', topup: 'Auto top-up', usage: 'Sandbox usage', grant: 'Free credits',
+  promotion: 'Promo code', admin_adjustment: 'Account adjustment', refund: 'Refund', dispute: 'Payment dispute',
 };
 const fmtLedgerWhen = (v) => {
   const ms = parseTsMs(v);
@@ -4748,7 +4750,7 @@ function LedgerPanel({ api, authedAt, reloadKey }) {
         setPaged(supported);
         setHasMore(supported && r.has_more);
       })
-      .catch(e => { if (live) { setRows([]); setErr(String(e?.message || e) || 'unavailable'); } });
+      .catch(() => { if (live) { setRows([]); setErr('unavailable'); } });
     return () => { live = false; };
   }, [api, authedAt, reloadKey, filter, offset, limit]);
 
@@ -4766,7 +4768,7 @@ function LedgerPanel({ api, authedAt, reloadKey }) {
       ? h('div', { className: 'text-[12px] text-amber-400/90' }, 'Activity is unavailable right now.')
       : rows == null
         ? h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
-            SkelRows([{ w: 120 }, { w: 70 }, { w: 180 }, { w: 70, num: true }, { w: 70, num: true }], 5)))
+            SkelRows([{ w: 120 }, { w: 160 }, { w: 70, num: true }, { w: 70, num: true }], 5)))
         : !list.length
           ? h('div', { className: 'py-8' }, h(EmptyState, {
               art: EaArt.card(), delay: -2,
@@ -4779,17 +4781,14 @@ function LedgerPanel({ api, authedAt, reloadKey }) {
                   h('thead', { className: 'bg-zinc-950 text-zinc-500' },
                     h('tr', null,
                       h('th', null, 'date'),
-                      h('th', null, 'type'),
-                      h('th', null, 'description'),
+                      h('th', null, 'activity'),
                       h('th', { className: 'text-right' }, 'amount'),
-                      h('th', { className: 'text-right' }, 'balance after'),
+                      h('th', { className: 'text-right' }, 'balance'),
                     )),
                   h('tbody', { className: 'divide-y divide-zinc-900' },
                     list.map(r => h('tr', { key: r.id },
                       h('td', { className: 'text-zinc-400 text-[12px] whitespace-nowrap' }, fmtLedgerWhen(r.created_at)),
-                      h('td', null, h('span', { className: 'badge b-mut whitespace-nowrap' }, LEDGER_TYPE_LABEL[r.type] || r.type)),
-                      h('td', { className: 'text-zinc-300 text-[12px] max-w-[360px] truncate', title: r.description || r.reason || undefined },
-                        r.description || r.reason || h('span', { className: 'text-zinc-600' }, '—')),
+                      h('td', { className: 'text-zinc-300 text-[13px] whitespace-nowrap' }, LEDGER_TYPE_LABEL[r.type] || 'Other'),
                       h('td', { className: 'text-right tabular-nums whitespace-nowrap ' + (Number(r.amount_usd) >= 0 ? 'text-emerald-400' : 'text-zinc-300') },
                         fmtLedgerUsd(r.amount_usd, r.type)),
                       h('td', { className: 'text-right tabular-nums whitespace-nowrap text-zinc-500' },
@@ -4915,7 +4914,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
 
   const loadAccount = () => api.get('/v1/billing/account', { quiet: true })
     .then((a) => { setAccount(a); setAcctErr(''); })
-    .catch((e) => { setAcctErr(String(e?.message || e) || 'unavailable'); });
+    .catch(() => { setAcctErr('unavailable'); });
   // One page of cards. `total` is what the pager counts against; an older server
   // that returns a bare list still works (the length becomes the total).
   const loadCards = (page = cardPage) => {
@@ -4998,11 +4997,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       setLedgerKey(k => k + 1);   // and the new row into Activity
     } catch (e) {
       const status = e?.status;
-      const serverMsg = e?.body?.error;
       setPromoErr(
         status === 429 ? 'Too many attempts, try again shortly.'
         : status === 503 ? 'Billing is temporarily unavailable.'
-        : (status === 400 && serverMsg) ? serverMsg
         : 'This promotion code is invalid or unavailable.'
       );
     } finally { setPromoBusy(false); }
@@ -5190,10 +5187,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       // The server says what it did to auto top-up (and why). Prefer ITS wording
       // over guessing; only fall back to our own when it says nothing.
       const off = res?.auto_topup_disabled === true;
-      const reason = String(res?.reason || res?.auto_topup_suspended_reason || '');
-      toast.success(reason
-        ? 'Card removed. ' + reason.charAt(0).toUpperCase() + reason.slice(1)
-        : (off ? 'Card removed. Auto top-up is off.' : 'Card removed.'));
+      toast.success(off ? 'Card removed. Auto top-up is off.' : 'Card removed.');
       // The page can empty out under a removal — step back rather than showing
       // "no cards" on page 2 of a list that still has cards on page 1.
       if (cards && cards.length === 1 && cardPage > 0) setCardPage(cardPage - 1);
@@ -5397,10 +5391,10 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     // Stripe not configured: the packs are config-driven and render happily, so
     // without this gate the buyer gets the server's setup error as a toast.
     canManage && payUnavailable && h('div', { className: 'text-[12px] text-zinc-400' },
-      'Card payments are not set up on this deployment, so credits cannot be bought and auto top-up cannot run.'),
+      'Card payments aren’t available right now.'),
     showMoney && (noOptions
       ? h('div', { className: 'text-[12px] text-zinc-400' },
-          'No credit packs are available. An operator configures them before credits can be bought.')
+          'No credit packs are available right now.')
       : h(React.Fragment, null,
           h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2' },
             packs === null
@@ -5475,8 +5469,6 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
                   // The default card is the auto top-up card, so this only needs
                   // saying when they diverge (older data).
                   isAtCard(pm) && !pm.is_default && h('span', { className: 'text-[11px] text-zinc-500' }, 'auto top-up'),
-                  // Collapsing duplicate handles silently would be its own lie.
-                  hidden > 0 && h('span', { className: 'text-[11px] text-zinc-600', title: 'Duplicate saved copies of this card are hidden.' }, `+${hidden} duplicate${hidden === 1 ? '' : 's'}`),
                 ),
                 h('span', { className: 'ml-auto flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity' + ((cardBusy === pm.id || defaultBusy === pm.id) ? ' opacity-100' : '') },
                   pm.id && !pm.is_default && h('button', {
@@ -5527,8 +5519,6 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     // recovery step that applies.
     suspended && h('div', { className: 'mb-3 frame border-red-900/60 bg-red-950/15 px-3 py-2.5' },
       h('div', { className: 'text-[12px] text-red-300' }, 'Paused. ', h('span', { className: 'text-red-400/90' }, suspendedFix)),
-      h('div', { className: 'text-[11px] text-zinc-500 mt-1.5' },
-        'Reported reason: ', h('code', { className: 'text-zinc-400' }, suspended)),
       needsAuth || cardIssue
         ? h('button', { type: 'button', onClick: focusCards, className: 'btn-secondary mt-2.5' }, 'Go to payment methods')
         : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-secondary mt-2.5' },
@@ -5694,10 +5684,10 @@ function LimitsPanel({ api, authedAt, canManage }) {
         h(SpendGauge, { pct }),
         pct >= 100
           ? h('div', { className: 'text-[12px] text-red-400 mt-1.5' },
-              'Limit reached. Spend-increasing requests are blocked until the limit is raised or the month rolls over.')
+              'Limit reached. New sandboxes and starts are blocked until the limit is raised or the month rolls over.')
           : pct >= 90
             ? h('div', { className: 'text-[12px] text-amber-400 mt-1.5' },
-                'Close to the limit. Spend-increasing requests are blocked at 100%.')
+                'Close to the limit. New sandboxes and starts are blocked at 100%.')
             : null,
       ),
       // Caller's OWN per-user cap + spend (read-only). Shown to members (who can't
@@ -5720,7 +5710,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       h(BillingCard, {
         title: 'Usage limit',
         meta: data && h('span', { className: 'badge b-mut text-[10px]' }, limit != null ? 'hard stop' : 'not set'),
-        desc: 'Blocks spend-increasing requests once reached.',
+        desc: 'Blocks new sandboxes and starts once reached.',
       },
         data ? field('limit', limitInput, setLimitInput, 'no limit') : fieldSkel,
         h('div', { className: 'text-[11px] text-zinc-600 mt-2.5' }, 'Team is emailed at 50%, 80%, 90% and 100%.'),
@@ -5759,7 +5749,7 @@ function MemberSpendPanel({ api, authedAt }) {
     setData(null); setErr('');
     api.get('/v1/billing/limits', { quiet: true })
       .then(setData)
-      .catch(e => setErr(String(e?.message || e)));
+      .catch(() => setErr('unavailable'));
   }, [api, authedAt]);
 
   const spend = data ? Number(data.my_period_spend_usd || 0) : 0;
@@ -5877,7 +5867,7 @@ function MemberCapsPanel({ api, authedAt }) {
   return h(BillingCard, {
     title: 'Per-member spend caps',
     desc: orgLimit != null
-      ? 'Blocks a member’s spend-increasing requests past their cap.'
+      ? 'Blocks a member’s new sandboxes and starts past their cap.'
       : 'Set a usage limit above to allocate caps against it.',
     className: 'mb-4',
     actions: members.length > 8 && h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search members…', className: 'w-full sm:w-60' }),
@@ -6106,8 +6096,10 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
   const noCardKnown = acct != null && acct.has_saved_card === false;
   const showCard = !muted && ((forced === 'card' || forced === 'all')
     || (canManage && configured && noCardKnown && cardsEmpty === true));
+  // Hidden when this environment cannot send mail: a nudge with no working
+  // button is noise, and "email is not configured" is not the user's problem.
   const showEmail = !muted && ((forced === 'email' || forced === 'all')
-    || me?.user?.emailVerified === false);
+    || (me?.user?.emailVerified === false && emailEnabled !== false));
   if (!showCard && !showEmail) return null;
 
   // Amber, not neutral: both strips are an unfinished setup step, which is the
@@ -6145,8 +6137,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
       // deliver nothing, which is exactly the CTA-you-cannot-complete this
       // component refuses to render. State the reason instead of offering it.
       emailEnabled === false
-        ? h('span', { className: 'text-[11px] text-amber-400/80 whitespace-nowrap' },
-            'Email delivery is not configured here')
+        ? null
         : h('button', {
             type: 'button', onClick: sendVerification, disabled: sendBusy || cooldown > 0,
             className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
@@ -6195,7 +6186,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
       setUsage(data);
       setErr('');
     }).catch(e => {
-      if (alive) setErr(String(e?.message || e));
+      if (alive) setErr('Usage is unavailable right now.');
     });
     return () => { alive = false; };
   }, [api, authedAt, canManage]);
@@ -6206,7 +6197,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     api.get('/v1/billing/usage?group=sandbox&limit=200').then(data => {
       if (alive) setBySandbox(data);
     }).catch(e => {
-      if (alive) setBySandboxErr(String(e?.message || e));
+      if (alive) setBySandboxErr('Per-sandbox costs are unavailable right now.');
     });
     return () => { alive = false; };
   }, [api, authedAt, canManage, sub, bySandbox]);
@@ -6274,6 +6265,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
 
   // /v1/billing/usage shape:
   //   { since, by_event: { "<event>/<size_class>": { units, micros, rows } }, total_micros, total_usd }
+  // (`rows` is a record count for operators; the customer view never shows it.)
   // Roll up uptime events into per-resource totals, leave create as a count.
   const byEvent = (usage && (usage.by_event || usage.byEvent)) || {};
   let cpuSec = 0, ramGibSec = 0, sbxCreated = 0;
@@ -6304,10 +6296,8 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
           h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame mb-4' },
             h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
-            h(BillingStat, { label: 'CPU · core-seconds', value: ready ? cpuSec.toLocaleString() : null,
-              hint: ready ? (cpuSec / 3600).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' core-hours' : null }),
-            h(BillingStat, { label: 'RAM · GiB-seconds', value: ready ? ramGibSec.toLocaleString(undefined, { maximumFractionDigits: 0 }) : null,
-              hint: ready ? (ramGibSec / 3600).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' GiB-hours' : null }),
+            h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
+            h(BillingStat, { label: 'Memory · GiB-hours', value: ready ? fmtQty(ramGibSec / 3600) : null }),
           ),
           h(BillingBySandboxTable, {
             rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr,
@@ -6339,7 +6329,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
   const { sorted, sort, onSort } = useSorted(filtered, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
   const exportCsv = () => downloadCsv(`sandbox-costs-${csvStamp()}.csv`,
-    ['sandbox_id', 'name', 'cpu_hours', 'ram_gib_hours', 'requests', 'cost_usd'],
+    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Network requests', 'Cost (USD)'],
     sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.requests, r.cost_usd]));
 
   const body = error
@@ -6363,8 +6353,8 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                     h('tr', null,
                       h(SortTh, { sort, onSort, k: 'sandbox_id',   label: 'sandbox' }),
                       h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
-                      h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu·h',    align: 'right' }),
-                      h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'ram gib·h', align: 'right' }),
+                      h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu · core-h', align: 'right' }),
+                      h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'memory · GiB-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
                     ),
@@ -6378,7 +6368,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                           r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
-                        h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'external requests through the sandbox proxy' }, r.requests.toLocaleString()),
+                        h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'network requests' }, r.requests.toLocaleString()),
                         h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
                       ),
                     ),
@@ -6400,67 +6390,93 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
   }, body);
 }
 
-// Per-event-class table — sortable, searchable. Default sort is cost desc.
+// Metered keys → what a customer is actually paying for. The roll-up is keyed
+// "<event>/<size_class>" and carries raw units (seconds, legacy MB-seconds)
+// plus a record count; none of that is theirs to decode, so each key folds
+// into a named resource with a human unit. Legacy ram_mb rows stored
+// MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds before the hour divide.
+const USAGE_RESOURCES = [
+  { match: k => k === 'sandbox.uptime/cpu',     label: 'CPU',               unit: 'core-hours', qty: u => u / 3600 },
+  { match: k => k === 'sandbox.uptime/ram_gib', label: 'Memory',            unit: 'GiB-hours',  qty: u => u / 3600 },
+  { match: k => k === 'sandbox.uptime/ram_mb',  label: 'Memory',            unit: 'GiB-hours',  qty: u => u * 10 / 1024 / 3600 },
+  { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
+  { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
+  { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
+];
+// Anything newer than this map still shows, named from its event, never as a raw key.
+const usageResourceOf = (k) => USAGE_RESOURCES.find(r => r.match(k)) || {
+  label: (() => { const ev = String(k).split('/')[0].split('.').pop() || 'Other'; return ev.charAt(0).toUpperCase() + ev.slice(1).replace(/_/g, ' '); })(),
+  unit: '', qty: u => u,
+};
+const fmtQty = (n) => Number(n).toLocaleString(undefined, { maximumFractionDigits: n < 10 ? 2 : n < 1000 ? 1 : 0 });
+
+// Cost by resource — sortable, searchable. Default sort is cost desc.
 function BillingByEventTable({ byEvent }) {
   const [query, setQuery] = useState('');
-  const rows = useMemo(
-    () => Object.entries(byEvent || {}).map(([k, v]) => ({ k, units: v.units || 0, rows: v.rows || 0, micros: v.micros || 0 })),
-    [byEvent],
-  );
+  const rows = useMemo(() => {
+    const by = new Map();
+    for (const [k, v] of Object.entries(byEvent || {})) {
+      const r = usageResourceOf(k);
+      const cur = by.get(r.label) || { label: r.label, unit: r.unit, qty: 0, micros: 0 };
+      cur.qty += r.qty(Number(v.units) || 0);
+      cur.micros += Number(v.micros) || 0;
+      by.set(r.label, cur);
+    }
+    return Array.from(by.values());
+  }, [byEvent]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return q ? rows.filter(r => r.k.toLowerCase().includes(q)) : rows;
+    return q ? rows.filter(r => r.label.toLowerCase().includes(q)) : rows;
   }, [rows, query]);
   const { sorted, sort, onSort } = useSorted(filtered, 'micros', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
-  const exportCsv = () => downloadCsv(`event-costs-${csvStamp()}.csv`,
-    ['event_size_class', 'units', 'rows', 'cost_usd'],
-    sorted.map(r => [r.k, r.units, r.rows, r.micros / 1e6]));
+  const exportCsv = () => downloadCsv(`cost-by-resource-${csvStamp()}.csv`,
+    ['Resource', 'Usage', 'Unit', 'Cost (USD)'],
+    sorted.map(r => [r.label, +r.qty.toFixed(4), r.unit, +(r.micros / 1e6).toFixed(6)]));
 
   // An empty roll-up used to render a header row over an empty body, which reads
   // as a broken table rather than "nothing metered yet".
   const body = byEvent == null
     ? h('table', { className: 'w-full data-table text-[12px] fade-in' }, h('tbody', { className: 'divide-y divide-zinc-900' },
-        SkelRows([{ w: 200 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 6)))
+        SkelRows([{ w: 160 }, { w: 120, num: true }, { w: 80, num: true }], 4)))
     : !rows.length
       ? h('div', { className: 'py-8' }, h(EmptyState, {
           art: EaArt.card(), delay: -1,
           title: 'Nothing metered yet.',
-          hint: 'per-event costs appear here once sandboxes run',
+          hint: 'costs appear here once sandboxes run',
         }))
       : !filtered.length
-        ? h('div', { className: 'py-8 text-center text-[12px] text-zinc-500' }, 'No event class matches that search.')
+        ? h('div', { className: 'py-8 text-center text-[12px] text-zinc-500' }, 'Nothing matches that search.')
         : h(React.Fragment, null,
             h('div', { className: 'overflow-x-auto -mx-4 sm:-mx-5 border-y border-zinc-900' },
               h('table', { className: 'w-full data-table' },
                 h('thead', { className: 'bg-zinc-950 text-zinc-500' },
                   h('tr', null,
-                    h(SortTh, { sort, onSort, k: 'k',      label: 'event · size class' }),
-                    h(SortTh, { sort, onSort, k: 'units',  label: 'units',   align: 'right' }),
-                    h(SortTh, { sort, onSort, k: 'rows',   label: 'rows',    align: 'right' }),
-                    h(SortTh, { sort, onSort, k: 'micros', label: 'cost',    align: 'right' }),
+                    h(SortTh, { sort, onSort, k: 'label',  label: 'resource' }),
+                    h(SortTh, { sort, onSort, k: 'qty',    label: 'usage', align: 'right' }),
+                    h(SortTh, { sort, onSort, k: 'micros', label: 'cost',  align: 'right' }),
                   ),
                 ),
                 h('tbody', { className: 'divide-y divide-zinc-900' },
                   pg.slice.map(r =>
-                    h('tr', { key: r.k },
-                      h('td', { className: 'font-mono text-zinc-300 text-[12px]' }, r.k),
-                      h('td', { className: 'text-right tabular-nums' }, r.units.toLocaleString()),
-                      h('td', { className: 'text-right tabular-nums text-zinc-500' }, r.rows.toLocaleString()),
-                      h('td', { className: 'text-right tabular-nums text-zinc-400', title: r.micros.toFixed(0) + ' micro-$' }, '$', (r.micros / 1e6).toFixed(4)),
+                    h('tr', { key: r.label },
+                      h('td', { className: 'text-zinc-200 text-[13px]' }, r.label),
+                      h('td', { className: 'text-right tabular-nums text-zinc-400' },
+                        fmtQty(r.qty), r.unit && h('span', { className: 'text-zinc-600 ml-1.5' }, r.unit)),
+                      h('td', { className: 'text-right tabular-nums text-zinc-300' }, '$', (r.micros / 1e6).toFixed(4)),
                     ),
                   ),
                 ),
               ),
             ),
-            h(TablePager, { ...pg, noun: 'class', nounPlural: 'classes' }),
+            h(TablePager, { ...pg, noun: 'resource' }),
           );
 
   return h(BillingCard, {
-    title: 'Cost by event class',
+    title: 'Cost by resource',
     className: 'mb-4',
     actions: rows.length > 0 && h(React.Fragment, null,
-      h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Filter events…', className: 'w-full sm:w-52' }),
+      rows.length > 8 && h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Filter…', className: 'w-full sm:w-52' }),
       h('button', { type: 'button', onClick: exportCsv, className: 'btn-secondary' }, 'Export CSV'),
     ),
   }, body);
@@ -6551,7 +6567,7 @@ function InvoicesPanel({ api, authedAt }) {
     setInvErr('');
     api.get(`/v1/billing/invoices?limit=${invLimit}&offset=${invOffset}` + (q ? `&q=${encodeURIComponent(q)}` : '') + (status ? `&status=${status}` : ''))
       .then(r => { if (!live) return; setInvoices(r.invoices || []); setInvMeta({ total: r.total || 0, has_more: !!r.has_more }); })
-      .catch(e => { if (!live) return; setInvoices([]); setInvErr(String(e?.message || e)); });
+      .catch(() => { if (!live) return; setInvoices([]); setInvErr('Invoices are unavailable right now.'); });
     return () => { live = false; };
   }, [api, authedAt, invLimit, invOffset, q, status]);
 
@@ -6588,7 +6604,7 @@ function InvoicesPanel({ api, authedAt }) {
             ? h('div', { className: 'py-8' }, h(EmptyState, {
                 art: EaArt.card(), delay: -2,
                 title: q || status ? 'No invoices match.' : 'No invoices yet.',
-                hint: q || status ? 'try another status, the invoice number or a payment id' : 'one is issued each time you add credits',
+                hint: q || status ? 'try another status or the invoice number' : 'one is issued each time you add credits',
               }))
             : h(React.Fragment, null,
                 h('div', { className: 'overflow-x-auto -mx-4 sm:-mx-5 border-y border-zinc-900' },
@@ -6610,13 +6626,13 @@ function InvoicesPanel({ api, authedAt }) {
                           // The number is the customer's handle on the document; the
                           // in_… id is the one support asks for. Show the number, copy the id.
                           h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
-                            h(CopyButton, { value: inv.id, label: inv.number || inv.id })),
+                            inv.number ? h(CopyButton, { value: inv.number, label: inv.number }) : h('span', { className: 'text-zinc-600' }, '—')),
                           h('td', { className: 'text-zinc-400 text-[12px] whitespace-nowrap' }, fmtInvoiceDate(inv.issued_at)),
                           h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtInvoiceDate(inv.due_at)),
                           h('td', { className: 'text-right tabular-nums text-zinc-300' },
                             '$', fmtUsd(inv.status === 'paid' ? inv.amount_paid_usd : inv.amount_due_usd)),
                           h('td', null, h('span', { className: 'badge ' + (INVOICE_TONE[inv.status] || 'border-zinc-700 text-zinc-500') }, inv.status)),
-                          h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, INVOICE_TYPE_LABEL[inv.type] || inv.type),
+                          h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, INVOICE_TYPE_LABEL[inv.type] || 'Other'),
                           h('td', { className: 'text-right whitespace-nowrap' },
                             // rel=noopener on both: these are third-party (Stripe) origins.
                             inv.pdf_url && h('a', {
@@ -6678,7 +6694,7 @@ function InvoicesPanel({ api, authedAt }) {
                           // point of the table: "card declined (insufficient_funds)" is
                           // actionable, "top-up suspended" is not.
                           ch.failure_message && h('div', { className: 'text-[11px] text-red-400/80 mt-0.5' },
-                            ch.failure_message + (ch.failure_code ? ` (${ch.failure_code})` : '')),
+                            ch.failure_message),
                           ch.refunded_usd > 0 && h('div', { className: 'text-[11px] text-zinc-500 mt-0.5' },
                             '$', fmtUsd(ch.refunded_usd), ' refunded'),
                         ),
@@ -8973,19 +8989,19 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
     // rate-limited — the status endpoint told us to slow down. Not the same thing
     // as "can't reach the server", and nothing about the payment is at risk.
     if (r.rateLimited) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
-      'Too many status checks, so we are slowing down. Your payment is unaffected and credits are added automatically.'), cs);
+      'Still confirming your payment. Credits are added automatically, so it is safe to close this page.'), cs);
     // network trouble — zero successful polls in a row
     if ((r.failedPolls || 0) >= 3) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
-      "Can't reach the server to confirm your payment — retrying…"), cs);
+      "Couldn't confirm your payment yet — retrying…"), cs);
     // delayed — >5min without a grant (webhook slow / CP was down)
     if (age > 300_000) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
       r.state === 'processing'
-        ? 'Payment approved — confirmation from Stripe is delayed. Credits will be added automatically (retries continue for up to 72 hours). Safe to close this page.'
+        ? 'Payment approved. Your credits are taking a little longer than usual and will be added automatically. Safe to close this page.'
         : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically — safe to close this page."), cs);
     // fresh — confirming. Copy stays conditional until the server has spoken.
     return strip('border-zinc-800 bg-zinc-950/40', h('span', { className: 'text-[12px] text-zinc-300 flex items-center gap-2' },
       h('span', { className: 'inline-block w-3 h-3 border-2 border-zinc-600 border-t-zinc-200 rounded-full animate-spin' }),
-      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment with Stripe…'), cs);
+      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment…'), cs);
   }));
 }
 
