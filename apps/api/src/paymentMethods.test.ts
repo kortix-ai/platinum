@@ -350,6 +350,21 @@ test('claim reports a genuinely NEW card as new', async () => {
   expect(res.card?.id).toBe('pm_row1');
 });
 
+test('replaying an OLD add-card session never repoints the live card at a detached method', async () => {
+  // Session S1 added a card; S2 re-added the same card, which collapsed the row
+  // onto S2's method and detached S1's at Stripe. Replaying S1 (a bookmarked
+  // return link, a resent webhook) hands back that detached method: it must not
+  // overwrite the live row nor detach the method that row now uses.
+  state.handlers = [{ match: 'AND fingerprint =', rows: [{ ...ROW, stripe_payment_method_id: 'pm_stripe_NEW' }] }];
+  state.siRetrieve = async (id: string) => ({ id, customer: 'cus_1', payment_method: {
+    id: 'pm_stripe_OLD', type: 'card', customer: null, card: { brand: 'visa', last4: '4242', fingerprint: 'fp_visa' } } });
+  const res = await claimCardFromSetupSession({ id: 'cs_old', mode: 'setup', metadata: { org_id: 'org_a' }, setup_intent: 'si_old' });
+  expect(res.alreadyOnFile).toBe(true);
+  expect(state.queries.some((q: any) => q.sql.includes('SET\n        stripe_payment_method_id') || /UPDATE billing_payment_methods SET\s+stripe_payment_method_id/.test(q.sql))).toBe(false);
+  expect(state.queries.some((q: any) => q.sql.includes('INSERT INTO billing_payment_methods'))).toBe(false);
+  expect(state.detachCalls).toHaveLength(0);
+});
+
 test('setup capture NEVER throws and audits the miss', async () => {
   state.siRetrieve = async () => { throw new Error('Stripe timeout'); };
   expect(await captureCardFromSetupSession({ id: 'cs_1', metadata: { org_id: 'org_a' }, setup_intent: 'si_1' })).toBeNull();

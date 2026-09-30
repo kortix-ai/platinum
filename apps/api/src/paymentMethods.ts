@@ -387,6 +387,20 @@ export async function claimCardFromSetupSession(session: any): Promise<{
       return { card: null, alreadyOnFile: false };
     }
     const fingerprint = typeof pm === 'object' ? (pm?.card?.fingerprint ?? null) : null;
+    // A replayed OLD session (a bookmarked return link, a resent webhook) hands
+    // back a method Stripe has since detached: a later re-add of the same card
+    // collapsed onto a newer handle, or the card was removed. Recording it
+    // repointed the live row at a dead method, detached the one it really uses,
+    // or revived a removed card. Stripe says which customer a method belongs
+    // to; one no longer attached to this customer is never recorded.
+    if (pm && typeof pm === 'object' && 'customer' in pm) {
+      const pmCustomer = typeof pm.customer === 'string' ? pm.customer : (pm.customer?.id ?? null);
+      if (pmCustomer !== customerId) {
+        const live = await findLiveByFingerprint(orgId, fingerprint);
+        console.log(`[payment-methods] setup session ${session.id}: ${pmId} is no longer attached — not recording (replay)`);
+        return { card: live, alreadyOnFile: !!live };
+      }
+    }
     // Measure first: after saveAndMaybeFund the twin IS this card's row.
     const twin = await findLiveByFingerprint(orgId, fingerprint);
     // ...but a twin carrying THIS SAME pm_ id is not a card the org already had.
