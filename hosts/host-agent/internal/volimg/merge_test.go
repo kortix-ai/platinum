@@ -4,13 +4,15 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
 
-// tree spec: path -> "f:vid" | "d:vid" | "l:vid" (symlink). The root "" is
-// added as "d:root" when missing.
+// tree spec: path -> "f:vid" | "d:vid" | "l:vid" (symlink), optionally
+// "@<mtime ns>" after the vid. The root "" is added as "d:root" when missing.
 type spec map[string]string
 
 func vidOf(s string) (v [16]byte) { copy(v[:], s); return }
@@ -24,7 +26,9 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 	ino := uint64(100)
 	for p, tv := range s {
 		typ, vid, _ := strings.Cut(tv, ":")
-		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino}
+		vid, at, _ := strings.Cut(vid, "@")
+		mtime, _ := strconv.ParseInt(at, 10, 64)
+		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino, MtimeNs: mtime}
 		ino++
 		switch typ {
 		case "f":
@@ -281,6 +285,160 @@ func TestMergeRules(t *testing.T) {
 				t.Fatalf("skipped got %v want %v", g, w)
 			}
 		})
+	}
+}
+
+// Drive mode. Conflict copies are
+// compared by the name they are copies of: "x (conflict …).txt" reads as
+// "x (conflict).txt". A job's vid is its Side.
+func TestDriveMergeRules(t *testing.T) {
+	type djob struct {
+		B, M spec
+		Side string
+	}
+	cases := []struct {
+		name      string
+		git       bool
+		H         spec
+		jobs      []djob
+		want      spec
+		overwrote []string
+		skipped   []string
+	}{
+		{
+			name:      "a newer write keeps the path; head's older one goes aside",
+			H:         spec{"x.txt": "f:H@10"},
+			jobs:      []djob{{B: spec{"x.txt": "f:0"}, M: spec{"x.txt": "f:S@20"}, Side: "S"}},
+			want:      spec{"x.txt": "f:S", "x (conflict).txt": "f:H"},
+			overwrote: []string{"/x (conflict).txt conflict_copy"},
+		},
+		{
+			name:      "an older write merged later is the conflict copy",
+			H:         spec{"x.txt": "f:H@30"},
+			jobs:      []djob{{B: spec{"x.txt": "f:0"}, M: spec{"x.txt": "f:S@20"}, Side: "S"}},
+			want:      spec{"x.txt": "f:H", "x (conflict).txt": "f:S"},
+			overwrote: []string{"/x (conflict).txt conflict_copy"},
+		},
+		{
+			name: "four writers: the newest keeps the path whatever the merge order",
+			H:    spec{"x": "f:0"},
+			jobs: []djob{
+				{B: spec{"x": "f:0"}, M: spec{"x": "f:A@20"}, Side: "A"},
+				{B: spec{"x": "f:0"}, M: spec{"x": "f:B@40"}, Side: "B"},
+				{B: spec{"x": "f:0"}, M: spec{"x": "f:C@30"}, Side: "C"},
+				{B: spec{"x": "f:0"}, M: spec{"x": "f:D@10"}, Side: "D"},
+			},
+			want:      spec{"x": "f:B", "x (conflict)": "f:A|f:C|f:D"},
+			overwrote: []string{"/x (conflict) conflict_copy", "/x (conflict) conflict_copy", "/x (conflict) conflict_copy"},
+		},
+		{
+			name: "at the limit an older version is not kept",
+			H: spec{"x.log": "f:H@30", "x (conflict 2026-09-30 0800).log": "f:1", "x (conflict 2026-09-30 0801).log": "f:2",
+				"x (conflict 2026-09-30 0802 2).log": "f:3", "x (conflict 2026-09-30 0802).log-other": "f:4"},
+			jobs:    []djob{{B: spec{"x.log": "f:0"}, M: spec{"x.log": "f:S@20"}, Side: "S"}},
+			want:    spec{"x.log": "f:H", "x (conflict).log": "f:1|f:2|f:3", "x (conflict).log-other": "f:4"},
+			skipped: []string{"/x.log conflict_copy_limit"},
+		},
+		{
+			name: "at the limit a newer version replaces head's without a copy",
+			H: spec{"x.log": "f:H@10", "x (conflict 2026-09-30 0800).log": "f:1", "x (conflict 2026-09-30 0801).log": "f:2",
+				"x (conflict 2026-09-30 0802).log": "f:3"},
+			jobs:      []djob{{B: spec{"x.log": "f:0"}, M: spec{"x.log": "f:S@20"}, Side: "S"}},
+			want:      spec{"x.log": "f:S", "x (conflict).log": "f:1|f:2|f:3"},
+			overwrote: []string{"/x.log newer_remote_replaced"},
+		},
+		{
+			name:      "a conflict on a conflict copy is named after the original",
+			H:         spec{"x (conflict 2026-09-30 0817).txt": "f:H@10"},
+			jobs:      []djob{{B: spec{"x (conflict 2026-09-30 0817).txt": "f:0"}, M: spec{"x (conflict 2026-09-30 0817).txt": "f:S@20"}, Side: "S"}},
+			want:      spec{"x (conflict).txt": "f:H|f:S"},
+			overwrote: []string{"/x (conflict).txt conflict_copy"},
+		},
+	}
+	label := regexp.MustCompile(` \(conflict [^()]*\)`)
+	norm := func(s spec) spec {
+		out := spec{}
+		for p, v := range s {
+			if strings.Count(p, "(conflict") > 1 {
+				t.Fatalf("nested conflict name %q", p)
+			}
+			n := label.ReplaceAllString(p, " (conflict)")
+			if o, ok := out[n]; ok {
+				vs := append(strings.Split(o, "|"), v)
+				sort.Strings(vs)
+				v = strings.Join(vs, "|")
+			}
+			out[n] = v
+		}
+		return out
+	}
+	normReports := func(rs []Report) []string {
+		out := reports(rs)
+		for i := range out {
+			out[i] = label.ReplaceAllString(out[i], " (conflict)")
+		}
+		sort.Strings(out)
+		return out
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := NewMemStore()
+			h := NewHeadView(buildIndex(t, st, tc.H))
+			var over, skip []Report
+			for _, j := range tc.jobs {
+				b := buildIndex(t, st, j.B)
+				m := buildIndex(t, st, j.M)
+				changes, err := Diff(ctx, b, m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o := PlanOpts{KeepBoth: !tc.git}
+				if j.Side != "" {
+					o.SideVid = vidOf(j.Side)
+				}
+				plan, err := PlanJobOpts(ctx, h, b, m, changes, "", o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				over = append(over, plan.Overwritten...)
+				skip = append(skip, plan.Skipped...)
+			}
+			delete(tc.want, "")
+			if got, want := norm(flatten(t, h)), norm(tc.want); !reflect.DeepEqual(got, want) {
+				t.Fatalf("final tree\n got %v\nwant %v", got, want)
+			}
+			if g, w := normReports(over), tc.overwrote; fmt.Sprint(g) != fmt.Sprint(w) {
+				t.Fatalf("overwritten got %v want %v", g, w)
+			}
+			if g, w := normReports(skip), tc.skipped; fmt.Sprint(g) != fmt.Sprint(w) {
+				t.Fatalf("skipped got %v want %v", g, w)
+			}
+		})
+	}
+}
+
+// A write's time is its mtime, held inside the window its commits vouch
+// for: never after the side commit was taken, never before its base.
+func TestWriteTimeIsClampedToTheCommitWindow(t *testing.T) {
+	vid := func(ms int64) (v [16]byte) {
+		v[0], v[1], v[2], v[3], v[4], v[5] = byte(ms>>40), byte(ms>>32), byte(ms>>24), byte(ms>>16), byte(ms>>8), byte(ms)
+		return v
+	}
+	const sec = int64(1e9)
+	side := vid(1_790_000_000_000) // taken at 1790000000 s
+	for _, tc := range []struct {
+		name      string
+		mtime, lo int64
+		want      int64
+	}{
+		{"inside the window", 1_789_999_990 * sec, 1_789_999_980 * sec, 1_789_999_990 * sec},
+		{"a guest clock ahead is held at the commit", 1_790_000_500 * sec, 0, 1_790_000_000*sec + 999_999},
+		{"touch -d into the past is held at the base", 1_000_000_000 * sec, 1_789_999_980 * sec, 1_789_999_980 * sec},
+	} {
+		if got := writeTime(&Entry{MtimeNs: tc.mtime, Vid: side}, tc.lo); got != tc.want {
+			t.Errorf("%s: writeTime = %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 

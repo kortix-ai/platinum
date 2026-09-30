@@ -340,8 +340,8 @@ func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.Hea
 func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (*JobResult, error) {
 	st := g.cfg.Store
 	b, m, sideMap := in.b, in.m, in.sideMap
-	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub,
-		volimg.PlanOpts{SideVid: volimg.VidOf(job.Side.CommitID), KeepBoth: job.KeepBoth})
+	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, volimg.PlanOpts{
+		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID), KeepBoth: job.KeepBoth})
 	if err != nil {
 		return nil, err
 	}
