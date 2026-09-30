@@ -3,6 +3,7 @@
 // synced copy keeps. Named after the prod bug each one pins.
 import { type Sandbox, type Scenario } from '../lib/harness';
 import { guestWrite } from '../lib/util';
+import { tortureScenarios } from './torture';
 
 const D = '/d';
 const cat = (s: Sandbox, p: string) => s.out(`cat ${p} 2>/dev/null || true`);
@@ -153,4 +154,4 @@ const metadata: Scenario = {
   },
 };
 
-export const drive3Scenarios: Scenario[] = [bigSync, stopMid, oneCopy, metadata];
+export const drive3Scenarios: Scenario[] = [bigSync, stopMid, oneCopy, metadata, ...tortureScenarios];
