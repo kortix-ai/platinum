@@ -256,3 +256,40 @@ func TestHoldCountsFromAfterTheCommitInFlight(t *testing.T) {
 		t.Fatal("a released hold came back once the commit in flight ended")
 	}
 }
+
+// A sync's hold that starts while a detach already holds still waits out the
+// commit in flight, and each holder's hold counts from its own drain: the
+// detach releasing meanwhile does not end the sync's, and the sync's renewal
+// after its drain does not resurrect the detach's.
+func TestHoldersDrainAndRenewIndependently(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.HoldFor("detach", time.Second)
+	m.commitMu.Lock() // an explicit commit in flight under the detach's hold
+	returned := make(chan struct{})
+	go func() {
+		m.HoldFor("sync", 300*time.Millisecond)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+		t.Fatal("a new holder did not wait for the commit in flight because another holder held")
+	case <-time.After(100 * time.Millisecond):
+	}
+	m.HoldFor("detach", 0)
+	if !m.held(time.Now()) {
+		t.Fatal("the detach's release ended the sync's hold")
+	}
+	time.Sleep(300 * time.Millisecond) // the commit outlasts the sync's hold
+	m.commitMu.Unlock()
+	<-returned
+	if !m.held(time.Now()) {
+		t.Fatal("the sync's hold had lapsed when HoldFor returned")
+	}
+	if m.held(time.Now().Add(350 * time.Millisecond)) {
+		t.Fatal("the released detach hold came back, or the sync's outlasts what it asked")
+	}
+	m.HoldFor("sync", 0)
+	if m.held(time.Now()) {
+		t.Fatal("a hold is left after every holder released")
+	}
+}
