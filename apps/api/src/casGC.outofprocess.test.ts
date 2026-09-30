@@ -18,6 +18,14 @@ test('the control plane does NOT schedule the sweep in-process unless explicitly
   expect(gate).toBeLessThan(fn.indexOf('const tick = async'));
 });
 
+test('PT_CAS_GC_ENABLED=0 still raises cas.gc.disabled on a CP that does not run the sweep', async () => {
+  const src = await read('casGC.ts');
+  const fn = src.slice(src.indexOf('export function startCasChunkGc'));
+  const kill = fn.indexOf("(process.env.PT_CAS_GC_ENABLED ?? '1') === '0'");
+  expect(kill).toBeGreaterThan(-1);
+  expect(kill).toBeLessThan(fn.indexOf("process.env.PT_CAS_GC_IN_PROCESS !== '1'"));
+});
+
 test('the timer runs the out-of-process script, capped and niced, and deploy-bundle installs it', async () => {
   const svc = await read('../../../infra/systemd/platinum-cas-gc.service');
   expect(svc).toContain('ExecStart=/root/.bun/bin/bun scripts/cas-sweep.ts');

@@ -2159,6 +2159,15 @@ export function startCasChunkGc(): void {
   // unsetting PT_S3_*, which is shared with templates and backups — so the only
   // lever during the OOM incident was a deploy. One env var is the difference
   // between "restart the CP with a flag" and "ship code at 4 AM".
+  // Checked before the out-of-process return: the oneshot sweep only logs when
+  // disabled, so this per-boot reminder is the one that reaches a human.
+  if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
+    capabilityLost('cas.gc.disabled',
+      'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
+      + 'this is set: host disks fill until builds and boots fail with ENOSPC, which presents as a host '
+      + 'fault rather than as configuration. Intended as a temporary incident lever — unset it.');
+    return;
+  }
   // OUT OF PROCESS by default. 2026-09-29: a sweep run on this process pinned
   // the API's single event loop — ~73 GB of live manifests parsed as JSON with
   // 16 reads in flight — and API p50 went from 38 ms to 3 s (p95 9.8 s) until
@@ -2170,13 +2179,6 @@ export function startCasChunkGc(): void {
   if (process.env.PT_CAS_GC_IN_PROCESS !== '1') {
     console.log('[cas-gc-s3] the nightly sweep runs out of process (platinum-cas-gc.timer); '
       + 'PT_CAS_GC_IN_PROCESS=1 runs it on this process instead');
-    return;
-  }
-  if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
-    capabilityLost('cas.gc.disabled',
-      'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
-      + 'this is set: host disks fill until builds and boots fail with ENOSPC, which presents as a host '
-      + 'fault rather than as configuration. Intended as a temporary incident lever — unset it.');
     return;
   }
   void preflightS3Access();
