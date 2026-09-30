@@ -1154,6 +1154,24 @@ func volPullAfterRestore(sandboxID string, metas []volMeta) {
 	}
 }
 
+// volPullToHead pulls each mount of a boot to the volume's head, for a boot
+// whose devices opened at a head read before the old guest's final commit.
+// A pull of a mount already at head is a lookup and nothing else.
+func volPullToHead(sandboxID string, mounts []vold.VolMount) {
+	for _, m := range mounts {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		out, err := volPull(ctx, sandboxID, m.MountID, nil)
+		cancel()
+		if err != nil {
+			log.Printf("[host-agent] %s: pull %s after boot: %v", sandboxID, m.MountID, err)
+			continue
+		}
+		if id, _ := out["mountedCommitId"].(string); id != m.Commit.CommitID {
+			log.Printf("[host-agent] %s: %s moved to head %s after boot", sandboxID, m.MountID, id)
+		}
+	}
+}
+
 // volStashStart keeps a start's volMounts for the resume path.
 func volStashStart(sandboxID string, mounts []vold.VolMount) {
 	volBootMu.Lock()

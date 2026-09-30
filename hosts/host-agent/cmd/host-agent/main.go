@@ -2893,6 +2893,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// sandbox.start. Without this an in-place restore returns a
 			// locked-down sandbox to open egress.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The sandbox's volume mounts, re-pointed at head: the snapshot is
+			// the rootfs only, so the restored guest gets its volumes back as
+			// fresh devices, the way a cold start does.
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// THE THIRD DOOR. restoreVM overwrites the live rootfs, so it must not run
@@ -2921,11 +2925,28 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("restore: recover interrupted stop snapshot publication: %v", rerr)
 			break
 		}
+		// restoreVM kills the running guest. Its volumes commit first, while
+		// it can still freeze, and close; otherwise the guest's last writes
+		// die with it and the old devices stay open behind the new VM.
+		if len(volSandboxMounts(p.SandboxID)) > 0 {
+			volFinalCommitAndClose(p.SandboxID, true, false)
+		}
+		restoreMounts := volParseMounts(p.VolMounts)
+		if verr := volPrepareBoot(ctx, p.SandboxID, restoreMounts); verr != nil {
+			errMsg = fmt.Sprintf("restore: %v", verr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
 		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress)
 		if err != nil {
+			volAbortBoot(p.SandboxID)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
+			volAfterBoot(ctx, p.SandboxID)
+			// The devices opened at the head the control plane read when it
+			// sent the restore, which is older than the final commit above.
+			go volPullToHead(p.SandboxID, restoreMounts)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after restore", guestReadyTimeout())
@@ -2934,6 +2955,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// it, turning a transient resume failure into data loss. Kill the
 			// half-restored VM, keep the disk so a retried /start can succeed.
 			stopVMKeepDisk(p.SandboxID)
+			volAbortBoot(p.SandboxID) // the VM is down; its devices never reached the guest
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
@@ -3881,6 +3903,9 @@ func handle(ctx context.Context, c hostCommand) {
 		} else if waitForGuestReady(p.SandboxID, 30*time.Second) {
 			_ = os.RemoveAll(stageDir)
 			volAfterBoot(ctx, p.SandboxID)
+			// Same as sandbox.restore: a copy that ran here committed after the
+			// control plane read the head these devices opened at.
+			go volPullToHead(p.SandboxID, volParseMounts(p.VolMounts))
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		} else {
