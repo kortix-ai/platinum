@@ -82,6 +82,10 @@ func volMountGone(mountID string) bool {
 	return errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed)
 }
 
+// volSyncUnsettledMsg is the retryable give-up of a sync whose mount's own
+// commit is still merging; buildfault.go keeps it from paging.
+const volSyncUnsettledMsg = "sync: this mount's last commit is still merging; retrying"
+
 // volSyncTimeout bounds one sync end to end: a sync that cannot finish
 // (a merge that does not land, a guest that does not answer) gives up and
 // the next head move or the minute reconcile tries again.
@@ -137,7 +141,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return nil, fmt.Errorf("sync: head: %v", err)
 	}
 	if hr.Unsettled {
-		return nil, &vold.CodedError{Code: "commit_failed", Msg: "sync: this mount's last commit is still merging; retrying", Retryable: true}
+		return nil, &vold.CodedError{Code: "commit_failed", Msg: volSyncUnsettledMsg, Retryable: true}
 	}
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}

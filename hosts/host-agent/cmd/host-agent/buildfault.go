@@ -39,8 +39,18 @@ var tenantInputUnusable = regexp.MustCompile(
 // A guard that works is not an incident. It is still returned to the CP as a
 // failed command (the retry and the reaper both depend on that), and it is still
 // logged locally; it just stops waking someone.
+//
+// volume.sync gives up the same way when the mount's own commit has not merged
+// into head yet: the next head move or the control plane's minute reconcile
+// sends it again (vol_sync.go).
 func isDeferredNotFailed(op, errMsg string) bool {
-	return op == "sandbox.delete" && strings.Contains(errMsg, "deferred: another command is still executing")
+	switch op {
+	case "sandbox.delete":
+		return strings.Contains(errMsg, "deferred: another command is still executing")
+	case "volume.sync":
+		return strings.Contains(errMsg, volSyncUnsettledMsg)
+	}
+	return false
 }
 
 // isSubjectGoneFailure mirrors the CP's isBenignCommandFailure backup arm: a
