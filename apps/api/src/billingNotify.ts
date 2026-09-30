@@ -432,17 +432,24 @@ async function deliver(n: BalanceNotification): Promise<void> {
 // Unlike the balance notices above, these are NOT gated on enforcement: a pause
 // means a charge the customer asked for did not happen, which matters whether or
 // not a negative balance would block them. The caller (autoTopup.ts) has already
-// claimed the (org, kind) row, so this only delivers.
+// claimed the (org, kind) row and records the result, so this only delivers.
 
 export type TopupPauseCause = 'authentication' | 'card' | 'daily_cap' | 'other';
 
+/**
+ * Send one pause notice. The webhook fires only when `webhook` is set (the first
+ * attempt), since the webhook subsystem retries on its own; the email is what a
+ * retry re-sends. Resolves true only when every owner/admin email was accepted
+ * by the provider (or there is nobody to email), so a mail outage leaves the
+ * notice undelivered and the sweep tries again. Never throws.
+ */
 export async function deliverTopupPaused(n: {
   orgId: string; cause: TopupPauseCause; reason: string; balanceMicros: number;
-  dailyCapUsd?: number; resumesAtIso?: string | null;
-}): Promise<void> {
+  dailyCapUsd?: number; resumesAtIso?: string | null; webhook: boolean;
+}): Promise<boolean> {
   try {
     const balanceUsd = n.balanceMicros / 1_000_000;
-    fireWebhook(n.orgId, 'billing.auto_topup_paused', {
+    if (n.webhook) fireWebhook(n.orgId, 'billing.auto_topup_paused', {
       cause: n.cause,
       reason: n.reason,
       balance_micros: n.balanceMicros,
@@ -455,10 +462,11 @@ export async function deliverTopupPaused(n: {
     const emails = await billingContactEmails(n.orgId);
     if (!emails.length) {
       console.warn(`[billing-notify] ${n.orgId}/auto_topup_paused: no owner/admin email — webhook only`);
-      return;
+      return true;
     }
+    let allSent = true;
     for (let i = 0; i < emails.length; i += SEND_CONCURRENCY) {
-      await Promise.all(emails.slice(i, i + SEND_CONCURRENCY).map((to) => {
+      const results = await Promise.all(emails.slice(i, i + SEND_CONCURRENCY).map((to) => {
         const m = renderBalanceEmail({
           kind: 'topup_paused', balanceUsd, cause: n.cause, reason: n.reason,
           dailyCapUsd: n.dailyCapUsd, resumesAtIso: n.resumesAtIso ?? null,
@@ -467,8 +475,11 @@ export async function deliverTopupPaused(n: {
         return sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'billing-topup' })
           .catch(() => ({ sent: false }));
       }));
+      if (results.some((r) => !r.sent)) allSent = false;
     }
+    return allSent;
   } catch (e: any) {
     console.warn(`[billing-notify] ${n.orgId}/auto_topup_paused: ${e?.message ?? e}`);
+    return false;
   }
 }

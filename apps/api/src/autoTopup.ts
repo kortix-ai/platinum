@@ -228,6 +228,7 @@ export async function sweepAutoTopups(): Promise<void> {
 
   const cfg = readConfig();
   let candidates: Candidate[] = [];
+  await retryPauseNotices();
   try {
     await reapStaleAttempts();
     candidates = await findCandidates(cfg);
@@ -643,7 +644,7 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
     //                that was about to succeed.
     const ps = String(charged.piStatus ?? '');
     if (ps === 'requires_action' || ps === 'requires_confirmation' || ps === 'requires_payment_method' || !ps) {
-      await settleRequiresAction(orgId, attemptId, charged.piId, `invoice ${charged.status || 'open'} (pi ${ps || 'unknown'})`);
+      await settleUnpaidInvoice(orgId, attemptId, card.id, charged.invoice, ps, 'sweep');
       await voidInvoiceBestEffort(orgId, charged.invoiceId);
       return 'failed';
     }
@@ -1031,6 +1032,28 @@ async function settleUnpaidPI(orgId: string, attemptId: string, cardId: string |
   await settleRequiresAction(orgId, attemptId, pi?.id ?? null, String(pi?.status ?? 'unknown'));
 }
 
+/**
+ * An invoice whose PaymentIntent ended unpaid. The expanded PaymentIntent goes
+ * through settleUnpaidPI, so an off-session decline sitting in
+ * requires_payment_method is classified by the decline policy like every other
+ * route: a transient issuer fault fails this attempt without suspending. Only
+ * when the invoice carries no PaymentIntent object is there nothing to classify,
+ * and the attempt is suspended as needing the customer, as before.
+ */
+async function settleUnpaidInvoice(
+  orgId: string, attemptId: string, cardId: string | null, invoice: any, piStatus: string, via: string,
+): Promise<void> {
+  const pi = typeof invoice?.payment_intent === 'object' ? invoice.payment_intent : null;
+  if (pi) {
+    await settleUnpaidPI(orgId, attemptId, cardId, pi, via);
+    return;
+  }
+  await settleRequiresAction(
+    orgId, attemptId, invoicePaymentIntentId(invoice),
+    `invoice ${invoice?.status || 'open'} (pi ${piStatus || 'unknown'})`,
+  );
+}
+
 // ── webhook reconciliation ────────────────────────────────────────────────
 // Off-session top-ups emit PaymentIntent events, NOT Checkout Session events, so
 // the purchase grant path in the webhook cannot see them at all.
@@ -1343,7 +1366,7 @@ async function reapInvoiceAttempt(attempt: {
   const piStatus = typeof inv?.payment_intent === 'object' ? String(inv.payment_intent?.status ?? '') : '';
   if (piStatus === 'processing') return;                    // still in flight; leave it
   if (piStatus === 'requires_action' || piStatus === 'requires_confirmation' || piStatus === 'requires_payment_method') {
-    await settleRequiresAction(attempt.orgId, attempt.id, piId, `invoice ${inv?.status} (pi ${piStatus})`);
+    await settleUnpaidInvoice(attempt.orgId, attempt.id, attempt.cardId ?? null, inv, piStatus, 'reaper');
     await voidInvoiceBestEffort(attempt.orgId, invoiceId);
     return;
   }
@@ -1570,31 +1593,110 @@ async function notifySuspended(
   try {
     const acct = await getAccount(orgId);
     // The claim decides who delivers: only the write that actually (re)armed the
-    // row returns it, so one pause is one email however many paths report it,
-    // and a pause that persists re-mails at most once a day.
+    // row returns it, so one pause is one notice however many paths report it,
+    // and a pause that persists re-mails at most once a day. It also resets the
+    // delivery state and stamps this attempt, so the retry pass leaves the first
+    // send alone.
     const claimed = await db.execute(sql`
-      INSERT INTO billing_notifications (org_id, kind, notified_at, balance_at_notify, cleared_at)
-      VALUES (${orgId}, ${kind}, now(), ${acct.balanceMicros}, NULL)
+      INSERT INTO billing_notifications
+        (org_id, kind, notified_at, balance_at_notify, cleared_at, delivered_at, delivery_attempted_at)
+      VALUES (${orgId}, ${kind}, now(), ${acct.balanceMicros}, NULL, NULL, now())
       ON CONFLICT (org_id, kind) DO UPDATE SET
         notified_at = now(),
         balance_at_notify = ${acct.balanceMicros},
-        cleared_at = NULL
+        cleared_at = NULL,
+        delivered_at = NULL,
+        delivery_attempted_at = now()
       WHERE billing_notifications.cleared_at IS NOT NULL
          OR billing_notifications.notified_at < now() - interval '24 hours'
       RETURNING org_id
     `) as any[];
     if (!claimed.length) return;
     console.log(`[topup] org=${orgId} notification armed kind=${kind} reason="${reason}"`);
-    const cause: TopupPauseCause = extra.cause
-      ?? (kind === 'topup_requires_action' ? 'authentication'
-        : /declin|card|payment could not/i.test(reason) ? 'card' : 'other');
-    void deliverTopupPaused({
-      orgId, cause, reason, balanceMicros: acct.balanceMicros,
-      dailyCapUsd: extra.dailyCapUsd, resumesAtIso: extra.resumesAtIso,
+    void deliverPauseNotice(orgId, kind, {
+      cause: extra.cause ?? pauseCause(kind, reason), reason, balanceMicros: acct.balanceMicros,
+      dailyCapUsd: extra.dailyCapUsd, resumesAtIso: extra.resumesAtIso, webhook: true,
     });
   } catch (e: any) {
     console.warn(`[topup] notification write failed org=${orgId} kind=${kind}: ${e?.message ?? e}`);
   }
+}
+
+const PAUSE_KINDS = ['topup_failed', 'topup_requires_action', 'topup_cap_reached'];
+const PAUSE_RETRY_AFTER = '5 minutes';
+
+function pauseCause(kind: string, reason: string): TopupPauseCause {
+  if (kind === 'topup_cap_reached') return 'daily_cap';
+  if (kind === 'topup_requires_action') return 'authentication';
+  return /declin|card|payment could not/i.test(reason) ? 'card' : 'other';
+}
+
+/** Deliver, then record the outcome. Only a full delivery marks the row done. */
+async function deliverPauseNotice(
+  orgId: string, kind: string, n: Omit<Parameters<typeof deliverTopupPaused>[0], 'orgId'>,
+): Promise<void> {
+  const ok = await deliverTopupPaused({ orgId, ...n });
+  if (!ok) {
+    console.warn(`[topup] org=${orgId} pause notice kind=${kind} not delivered — will retry`);
+    return;
+  }
+  try {
+    await db.execute(sql`
+      UPDATE billing_notifications SET delivered_at = now()
+       WHERE org_id = ${orgId} AND kind = ${kind} AND cleared_at IS NULL AND delivered_at IS NULL
+    `);
+  } catch (e: any) {
+    console.warn(`[topup] org=${orgId} pause notice kind=${kind} delivered but not recorded: ${e?.message ?? e}`);
+  }
+}
+
+/**
+ * Re-send pause notices whose email did not go out. A notice is retried while
+ * the pause still stands (not cleared) and is less than a day old, at most once
+ * per PAUSE_RETRY_AFTER. The conditional UPDATE is the claim, so two control
+ * planes sharing the sweep cannot both send the same retry. The body is rebuilt
+ * from the account as it is now, which is what the customer needs to read.
+ */
+export async function retryPauseNotices(limit = 50): Promise<number> {
+  let due: any[];
+  try {
+    due = await db.execute(sql`
+      UPDATE billing_notifications n
+         SET delivery_attempted_at = now()
+        FROM (
+          SELECT org_id, kind FROM billing_notifications
+           WHERE kind = ANY(${'{' + PAUSE_KINDS.join(',') + '}'}::text[])
+             AND cleared_at IS NULL AND delivered_at IS NULL
+             AND notified_at > now() - interval '24 hours'
+             AND (delivery_attempted_at IS NULL
+                  OR delivery_attempted_at < now() - ${PAUSE_RETRY_AFTER}::interval)
+           ORDER BY notified_at
+           LIMIT ${limit}
+           FOR UPDATE SKIP LOCKED
+        ) d
+       WHERE n.org_id = d.org_id AND n.kind = d.kind
+      RETURNING n.org_id, n.kind
+    `) as any[];
+  } catch (e: any) {
+    console.warn(`[topup] pause notice retry scan failed: ${e?.message ?? e}`);
+    return 0;
+  }
+  const cfg = readConfig();
+  for (const row of due) {
+    try {
+      const acct = await getAccount(row.org_id);
+      const cap = row.kind === 'topup_cap_reached';
+      const reason = cap ? 'daily limit reached' : (acct.autoTopupSuspendedReason ?? 'auto top-up paused');
+      await deliverPauseNotice(row.org_id, row.kind, {
+        cause: pauseCause(row.kind, reason), reason, balanceMicros: acct.balanceMicros,
+        ...(cap ? { dailyCapUsd: cfg.dailyCapCents / 100, resumesAtIso: await capResumesAt(row.org_id, cfg) } : {}),
+        webhook: false,
+      });
+    } catch (e: any) {
+      console.warn(`[topup] pause notice retry failed org=${row.org_id} kind=${row.kind}: ${e?.message ?? e}`);
+    }
+  }
+  return due.length;
 }
 
 /** Auto top-up has used the day's cap. Not a suspension: it resumes by itself. */

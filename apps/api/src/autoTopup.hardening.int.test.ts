@@ -6,7 +6,9 @@
 //   - 100 accounts the sweep could never charge filled every batch, so a
 //     101st, perfectly chargeable account was never reached;
 //   - a transient issuer decline (retry recommended) suspended auto top-up for
-//     good when it arrived by webhook or was read back by the reaper.
+//     good when it arrived by webhook or was read back by the reaper, and an
+//     invoice-mode charge still suspended it as "authentication required";
+//   - a pause notice whose email failed was never retried.
 //
 // Stripe is the ONLY mocked dependency; the database is real.
 //
@@ -25,6 +27,7 @@ const stripeState: any = {
   piCreate: [] as any[],
   piStatus: 'succeeded' as string,
   retrieved: null as any,
+  invoice: null as any,
 };
 
 mock.module('./stripe', () => ({
@@ -40,13 +43,27 @@ mock.module('./stripe', () => ({
       list: async () => ({ data: [], has_more: false }),
     },
     paymentMethods: { detach: async (id: string) => ({ id }) },
+    invoices: {
+      retrieve: async (id: string) => ({ id, ...stripeState.invoice }),
+      voidInvoice: async (id: string) => ({ id, status: 'void' }),
+    },
   }),
 }));
 
+// The invoice mirror table is not what these cases are about; keep the real
+// helpers and skip the mirror write.
+const invoices = { ...(await import('./billingInvoices')) };
+mock.module('./billingInvoices', () => ({ ...invoices, upsertInvoice: async () => undefined }));
+
 // Capture outbound mail instead of sending it.
 const sent: any[] = [];
+let mailDown = false;
 mock.module('./email/client', () => ({
-  sendEmail: async (m: any) => { sent.push(m); return { sent: true }; },
+  sendEmail: async (m: any) => {
+    if (mailDown) return { sent: false, status: 403, error: 'provider refused' };
+    sent.push(m);
+    return { sent: true };
+  },
   appBaseUrl: () => 'http://localhost:3000',
   emailEnabled: () => true,
   emailFrom: () => ({ email: 'noreply@platinum.dev', name: 'Platinum' }),
@@ -66,7 +83,7 @@ mock.module('./config', () => ({
   cfgNumber: (k: string) => (k in cfgOverride ? cfgOverride[k] : cfg.cfgNumber(k)),
 }));
 
-const { sweepAutoTopups, reconcileTopupFailed } = await import('./autoTopup');
+const { sweepAutoTopups, reconcileTopupFailed, retryPauseNotices } = await import('./autoTopup');
 
 let pg: ReturnType<typeof postgres> | null = null;
 const orgs: string[] = [];
@@ -123,7 +140,10 @@ afterAll(async () => {
   await pg.end();
 });
 
-const reset = () => { stripeState.piCreate = []; stripeState.piStatus = 'succeeded'; stripeState.retrieved = null; };
+const reset = () => {
+  stripeState.piCreate = []; stripeState.piStatus = 'succeeded'; stripeState.retrieved = null;
+  stripeState.invoice = null; mailDown = false;
+};
 
 dbTest('a stranded attempt is NOT re-sent to Stripe once the customer has turned auto top-up off', async () => {
   reset();
@@ -261,6 +281,70 @@ dbTest('a pause emails the billing contacts once, and not again while it persist
   await pg!`UPDATE topup_attempts SET state = 'failed' WHERE org_id = ${org}`;
   await decline(await strandedAttempt(org, card, 1), 'evt_mail_2');
   await new Promise((r) => setTimeout(r, 50));
+  expect(mine()).toHaveLength(1);
+
+  await pg!`DELETE FROM bauth_member WHERE user_id = ${uid}`;
+  await pg!`DELETE FROM bauth_user WHERE id = ${uid}`;
+});
+
+dbTest('an invoice-mode transient decline read back by the reaper does not suspend', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  const id = await strandedAttempt(org, card, 61);
+  const invId = `in_hard_${RUN}_${Math.random().toString(36).slice(2, 8)}`;
+  await pg!`UPDATE topup_attempts SET charge_mode = 'invoice', stripe_invoice_id = ${invId} WHERE id = ${id}`;
+  stripeState.invoice = {
+    status: 'open',
+    payment_intent: {
+      id: `pi_hard_${RUN}_inv`, status: 'requires_payment_method',
+      last_payment_error: { code: 'card_declined', decline_code: 'issuer_not_available' },
+    },
+  };
+
+  await sweepAutoTopups();
+
+  const [a] = (await pg!`SELECT state, failure_code FROM topup_attempts WHERE id = ${id}`) as any[];
+  expect(a.state).toBe('failed');
+  expect(a.failure_code).toBe('issuer_not_available');
+  expect(await suspendedOf(org)).toBe(false);
+});
+
+dbTest('a pause notice whose email failed is re-sent once mail recovers, and only once', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  const uid = `usr_hard_${RUN}_${Math.random().toString(36).slice(2, 8)}`;
+  const email = `${uid}@example.test`;
+  await pg!`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at)
+            VALUES (${uid}, 'Owner', ${email}, true, now(), now())`;
+  await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+            VALUES (${'mem_' + uid}, ${org}, ${uid}, 'owner', now())`;
+  const mine = () => sent.filter((m) => m.to === email);
+  const row = async () => ((await pg!`SELECT delivered_at, delivery_attempted_at FROM billing_notifications
+                                        WHERE org_id = ${org} AND kind = 'topup_failed'`) as any[])[0];
+
+  mailDown = true;
+  await reconcileTopupFailed({
+    id: `pi_hard_${RUN}_down`, metadata: { org_id: org, topup_attempt_id: await strandedAttempt(org, card, 1) },
+    last_payment_error: { code: 'card_declined', decline_code: 'insufficient_funds' },
+  }, 'evt_mail_down');
+  await new Promise((r) => setTimeout(r, 50));
+  expect(mine()).toHaveLength(0);
+  expect((await row()).delivered_at).toBeNull();
+
+  // Too soon to retry: the first attempt is still inside the back-off.
+  mailDown = false;
+  await retryPauseNotices();
+  expect(mine()).toHaveLength(0);
+
+  await pg!`UPDATE billing_notifications SET delivery_attempted_at = now() - interval '6 minutes'
+             WHERE org_id = ${org} AND kind = 'topup_failed'`;
+  await retryPauseNotices();
+  expect(mine()).toHaveLength(1);
+  expect((await row()).delivered_at).not.toBeNull();
+
+  await pg!`UPDATE billing_notifications SET delivery_attempted_at = now() - interval '6 minutes'
+             WHERE org_id = ${org} AND kind = 'topup_failed'`;
+  await retryPauseNotices();
   expect(mine()).toHaveLength(1);
 
   await pg!`DELETE FROM bauth_member WHERE user_id = ${uid}`;
