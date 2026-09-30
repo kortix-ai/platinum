@@ -611,7 +611,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           },
         };
       }
-      // utf8: RANGED read of [offset, offset+limit) PLUS 3 bytes of lookahead. The
+      // utf8: RANGED read of [offset, offset+limit) PLUS 6 bytes of lookahead (up
+      // to 3 skipped when the offset lands mid-character, 3 to finish the last). The
       // lookahead lets utf8Window tell a limit-split (a multibyte char straddling
       // `limit`, with more file after it) from true EOF (the file itself ends
       // mid-sequence): a real split leaves bytes past `limit` in the window so `end`
@@ -620,7 +621,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       // U+FFFD) and paging by next_offset stays byte-exact; the ONLY place a
       // replacement char survives is a file that itself ends mid-sequence.
       const { id: ranOn, value } = await withRecovery(id, wasExplicit, false, notes,
-        (sbx) => sbx.files.readRange(path, { offset, length: limit + 3 }));
+        (sbx) => sbx.files.readRange(path, { offset, length: limit + 6 }));
       const { data, totalBytes: total } = value;
       // utf8Window operates on the LOCAL window (data starts at file byte `offset`);
       // map its [start, end) back to FILE coordinates for the markers/next_offset.
@@ -1980,34 +1981,44 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       // Every window reads the commit the stat saw, so size and bytes agree.
       const pin = st.commit_id ?? at;
       const start = Math.min(offset, st.size);
-      // Up to 3 extra bytes show whether the window ends mid-character.
-      const want = Math.min(length + 3, st.size - start);
+      // 6 extra bytes: up to 3 of a character the offset lands inside (skipped),
+      // and up to 3 more to finish the window's last character.
+      const want = Math.min(length + 6, st.size - start);
       const buf = want > 0 ? await v.files.readBytes(path, { at: pin, range: { offset: start, length: want } }) : new Uint8Array(0);
       // Text when the window is NUL-free UTF-8 (a character split by the window
-      // edge is left for the neighbouring window); base64 otherwise.
+      // edge is left for the neighbouring window, and one wider than `length`
+      // is taken whole); base64 otherwise. Only the window itself is judged,
+      // never the lookahead past it.
       const w = utf8Window(buf, 0, length);
       let content = '';
-      let binary = buf.includes(0) || (start === 0 && w.startAdjusted);
+      let binary = start === 0 && w.startAdjusted;
       if (!binary) {
-        try { content = new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(w.start, w.end)); } catch { binary = true; }
+        const win = buf.subarray(w.start, w.end);
+        binary = win.includes(0);
+        if (!binary) {
+          try { content = new TextDecoder('utf-8', { fatal: true }).decode(win); } catch { binary = true; }
+        }
       }
-      let body: Uint8Array; let end: number;
+      let body: Uint8Array; let from: number; let end: number;
       if (binary) {
         body = buf.subarray(0, Math.min(length, buf.length));
+        from = start;
         end = start + body.length;
         content = Buffer.from(body).toString('base64');
       } else {
         body = buf.subarray(w.start, w.end);
+        from = start + w.start;
         end = start + w.end;
       }
       const next = end < st.size ? end : null;
       const lines = [content];
-      if (binary) lines.unshift(`[binary: ${body.length} bytes from offset ${start}, base64-encoded]`);
+      if (binary) lines.unshift(`[binary: ${body.length} bytes from offset ${from}, base64-encoded]`);
+      else if (from !== offset && from < st.size) lines.unshift(`[offset ${offset} was mid-character; text starts at byte ${from}]`);
       if (next !== null) lines.push(`\n[${st.size - end} more bytes: call volume_read with offset=${next}]`);
       return {
         content: [text(lines.join('\n'))],
         structuredContent: {
-          path, size: st.size, offset: start, next_offset: next, encoding: binary ? 'base64' : 'utf-8', content, commit_id: st.commit_id ?? null,
+          path, size: st.size, offset: from, next_offset: next, encoding: binary ? 'base64' : 'utf-8', content, commit_id: st.commit_id ?? null,
         },
       };
     } catch (e) { return errResult(e); }

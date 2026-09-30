@@ -86,6 +86,45 @@ describe('volume tools', () => {
     await close();
   });
 
+  it('volume_read paging always moves forward, whatever the length and wherever the offset lands', async () => {
+    // 1-, 2-, 3- and 4-byte characters, and a file that ends on a 2-byte one.
+    for (const t of ['éé', 'aé€😀b', '€€', '😀😀', 'a😀']) {
+      const bytes = new TextEncoder().encode(t);
+      const { client, close } = await connectServer(api({ '/t.txt': bytes }).pt, { permissions: ALL_PERMISSIONS });
+      for (let length = 1; length <= 4; length++) {
+        for (let from = 0; from < bytes.length; from++) {
+          const label = `${JSON.stringify(t)} from=${from} length=${length}`;
+          let offset: number | null = from;
+          let got = '';
+          let calls = 0;
+          while (offset !== null) {
+            expect(++calls, label).toBeLessThanOrEqual(bytes.length);
+            const r = await callTool(client, 'volume_read', { volume: 'data', path: '/t.txt', offset, length });
+            const sc = r.structuredContent!;
+            expect(sc.encoding, label).toBe('utf-8');
+            expect(sc.content as string, label).not.toContain('\uFFFD');
+            if (sc.next_offset !== null) expect(sc.next_offset as number, label).toBeGreaterThan(offset);
+            got += sc.content;
+            offset = sc.next_offset as number | null;
+          }
+          // From a character boundary the pages rebuild the text exactly.
+          if ((bytes[from] & 0xc0) !== 0x80) expect(got, label).toBe(new TextDecoder().decode(bytes.subarray(from)));
+        }
+      }
+      await close();
+    }
+  });
+
+  it('volume_read reports where its text starts, and a NUL past the window does not make text binary', async () => {
+    const bytes = new TextEncoder().encode('éa\u0000xyz');
+    const { client, close } = await connectServer(api({ '/t.txt': bytes }).pt, { permissions: ALL_PERMISSIONS });
+    const r = await callTool(client, 'volume_read', { volume: 'data', path: '/t.txt', length: 2 });
+    expect(r.structuredContent).toMatchObject({ encoding: 'utf-8', content: 'é', offset: 0, next_offset: 2 });
+    const mid = await callTool(client, 'volume_read', { volume: 'data', path: '/t.txt', offset: 1, length: 1 });
+    expect(mid.structuredContent).toMatchObject({ encoding: 'utf-8', content: 'a', offset: 2, next_offset: 3 });
+    await close();
+  });
+
   it('volume_ls hands back a cursor and the commit to pin it to', async () => {
     const { client, close } = await connectServer(api({}).pt, { permissions: ALL_PERMISSIONS });
     const r = await callTool(client, 'volume_ls', { volume: 'data', limit: 1 });
