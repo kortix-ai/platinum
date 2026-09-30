@@ -145,6 +145,8 @@ type Mount struct {
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
 	holdUntil atomic.Int64
+	holdMu    sync.Mutex
+	holds     map[string]int64 // holder -> until (unix nanos); holdUntil is their max
 
 	flushCh  chan struct{}
 	commitCh chan *commitWaiter
@@ -679,13 +681,35 @@ var stopDevice = func(d *ublk.Device) error { return d.Stop() }
 // MaxHold bounds a commit hold, whatever the caller asks.
 const MaxHold = 60 * time.Second
 
-// Hold keeps commits from starting for d (0 ends a hold).
-func (m *Mount) Hold(d time.Duration) {
+// Hold keeps commits from starting for d (0 ends a hold), as the unnamed holder.
+func (m *Mount) Hold(d time.Duration) { m.HoldFor("", d) }
+
+// HoldFor keeps commits from starting for d on behalf of holder; 0 ends that
+// holder's hold only. Commits wait while any holder's hold lasts: a drive-mode
+// sync finishing inside a discarding detach must not release the detach's
+// hold (its flush would then commit the writes being discarded), nor a busy
+// detach giving up end a sync's hold mid-write.
+func (m *Mount) HoldFor(holder string, d time.Duration) {
+	m.holdMu.Lock()
+	defer m.holdMu.Unlock()
+	now := time.Now().UnixNano()
 	if d <= 0 {
-		m.holdUntil.Store(0)
-		return
+		delete(m.holds, holder)
+	} else {
+		if m.holds == nil {
+			m.holds = map[string]int64{}
+		}
+		m.holds[holder] = time.Now().Add(min(d, MaxHold)).UnixNano()
 	}
-	m.holdUntil.Store(time.Now().Add(min(d, MaxHold)).UnixNano())
+	var until int64
+	for h, u := range m.holds {
+		if u <= now {
+			delete(m.holds, h)
+			continue
+		}
+		until = max(until, u)
+	}
+	m.holdUntil.Store(until)
 }
 
 func (m *Mount) held(now time.Time) bool {

@@ -62,3 +62,29 @@ func TestDiscardingCloseNeverCommitsTheHeldFlush(t *testing.T) {
 		}
 	}
 }
+
+// Holds are per holder: a drive-mode sync ending inside a discarding
+// detach's hold must not release it, nor the detach giving up end the sync's.
+func TestHoldsAreReleasedByTheirOwnHolderOnly(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	now := time.Now()
+	m.HoldFor("detach:sbx", MaxHold)
+	m.HoldFor("sync:1", MaxHold)
+	m.HoldFor("sync:1", 0)
+	if !m.held(now) {
+		t.Fatal("the sync's release ended the detach's hold")
+	}
+	m.HoldFor("sync:2", MaxHold)
+	m.HoldFor("detach:sbx", 0)
+	if !m.held(now) {
+		t.Fatal("the detach's release ended the sync's hold")
+	}
+	m.HoldFor("sync:2", 0)
+	if m.held(now) {
+		t.Fatal("held with no holder left")
+	}
+	m.Hold(20 * time.Millisecond) // the unnamed holder, and it expires
+	if !m.held(time.Now()) || m.held(time.Now().Add(50*time.Millisecond)) {
+		t.Fatal("an unnamed hold neither holds nor expires as before")
+	}
+}

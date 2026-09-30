@@ -608,8 +608,9 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	// running when the hold lands still finishes; the close below waits for
 	// it, so it is on the volume before this command answers.
 	held := false
+	holder := "detach:" + p.SandboxID
 	if discard && !mi.ReadOnly && !mi.Closed {
-		if err := c.Hold(ctx, p.MountID, mi.Generation, vold.MaxHold); err != nil {
+		if err := c.HoldAs(ctx, p.MountID, mi.Generation, holder, vold.MaxHold); err != nil {
 			log.Printf("[host-agent] %s: hold commits of %s for a discarding detach: %v", p.SandboxID, p.MountID, err)
 		} else {
 			held = true
@@ -618,7 +619,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	release := func() {
 		if held {
 			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = c.Hold(rctx, p.MountID, mi.Generation, 0)
+			_ = c.HoldAs(rctx, p.MountID, mi.Generation, holder, 0)
 			cancel()
 		}
 	}
