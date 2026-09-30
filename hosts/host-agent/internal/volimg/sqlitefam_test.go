@@ -1,6 +1,7 @@
 package volimg
 
 import (
+	"bytes"
 	"os"
 	"testing"
 )
@@ -43,6 +44,45 @@ func TestSQLiteSame(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("SQLiteSame = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A version's committed image is what a connection's checkpoint or rollback
+// leaves in the database file, byte for byte, and Alone only when the
+// sidecars add nothing.
+func TestSQLiteCommitted(t *testing.T) {
+	f := func(name string) SQLiteFile {
+		b, err := os.ReadFile("testdata/sqlite/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &BytesFile{Data: b}
+	}
+	for _, tc := range []struct {
+		name  string
+		in    SQLiteFiles
+		want  string
+		alone bool
+	}{
+		{"a WAL's committed frames", SQLiteFiles{DB: f("wal.db"), WAL: f("wal.db-wal")}, "wal-ckpt.db", false},
+		{"a hot journal rolled back", SQLiteFiles{DB: f("rb.db"), Journal: f("rb.db-journal")}, "rb-rolled.db", false},
+		{"a database with no sidecar", SQLiteFiles{DB: f("wal-ckpt.db")}, "wal-ckpt.db", true},
+		{"an empty WAL", SQLiteFiles{DB: f("wal-ckpt.db"), WAL: &BytesFile{}}, "wal-ckpt.db", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img, err := SQLiteCommitted(tc.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var b bytes.Buffer
+			if err := img.Write(&b, false); err != nil {
+				t.Fatal(err)
+			}
+			want := f(tc.want).(*BytesFile).Data
+			if !bytes.Equal(b.Bytes(), want) || img.Size != int64(len(want)) || img.Alone != tc.alone {
+				t.Fatalf("image: %d bytes (size %d, alone %v), want %s: %d bytes, alone %v", b.Len(), img.Size, img.Alone, tc.want, len(want), tc.alone)
 			}
 		})
 	}
