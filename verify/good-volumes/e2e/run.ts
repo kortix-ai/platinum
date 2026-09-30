@@ -1,4 +1,5 @@
 // Entry point: bun verify/good-volumes/e2e/run.ts [--list] [--only c01,rw-swarm] [--skip slow,chaos] [--bail]
+import { apiScenarios } from './scenarios/api';
 import { chaosScenarios } from './scenarios/chaos';
 import { contractScenarios } from './scenarios/contract';
 import { driveScenarios } from './scenarios/drive';
@@ -9,7 +10,7 @@ import { redteamScenarios } from './scenarios/redteam';
 import { rebuildScenarios } from './scenarios/rebuild';
 import { runScenarios } from './lib/harness';
 
-const all = [...contractScenarios, ...driveScenarios, ...drive2Scenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios]
+const all = [...apiScenarios, ...contractScenarios, ...driveScenarios, ...drive2Scenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios]
   .sort((a, b) => (a.id < b.id ? -1 : 1));
 
 const args = process.argv.slice(2);
