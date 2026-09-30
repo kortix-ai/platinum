@@ -80,6 +80,12 @@ type mountState struct {
 	// drive-mode catch-up writes head's files through it. MountedCommit is
 	// then the commit whose files the view shows.
 	LocalWrites bool `json:"localWrites,omitempty"`
+	// Toward are the commits a view's catch-up began writing and did not
+	// finish (it failed part way, or the host-agent stopped under it): the
+	// view shows MountedCommit's files except where one of these changed
+	// them, which may be at that commit's version. The next catch-up
+	// rewrites those paths too. A finished catch-up clears them.
+	Toward []CommitRef `json:"toward,omitempty"`
 }
 
 // writable reports whether the device takes writes: every read/write mount,
@@ -203,7 +209,24 @@ func (m *Mount) SetMounted(ref CommitRef) error {
 	}
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
-	m.st.MountedCommit = ref
+	m.st.MountedCommit, m.st.Toward = ref, nil
+	return m.saveStateLocked()
+}
+
+// AddToward records, before a view's catch-up writes anything, the commit
+// it moves toward (mountState.Toward).
+func (m *Mount) AddToward(ref CommitRef) error {
+	if !m.st.LocalWrites {
+		return ErrReadOnly
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	for _, t := range m.st.Toward {
+		if t.CommitID == ref.CommitID {
+			return nil
+		}
+	}
+	m.st.Toward = append(m.st.Toward, ref)
 	return m.saveStateLocked()
 }
 

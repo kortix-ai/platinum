@@ -36,6 +36,8 @@ type MountInfo struct {
 	// View: a read-only view whose device takes a catch-up's writes; Mounted
 	// is then the commit its files show.
 	View bool `json:"view,omitempty"`
+	// Toward: a view's unfinished catch-ups (mountState.Toward).
+	Toward []CommitRef `json:"toward,omitempty"`
 	// PendingJobIDs are the merge jobs of side commits not yet seen on head.
 	PendingJobIDs []string `json:"pendingJobIds,omitempty"`
 }
@@ -47,7 +49,7 @@ func (m *Mount) Info() MountInfo {
 	defer m.stMu.Unlock()
 	mi := MountInfo{MountStats: s, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID, MountPath: m.st.MountPath,
 		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan,
-		View: m.st.LocalWrites}
+		View: m.st.LocalWrites, Toward: append([]CommitRef(nil), m.st.Toward...)}
 	for _, j := range m.st.PendingJobs {
 		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
 	}
@@ -152,8 +154,10 @@ type genReq struct {
 	HoldMs int64 `json:"holdMs,omitempty"`
 	// KeepView (close): keep a read-only view's overlay for a memory resume.
 	KeepView bool `json:"keepView,omitempty"`
-	// Ref (POST mounts/<id>/mounted): the commit a read-only view now shows.
-	Ref *CommitRef `json:"ref,omitempty"`
+	// Ref (POST mounts/<id>/mounted): the commit a read-only view now shows,
+	// or with Toward, the one its catch-up is about to write.
+	Ref    *CommitRef `json:"ref,omitempty"`
+	Toward bool       `json:"toward,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -342,7 +346,11 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			writeErr(w, fmt.Errorf("vold: mounted needs a ref"))
 			return
 		}
-		if err := m.SetMounted(*req.Ref); err != nil {
+		set := m.SetMounted
+		if req.Toward {
+			set = m.AddToward
+		}
+		if err := set(*req.Ref); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -574,6 +582,12 @@ func (c *Client) CloseStoppedForResume(ctx context.Context, id string, gen int) 
 // SetMounted records the commit a read-only view now shows.
 func (c *Client) SetMounted(ctx context.Context, id string, gen int, ref CommitRef) error {
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/mounted", genReq{Gen: gen, Ref: &ref}, nil)
+}
+
+// AddToward records the commit a read-only view's catch-up is about to
+// write (see MountInfo.Toward).
+func (c *Client) AddToward(ctx context.Context, id string, gen int, ref CommitRef) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/mounted", genReq{Gen: gen, Ref: &ref, Toward: true}, nil)
 }
 
 func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error) {

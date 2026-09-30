@@ -548,3 +548,29 @@ func TestReadOnlyViewKeepsItsOverlayOnlyForAResume(t *testing.T) {
 		}
 	}
 }
+
+// A view's catch-up says what it moves toward before it writes, durably, so
+// one that stops part way (even with the host-agent) is retraced by the
+// next; the one that finishes clears it.
+func TestReadOnlyViewRemembersAnUnfinishedCatchUp(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.ReadOnly, m.st.LocalWrites = true, true
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	b, c := CommitRef{CommitID: "vc_b"}, CommitRef{CommitID: "vc_c"}
+	for _, ref := range []CommitRef{b, b} {
+		if err := m.AddToward(ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readState(t, m.dir).Toward; len(got) != 1 || got[0].CommitID != "vc_b" || len(m.Info().Toward) != 1 {
+		t.Fatalf("toward on disk: %+v", got)
+	}
+	if err := m.SetMounted(c); err != nil {
+		t.Fatal(err)
+	}
+	if st := readState(t, m.dir); len(st.Toward) != 0 || st.MountedCommit.CommitID != "vc_c" {
+		t.Fatalf("after the catch-up: %+v", st)
+	}
+}

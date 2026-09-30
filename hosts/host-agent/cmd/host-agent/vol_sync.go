@@ -498,7 +498,12 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// One device change at a time: an explicit pull swaps this disk.
 	lk, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	lk.(*sync.Mutex).Lock()
-	defer lk.(*sync.Mutex).Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			lk.(*sync.Mutex).Unlock()
+		}
+	}()
 	c := volClient()
 	gw := volGW.Load()
 	if c == nil || gw == nil {
@@ -510,6 +515,14 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		return nil, &vold.CodedError{Code: "commit_failed", Msg: "sync: the mount changed device meanwhile; retrying", Retryable: true}
 	} else {
 		mi = cur
+	}
+	if len(mi.Toward) >= volViewMaxToward {
+		// Catch-ups kept failing part way: rather than retrace them all,
+		// the view gets head's disk.
+		log.Printf("[host-agent] %s: sync %s: %d unfinished catch-ups; swapping the view's disk", sandboxID, mountID, len(mi.Toward))
+		lk.(*sync.Mutex).Unlock()
+		locked = false
+		return volPullView(ctx, sandboxID, mountID)
 	}
 	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
 	if err != nil || hr.Head.ImageSha == "" {
@@ -525,7 +538,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			BaseCommitID: mi.BaseCommitID, DeviceID: mi.Device.CHID, Serial: mi.Device.Serial})
 	}
 	out := map[string]any{"mountedCommitId": shown.CommitID, "applied": 0, "conflicts": 0}
-	if h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha {
+	if len(mi.Toward) == 0 && (h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha) {
 		report() // clears an error an earlier attempt left
 		return out, nil
 	}
@@ -539,53 +552,120 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if err != nil {
 		return nil, fmt.Errorf("sync: head index: %w", err)
 	}
-	_ = volimg.PrefetchDiff(ctx, sIdx, hIdx)
-	changes, err := volimg.Diff(ctx, sIdx, hIdx)
+	var towardIdx []*volimg.Index
+	for _, t := range mi.Toward {
+		if t.CommitID == h.CommitID || t.CommitID == shown.CommitID {
+			continue // its paths are in the diff to head already
+		}
+		x, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(t))
+		if err != nil {
+			return nil, fmt.Errorf("sync: unfinished catch-up's index: %w", err)
+		}
+		towardIdx = append(towardIdx, x)
+	}
+	changes, err := volViewChanges(ctx, sIdx, hIdx, towardIdx)
 	if err != nil {
 		return nil, fmt.Errorf("sync: diff: %w", err)
 	}
 	steps.mark("diff")
+	// From the first write on the view is part way to head until the last
+	// lands: said first, so a catch-up that stops anywhere (an error, the
+	// host-agent going away) leaves the next one what to retrace.
+	if err := c.AddToward(ctx, mountID, mi.Generation, h); err != nil {
+		return nil, fmt.Errorf("sync: record the catch-up: %w", err)
+	}
 
 	// Deletes deepest first, then directories shallowest first (batch 1);
 	// files are staged into the directories that now exist, then renamed
-	// into place with the symlinks (batch 2).
-	//
-	// SQLite: a database never pairs with the other version of its -wal or
-	// -journal. When both change, the old sidecar goes in batch 1 (the
-	// database alone is its last checkpoint) and the new one lands after the
-	// database. "-shm" is never touched: readers map it and SQLite rebuilds it.
+	// into place with the symlinks and the SQLite databases (batch 2).
+	// A database and its sidecars are one "sqlite" op (volViewSQLite),
+	// never a file each: a database beside the other version's -wal or
+	// -journal is a corrupt one. A database head removes goes before the
+	// deletes, so a removed directory never takes its files in any order.
+	fams, err := volSQLiteFamilies(ctx, sIdx, hIdx, changes)
+	if err != nil {
+		return nil, fmt.Errorf("sync: sqlite: %w", err)
+	}
 	var dels, writes []volimg.Change
-	fileChanged := map[string]bool{}
 	for _, ch := range changes {
-		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) || strings.HasSuffix(ch.Path, "-shm") {
+		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) || volimg.IsSQLiteShm(ch.Path) || fams.has(ch.Path) {
 			continue
 		}
 		if ch.Del {
 			dels = append(dels, ch)
 		} else {
 			writes = append(writes, ch)
-			fileChanged[ch.Path] = ch.M.Type == volimg.TypeFile
 		}
-	}
-	pairedSidecar := func(p string) bool {
-		for _, s := range []string{"-wal", "-journal"} {
-			if strings.HasSuffix(p, s) && fileChanged[strings.TrimSuffix(p, s)] {
-				return true
-			}
-		}
-		return false
 	}
 	sort.SliceStable(dels, func(i, j int) bool { return volimg.Depth(dels[i].Path) > volimg.Depth(dels[j].Path) })
 	sort.SliceStable(writes, func(i, j int) bool { return volimg.Depth(writes[i].Path) < volimg.Depth(writes[j].Path) })
 	var first, second []volApplyOp
 	var files []*volimg.Entry
+	var x, sx *volimg.ImageMap
+	headImg := func() (*volimg.ImageMap, error) {
+		if x == nil {
+			m, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(h))
+			if err != nil {
+				return nil, fmt.Errorf("sync: head image: %w", err)
+			}
+			x = m
+		}
+		return x, nil
+	}
+	gfs := volGuestFS{sandboxID: sandboxID, root: view}
+	var staged []string
+	dropStaged := func() {
+		if len(staged) == 0 {
+			return
+		}
+		ops := make([]volApplyOp, len(staged))
+		for i, p := range staged {
+			ops[i] = volApplyOp{Op: "rm", Path: p}
+		}
+		rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = g.Apply(rctx, sandboxID, view, ops)
+	}
+	n := 0
+	stage := func(p string, e *volimg.Entry, size int64, body func(io.Writer) error) (string, error) {
+		n++
+		tmp := volimg.Join(volimg.ParentOf(p), fmt.Sprintf(".pt-repl.view%x-%d.tmp", time.Now().UnixNano(), n))
+		timeout := 30*time.Second + time.Duration(size/(8<<20))*time.Second
+		r, err := gfs.call(ctx, volGuestFileReq{Op: "replace_file", Path: gfs.abs(tmp), Size: size, Mode: e.Mode & 0o7777}, body, timeout)
+		if err == nil && !r.OK {
+			err = fmt.Errorf("guest write %s: %s", p, r.Error)
+		}
+		if err != nil {
+			return "", err
+		}
+		staged = append(staged, tmp)
+		return tmp, nil
+	}
+	sqlSrc := volSQLiteSrc{
+		m: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
+			if sx == nil {
+				m, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(shown))
+				if err != nil {
+					return nil, fmt.Errorf("sync: view image: %w", err)
+				}
+				sx = m
+			}
+			return newVolImageFile(ctx, gw, mi.OrgID, sx, e), nil
+		},
+		h: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
+			m, err := headImg()
+			if err != nil {
+				return nil, err
+			}
+			return newVolImageFile(ctx, gw, mi.OrgID, m, e), nil
+		},
+	}
+	famGone, famRest := fams.split()
+	for _, f := range famGone {
+		first = append(first, volApplyOp{Op: "sqlite", Path: f.key})
+	}
 	for _, ch := range dels {
 		first = append(first, volApplyOp{Op: "rm", Path: ch.Path})
-	}
-	for _, ch := range writes {
-		if fileChanged[ch.Path] && pairedSidecar(ch.Path) {
-			first = append(first, volApplyOp{Op: "rm", Path: ch.Path})
-		}
 	}
 	for _, ch := range writes {
 		e := ch.M
@@ -601,7 +681,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		}
 		*applied++
 	}
-	*applied += len(dels)
+	*applied += len(dels) + len(fams)
 	failed := 0
 	apply := func(ops []volApplyOp) error {
 		const chunk = 512
@@ -623,44 +703,28 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if err := apply(first); err != nil {
 		return nil, fmt.Errorf("sync: %w", err)
 	}
-	var x *volimg.ImageMap
-	if len(files) > 0 {
-		if x, err = volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(h)); err != nil {
-			return nil, fmt.Errorf("sync: head image: %w", err)
-		}
-	}
-	gfs := volGuestFS{sandboxID: sandboxID, root: view}
-	var staged []string
-	dropStaged := func() {
-		if len(staged) == 0 {
-			return
-		}
-		ops := make([]volApplyOp, len(staged))
-		for i, p := range staged {
-			ops[i] = volApplyOp{Op: "rm", Path: p}
-		}
-		rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, _ = g.Apply(rctx, sandboxID, view, ops)
-	}
-	for i, e := range files {
-		tmp := volimg.Join(volimg.ParentOf(e.Path), fmt.Sprintf(".pt-repl.view%x-%d.tmp", time.Now().UnixNano(), i))
-		timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
-		r, err := gfs.call(ctx, volGuestFileReq{Op: "replace_file", Path: gfs.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, func(w io.Writer) error {
-			return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
-		}, timeout)
-		if err == nil && !r.OK {
-			err = fmt.Errorf("guest write %s: %s", e.Path, r.Error)
+	for _, e := range files {
+		m, err := headImg()
+		if err == nil {
+			var tmp string
+			tmp, err = stage(e.Path, e, int64(e.Size), func(w io.Writer) error { return gw.Read(ctx, mi.OrgID, m, e, 0, int64(e.Size), w) })
+			if err == nil {
+				second = append(second, volApplyOp{Op: "rename", Path: e.Path, From: tmp, Mode: e.Mode & 0o7777, UID: int(e.UID), GID: int(e.GID), MtimeNs: e.MtimeNs})
+			}
 		}
 		if err != nil {
 			dropStaged()
 			return nil, fmt.Errorf("sync: %w", err)
 		}
-		staged = append(staged, tmp)
-		second = append(second, volApplyOp{Op: "rename", Path: e.Path, From: tmp, Mode: e.Mode & 0o7777, UID: int(e.UID), GID: int(e.GID), MtimeNs: e.MtimeNs})
 	}
-	// A database's new -wal or -journal lands after the database.
-	sort.SliceStable(second, func(i, j int) bool { return !pairedSidecar(second[i].Path) && pairedSidecar(second[j].Path) })
+	for _, f := range famRest {
+		op, err := volViewSQLite(f, sqlSrc, stage)
+		if err != nil {
+			dropStaged()
+			return nil, fmt.Errorf("sync: %w", err)
+		}
+		second = append(second, op)
+	}
 	steps.mark("stage")
 	if err := apply(second); err != nil {
 		dropStaged()
@@ -668,8 +732,9 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	}
 	steps.mark("apply")
 	if failed > 0 {
-		// The view stays at what it showed: the next sync diffs from there
-		// and writes every change again.
+		// The view stays at what it showed, part way to head (Toward): the
+		// next sync diffs from there and writes every change again, and
+		// every path this one may have changed.
 		return nil, fmt.Errorf("sync: %d of %d changes could not be applied to the read-only view", failed, len(first)+len(second))
 	}
 	if err := c.SetMounted(ctx, mountID, mi.Generation, h); err != nil {
@@ -679,6 +744,120 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	report()
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
 	return out, nil
+}
+
+// volViewMaxToward bounds the unfinished catch-ups a view retraces; past it
+// the view's disk is swapped for head's.
+const volViewMaxToward = 8
+
+// volViewChanges is what a view's catch-up writes: every change from the
+// commit it shows to head, and every path an unfinished catch-up (toward)
+// changed, which may hold that commit's version now. Those are brought to
+// head's version too (removed where head has none), even where head and
+// the shown commit agree: that is how a catch-up that stopped part way is
+// undone.
+func volViewChanges(ctx context.Context, shown, head *volimg.Index, toward []*volimg.Index) ([]volimg.Change, error) {
+	changes, err := volimg.Diff(ctx, shown, head)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(changes))
+	for _, ch := range changes {
+		seen[ch.Path] = true
+	}
+	for _, t := range toward {
+		tc, err := volimg.Diff(ctx, shown, t)
+		if err != nil {
+			return nil, err
+		}
+		for _, ch := range tc {
+			if seen[ch.Path] {
+				continue
+			}
+			seen[ch.Path] = true
+			he, inHead, err := head.Lookup(ctx, ch.Path)
+			if err != nil {
+				return nil, err
+			}
+			was := ch.M // what the path may hold now
+			if was == nil {
+				was = ch.B
+			}
+			if inHead {
+				changes = append(changes, volimg.Change{Path: ch.Path, B: was, M: he})
+			} else {
+				changes = append(changes, volimg.Change{Path: ch.Path, Del: true, B: was})
+			}
+		}
+	}
+	return changes, nil
+}
+
+// volViewSQLite is the "sqlite" op (the in-VM agent's volApplySQLite) that
+// brings a database in a view to head's version. Head's version goes in as
+// its committed content, one database file with the rollback journal's
+// header (volimg.SQLiteImage): a reader that cannot create the -wal and
+// -shm on a read-only mount opens no WAL-mode database. The shown version's
+// committed content goes with it when its sidecars add to its database, for
+// a view that still has them; files that do not read as SQLite go as they
+// are.
+func volViewSQLite(f *volSQLiteFam, src volSQLiteSrc, stage func(p string, e *volimg.Entry, size int64, body func(io.Writer) error) (string, error)) (volApplyOp, error) {
+	mem := volimg.SQLiteMembers(f.key)
+	h0 := f.h[0]
+	if h0 == nil {
+		// Sidecars head has without their database: nothing SQLite opens.
+		return volApplyOp{Op: "sqlite", Path: f.key}, nil
+	}
+	op := volApplyOp{Op: "sqlite", Path: f.key, Mode: h0.Mode & 0o7777, UID: int(h0.UID), GID: int(h0.GID)}
+	for _, e := range f.h {
+		if e != nil {
+			op.MtimeNs = max(op.MtimeNs, e.MtimeNs)
+		}
+	}
+	op.Sides = []int64{-1, -1}
+	for i := 1; i < 3; i++ {
+		if f.m[i] != nil {
+			op.Sides[i-1] = int64(f.m[i].Size)
+		}
+	}
+	hImg, err := volSQLiteImage(src.h, f.h)
+	if errors.Is(err, volimg.ErrNotSQLite) {
+		op.Exact = true
+		for i, dst := range []*string{&op.From, &op.Wal, &op.Journal} {
+			e := f.h[i]
+			if e == nil {
+				continue
+			}
+			r, err := src.h(e)
+			if err != nil {
+				return op, err
+			}
+			tmp, err := stage(mem[i], e, int64(e.Size), func(w io.Writer) error {
+				_, err := io.Copy(w, io.NewSectionReader(r, 0, r.Size()))
+				return err
+			})
+			if err != nil {
+				return op, err
+			}
+			*dst = tmp
+		}
+		return op, nil
+	} else if err != nil {
+		return op, err
+	}
+	if f.m[0] != nil && (f.m[1] != nil || f.m[2] != nil) {
+		if oImg, err := volSQLiteImage(src.m, f.m); err == nil {
+			if oImg.Alone {
+				op.Plain = true
+			} else if op.Old, err = stage(f.key, f.m[0], oImg.Size, func(w io.Writer) error { return oImg.Write(w, true) }); err != nil {
+				return op, err
+			}
+		} else if !errors.Is(err, volimg.ErrNotSQLite) {
+			return op, err
+		}
+	}
+	op.From, err = stage(f.key, h0, hImg.Size, func(w io.Writer) error { return hImg.Write(w, true) })
+	return op, err
 }
 
 // volPullView is the catch-up of a read-only mount that is not a view (an
