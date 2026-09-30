@@ -169,7 +169,9 @@ test('the upsert refuses to drag a settled invoice back to draft/open', async ()
   await upsertInvoice(INVOICE(), { orgId: 'org_a' });
   const sqlText = inserts()[0].sql;
   expect(sqlText).toContain('ON CONFLICT (id) DO UPDATE');
-  expect(sqlText).toMatch(/WHEN billing_invoices\.status IN \('paid', 'void', 'uncollectible'\)/);
+  // Forward-only: paid and void are final; uncollectible can only become paid.
+  expect(sqlText).toMatch(/WHEN billing_invoices\.status IN \('paid', 'void'\) THEN billing_invoices\.status/);
+  expect(sqlText).toMatch(/WHEN billing_invoices\.status = 'uncollectible' AND EXCLUDED\.status <> 'paid'/);
   // and the paid figure only ever grows
   expect(sqlText).toContain('GREATEST(billing_invoices.amount_paid_cents, EXCLUDED.amount_paid_cents)');
 });
