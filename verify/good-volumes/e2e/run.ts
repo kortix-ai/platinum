@@ -6,10 +6,11 @@ import { drive2Scenarios } from './scenarios/drive2';
 import { perfScenarios } from './scenarios/perf';
 import { realWorldScenarios } from './scenarios/realworld';
 import { redteamScenarios } from './scenarios/redteam';
+import { uploadScenarios } from './scenarios/uploads';
 import { rebuildScenarios } from './scenarios/rebuild';
 import { runScenarios } from './lib/harness';
 
-const all = [...contractScenarios, ...driveScenarios, ...drive2Scenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios]
+const all = [...contractScenarios, ...driveScenarios, ...drive2Scenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios, ...uploadScenarios]
   .sort((a, b) => (a.id < b.id ? -1 : 1));
 
 const args = process.argv.slice(2);
