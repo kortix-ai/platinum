@@ -489,7 +489,7 @@ const cp = defineCommand({
           if (!recursive) throw new CliError(`${src} is a directory`, 'pass -r');
           const got = await downloadTree(from, s.path, stage, st.commit_id);
           warnSkipped('symlinks or special files', got.skipped);
-          const target = d.path.endsWith('/') ? posix.join(d.path, posix.basename(s.path) || s.volume) : d.path;
+          const target = await remoteTarget(to, d.path, posix.basename(s.path) || s.volume);
           const r = await call(() => to.files.upload((up) => { up.dir(stage, target); }, { overwrite }));
           return reportCommit(ctx, `${src} → ${d.volume}:${target} (${r.files} files, ${size(r.uploaded_bytes)} sent)`, r, { dst: target });
         }
@@ -519,7 +519,7 @@ const cp = defineCommand({
       if (!existsSync(src)) throw new CliError(`${src}: no such file or directory`);
       if (isDir(src)) {
         if (!recursive) throw new CliError(`${src} is a directory`, 'pass -r');
-        const target = d.path.endsWith('/') ? posix.join(d.path, basename(src.replace(/\/+$/, ''))) : d.path;
+        const target = await remoteTarget(v, d.path, basename(src.replace(/\/+$/, '')));
         warnSkipped('symlinks or special files', unsupportedLocal(src));
         const sp = spinner(`uploading ${src}`);
         const r = await call(() => v.files.upload((up) => { up.dir(src, target); }, { overwrite })).finally(() => sp.stop());

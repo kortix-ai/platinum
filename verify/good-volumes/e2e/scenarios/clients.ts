@@ -109,9 +109,16 @@ const writes: Scenario = {
     await ok(ctx, ['vol', 'cp', `${a.name}:/h.txt`, `${a.name}:/d/`, '--overwrite']);
     await ok(ctx, ['vol', 'mv', `${a.name}:/j.txt`, `${a.name}:/d`]);
     await ok(ctx, ['vol', 'cp', local, `${a.name}:`]);
+    // A folder copied onto an existing folder lands inside it too, from disk and from another volume.
+    mkdirSync(join(dir, 'tree'));
+    writeFileSync(join(dir, 'tree', 'x'), 'x');
+    await ok(ctx, ['vol', 'cp', '-r', join(dir, 'tree'), `${a.name}:/d`]);
+    const b = await vol(ctx, 'w2');
+    await upload(ctx.api, b.id, [{ path: '/src/y', data: enc('y') }]);
+    await ok(ctx, ['vol', 'cp', '-r', `${b.name}:/src`, `${a.name}:/d`]);
     const bad = await pt(ctx, ['vol', 'cp', '-', `${a.name}:/e/`], 'x');
     ctx.check(bad.code !== 0, 'stdin to a folder path is refused');
-    ctx.eq((await paths(ctx, a.id)).filter((p) => p !== '/lost+found'), ['/d', '/d/h.txt', '/d/j.txt', '/d/keep', '/d/local.txt', '/h.txt', '/local.txt'],
+    ctx.eq((await paths(ctx, a.id)).filter((p) => p !== '/lost+found'), ['/d', '/d/h.txt', '/d/j.txt', '/d/keep', '/d/local.txt', '/d/src', '/d/src/y', '/d/tree', '/d/tree/x', '/h.txt', '/local.txt'],
       'every copy landed inside /d, and /d is still a folder');
 
     for (const args of [['--limit', '0'], ['--limit', 'abc'], ['--before', 'bogus'], ['--before', `vc_${'0'.repeat(26)}`]]) {
