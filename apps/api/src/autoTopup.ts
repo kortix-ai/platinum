@@ -886,14 +886,19 @@ async function settleSucceeded(
 }
 
 async function settleRequiresAction(orgId: string, attemptId: string, piId: string | null, status: string): Promise<void> {
-  await db.execute(sql`
+  // Only an attempt still in flight can come to need authentication. A settled
+  // or customer-canceled one is history: a late event must not reopen it and
+  // pause an org the customer already re-armed.
+  const moved = await db.execute(sql`
     UPDATE topup_attempts
        SET state = 'requires_action', failure_code = 'authentication_required',
            failure_message = ${`PaymentIntent status ${status}`},
            stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
            settled_at = COALESCE(settled_at, now()), updated_at = now()
-     WHERE id = ${attemptId}
-  `);
+     WHERE id = ${attemptId} AND state NOT IN ('succeeded', 'failed', 'canceled')
+     RETURNING id
+  `) as any[];
+  if (!moved.length) return;
   // SCA cannot be completed by a background sweep — only the customer, on-session.
   await suspendAutoTopup(orgId, 'authentication required');
   await notifySuspended(orgId, 'authentication required', 'topup_requires_action');
@@ -1125,6 +1130,14 @@ export async function reconcileTopupFailed(pi: any, eventId: string): Promise<vo
     // A later failure event for an already-granted attempt would be Stripe
     // re-ordering; do not un-grant. Money already moved and is reconciled.
     console.warn(`[topup] ${eventId}: ignoring payment_failed for already-succeeded attempt ${attemptId}`);
+    return;
+  }
+  if (attempt.state === 'failed' || attempt.state === 'canceled') {
+    // Already settled: the sweep recorded this decline (and paused), or the
+    // customer has since re-armed and the attempt was canceled. Re-applying a
+    // stale or resent event paused auto top-up again AFTER the customer fixed
+    // their card (reproduced with a resent payment_failed).
+    console.log(`[topup] ${eventId}: payment_failed for already-${attempt.state} attempt ${attemptId} — nothing to do`);
     return;
   }
   const err = pi?.last_payment_error ?? {};
