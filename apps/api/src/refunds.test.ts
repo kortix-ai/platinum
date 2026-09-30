@@ -105,6 +105,8 @@ mock.module('./db/client', () => ({
 }));
 
 mock.module('./credits', () => ({
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
+  suspendAutoTopup: async () => {},
   applyCreditAdjustment: async (a: any) => {
     state.adjustCalls.push(a);
     return { applied: true, balanceMicros: -1234, ledgerId: 'cl_x' };
@@ -126,6 +128,7 @@ mock.module('./billingOrders', () => ({
 
 mock.module('./stripe', () => ({
   getStripe: () => ({
+    refunds: { retrieve: async (id: string) => ({ id }) },
     charges: { retrieve: async (id: string) => (state.chargeRetrieve ? state.chargeRetrieve(id) : { id, payment_intent: null, customer: null, metadata: {} }) },
     paymentIntents: { retrieve: async (id: string) => (state.piRetrieve ? state.piRetrieve(id) : { id, customer: null, metadata: {} }) },
     checkout: { sessions: { list: async (a: any) => (state.sessionList ? state.sessionList(a) : { data: [] }) } },

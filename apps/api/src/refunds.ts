@@ -54,7 +54,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
-import { applyCreditAdjustment } from './credits';
+import { applyCreditAdjustment, suspendAutoTopup } from './credits';
 import { maybeEvaluateOrg } from './tierUpgrade';
 import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState, type BillingOrder } from './billingOrders';
 
@@ -320,9 +320,17 @@ function centsToMicros(amount: unknown, currency: unknown, label: string): numbe
  * redelivery of either.
  */
 export async function handleRefund(event: any): Promise<void> {
-  const refund = event?.data?.object ?? {};
-  const refundId: string | undefined = refund.id;
+  const snapshot = event?.data?.object ?? {};
+  const refundId: string | undefined = snapshot.id;
   if (!refundId) return;
+
+  // The event is a SNAPSHOT. A refund can go succeeded → failed days later (a
+  // closed card), and Stripe can deliver the older 'succeeded' after the newer
+  // 'failed'. Money follows the refund's CURRENT status, read from Stripe; a read
+  // failure throws so Stripe retries. The snapshot only fills in when Stripe
+  // gives no status at all.
+  const current: any = await getStripe().refunds.retrieve(refundId);
+  const refund = { ...snapshot, ...(current ?? {}), status: typeof current?.status === 'string' ? current.status : snapshot.status };
 
   // Only a SUCCEEDED refund has actually returned money. pending/failed/canceled
   // must not move the balance — a failed refund the customer never received
@@ -337,6 +345,9 @@ export async function handleRefund(event: any): Promise<void> {
         code: typeof refund.status === 'string' ? refund.status : null,
         message: typeof refund.failure_reason === 'string' ? refund.failure_reason : null,
       });
+      // The money never reached the customer, so a clawback taken while the
+      // refund read 'succeeded' has to be given back.
+      await reverseFailedRefundClawback(refundId, refund, event);
     }
     console.log(`[refunds] ${event.type} ${refundId} status=${refund.status} — no clawback yet`);
     return;
@@ -563,6 +574,10 @@ export async function handleDisputeCreated(event: any): Promise<void> {
     what: `dispute ${d.id}`,
   });
   if (res.orderId) await markOrderState(res.orderId, 'disputed');
+  // Stop charging the card that just charged back. Left running, auto top-up
+  // re-charged it every cooldown and each charge was disputed again (a fee and
+  // a card-network strike every time). A hold: only an operator lifts it.
+  await suspendAutoTopup(res.orgId, `dispute: ${d.id}`);
   await billingAudit({
     orgId: res.orgId,
     action: 'billing.dispute_created',
@@ -939,6 +954,45 @@ export async function grantedMicrosFor(res: {
     net: Math.max(0, num(rows[0]?.net)),
     gross: Math.max(0, num(rows[0]?.gross)),
   };
+}
+
+/**
+ * Give back the credit clawed for a refund that later FAILED or was CANCELED.
+ * Keyed `refund_reversal:<refund id>`, so a redelivery (or the refund.updated +
+ * refund.failed pair) returns it once. The row repeats the clawback's payment
+ * metadata, so grantedMicrosFor() sees the grant restored and a later genuine
+ * refund of the same payment still clamps correctly.
+ */
+async function reverseFailedRefundClawback(refundId: string, refund: any, event: any): Promise<void> {
+  const rows = await db.execute(sql`
+    SELECT org_id, amount_micros, cash_delta_cents, metadata
+      FROM credit_ledger WHERE idempotency_key = ${`refund:${refundId}`} LIMIT 1
+  `) as any[];
+  const claw = rows[0];
+  if (!claw || num(claw.amount_micros) >= 0) return;   // nothing was clawed
+  const md = (claw.metadata ?? {}) as Record<string, unknown>;
+  const adj = await applyCreditAdjustment({
+    orgId: claw.org_id,
+    amountMicros: -num(claw.amount_micros),
+    cashDeltaCents: claw.cash_delta_cents == null ? undefined : -Number(claw.cash_delta_cents),
+    type: 'refund',
+    idempotencyKey: `refund_reversal:${refundId}`,
+    externalRef: refundId,
+    description: 'Refund failed, credit returned',
+    actorType: 'stripe',
+    metadata: {
+      refund: refundId, reverses: `refund:${refundId}`, refund_status: refund.status,
+      payment_intent: md.payment_intent ?? null, checkout_session: md.checkout_session ?? null,
+      order_id: md.order_id ?? null, source_event: event?.type, event_id: event?.id,
+    },
+  });
+  await billingAudit({
+    orgId: claw.org_id, action: 'billing.refund_reversed', resourceType: 'refund', resourceId: refundId,
+    metadata: { returned_micros: -num(claw.amount_micros), refund_status: refund.status, applied: adj.applied, event_id: event?.id },
+    status: 'ok',
+  });
+  console.log(`[refunds] ${refundId} ${refund.status}: returned ${-num(claw.amount_micros)}µ$ to ${claw.org_id} applied=${adj.applied}`);
+  void maybeEvaluateOrg(claw.org_id);
 }
 
 /** Has this exact business key already moved money? Distinguishes a redelivery

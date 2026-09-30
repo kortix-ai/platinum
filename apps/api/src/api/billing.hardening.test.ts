@@ -99,6 +99,7 @@ mock.module('../tierUpgrade', () => ({
 }));
 
 mock.module('../credits', () => ({
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
   getAccount: async (orgId: string) => state.account ?? {
     orgId, balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null,
     autoTopupAmountMicros: null, autoTopupPaymentMethodId: null,

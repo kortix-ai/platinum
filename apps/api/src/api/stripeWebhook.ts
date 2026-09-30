@@ -69,6 +69,7 @@ export const MONEY_EVENTS: ReadonlySet<string> = new Set([
   'payment_intent.succeeded',
   'refund.created',
   'refund.updated',
+  'refund.failed',
   'charge.dispute.created',
   'charge.dispute.funds_withdrawn',
   'charge.dispute.funds_reinstated',
@@ -640,7 +641,8 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
       // refund.* rather than charge.refunded: refunds are partial-capable and
       // pass through pending/failed states, and only 'succeeded' means money moved.
       case 'refund.created':
-      case 'refund.updated': {
+      case 'refund.updated':
+      case 'refund.failed': {
         await handleRefund(event);
         break;
       }

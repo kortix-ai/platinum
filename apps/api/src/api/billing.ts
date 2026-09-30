@@ -25,7 +25,7 @@ import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
-import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
+import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
 import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
@@ -1025,6 +1025,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // An operator's or a chargeback's HOLD is not the customer's to lift: turning
+    // auto top-up back on here used to clear it, and the next sweep charged.
+    if (body.enabled && acct.autoTopupSuspendedAt && isAutoTopupHold(acct.autoTopupSuspendedReason)) {
+      return err(c, 409, 'auto_topup_on_hold', String(acct.autoTopupSuspendedReason).startsWith('dispute:')
+        ? 'A payment on this account was disputed, so automatic top-ups are on hold. Contact support to turn them back on.'
+        : 'Automatic top-ups are on hold for this account. Contact support to turn them back on.');
+    }
     await setAutoTopup(auth.orgId, body.enabled, thresholdMicros, amountMicros);
     // An explicit enable is the customer saying "I fixed it" — clear the circuit
     // breaker and release any attempt stuck in requires_action, which would

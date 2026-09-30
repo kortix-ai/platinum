@@ -35,7 +35,10 @@ const stripeState: {
   charge: (id: string) => any;
   pi: (id: string) => any;
   sessionsFor: (pi: string) => any[];
+  refund: (id: string) => any;
 } = {
+  // No status: handleRefund then falls back to the event snapshot.
+  refund: (id) => ({ id }),
   charge: (id) => ({ id, payment_intent: null, customer: null, metadata: {} }),
   pi: (id) => ({ id, customer: null, metadata: {} }),
   sessionsFor: () => [],
@@ -43,6 +46,7 @@ const stripeState: {
 
 mock.module('./stripe', () => ({
   getStripe: () => ({
+    refunds: { retrieve: async (id: string) => stripeState.refund(id) },
     charges: { retrieve: async (id: string) => stripeState.charge(id) },
     paymentIntents: { retrieve: async (id: string) => stripeState.pi(id) },
     checkout: {
@@ -62,8 +66,9 @@ mock.module('./stripe', () => ({
 }));
 
 const {
-  handleRefund, handleDisputeFundsWithdrawn, handleDisputeFundsReinstated, grantedMicrosFor,
+  handleRefund, handleDisputeFundsWithdrawn, handleDisputeFundsReinstated, grantedMicrosFor, handleDisputeCreated,
 } = await import('./refunds');
+const { suspendAutoTopup } = await import('./credits');
 const { grantFromCheckoutSession } = await import('./api/stripeWebhook');
 const { stripeWebhookHandler } = await import('./api/stripeWebhook');
 const { createOrder, attachSession } = await import('./billingOrders');
@@ -643,4 +648,41 @@ dbTest('one org\'s chargeback never reaches another org\'s identically-shaped pa
   expect(await balance(a)).toBe(600_000_000);
   expect(await balance(b)).toBe(600_000_000);
   expect(await rowsOfType(b, 'dispute')).toHaveLength(0);
+});
+
+dbTest('a refund that later FAILS gives its clawback back once, and a stale succeeded cannot take it again', async () => {
+  const org = await newOrg();
+  const { piId, sessionId } = await purchase(org, { chargeCents: 500, creditMicros: 5_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 500 });
+  const reId = uid('re');
+  stripeState.refund = (id) => ({ id, status: 'succeeded' });
+  await handleRefund(refund(piId, 500, reId));
+  expect(await balance(org)).toBe(0);
+
+  // Stripe now reports the refund failed (a closed card): the money never left.
+  stripeState.refund = (id) => ({ id, status: 'failed', failure_reason: 'expired_or_canceled_card' });
+  const failed = (type: string) => ({ ...refund(piId, 500, reId), type,
+    data: { object: { ...refund(piId, 500, reId).data.object, status: 'failed' } } });
+  await Promise.all([handleRefund(failed('refund.updated')), handleRefund(failed('refund.failed'))]);
+  await handleRefund(failed('refund.failed'));
+  expect(await balance(org)).toBe(5_000_000);
+  expect((await ledgerRow(org, `refund_reversal:${reId}`))?.amount_micros).toBe('5000000');
+
+  // An older 'succeeded' delivered after the failure is a stale snapshot.
+  await handleRefund(refund(piId, 500, reId));
+  expect(await balance(org)).toBe(5_000_000);
+  expect(await ledgerSum(org)).toBe(5_000_000);
+  stripeState.refund = (id) => ({ id });
+});
+
+dbTest('a dispute puts auto top-up on a hold that a later decline does not downgrade', async () => {
+  const org = await newOrg();
+  const { piId, sessionId } = await purchase(org, { chargeCents: 500, creditMicros: 5_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 500 });
+  const du = uid('du');
+  await handleDisputeCreated(dispute('charge.dispute.created', piId, 500, du));
+  const reason = async () => (await pg!`SELECT auto_topup_suspended_reason AS r FROM credit_accounts WHERE org_id = ${org}`)[0]?.r;
+  expect(await reason()).toBe(`dispute: ${du}`);
+  await suspendAutoTopup(org, 'card declined (insufficient_funds)');
+  expect(await reason()).toBe(`dispute: ${du}`);
 });
