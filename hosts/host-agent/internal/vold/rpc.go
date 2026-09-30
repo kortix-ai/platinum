@@ -33,6 +33,11 @@ type MountInfo struct {
 	Mounted   CommitRef `json:"mountedCommit"`
 	Policy    Policy    `json:"policy"`
 	Orphan    bool      `json:"orphan,omitempty"`
+	// View: a read-only view whose device takes a catch-up's writes; Mounted
+	// is then the commit its files show.
+	View bool `json:"view,omitempty"`
+	// Toward: a view's unfinished catch-ups (mountState.Toward).
+	Toward []CommitRef `json:"toward,omitempty"`
 	// PendingJobIDs are the merge jobs of side commits not yet seen on head.
 	PendingJobIDs []string `json:"pendingJobIds,omitempty"`
 }
@@ -43,7 +48,8 @@ func (m *Mount) Info() MountInfo {
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
 	mi := MountInfo{MountStats: s, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID, MountPath: m.st.MountPath,
-		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan}
+		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan,
+		View: m.st.LocalWrites, Toward: append([]CommitRef(nil), m.st.Toward...)}
 	for _, j := range m.st.PendingJobs {
 		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
 	}
@@ -146,6 +152,12 @@ type genReq struct {
 	Adopt []AdoptEntry `json:"adopt,omitempty"`
 	// HoldMs (POST mounts/<id>/hold): hold commits this long, 0 releases.
 	HoldMs int64 `json:"holdMs,omitempty"`
+	// KeepView (close): keep a read-only view's overlay for a memory resume.
+	KeepView bool `json:"keepView,omitempty"`
+	// Ref (POST mounts/<id>/mounted): the commit a read-only view now shows,
+	// or with Toward, the one its catch-up is about to write.
+	Ref    *CommitRef `json:"ref,omitempty"`
+	Toward bool       `json:"toward,omitempty"`
 	// Holder names whose hold HoldMs sets or releases ("" is the unnamed one).
 	Holder string `json:"holder,omitempty"`
 }
@@ -331,6 +343,20 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 	case "hold":
 		m.HoldFor(req.Holder, time.Duration(req.HoldMs)*time.Millisecond)
 		writeJSON(w, 200, map[string]any{})
+	case "mounted":
+		if req.Ref == nil {
+			writeErr(w, fmt.Errorf("vold: mounted needs a ref"))
+			return
+		}
+		set := m.SetMounted
+		if req.Toward {
+			set = m.AddToward
+		}
+		if err := set(*req.Ref); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{})
 	case "flush":
 		res, err := m.AwaitFlushed(r.Context())
 		if err != nil {
@@ -343,7 +369,7 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		if req.Orphan {
 			m.Orphan()
 		}
-		err := m.Close(r.Context(), CloseOpts{Discard: req.Discard})
+		err := m.Close(r.Context(), CloseOpts{Discard: req.Discard, KeepView: req.KeepView})
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -553,6 +579,23 @@ func (c *Client) Close(ctx context.Context, id string, gen int, discard, orphan 
 // still held is released without calling the guest.
 func (c *Client) CloseStopped(ctx context.Context, id string, gen int, orphan bool) (bool, error) {
 	return c.close(ctx, genReq{Gen: gen, Orphan: orphan, NoGuest: true}, id)
+}
+
+// CloseStoppedForResume is CloseStopped after a stop that saved the guest's
+// memory: a read-only view keeps its overlay for the resume on this host.
+func (c *Client) CloseStoppedForResume(ctx context.Context, id string, gen int) (bool, error) {
+	return c.close(ctx, genReq{Gen: gen, NoGuest: true, KeepView: true}, id)
+}
+
+// SetMounted records the commit a read-only view now shows.
+func (c *Client) SetMounted(ctx context.Context, id string, gen int, ref CommitRef) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/mounted", genReq{Gen: gen, Ref: &ref}, nil)
+}
+
+// AddToward records the commit a read-only view's catch-up is about to
+// write (see MountInfo.Toward).
+func (c *Client) AddToward(ctx context.Context, id string, gen int, ref CommitRef) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/mounted", genReq{Gen: gen, Ref: &ref, Toward: true}, nil)
 }
 
 func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error) {

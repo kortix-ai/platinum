@@ -305,8 +305,21 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 	}
 	d.mu.Lock()
 	d.mounts[key] = m
+	var stale []*Mount
+	for _, o := range d.mounts {
+		// A read-only view kept for a memory resume that a newer generation
+		// replaced: nothing can resume it any more.
+		if o.st.MountID == spec.MountID && o.st.Generation < spec.Generation && o.st.LocalWrites && o.closed.Load() {
+			stale = append(stale, o)
+		}
+	}
 	d.mu.Unlock()
 	m.startLoop()
+	for _, o := range stale {
+		log.Printf("[vold] %s: dropping the kept view of %s", key, o.key())
+		o.stopLoop()
+		d.retire(o)
+	}
 	return m, nil
 }
 
@@ -332,12 +345,13 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		JailDir: spec.JailDir, MountPath: spec.MountPath, Generation: spec.Generation, ReadOnly: spec.ReadOnly,
 		SubPath: spec.SubPath, S3Prefix: spec.S3Prefix, Policy: spec.Policy, MountedCommit: spec.Commit,
 		BaseCommitID: spec.Commit.CommitID, BaseRef: spec.Commit, NextEpoch: 1, DevID: -1, BootID: d.bootID,
+		LocalWrites: spec.ReadOnly && spec.View,
 	}
 	if m.st.BaseCommitID == "" {
 		m.st.BaseCommitID = spec.BaseCommitID
 	}
 	ls := &layerSet{base: img}
-	if !spec.ReadOnly {
+	if m.st.writable() {
 		e, err := openEpoch(dir, 1, img.SizeBytes)
 		if err != nil {
 			return nil, err
@@ -414,7 +428,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	// frozen newest first
 	sort.Slice(frozen, func(i, j int) bool { return frozen[i].id > frozen[j].id })
 	ls.frozen = frozen
-	if !m.st.ReadOnly && ls.active == nil {
+	if m.st.writable() && ls.active == nil {
 		e, err := openEpoch(dir, m.st.NextEpoch, base.SizeBytes)
 		if err != nil {
 			return nil, err
@@ -665,7 +679,7 @@ func (m *Mount) startDevice(recover bool) error {
 	}
 	if dev == nil {
 		dev, err = ublk.Create(ublk.Config{DevID: -1, Queues: m.d.cfg.Queues, Depth: m.d.cfg.Depth, MaxIO: m.d.cfg.MaxIO,
-			Size: size, ReadOnly: m.st.ReadOnly, Recovery: true}, m.handle)
+			Size: size, ReadOnly: !m.st.writable(), Recovery: true}, m.handle)
 		if err != nil {
 			return err
 		}
@@ -677,7 +691,7 @@ func (m *Mount) startDevice(recover bool) error {
 	}
 	m.dev = dev
 	chID, serial, node := DeviceNames(m.st.MountID, m.st.Generation, m.st.JailDir)
-	m.device = Device{NodePath: node, Serial: serial, CHID: chID, DevID: dev.ID, Major: maj, Minor: min, ReadOnly: m.st.ReadOnly}
+	m.device = Device{NodePath: node, Serial: serial, CHID: chID, DevID: dev.ID, Major: maj, Minor: min, ReadOnly: !m.st.writable()}
 	m.stMu.Lock()
 	m.st.DevID = dev.ID
 	m.st.BootID = m.d.bootID
