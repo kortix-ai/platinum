@@ -156,9 +156,11 @@ func (r *sqliteRig) src() volSQLiteSrc {
 }
 
 // run runs sets through volSQLiteScript in the directory.
-func (r *sqliteRig) run(sets []*volSQLiteSet) [][]volGuardResult {
+func (r *sqliteRig) run(sets []*volSQLiteSet, env ...string) [][]volGuardResult {
 	args, _ := volSQLiteArgs(sets, r.g.abs)
-	out, err := exec.Command("sh", append([]string{"-c", volSQLiteScript, "sh"}, args...)...).Output()
+	cmd := exec.Command("sh", append([]string{"-c", volSQLiteScript, "sh"}, args...)...)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.Output()
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -258,32 +260,61 @@ func TestVolSQLiteSetLeavesADatabaseInUse(t *testing.T) {
 		return m
 	}
 
-	// A reader with the database open (a connection keeps its file open).
-	set := plan()
-	py := exec.Command("python3", "-c", `import sqlite3,sys,time
+	// A reader with the database open (a connection keeps its file open),
+	// found by inode from fdinfo, by path without awk, and (as root) by
+	// inode from a process in another mount namespace that sees the
+	// database at another path.
+	reader := func(prefix []string, path string) (stop func()) {
+		py := exec.Command(prefix[0], append(prefix[1:], "python3", "-c", `import sqlite3,sys
 c=sqlite3.connect(sys.argv[1]); c.execute("select count(*) from t").fetchone()
-print("open", flush=True); sys.stdin.read()`, filepath.Join(r.dir, "x.db"))
-	in, _ := py.StdinPipe()
-	out, _ := py.StdoutPipe()
-	if err := py.Start(); err != nil {
-		t.Fatal(err)
+print("open", flush=True); sys.stdin.read()`, path)...)
+		in, _ := py.StdinPipe()
+		out, _ := py.StdoutPipe()
+		py.Stderr = os.Stderr
+		if err := py.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if l, _ := bufio.NewReader(out).ReadString('\n'); l != "open\n" {
+			t.Fatalf("reader: %q", l)
+		}
+		return func() { in.Close(); _ = py.Wait() }
 	}
-	if l, _ := bufio.NewReader(out).ReadString('\n'); l != "open\n" {
-		t.Fatalf("reader: %q", l)
+	holders := []struct {
+		name   string
+		prefix []string
+		path   string
+		env    []string
+	}{
+		{"fdinfo", []string{"env"}, filepath.Join(r.dir, "x.db"), nil},
+		{"paths", []string{"env"}, filepath.Join(r.dir, "x.db"), []string{"PT_SQLITE_PATHSCAN=1"}},
 	}
-	res := r.run([]*volSQLiteSet{set})
-	in.Close()
-	_ = py.Wait()
-	if res[0][0].tag != "HELD" || sqliteRows(t, r.dir) != "13" || len(tmps()) != 0 {
-		t.Fatalf("held: %+v rows=%s tmps=%v", res, sqliteRows(t, r.dir), tmps())
+	if os.Getuid() == 0 {
+		if _, err := exec.LookPath("unshare"); err == nil {
+			bind := t.TempDir()
+			holders = append(holders, struct {
+				name   string
+				prefix []string
+				path   string
+				env    []string
+			}{"another mount namespace", []string{"unshare", "-m", "sh", "-c", `mount --bind "$0" "$1" && shift && exec "$@"`, r.dir, bind}, filepath.Join(bind, "x.db"), nil})
+		}
+	}
+	for _, hd := range holders {
+		set := plan()
+		stop := reader(hd.prefix, hd.path)
+		res := r.run([]*volSQLiteSet{set}, hd.env...)
+		stop()
+		if res[0][0].tag != "HELD" || sqliteRows(t, r.dir) != "13" || len(tmps()) != 0 {
+			t.Fatalf("held (%s): %+v rows=%s tmps=%v", hd.name, res, sqliteRows(t, r.dir), tmps())
+		}
 	}
 
 	// The guest wrote the database after the plan.
-	set = plan()
+	set := plan()
 	if err := os.WriteFile(filepath.Join(r.dir, "x.db-journal"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res = r.run([]*volSQLiteSet{set})
+	res := r.run([]*volSQLiteSet{set})
 	if res[0][0].tag != "KEPT" || sqliteRows(t, r.dir) != "13" || len(tmps()) != 0 {
 		t.Fatalf("changed: %+v rows=%s tmps=%v", res, sqliteRows(t, r.dir), tmps())
 	}
@@ -297,11 +328,25 @@ print("open", flush=True); sys.stdin.read()`, filepath.Join(r.dir, "x.db"))
 
 	// The mount's next commit records it with head's content vid: nothing
 	// left to do, with no content read.
+	var kept bool
+	var err error
 	l := r.stat("x.db")
 	f.m[0] = &volimg.Entry{Path: "x.db", Type: volimg.TypeFile, Size: uint64(l.size), MtimeNs: l.mtimeNs, Ino: l.ino, Vid: volimg.SQLiteCanonVid(f.h)}
+	if r.body[f.m[0]], err = os.ReadFile(filepath.Join(r.dir, "x.db")); err != nil {
+		t.Fatal(err)
+	}
 	src := r.src()
 	src.h = func(*volimg.Entry) (volimg.SQLiteFile, error) { return nil, fmt.Errorf("read") }
 	if set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, src); set != nil || kept || err != nil {
 		t.Fatalf("at head already: %+v %v %v", set, kept, err)
+	}
+
+	// Beside it, an empty journal a writer left (journal_mode=TRUNCATE): it
+	// only goes, the database is not written again.
+	f.m[2] = r.local("x.db-journal", nil, "vc-guest2")
+	src.m = r.src().m
+	set, kept, err = planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, src)
+	if err != nil || kept || set == nil || len(set.acts) != 1 || !set.acts[0].rm || set.acts[0].path != "x.db-journal" {
+		t.Fatalf("empty journal: %+v %v %v", set, kept, err)
 	}
 }

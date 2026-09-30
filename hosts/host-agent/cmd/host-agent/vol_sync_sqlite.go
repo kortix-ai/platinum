@@ -277,6 +277,22 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 		rm(2)
 		return set, false, nil
 	}
+	var oImg *volimg.SQLiteImage
+	if sidecars && l[0].exists {
+		oImg, err = volSQLiteImage(src.m, f.m)
+		if errors.Is(err, volimg.ErrNotSQLite) {
+			return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
+		} else if err != nil {
+			return set, false, err
+		}
+		if oImg.Alone && f.m[0].Vid == hv {
+			// Head's content already, beside sidecars that add nothing to
+			// it (an empty or zeroed journal): they only go.
+			rm(1)
+			rm(2)
+			return set, false, nil
+		}
+	}
 	hImg, err := volSQLiteImage(src.h, f.h)
 	if errors.Is(err, volimg.ErrNotSQLite) {
 		return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
@@ -285,21 +301,13 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 	}
 	dbExpect := expect[0]
 	if sidecars {
-		if l[0].exists {
-			oImg, err := volSQLiteImage(src.m, f.m)
-			if errors.Is(err, volimg.ErrNotSQLite) {
-				return set, false, planSQLiteFiles(ctx, set, f, l, expect, src)
-			} else if err != nil {
+		if oImg != nil && !oImg.Alone {
+			tmp, err := src.stage(ctx, mem[0], volSQLiteTemplate(f.m[0], oImg.Size), f.m[0].MtimeNs, func(w io.Writer) error { return oImg.Write(w, false) })
+			if err != nil {
 				return set, false, err
 			}
-			if !oImg.Alone {
-				tmp, err := src.stage(ctx, mem[0], volSQLiteTemplate(f.m[0], oImg.Size), f.m[0].MtimeNs, func(w io.Writer) error { return oImg.Write(w, false) })
-				if err != nil {
-					return set, false, err
-				}
-				set.acts = append(set.acts, volSQLiteAct{path: mem[0], tmp: tmp, expect: expect[0]})
-				dbExpect = "@"
-			}
+			set.acts = append(set.acts, volSQLiteAct{path: mem[0], tmp: tmp, expect: expect[0]})
+			dbExpect = "@"
 		}
 		rm(1)
 		rm(2)
@@ -510,18 +518,43 @@ func (g volGuestFS) stagedAdoptions(ctx context.Context, sets []*volSQLiteSet) (
 // the member paths to check for holders, the guards as "path expect" pairs,
 // then the acts as "R path - expect" or "M path tmp expect" (expect "@": the
 // stat line of what this set's previous rename put at path). A set runs
-// only if no process holds a member open (by device and inode, over every
-// open file in /proc: a process in another mount namespace counts too) and
-// every guard holds; then its acts run in order, each only while its path is
-// as expected, and it stops at the first that is not (every prefix of the
-// order is a whole database). A set that does not run drops its temp files.
-// One line per act: DEL, "OK <stat of tmp>", KEPT, HELD or ERR.
+// only if no process holds a member open and every guard holds; then its
+// acts run in order, each only while its path is as expected, and it stops
+// at the first that is not (every prefix of the order is a whole database).
+// A set that does not run drops its temp files. One line per act: DEL,
+// "OK <stat of tmp>", KEPT, HELD or ERR.
+//
+// Holders are read from /proc without touching the files they hold (a stat
+// through /proc/<pid>/fd of a file on a wedged FUSE or virtio-fs mount
+// never returns): every open file as "major:minor:inode", from each
+// process's fdinfo (mnt_id, ino) and its own mountinfo (mnt_id to device),
+// so a process in another mount namespace (a container with the volume
+// bind-mounted) counts too. Without awk it falls back to the open paths
+// (this namespace only). A scan that cannot run counts as held.
 const volSQLiteScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
-open=$(stat -L -c '%d:%i' /proc/[0-9]*/fd/* 2>/dev/null)
+if [ -z "$PT_SQLITE_PATHSCAN" ] && command -v awk >/dev/null 2>&1 && [ -r /proc/1/mountinfo ]; then
+  scan=ino
+  open=$(for d in /proc/[0-9]*; do cat "$d/mountinfo" "$d"/fdinfo/* 2>/dev/null; echo @@; done | awk '
+    $1 == "@@" { split("", m); f = ""; next }
+    $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+:[0-9]+$/ { m[$1] = $3; next }
+    $1 == "mnt_id:" { f = $2; next }
+    $1 == "ino:" { if (f in m) print m[f] ":" $2; f = ""; next }') || scan=
+else
+  scan=path
+  open=$(ls -l /proc/[0-9]*/fd 2>/dev/null | sed -n 's/.* -> //p')
+  [ -n "$open" ] || scan=
+fi
 isopen() {
-  id=$(stat -c '%d:%i' -- "$1" 2>/dev/null) || return 1
-  [ -z "$open" ] && return 0
+  [ -e "$1" ] || [ -L "$1" ] || return 1
+  [ -n "$scan" ] || return 0
+  if [ $scan = ino ]; then
+    set -- $(stat -c '%d %i' -- "$1" 2>/dev/null) || return 0
+    [ $# = 2 ] || return 0
+    id="$(( ($1 >> 8 & 0xfff) | ($1 >> 32 & ~0xfff) )):$(( ($1 & 0xff) | ($1 >> 12 & ~0xff) )):$2"
+  else
+    id=$1
+  fi
   printf '%s\n' "$open" | grep -qxF -- "$id"
 }
 while [ $# -gt 0 ]; do
