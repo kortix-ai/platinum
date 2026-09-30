@@ -416,8 +416,11 @@ func (g *Gateway) serveRead(w http.ResponseWriter, r *http.Request, org, vol str
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.WriteHeader(status)
 	if err := g.Read(ctx, org, img, e, off, n, w); err != nil {
-		// Headers are gone; the short body is the signal.
-		g.cfg.Logf("[volgw] read %s/%s %s: %v", org, vol, p, err)
+		// The 200 and its Content-Length are gone: abort the connection
+		// (HTTP/2: reset the stream) so the reader sees a failed body, not
+		// one that merely ended.
+		g.cfg.Logf("[volgw] read %s/%s %s: aborting the response: %v", org, vol, p, err)
+		panic(http.ErrAbortHandler)
 	}
 	return nil
 }
