@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -30,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 const platformBootABI = "1"
@@ -175,18 +178,29 @@ var platformAgentUpgradeLocks sync.Map // sandboxID -> *sync.Mutex
 // done in place. Only an agent that answers agent_info can take agent_upgrade
 // (they shipped together); an older one keeps the template_lacks_volume_support
 // refusal.
-func volEnsureGuestSupport(ctx context.Context, sandboxID string) (bool, []string, error) {
-	// A mount was asked for: wait a moment for open requests, then go ahead.
-	return ensureGuestAgent(ctx, sandboxID, 3*time.Second, false)
+//
+// refuseIfBusy is for an attach to a running sandbox: an agent swap closes the
+// guest's open connections (a long exec, a file transfer, a terminal), so if
+// they have not drained within the wait the upgrade is not attempted and the
+// attach fails with errGuestBusy, which the caller returns as retryable. Right
+// after a boot nothing long-running is open yet, and the mounts of that boot
+// must not fail, so the boot path still goes ahead.
+func volEnsureGuestSupport(ctx context.Context, sandboxID string, refuseIfBusy bool) (bool, []string, error) {
+	ok, caps, err := ensureGuestAgent(ctx, sandboxID, 3*time.Second, false, refuseIfBusy)
+	return ok, caps, err
 }
+
+// errGuestBusy: an attach found the guest's agent in use and left its upgrade
+// for later rather than cut the open requests.
+var errGuestBusy = &vold.CodedError{Code: "guest_busy", Msg: "the sandbox's agent is busy with open requests; retry the attach shortly", Retryable: true}
 
 // ensureGuestAgentAfterBoot is the unasked-for upgrade after a boot or resume:
 // it only happens while nothing is talking to the guest.
 func ensureGuestAgentAfterBoot(ctx context.Context, sandboxID string) (bool, []string, error) {
-	return ensureGuestAgent(ctx, sandboxID, time.Second, true)
+	return ensureGuestAgent(ctx, sandboxID, time.Second, true, false)
 }
 
-func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle bool) (bool, []string, error) {
+func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, refuseIfBusy bool) (bool, []string, error) {
 	ok, caps, err := volGuestSupport(ctx, sandboxID)
 	if err != nil || ok || !platformAgentEnabled() {
 		return ok, caps, err
@@ -204,8 +218,11 @@ func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Durat
 		return false, caps, nil
 	}
 	t0 := time.Now()
-	if err := upgradeGuestAgent(ctx, sandboxID, idleWait, onlyIfIdle); err != nil {
+	if err := upgradeGuestAgent(ctx, sandboxID, idleWait, onlyIfIdle || refuseIfBusy); err != nil {
 		log.Printf("[host-agent] %s: agent upgrade: %v", sandboxID, err)
+		if refuseIfBusy && errors.Is(err, errGuestBusy) {
+			return false, caps, errGuestBusy
+		}
 		return false, caps, nil
 	}
 	ok, caps, err = volGuestSupport(ctx, sandboxID)
@@ -228,7 +245,7 @@ func upgradeGuestAgent(ctx context.Context, sandboxID string, idleWait time.Dura
 	idle := gate.pause(idleWait)
 	defer gate.resume()
 	if !idle && onlyIfIdle {
-		return fmt.Errorf("guest busy; left for its next mount")
+		return errGuestBusy
 	}
 	src := platformAgentSource()
 	f, err := os.Open(src)
