@@ -1163,14 +1163,27 @@ function Login({ onAuthed }) {
   // "You were invited to <orgName>. Sign in with the Google account for
   // <email>." above the form. Expired/invalid/consumed invites collapse
   // silently to the normal form (no misleading banner).
+  //
+  // A valid invite also opens the Sign up tab even when public sign-ups are
+  // closed: the server's signup gate already admits an address with a pending
+  // invite, so the form is the only thing that was standing in the way. The
+  // visitor starts on Sign up (most invitees have no account yet) unless the
+  // URL asked for #login.
+  const inviteCode = (() => {
+    if (typeof window === 'undefined') return null;
+    const code = new URLSearchParams(location.search).get('invite');
+    return code && /^inv_[A-Za-z0-9]+$/.test(code) ? code : null;
+  })();
   const [invitePreview, setInvitePreview] = useState(null);
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const code = new URLSearchParams(location.search).get('invite');
-    if (!code || !/^inv_[A-Za-z0-9]+$/.test(code)) return;
-    fetch(API + '/v1/auth/orgs/invites/' + encodeURIComponent(code) + '/preview')
+    if (!inviteCode) return;
+    fetch(API + '/v1/auth/orgs/invites/' + encodeURIComponent(inviteCode) + '/preview')
       .then((r) => r.ok ? r.json() : null)
-      .then((j) => { if (j?.valid) { setInvitePreview(j); setEmail(j.email); } })
+      .then((j) => {
+        if (!j?.valid) return;
+        setInvitePreview(j); setEmail(j.email);
+        if (window.location.hash.replace(/^#/, '').toLowerCase() !== 'login') setMode('signup');
+      })
       .catch(() => {});
   }, []);
   // Server tells us if signups are open (env PT_SIGNUP_MODE). If closed
@@ -1183,7 +1196,7 @@ function Login({ onAuthed }) {
       if (j) { setSignupsOpen(!!j.signupsOpen); setPasswordResetEnabled(!!j.passwordResetEnabled); }
       // If we landed on /dashboard#signup but signups are closed, fall back
       // to the sign-in form so the user isn't stranded on a hidden tab.
-      if (j && !j.signupsOpen && initialMode === 'signup') setMode('login');
+      if (j && !j.signupsOpen && initialMode === 'signup' && !inviteCode) setMode('login');
     }).catch(() => {});
   }, []);
 
@@ -1194,7 +1207,9 @@ function Login({ onAuthed }) {
   const submitCreds = async (path) => {
     setBusy(true); setErr('');
     try {
-      const body = mode === 'signup' ? { email, password, name: name || undefined } : { email, password };
+      // Name is optional in the form but required by the sign-up endpoint (a
+      // missing one is a 400), so a blank one falls back to the email's local part.
+      const body = mode === 'signup' ? { email, password, name: name.trim() || email.split('@')[0] } : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1226,7 +1241,10 @@ function Login({ onAuthed }) {
         credentials: 'include',
         body: JSON.stringify({
           provider,
-          callbackURL: window.location.origin + '/dashboard',
+          // Carry the invite through the redirect, or the auto-accept on the
+          // dashboard never sees it and the invitee lands in their personal
+          // workspace with the invite still pending.
+          callbackURL: window.location.origin + '/dashboard' + (inviteCode ? '?invite=' + encodeURIComponent(inviteCode) : ''),
         }),
       });
       const j = await r.json();
@@ -1260,8 +1278,8 @@ function Login({ onAuthed }) {
         value: val, onChange: e => setter(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter' && opts.onSubmit) opts.onSubmit(); },
         placeholder: opts.placeholder, autoFocus: !!opts.autoFocus,
-        autoComplete: opts.autoComplete,
-        className: 'w-full frame bg-black px-3 py-2 text-[14px]' + (opts.reveal ? ' pr-10' : ''),
+        autoComplete: opts.autoComplete, readOnly: !!opts.readOnly,
+        className: 'w-full frame bg-black px-3 py-2 text-[14px]' + (opts.reveal ? ' pr-10' : '') + (opts.readOnly ? ' text-zinc-400 cursor-not-allowed' : ''),
       }),
       opts.reveal && h('button', {
         type: 'button',
@@ -1287,18 +1305,21 @@ function Login({ onAuthed }) {
           ? h('span', null,
               'You were invited to ',
               h('span', { className: 'text-zinc-200' }, invitePreview.orgName || 'a workspace'),
-              '. Sign in with Google as ',
+              ' as ',
               h('span', { className: 'text-zinc-200 font-mono text-[12px]' }, invitePreview.email),
-              '.')
+              mode === 'signup' ? '. Create your account to join.' : '. Sign in with that address to join.')
           : (mode === 'login' ? 'Sign in to your account.' : 'Create your account.')),
 
       h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
         tab('login', 'Sign in'),
-        signupsOpen && tab('signup', 'Sign up'),
+        (signupsOpen || invitePreview) && tab('signup', 'Sign up'),
       ),
 
       fld('Email', 'email', email, setEmail, {
-        placeholder: 'you@example.com', autoFocus: true,
+        placeholder: 'you@example.com', autoFocus: !(invitePreview && mode === 'signup'),
+        // Signing up under any other address would be refused by the signup
+        // gate, and the invite can only be accepted by the address it names.
+        readOnly: !!invitePreview && mode === 'signup',
         autoComplete: mode === 'signup' ? 'email' : 'username',
         // Enter on the email field tabs into password & submits if password
         // already filled (browser autofill case). Otherwise just acts like Tab.
@@ -1355,7 +1376,7 @@ function Login({ onAuthed }) {
 
       mode === 'forgot' && h(ForgotPassword, { email, onBack: () => setMode('login') }),
 
-      mode === 'login' && signupsOpen && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
+      mode === 'login' && (signupsOpen || invitePreview) && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
         'New here? ',
         h('a', {
           href: '#signup',
@@ -1363,7 +1384,7 @@ function Login({ onAuthed }) {
           className: 'text-zinc-300 hover:text-zinc-100',
         }, 'Create an account'),
       ),
-      mode === 'login' && !signupsOpen && h('div', { className: 'text-center text-[12px] mt-4 frame border-amber-900/40 bg-amber-950/20 px-3 py-2' },
+      mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'text-center text-[12px] mt-4 frame border-amber-900/40 bg-amber-950/20 px-3 py-2' },
         h('div', { className: 'text-amber-300' }, 'Sign-ups coming soon'),
         h('div', { className: 'text-zinc-500 mt-1' }, 'We\'re onboarding teams in waves. Already invited? Sign in above.'),
       ),
