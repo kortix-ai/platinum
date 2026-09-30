@@ -382,6 +382,8 @@ export interface Metrics {
   volFastAckLost: number;
   /** UP hosts with 3+ heavy ops in flight >10 min that finished none in that time: a wedged gate. */
   heavyStalledHosts: number;
+  /** Ready hosts whose cas.gc failed 3+ times in 12 h and succeeded none: the chunk GC is stuck, not blipping. */
+  casGcStuckHosts: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1458,10 +1460,25 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                 WHERE f.host_id = c.host_id AND f.finished_at > now() - interval '10 minutes'
                   AND f.op IN ('sandbox.create', 'sandbox.unarchive', 'sandbox.restore_from_backup', 'sandbox.fetch_snap', 'template.materialize'))
          GROUP BY c.host_id HAVING count(*) >= 3) w`],
+    // THE HOST CHUNK GC IS STUCK, not blipping. A cas.gc that aborts fail-closed
+    // on an S3 timeout is filed warn (isTransientCasGcAbort): nothing was deleted
+    // and the next run starts over. Prod 2026-09-27..30: once a night every host
+    // aborted twice around 00:15Z and succeeded half an hour later. What must
+    // still page is a host whose GC never gets through, because then nothing
+    // reclaims its cache and the disk walks to the pressure valve. cas.gc runs
+    // on every template delete, so a healthy host has successes in any 12 h
+    // that has failures; three failures and no success is not one stall.
+    ['casGcStuckHosts', sql`SELECT count(*)::int AS n FROM (
+        SELECT c.host_id FROM host_commands c JOIN hosts h ON h.id = c.host_id
+         WHERE c.op = 'cas.gc' AND h.state = 'ready'
+           AND c.finished_at > now() - interval '12 hours'
+         GROUP BY c.host_id
+        HAVING count(*) FILTER (WHERE c.status = 'failed') >= 3
+           AND count(*) FILTER (WHERE c.status = 'done') = 0) s`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1574,6 +1591,11 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.heavyStalledHosts} host(s) are UP with 3+ creates/unarchives/restores in flight >10m and finished NONE of them in that `
         + `window — the host-agent's heavy-ops gate is wedged, not slow (2026-09-26, #1290). SIGQUIT the agent for a goroutine dump before `
         + `restarting it. SELECT host_id, op, count(*), min(picked_at) FROM host_commands WHERE status = 'in_progress' GROUP BY 1, 2` });
+  if (m.casGcStuckHosts > 0)
+    alerts.push({ key: 'cas_gc_stuck', severity: 'warning', count: m.casGcStuckHosts,
+      message: `${m.casGcStuckHosts} host(s) have failed cas.gc 3+ times in 12h with no success: the local chunk cache is not being `
+        + `reclaimed (fail-closed, so nothing was deleted). SELECT host_id, status, left(error_message, 160), finished_at FROM host_commands `
+        + `WHERE op = 'cas.gc' AND finished_at > now() - interval '12 hours' ORDER BY finished_at DESC` });
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
