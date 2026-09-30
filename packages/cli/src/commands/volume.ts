@@ -27,7 +27,10 @@ import { CliError, type Ctx } from '../context';
 const VOLUME_NAME = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62})$/;
 // NAME:/path. A local path that happens to look like this is written ./NAME:/path.
 const REMOTE = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62}):(\/.*)?$/;
-const MAX_PUT = 64 * 1_048_576;
+// Files above this go through the upload protocol (1 MiB blocks, each
+// retried, paced to the link) rather than one PUT that has to finish inside
+// the edge's ~100 s origin timeout. Same as the SDK's VOLUME_MAX_PUT_BYTES.
+const MAX_PUT = 8 * 1_048_576;
 const IN_SANDBOX_MARKER = '/run/platinum/in-sandbox';
 /** What main.ts turns a bare `-` operand of `pt vol cp` into (citty drops a bare `-`). */
 export const STDIO_OPERAND = '\u0000stdio';
@@ -160,6 +163,28 @@ async function call<T>(fn: () => Promise<T>): Promise<T> {
       for (const h of holders) process.stderr.write(`  pid ${h.pid} ${h.comm} (${h.kind}) ${h.path}\n`);
     }
     throw e;
+  }
+}
+
+/**
+ * Ctrl-C during an upload aborts it, and the SDK cancels its plan so it holds
+ * none of the org's upload slots; then exit 130. A second Ctrl-C quits at once.
+ */
+async function interruptible<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ctl = new AbortController();
+  const onInt = () => {
+    if (ctl.signal.aborted) process.exit(130);
+    process.stderr.write('\n' + paint.yellow('! ') + 'interrupted: cancelling the upload (Ctrl-C again to quit now)\n');
+    ctl.abort();
+  };
+  process.on('SIGINT', onInt);
+  try {
+    return await fn(ctl.signal);
+  } catch (e) {
+    if (ctl.signal.aborted) process.exit(130);
+    throw e;
+  } finally {
+    process.off('SIGINT', onInt);
   }
 }
 
@@ -363,13 +388,13 @@ const cp = defineCommand({
         if (st.type === 'dir') {
           if (!recursive) throw new CliError(`${src} is a directory`, 'pass -r');
           await downloadTree(from, s.path, stage, args.at);
-          const r = await call(() => to.files.upload((up) => { up.dir(stage, d.path); }, { overwrite }));
+          const r = await interruptible((signal) => call(() => to.files.upload((up) => { up.dir(stage, d.path); }, { overwrite, signal })));
           return reportCommit(ctx, `${src} → ${dst} (${r.files} files, ${size(r.uploaded_bytes)} sent)`, r);
         }
         const local = join(stage, 'f');
         await download(from, s.path, local, args.at);
         const target = intoDir(d.path, posix.basename(s.path), false);
-        const r = await call(() => to.files.upload((up) => { up.file(local, target); }, { overwrite }));
+        const r = await interruptible((signal) => call(() => to.files.upload((up) => { up.file(local, target); }, { overwrite, signal })));
         return reportCommit(ctx, `${src} → ${d.volume}:${target}`, r);
       } finally {
         rmSync(stage, { recursive: true, force: true });
@@ -381,7 +406,7 @@ const cp = defineCommand({
       const v = await vol(ctx, d.volume, true);
       if (src === '-') {
         const bytes = new Uint8Array(readFileSync(0));
-        const r = await call(() => v.files.write(d.path, bytes, { overwrite }));
+        const r = await interruptible((signal) => call(() => v.files.write(d.path, bytes, { overwrite, signal })));
         return reportCommit(ctx, `stdin → ${dst} (${size(bytes.byteLength)})`, r);
       }
       if (!existsSync(src)) throw new CliError(`${src}: no such file or directory`);
@@ -389,17 +414,17 @@ const cp = defineCommand({
         if (!recursive) throw new CliError(`${src} is a directory`, 'pass -r');
         const target = d.path.endsWith('/') ? posix.join(d.path, basename(src.replace(/\/+$/, ''))) : d.path;
         const sp = spinner(`uploading ${src}`);
-        const r = await call(() => v.files.upload((up) => { up.dir(src, target); }, { overwrite })).finally(() => sp.stop());
+        const r = await interruptible((signal) => call(() => v.files.upload((up) => { up.dir(src, target); }, { overwrite, signal }))).finally(() => sp.stop());
         return reportCommit(ctx, `${src} → ${d.volume}:${target} (${r.files} files, ${size(r.uploaded_bytes)} sent, ${r.commits.length} commit${r.commits.length === 1 ? '' : 's'})`, r);
       }
       const target = intoDir(d.path, basename(src), false);
       const bytesOnDisk = statSync(src).size;
       if (bytesOnDisk > MAX_PUT) {
         const sp = spinner(`uploading ${src}`);
-        const r = await call(() => v.files.upload((up) => { up.file(src, target); }, { overwrite })).finally(() => sp.stop());
+        const r = await interruptible((signal) => call(() => v.files.upload((up) => { up.file(src, target); }, { overwrite, signal }))).finally(() => sp.stop());
         return reportCommit(ctx, `${src} → ${d.volume}:${target} (${size(bytesOnDisk)}, ${size(r.uploaded_bytes)} sent)`, r);
       }
-      const r = await call(() => v.files.write(target, new Uint8Array(readFileSync(src)), { overwrite, mode: statSync(src).mode & 0o7777 }));
+      const r = await interruptible((signal) => call(() => v.files.write(target, new Uint8Array(readFileSync(src)), { overwrite, mode: statSync(src).mode & 0o7777, signal })));
       return reportCommit(ctx, `${src} → ${d.volume}:${target} (${size(bytesOnDisk)})`, r);
     }
 
