@@ -320,6 +320,27 @@ func TestDriveMergeSymlinkCopyIsNotAConflict(t *testing.T) {
 	}
 }
 
+// Drive mode: deleting a link this mount only ever had as a copy of head's
+// (so its base carries this mount's vid, head carries the writer's) removes
+// head's link; compared by vid it was kept as a newer remote change.
+func TestMergeDeletesACopiedSymlink(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemStore()
+	h := NewHeadView(buildIndex(t, st, spec{"link": "l:H:/etc/hostname", "f": "f:H"}))
+	b := buildIndex(t, st, spec{"link": "l:S:/etc/hostname", "f": "f:H"})
+	m := buildIndex(t, st, spec{"f": "f:H"})
+	changes, err := Diff(ctx, b, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := flatten(t, h); len(got) != 1 {
+		t.Fatalf("final tree %v, want only f", got)
+	}
+}
+
 // The index must survive many small rewrites without losing or duplicating
 // rows, and Diff must see exactly the changed paths.
 func TestIndexRewriteAndDiff(t *testing.T) {
