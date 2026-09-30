@@ -20,6 +20,7 @@ import {
 // Type-only: keeps this module out of a runtime import cycle with index.ts.
 import type { Platinum } from './index.js';
 import { resourceIdSegment } from './resource-id.js';
+import { resumableBody } from './download.js';
 
 // ───────────────────────── wire types ─────────────────────────
 
@@ -676,7 +677,13 @@ export class Volume {
       try { body = JSON.parse(text); } catch { /* keep text */ }
       throw errorFromResponse('GET', route, res.status, body);
     }
-    return res;
+    if ((opts as { _once?: boolean } | undefined)?._once) return res;
+    // A broken or short body resumes from where it stopped, at the same commit.
+    const base = opts?.range?.offset ?? 0;
+    const body = resumableBody(res, (at, done, left) => this.rawRead(path, {
+      at, range: { offset: base + done, length: left }, signal: opts?.signal, _once: true,
+    } as VolumeReadOptions), `GET ${route}?path=${absPath(path)}`, opts?.signal);
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
   }
 
   private async runUpload(fill: (up: VolumeUploader) => void | Promise<void>, opts?: { overwrite?: boolean; concurrency?: number }): Promise<VolumeUploadResult> {
