@@ -344,7 +344,7 @@ import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
-         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, anchorSubMs, parkedFloorMs,
+         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 
@@ -623,7 +623,7 @@ export function buildSampleRows(
     // The sub-millisecond correction applies only when the base is still the
     // stored watermark. Once the arrears bound has moved it, the base is derived
     // from the sample instant and is exact.
-    computeToMs = settledThroughMs(computeFromMs, secs, sampledAtMs,
+    computeToMs = computeSettledThroughMs(computeFromMs, secs, sampledAtMs,
       cb.forgivenSecs > 0 ? 0 : (c.anchorSubMs ?? 0));
     if (secs > 0) {
       const cpuQty = meterCpuSecs(secs, c);
