@@ -118,9 +118,31 @@ func (volGuest) Mount(ctx context.Context, sandboxID string, m vold.GuestMountRe
 		return "", err
 	}
 	if !r.OK {
+		if ce := volMountPathErr(r); ce != nil {
+			return "", ce
+		}
 		return "", volGuestErr("vol_mount", r)
 	}
 	return r.Device, nil
+}
+
+// volMountPathErr turns the guest's refusals of the mount PATH into coded
+// errors: the path is the caller's to change, so they are 4xx on the API,
+// not an unavailable service. Nil for any other failure.
+func volMountPathErr(r volGuestResp) *vold.CodedError {
+	if r.Error != "mount_failed" && r.Error != "bad_request" {
+		return nil
+	}
+	d := strings.TrimSpace(r.Stderr)
+	switch {
+	case strings.Contains(d, "is already a mount point"), strings.Contains(d, "overlaps volume"):
+		return &vold.CodedError{Code: "mount_path_in_use", Msg: d}
+	case strings.Contains(d, "exists and is not a directory"):
+		return &vold.CodedError{Code: "mount_path_not_directory", Msg: d}
+	case r.Error == "bad_request" && strings.HasPrefix(d, "mount_path"):
+		return &vold.CodedError{Code: "mount_path_invalid", Msg: d}
+	}
+	return nil
 }
 
 func (volGuest) Unmount(ctx context.Context, sandboxID, serial, mountPath string) ([]vold.Holder, error) {

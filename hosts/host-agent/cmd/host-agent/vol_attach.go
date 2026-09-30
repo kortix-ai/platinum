@@ -580,6 +580,12 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil {
 		return nil, fmt.Errorf("volume.unmount: invalid payload")
 	}
+	// One device swap at a time per sandbox: a pull that raced this detach
+	// swapped the disk out from under it and failed on the device the detach
+	// had just removed.
+	lk, _ := volPullLocks.LoadOrStore(p.SandboxID, &sync.Mutex{})
+	lk.(*sync.Mutex).Lock()
+	defer lk.(*sync.Mutex).Unlock()
 	c := volClient()
 	if c == nil {
 		return nil, errVolUnavailable
@@ -664,6 +670,10 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	return map[string]any{"finalCommit": final}, nil
 }
 
+// errVolMountGone answers a command for a mount that a detach, stop or
+// delete took away while the command waited: nothing is wrong with the host.
+var errVolMountGone = &vold.CodedError{Code: "mount_gone", Msg: "the mount was detached or its sandbox stopped while the operation waited"}
+
 func volBusy(holders []vold.Holder) error {
 	return &vold.CodedError{Code: "volume_busy", Msg: "there are open files preventing the operation", Holders: holders}
 }
@@ -682,6 +692,9 @@ func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, errVolUnavailable
 	}
 	mi, err := c.Mount(ctx, p.MountID, 0)
+	if errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed) {
+		return nil, errVolMountGone
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -736,11 +749,14 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		return nil, err
 	}
 	mi, err := c.Mount(ctx, mountID, 0)
+	if errors.Is(err, vold.ErrNotFound) {
+		return nil, errVolMountGone
+	}
 	if err != nil {
 		return nil, err
 	}
 	if mi.SandboxID != sandboxID || mi.Closed {
-		return nil, fmt.Errorf("mount %s is not live on %s", mountID, sandboxID)
+		return nil, errVolMountGone
 	}
 	g := volGuest{}
 	steps.mark("lookup")

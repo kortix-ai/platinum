@@ -443,7 +443,13 @@ function mountParam(c: any): string {
   return c.req.param('mount') as string;
 }
 
-/** Turn a failed host command into the API error the host named in `result.code`. */
+/**
+ * Turn a failed host command into the API error the host named in
+ * `result.code`. Only a coded refusal carries the host's own message: those
+ * are written for the caller. Anything else is an error string from the
+ * host's plumbing (the hypervisor, the volume daemon, the guest agent) and
+ * stays in the command row for operators; the caller gets what to do next.
+ */
 function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fallback: 'commit_failed' | 'unavailable'): VolConflict {
   const r = (cmd.result ?? {}) as Record<string, any>;
   const msg = cmd.errorMessage ?? r.error ?? 'the host could not complete the volume operation';
@@ -452,10 +458,16 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
     case 'sub_path_too_large': return new VolConflict(422, 'sub_path_too_large', msg, { max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: Number(r.bytes ?? 0) });
     case 'read_only_mount': return new VolConflict(409, 'read_only_mount', msg);
     case 'template_lacks_volume_support': return new VolConflict(409, 'template_lacks_volume_support', msg);
-    case 'commit_failed': return new VolConflict(503, 'commit_failed', msg, { retryable: true });
+    // The guest refused the mount path itself: the caller picks another.
+    case 'mount_path_in_use': return new VolConflict(409, 'path_exists', `${msg}; mount the volume at another path`);
+    case 'mount_path_not_directory': return new VolConflict(409, 'not_a_directory', msg);
+    case 'mount_path_invalid': return new VolConflict(400, 'bad_request', msg);
+    // A detach, stop or delete took the mount while this command waited.
+    case 'mount_gone': return new VolConflict(404, 'not_found', 'the mount was detached, or its sandbox stopped, while the operation waited');
+    case 'commit_failed': return new VolConflict(503, 'commit_failed', 'the commit did not complete; retry', { retryable: true });
     default: return fallback === 'commit_failed'
-      ? new VolConflict(503, 'commit_failed', msg, { retryable: true })
-      : new VolConflict(503, 'unavailable', msg);
+      ? new VolConflict(503, 'commit_failed', 'the volume operation did not complete; retry', { retryable: true })
+      : new VolConflict(503, 'unavailable', 'the volume could not be attached; retry', { retryable: true });
   }
 }
 
