@@ -766,12 +766,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // not already a member of (a stale pending row shouldn't nag someone who joined
   // via link). Available to any user-scoped session (no owner/admin gate — these
   // are the caller's own invites).
+  //
+  // Unverified addresses see nothing. Email/password signup never proves the
+  // address, and an invited email is allowed to sign up, so without this anyone
+  // could register as an invitee and read the invite id (the accept code) off
+  // this list. An unverified invitee joins through the link instead: the id in
+  // it only ever reached the addressee.
   .get('/orgs/invites/received', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    const [u] = await db.select({ email: bauthUser.email })
+    const [u] = await db.select({ email: bauthUser.email, emailVerified: bauthUser.emailVerified })
       .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
-    if (!u) return c.json([]);
+    if (!u || !u.emailVerified) return c.json([]);
     const rows = await db.execute<any>(sql`
       SELECT i.id,
              i.organization_id AS "orgId",
@@ -795,13 +801,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //
   // Exists because the dashboard badge only ever needed a count, and was paying
   // for the full joined list (org names, inviter identities) on every session
-  // refresh to render one integer.
+  // refresh to render one integer. Same unverified-email rule as the list.
   .get('/orgs/invites/received/count', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    const [u] = await db.select({ email: bauthUser.email })
+    const [u] = await db.select({ email: bauthUser.email, emailVerified: bauthUser.emailVerified })
       .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
-    if (!u) return c.json({ count: 0 });
+    if (!u || !u.emailVerified) return c.json({ count: 0 });
     const rows = await db.execute<any>(sql`
       SELECT count(*)::int AS n
         FROM bauth_invitation i
