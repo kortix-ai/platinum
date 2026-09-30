@@ -360,6 +360,9 @@ type volLocal struct {
 	// raw is the batched stat line, the exact state the guarded batch
 	// compares against ("" when only the per-file stat answered).
 	raw string
+	// A symlink (batched stat only) and where it points.
+	isLink bool
+	target string
 }
 
 // matches reports whether the guest still holds exactly what the index
@@ -372,6 +375,13 @@ func (l volLocal) matches(e *volimg.Entry) bool {
 	}
 	if !l.exists || l.isDir != (e.Type == volimg.TypeDir) {
 		return false
+	}
+	if l.isLink || (l.raw != "" && e.Type == volimg.TypeSymlink) {
+		// A link is its target. The sync writes head's links without
+		// adopting them, so the inode and mtime are this guest's own and
+		// never head's: compared, every copied link read as the user's
+		// newer work and went aside as a conflict.
+		return l.isLink && e.Type == volimg.TypeSymlink && l.target == e.Target
 	}
 	if l.isDir {
 		return true
@@ -395,7 +405,9 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 	const chunk = 400
 	for i := 0; i < len(paths); i += chunk {
 		part := paths[i:min(i+chunk, len(paths))]
-		args := []string{"sh", "-c", `for p in "$@"; do stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null || echo MISSING; done`, "sh"}
+		// A symlink's line gets "|<target>" appended; raw stays the stat
+		// part, which is what the guarded batch compares.
+		args := []string{"sh", "-c", `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`, "sh"}
 		for _, p := range part {
 			args = append(args, g.abs(p))
 		}
@@ -412,15 +424,18 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 			continue
 		}
 		for j, line := range lines {
-			f := strings.SplitN(line, "|", 4)
-			if line == "MISSING" || len(f) != 4 {
+			f := strings.SplitN(line, "|", 5)
+			if line == "MISSING" || len(f) < 4 {
 				out[part[j]] = volLocal{}
 				continue
 			}
 			size, _ := strconv.ParseInt(f[0], 10, 64)
 			ino, _ := strconv.ParseUint(f[1], 10, 64)
 			mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
-			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: line}
+			l := volLocal{exists: true, isDir: f[2] == "directory", size: size, ino: ino, raw: strings.Join(f[:4], "|")}
+			if f[2] == "symbolic link" && len(f) == 5 {
+				l.isLink, l.target = true, f[4]
+			}
 			if perr == nil {
 				l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
 			}
