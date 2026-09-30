@@ -58,6 +58,9 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
 		return nil, fmt.Errorf("volume.sync: invalid payload")
 	}
+	if out, ok, err := volSyncReadOnly(ctx, p.SandboxID, p.MountID); ok {
+		return out, err
+	}
 	return volSync(ctx, p.SandboxID, p.MountID)
 }
 
@@ -342,6 +345,238 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		BaseCommitID: mi.BaseCommitID, DeviceID: mi.Device.CHID, Serial: mi.Device.Serial})
 	out["applied"], out["conflicts"] = applied, conflicts
 	return out, nil
+}
+
+// volSyncReadOnly is volume.sync for a read-only mount: nothing to push,
+// only head to catch up with (volSyncView). ok is false for a mount that is
+// not read-only: volSync is its catch-up.
+func volSyncReadOnly(ctx context.Context, sandboxID, mountID string) (out map[string]any, ok bool, err error) {
+	c := volClient()
+	if c == nil {
+		return nil, false, nil
+	}
+	mi, err := c.Mount(ctx, mountID, 0)
+	if err != nil || !mi.ReadOnly {
+		return nil, false, nil // volSync reports it
+	}
+	ctx, cancel := context.WithTimeout(ctx, volSyncTimeout)
+	defer cancel()
+	lk, _ := volSyncLocks.LoadOrStore(mountID, &sync.Mutex{})
+	lk.(*sync.Mutex).Lock()
+	defer lk.(*sync.Mutex).Unlock()
+	steps := newVolSteps()
+	applied := 0
+	defer func() {
+		log.Printf("[perf] %s volume.sync %s read-only applied=%d%s", sandboxID, mountID, applied, steps)
+	}()
+	if mi, err = c.Mount(ctx, mountID, 0); err != nil {
+		return nil, true, err
+	}
+	if mi.SandboxID != sandboxID || mi.Closed {
+		return nil, true, fmt.Errorf("mount %s is not live on %s", mountID, sandboxID)
+	}
+	out, err = volSyncView(ctx, sandboxID, mi, steps, &applied)
+	return out, true, err
+}
+
+// volSyncView brings a read-only view up to head. The guest shows the mount
+// through a read-only bind of a writable private mount (the view path); head's
+// changes are written there the way a drive-mode sync writes a read/write
+// mount, except that nothing is committed and nothing the guest holds is
+// weighed against them: nobody writes to a read-only mount, so head's version
+// always wins.
+//
+//   - A changed file is staged beside its path and renamed over it: it is
+//     never missing, an open copy keeps reading the version it opened, and a
+//     process with its cwd inside sees the new one. Nothing waits for holders.
+//   - What the view shows is vold's MountedCommit for the generation; the
+//     diff runs from there, and it moves only once every change is in, so a
+//     sync that fails part way is redone whole by the next one.
+func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps *volSteps, applied *int) (map[string]any, error) {
+	mountID := mi.MountID
+	if !mi.View || mi.Device.ReadOnly {
+		return volPullView(ctx, sandboxID, mountID)
+	}
+	g := volGuest{}
+	// Idempotent: this is the guest saying where the view is, or that the
+	// disk is mounted in place (its agent predates views).
+	_, view, err := g.MountView(ctx, sandboxID, volGuestMountReq(mi.MountPath, true, true, mi.Device))
+	if err != nil {
+		return nil, fmt.Errorf("sync: %w", err)
+	}
+	if view == "" {
+		return volPullView(ctx, sandboxID, mountID)
+	}
+	// One device change at a time: an explicit pull swaps this disk.
+	lk, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	lk.(*sync.Mutex).Lock()
+	defer lk.(*sync.Mutex).Unlock()
+	c := volClient()
+	gw := volGW.Load()
+	if c == nil || gw == nil {
+		return nil, errVolUnavailable
+	}
+	if cur, err := c.Mount(ctx, mountID, 0); err != nil {
+		return nil, err
+	} else if cur.Generation != mi.Generation || cur.Closed {
+		return nil, &vold.CodedError{Code: "commit_failed", Msg: "sync: the mount changed device meanwhile; retrying", Retryable: true}
+	} else {
+		mi = cur
+	}
+	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
+	if err != nil || hr.Head.ImageSha == "" {
+		return nil, fmt.Errorf("sync: head: %v", err)
+	}
+	h, shown := hr.Head, mi.Mounted
+	if shown.ImageSha == "" {
+		shown = mi.BaseRef
+	}
+	steps.mark("head")
+	report := func() {
+		volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: shown.CommitID,
+			BaseCommitID: mi.BaseCommitID, DeviceID: mi.Device.CHID, Serial: mi.Device.Serial})
+	}
+	out := map[string]any{"mountedCommitId": shown.CommitID, "applied": 0, "conflicts": 0}
+	if h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha {
+		report() // clears an error an earlier attempt left
+		return out, nil
+	}
+
+	st := gw.BlockStore()
+	sIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(shown))
+	if err != nil {
+		return nil, fmt.Errorf("sync: view index: %w", err)
+	}
+	hIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(h))
+	if err != nil {
+		return nil, fmt.Errorf("sync: head index: %w", err)
+	}
+	_ = volimg.PrefetchDiff(ctx, sIdx, hIdx)
+	changes, err := volimg.Diff(ctx, sIdx, hIdx)
+	if err != nil {
+		return nil, fmt.Errorf("sync: diff: %w", err)
+	}
+	steps.mark("diff")
+
+	// Deletes deepest first, then directories shallowest first (batch 1);
+	// files are staged into the directories that now exist, then renamed
+	// into place with the symlinks (batch 2).
+	var dels, writes []volimg.Change
+	for _, ch := range changes {
+		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) {
+			continue
+		}
+		if ch.Del {
+			dels = append(dels, ch)
+		} else {
+			writes = append(writes, ch)
+		}
+	}
+	sort.SliceStable(dels, func(i, j int) bool { return volimg.Depth(dels[i].Path) > volimg.Depth(dels[j].Path) })
+	sort.SliceStable(writes, func(i, j int) bool { return volimg.Depth(writes[i].Path) < volimg.Depth(writes[j].Path) })
+	var first, second []volApplyOp
+	var files []*volimg.Entry
+	for _, ch := range dels {
+		first = append(first, volApplyOp{Op: "rm", Path: ch.Path})
+	}
+	for _, ch := range writes {
+		e := ch.M
+		switch e.Type {
+		case volimg.TypeDir:
+			first = append(first, volApplyOp{Op: "mkdir", Path: ch.Path, Mode: e.Mode & 0o7777, UID: int(e.UID), GID: int(e.GID)})
+		case volimg.TypeSymlink:
+			second = append(second, volApplyOp{Op: "symlink", Path: ch.Path, Target: e.Target, UID: int(e.UID), GID: int(e.GID)})
+		case volimg.TypeFile:
+			files = append(files, e)
+		default:
+			continue // devices, fifos and sockets are not synced
+		}
+		*applied++
+	}
+	*applied += len(dels)
+	failed := 0
+	apply := func(ops []volApplyOp) error {
+		const chunk = 512
+		for i := 0; i < len(ops); i += chunk {
+			part := ops[i:min(i+chunk, len(ops))]
+			res, err := g.Apply(ctx, sandboxID, view, part)
+			if err != nil {
+				return err
+			}
+			for j, r := range res {
+				if r != "" {
+					failed++
+					log.Printf("[host-agent] %s: sync %s: %s %s: %s", sandboxID, mountID, part[j].Op, part[j].Path, r)
+				}
+			}
+		}
+		return nil
+	}
+	if err := apply(first); err != nil {
+		return nil, fmt.Errorf("sync: %w", err)
+	}
+	var x *volimg.ImageMap
+	if len(files) > 0 {
+		if x, err = volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(h)); err != nil {
+			return nil, fmt.Errorf("sync: head image: %w", err)
+		}
+	}
+	gfs := volGuestFS{sandboxID: sandboxID, root: view}
+	var staged []string
+	dropStaged := func() {
+		if len(staged) == 0 {
+			return
+		}
+		ops := make([]volApplyOp, len(staged))
+		for i, p := range staged {
+			ops[i] = volApplyOp{Op: "rm", Path: p}
+		}
+		rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = g.Apply(rctx, sandboxID, view, ops)
+	}
+	for i, e := range files {
+		tmp := volimg.Join(volimg.ParentOf(e.Path), fmt.Sprintf(".pt-repl.view%x-%d.tmp", time.Now().UnixNano(), i))
+		timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
+		r, err := gfs.call(ctx, volGuestFileReq{Op: "replace_file", Path: gfs.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, func(w io.Writer) error {
+			return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
+		}, timeout)
+		if err == nil && !r.OK {
+			err = fmt.Errorf("guest write %s: %s", e.Path, r.Error)
+		}
+		if err != nil {
+			dropStaged()
+			return nil, fmt.Errorf("sync: %w", err)
+		}
+		staged = append(staged, tmp)
+		second = append(second, volApplyOp{Op: "rename", Path: e.Path, From: tmp, Mode: e.Mode & 0o7777, UID: int(e.UID), GID: int(e.GID), MtimeNs: e.MtimeNs})
+	}
+	steps.mark("stage")
+	if err := apply(second); err != nil {
+		dropStaged()
+		return nil, fmt.Errorf("sync: %w", err)
+	}
+	steps.mark("apply")
+	if failed > 0 {
+		// The view stays at what it showed: the next sync diffs from there
+		// and writes every change again.
+		return nil, fmt.Errorf("sync: %d of %d changes could not be applied to the read-only view", failed, len(first)+len(second))
+	}
+	if err := c.SetMounted(ctx, mountID, mi.Generation, h); err != nil {
+		return nil, fmt.Errorf("sync: record the view's commit: %w", err)
+	}
+	shown = h
+	report()
+	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
+	return out, nil
+}
+
+// volPullView is the catch-up of a read-only mount that is not a view (an
+// older agent mounted it in place, or its device predates views): a disk
+// swap, which waits for its open files. The new generation is opened as a
+// view, so the swap happens once.
+func volPullView(ctx context.Context, sandboxID, mountID string) (map[string]any, error) {
+	return volPullOpts(ctx, sandboxID, mountID, nil, true)
 }
 
 // volGuestFS drives the in-VM agent's file verbs under one mount path.

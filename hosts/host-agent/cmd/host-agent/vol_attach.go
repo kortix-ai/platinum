@@ -284,7 +284,7 @@ func volAfterBoot(ctx context.Context, sandboxID string) *volBootRefused {
 				GuestCaps: caps, Error: volUnsupportedErr().Msg})
 			continue
 		}
-		_, err := volGuest{}.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: d.Device.Serial, MountPath: d.Mount.MountPath, ReadOnly: d.Mount.ReadOnly})
+		_, err := volGuest{}.Mount(ctx, sandboxID, volGuestMountReq(d.Mount.MountPath, d.Mount.ReadOnly, d.Mount.View, d.Device))
 		steps.mark("guestMount")
 		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
 			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
@@ -523,7 +523,7 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 		return nil, err
 	}
 	steps.mark("addDisk")
-	guestDev, err := volGuest{}.Mount(ctx, p.SandboxID, vold.GuestMountReq{Serial: d.Serial, MountPath: p.Mount.MountPath, ReadOnly: p.Mount.ReadOnly})
+	guestDev, err := volGuest{}.Mount(ctx, p.SandboxID, volGuestMountReq(p.Mount.MountPath, p.Mount.ReadOnly, p.Mount.View, d))
 	steps.mark("guestMount")
 	if err != nil {
 		_ = volRemoveDisk(apiSock, d.CHID)
@@ -671,6 +671,12 @@ var volPullLocks sync.Map
 // refusal leaves everything as it was), commit the cleanly unmounted image,
 // open the next generation lazily at the new head, and swap the disks.
 func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRef) (map[string]any, error) {
+	return volPullOpts(ctx, sandboxID, mountID, head, false)
+}
+
+// volPullOpts is volPull; view opens a read-only mount's next generation as a
+// view (a drive-mode catch-up that had to swap).
+func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.CommitRef, view bool) (map[string]any, error) {
 	lk, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	lk.(*sync.Mutex).Lock()
 	defer lk.(*sync.Mutex).Unlock()
@@ -718,13 +724,17 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		}
 	}
 	steps.mark("head")
+	shown := mi.BaseRef
+	if mi.ReadOnly && mi.Mounted.ImageSha != "" {
+		shown = mi.Mounted // a read-only view: what its files show
+	}
 	out := map[string]any{"commit": nil, "generation": mi.Generation, "deviceId": mi.Device.CHID, "serial": mi.Device.Serial,
-		"mountedCommitId": mi.BaseRef.CommitID}
-	if mi.Clean && h.ImageSha == mi.BaseRef.ImageSha {
+		"mountedCommitId": shown.CommitID}
+	if (mi.Clean || mi.ReadOnly) && h.ImageSha == shown.ImageSha {
 		return out, nil // the device already serves head
 	}
 	remount := func() {
-		if _, err := g.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: mi.Device.Serial, MountPath: mi.MountPath, ReadOnly: mi.ReadOnly}); err != nil {
+		if _, err := g.Mount(ctx, sandboxID, volGuestMountReq(mi.MountPath, mi.ReadOnly, mi.View, mi.Device)); err != nil {
 			log.Printf("[host-agent] %s: remount %s after an abandoned pull: %v", sandboxID, mountID, err)
 		}
 	}
@@ -764,7 +774,7 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 	// The next generation is lazy: opening it costs the image map, not data.
 	next := vold.VolMount{MountID: mountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
 		ReadOnly: mi.ReadOnly, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
-		BaseCommitID: h.CommitID, Policy: mi.Policy}
+		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.ReadOnly && (mi.View || view)}
 	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
 	if err != nil {
 		remount()
@@ -786,7 +796,7 @@ func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRe
 		return nil, err
 	}
 	steps.mark("addDisk")
-	if _, err := g.Mount(ctx, sandboxID, vold.GuestMountReq{Serial: nmi.Device.Serial, MountPath: mi.MountPath, ReadOnly: mi.ReadOnly}); err != nil {
+	if _, err := g.Mount(ctx, sandboxID, volGuestMountReq(mi.MountPath, mi.ReadOnly, nmi.View, nmi.Device)); err != nil {
 		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
 		dropNext()
 		if aerr := volAddDisk(sandboxID, apiSock, mi.Device); aerr == nil {
@@ -831,6 +841,9 @@ type volMeta struct {
 	// NotFrozen: the stop could not freeze this mount's guest filesystem, so
 	// the memory image is never resumed (cold boot).
 	NotFrozen bool `json:"notFrozen,omitempty"`
+	// View: a read-only view. Its device holds writes no commit has (a
+	// catch-up's), so only its kept overlay on this host can resume it.
+	View bool `json:"view,omitempty"`
 }
 
 const volMetaFile = "vol-meta.json"
@@ -869,12 +882,13 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 }
 
 // volQuiesceForPause freezes every read/write mount's filesystem and switches
-// its epoch, holding the freeze through the CH pause and snapshot.
+// its epoch, holding the freeze through the CH pause and snapshot. A read-only
+// view is frozen too (its device takes writes), without an epoch.
 func volQuiesceForPause(sandboxID string) *volPauseState {
 	s := &volPauseState{sandboxID: sandboxID, mounts: volSandboxMounts(sandboxID), notFrozen: map[string]bool{}}
 	c := volClient()
 	for _, m := range s.mounts {
-		if m.ReadOnly {
+		if m.ReadOnly && !m.View {
 			continue
 		}
 		if c == nil {
@@ -939,9 +953,19 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 				ref = *res.Ref
 			}
 		}
+		if m.View {
+			// The memory image holds the view's filesystem as its overlay
+			// has it: the overlay stays here, and only this host resumes it.
+			portable = false
+		}
 		if c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			_, err := c.CloseStopped(ctx, m.MountID, m.Generation, false)
+			var err error
+			if m.View {
+				_, err = c.CloseStoppedForResume(ctx, m.MountID, m.Generation)
+			} else {
+				_, err = c.CloseStopped(ctx, m.MountID, m.Generation, false)
+			}
 			cancel()
 			if err != nil {
 				log.Printf("[host-agent] %s: close %s at stop: %v", s.sandboxID, m.MountID, err)
@@ -949,7 +973,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		}
 		vm := vold.VolMount{MountID: m.MountID, VolumeID: m.VolumeID, OrgID: m.OrgID, MountPath: m.MountPath,
 			ReadOnly: m.ReadOnly, SubPath: m.SubPath, Generation: m.Generation, Commit: ref, BaseCommitID: ref.CommitID,
-			Policy: m.Policy}
+			Policy: m.Policy, View: m.View}
 		// A mount the pause could not freeze took writes up to the CH pause
 		// that no commit holds: the memory image cannot be paired with any
 		// commit of it, here or anywhere (resume cold-boots).
@@ -958,7 +982,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			portable = false
 		}
 		metas = append(metas, volMeta{Mount: vm, DeviceID: m.Device.CHID, Serial: m.Device.Serial, Node: m.Device.NodePath,
-			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable, NotFrozen: notFrozen})
+			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable, NotFrozen: notFrozen, View: m.View})
 		report = append(report, map[string]any{"mountId": m.MountID, "flushed": flushed, "commitId": ref.CommitID})
 		// Unflushed only when data is still waiting: a mount that could not
 		// be frozen but whose final commit landed is clean (its generation is
@@ -1027,6 +1051,19 @@ func volCloseAll(sandboxID string, orphan bool) {
 			volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying"})
 		}
 	}
+	if orphan {
+		// The sandbox is gone: a read-only view kept closed for its memory
+		// resume never will be.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if ms, err := c.Mounts(ctx, sandboxID); err == nil {
+			for _, m := range ms {
+				if m.Closed && m.View {
+					_, _ = c.Close(ctx, m.MountID, m.Generation, true, false)
+				}
+			}
+		}
+		cancel()
+	}
 	volStopHelperListener(sandboxID)
 }
 
@@ -1068,7 +1105,7 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 		}
 	}
 	for _, m := range metas {
-		if m.NotFrozen && !m.ReadOnly {
+		if m.NotFrozen && (!m.ReadOnly || m.View) {
 			closeOpened()
 			return true, nil
 		}
@@ -1121,7 +1158,7 @@ func volAfterRestore(sandboxID, snapDir string) {
 		return
 	}
 	for _, m := range metas {
-		if !m.ReadOnly {
+		if !m.ReadOnly || m.View {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if err := (volGuest{}).Thaw(ctx, sandboxID, m.Serial); err != nil {
 				log.Printf("[host-agent] %s: thaw volume %s after resume: %v", sandboxID, m.Mount.MountID, err)
@@ -1142,7 +1179,14 @@ func volAfterRestore(sandboxID, snapDir string) {
 func volPullAfterRestore(sandboxID string, metas []volMeta) {
 	for _, m := range metas {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		out, err := volPull(ctx, sandboxID, m.Mount.MountID, nil)
+		var out map[string]any
+		var err error
+		if m.View {
+			// A view catches up in place, open files and all.
+			out, _, err = volSyncReadOnly(ctx, sandboxID, m.Mount.MountID)
+		} else {
+			out, err = volPull(ctx, sandboxID, m.Mount.MountID, nil)
+		}
 		cancel()
 		if err != nil {
 			log.Printf("[host-agent] %s: pull %s after resume: %v", sandboxID, m.Mount.MountID, err)
