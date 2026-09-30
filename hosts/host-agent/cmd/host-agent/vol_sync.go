@@ -58,7 +58,28 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
 		return nil, fmt.Errorf("volume.sync: invalid payload")
 	}
-	return volSync(ctx, p.SandboxID, p.MountID)
+	res, err := volSync(ctx, p.SandboxID, p.MountID)
+	if err != nil && volMountGone(p.MountID) {
+		// The sandbox stopped or was deleted while this sync waited or ran:
+		// its close committed what the mount held and ended it (or left it
+		// flushing), and the next start mounts at head. Nothing is behind.
+		log.Printf("[host-agent] %s: volume.sync %s: mount ended under the sync (%v); nothing to sync", p.SandboxID, p.MountID, err)
+		return map[string]any{"skipped": "mount_ended"}, nil
+	}
+	return res, err
+}
+
+// volMountGone reports whether vold no longer serves the mount to a VM:
+// forgotten (a clean close retires it at once) or closed and flushing.
+func volMountGone(mountID string) bool {
+	c := volClient()
+	if c == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mi, err := c.Mount(ctx, mountID, 0)
+	return errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed)
 }
 
 // volSyncTimeout bounds one sync end to end: a sync that cannot finish
