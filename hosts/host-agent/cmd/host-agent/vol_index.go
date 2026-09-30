@@ -143,6 +143,7 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	} else if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
 		return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
 	}
+	ops = volDropTransient(ops)
 	adopted := volAdoptOps(ops, r.Adopt)
 	sfs, err := fs.StatFS()
 	if err != nil {
@@ -192,9 +193,27 @@ func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) e
 	return fs.Close()
 }
 
+// volDropTransient keeps the temp file of an atomic replace (a drive sync's
+// staged copy, or the guest agent's own) out of the index. A commit can find
+// one on the device: a stop freezes the guest mid-write, and the hold a sync
+// takes lapses. Indexed, a fast commit made it head's for everyone. The
+// merge and the sync already skip these names; a delete stays, so one an
+// older commit indexed goes away.
+func volDropTransient(ops []volimg.EntryOp) []volimg.EntryOp {
+	out := ops[:0]
+	for _, op := range ops {
+		if !op.Del && op.Entry != nil && volimg.IsTransient(op.Entry.Path) {
+			continue
+		}
+		out = append(out, op)
+	}
+	return out
+}
+
 // volAdoptOps gives a file a drive-mode sync copied in from head that head
 // version's vid, while it is still exactly as the sync left it (same size,
-// same mtime to the millisecond). It returns every adopted path the ops
+// same mtime to the millisecond, and the same inode when the sync knew it).
+// It returns every adopted path the ops
 // decided, adopted or not.
 func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 	if len(adopt) == 0 {
@@ -216,7 +235,8 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		}
 		settled = append(settled, path)
 		e := op.Entry
-		if op.Del || e == nil || e.Type != volimg.TypeFile || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs {
+		if op.Del || e == nil || e.Type != volimg.TypeFile || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs ||
+			(a.Ino != 0 && e.Ino != a.Ino) {
 			continue
 		}
 		vid, err := volimg.ParseULID(a.Vid)
