@@ -30,8 +30,11 @@ import (
 //     verbs: atomic replace, mkdir, delete. Nothing is unmounted, so open
 //     files and working directories never block it.
 //  4. A path the guest changed after the commit in step 1 (it no longer
-//     matches M) is the user's newer work: a delete leaves it, and a write
-//     moves it aside to a conflict name before writing head's version.
+//     matches M) is the user's newer work and is left alone: the mount's
+//     next commit carries it, and the merge keeps the newer write at the
+//     path and the older one beside it. The sync itself never makes a
+//     conflict copy (it made a second copy of every conflict the merge
+//     had already kept).
 //  5. Every file written is recorded with vold as a copy of head's version
 //     (Adopt), so the mount's next commit neither re-sends it as its own
 //     change nor lets it replace anything newer.
@@ -239,6 +242,14 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		if d, ok := done[ch.Path]; ok && e.Type == volimg.TypeFile && d.vid == e.Vid && local.raw != "" && local.raw == d.raw {
 			continue // already head's version, untouched since
 		}
+		if local.exists && !local.matches(ch.B) {
+			// Changed here since the commit (step 4): the guest's version
+			// stays for its next commit and the merge.
+			if !local.isDir || e.Type != volimg.TypeDir {
+				kept++
+			}
+			continue
+		}
 		if e.Type == volimg.TypeFile && (!local.exists || !local.isDir) && (local.raw != "" || !local.exists) {
 			// Staged now, swapped in by the guarded batch below.
 			x, err := img()
@@ -254,29 +265,12 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 			expect := "MISSING"
 			if local.exists {
 				expect = local.raw
-				if !local.matches(ch.B) {
-					expect = "" // changed since the commit: the guest's version goes aside
-				}
 			}
-			fileWrites = append(fileWrites, volGuardOp{path: ch.Path, tmp: tmp, expect: expect, aside: volConflictName(ch.Path)})
+			fileWrites = append(fileWrites, volGuardOp{path: ch.Path, tmp: tmp, expect: expect})
 			fileVids = append(fileVids, e.Vid)
 			continue
 		}
-		if local.exists && !local.matches(ch.B) {
-			if local.isDir && e.Type == volimg.TypeDir {
-				continue // both have the directory
-			}
-			if local.isDir {
-				kept++ // a file over a directory the user fills: leave it
-				continue
-			}
-			// The user changed this path after the commit: keep their
-			// version under a conflict name, then write head's.
-			if err := g.moveAside(ctx, ch.Path); err != nil {
-				return nil, err
-			}
-			conflicts++
-		} else if local.exists && local.isDir != (e.Type == volimg.TypeDir) {
+		if local.exists && local.isDir != (e.Type == volimg.TypeDir) {
 			// Head turned a path the guest left alone from a file into a
 			// directory or back: clear it first. A directory that still
 			// holds the guest's own files is left as it is.
@@ -316,12 +310,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return nil, err
 	} else {
 		for i, r := range res {
-			switch {
-			case !r.done:
+			if !r.done {
 				kept++
 				continue
-			case r.movedAside:
-				conflicts++
 			}
 			applied++
 			adopt = append(adopt, vold.AdoptEntry{Path: fileWrites[i].path, Vid: volimg.VidString(fileVids[i]), Size: r.size, MtimeMs: r.mtimeMs})
@@ -558,36 +549,6 @@ func (g volGuestFS) symlink(ctx context.Context, p, target string) error {
 	return g.exec(ctx, "ln", "-sfn", target, g.abs(p))
 }
 
-// moveAside renames the guest's own version of p to a free conflict name.
-func (g volGuestFS) moveAside(ctx context.Context, p string) error {
-	dir, name := volimg.ParentOf(p), volimg.BaseOf(p)
-	stem, ext := name, ""
-	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
-		stem, ext = name[:i], name[i:]
-	}
-	tag := time.Now().UTC().Format("2006-01-02 1504")
-	for n := 1; n < 100; n++ {
-		label := "conflict " + tag
-		if n > 1 {
-			label += fmt.Sprintf(" %d", n)
-		}
-		suffix := " (" + label + ")" + ext
-		st := stem
-		if over := len(st) + len(suffix) - 255; over > 0 {
-			st = st[:max(len(st)-over, 0)]
-		}
-		cand := volimg.Join(dir, st+suffix)
-		l, err := g.stat(ctx, cand)
-		if err != nil {
-			return err
-		}
-		if !l.exists {
-			return g.exec(ctx, "mv", "-n", g.abs(p), g.abs(cand))
-		}
-	}
-	return fmt.Errorf("no free conflict name for %s", p)
-}
-
 // writeFile replaces p atomically with head's content and returns the
 // adoption record: the stat the file has once written.
 func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, body func(io.Writer) error) (vold.AdoptEntry, error) {
@@ -615,12 +576,12 @@ func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, bo
 // path's stat line with the one the sync decided on, and acts only if it is
 // unchanged, in one process a few microseconds before the rename or unlink:
 //
-//	D path expect           remove path if it is still expect
-//	W path tmp expect aside rename tmp over path; a path that is not expect
-//	                        (and exists) is moved to aside first, and when it
-//	                        cannot be, tmp is dropped and path left alone
+//	D path expect      remove path if it is still expect
+//	W path tmp expect  rename tmp over path if path is still expect
+//	                   (MISSING: absent); else tmp is dropped and the
+//	                   guest's newer version left alone
 //
-// It prints one line per op: DEL, KEPT, ERR, or "OK|MOVED <stat of tmp>".
+// It prints one line per op: DEL, KEPT, ERR, or "OK <stat of tmp>".
 // The stat of tmp is taken before the rename, so it is exactly what head's
 // version looks like in place (a rename keeps the inode and the mtime), and
 // a write the guest makes after it changes the mtime.
@@ -633,27 +594,22 @@ while [ $# -gt 0 ]; do
     if [ "$(st "$t")" = "$exp" ] && rm -f -- "$t"; then echo DEL; else echo KEPT; fi
     continue
   fi
-  tmp=$1; exp=$2; aside=$3; shift 3
+  tmp=$1; exp=$2; shift 2
   id=$(st "$tmp")
   if [ "$id" = MISSING ]; then echo ERR; continue; fi
-  cur=$(st "$t"); tag=OK
-  if [ "$cur" != MISSING ] && [ "$cur" != "$exp" ]; then
-    if [ -e "$aside" ] || ! mv -- "$t" "$aside"; then rm -f -- "$tmp"; echo KEPT; continue; fi
-    tag=MOVED
-  fi
-  if mv -f -- "$tmp" "$t"; then echo "$tag $id"; else rm -f -- "$tmp"; echo ERR; fi
+  if [ "$(st "$t")" != "$exp" ]; then rm -f -- "$tmp"; echo KEPT; continue; fi
+  if mv -f -- "$tmp" "$t"; then echo "OK $id"; else rm -f -- "$tmp"; echo ERR; fi
 done`
 
 type volGuardOp struct {
 	del               bool
 	path, tmp, expect string
-	aside             string // W only: where the guest's own version goes
 }
 
 type volGuardResult struct {
-	done, movedAside bool
-	size, mtimeMs    int64
-	raw              string // the stat line of the file as written (the batched stat's format)
+	done          bool
+	size, mtimeMs int64
+	raw           string // the stat line of the file as written (the batched stat's format)
 }
 
 func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
@@ -666,7 +622,7 @@ func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardRe
 			if o.del {
 				args = append(args, "D", g.abs(o.path), o.expect)
 			} else {
-				args = append(args, "W", g.abs(o.path), g.abs(o.tmp), o.expect, g.abs(o.aside))
+				args = append(args, "W", g.abs(o.path), g.abs(o.tmp), o.expect)
 			}
 		}
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
@@ -679,7 +635,7 @@ func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardRe
 		}
 		for _, l := range lines {
 			tag, rest, _ := strings.Cut(l, " ")
-			res := volGuardResult{done: tag == "DEL" || tag == "OK" || tag == "MOVED", movedAside: tag == "MOVED"}
+			res := volGuardResult{done: tag == "DEL" || tag == "OK"}
 			if f := strings.SplitN(rest, "|", 4); len(f) == 4 {
 				res.raw = rest
 				res.size, _ = strconv.ParseInt(f[0], 10, 64)
@@ -706,18 +662,4 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 		return "", fmt.Errorf("guest write %s: %s", p, r.Error)
 	}
 	return tmp, g.chown(ctx, tmp, e)
-}
-
-// volConflictName is where a sync moves the guest's own version of p.
-func volConflictName(p string) string {
-	dir, name := volimg.ParentOf(p), volimg.BaseOf(p)
-	stem, ext := name, ""
-	if i := strings.LastIndexByte(name, '.'); i > 0 && len(name)-i <= 10 {
-		stem, ext = name[:i], name[i:]
-	}
-	suffix := fmt.Sprintf(" (conflict %s %04x)%s", time.Now().UTC().Format("2006-01-02 1504"), time.Now().UnixNano()&0xffff, ext)
-	if over := len(stem) + len(suffix) - 255; over > 0 {
-		stem = stem[:max(len(stem)-over, 0)]
-	}
-	return volimg.Join(dir, stem+suffix)
 }
