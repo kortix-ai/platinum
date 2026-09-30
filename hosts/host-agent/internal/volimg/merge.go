@@ -455,6 +455,12 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		default:
 			// Both non-dirs: R2 when someone changed (or created) it after my base.
 			if w.B == nil || cur.Vid != w.B.Vid || cur.Type != w.B.Type {
+				if me.Type == TypeSymlink && cur.Type == TypeSymlink && me.Target == cur.Target {
+					// The same link. A symlink has no content vid, so a copy
+					// of head's link reads as this job's own; kept as a
+					// conflict, the copy synced back and conflicted again.
+					continue
+				}
 				if o.KeepBoth {
 					cp, err := conflictPath(ctx, h, p, me.Vid)
 					if err != nil {

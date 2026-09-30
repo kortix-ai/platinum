@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
-// tree spec: path -> "f:vid" | "d:vid" | "l:vid" (symlink). The root "" is
-// added as "d:root" when missing.
+// tree spec: path -> "f:vid" | "d:vid" | "l:vid" | "l:vid:target" (symlink,
+// target "x" by default). The root "" is added as "d:root" when missing.
 type spec map[string]string
 
 func vidOf(s string) (v [16]byte) { copy(v[:], s); return }
@@ -24,6 +24,10 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 	ino := uint64(100)
 	for p, tv := range s {
 		typ, vid, _ := strings.Cut(tv, ":")
+		vid, target, hasTarget := strings.Cut(vid, ":")
+		if !hasTarget {
+			target = "x"
+		}
 		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino}
 		ino++
 		switch typ {
@@ -32,7 +36,7 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 		case "d":
 			e.Type, e.Mode = TypeDir, 0o40755
 		case "l":
-			e.Type, e.Mode, e.Target = TypeSymlink, 0o120777, "x"
+			e.Type, e.Mode, e.Target = TypeSymlink, 0o120777, target
 		}
 		ops = append(ops, EntryOp{Entry: e})
 	}
@@ -279,6 +283,38 @@ func TestMergeRules(t *testing.T) {
 			}
 			if g, w := reports(skip), tc.skipped; fmt.Sprint(g) != fmt.Sprint(w) {
 				t.Fatalf("skipped got %v want %v", g, w)
+			}
+		})
+	}
+}
+
+// Drive mode: a mount's copy of head's symlink (the sync writes links without
+// adopting them) is the same link, not a conflict. Kept as a conflict copy,
+// each copy synced back and conflicted again: one link became thousands.
+func TestDriveMergeSymlinkCopyIsNotAConflict(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		mine string
+		want int // entries in the final tree, root excluded
+	}{
+		{"same target", "l:S:/etc/hostname", 1},
+		{"other target", "l:S:/etc/passwd", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewMemStore()
+			h := NewHeadView(buildIndex(t, st, spec{"link": "l:H:/etc/hostname"}))
+			b := buildIndex(t, st, spec{})
+			m := buildIndex(t, st, spec{"link": tc.mine})
+			changes, err := Diff(ctx, b, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true}); err != nil {
+				t.Fatal(err)
+			}
+			if got := flatten(t, h); len(got) != tc.want {
+				t.Fatalf("final tree %v, want %d entries", got, tc.want)
 			}
 		})
 	}
