@@ -292,7 +292,7 @@ type JobAuthor = { kind: string; id: string | null; mountId?: string | null };
  */
 export async function dispatchMerge(volumeId: string): Promise<string | null> {
   const [volPeek] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
-  if (!volPeek || volPeek.driver !== 'vold') return null;
+  if (!volPeek || volPeek.driver !== 'vold' || volPeek.deletedAt) return null; // a deleted volume's jobs never merge
   // Nothing to send (or the FIFO head is backing off): skip the gateway pick.
   const [head] = await db.select({ notBefore: volumeMergeJobs.notBefore }).from(volumeMergeJobs)
     .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
