@@ -1,8 +1,10 @@
 """Volumes — named, versioned filesystems that outlive any sandbox.
 
-A mount is a private working copy: nobody sees your writes until you commit,
-and you see nobody's commits until you pull. Commits merge per file, last
-writer wins, and every commit is a version you can tag, restore or fork::
+A mount is a working copy. In a ``drive`` volume (the default) it syncs on its
+own: writes are committed every few seconds, others' commits arrive within
+seconds, and a file two writers changed keeps both versions. In a ``git``
+volume nothing moves until you commit and pull, and the last writer wins per
+file. Every commit is a version you can tag, restore or fork::
 
     vol = pt.volumes.open("data")                       # get or create
     vol.files.write("/config.json", b"{}")
