@@ -1046,6 +1046,104 @@ const HostStoragePanel = ({ host }) => {
     </div>`;
 };
 
+// "Behind" = not running any build that is current for the deployed tree. The
+// one rule both the per-host badge and the region roll bar count with.
+const isHostBehind = (h, newest, currentSet) => {
+  const set = Array.isArray(currentSet) ? currentSet : [];
+  return !!h.agentVersion && (
+    set.length ? !set.includes(h.agentVersion.replace(/^git:/, '')) && !set.includes(h.agentVersion)
+               : !!newest && h.agentVersion !== newest);
+};
+
+// Region-wide roll. One bar per public region, the button always in the same
+// place at its right edge. The server decides the list (POST /hosts/roll-region
+// dry_run) and the dialog shows exactly that list before anything runs; the
+// dispatch needs the region typed back. deploy-hosts then rolls the hosts one
+// at a time, health-gated, stopping at the first failure.
+const REGION_ROLL_POLL_MS = 15_000;
+const RegionRollBar = ({ region, hosts, newest, currentSet, onAction }) => {
+  const routed = hosts.some((h) => h.publicRegion);
+  const path = (p) => `/v1/admin/hosts${p}${routed ? `?region=${encodeURIComponent(region)}` : ''}`;
+  const behind = hosts.filter((h) => h.state === 'ready' && isHostBehind(h, h.controlPlaneSourceVersion ?? newest, h.hostSourceVersions ?? currentSet)).length;
+  const [busy, setBusy] = useState(false);
+  const [run, setRun] = useState(null);   // { via, id, url, status, conclusion, count }
+
+  // Follow a dispatched run until it completes.
+  useEffect(() => {
+    if (!run || run.status === 'completed') return;
+    let dead = false;
+    const t = setInterval(async () => {
+      const r = await fetch(path(`/roll-runs/${run.via}/${run.id}`), { credentials: 'include' }).catch(() => null);
+      const j = r && r.ok ? await r.json().catch(() => null) : null;
+      if (!dead && j) setRun((cur) => cur && cur.id === run.id ? { ...cur, status: j.status, conclusion: j.conclusion, url: j.url || cur.url } : cur);
+    }, REGION_ROLL_POLL_MS);
+    return () => { dead = true; clearInterval(t); };
+  }, [run?.id, run?.status]);
+
+  const post = (body) => fetch(path('/roll-region'), {
+    method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ region, ...body }),
+  }).then(async (r) => ({ ok: r.ok, status: r.status, j: await r.json().catch(() => ({})) }));
+
+  const start = async () => {
+    setBusy(true);
+    try {
+      const pre = await post({ dry_run: true });
+      if (!pre.ok) { await uiAlert({ title: 'Could not plan the roll', subtitle: region, body: pre.j.error || `${pre.status}`, tone: 'danger' }); return; }
+      const list = pre.j.hosts || [];
+      const skipped = pre.j.skipped || [];
+      if (!list.length) {
+        await uiAlert({ title: `Nothing to roll in ${region}`, subtitle: region,
+          body: skipped.length ? `Skipped:\n${skipped.map((s) => `  ${s.host_id.slice(0, 24)}  ${s.reason}`).join('\n')}` : 'Every ready host is already current.', tone: 'neutral' });
+        return;
+      }
+      const lane = pre.j.lane ? `${pre.j.lane.environment} (${pre.j.lane.ref})` : 'unknown';
+      const typed = await uiPrompt({
+        title: `Roll ${list.length} host${list.length === 1 ? '' : 's'} in ${region}?`,
+        subtitle: `lane ${lane}`,
+        body: [
+          'One at a time, least busy first. Each host is health-checked before the next starts; the roll stops at the first failure. VMs keep running across each restart.',
+          '',
+          ...list.map((h, i) => `  ${i + 1}. ${h.host_id.slice(0, 24)}  ${h.agent_version || '—'}  · ${h.running_sandboxes} running`),
+          ...(skipped.length ? ['', 'Skipped:', ...skipped.map((s) => `  ${s.host_id.slice(0, 24)}  ${s.reason}`)] : []),
+          ...(pre.j.version_known ? [] : ['', 'The current build is unknown here, so no host was skipped as current.']),
+        ].join('\n'),
+        label: `Type ${region} to confirm`,
+        placeholder: region,
+        confirmLabel: `Roll ${list.length} host${list.length === 1 ? '' : 's'}`,
+      });
+      if (typed == null) return;
+      if (typed.trim() !== region) { await uiAlert({ title: 'Region name did not match', subtitle: region, body: 'Nothing was rolled.', tone: 'warn' }); return; }
+      const res = await post({ confirm: region });
+      if (!res.ok) {
+        await uiAlert({ title: 'Roll not started', subtitle: region, body: [res.j.error || `${res.status}`, res.j.manual ? `\nRun instead:\n${res.j.manual}` : ''].join(''), tone: res.status === 409 ? 'warn' : 'danger' });
+        return;
+      }
+      setRun({ ...res.j.run, count: (res.j.hosts || []).length });
+      onAction?.(`${region}: rolling ${(res.j.hosts || []).length} hosts · ${res.j.run?.url || ''}`);
+    } finally { setBusy(false); }
+  };
+
+  const inFlight = run && run.status !== 'completed';
+  const status = !run ? null
+    : inFlight ? html`<span class="text-amber-400">rolling ${run.count} host${run.count === 1 ? '' : 's'}…</span>`
+      : run.conclusion === 'success' ? html`<span class="text-emerald-400">roll finished</span>`
+        : html`<span class="text-red-400">roll ${run.conclusion || 'failed'}</span>`;
+
+  return html`
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2 border-b border-zinc-800 bg-zinc-950/40">
+      <div class="text-[11px] text-zinc-300 font-medium">${region}</div>
+      <div class="text-[10px] text-zinc-500 tabular-nums">
+        ${hosts.length} host${hosts.length === 1 ? '' : 's'} · ${behind ? html`<span class="text-amber-400">${behind} behind</span>` : 'all current'}
+      </div>
+      ${status && html`<div class="text-[10px]">${status}${run.url && html`<span> · <a href=${run.url} target="_blank" rel="noopener noreferrer" class="underline text-zinc-400 hover:text-zinc-200">run</a></span>`}</div>`}
+      <${Btn} size="sm" variant=${behind ? 'primary' : 'subtle'} className="ml-auto" onClick=${start} disabled=${busy || inFlight}
+        title="Roll every behind host in this region, one at a time">
+        ${busy ? 'planning…' : inFlight ? 'rolling…' : behind ? `Update ${behind} host${behind === 1 ? '' : 's'}` : 'Update region'}
+      <//>
+    </div>`;
+};
+
 // One host card. Clean, low-clutter layout: identity + state, a PROMINENT agent
 // version with a drift/"update" flag, compact cpu/ram, the action row
 // (offload/drain/update/…), and the storage breakdown COLLAPSED behind a toggle
@@ -1070,10 +1168,7 @@ const HostCard = ({ h, token, onAction, newest, currentSet }) => {
   // VOTE of fleet versions (two stale hosts outvoted the one host on main, so the
   // up-to-date machine was the one flagged), then an exact match against
   // sourceVersion (which bumps on every CP-only deploy, flagging the whole fleet).
-  const set = Array.isArray(currentSet) ? currentSet : [];
-  const behind = !!h.agentVersion && (
-    set.length ? !set.includes(h.agentVersion.replace(/^git:/, '')) && !set.includes(h.agentVersion)
-               : !!newest && h.agentVersion !== newest);
+  const behind = isHostBehind(h, newest, currentSet);
   const realPct = h.metadata?.cpu_used_pct;
   const realMem = h.metadata?.mem_used_pct;
   const stealPct = h.metadata?.cpu_steal_pct ?? 0;
@@ -1203,15 +1298,20 @@ const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }
     hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
     newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
   }
+  const groups = groupHostsByDatacenter(hosts);
   return html`<div class="divide-y divide-zinc-800">
-    ${groupHostsByDatacenter(hosts).map(group => html`
-      <section key=${group.key} aria-label=${`Datacenter ${group.datacenter} · ${group.region}`}>
+    ${groups.map((group, i) => html`<${React.Fragment} key=${group.key}>
+      ${(i === 0 || groups[i - 1].region !== group.region) && html`<${RegionRollBar}
+        region=${group.region} hosts=${groups.filter((g) => g.region === group.region).flatMap((g) => g.hosts)}
+        newest=${newest} currentSet=${currentSet} onAction=${onAction} />`}
+      <section aria-label=${`Datacenter ${group.datacenter} · ${group.region}`}>
         <${DatacenterHeading} group=${group} />
         ${group.hosts.length <= 12 ? html`
           <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
             ${group.hosts.map(h => html`<${HostCard} key=${h.id} h=${h} token=${token} onAction=${onAction} newest=${h.controlPlaneSourceVersion ?? newest} currentSet=${h.hostSourceVersions ?? currentSet} />`)}
           </div>` : html`<${HostsTable} hosts=${group.hosts} token=${token} onAction=${onAction} />`}
-      </section>`)}
+      </section>
+    <//>`)}
   </div>`;
 };
 
