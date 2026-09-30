@@ -42,13 +42,17 @@ var tenantInputUnusable = regexp.MustCompile(
 //
 // volume.sync gives up the same way when the mount's own commit has not merged
 // into head yet: the next head move or the control plane's minute reconcile
-// sends it again (vol_sync.go).
+// sends it again (vol_sync.go). A volume.gateway.merge that lost the race for
+// head is requeued by the control plane (commits.ts) and runs again.
 func isDeferredNotFailed(op, errMsg string) bool {
 	switch op {
 	case "sandbox.delete":
 		return strings.Contains(errMsg, "deferred: another command is still executing")
 	case "volume.sync":
 		return strings.Contains(errMsg, volSyncUnsettledMsg)
+	case "volume.gateway.merge":
+		// Optimistic: head moved under the merge and the CP requeued its jobs.
+		return strings.Contains(errMsg, "the head moved while the merge ran; the jobs were requeued")
 	}
 	return false
 }
