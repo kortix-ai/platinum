@@ -44,7 +44,16 @@ export const SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024;
 const BUFFERED_WRITE_MAX_BYTES = 4 * 1024 * 1024;
 const BLOCK_MAX_BYTES = 1024 * 1024;
 const MOUNT_WAIT_MS = 30_000;
-const COMMIT_WAIT_MS = 60_000;
+/**
+ * How long a commit, pull or detach may hold its request open, all of its
+ * waits together. The server closes a connection that has written nothing
+ * for SERVER_IDLE_TIMEOUT_S (60 s, limits.ts), which the edge answers as a
+ * 502; a wait that reached 60 s turned "still running" into exactly that.
+ * Past the budget the route answers with the command id to poll instead.
+ */
+const RESPONSE_BUDGET_MS = 40_000;
+/** A detach answers 202 with its command id after this; its final commit keeps running on the host. */
+const DETACH_WAIT_MS = 25_000;
 
 const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId ? { kind: 'api_key', id: auth.apiKeyId } : { kind: 'user', id: auth.userId ?? null });
 
@@ -448,8 +457,8 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
   }
 }
 
-/** HostCommitResult → CommitResult, waiting for the merge when the commit was queued. */
-async function hostCommitToApi(volumeId: string, r: any): Promise<CommitResultApi | null> {
+/** HostCommitResult → CommitResult, waiting for the merge (until `deadline`) when the commit was queued. */
+async function hostCommitToApi(volumeId: string, r: any, deadline = Date.now() + 30_000): Promise<CommitResultApi | null> {
   if (!r || !r.commitId) return null;
   const base = toCommitResult({
     commit_id: r.commitId, outcome: r.outcome, head_commit_id: r.headCommitId,
@@ -457,11 +466,13 @@ async function hostCommitToApi(volumeId: string, r: any): Promise<CommitResultAp
     overwritten_count: r.overwrittenCount ?? 0, duration_ms: r.durationMs ?? 0,
   });
   if (base.outcome === 'queued' && r.mergeJobId) {
-    const merged = await awaitMerge(volumeId, r.mergeJobId, r.commitId, 30_000);
+    const merged = await awaitMerge(volumeId, r.mergeJobId, r.commitId, Math.max(0, deadline - Date.now()));
     if (merged) return { ...base, ...merged };
   }
   return base;
 }
+
+const waitLeft = (deadline: number) => Math.max(1_000, deadline - Date.now());
 
 async function enqueueTx(hostId: string, sandboxId: string, op: string, payload: unknown, tx: any): Promise<string> {
   return enqueueHostCommand({ hostId, sandboxId, op, payload } as any, tx);
@@ -542,6 +553,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
   }))
 
   .delete('/:id/volumes/:mount', wrap(async (c) => {
+    const deadline = Date.now() + RESPONSE_BUDGET_MS;
     const sbx = await loadSandbox(c);
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'not_found', 'mount not found');
@@ -558,21 +570,27 @@ export const sandboxVolumesRoute = new Hono<Env>()
       return c.json({ commit: null });
     }
     const cmdId = await db.transaction(async (tx: any) => {
-      await tx.update(volumeMounts).set({ state: 'unmounting', updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
-      return enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
+      const id = await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
+      // commandId names the detach: a late 'unmounted' report of this mount
+      // ends it (mounts.ts detachRequested) instead of parking it.
+      await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
+      return id;
     });
     wakeHost(sbx.hostId);
     await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit } });
-    const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
+    const cmd = await waitForCommand(cmdId, DETACH_WAIT_MS);
     if (!cmd) {
+      // The final commit is still running on the host. The row settles when
+      // the command ends (or, if it never reports, via the vol reapers).
       const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
       return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
     }
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
-    return c.json({ commit: await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit) });
+    return c.json({ commit: await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit, deadline) });
   }))
 
   .post('/:id/volumes/:mount/commit', wrap(async (c) => {
+    const deadline = Date.now() + RESPONSE_BUDGET_MS;
     const sbx = await loadSandbox(c);
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'not_found', 'mount not found');
@@ -582,15 +600,16 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
     await audit(c, 'sandbox.volume.commit', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, command_id: cmdId } });
     if (body?.wait === false) return c.json({ command_id: cmdId }, 202);
-    const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
+    const cmd = await waitForCommand(cmdId, waitLeft(deadline));
     if (!cmd) throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const r = (cmd.result ?? {}) as any;
-    const res = await hostCommitToApi(m.volumeId, r);
+    const res = await hostCommitToApi(m.volumeId, r, deadline);
     return c.json(res ?? toCommitResult({ commit_id: m.baseCommitId ?? '', outcome: 'noop', head_commit_id: r.headCommitId ?? '' }));
   }))
 
   .post('/:id/volumes/:mount/pull', wrap(async (c) => {
+    const deadline = Date.now() + RESPONSE_BUDGET_MS;
     const sbx = await loadSandbox(c);
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'not_found', 'mount not found');
@@ -610,7 +629,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     });
     wakeHost(sbx.hostId);
     await audit(c, 'sandbox.volume.pull', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, head: head.id } });
-    const cmd = await waitForCommand(cmdId, COMMIT_WAIT_MS);
+    const cmd = await waitForCommand(cmdId, waitLeft(deadline));
     if (!cmd) throw new VolConflict(503, 'commit_failed', 'the pull is still running', { retryable: true, command_id: cmdId });
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const r = (cmd.result ?? {}) as any;
@@ -619,7 +638,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       return row?.s !== 'pulling' ? true : null;
     });
     return c.json({
-      commit: await hostCommitToApi(m.volumeId, r.commit), head_commit_id: head.id,
+      commit: await hostCommitToApi(m.volumeId, r.commit, deadline), head_commit_id: head.id,
       mounted_commit_id: r.mountedCommitId ?? headRef.commitId, generation: Number(r.generation ?? m.generation + 1),
     });
   }));

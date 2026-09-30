@@ -389,12 +389,13 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else if (r.code === 'commit_failed') {
           // commandId remembers that a DETACH left it unflushed: once it drains,
-          // the mount ends instead of parking (mounts.ts unflushedByDetach).
+          // the mount ends instead of parking (mounts.ts detachRequested).
           await db.update(volumeMounts).set({ state: 'unflushed', commandId: cmd.id, error: body.errorMessage ?? 'final commit failed', updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else {
-          // Busy or refused: the device is still attached and serving.
-          await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })
+          // Busy or refused: the device is still attached and serving, and
+          // the detach is over (commandId no longer names it).
+          await db.update(volumeMounts).set({ state: 'mounted', commandId: null, error: body.errorMessage ?? r.code ?? null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'unmounting')));
         }
         notifyVol(mountKey(mountId));

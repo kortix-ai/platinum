@@ -405,7 +405,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     if (row.state === 'unflushed' && row.hostId !== hostId) continue;
     // A detach that left the mount unflushed: the user took it off; it only
     // drains now and is never mounted again.
-    if (row.state === 'unflushed' && await unflushedByDetach(row, ex)) continue;
+    if (row.state === 'unflushed' && await detachRequested(row, ex)) continue;
     if (row.state === 'unflushed') {
       // Same host: reopen THAT generation, overlays and all (vold.Open on an
       // existing closed generation reattaches it). Opening generation+1 at
@@ -661,12 +661,14 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
 }
 
 /**
- * A detach whose final commit failed leaves the row unflushed with the
- * failed volume.unmount as its command. When the overlay later drains, the
- * mount ends: parking it would remount a volume the user detached.
+ * Did the user detach this mount? A detach names its volume.unmount in the
+ * row's commandId (a busy refusal clears it again). When the device later
+ * closes (an unflushed overlay drains, or the host finishes a detach whose
+ * command the control plane already gave up on) the mount ends: parking it
+ * would remount a volume the user detached.
  */
-async function unflushedByDetach(m: MountRow, ex: Tx = db): Promise<boolean> {
-  if (m.state !== 'unflushed' || !m.commandId) return false;
+async function detachRequested(m: MountRow, ex: Tx = db): Promise<boolean> {
+  if (!m.commandId) return false;
   const [cmd] = await ex.execute(sql`SELECT op FROM host_commands WHERE id = ${m.commandId}`) as any[];
   return cmd?.op === 'volume.unmount';
 }
@@ -712,7 +714,7 @@ export async function reportMount(hostId: string, mountId: string, r: {
   if (r.state !== 'mounted' && r.generation && r.generation < row.m.generation) return true;
   const now = new Date();
   let state: string = r.state;
-  if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted && !(await unflushedByDetach(row.m))) state = 'parked';
+  if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted && !(await detachRequested(row.m))) state = 'parked';
   // A host that restarted reports the mounts whose uncommitted data went
   // with it: the volume is its last commit (contract 2.3). A gone sandbox
   // ends the row; a live one keeps it for the next start to remount at head.
