@@ -336,8 +336,31 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 			}
 			return newVolImageFile(ctx, gw, mi.OrgID, x, e), nil
 		},
-		stage: g.stageSQLite,
-		drop:  g.rmPaths,
+		stage: func(ctx context.Context, p string, e *volimg.Entry, mtimeNs int64, body func(io.Writer) error) (string, error) {
+			tmp, err := g.stageSQLite(ctx, p, e, mtimeNs, body)
+			if err == nil {
+				// A sync cut short leaves it to the next one to remove.
+				volNoteStaged(mountID, []string{g.abs(tmp)}, true)
+			}
+			return tmp, err
+		},
+		drop: g.rmPaths,
+		// Recorded before the renames, as the chunks are (vol_sync_chunk.go).
+		record: func(ctx context.Context, entries []vold.AdoptEntry) error {
+			if err := c.Adopt(ctx, mountID, mi.Generation, entries); err != nil {
+				return fmt.Errorf("sync: adopt: %w", err)
+			}
+			volNoteAdopting(mountID, entries, true)
+			return nil
+		},
+		settled: func(tmps []string) {
+			volNoteAdopting(mountID, nil, false)
+			abs := make([]string, len(tmps))
+			for i, t := range tmps {
+				abs[i] = g.abs(t)
+			}
+			volNoteStaged(mountID, abs, false)
+		},
 	}
 	var adopt []vold.AdoptEntry
 	famGone, famRest := fams.split()
