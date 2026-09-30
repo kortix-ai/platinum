@@ -482,13 +482,14 @@ test('attempt cap: at max attempts in 24h the org is skipped (but NOT suspended)
   expect(state.suspendCalls).toHaveLength(0);
 });
 
-test('daily money cap EXHAUSTED (no room for a minimum top-up) → SUSPEND "daily cap exceeded"', async () => {
+test('daily money cap EXHAUSTED (no room for a minimum top-up) → PAUSE, never suspend', async () => {
   // $499.60 of a $500 cap: 40¢ left, below both Stripe's 50¢ floor and the $5
-  // configured minimum, so there is nothing useful left to charge.
+  // configured minimum, so there is nothing useful left to charge. The cap bounds
+  // money per rolling day; it resumes on its own, so nothing is suspended.
   setupHappyPath({ guards: { charged_cents_24h: 49_960 } });
   await sweepAutoTopups();
   expect(state.piCreate).toHaveLength(0);
-  expect(state.suspendCalls).toEqual([['org_a', 'daily cap exceeded']]);
+  expect(state.suspendCalls).toHaveLength(0);
   expect(state.audits.map((a: any) => a.action)).toContain('billing.topup_daily_cap');
 });
 
@@ -898,8 +899,10 @@ const STALE_NO_PI = (over: any = {}) => ({
   credit_micros: 59_000_000, stripe_payment_intent_id: null, payment_method_id: 'pm_row1',
   stripe_idempotency_key: 'topup_tua_unk', age_min: 45, ...over,
 });
-const reaperOnly = (row: any) => [
+const reaperOnly = (row: any, stillAuthorized = true) => [
   { match: 'FROM topup_attempts\n     WHERE state IN', rows: [row] },
+  // The reaper's "may this account still be charged?" check, ahead of any replay.
+  { match: 'JOIN billing_payment_methods pm ON pm.id = ca.auto_topup_payment_method_id', rows: stillAuthorized ? [{ ok: 1 }] : [] },
   { match: 'FROM credit_accounts ca', rows: [] },      // no candidates: reaper only
 ];
 /** 100 unrelated PaymentIntents — i.e. the attempt's own intent is NOT on page one. */
