@@ -249,8 +249,10 @@ type PlanOpts struct {
 }
 
 // SQLiteEntries is one side's version of a SQLite database: the database,
-// its WAL and its journal (nil: absent). Paths are the job's (relative).
+// its WAL and its journal (nil: absent). Path is the database's path, and
+// every path is the job's (relative to its sub_path).
 type SQLiteEntries struct {
+	Path             string
 	DB, WAL, Journal *Entry
 }
 
@@ -860,8 +862,9 @@ next:
 //
 //   - A change to -shm alone (a reader opened the database) is no write.
 //   - A job whose members are copies of head's versions (a drive sync wrote
-//     them) and deletions only, or whose version is a checkpoint or rollback
-//     of the one it was given (o.SameSQLite), made no transaction: dropped.
+//     them), deletions and empty sidecars only, or whose version is a
+//     checkpoint or rollback of the one it was given (o.SameSQLite), made no
+//     transaction: dropped.
 //   - Deleting the database loses to a newer remote change (R8).
 //   - Otherwise, when head changed it since the job's base, the later
 //     commit wins in git mode, and the newer write wins in drive mode, the
@@ -890,7 +893,10 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 	}
 	own := false
 	for i := 0; i < 3; i++ {
-		if e := ms[i]; e != nil && !sameVersion(bs[i], e) && (o.SideVid == ([16]byte{}) || e.Vid == o.SideVid) {
+		// An empty -wal or -journal is no write: a reader's connection
+		// creates the -wal empty, and a writer that empties one has
+		// written the database itself.
+		if e := ms[i]; e != nil && !sameVersion(bs[i], e) && (o.SideVid == ([16]byte{}) || e.Vid == o.SideVid) && (i == 0 || e.Size > 0) {
 			own = true
 		}
 	}
@@ -898,8 +904,8 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 	if !own && !deleted {
 		return nil, nil
 	}
-	if own && o.SameSQLite != nil && !bs.empty() {
-		same, err := o.SameSQLite(ctx, SQLiteEntries{bs[0], bs[1], bs[2]}, SQLiteEntries{ms[0], ms[1], ms[2]})
+	if own && o.SameSQLite != nil {
+		same, err := o.SameSQLite(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{k, ms[0], ms[1], ms[2]})
 		if err != nil {
 			return nil, err
 		}

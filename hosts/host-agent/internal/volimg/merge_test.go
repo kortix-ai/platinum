@@ -11,9 +11,10 @@ import (
 	"testing"
 )
 
-// tree spec: path -> "f:vid" | "d:vid" | "l:vid" | "l:vid:target" (symlink,
-// target "x" by default), the vid optionally followed by "@<mtime ns>". The
-// root "" is added as "d:root" when missing.
+// tree spec: path -> "f:vid" | "f:vid:size" (1 byte by default) | "d:vid" |
+// "l:vid" | "l:vid:target" (symlink, target "x" by default), the vid
+// optionally followed by "@<mtime ns>". The root "" is added as "d:root"
+// when missing.
 type spec map[string]string
 
 func vidOf(s string) (v [16]byte) { copy(v[:], s); return }
@@ -37,7 +38,10 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 		ino++
 		switch typ {
 		case "f":
-			e.Type, e.Mode = TypeFile, 0o100644
+			e.Type, e.Mode, e.Size = TypeFile, 0o100644, 1
+			if hasTarget {
+				e.Size, _ = strconv.ParseUint(target, 10, 64)
+			}
 		case "d":
 			e.Type, e.Mode = TypeDir, 0o40755
 		case "l":
@@ -381,6 +385,12 @@ func TestDriveMergeRules(t *testing.T) {
 			H:    spec{"exp.db": "f:H", "exp.db-wal": "f:H", "exp.db-shm": "f:H"},
 			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:0", "exp.db-shm": "f:S@99"}, Side: "S"}},
 			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H", "exp.db-shm": "f:H"},
+		},
+		{
+			name: "sqlite: the empty -wal a reader's connection creates is no write",
+			H:    spec{"exp.db": "f:H@10", "exp.db-wal": "f:H@10"},
+			jobs: []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{"exp.db": "f:0", "exp.db-wal": "f:S@99:0", "exp.db-shm": "f:S@99"}, Side: "S"}},
+			want: spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
 		},
 		{
 			name: "sqlite: a reader's checkpoint on close is no write, however new",
