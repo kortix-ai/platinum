@@ -3,7 +3,9 @@
 import { hostctl } from '../lib/hostctl';
 import { Skip, type Scenario } from '../lib/harness';
 import { replayAndCompare } from '../lib/replay';
-import { bytes, guestWrite, MiB, snapshot } from '../lib/util';
+import { createHash } from 'node:crypto';
+import { Platinum } from '../../../../packages/sdk-ts/src/index';
+import { bytes, guestWrite, MiB, snapshot, uploadGenerated } from '../lib/util';
 
 const D = '/data';
 
@@ -128,6 +130,65 @@ export const chaosScenarios: Scenario[] = [
       await commit;
       const back = await ctx.api.read(v.id, '/copy.bin');
       ctx.eq(back.body.length, data.length, 'read-back after GC is complete');
+    },
+  },
+  {
+    id: 'c11g-download-truncation', title: 'kill the gateway host-agent mid-download: the client gets the whole file or an error, never a short 200', tags: ['chaos'],
+    async run(ctx) {
+      const v = await ctx.volume();
+      const blocks = 48;
+      const size = blocks * MiB;
+      await uploadGenerated(ctx.api, v.id, '/big', 7100, blocks);
+      const h = createHash('sha256');
+      for (let i = 0; i < blocks; i++) h.update(bytes(7100 + i, MiB));
+      const want = h.digest('hex');
+      // The gateway is whichever host serves the volume: restart every agent.
+      const aliases = [...new Set(ctx.rig.hosts.map((x) => x.alias))];
+      const killAll = () => Promise.all(aliases.map((a) => hostctl.killAgent(a)));
+
+      // Raw HTTP: drained at ~4 MiB/s so the gateway is still mid-body when
+      // its agent dies. The body either completes byte-exact or fails.
+      const res = await ctx.api.http.fetch('GET', `/v1/volumes/${v.id}/files/content`, { query: { path: '/big' }, timeoutMs: 300_000 });
+      ctx.eq(res.status, 200, 'the read starts');
+      ctx.eq(res.headers.get('x-pt-content-length'), String(size), 'the exact length is declared');
+      const killed = Bun.sleep(1000).then(killAll);
+      const rh = createHash('sha256');
+      let got = 0;
+      let failed: unknown = null;
+      try {
+        for await (const c of res.body as unknown as AsyncIterable<Uint8Array>) {
+          rh.update(c); got += c.length;
+          await Bun.sleep(c.length / (4 * MiB) * 1000);
+        }
+      } catch (e) { failed = e; }
+      await killed;
+      ctx.log(`   raw read across the kill: ${failed ? `failed after ${got} bytes (${String((failed as any)?.code ?? failed).slice(0, 80)})` : `completed, ${got} bytes`}`);
+      if (failed) ctx.check(got < size, 'a failed body is a short one');
+      else { ctx.eq(got, size, 'a body that ended is the whole file'); ctx.eq(rh.digest('hex'), want, 'and byte-exact'); }
+
+      // The SDK resumes at the same commit across the kill and returns the exact file.
+      const ranges: string[] = [];
+      const pt = new Platinum({
+        token: ctx.rig.apiKey, apiUrl: ctx.rig.cp, timeoutMs: 300_000,
+        fetch: ((url: any, init?: any) => {
+          const r = new Headers(init?.headers).get('range');
+          if (String(url).includes('/files/content') && r) ranges.push(r);
+          return fetch(url, init);
+        }) as typeof fetch,
+      });
+      const vol = await pt.volumes.get(v.id);
+      const reading = vol.files.read('/big');
+      const kill2 = Bun.sleep(1000).then(killAll);
+      const sh = createHash('sha256');
+      let sgot = 0;
+      for await (const c of (await reading) as unknown as AsyncIterable<Uint8Array>) {
+        sh.update(c); sgot += c.length;
+        await Bun.sleep(c.length / (4 * MiB) * 1000);
+      }
+      await kill2;
+      ctx.log(`   SDK read across the kill: ${sgot} bytes, resumed with ${ranges.length ? ranges.join(', ') : 'no range request'}`);
+      ctx.eq(sgot, size, 'the SDK read is the whole file');
+      ctx.eq(sh.digest('hex'), want, 'and byte-exact');
     },
   },
 ];
