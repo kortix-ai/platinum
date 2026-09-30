@@ -145,6 +145,10 @@ type Mount struct {
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
 	holdUntil atomic.Int64
+	// holdMu orders the holds: holdSeq counts them, so a hold that waited
+	// for a commit renews itself only if no later hold (a release) came.
+	holdMu  sync.Mutex
+	holdSeq uint64
 
 	flushCh  chan struct{}
 	commitCh chan *commitWaiter
@@ -721,13 +725,26 @@ const MaxHold = 60 * time.Second
 // writes, which the sync then also moves aside (two conflict copies of one
 // write).
 func (m *Mount) Hold(d time.Duration) {
+	m.holdMu.Lock()
+	m.holdSeq++
+	seq := m.holdSeq
 	if d <= 0 {
 		m.holdUntil.Store(0)
+		m.holdMu.Unlock()
 		return
 	}
-	m.holdUntil.Store(time.Now().Add(min(d, MaxHold)).UnixNano())
+	d = min(d, MaxHold)
+	m.holdUntil.Store(time.Now().Add(d).UnixNano()) // no cadence commit starts meanwhile
+	m.holdMu.Unlock()
 	m.commitMu.Lock()
 	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+	// The hold counts from now: a commit slower than it would otherwise
+	// have used it up, and the sync would apply unheld.
+	m.holdMu.Lock()
+	if m.holdSeq == seq {
+		m.holdUntil.Store(time.Now().Add(d).UnixNano())
+	}
+	m.holdMu.Unlock()
 }
 
 // cadenceCommit reports a commit the background cadence started, not a
