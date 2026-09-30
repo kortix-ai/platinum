@@ -137,3 +137,62 @@ def test_commit_failed_is_retried_then_raised(monkeypatch):
         Sandbox(dn, "sbx_1").volumes.get("/data").commit()
     assert len(calls) == 4
     assert calls[0].url.raw_path == b"/v1/sandboxes/sbx_1/volumes/%2Fdata/commit"
+
+
+class FlakyGateway(FakeGateway):
+    """The org's upload slots are full for the first plan, and every block
+    fails once (a 503, then a dropped connection) before it sticks."""
+
+    def __init__(self):
+        super().__init__()
+        self.plans = 0
+        self.failed = set()
+        self.cancelled = []
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        p = req.url.path
+        if p.endswith("/files/upload") and req.method == "POST":
+            self.plans += 1
+            if self.plans == 1:
+                return httpx.Response(429, json={"code": "rate_limited", "retryable": True}, headers={"retry-after": "1"})
+        if req.method == "DELETE":
+            self.cancelled.append(p)
+            return httpx.Response(200, json={"cancelled": True})
+        if "/blocks/" in p and p not in self.failed:
+            self.failed.add(p)
+            if len(self.failed) % 2:
+                return httpx.Response(503, json={"code": "unavailable"})
+            raise httpx.ReadTimeout("slow link", request=req)
+        return super().__call__(req)
+
+
+def test_upload_retries_refused_plans_and_failed_blocks(monkeypatch):
+    monkeypatch.setattr("platinum._volumes.time.sleep", lambda s: None)
+    data = bytearray(b"a" * MIB + b"b" * MIB + b"c" * 10)
+    gw = FlakyGateway()
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(gw))
+    r = dn.volumes.get("data").files.upload(lambda up: up.file(data, "/big"))
+    assert gw.files == {"/big": bytes(data)} and r["uploaded_blocks"] == 3 and gw.plans == 2 and not gw.cancelled
+
+    async def go():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(agw)) as adn:
+            return await (await adn.volumes.get("data")).files.upload(lambda up: up.file(data, "/big"))
+
+    agw = FlakyGateway()
+    r = asyncio.run(go())
+    assert agw.files == {"/big": bytes(data)} and r["uploaded_blocks"] == 3 and agw.plans == 2
+
+
+def test_failed_upload_cancels_its_plan():
+    gw = FlakyGateway()
+    gw.plans = 1  # no refusal
+
+    def h(req):
+        if "/blocks/" in req.url.path:
+            return httpx.Response(400, json={"code": "bad_request", "error": "hash mismatch"})
+        return gw(req)
+
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    with pytest.raises(Exception):
+        dn.volumes.get("data").files.upload(lambda up: up.file(b"x" * 10, "/x"))
+    assert gw.cancelled == [f"/v1/volumes/{VOL['id']}/files/upload/vu_1"]
