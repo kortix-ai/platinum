@@ -11,8 +11,9 @@ import (
 	"testing"
 )
 
-// tree spec: path -> "f:vid" | "d:vid" | "l:vid" (symlink), optionally
-// "@<mtime ns>" after the vid. The root "" is added as "d:root" when missing.
+// tree spec: path -> "f:vid" | "d:vid" | "l:vid" | "l:vid:target" (symlink,
+// target "x" by default), the vid optionally followed by "@<mtime ns>". The
+// root "" is added as "d:root" when missing.
 type spec map[string]string
 
 func vidOf(s string) (v [16]byte) { copy(v[:], s); return }
@@ -26,6 +27,10 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 	ino := uint64(100)
 	for p, tv := range s {
 		typ, vid, _ := strings.Cut(tv, ":")
+		vid, target, hasTarget := strings.Cut(vid, ":")
+		if !hasTarget {
+			target = "x"
+		}
 		vid, at, _ := strings.Cut(vid, "@")
 		mtime, _ := strconv.ParseInt(at, 10, 64)
 		e := &Entry{Path: p, Vid: vidOf(vid), Ino: ino, MtimeNs: mtime}
@@ -36,7 +41,7 @@ func buildIndex(t *testing.T, st BlockStore, s spec) *Index {
 		case "d":
 			e.Type, e.Mode = TypeDir, 0o40755
 		case "l":
-			e.Type, e.Mode, e.Target = TypeSymlink, 0o120777, "x"
+			e.Type, e.Mode, e.Target = TypeSymlink, 0o120777, target
 		}
 		ops = append(ops, EntryOp{Entry: e})
 	}
@@ -522,6 +527,59 @@ func TestWriteTimeIsClampedToTheCommitWindow(t *testing.T) {
 		if got := writeTime(&Entry{MtimeNs: tc.mtime, Vid: side}, tc.lo); got != tc.want {
 			t.Errorf("%s: writeTime = %d, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+// Drive mode: a mount's copy of head's symlink (the sync writes links without
+// adopting them) is the same link, not a conflict. Kept as a conflict copy,
+// each copy synced back and conflicted again: one link became thousands.
+func TestDriveMergeSymlinkCopyIsNotAConflict(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		mine string
+		want int // entries in the final tree, root excluded
+	}{
+		{"same target", "l:S:/etc/hostname", 1},
+		{"other target", "l:S:/etc/passwd", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewMemStore()
+			h := NewHeadView(buildIndex(t, st, spec{"link": "l:H:/etc/hostname"}))
+			b := buildIndex(t, st, spec{})
+			m := buildIndex(t, st, spec{"link": tc.mine})
+			changes, err := Diff(ctx, b, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true}); err != nil {
+				t.Fatal(err)
+			}
+			if got := flatten(t, h); len(got) != tc.want {
+				t.Fatalf("final tree %v, want %d entries", got, tc.want)
+			}
+		})
+	}
+}
+
+// Drive mode: deleting a link this mount only ever had as a copy of head's
+// (so its base carries this mount's vid, head carries the writer's) removes
+// head's link; compared by vid it was kept as a newer remote change.
+func TestMergeDeletesACopiedSymlink(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemStore()
+	h := NewHeadView(buildIndex(t, st, spec{"link": "l:H:/etc/hostname", "f": "f:H"}))
+	b := buildIndex(t, st, spec{"link": "l:S:/etc/hostname", "f": "f:H"})
+	m := buildIndex(t, st, spec{"f": "f:H"})
+	changes, err := Diff(ctx, b, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := flatten(t, h); len(got) != 1 {
+		t.Fatalf("final tree %v, want only f", got)
 	}
 }
 

@@ -206,6 +206,9 @@ type diskStats struct {
 }
 
 func main() {
+	// The initramfs /init of a platform boot (platformboot.go). It never
+	// returns: it hands the boot to the root disk's own init.
+	maybeRunPlatformBoot()
 	// `--version` and exit, before ANY side effect. agent_upgrade proves a
 	// staged binary can actually run by executing it with this flag inside a
 	// live guest — see verifyStagedAgent — so the flag must be answered by a
