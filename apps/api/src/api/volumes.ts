@@ -459,9 +459,10 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
     case 'read_only_mount': return new VolConflict(409, 'read_only_mount', msg);
     case 'template_lacks_volume_support': return new VolConflict(409, 'template_lacks_volume_support', msg);
     // The guest refused the mount path itself: the caller picks another.
-    case 'mount_path_in_use': return new VolConflict(409, 'path_exists', `${msg}; mount the volume at another path`);
-    case 'mount_path_not_directory': return new VolConflict(409, 'not_a_directory', msg);
-    case 'mount_path_invalid': return new VolConflict(400, 'bad_request', msg);
+    // (The host's message is "<code>: <what the guest said>".)
+    case 'mount_path_in_use': return new VolConflict(409, 'path_exists', `${stripCode(msg, r.code)}; mount the volume at another path`);
+    case 'mount_path_not_directory': return new VolConflict(409, 'not_a_directory', stripCode(msg, r.code));
+    case 'mount_path_invalid': return new VolConflict(400, 'bad_request', stripCode(msg, r.code));
     // A detach, stop or delete took the mount while this command waited.
     case 'mount_gone': return new VolConflict(404, 'not_found', 'the mount was detached, or its sandbox stopped, while the operation waited');
     case 'commit_failed': return new VolConflict(503, 'commit_failed', 'the commit did not complete; retry', { retryable: true });
@@ -470,6 +471,8 @@ function hostFailure(cmd: { result: unknown; errorMessage: string | null }, fall
       : new VolConflict(503, 'unavailable', 'the volume could not be attached; retry', { retryable: true });
   }
 }
+
+const stripCode = (msg: string, code: string) => (msg.startsWith(`${code}: `) ? msg.slice(code.length + 2) : msg);
 
 /**
  * The commit this mount landed during a discarding detach, if any. A commit
