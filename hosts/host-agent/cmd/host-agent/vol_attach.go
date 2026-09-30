@@ -161,7 +161,7 @@ const volTemplateLacksSupport = "template_lacks_volume_support"
 // answers with the vol1 capability. An agent that cannot answer the caps
 // probe at all is no evidence either way (err != nil); the mount is tried.
 func volGuestSupport(ctx context.Context, sandboxID string) (bool, []string, error) {
-	caps, err := (volGuest{}).Caps(ctx, sandboxID)
+	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
 	if err != nil {
 		return false, nil, err
 	}
@@ -201,7 +201,7 @@ func volBootResult(op string, result any, stateUpdate map[string]any) any {
 		return result
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	caps, err := (volGuest{}).Caps(ctx, id)
+	caps, err := (volGuest{}).nativeCaps(ctx, id)
 	cancel()
 	if err != nil {
 		log.Printf("[host-agent] %s: guest caps after %s: %v", id, op, err)
@@ -211,8 +211,8 @@ func volBootResult(op string, result any, stateUpdate map[string]any) any {
 	// template) runs whatever agent it had. Bring it onto the host's agent now,
 	// so what the CP records for it is what a mount here would find, and a
 	// stale negative never refuses a mount this host would have upgraded for.
-	if platformAgentEnabled() && !slices.Contains(caps, vold.GuestCap) {
-		uctx, ucancel := context.WithTimeout(context.Background(), 20*time.Second)
+	if (platformAgentEnabled() || legacyVolEnabled()) && !slices.Contains(caps, vold.GuestCap) {
+		uctx, ucancel := context.WithTimeout(context.Background(), 40*time.Second)
 		if _, upgraded, uerr := ensureGuestAgentAfterBoot(uctx, id); uerr == nil {
 			caps = upgraded
 		}

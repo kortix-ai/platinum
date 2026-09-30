@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -167,6 +168,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		_ = c.Hold(rctx, mountID, mi.Generation, 0)
 	}()
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	if caps, cerr := (volGuest{}).nativeCaps(ctx, sandboxID); cerr == nil && !slices.Contains(caps, vold.GuestCap) {
+		g.noReplace = true
+	}
 	var dels, writes []volimg.Change
 	for _, ch := range changes {
 		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) {
@@ -348,6 +352,10 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 type volGuestFS struct {
 	sandboxID string
 	root      string
+	// noReplace: the guest's agent predates replace_file (a guest served
+	// through exec, vol_legacy.go), so a write lands through write_file on a
+	// temp name and a rename.
+	noReplace bool
 }
 
 type volLocal struct {
@@ -592,7 +600,7 @@ func (g volGuestFS) moveAside(ctx context.Context, p string) error {
 // adoption record: the stat the file has once written.
 func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, body func(io.Writer) error) (vold.AdoptEntry, error) {
 	timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
-	r, err := g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(p), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	r, err := g.replaceFile(ctx, p, e, body, timeout)
 	if err != nil {
 		return vold.AdoptEntry{}, err
 	}
@@ -607,6 +615,26 @@ func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, bo
 		return vold.AdoptEntry{}, err
 	}
 	return vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs}, nil
+}
+
+// replaceFile puts content at p so that no reader sees a partial file: the
+// agent's replace_file, or on an agent that predates it, write_file to a temp
+// name beside p and a rename by the staged agent (vol_legacy.go).
+func (g volGuestFS) replaceFile(ctx context.Context, p string, e *volimg.Entry, body func(io.Writer) error, timeout time.Duration) (volGuestFileResp, error) {
+	mode := e.Mode & 0o7777
+	if !g.noReplace {
+		return g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(p), Size: int64(e.Size), Mode: mode}, body, timeout)
+	}
+	tmp := volimg.Join(volimg.ParentOf(p), fmt.Sprintf(".pt-repl.sync%x.tmp", time.Now().UnixNano()))
+	r, err := g.call(ctx, volGuestFileReq{Op: "write_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: mode}, body, timeout)
+	if err != nil || !r.OK {
+		return r, err
+	}
+	rr, err := volExecCall(ctx, g.sandboxID, volGuestReq{Op: "vol_rename", Path: g.abs(tmp), MountPath: g.abs(p), Mode: uint32(mode)}, 20*time.Second)
+	if err != nil {
+		return volGuestFileResp{}, err
+	}
+	return volGuestFileResp{OK: rr.OK, Error: rr.Error + rr.Stderr}, nil
 }
 
 // ---- guarded file ops ----
@@ -698,7 +726,15 @@ func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardRe
 func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body func(io.Writer) error) (string, error) {
 	tmp := volimg.Join(volimg.ParentOf(p), fmt.Sprintf(".pt-repl.sync%x.tmp", time.Now().UnixNano()))
 	timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
-	r, err := g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	var r volGuestFileResp
+	var err error
+	if g.noReplace {
+		// A temp name nothing else reads until the guarded rename: a plain
+		// write is enough.
+		r, err = g.call(ctx, volGuestFileReq{Op: "write_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	} else {
+		r, err = g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	}
 	if err != nil {
 		return "", err
 	}

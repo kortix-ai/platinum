@@ -172,45 +172,86 @@ var platformAgentUpgradeLocks sync.Map // sandboxID -> *sync.Mutex
 
 // volEnsureGuestSupport is volGuestSupport, except that a guest whose agent
 // lacks volume support is first moved onto the host's agent when that can be
-// done in place. Only an agent that answers agent_info can take agent_upgrade
-// (they shipped together); an older one keeps the template_lacks_volume_support
-// refusal.
+// done in place, and otherwise served through its exec (vol_legacy.go). Only
+// with neither does a guest keep the template_lacks_volume_support refusal.
 func volEnsureGuestSupport(ctx context.Context, sandboxID string) (bool, []string, error) {
 	// A mount was asked for: wait a moment for open requests, then go ahead.
-	return ensureGuestAgent(ctx, sandboxID, 3*time.Second, false)
+	return ensureGuestAgent(ctx, sandboxID, 3*time.Second, false, true)
 }
 
 // ensureGuestAgentAfterBoot is the unasked-for upgrade after a boot or resume:
 // it only happens while nothing is talking to the guest.
 func ensureGuestAgentAfterBoot(ctx context.Context, sandboxID string) (bool, []string, error) {
-	return ensureGuestAgent(ctx, sandboxID, time.Second, true)
+	// Never the swap: it stops the agent for a second or two, which a wake
+	// should not pay for a volume nobody asked for.
+	return ensureGuestAgent(ctx, sandboxID, time.Second, true, false)
 }
 
-func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle bool) (bool, []string, error) {
+func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, allowSwap bool) (bool, []string, error) {
 	ok, caps, err := volGuestSupport(ctx, sandboxID)
-	if err != nil || ok || !platformAgentEnabled() {
+	if err != nil || ok {
 		return ok, caps, err
 	}
-	muAny, _ := platformAgentUpgradeLocks.LoadOrStore(sandboxID, &sync.Mutex{})
-	mu := muAny.(*sync.Mutex)
+	if platformAgentEnabled() {
+		// With the exec path to fall back on, an upgrade never cuts a
+		// request that is open in the guest: a busy guest mounts through
+		// exec now and is upgraded after a later boot or resume.
+		moved, movedCaps := moveToHostAgent(ctx, sandboxID, idleWait, onlyIfIdle || legacyVolEnabled(), allowSwap)
+		if moved {
+			return true, movedCaps, nil
+		}
+		if movedCaps != nil {
+			caps = movedCaps
+		}
+	}
+	if legacyVolEnabled() {
+		return true, withExecCaps(caps), nil
+	}
+	return false, caps, nil
+}
+
+// moveToHostAgent puts the host's agent in the guest: agent_upgrade when the
+// guest's agent has it, and when it predates it, the swap (vol_legacy.go) if
+// PT_LEGACY_VOLUMES=swap. It reports whether the guest now has volume verbs
+// of its own, and the caps it saw.
+func moveToHostAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, allowSwap bool) (bool, []string) {
+	mu := platformUpgradeLock(sandboxID)
 	mu.Lock()
 	defer mu.Unlock()
 	// Another mount may have upgraded it while this one waited.
-	if ok, caps, err = volGuestSupport(ctx, sandboxID); err != nil || ok {
-		return ok, caps, err
+	ok, caps, err := volGuestSupport(ctx, sandboxID)
+	if err != nil || ok {
+		return ok, caps
+	}
+	if n := legacyFrozenCount(sandboxID); n > 0 {
+		// A freeze made through exec is unknown to any agent; it is thawed first.
+		return false, caps
 	}
 	info, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "agent_info"}, 3*time.Second)
-	if err != nil || !info.OK {
-		return false, caps, nil
+	if err != nil {
+		return false, caps
 	}
 	t0 := time.Now()
-	if err := upgradeGuestAgent(ctx, sandboxID, idleWait, onlyIfIdle); err != nil {
-		log.Printf("[host-agent] %s: agent upgrade: %v", sandboxID, err)
-		return false, caps, nil
+	how := "agent_upgrade"
+	switch {
+	case info.OK:
+		err = upgradeGuestAgent(ctx, sandboxID, idleWait, onlyIfIdle)
+	case isUnknownOp(info) && allowSwap && legacyVolMode() == "swap":
+		how = "swap"
+		err = legacySwapAgent(ctx, sandboxID, idleWait)
+	default:
+		return false, caps
+	}
+	if err != nil {
+		log.Printf("[host-agent] %s: agent upgrade (%s): %v", sandboxID, how, err)
+		return false, caps
 	}
 	ok, caps, err = volGuestSupport(ctx, sandboxID)
-	log.Printf("[host-agent] %s: agent upgraded to the host's in %s (volume support=%v)", sandboxID, time.Since(t0).Round(time.Millisecond), ok)
-	return ok, caps, err
+	log.Printf("[host-agent] %s: agent upgraded to the host's by %s in %s (volume support=%v)", sandboxID, how, time.Since(t0).Round(time.Millisecond), ok)
+	if err != nil {
+		return false, nil
+	}
+	return ok, caps
 }
 
 // upgradeGuestAgent stages the host's agent in the guest and has the guest
@@ -230,15 +271,12 @@ func upgradeGuestAgent(ctx context.Context, sandboxID string, idleWait time.Dura
 	if !idle && onlyIfIdle {
 		return fmt.Errorf("guest busy; left for its next mount")
 	}
-	src := platformAgentSource()
-	f, err := os.Open(src)
+	// The exec path may have staged it already (and a freeze watchdog may be
+	// running from it, which a rewrite would fail on); the guest checks the
+	// digest before it runs it.
+	staged, err := legacyStage(ctx, sandboxID, false)
 	if err != nil {
 		return err
-	}
-	defer f.Close()
-	staged := "/tmp/.pt-agent-" + img.sha256[:16]
-	if err := guestWriteFile(ctx, sandboxID, staged, 0o755, f, img.size); err != nil {
-		return fmt.Errorf("stage agent: %w", err)
 	}
 	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "agent_upgrade", Path: staged, SHA256: img.sha256}, 20*time.Second)
 	if err == nil && !r.OK {
@@ -287,10 +325,16 @@ func guestWriteFile(ctx context.Context, sandboxID, path string, mode os.FileMod
 	return nil
 }
 
+func platformUpgradeLock(sandboxID string) *sync.Mutex {
+	muAny, _ := platformAgentUpgradeLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	return muAny.(*sync.Mutex)
+}
+
 // forgetPlatformAgentState drops a torn-down VM's gate and upgrade lock.
 func forgetPlatformAgentState(sandboxID string) {
 	guestGates.Delete(sandboxID)
 	platformAgentUpgradeLocks.Delete(sandboxID)
+	forgetLegacyState(sandboxID)
 }
 
 // ── guest traffic gate ──────────────────────────────────────────────────────
