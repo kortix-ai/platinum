@@ -572,8 +572,8 @@ func (g volGuestFS) guardedSets(ctx context.Context, sets []*volSQLiteSet) ([][]
 	return out, nil
 }
 
-// stageSQLite stages a database file for a set: head's owner and mode, and
-// the given mtime (0: now).
+// stageSQLite stages a database file for a set with head's owner and mode
+// (the agent's umask would narrow the mode), and the given mtime (0: now).
 func (g volGuestFS) stageSQLite(ctx context.Context, p string, e *volimg.Entry, mtimeNs int64, body func(io.Writer) error) (string, error) {
 	tmp, err := g.stage(ctx, p, e, body)
 	if err != nil {
@@ -582,12 +582,17 @@ func (g volGuestFS) stageSQLite(ctx context.Context, p string, e *volimg.Entry, 
 		}
 		return "", err
 	}
-	if mtimeNs <= 0 {
-		return tmp, nil
+	tn, ts := "", ""
+	if mtimeNs > 0 {
+		sec, nsec := mtimeNs/1e9, mtimeNs%1e9
+		tn, ts = fmt.Sprintf("@%d.%09d", sec, nsec), fmt.Sprintf("@%d", sec)
 	}
-	sec, nsec := mtimeNs/1e9, mtimeNs%1e9
-	_ = g.exec(ctx, "sh", "-c", `touch -m -d "$1" -- "$3" 2>/dev/null || touch -m -d "$2" -- "$3" 2>/dev/null; exit 0`, "sh",
-		fmt.Sprintf("@%d.%09d", sec, nsec), fmt.Sprintf("@%d", sec), g.abs(tmp))
+	if err := g.exec(ctx, "sh", "-c", `[ "$1" = 0 ] || chmod "$1" -- "$4" || exit 1
+[ -z "$2" ] || touch -m -d "$2" -- "$4" 2>/dev/null || touch -m -d "$3" -- "$4" 2>/dev/null
+exit 0`, "sh", fmt.Sprintf("%o", e.Mode&0o7777), tn, ts, g.abs(tmp)); err != nil {
+		_ = g.rmPaths(ctx, []string{tmp})
+		return "", err
+	}
 	return tmp, nil
 }
 
