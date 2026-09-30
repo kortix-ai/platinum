@@ -1153,6 +1153,7 @@ function Login({ onAuthed }) {
   const [mode, setMode] = useState(initialMode);   // 'login' | 'signup' | 'forgot'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
   const [showPw, setShowPw] = useState(false);
   const [name, setName] = useState('');
   const [err, setErr] = useState('');
@@ -1293,7 +1294,10 @@ function Login({ onAuthed }) {
     ),
   );
 
-  const canCreds = email && password && (mode !== 'signup' || password.length >= 8);
+  // Sign-up asks for the password twice: a typo there is otherwise a locked
+  // account, and password reset is not available on every deployment.
+  const pwMismatch = mode === 'signup' && confirmPw !== '' && confirmPw !== password;
+  const canCreds = email && password && (mode !== 'signup' || (password.length >= 8 && confirmPw === password));
 
   return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
@@ -1334,6 +1338,12 @@ function Login({ onAuthed }) {
         autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
         reveal: true, revealed: showPw, onToggleReveal: () => setShowPw(v => !v),
       }),
+      mode === 'signup' && fld('Confirm password', 'password', confirmPw, setConfirmPw, {
+        onSubmit: () => canCreds && submitCreds('sign-up/email'),
+        autoComplete: 'new-password',
+        reveal: true, revealed: showPw, onToggleReveal: () => setShowPw(v => !v),
+      }),
+      pwMismatch && h('div', { className: 'text-[12px] text-red-400 -mt-2 mb-3' }, 'Passwords don\'t match.'),
 
       mode === 'login' && passwordResetEnabled && h('div', { className: 'text-right -mt-1 mb-3' },
         h('a', {
