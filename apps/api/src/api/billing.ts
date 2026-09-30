@@ -4,7 +4,7 @@
 //   GET  /v1/billing/account        balance + auto-topup + customer presence
 //   GET  /v1/billing/credit-packs   purchasable packs (from admin config)
 //   POST /v1/billing/checkout       { pack_id } → Stripe hosted Checkout URL
-//   GET  /v1/billing/ledger         recent credit ledger rows
+//   GET  /v1/billing/ledger         credit ledger rows (?limit, ?offset, ?type=a,b)
 //   GET  /v1/billing/invoices       Stripe invoices for this org (PDF + hosted links)
 //   GET  /v1/billing/charges        every payment attempt, including the failed ones
 //   POST /v1/billing/auto-topup     { enabled, threshold_usd, target_usd }
@@ -25,7 +25,7 @@ import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
-import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod } from '../credits';
+import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
 import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
@@ -104,6 +104,9 @@ export function finiteInt(
 }
 
 const LEDGER_LIMIT = { min: 1, max: 500 } as const;
+// The only values ?type= may filter the ledger on. Kept here, not exported from
+// credits.ts, so suites that mock that module need nothing new.
+const LEDGER_TYPES = new Set<LedgerType>(['purchase', 'usage', 'grant', 'refund', 'dispute', 'topup', 'admin_adjustment', 'promotion']);
 /** Stripe's invoice statuses — the only values ?status= may filter on. */
 const INVOICE_STATUSES = new Set(['draft', 'open', 'paid', 'void', 'uncollectible']);
 // A `since_ms` past now() would only ever select an empty window; clamping there
@@ -764,7 +767,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Math.min(Math.max(1, NaN), 500) === NaN and then Postgres as `LIMIT NaN`,
     // which is a 22P02 → 500 on a member-readable endpoint.
     const limit = finiteInt(c.req.query('limit'), { ...LEDGER_LIMIT, fallback: undefined });
-    return c.json({ ledger: await getLedger(auth.orgId, limit) });
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: 100_000, fallback: 0 })!;
+    // Comma list; unknown values are dropped rather than 400'd, so a filter the
+    // server does not know yet widens the result instead of breaking the page.
+    const types = String(c.req.query('type') ?? '').split(',')
+      .map((t) => t.trim()).filter((t): t is LedgerType => LEDGER_TYPES.has(t as LedgerType));
+    // One extra row answers "is there a next page" without a COUNT over what
+    // can be a very long per-org history.
+    const pageSize = limit ?? 50;
+    const rows = await getLedger(auth.orgId, pageSize + 1, { offset, types });
+    return c.json({ ledger: rows.slice(0, pageSize), has_more: rows.length > pageSize, offset, limit: pageSize });
   })
 
   // ── checkout-session status ────────────────────────────────────────────

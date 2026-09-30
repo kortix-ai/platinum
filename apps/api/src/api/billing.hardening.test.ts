@@ -279,12 +279,13 @@ test('finiteInt never returns a value that can produce LIMIT NaN or an invalid D
 test('GET /ledger?limit=abc → 200 with the fallback limit (was 500 via LIMIT NaN)', async () => {
   const r = await get('/ledger?limit=abc');
   expect(r.status).toBe(200);
-  expect(state.ledgerCalls[0]).toBeUndefined();
+  // The default page (50) plus the one look-ahead row that answers has_more.
+  expect(state.ledgerCalls[0]).toBe(51);
 });
 
 test('GET /ledger?limit=99999 clamps to 500', async () => {
   expect((await get('/ledger?limit=99999')).status).toBe(200);
-  expect(state.ledgerCalls[0]).toBe(500);
+  expect(state.ledgerCalls[0]).toBe(501);   // 500 + the look-ahead row
 });
 
 test('GET /usage?since_ms=9999999999999999 → 200 (was 500 via RangeError)', async () => {

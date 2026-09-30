@@ -4475,11 +4475,11 @@ const USAGE_METRICS = [
     axis: v => '$' + (Number(v) < 1 ? Number(v).toFixed(3) : Number(v).toFixed(2)),
     tip:  v => '$' + Number(v).toFixed(4) },
   { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#2563eb',
-    axis: v => usageShortNum(v),
-    tip:  v => Number(v).toLocaleString() + ' core·s' },
-  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#059669',
-    axis: v => usageShortNum(v),
-    tip:  v => Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 }) + ' GiB·s' },
+    axis: v => usageShortNum(Number(v) / 3600),
+    tip:  v => fmtQty(Number(v) / 3600) + ' core-hours' },
+  { key: 'ram',  label: 'Memory',  field: 'ram_gib_seconds', color: '#059669',
+    axis: v => usageShortNum(Number(v) / 3600),
+    tip:  v => fmtQty(Number(v) / 3600) + ' GiB-hours' },
   { key: 'requests', label: 'Requests', field: 'requests', color: '#d97706',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString() + ' requests' },
@@ -4554,7 +4554,7 @@ function UsageHistoryChart({ api, authedAt }) {
     const sinceMs = Date.now() - range.windowMs;
     api.get(`/v1/billing/usage?series=${range.bucket}&since_ms=${sinceMs}`)
       .then(r => { if (alive) setSeries(r); })
-      .catch(e => { if (alive) setErr(String(e?.message || e)); });
+      .catch(() => { if (alive) setErr('Usage history is unavailable right now.'); });
     return () => { alive = false; };
   }, [api, authedAt, rangeIdx]);
 
@@ -4569,9 +4569,14 @@ function UsageHistoryChart({ api, authedAt }) {
     ? 'No external requests were recorded in this window.'
     : widerHint ? 'No usage recorded in this window — try a wider range.' : 'No usage recorded in this window yet.';
 
-  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-    h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-5' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mr-auto' }, 'usage history'),
+  // The window's total for the picked metric, so the chart answers "how much"
+  // as well as "when" without hovering every bar.
+  const windowTotal = series && hasData ? data.reduce((a, d) => a + (Number(d.value) || 0), 0) : null;
+
+  return h(BillingCard, {
+    title: 'Usage history',
+    meta: windowTotal != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums' }, m.tip(windowTotal) + ` in ${range.key}`),
+    actions: h(React.Fragment, null,
       h(Segmented, {
         ariaLabel: 'time range', value: range.key,
         options: USAGE_RANGES.map(r => ({ key: r.key, label: r.key })),
@@ -4583,6 +4588,8 @@ function UsageHistoryChart({ api, authedAt }) {
         onChange: setMetric,
       }),
     ),
+    className: 'mb-4',
+  },
     h('div', { style: { width: '100%', height: 240 } },
       err ? h('div', { className: 'text-red-400 text-[12px] h-full flex items-center justify-center' }, err)
       : !series ? h('div', { className: 'skeleton skel-chart fade-in', style: { width: '100%', height: '100%' } })
@@ -4605,6 +4612,205 @@ function UsageHistoryChart({ api, authedAt }) {
           ),
         ),
     ),
+  );
+}
+
+// ── billing layout ─────────────────────────────────────────────────
+// Every Billing section is the same card: a sentence-case title with an
+// optional status chip beside it, one line saying what the section is for,
+// actions pinned right, then the body. One shape keeps the four sub-tabs
+// reading as one page instead of a stack of differently-built boxes.
+function BillingCard({ title, desc, meta, actions, children, className = '', cardRef }) {
+  return h('section', { ref: cardRef, className: 'frame bg-zinc-950/40 p-4 sm:p-5 min-w-0 flex flex-col ' + className },
+    (title || actions) && h('div', { className: 'flex flex-wrap items-start gap-x-3 gap-y-2 mb-3.5' },
+      h('div', { className: 'min-w-0 mr-auto' },
+        h('div', { className: 'flex flex-wrap items-center gap-2' },
+          title && h('h2', { className: 'text-[13px] font-medium text-zinc-100' }, title),
+          meta),
+        desc && h('div', { className: 'text-[12px] text-zinc-500 mt-0.5' }, desc)),
+      actions && h('div', { className: 'flex flex-wrap items-center gap-2' }, actions)),
+    children);
+}
+
+// A labelled figure. `value == null` skeletons at the final height so the row
+// never jumps when the number lands.
+function BillingStat({ label, value, hint, tone = 'text-zinc-100' }) {
+  return h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0' },
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 truncate' }, label),
+    value == null
+      ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.5rem', marginTop: '0.35rem' } })
+      : h('div', { className: 'text-2xl mt-1 tabular-nums truncate ' + tone }, value),
+    hint && h('div', { className: 'text-[11px] text-zinc-600 mt-1 truncate' }, hint));
+}
+
+// Spend-against-ceiling bar. Tone escalates at 90% and 100%, the same steps the
+// copy beside it uses.
+function spendTone(pct) {
+  if (pct == null) return { text: 'text-zinc-500', bar: 'bg-brand-500' };
+  if (pct >= 100) return { text: 'text-red-400', bar: 'bg-red-500' };
+  if (pct >= 90) return { text: 'text-amber-400', bar: 'bg-amber-500' };
+  return { text: 'text-zinc-500', bar: 'bg-brand-500' };
+}
+function SpendGauge({ pct, className = '' }) {
+  if (pct == null) return null;
+  return h('div', { className: 'h-1.5 bg-zinc-900 overflow-hidden ' + className, role: 'progressbar', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 },
+    h('div', { className: 'h-full ' + spendTone(pct).bar, style: { width: Math.max(1, pct) + '%' } }));
+}
+
+// Pager for lists the server pages WITHOUT a total (it reports has_more by
+// reading one row past the page). Same controls as TablePager, minus the
+// page count it cannot know.
+function SeqPager({ offset, limit, count, hasMore, onOffset, onLimit, noun = 'row', nounPlural = null, sizes = [10, 25, 50, 100] }) {
+  if (offset === 0 && !hasMore && count <= sizes[0]) return null;
+  const label = nounPlural || noun + 's';
+  const nav = (glyph, title, to, disabled) => h('button', {
+    type: 'button', onClick: () => !disabled && onOffset(to), disabled, title, 'aria-label': title,
+    className: 'icon-btn !w-7 !h-7 ' + (disabled ? 'opacity-30 pointer-events-none' : ''),
+  }, glyph);
+  return h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-[12px] text-zinc-500' },
+    h('div', { className: 'flex items-center gap-3' },
+      h(PlatinumSelect, {
+        'aria-label': 'Rows per page', value: limit, onChange: e => onLimit(Number(e.target.value)),
+        className: 'input text-[12px]',
+        style: { width: 'auto', height: '28px', lineHeight: '26px', paddingTop: 0, paddingBottom: 0 },
+      }, sizes.map(n => h('option', { key: n, value: n }, `${n} / page`))),
+      h('span', { className: 'tabular-nums whitespace-nowrap' },
+        count === 0 ? `No ${label}` : `${(offset + 1).toLocaleString()}–${(offset + count).toLocaleString()} ${count === 1 && offset === 0 ? noun : label}`),
+    ),
+    h('div', { className: 'flex items-center gap-2 ml-auto' },
+      h('span', { className: 'tabular-nums whitespace-nowrap' }, `Page ${Math.floor(offset / limit) + 1}`),
+      h('div', { className: 'flex items-center gap-0.5' },
+        nav('«', 'First page', 0, offset === 0),
+        nav('‹', 'Previous page', Math.max(0, offset - limit), offset === 0),
+        nav('›', 'Next page', offset + limit, !hasMore),
+      ),
+    ),
+  );
+}
+
+// Client-side CSV of what a table holds. Cells that a spreadsheet would read
+// as a formula (a sandbox name starting with '=' is user input) are prefixed
+// with a quote so opening the export never executes anything.
+function downloadCsv(filename, header, rows) {
+  const esc = (v) => {
+    let s = v == null ? '' : String(v);
+    if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const body = [header, ...rows].map(r => r.map(esc).join(',')).join('\n');
+  const url = URL.createObjectURL(new Blob([body], { type: 'text/csv;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const csvStamp = () => new Date().toISOString().slice(0, 10);
+
+// ── activity (credit ledger) ───────────────────────────────────────
+// Every movement of the balance, newest first, server-paged. The filters map
+// onto ledger types; "Credits" groups the three ways credit arrives without
+// a card being charged.
+const LEDGER_FILTERS = [
+  { key: 'all',       label: 'All',          types: '' },
+  { key: 'purchases', label: 'Purchases',    types: 'purchase' },
+  { key: 'topups',    label: 'Auto top-ups', types: 'topup' },
+  { key: 'usage',     label: 'Usage',        types: 'usage' },
+  { key: 'credits',   label: 'Credits',      types: 'grant,promotion,admin_adjustment' },
+  { key: 'refunds',   label: 'Refunds',      types: 'refund,dispute' },
+];
+// Our own words per entry type. The row's server-side description and reason
+// are NOT shown: adjustments and grants can carry operator notes.
+const LEDGER_TYPE_LABEL = {
+  purchase: 'Credit purchase', topup: 'Auto top-up', usage: 'Sandbox usage', grant: 'Free credits',
+  promotion: 'Promo code', admin_adjustment: 'Account adjustment', refund: 'Refund', dispute: 'Payment dispute',
+};
+const fmtLedgerWhen = (v) => {
+  const ms = parseTsMs(v);
+  if (!Number.isFinite(ms)) return '—';
+  const d = new Date(ms);
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) + ', ' +
+    d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+};
+const fmtLedgerUsd = (n, type) => {
+  const v = Number(n) || 0;
+  return (v >= 0 ? '+' : '−') + '$' + Math.abs(v).toFixed(type === 'usage' ? 4 : 2);
+};
+
+function LedgerPanel({ api, authedAt, reloadKey }) {
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState('');
+  const [hasMore, setHasMore] = useState(false);
+  // An older control plane ignores offset/type and omits has_more. Then the
+  // list is one fixed page and the filters would lie, so both are hidden.
+  const [paged, setPaged] = useState(true);
+  const [filter, setFilter] = useState('all');
+  const [offset, setOffset] = useState(0);
+  const [limit, setLimit] = useState(10);
+
+  useEffect(() => {
+    let live = true;
+    setErr('');
+    const f = LEDGER_FILTERS.find(x => x.key === filter);
+    const qs = `limit=${limit}&offset=${offset}` + (f && f.types ? `&type=${f.types}` : '');
+    api.get('/v1/billing/ledger?' + qs, { quiet: true })
+      .then(r => {
+        if (!live) return;
+        const supported = typeof r?.has_more === 'boolean';
+        setRows(r?.ledger || []);
+        setPaged(supported);
+        setHasMore(supported && r.has_more);
+      })
+      .catch(() => { if (live) { setRows([]); setErr('unavailable'); } });
+    return () => { live = false; };
+  }, [api, authedAt, reloadKey, filter, offset, limit]);
+
+  const list = rows || [];
+  return h(BillingCard, {
+    title: 'Activity',
+    actions: paged && h(PlatinumSelect, {
+      'aria-label': 'Filter activity', value: filter,
+      onChange: e => { setFilter(e.target.value); setOffset(0); },
+      className: 'input text-[12px]',
+      style: { width: 'auto', height: '28px', lineHeight: '26px', paddingTop: 0, paddingBottom: 0 },
+    }, LEDGER_FILTERS.map(f => h('option', { key: f.key, value: f.key }, f.label))),
+  },
+    err
+      ? h('div', { className: 'text-[12px] text-amber-400/90' }, 'Activity is unavailable right now.')
+      : rows == null
+        ? h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
+            SkelRows([{ w: 120 }, { w: 160 }, { w: 70, num: true }, { w: 70, num: true }], 5)))
+        : !list.length
+          ? h('div', { className: 'py-8' }, h(EmptyState, {
+              art: EaArt.card(), delay: -2,
+              title: filter === 'all' ? 'No activity yet.' : 'Nothing matches this filter.',
+              hint: filter === 'all' ? 'purchases, credits and usage appear here' : 'try another filter',
+            }))
+          : h(React.Fragment, null,
+              h('div', { className: 'overflow-x-auto -mx-4 sm:-mx-5 border-y border-zinc-900' },
+                h('table', { className: 'w-full data-table' },
+                  h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+                    h('tr', null,
+                      h('th', null, 'date'),
+                      h('th', null, 'activity'),
+                      h('th', { className: 'text-right' }, 'amount'),
+                      h('th', { className: 'text-right' }, 'balance'),
+                    )),
+                  h('tbody', { className: 'divide-y divide-zinc-900' },
+                    list.map(r => h('tr', { key: r.id },
+                      h('td', { className: 'text-zinc-400 text-[12px] whitespace-nowrap' }, fmtLedgerWhen(r.created_at)),
+                      h('td', { className: 'text-zinc-300 text-[13px] whitespace-nowrap' }, LEDGER_TYPE_LABEL[r.type] || 'Other'),
+                      h('td', { className: 'text-right tabular-nums whitespace-nowrap ' + (Number(r.amount_usd) >= 0 ? 'text-emerald-400' : 'text-zinc-300') },
+                        fmtLedgerUsd(r.amount_usd, r.type)),
+                      h('td', { className: 'text-right tabular-nums whitespace-nowrap text-zinc-500' },
+                        r.balance_after_usd == null ? '—' : (Number(r.balance_after_usd) < 0 ? '−$' : '$') + fmtUsd(Math.abs(Number(r.balance_after_usd)))),
+                    ))),
+                )),
+              paged && h(SeqPager, {
+                offset, limit, count: list.length, hasMore,
+                onOffset: setOffset, onLimit: (n) => { setLimit(n); setOffset(0); },
+                noun: 'entry', nounPlural: 'entries',
+              }),
+            ),
   );
 }
 
@@ -4678,12 +4884,11 @@ const cardExpired = (pm) => {
 
 // `onCardsChanged` tells the tab that the set of saved cards may have moved, so
 // the "no payment method" banner above can re-check instead of going stale.
-function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
+function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }) {
   const [account, setAccount] = useState(null);
   const [acctErr, setAcctErr] = useState('');   // /account failed — say so, don't render blanks
   const [packs, setPacks] = useState(null);
   const [custom, setCustom] = useState(null);   // { enabled, min_usd, max_usd }
-  const [ledger, setLedger] = useState(null);
   const [cards, setCards] = useState(null);     // GET /v1/billing/payment-methods, [] when unavailable
   const [sel, setSel] = useState(null);         // selected pack id, or 'custom'
   const [customUsd, setCustomUsd] = useState('');
@@ -4706,16 +4911,20 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
   const [cardTotal, setCardTotal] = useState(0);
   const addRef = useRef(null);
   const cardsRef = useRef(null);
+  const autoRef = useRef(null);
+  // Bumped when something here writes a ledger row, so Activity re-reads.
+  const [ledgerKey, setLedgerKey] = useState(0);
   // Promo redemption. Uniform failure message: the server gives the same 400
   // for "code doesn't exist" and "code exists but expired/exhausted/disabled"
   // so this panel never leaks which case it is either.
   const [promoCode, setPromoCode] = useState('');
+  const [promoOpen, setPromoOpen] = useState(false);
   const [promoBusy, setPromoBusy] = useState(false);
   const [promoErr, setPromoErr] = useState('');
 
   const loadAccount = () => api.get('/v1/billing/account', { quiet: true })
     .then((a) => { setAccount(a); setAcctErr(''); })
-    .catch((e) => { setAcctErr(String(e?.message || e) || 'unavailable'); });
+    .catch(() => { setAcctErr('unavailable'); });
   // One page of cards. `total` is what the pager counts against; an older server
   // that returns a bare list still works (the length becomes the total).
   const loadCards = (page = cardPage) => {
@@ -4732,7 +4941,6 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
   const refresh = () => {
     loadAccount();
     api.get('/v1/billing/credit-packs').then(r => { setPacks(r.packs || []); setCustom(r.custom || null); }).catch(() => setPacks([]));
-    api.get('/v1/billing/ledger?limit=8').then(r => setLedger(r.ledger || [])).catch(() => {});
     // Cards are owner/admin only, and the endpoint is absent on older servers —
     // a 403/404 here is an answer ("no list available"), not an error to toast.
     loadCards();
@@ -4795,14 +5003,13 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
       const res = await api.post('/v1/billing/promotions/redeem', { code }, { quiet: true });
       toast.success(`$${fmtUsd(res?.credit_usd)} in credits added.`);
       setPromoCode('');
-      refresh();   // pulls the new balance + the ledger row into recent activity
+      refresh();   // pulls the new balance
+      setLedgerKey(k => k + 1);   // and the new row into Activity
     } catch (e) {
       const status = e?.status;
-      const serverMsg = e?.body?.error;
       setPromoErr(
         status === 429 ? 'Too many attempts, try again shortly.'
         : status === 503 ? 'Billing is temporarily unavailable.'
-        : (status === 400 && serverMsg) ? serverMsg
         : 'This promotion code is invalid or unavailable.'
       );
     } finally { setPromoBusy(false); }
@@ -4997,10 +5204,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
       // The server says what it did to auto top-up (and why). Prefer ITS wording
       // over guessing; only fall back to our own when it says nothing.
       const off = res?.auto_topup_disabled === true;
-      const reason = String(res?.reason || res?.auto_topup_suspended_reason || '');
-      toast.success(reason
-        ? 'Card removed. ' + reason.charAt(0).toUpperCase() + reason.slice(1)
-        : (off ? 'Card removed. Auto top-up is off.' : 'Card removed.'));
+      toast.success(off ? 'Card removed. Auto top-up is off.' : 'Card removed.');
       // The page can empty out under a removal — step back rather than showing
       // "no cards" on page 2 of a list that still has cards on page 1.
       if (cards && cards.length === 1 && cardPage > 0) setCardPage(cardPage - 1);
@@ -5041,6 +5245,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
   // Where "you need a card first" sends people.
   const focusCards = () => {
     try { cardsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
+  };
+  const focusAuto = () => {
+    try { autoRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
   };
 
   // suspended_reason is free-form server text ('authentication required',
@@ -5090,6 +5297,17 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
     return p ? { usd: Number(p.usd), body: { pack_id: p.id } } : null;
   };
   const picked = resolve();
+  // Why a typed custom amount is not buyable, in words. Empty is not an error.
+  const customMin = customOk ? Number(custom.min_usd) : 0;
+  const customMax = customOk ? Number(custom.max_usd) : 0;
+  const customErr = (() => {
+    if (sel !== 'custom' || !customOk || String(customUsd).trim() === '') return '';
+    const amt = parseFloat(customUsd);
+    if (!Number.isFinite(amt)) return 'Enter a dollar amount.';
+    if (amt < customMin) return `Minimum is $${customMin.toLocaleString()}.`;
+    if (amt > customMax) return `Maximum is $${customMax.toLocaleString()}.`;
+    return '';
+  })();
 
   const buy = async () => {
     if (!picked) return;
@@ -5144,353 +5362,271 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
     return { ...s, target: String(floor) };
   });
 
-  // Five stacked cards, in the order the money moves: what you HAVE (balance +
-  // the 30-day spend beside it + the promo box attached under it), what you can
-  // buy ONCE, the cards on file, the standing instruction that charges them, and
-  // the ledger. Cards before auto top-up on purpose: auto top-up is meaningless
-  // without one, so the thing it depends on is read first.
-  return h(React.Fragment, null,
-    // ── balance ── the promo box is ATTACHED below it (same frame, hairline
-    // divider, no gap): redeeming a code is the other way to move this number,
-    // so it belongs to the balance rather than to a section of its own.
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      // Balance alone. The 30-day spend used to sit beside it as a secondary
-      // stat and it did not survive contact with a real account: on a $0
-      // balance the left column grows a second line, the right column drops
-      // into the gap beside it, and the two figures read as one broken block.
-      // Spend is a different question anyway ("what did I burn" vs "what do I
-      // have"), so it went back to its own card at the foot of the tab.
-      h('div', { className: 'flex flex-wrap items-baseline gap-2.5' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5 w-full' }, 'credit balance'),
-        h('div', { className: 'text-4xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-brand-500') },
-          balanceUsd == null ? '—'
-            : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
-        alarm && h('div', { className: 'badge b-err text-[11px]' },
-          balanceUsd < 0 ? 'balance overdrawn' : 'out of credits'),
-      ),
+  // Layout. One summary strip answers "where do I stand" (balance, recent
+  // spend, whether auto top-up is armed). Below it, the two things you DO
+  // (buy once, or set the standing top-up) sit in one column beside the cards
+  // they charge. The full history closes the page.
+  const atState = !seed.enabled ? 'off' : suspended ? 'paused' : !hasCard ? 'needs a card'
+    : atUnavailable ? 'not live yet' : capPausedUntil ? 'daily limit reached' : 'active';
+  const atTone = atState === 'active' ? 'text-emerald-400'
+    : atState === 'paused' ? 'text-red-400'
+      : atState === 'off' ? 'text-zinc-500' : 'text-amber-400';
+  const showMoney = canManage && !payUnavailable;
+  const spendTotal = spend?.total;
+  const fmtSpend = (n) => '$' + (n > 0 && n < 1 ? n.toFixed(4) : fmtUsd(n));
+  const cellLabel = (t, extra) => h('div', { className: 'flex items-center gap-2 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, t, extra);
+  const skel = (w) => h('span', { className: 'skeleton', style: { display: 'inline-block', width: w, height: '0.9em', verticalAlign: 'bottom' } });
+
+  // ── summary strip ── one frame, hairline cells, numbers only. The 30-day
+  // cell names its window because it is ROLLING while Limits counts the
+  // calendar month (UTC): on the 2nd of the month the two differ by ~30x.
+  const strip = h('div', { className: 'frame grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-zinc-900 mb-4' },
+    h('div', { className: 'px-5 py-4 min-w-0' },
+      cellLabel('Credit balance', alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
+      h('div', { className: 'text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-zinc-100') },
+        balanceUsd == null
+          ? (acctErr ? '—' : skel('160px'))
+          : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
       // A failed read is worth saying, because the number above is then a lie.
-      // "A $0 balance is not enforced here" is NOT: it explains an internal
-      // policy to someone who never asked, on the most-visited billing state
-      // there is. Enforcement still speaks for itself when it bites, via the
-      // alarm badge and the low-credit banner.
-      acctErr && h('div', { className: 'text-[12px] text-amber-400/90 mt-2' },
-        'Balance unavailable right now. ',
-        h('button', { type: 'button', onClick: loadAccount, className: 'underline text-amber-300' }, 'retry')),
-
-      // ── apply promotional code (owner/admin only, same gate as add-credits
-      // below — a member can view the balance but must not be able to move it).
-      canManage && h('div', { className: 'mt-4 pt-4 border-t border-zinc-900' },
-        h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-3' },
-          h('div', { className: 'min-w-0' },
-            // No subtitle: the heading and the field's own placeholder already
-            // say what this is.
-            h('div', { className: 'text-[13px] text-zinc-200' }, 'Apply promotional code'),
-          ),
-          h('div', { className: 'flex items-center gap-2 shrink-0' },
-            h('input', {
-              type: 'text', value: promoCode, disabled: promoBusy,
-              onChange: e => setPromoCode(e.target.value),
-              onKeyDown: e => { if (e.key === 'Enter') redeemPromo(); },
-              placeholder: 'Promo code', className: 'input w-[200px]',
-            }),
-            h('button', {
-              type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(),
-              className: 'btn-primary shrink-0',
-            }, promoBusy ? 'redeeming…' : 'Redeem'),
-          ),
-        ),
-        promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, promoErr),
-      ),
+      acctErr && h('button', { type: 'button', onClick: loadAccount, className: 'text-[12px] text-amber-400/90 underline mt-2' }, 'Unavailable, retry'),
     ),
+    h('div', { className: 'px-5 py-4 min-w-0' },
+      cellLabel('Spent, last 30 days', h('span', { className: 'normal-case tracking-normal text-zinc-600', title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'ⓘ')),
+      h('div', { className: 'text-3xl tabular-nums leading-none text-zinc-100' },
+        spendTotal == null ? (spend?.err ? '—' : skel('120px')) : fmtSpend(spendTotal)),
+      spend?.onView && h('button', { type: 'button', onClick: spend.onView, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2' }, 'View usage →'),
+    ),
+    h('div', { className: 'px-5 py-4 min-w-0' },
+      cellLabel('Auto top-up'),
+      !account
+        ? h('div', { className: 'text-3xl leading-none' }, acctErr ? '—' : skel('90px'))
+        : h(React.Fragment, null,
+            h('div', { className: 'text-3xl leading-none capitalize ' + atTone }, showMoney ? atState : 'off'),
+            showMoney && seed.enabled && seed.threshold !== '' && seed.target !== '' && h('button', {
+              type: 'button', onClick: focusAuto, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2 tabular-nums',
+            }, `Below $${fmtUsd(Number(seed.threshold))}, back to $${fmtUsd(Number(seed.target))}`),
+            showMoney && !seed.enabled && h('button', {
+              type: 'button', onClick: focusAuto, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2',
+            }, 'Set up →'),
+          ),
+    ),
+  );
 
-    // ── one-time top-up ── a single purchase, distinct from the standing
-    // instruction further down. Named for what it is so the two never blur.
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-    h('div', { ref: addRef, className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2.5' }, 'one-time top-up'),
-
-    // ── add credits (owner/admin only — members can view the balance but not
-    // spend org money; the server also 403s POST /checkout for members) ──
-    !canManage && h('div', { className: 'text-[12px] text-zinc-500' },
-      'Only owners and admins can add credits.'),
-
+  // ── add credits ── a one-time purchase. The promo code is the other way to
+  // add credit, so it lives here behind a link instead of taking a row.
+  const topupCard = h(BillingCard, { title: 'Add credits', cardRef: addRef },
+    // Owner/admin only — the server also 403s POST /checkout for members.
+    !canManage && h('div', { className: 'text-[12px] text-zinc-500' }, 'Only owners and admins can add credits.'),
     // Stripe not configured: the packs are config-driven and render happily, so
     // without this gate the buyer gets the server's setup error as a toast.
-    canManage && payUnavailable && h('div', { className: 'frame px-3 py-2.5' },
-      h('div', { className: 'text-[12px] text-zinc-300' }, 'Card payments are not set up on this deployment.'),
-      h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
-        'Credits cannot be bought here and auto top-up cannot run until an operator configures the payment provider.'),
-    ),
-
-    canManage && !payUnavailable && h(React.Fragment, null,
-    noOptions
-      ? h('div', { className: 'frame px-3 py-2.5' },
-          h('div', { className: 'text-[12px] text-zinc-300' }, 'No credit packs are available.'),
-          h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
-            'An operator configures the packs (or enables custom amounts) before credits can be bought.'))
+    canManage && payUnavailable && h('div', { className: 'text-[12px] text-zinc-400' },
+      'Card payments aren’t available right now.'),
+    showMoney && (noOptions
+      ? h('div', { className: 'text-[12px] text-zinc-400' },
+          'No credit packs are available right now.')
       : h(React.Fragment, null,
-    h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
-      // Loading: 4 skeleton tiles at the exact pack-tile height (frame px-3 py-3.5
-      // + text-lg leading-none value + text-[10px] mt-1.5 sub) so the grid — and
-      // everything below it — doesn't grow when the real packs arrive.
-      packs === null
-        ? [0, 1, 2, 3].map(i => h('div', { key: 'skpack' + i, className: 'frame px-3 py-3.5' },
-            h('span', { className: 'skeleton', style: { display: 'block', width: '52px', height: '1.125rem' } }),
-            h('span', { className: 'skeleton', style: { display: 'block', width: '38px', height: '0.625rem', marginTop: '0.375rem' } })))
-        : packList.map(p =>
-            h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), 'aria-pressed': sel === p.id, className: 'billing-amount px-3 py-3.5 text-left' },
-              h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + Number(p.usd)),
-              // Surface the bonus: a pack with bonus_pct grants MORE credit than
-              // its price, so show the credited total (else the user never sees it).
-              Number(p.bonus_pct) > 0 && Number.isFinite(Number(p.credit_usd ?? p.usd))
-                ? h('div', { className: 'text-[10px] mt-1.5 text-brand-400 tabular-nums' }, '+' + Number(p.bonus_pct) + '% · $' + Number(p.credit_usd ?? p.usd).toFixed(0) + ' credit')
-                : h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
-            )),
-      packs !== null && customOk && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), 'aria-pressed': sel === 'custom', className: 'billing-amount px-3 py-3.5 text-left' },
-        h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom'),
-        h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, `$${custom.min_usd}–$${custom.max_usd}`),
-      ),
-    ),
-
-    // custom amount input (only when the Custom tile is active)
-    sel === 'custom' && customOk && h('div', { className: 'flex items-center gap-2 mb-3 max-w-[260px]' },
-      h('div', { className: 'relative flex-1' },
-        h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-        h('input', {
-          type: 'number', min: custom.min_usd, max: custom.max_usd, step: '1',
-          value: customUsd, onChange: e => setCustomUsd(e.target.value),
-          placeholder: String(custom.min_usd), className: 'input', style: { paddingLeft: '1.5rem' },
-        }),
-      ),
-    ),
-
-    h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-secondary billing-checkout w-full' },
-      busy ? 'redirecting…' : (picked ? `Add $${fmtUsd(picked.usd)}` : 'Select an amount')),
-    h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
-      'Secure checkout by Stripe.'),
-      ),
-    ),
-    ),
-
-    // ── payment methods ── cards live in their own block, and BEFORE auto
-    // top-up: adding one is a deliberate act, and it is the thing auto top-up
-    // depends on, so it is read first.
-    canManage && !payUnavailable && h('div', { ref: cardsRef, className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      h('div', { className: 'flex items-center justify-between gap-3 mb-2.5' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'payment methods'),
-        h('button', {
-          type: 'button', onClick: addCard, disabled: addCardBusy, className: 'btn-primary',
-        }, addCardBusy ? 'opening Stripe…' : 'Add card'),
-      ),
-
-      cards === null
-        ? h('div', { className: 'frame px-3 py-2.5' },
-            h('span', { className: 'skeleton', style: { display: 'block', width: '160px', height: '0.9rem' } }))
-        : cardGroups.length
-          ? h(React.Fragment, null,
-              h('div', { className: 'frame divide-y divide-zinc-900' },
-                cardGroups.map(({ pm, hidden }, i) => h('div', { key: pm.id || pm.last4 || i, className: 'flex items-center gap-3 px-3 py-2.5' },
-                  h('div', { className: 'min-w-0' },
-                    h('div', { className: 'text-[13px] text-zinc-200 flex items-center gap-2' },
-                      cardLabel(pm),
-                      pm.is_default && h('span', { className: 'badge b-mut text-[10px]' }, 'default'),
-                      cardExpired(pm) && h('span', { className: 'badge b-err text-[10px]' }, 'expired'),
-                    ),
-                    // The hidden-handle count rides the secondary line. Collapsing
-                    // rows silently would be its own lie: the customer would see
-                    // one card here and a different number in Stripe's receipts.
-                    h('div', { className: 'text-[11px] text-zinc-500' },
-                      [
-                        cardExp(pm)?.label,
-                        isAtCard(pm) ? 'charged by auto top-up' : null,
-                        hidden > 0 ? `${hidden} duplicate ${hidden === 1 ? 'entry' : 'entries'} hidden` : null,
-                      ].filter(Boolean).join(' · ') || 'on file'),
-                  ),
-                  h('span', { className: 'ml-auto flex items-center gap-1' },
-                    pm.id && !pm.is_default && h('button', {
-                      type: 'button', onClick: () => makeDefault(pm), disabled: !!defaultBusy,
-                      className: 'btn-ghost text-[12px] text-zinc-300 hover:text-zinc-100',
-                    }, defaultBusy === pm.id ? 'setting…' : 'Make default'),
-                    pm.id && h('button', {
-                      type: 'button', onClick: () => removeCard(pm), disabled: cardBusy === pm.id,
-                      className: 'btn-ghost text-[12px] text-red-300 hover:text-red-200',
-                    }, cardBusy === pm.id ? 'removing…' : 'Remove'),
-                  ),
-                ))),
-              // Pager, never an endless scroll: fixed page size, and the range
-              // reads off the server's total rather than what happens to be loaded.
-              // Once anything is collapsed that range would be a lie (the page
-              // shows fewer rows than the server counted), so drop to a plain
-              // count of what is actually on screen and keep the buttons honest
-              // by still paging over the server's totals.
-              cardTotal > CARD_PAGE_SIZE && h('div', { className: 'flex items-center justify-between gap-3 mt-2' },
-                h('span', { className: 'text-[11px] text-zinc-500 tabular-nums' },
-                  collapsedAny
-                    ? `${cardGroups.length} ${cardGroups.length === 1 ? 'card' : 'cards'} shown, duplicates collapsed`
-                    : `${cardPage * CARD_PAGE_SIZE + 1}–${Math.min(cardTotal, cardPage * CARD_PAGE_SIZE + cardRows.length)} of ${cardTotal}`),
-                h('span', { className: 'flex gap-1.5' },
-                  h('button', {
-                    type: 'button', disabled: cardPage === 0, onClick: () => setCardPage(p => Math.max(0, p - 1)),
-                    className: 'btn-ghost text-[12px]',
-                  }, 'Previous'),
-                  h('button', {
-                    type: 'button',
-                    disabled: (cardPage + 1) * CARD_PAGE_SIZE >= cardTotal,
-                    onClick: () => setCardPage(p => p + 1),
-                    className: 'btn-ghost text-[12px]',
-                  }, 'Next'),
-                ),
-              ),
-            )
-          : h('div', { className: 'frame px-3 py-3' },
-              h('div', { className: 'text-[13px] text-zinc-300' }, 'No card saved yet.'),
-            ),
-    ),
-
-    // ── automatic top-up ── restores the balance to an absolute target the
-    // customer sets directly, charged against the saved card. LAST of the money
-    // controls: it is the standing instruction, so it reads after the one-time
-    // purchase and after the cards it charges.
-    //
-    // There is no master checkbox any more. A checkbox that only STAGED an
-    // enable (nothing stored until Save) while its uncheck persisted instantly
-    // was two different contracts on one control. The buttons below carry the
-    // intent instead, and each one says what it will do.
-    canManage && !payUnavailable && h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      h('div', { className: 'flex flex-wrap items-center gap-2.5 mb-1.5' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'automatic top-up'),
-        atBusy && h('span', { className: 'text-[11px] text-zinc-500' }, 'saving…'),
-        !atBusy && atDirty && h('span', { className: 'text-[11px] text-amber-400' }, 'not saved yet'),
-        !atBusy && !atDirty && h('span', { className: 'badge b-mut text-[10px]' },
-          !seed.enabled ? 'off' : suspended ? 'paused' : !hasCard ? 'needs a card'
-            : atUnavailable ? 'not live yet' : capPausedUntil ? 'daily limit reached' : 'active'),
-      ),
-      // One line. The two labelled fields under it say the rest, and the fields
-      // keep themselves legal, so the old paragraph about thresholds, targets,
-      // what today's charge would be, and the allowed range is gone.
-      h('div', { className: 'text-[12px] text-zinc-500' },
-        'Charge the card back up to a target when the balance runs low.'),
-
-      // Suspension is a stop, not a warning — show it before anything else and
-      // name the one recovery step that applies.
-      suspended && h('div', { className: 'mt-3 frame border-red-900/60 bg-red-950/15 px-3 py-2.5 max-w-[520px]' },
-        h('div', { className: 'text-[12px] text-red-300' }, 'Auto top-up is paused until this is resolved.'),
-        h('div', { className: 'text-[12px] text-red-400/90 mt-1' }, suspendedFix),
-        h('div', { className: 'text-[11px] text-zinc-500 mt-1.5' },
-          'Reported reason: ', h('code', { className: 'text-zinc-400' }, suspended)),
-        // Both actions, always. The copy tells a card-problem customer to fix
-        // the card THEN turn auto top-up back on; offering only the card link
-        // left no way back short of deactivating and activating again.
-        h('div', { className: 'flex flex-wrap gap-2 mt-2.5' },
-          (needsAuth || cardIssue) && h('button', { type: 'button', onClick: focusCards, className: 'btn-secondary' }, 'Go to payment methods'),
-          h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-primary' },
-            atBusy ? 'saving…' : 'Turn auto top-up back on'),
-        ),
-      ),
-
-      seed.enabled && !suspended && atUnavailable && h('div', { className: 'mt-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5 max-w-[520px]' },
-        h('div', { className: 'text-[12px] text-amber-300' }, 'Automatic top-ups are not live yet.'),
-        h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
-          'Your settings are saved and no card is charged until they go live. Until then, add credits manually when the balance runs low.'),
-      ),
-      seed.enabled && !suspended && !atUnavailable && capPausedUntil && h('div', { className: 'mt-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5 max-w-[520px]' },
-        h('div', { className: 'text-[12px] text-amber-300' },
-          'Daily limit reached' + (dailyCapUsd != null ? ` ($${fmtUsd(dailyCapUsd)} in 24 hours)` : '') + '.'),
-        h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
-          'Auto top-up resumes on its own around ' + capPausedUntil.toLocaleString() + '. Nothing to turn back on.'),
-      ),
-
-      // Which card this charges. One line, because the cards themselves live in
-      // their own section above — auto top-up follows the default.
-      hasCard && atPm && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
-        'Charged to ', h('span', { className: 'text-zinc-300' }, cardLabel(atPm)),
-        cardExp(atPm)?.label ? ` (${cardExp(atPm).label})` : '', '.'),
-
-      // No card on file: there is nothing to configure, so the inputs are not
-      // shown at all — just the one action that unblocks the section. The server
-      // 409s an enable without a card anyway, so this asks before the round-trip.
-      // Same conservative detection as everywhere else (`noCards`): /account says
-      // no card AND the list came back empty, so a transient failure of either
-      // never walls off a customer who does have one.
-      // Notice only, no button: Payment methods sits directly above with its own
-      // Add card, and two identical CTAs a few rows apart is just noise. This
-      // says why the section is inert and points at the one already on screen.
-      noCards
-        ? h('div', { className: 'mt-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5 max-w-[520px]' },
-            h('div', { className: 'text-[12px] text-amber-300' },
-              'Add a card to activate automatic top-ups.'),
-          )
-        : h(React.Fragment, null,
-            h('div', { className: 'mt-3 flex flex-wrap items-end gap-3' },
-              h('label', { className: 'block' },
-                h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance is below'),
-                h('div', { className: 'relative w-[172px]' },
-                  h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-                  h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
-                    onChange: e => onThresholdChange(e.target.value),
-                    placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
-              h('label', { className: 'block' },
-                h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'bring balance to'),
-                h('div', { className: 'relative w-[172px]' },
-                  h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-                  h('input', { type: 'number', min: '0', step: '1', value: at.target,
-                    onChange: e => setAt(s => ({ ...s, target: e.target.value })),
-                    // Snap up on the way OUT, never mid-keystroke: correcting while
-                    // someone types "1" on the way to "100" would fight them.
-                    onBlur: onTargetBlur,
-                    placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
-              // Three states, one row. OFF → the only action is to start it.
-              // ON + edited → save the new pair, with stopping still one click
-              // away. ON + untouched → nothing to save, so only the quiet stop
-              // remains. Deactivate goes through saveAutoTopup(false), which
-              // resends the STORED pair and never the raw inputs.
-              !seed.enabled
-                ? h('button', {
-                    type: 'button', onClick: () => saveAutoTopup(true),
-                    disabled: atBusy || !!atErr, className: 'btn-primary',
-                  }, atBusy ? 'saving…' : 'Activate top-ups')
-                : h(React.Fragment, null,
-                    atDirty && h('button', {
-                      type: 'button', onClick: () => saveAutoTopup(true),
-                      disabled: atBusy || !!atErr, className: 'btn-primary',
-                    }, atBusy ? 'saving…' : 'Save changes'),
-                    h('button', {
-                      type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy,
-                      className: 'btn-secondary',
-                    }, 'Deactivate top-ups'),
-                  ),
-            ),
-            // No standing rules line: the fields enforce the gap themselves, so
-            // it only ever restated what the inputs had already done. Errors are
-            // still shown, because those mean something went wrong.
-            // The "not saved yet" marker beside the heading already says this;
-            // a second sentence under the inputs said it twice.
-            atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-1.5' }, atErrShown),
+          h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2' },
+            packs === null
+              ? [0, 1, 2, 3].map(i => h('div', { key: 'skpack' + i, className: 'frame px-3 py-3' },
+                  h('span', { className: 'skeleton', style: { display: 'block', width: '52px', height: '1.125rem' } })))
+              : packList.map(p =>
+                  h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), 'aria-pressed': sel === p.id, className: 'billing-amount px-3 py-3 text-left' },
+                    h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + Number(p.usd)),
+                    // A bonus pack grants MORE credit than its price, so say so.
+                    Number(p.bonus_pct) > 0 && Number.isFinite(Number(p.credit_usd ?? p.usd))
+                      && h('div', { className: 'text-[10px] mt-1.5 text-brand-400 tabular-nums' }, '+' + Number(p.bonus_pct) + '% · $' + Number(p.credit_usd ?? p.usd).toFixed(0) + ' credit'),
+                  )),
+            packs !== null && customOk && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), 'aria-pressed': sel === 'custom', className: 'billing-amount px-3 py-3 text-left', title: `$${custom.min_usd}–$${custom.max_usd}` },
+              h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom')),
           ),
-    ),
-
-    // ── recent activity ── its own block now that the panel is a stack of
-    // cards; the rows carry the card's padding, so no nested frame.
-    ledger && ledger.length > 0 && h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'recent activity'),
-      h('div', { className: 'divide-y divide-zinc-900' },
-        ledger.map(r => {
-          const d = r.created_at ? new Date(String(r.created_at).replace(' ', 'T')) : null;
-          const when = d && !isNaN(d.getTime())
-            ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' +
-              d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
-            : '';
-          const label = r.type === 'usage' ? 'usage' : r.type === 'purchase' ? 'purchase' : r.type;
-          return h('div', { key: r.id, className: 'flex items-center justify-between py-2 text-[12px]' },
-            h('span', { className: 'flex items-center gap-2 min-w-0' },
-              h('span', { className: 'badge b-mut shrink-0' }, label),
-              h('span', { className: 'text-zinc-500 truncate' }, when),
+          // The allowed range sits beside the field at all times, and turns
+          // amber naming the broken bound, so an out-of-range amount is never
+          // just a silently disabled button.
+          sel === 'custom' && customOk && h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 mt-2' },
+            h('div', { className: 'relative w-[220px]' },
+              h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+              h('input', {
+                type: 'number', min: custom.min_usd, max: custom.max_usd, step: '1', autoFocus: true,
+                value: customUsd, onChange: e => setCustomUsd(e.target.value),
+                onKeyDown: e => { if (e.key === 'Enter' && picked && !busy) buy(); },
+                placeholder: String(custom.min_usd), 'aria-label': 'Custom amount in dollars', 'aria-invalid': !!customErr,
+                className: 'input', style: { paddingLeft: '1.5rem' },
+              }),
             ),
-            h('span', { className: 'tabular-nums shrink-0 ' + (r.amount_usd >= 0 ? 'text-emerald-400' : 'text-zinc-300') },
-              (r.amount_usd >= 0 ? '+' : '−') + '$' + Math.abs(r.amount_usd).toFixed(r.type === 'usage' ? 4 : 2)),
-          );
-        }),
+            h('span', { className: 'text-[12px] tabular-nums ' + (customErr ? 'text-amber-400' : 'text-zinc-500') },
+              customErr || `$${customMin.toLocaleString()} – $${customMax.toLocaleString()}`),
+          ),
+          h('div', { className: 'flex flex-wrap items-center gap-3 mt-3' },
+            h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary' },
+              busy ? 'redirecting…' : picked ? `Add $${fmtUsd(picked.usd)}`
+                : sel !== 'custom' ? 'Select an amount' : String(customUsd).trim() === '' ? 'Enter an amount' : 'Add credits'),
+            h('span', { className: 'text-[11px] text-zinc-600' }, 'Checkout by Stripe'),
+          ),
+        )),
+    // ── promotional code (owner/admin only, like add-credits).
+    canManage && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
+      !promoOpen && !promoErr
+        ? h('button', { type: 'button', onClick: () => setPromoOpen(true), className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors' }, 'Have a promo code?')
+        : h('div', { className: 'flex items-center gap-2' },
+            h('div', { className: 'flex-1 min-w-0 sm:flex-none sm:w-[200px]' },
+              h('input', {
+                type: 'text', value: promoCode, disabled: promoBusy, autoFocus: true,
+                onChange: e => setPromoCode(e.target.value),
+                onKeyDown: e => { if (e.key === 'Enter') redeemPromo(); if (e.key === 'Escape' && !promoCode) setPromoOpen(false); },
+                placeholder: 'Promo code', 'aria-label': 'Promo code', className: 'input',
+              })),
+            h('button', {
+              type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(), className: 'btn-secondary shrink-0',
+            }, promoBusy ? 'redeeming…' : 'Redeem'),
+          ),
+      promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, promoErr),
+    ),
+  );
+
+  // ── payment methods ── one line per card, actions revealed on hover/focus
+  // so a list of seven cards is not fourteen buttons.
+  const cardsCard = showMoney && h(BillingCard, {
+    title: 'Payment methods',
+    cardRef: cardsRef,
+    actions: h('button', { type: 'button', onClick: addCard, disabled: addCardBusy, className: 'btn-secondary' },
+      addCardBusy ? 'opening Stripe…' : 'Add card'),
+  },
+    cards === null
+      ? h('div', { className: 'divide-y divide-zinc-900 -mx-1' },
+          [0, 1].map(i => h('div', { key: i, className: 'px-1 py-3' },
+            h('span', { className: 'skeleton', style: { display: 'block', width: '160px', height: '0.9rem' } }))))
+      : cardGroups.length
+        ? h(React.Fragment, null,
+            h('div', { className: 'divide-y divide-zinc-900 border-t border-zinc-900' },
+              cardGroups.map(({ pm, hidden }, i) => h('div', { key: pm.id || pm.last4 || i, className: 'group flex items-center gap-3 py-2.5 min-h-[44px]' },
+                h('div', { className: 'min-w-0 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]' },
+                  h('span', { className: 'text-zinc-200 whitespace-nowrap' }, cardLabel(pm)),
+                  cardExp(pm) && h('span', { className: 'text-[12px] tabular-nums ' + (cardExpired(pm) ? 'text-red-400' : 'text-zinc-600') },
+                    cardExpired(pm) ? 'expired' : cardExp(pm).label.replace('exp ', '')),
+                  pm.is_default && h('span', { className: 'badge b-mut text-[10px]' }, 'default'),
+                  // The default card is the auto top-up card, so this only needs
+                  // saying when they diverge (older data).
+                  isAtCard(pm) && !pm.is_default && h('span', { className: 'text-[11px] text-zinc-500' }, 'auto top-up'),
+                ),
+                h('span', { className: 'ml-auto flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity' + ((cardBusy === pm.id || defaultBusy === pm.id) ? ' opacity-100' : '') },
+                  pm.id && !pm.is_default && h('button', {
+                    type: 'button', onClick: () => makeDefault(pm), disabled: !!defaultBusy,
+                    className: 'btn-ghost text-[12px]',
+                  }, defaultBusy === pm.id ? 'setting…' : 'Make default'),
+                  pm.id && h('button', {
+                    type: 'button', onClick: () => removeCard(pm), disabled: cardBusy === pm.id,
+                    className: 'btn-ghost danger text-[12px]',
+                  }, cardBusy === pm.id ? 'removing…' : 'Remove'),
+                ),
+              ))),
+            // Paged, never an endless scroll. Once duplicates are collapsed a
+            // "1–5 of 7" range would be a lie, so only the page is shown.
+            cardTotal > CARD_PAGE_SIZE && h('div', { className: 'flex items-center justify-end gap-2 mt-2 text-[12px] text-zinc-500' },
+              h('span', { className: 'tabular-nums' },
+                (collapsedAny ? '' : `${cardPage * CARD_PAGE_SIZE + 1}–${Math.min(cardTotal, cardPage * CARD_PAGE_SIZE + cardRows.length)} of ${cardTotal} · `)
+                + `Page ${cardPage + 1} of ${Math.max(1, Math.ceil(cardTotal / CARD_PAGE_SIZE))}`),
+              h('span', { className: 'flex items-center gap-0.5' },
+                h('button', {
+                  type: 'button', disabled: cardPage === 0, onClick: () => setCardPage(p => Math.max(0, p - 1)),
+                  title: 'Previous page', 'aria-label': 'Previous page',
+                  className: 'icon-btn !w-7 !h-7 ' + (cardPage === 0 ? 'opacity-30 pointer-events-none' : ''),
+                }, '‹'),
+                h('button', {
+                  type: 'button', disabled: (cardPage + 1) * CARD_PAGE_SIZE >= cardTotal, onClick: () => setCardPage(p => p + 1),
+                  title: 'Next page', 'aria-label': 'Next page',
+                  className: 'icon-btn !w-7 !h-7 ' + ((cardPage + 1) * CARD_PAGE_SIZE >= cardTotal ? 'opacity-30 pointer-events-none' : ''),
+                }, '›'),
+              ),
+            ),
+          )
+        : h('div', { className: 'text-[12px] text-zinc-500 py-2' }, 'No card saved yet. Adding one charges nothing.'),
+  );
+
+  // ── automatic top-up ── restores the balance to an absolute target the
+  // customer sets directly, charged against the default card. No master
+  // checkbox: a checkbox that only STAGED an enable while its uncheck
+  // persisted instantly was two contracts on one control. The buttons carry
+  // the intent instead.
+  const autoCard = showMoney && h(BillingCard, {
+    title: 'Automatic top-up',
+    cardRef: autoRef,
+    meta: atBusy ? h('span', { className: 'text-[11px] text-zinc-500' }, 'saving…')
+      : atDirty ? h('span', { className: 'text-[11px] text-amber-400' }, 'not saved yet') : null,
+    // On/off is ONE control in ONE place: the header, where Add card sits next
+    // door. It never jumps between the header and the input row. Turn on saves
+    // the pair typed below; Turn off resends the STORED pair, never the raw
+    // inputs.
+    actions: !noCards && (seed.enabled
+      ? h('button', { type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy, className: 'btn-secondary' },
+          'Turn off')
+      : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy || !!atErr, className: 'btn-primary' },
+          atBusy ? 'saving…' : 'Turn on')),
+  },
+    // Suspension is a stop, not a warning — show it first and name the one
+    // recovery step that applies.
+    suspended && h('div', { className: 'mb-3 frame border-red-900/60 bg-red-950/15 px-3 py-2.5' },
+      h('div', { className: 'text-[12px] text-red-300' }, 'Paused. ', h('span', { className: 'text-red-400/90' }, suspendedFix)),
+      // Both actions, always. The copy tells a card-problem customer to fix
+      // the card THEN turn auto top-up back on; offering only the card link
+      // left no way back short of deactivating and activating again.
+      h('div', { className: 'flex flex-wrap gap-2 mt-2.5' },
+        (needsAuth || cardIssue) && h('button', { type: 'button', onClick: focusCards, className: 'btn-secondary' }, 'Go to payment methods'),
+        h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-secondary' },
+          atBusy ? 'saving…' : 'Turn auto top-up back on'),
       ),
     ),
+    // Not charging yet: settings are kept but no card is charged, so nothing
+    // may call it active. The daily cap is used up: it resumes on its own.
+    seed.enabled && !suspended && atUnavailable && h('div', { className: 'mb-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5' },
+      h('div', { className: 'text-[12px] text-amber-300' }, 'Automatic top-ups are not live yet.'),
+      h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
+        'Your settings are saved and no card is charged until they go live. Until then, add credits manually when the balance runs low.'),
+    ),
+    seed.enabled && !suspended && !atUnavailable && capPausedUntil && h('div', { className: 'mb-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5' },
+      h('div', { className: 'text-[12px] text-amber-300' },
+        'Daily limit reached' + (dailyCapUsd != null ? ` ($${fmtUsd(dailyCapUsd)} in 24 hours)` : '') + '.'),
+      h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
+        'Auto top-up resumes on its own around ' + capPausedUntil.toLocaleString() + '. Nothing to turn back on.'),
+    ),
+    // No card on file: nothing to configure, so no inputs. Same conservative
+    // detection as everywhere else (`noCards`), and no second Add card button:
+    // Payment methods sits right beside this.
+    noCards
+      ? h('div', { className: 'text-[12px] text-amber-300' }, 'Add a card to turn on automatic top-ups.')
+      : h(React.Fragment, null,
+          h('div', { className: 'flex flex-wrap items-end gap-2' },
+            h('label', { className: 'block' },
+              h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'When below'),
+              h('div', { className: 'relative w-[140px]' },
+                h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+                h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
+                  onChange: e => onThresholdChange(e.target.value),
+                  placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+            h('label', { className: 'block' },
+              h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'Top up to'),
+              h('div', { className: 'relative w-[140px]' },
+                h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+                h('input', { type: 'number', min: '0', step: '1', value: at.target,
+                  onChange: e => setAt(s => ({ ...s, target: e.target.value })),
+                  // Snap up on the way OUT, never mid-keystroke.
+                  onBlur: onTargetBlur,
+                  placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+            // Only while running and edited: apply the new pair.
+            seed.enabled && atDirty && h('button', {
+              type: 'button', onClick: () => saveAutoTopup(true),
+              disabled: atBusy || !!atErr, className: 'btn-primary',
+            }, atBusy ? 'saving…' : 'Save'),
+          ),
+          atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, atErrShown),
+        ),
+  );
+
+  return h(React.Fragment, null,
+    strip,
+    h('div', { className: 'grid gap-4 mb-4 ' + (cardsCard ? 'lg:grid-cols-2 lg:items-start' : '') },
+      h('div', { className: 'grid gap-4 min-w-0' }, topupCard, autoCard),
+      cardsCard),
+    h(LedgerPanel, { api, authedAt, reloadKey: ledgerKey }),
   );
 }
 
@@ -5549,22 +5685,26 @@ function LimitsPanel({ api, authedAt, canManage }) {
 
   const spend = data ? Number(data.period_spend_usd || 0) : 0;
   const limit = data && data.usage_limit_usd != null ? Number(data.usage_limit_usd) : null;
+  const alertAt = data && data.usage_alert_usd != null ? Number(data.usage_alert_usd) : null;
   const pct = limit && limit > 0 ? Math.min(100, Math.round((spend / limit) * 100)) : null;
   // 100% used to render in the same dim grey as 3%. Escalate the tone, and say
   // what is actually happening to requests at each step.
-  const pctTone = pct == null ? '' : pct >= 100 ? 'text-red-400' : pct >= 90 ? 'text-amber-400' : 'text-zinc-500';
-  const barTone = pct == null ? '' : pct >= 100 ? 'bg-red-500' : pct >= 90 ? 'bg-amber-500' : 'bg-brand-500';
+  const tone = spendTone(pct);
+  const mySpend = data ? Number(data.my_period_spend_usd || 0) : 0;
+  const myCap = data && data.my_limit_usd != null ? Number(data.my_limit_usd) : null;
 
   // Members can VIEW the limits but not change them (server PUT is owner/admin
   // only). For them the inputs are read-only and the Set button is hidden.
   const field = (which, value, setValue, placeholder) =>
-    h('div', { className: 'flex items-center gap-2 max-w-[420px]' },
-      h('div', { className: 'relative flex-1' },
+    h('div', { className: 'flex items-center gap-2' },
+      h('div', { className: 'relative flex-1 max-w-[260px]' },
         h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
         h('input', {
           type: 'number', min: '0', step: '1', value, placeholder,
           onChange: e => setValue(e.target.value),
+          onKeyDown: e => { if (e.key === 'Enter' && canManage) save(which); },
           readOnly: !canManage, disabled: !canManage,
+          'aria-label': which === 'limit' ? 'Usage limit in dollars' : 'Usage alert in dollars',
           className: 'input' + (canManage ? '' : ' opacity-60 cursor-not-allowed'), style: { paddingLeft: '1.5rem' },
         }),
       ),
@@ -5572,74 +5712,73 @@ function LimitsPanel({ api, authedAt, canManage }) {
         type: 'button', onClick: () => save(which), disabled: busy === which, className: 'btn-primary',
       }, busy === which ? 'saving…' : 'Set'),
     );
+  const fieldSkel = h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '300px', height: 'var(--ctl-h)' } });
 
-  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-    h('div', { className: 'flex items-baseline justify-between gap-3 mb-1' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'spend limits'),
-      data && h('div', { className: 'text-[11px] text-zinc-600 tabular-nums' },
-        '$', spend.toFixed(2), ' spent this month',
-        pct != null && h('span', { className: pctTone }, ` · ${pct}% of limit`)),
+  return h(React.Fragment, null,
+    // ── this month ── the number every control below is measured against.
+    h(BillingCard, {
+      title: 'Spend this month',
+      // The two spend figures in Billing measure DIFFERENT windows. On the 2nd
+      // of the month they differ by ~30x, so label this one.
+      desc: 'Calendar month, UTC. Overview’s 30-day figure is rolling, so the two differ.',
+      className: 'mb-4',
+    },
+      h('div', { className: 'flex flex-wrap items-baseline gap-x-3 gap-y-1' },
+        !data
+          ? h('span', { className: 'skeleton', style: { display: 'inline-block', width: '150px', height: '2.25rem' } })
+          : h('div', { className: 'text-4xl tabular-nums leading-none ' + (pct != null && pct >= 100 ? 'text-red-400' : 'text-zinc-100') }, '$' + spend.toFixed(2)),
+        data && h('div', { className: 'text-[13px] text-zinc-500 tabular-nums' },
+          limit != null ? 'of $' + limit.toFixed(2) + ' limit' : 'no usage limit set',
+          pct != null && h('span', { className: tone.text }, ` · ${pct}%`)),
+      ),
+      pct != null && h('div', { className: 'mt-3 max-w-[560px]' },
+        h(SpendGauge, { pct }),
+        pct >= 100
+          ? h('div', { className: 'text-[12px] text-red-400 mt-1.5' },
+              'Limit reached. New sandboxes and starts are blocked until the limit is raised or the month rolls over.')
+          : pct >= 90
+            ? h('div', { className: 'text-[12px] text-amber-400 mt-1.5' },
+                'Close to the limit. New sandboxes and starts are blocked at 100%.')
+            : null,
+      ),
+      // Caller's OWN per-user cap + spend (read-only). Shown to members (who can't
+      // edit org limits) and to anyone who has a personal cap set on them.
+      data && (myCap != null || !canManage) && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900 text-[12px]' },
+        h('span', { className: 'text-zinc-500' }, 'Your spend this period: '),
+        h('span', { className: 'text-zinc-200 tabular-nums' }, '$' + mySpend.toFixed(2)),
+        myCap != null
+          ? h('span', { className: 'text-zinc-500 tabular-nums' },
+              ' of $' + myCap.toFixed(2) +
+              (myCap > 0 ? ` · ${Math.min(100, Math.round((mySpend / myCap) * 100))}% of your cap` : ''))
+          : h('span', { className: 'text-zinc-600' }, ' · no personal cap'),
+      ),
+      !canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+        'Only owners and admins can change spend limits.'),
     ),
-    // The two spend figures on this tab measure DIFFERENT windows. On the 2nd of
-    // the month they differ by ~30x, so label both rather than let people
-    // reconcile them.
-    data && h('div', { className: 'text-[11px] text-zinc-600' },
-      'Calendar month, UTC', data.period_start ? ' · since ' + String(data.period_start).slice(0, 10) : '',
-      '. The Overview estimate covers a rolling 30 days, so the two differ.'),
-    // Gauge — tone escalates at 90% / 100%.
-    pct != null && h('div', { className: 'mt-2.5 max-w-[420px]' },
-      h('div', { className: 'h-1.5 bg-zinc-900 overflow-hidden' },
-        h('div', { className: 'h-full ' + barTone, style: { width: Math.max(1, pct) + '%' } })),
-      pct >= 100
-        ? h('div', { className: 'text-[12px] text-red-400 mt-1.5' },
-            'Limit reached. Spend-increasing requests are blocked until the limit is raised or the month rolls over.')
-        : pct >= 90
-          ? h('div', { className: 'text-[12px] text-amber-400 mt-1.5' },
-              'Close to the limit. Spend-increasing requests are blocked at 100%.')
-          : null,
+
+    h('div', { className: 'grid gap-4 md:grid-cols-2 mb-4' },
+      // Usage Limit (hard)
+      h(BillingCard, {
+        title: 'Usage limit',
+        meta: data && h('span', { className: 'badge b-mut text-[10px]' }, limit != null ? 'hard stop' : 'not set'),
+        desc: 'Blocks new sandboxes and starts once reached.',
+      },
+        data ? field('limit', limitInput, setLimitInput, 'no limit') : fieldSkel,
+        h('div', { className: 'text-[11px] text-zinc-600 mt-2.5' }, 'Team is emailed at 50%, 80%, 90% and 100%.'),
+      ),
+      // Usage Alert (soft)
+      h(BillingCard, {
+        title: 'Usage alert',
+        meta: data && h('span', { className: 'badge b-mut text-[10px]' }, alertAt != null ? 'email only' : 'not set'),
+        desc: 'Emails your team. Nothing is blocked.',
+      },
+        data ? field('alert', alertInput, setAlertInput, 'no alert') : fieldSkel,
+        data && alertAt != null && alertAt > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2.5 tabular-nums' },
+          spend >= alertAt
+            ? 'Reached this month.'
+            : '$' + (alertAt - spend).toFixed(2) + ' to go this month.'),
+      ),
     ),
-    !canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
-      'Only owners and admins can change spend limits.'),
-    // Caller's OWN per-user cap + spend (read-only). Shown to members (who can't
-    // edit org limits) and to anyone who has a personal cap set on them.
-    data && (data.my_limit_usd != null || !canManage) && h('div', { className: 'mt-3 text-[12px]' },
-      h('span', { className: 'text-zinc-500' }, 'Your spend this period: '),
-      h('span', { className: 'text-zinc-200 tabular-nums' }, '$' + Number(data.my_period_spend_usd || 0).toFixed(2)),
-      data.my_limit_usd != null
-        ? h('span', { className: 'text-zinc-500 tabular-nums' },
-            ' of $' + Number(data.my_limit_usd).toFixed(2) +
-            (Number(data.my_limit_usd) > 0
-              ? ` · ${Math.min(100, Math.round((Number(data.my_period_spend_usd || 0) / Number(data.my_limit_usd)) * 100))}% of your cap`
-              : ''))
-        : h('span', { className: 'text-zinc-600' }, ' · no personal cap'),
-    ),
-    canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
-      'Allocate this limit across your team with per-member caps below.'),
-    !data
-      ? h('div', { className: 'fade-in' },
-          // matches the loaded form: two label + input-height (36px) field rows
-          h('div', { className: 'mt-4' }, SkelLine(80, { height: '0.6rem', marginBottom: '0.5rem' }),
-            h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '260px', height: 'var(--ctl-h)' } })),
-          h('div', { className: 'mt-4' }, SkelLine(96, { height: '0.6rem', marginBottom: '0.5rem' }),
-            h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '260px', height: 'var(--ctl-h)' } })))
-      : h(React.Fragment, null,
-          // Usage Limit (hard)
-          h('div', { className: 'mt-4' },
-            h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'usage limit'),
-            field('limit', limitInput, setLimitInput, 'no limit'),
-            h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
-              'Spend-increasing API requests are blocked after reaching this limit.'),
-            h('div', { className: 'text-[12px] text-zinc-500' },
-              'Automatic email alerts at 50%, 80%, 90% and 100% to your team.'),
-          ),
-          // Usage Alert (soft)
-          h('div', { className: 'mt-5' },
-            h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'usage alert'),
-            field('alert', alertInput, setAlertInput, 'no alert'),
-            h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
-              'An informational email is sent to your team when this threshold is reached. Nothing is blocked.'),
-          ),
-        ),
   );
 }
 
@@ -5661,56 +5800,51 @@ function MemberSpendPanel({ api, authedAt }) {
     setData(null); setErr('');
     api.get('/v1/billing/limits', { quiet: true })
       .then(setData)
-      .catch(e => setErr(String(e?.message || e)));
+      .catch(() => setErr('unavailable'));
   }, [api, authedAt]);
 
   const spend = data ? Number(data.my_period_spend_usd || 0) : 0;
   const cap   = data && data.my_limit_usd != null ? Number(data.my_limit_usd) : null;
   const pct   = cap && cap > 0 ? Math.min(100, Math.round((spend / cap) * 100)) : null;
   const remaining = cap != null ? Math.max(0, cap - spend) : null;
-  const pctTone = pct == null ? '' : pct >= 100 ? 'text-red-400' : pct >= 90 ? 'text-amber-400' : 'text-zinc-500';
-  const barTone = pct == null ? '' : pct >= 100 ? 'bg-red-500' : pct >= 90 ? 'bg-amber-500' : 'bg-brand-500';
+  const tone = spendTone(pct);
 
-  return h(React.Fragment, null,
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' },
-        cap != null ? 'your spend this period' : 'your spend'),
+  return h('div', { className: 'grid gap-4 lg:grid-cols-3' },
+    h(BillingCard, {
+      title: cap != null ? 'Your spend this period' : 'Your spend',
+      desc: data ? 'Calendar month, UTC' + (data.period_start ? ', since ' + String(data.period_start).slice(0, 10) : '') + '. Resets at the start of next month.' : null,
+      className: 'lg:col-span-2',
+    },
       !data && !err
         ? h('div', { className: 'text-4xl' },
             h('span', { className: 'skeleton', style: { display: 'inline-block', width: '170px', height: '1em', verticalAlign: 'middle' } }))
         : h('div', { className: 'flex flex-wrap items-baseline gap-2.5' },
-            h('div', { className: 'text-4xl tabular-nums leading-none ' + (pct != null && pct >= 100 ? 'text-red-400' : 'text-brand-500') },
+            h('div', { className: 'text-5xl tabular-nums leading-none ' + (pct != null && pct >= 100 ? 'text-red-400' : 'text-brand-500') },
               '$' + spend.toFixed(2)),
             cap != null && h('div', { className: 'text-[13px] text-zinc-500 tabular-nums' },
               'of $' + cap.toFixed(2) + ' cap',
-              pct != null && h('span', { className: pctTone }, ` · ${pct}%`)),
+              pct != null && h('span', { className: tone.text }, ` · ${pct}%`)),
           ),
       err && h('div', { className: 'text-[12px] text-amber-400/90 mt-2' }, 'Could not load your spend right now.'),
-      data && h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
-        'Calendar month, UTC',
-        data.period_start ? ' · since ' + String(data.period_start).slice(0, 10) : '',
-        '. Resets at the start of next month.'),
       // Gauge only when a cap actually exists — a bar with no ceiling is noise.
-      pct != null && h('div', { className: 'mt-3 max-w-[420px]' },
-        h('div', { className: 'h-1.5 bg-zinc-900 overflow-hidden' },
-          h('div', { className: 'h-full ' + barTone, style: { width: Math.max(1, pct) + '%' } })),
+      pct != null && h('div', { className: 'mt-4 max-w-[560px]' },
+        h(SpendGauge, { pct }),
         pct >= 100
           ? h('div', { className: 'text-[12px] text-red-400 mt-1.5' },
               'Cap reached. Creating or starting sandboxes is blocked until an owner raises your cap, or the month rolls over.')
           : h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' },
               '$' + remaining.toFixed(2) + ' left before new sandboxes are blocked.'),
       ),
-      data && cap == null && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+      data && cap == null && h('div', { className: 'text-[12px] text-zinc-500 mt-3' },
         'No personal spend cap is set for you.'),
     ),
     // Says the quiet part out loud: a cap is not money, and the org wallet can
     // still stop them even at 0% of their cap. Without this the member reads a
     // healthy gauge and cannot explain an insufficient_credits 402.
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'billing'),
+    h(BillingCard, { title: 'Billing' },
       h('div', { className: 'text-[13px] text-zinc-300' },
         'This organization’s credits, payment methods and invoices are managed by its owners and admins.'),
-      h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' },
+      h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
         cap != null
           ? 'Your cap limits how much you can spend. It does not reserve credits — if the organization runs out, new sandboxes are blocked for everyone regardless of your remaining cap.'
           : 'If the organization runs out of credits, new sandboxes are blocked until an owner adds more.'),
@@ -5731,6 +5865,7 @@ function MemberCapsPanel({ api, authedAt }) {
   // identical to one that did nothing — the audit trail shows a real operator
   // clicking Set four times in 1.3s, writing the same cap four times over.
   const [saved, setSaved] = useState({});
+  const [query, setQuery] = useState('');
 
   const refresh = () => {
     api.get('/v1/billing/user-limits').then(d => {
@@ -5768,21 +5903,32 @@ function MemberCapsPanel({ api, authedAt }) {
   const orgLimit = data && data.org_limit_usd != null ? Number(data.org_limit_usd) : null;
   const allocated = data ? Number(data.total_allocated_usd || 0) : 0;
   const remaining = orgLimit != null ? Math.max(0, orgLimit - allocated) : null;
+  const allocPct = orgLimit && orgLimit > 0 ? Math.min(100, Math.round((allocated / orgLimit) * 100)) : null;
   // Every member used to render, each with a number input — a 500-person org
-  // meant 500 controlled inputs on one screen. Page it like the other lists.
+  // meant 500 controlled inputs on one screen. Paged and searchable like the
+  // other lists.
   const members = (data && data.members) || [];
-  const pg = usePaged(members, 25);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return members;
+    return members.filter(m => [m.name, m.email, m.role].some(v => String(v || '').toLowerCase().includes(q)));
+  }, [members, query]);
+  const pg = usePaged(filtered, 25, query);
 
-  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-    h('div', { className: 'flex items-baseline justify-between gap-3 mb-1' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'per-member spend caps'),
-      data && orgLimit != null && h('div', { className: 'text-[11px] text-zinc-600 tabular-nums' },
-        '$' + allocated.toFixed(2) + ' of $' + orgLimit.toFixed(2) + ' allocated · $' + remaining.toFixed(2) + ' free'),
+  return h(BillingCard, {
+    title: 'Per-member spend caps',
+    desc: orgLimit != null
+      ? 'Blocks a member’s new sandboxes and starts past their cap.'
+      : 'Set a usage limit above to allocate caps against it.',
+    className: 'mb-4',
+    actions: members.length > 8 && h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search members…', className: 'w-full sm:w-60' }),
+  },
+    data && orgLimit != null && h('div', { className: 'mb-4 max-w-[560px]' },
+      h('div', { className: 'flex items-baseline justify-between gap-3 text-[12px] mb-1.5 tabular-nums' },
+        h('span', { className: 'text-zinc-300' }, '$' + allocated.toFixed(2) + ' of $' + orgLimit.toFixed(2) + ' allocated'),
+        h('span', { className: 'text-zinc-500' }, '$' + remaining.toFixed(2) + ' free')),
+      h(SpendGauge, { pct: allocPct }),
     ),
-    h('div', { className: 'text-[12px] text-zinc-500 mt-1 mb-3' },
-      orgLimit != null
-        ? 'A hard monthly cap per member — their spend-increasing requests are blocked past it. The sum of caps can’t exceed the org usage limit.'
-        : 'A hard monthly cap per member. Set an org usage limit above to allocate caps against it.'),
     !data
       ? h('div', { className: 'frame divide-y divide-zinc-900 fade-in' },
           [0, 1, 2].map(i => h('div', { key: 'skcap' + i, className: 'flex items-center justify-between px-3 py-2.5' },
@@ -5790,22 +5936,32 @@ function MemberCapsPanel({ api, authedAt }) {
             h('div', { className: 'skeleton', style: { width: '110px', height: 'var(--ctl-h)' } }))))
       : members.length === 0
         ? h('div', { className: 'text-[12px] text-zinc-500' }, 'No members yet.')
-        : h(React.Fragment, null,
-          h('div', { className: 'frame divide-y divide-zinc-900' },
+        : !filtered.length
+          ? h('div', { className: 'py-6 text-center text-[12px] text-zinc-500' }, 'No member matches that search.')
+          : h(React.Fragment, null,
+          h('div', { className: 'divide-y divide-zinc-900 border-y border-zinc-900 -mx-4 sm:-mx-5' },
             pg.slice.map(m => {
               const isOwner = m.role === 'owner';
               // The CURRENT stored cap, stated on the row. The input alone could
-              // not confirm a save (it holds whatever was typed), so the row now
+              // not confirm a save (it holds whatever was typed), so the row
               // reports what the server actually has.
               const capLabel = m.limit_usd == null ? 'no cap' : '$' + Number(m.limit_usd).toFixed(2) + ' cap';
               const justSaved = saved[m.user_id] && Date.now() - saved[m.user_id] < 2500;
-              return h('div', { key: m.user_id, className: 'flex items-center gap-3 px-3 py-2.5' },
-                h('div', { className: 'min-w-0 flex-1' },
+              // Set only shows once the row differs from what is stored, so a
+              // long member list is not a column of identical buttons.
+              const rowDirty = String(inputs[m.user_id] ?? '').trim() !== (m.limit_usd == null ? '' : String(m.limit_usd));
+              const mSpend = Number(m.period_spend_usd || 0);
+              const mPct = !isOwner && m.limit_usd != null && Number(m.limit_usd) > 0
+                ? Math.min(100, Math.round((mSpend / Number(m.limit_usd)) * 100)) : null;
+              return h('div', { key: m.user_id, className: 'flex flex-wrap items-center gap-x-3 gap-y-2 px-4 sm:px-5 py-2.5' },
+                h('div', { className: 'min-w-0 flex-1 basis-[220px]' },
                   h('div', { className: 'text-[13px] text-zinc-200 truncate' }, m.name || m.email || m.user_id),
                   h('div', { className: 'text-[11px] text-zinc-500 truncate' },
                     (m.name && m.email ? m.email + ' · ' : '') + m.role +
-                    ' · $' + Number(m.period_spend_usd || 0).toFixed(2) + ' this period' +
-                    (isOwner ? '' : ' · ' + capLabel)),
+                    ' · $' + mSpend.toFixed(2) + ' this period' +
+                    (isOwner ? '' : ' · ' + capLabel),
+                    mPct != null && h('span', { className: spendTone(mPct).text }, ` · ${mPct}%`)),
+                  mPct != null && h(SpendGauge, { pct: mPct, className: 'mt-1.5 max-w-[240px]' }),
                 ),
                 justSaved && h('span', { className: 'text-[11px] text-brand-400 shrink-0' }, 'saved'),
                 isOwner
@@ -5817,10 +5973,13 @@ function MemberCapsPanel({ api, authedAt }) {
                           type: 'number', min: '0', step: '1',
                           value: inputs[m.user_id] ?? '',
                           onChange: e => setInputs(s => ({ ...s, [m.user_id]: e.target.value })),
+                          onKeyDown: e => { if (e.key === 'Enter') save(m); },
+                          'aria-label': 'Spend cap for ' + (m.name || m.email || 'member'),
                           placeholder: 'no cap', className: 'input', style: { paddingLeft: '1.5rem' },
                         })),
                       h('button', {
-                        type: 'button', onClick: () => save(m), disabled: busy === m.user_id, className: 'btn-primary',
+                        type: 'button', onClick: () => save(m), disabled: busy === m.user_id || !rowDirty,
+                        className: 'btn-primary' + (rowDirty || busy === m.user_id ? '' : ' invisible'),
                       }, busy === m.user_id ? 'saving…' : 'Set'),
                     ),
               );
@@ -5988,8 +6147,10 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
   const noCardKnown = acct != null && acct.has_saved_card === false;
   const showCard = !muted && ((forced === 'card' || forced === 'all')
     || (canManage && configured && noCardKnown && cardsEmpty === true));
+  // Hidden when this environment cannot send mail: a nudge with no working
+  // button is noise, and "email is not configured" is not the user's problem.
   const showEmail = !muted && ((forced === 'email' || forced === 'all')
-    || me?.user?.emailVerified === false);
+    || (me?.user?.emailVerified === false && emailEnabled !== false));
   if (!showCard && !showEmail) return null;
 
   // Amber, not neutral: both strips are an unfinished setup step, which is the
@@ -6027,8 +6188,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
       // deliver nothing, which is exactly the CTA-you-cannot-complete this
       // component refuses to render. State the reason instead of offering it.
       emailEnabled === false
-        ? h('span', { className: 'text-[11px] text-amber-400/80 whitespace-nowrap' },
-            'Email delivery is not configured here')
+        ? null
         : h('button', {
             type: 'button', onClick: sendVerification, disabled: sendBusy || cooldown > 0,
             className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
@@ -6036,8 +6196,18 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
   );
 }
 
+const BILLING_TABS = [
+  ['overview', 'Overview', 'Balance, credits, payment methods and activity'],
+  ['usage',    'Usage',    'Metered usage and cost breakdowns'],
+  ['invoices', 'Invoices', 'Invoices and every payment attempt'],
+  ['limits',   'Limits',   'Monthly spend limit, alert and per-member caps'],
+];
+
 function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   const [sub, setSub] = useState(initialSub || 'overview');
+  // #billing, #invoices and #limits all mount this same component, so moving
+  // between them in the sidebar keeps its state. Follow the deep link.
+  useEffect(() => { setSub(initialSub || 'overview'); }, [initialSub]);
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
   const [bySandboxErr, setBySandboxErr] = useState('');
@@ -6067,7 +6237,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
       setUsage(data);
       setErr('');
     }).catch(e => {
-      if (alive) setErr(String(e?.message || e));
+      if (alive) setErr('Usage is unavailable right now.');
     });
     return () => { alive = false; };
   }, [api, authedAt, canManage]);
@@ -6078,7 +6248,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     api.get('/v1/billing/usage?group=sandbox&limit=200').then(data => {
       if (alive) setBySandbox(data);
     }).catch(e => {
-      if (alive) setBySandboxErr(String(e?.message || e));
+      if (alive) setBySandboxErr('Per-sandbox costs are unavailable right now.');
     });
     return () => { alive = false; };
   }, [api, authedAt, canManage, sub, bySandbox]);
@@ -6102,14 +6272,15 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     );
   }
 
-  // Sub-tabs — same look as the sandbox detail panel's right-pane tabs. Only one
-  // section shows at a time so Billing isn't an overwhelming stack.
-  const tabBar = h('div', { className: 'flex items-stretch border-b border-zinc-900 mb-5' },
-    [['overview', 'Overview'], ['usage', 'Usage'], ['invoices', 'Invoices'], ['limits', 'Limits']].map(([id, label]) =>
+  // Sub-tabs. Only one section shows at a time so Billing isn't an
+  // overwhelming stack; each tab says in one line what lives behind it.
+  const tabBar = h('div', { className: 'flex items-stretch gap-1 border-b border-zinc-900 mb-5 overflow-x-auto', role: 'tablist', 'aria-label': 'Billing sections' },
+    BILLING_TABS.map(([id, label, hint]) =>
       h('button', {
-        key: id, onClick: () => setSub(id),
-        className: 'px-3 py-2 text-[10.5px] uppercase tracking-[0.16em] transition-colors ' + (sub === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
-        style: sub === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
+        key: id, type: 'button', role: 'tab', 'aria-selected': sub === id, title: hint,
+        onClick: () => setSub(id),
+        className: 'px-3 py-2.5 text-[13px] whitespace-nowrap transition-colors ' + (sub === id ? 'text-zinc-100 font-medium' : 'text-zinc-500 hover:text-zinc-300'),
+        style: sub === id ? { boxShadow: 'inset 0 -2px 0 currentColor' } : undefined,
       }, label)));
 
   // Two quiet, actionable strips ABOVE the sub-tabs, so they are the first thing
@@ -6125,67 +6296,31 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     h(LimitsPanel, { api, authedAt, canManage }),
     // Per-member caps are an owner/admin allocation tool — the GET 403s for members.
     canManage && h(MemberCapsPanel, { api, authedAt }));
-  // Overview (default) — render CreditsPanel IMMEDIATELY so the balance + add-credits
-  // panel (its own parallel fetch) loads without waiting behind the usage roll-up.
-  // The 30-day spend beside the balance fills in when usage arrives. This is what
-  // made billing feel slow: the whole page used to block on the usage query first.
+
+  const total = usage ? Number(usage.total_usd ?? usage.totalUsd ?? 0) : null;
+  const since = usage?.since ? new Date(usage.since) : null;
+
+  // Overview (default) — CreditsPanel renders IMMEDIATELY so the balance + add-
+  // credits panel (its own parallel fetch) loads without waiting behind the
+  // usage roll-up. The 30-day spend card beside the balance fills in when usage
+  // arrives. The whole page used to block on the usage query first.
   if (sub === 'overview') {
-    const oTotal = usage ? (usage.total_usd ?? usage.totalUsd ?? 0) : null;
-    const oSince = usage?.since ? new Date(usage.since) : null;
+    // The 30-day spend rides into the summary strip; it arrives on its own
+    // fetch and skeletons there without holding the balance up.
     return h(React.Fragment, null,
       banners,
       tabBar,
-      h(CreditsPanel, { api, authedAt, canManage, orgId, onCardsChanged }),
-      // ── estimated cost ── its own card at the foot of the tab, which is where
-      // it was before it was briefly folded into the balance card. It answers a
-      // different question from the balance and it arrives on a separate fetch,
-      // so it skeletons in down here without holding anything above it up.
-      // The window caveat is load-bearing: this is a ROLLING 30 days while the
-      // Limits tab counts the calendar month in UTC, and on the 2nd of the month
-      // the two differ by ~30x.
-      h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
-        h('div', null,
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost · last 30 days'),
-          oTotal == null
-            ? (err ? h('div', { className: 'text-zinc-600 text-[15px] py-1' }, '—')
-                   : h('div', { className: 'text-4xl' },
-                       h('span', { className: 'skeleton', style: { display: 'inline-block', width: '150px', height: '1em', verticalAlign: 'middle' } })))
-            : h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(oTotal).toFixed(4)),
-          h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
-            'Rolling window. The Limits tab counts the calendar month (UTC).'),
-        ),
-        oSince && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
-          'since ', oSince.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
-      ),
+      h(CreditsPanel, { api, authedAt, canManage, orgId, onCardsChanged, spend: { total, err, onView: () => setSub('usage') } }),
     );
   }
-  // Usage sub-tab needs the full usage roll-up.
-  if (err) return h(React.Fragment, null, banners, tabBar, h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err));
-  if (!usage) return h(React.Fragment, null, banners, tabBar,
-    h('div', { className: 'fade-in' },
-      // mirror the loaded usage layout: chart controls + 240px chart, the
-      // exact 3-up stat grid, then the by-sandbox + by-event tables — so the
-      // page settles to its final height instead of the tables slamming in.
-      h('div', { className: 'flex items-center gap-2 mb-2' }, SkelLine(90), SkelBadge(56), SkelBadge(56), SkelBadge(56)),
-      h('div', { className: 'skeleton skel-chart', style: { width: '100%', height: '240px' } }),
-      h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4 mt-4' },
-        [0, 1, 2].map(i => h('div', { key: i, className: 'bg-black px-4 py-3.5' },
-          h('span', { className: 'skeleton skel-line', style: { display: 'block', width: '110px', height: '0.6rem' } }),
-          h('span', { className: 'skeleton', style: { display: 'block', width: '80px', height: '1.6rem', marginTop: '0.4rem' } })))),
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-2' }, 'by sandbox'),
-      h('table', { className: 'w-full data-table text-[12px] mb-2' }, h('tbody', { className: 'divide-y divide-zinc-900' },
-        SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 8))),
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
-      h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
-        SkelRows([{ w: 200 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 6)))));
 
   // /v1/billing/usage shape:
   //   { since, by_event: { "<event>/<size_class>": { units, micros, rows } }, total_micros, total_usd }
+  // (`rows` is a record count for operators; the customer view never shows it.)
   // Roll up uptime events into per-resource totals, leave create as a count.
-  const byEvent = usage.by_event || usage.byEvent || {};
-  let cpuSec = 0, ramGibSec = 0, sbxCreated = 0, totalRows = 0;
+  const byEvent = (usage && (usage.by_event || usage.byEvent)) || {};
+  let cpuSec = 0, ramGibSec = 0, sbxCreated = 0;
   for (const [k, v] of Object.entries(byEvent)) {
-    totalRows += v.rows || 0;
     if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
     if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
     // RAM: new rows are ram_gib (GiB-seconds, used directly); legacy ram_mb
@@ -6193,46 +6328,42 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     if (k.startsWith('sandbox.uptime/ram_gib')) ramGibSec += v.units || 0;
     if (k.startsWith('sandbox.uptime/ram_mb'))  ramGibSec += (v.units || 0) * 10 / 1024;
   }
-  const since = usage.since ? new Date(usage.since) : null;
-  const totalUsd = usage.total_usd ?? usage.totalUsd ?? 0;
+  const ready = usage != null;
 
-  const cards = [
-    ['Sandboxes created',   sbxCreated.toLocaleString()],
-    ['CPU · core-seconds',  cpuSec.toLocaleString()],
-    ['RAM · GiB-seconds',   ramGibSec.toLocaleString(undefined, { maximumFractionDigits: 0 })],
-  ];
-
-  // Usage sub-tab — the history chart + stat grid + per-sandbox / per-event tables.
-  if (sub === 'usage') return h(React.Fragment, null,
+  // Usage — the history chart renders at once (its own fetch); the totals and
+  // tables below it fill in from the roll-up, each skeletoned at its final
+  // height so the page settles instead of the tables slamming in.
+  return h(React.Fragment, null,
     banners,
     tabBar,
     h(UsageHistoryChart, { api, authedAt }),
-    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'usage totals · last 30 days'),
-    h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4' },
-      cards.map(([label, v]) =>
-        h('div', { key: label, className: 'bg-black px-4 py-3.5' },
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, label),
-          h('div', { className: 'text-2xl text-zinc-100 mt-1 tabular-nums' }, v),
+    err
+      ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err)
+      : h(React.Fragment, null,
+          h('div', { className: 'flex items-baseline justify-between gap-3 mb-2' },
+            h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'totals · last 30 days'),
+            since && h('div', { className: 'text-[11px] text-zinc-600' },
+              'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
+          h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame mb-4' },
+            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400' }),
+            h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
+            h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
+            h(BillingStat, { label: 'Memory · GiB-hours', value: ready ? fmtQty(ramGibSec / 3600) : null }),
+          ),
+          h(BillingBySandboxTable, {
+            rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr,
+            truncated: !!bySandbox?.truncated,
+          }),
+          h(BillingByEventTable, { byEvent: ready ? byEvent : null }),
         ),
-      ),
-    ),
-    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-2' }, 'by sandbox'),
-    bySandbox?.truncated && h('div', { className: 'text-[11px] text-amber-400/80 mb-2' },
-      'Showing the 200 highest-cost sandboxes in this window.'),
-    h(BillingBySandboxTable, { rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr }),
-    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
-    h(BillingByEventTable, { byEvent }),
   );
-
-  // Overview is handled above (before the usage gate) so its credits panel loads
-  // in parallel; nothing else falls through here.
-  return h(React.Fragment, null, banners, tabBar);
 }
 
-// Per-sandbox cost table — sortable, default cost desc. Driven by
+// Per-sandbox cost table — sortable, searchable, default cost desc. Driven by
 // GET /v1/billing/usage?group=sandbox. Lets an org see exactly which sandbox
 // burned what, not just the org total.
-function BillingBySandboxTable({ rows, error = '' }) {
+function BillingBySandboxTable({ rows, error = '', truncated = false }) {
+  const [query, setQuery] = useState('');
   const list = useMemo(() => (rows || []).map(r => ({
     sandbox_id: r.sandbox_id,
     sandbox_name: r.sandbox_name || null,
@@ -6241,92 +6372,165 @@ function BillingBySandboxTable({ rows, error = '' }) {
     cost_usd: r.cost_usd || 0,
     requests: r.requests || 0,
   })), [rows]);
-  const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
-  const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
-  if (error) return h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-2' }, error);
-  if (rows == null) return h('table', { className: 'w-full data-table text-[12px] mb-2 fade-in' },
-    h('tbody', { className: 'divide-y divide-zinc-900' },
-      SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)));
-  if (!list.length) return h('div', { className: 'frame py-8 mb-2' },
-    h(EmptyState, {
-      art: EaArt.card(), delay: -3,
-      title: 'No usage yet.',
-      hint: 'per-sandbox costs appear here',
-    }));
-  return h(React.Fragment, null,
-    h('div', { className: 'frame overflow-x-auto' },
-      h('table', { className: 'w-full data-table' },
-        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
-          h('tr', null,
-            h(SortTh, { sort, onSort, k: 'sandbox_id',   label: 'sandbox' }),
-            h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
-            h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu·h',    align: 'right' }),
-            h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'ram gib·h', align: 'right' }),
-            h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
-            h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
-          ),
-        ),
-        h('tbody', { className: 'divide-y divide-zinc-900' },
-          pg.slice.map(r =>
-            h('tr', { key: r.sandbox_id },
-              h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
-                h(CopyButton, { value: r.sandbox_id, label: r.sandbox_id })),
-              h('td', { className: 'text-zinc-300 text-[12px]' },
-                r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
-              h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
-              h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
-              h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'external requests through the sandbox proxy' }, r.requests.toLocaleString()),
-              h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
-            ),
-          ),
-        ),
-      ),
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(r => String(r.sandbox_id).toLowerCase().includes(q) || String(r.sandbox_name || '').toLowerCase().includes(q));
+  }, [list, query]);
+  const { sorted, sort, onSort } = useSorted(filtered, 'cost_usd', 'desc');
+  const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
+  const exportCsv = () => downloadCsv(`sandbox-costs-${csvStamp()}.csv`,
+    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Network requests', 'Cost (USD)'],
+    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.requests, r.cost_usd]));
+
+  const body = error
+    ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, error)
+    : rows == null
+      ? h('table', { className: 'w-full data-table text-[12px] fade-in' },
+          h('tbody', { className: 'divide-y divide-zinc-900' },
+            SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)))
+      : !list.length
+        ? h('div', { className: 'py-8' }, h(EmptyState, {
+            art: EaArt.card(), delay: -3,
+            title: 'No usage yet.',
+            hint: 'per-sandbox costs appear here',
+          }))
+        : !filtered.length
+          ? h('div', { className: 'py-8 text-center text-[12px] text-zinc-500' }, 'No sandbox matches that search.')
+          : h(React.Fragment, null,
+              h('div', { className: 'overflow-x-auto -mx-4 sm:-mx-5 border-y border-zinc-900' },
+                h('table', { className: 'w-full data-table' },
+                  h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+                    h('tr', null,
+                      h(SortTh, { sort, onSort, k: 'sandbox_id',   label: 'sandbox' }),
+                      h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
+                      h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu · core-h', align: 'right' }),
+                      h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'memory · GiB-h', align: 'right' }),
+                      h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
+                      h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
+                    ),
+                  ),
+                  h('tbody', { className: 'divide-y divide-zinc-900' },
+                    pg.slice.map(r =>
+                      h('tr', { key: r.sandbox_id },
+                        h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
+                          h(CopyButton, { value: r.sandbox_id, label: r.sandbox_id })),
+                        h('td', { className: 'text-zinc-300 text-[12px]' },
+                          r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
+                        h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+                        h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+                        h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'network requests' }, r.requests.toLocaleString()),
+                        h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              h(TablePager, { ...pg, noun: 'sandbox', nounPlural: 'sandboxes' }),
+            );
+
+  return h(BillingCard, {
+    title: 'Cost by sandbox',
+    // Honest about a partial list; otherwise the title says it all.
+    desc: truncated ? 'Showing the 200 highest-cost sandboxes.' : null,
+    className: 'mb-4',
+    actions: list.length > 0 && h(React.Fragment, null,
+      h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search id or name…', className: 'w-full sm:w-60' }),
+      h('button', { type: 'button', onClick: exportCsv, className: 'btn-secondary' }, 'Export CSV'),
     ),
-    h(TablePager, { ...pg, noun: 'sandbox', nounPlural: 'sandboxes' }),
-  );
+  }, body);
 }
 
-// Per-event-class table — sortable. Default sort is micros desc (cost).
+// Metered keys → what a customer is actually paying for. The roll-up is keyed
+// "<event>/<size_class>" and carries raw units (seconds, legacy MB-seconds)
+// plus a record count; none of that is theirs to decode, so each key folds
+// into a named resource with a human unit. Legacy ram_mb rows stored
+// MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds before the hour divide.
+const USAGE_RESOURCES = [
+  { match: k => k === 'sandbox.uptime/cpu',     label: 'CPU',               unit: 'core-hours', qty: u => u / 3600 },
+  { match: k => k === 'sandbox.uptime/ram_gib', label: 'Memory',            unit: 'GiB-hours',  qty: u => u / 3600 },
+  { match: k => k === 'sandbox.uptime/ram_mb',  label: 'Memory',            unit: 'GiB-hours',  qty: u => u * 10 / 1024 / 3600 },
+  { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
+  { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
+  { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
+];
+// Anything newer than this map still shows, named from its event, never as a raw key.
+const usageResourceOf = (k) => USAGE_RESOURCES.find(r => r.match(k)) || {
+  label: (() => { const ev = String(k).split('/')[0].split('.').pop() || 'Other'; return ev.charAt(0).toUpperCase() + ev.slice(1).replace(/_/g, ' '); })(),
+  unit: '', qty: u => u,
+};
+const fmtQty = (n) => Number(n).toLocaleString(undefined, { maximumFractionDigits: n < 10 ? 2 : n < 1000 ? 1 : 0 });
+
+// Cost by resource — sortable, searchable. Default sort is cost desc.
 function BillingByEventTable({ byEvent }) {
-  const rows = useMemo(
-    () => Object.entries(byEvent).map(([k, v]) => ({ k, units: v.units || 0, rows: v.rows || 0, micros: v.micros || 0 })),
-    [byEvent],
-  );
-  const { sorted, sort, onSort } = useSorted(rows, 'micros', 'desc');
-  const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
+  const [query, setQuery] = useState('');
+  const rows = useMemo(() => {
+    const by = new Map();
+    for (const [k, v] of Object.entries(byEvent || {})) {
+      const r = usageResourceOf(k);
+      const cur = by.get(r.label) || { label: r.label, unit: r.unit, qty: 0, micros: 0 };
+      cur.qty += r.qty(Number(v.units) || 0);
+      cur.micros += Number(v.micros) || 0;
+      by.set(r.label, cur);
+    }
+    return Array.from(by.values());
+  }, [byEvent]);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return q ? rows.filter(r => r.label.toLowerCase().includes(q)) : rows;
+  }, [rows, query]);
+  const { sorted, sort, onSort } = useSorted(filtered, 'micros', 'desc');
+  const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
+  const exportCsv = () => downloadCsv(`cost-by-resource-${csvStamp()}.csv`,
+    ['Resource', 'Usage', 'Unit', 'Cost (USD)'],
+    sorted.map(r => [r.label, +r.qty.toFixed(4), r.unit, +(r.micros / 1e6).toFixed(6)]));
+
   // An empty roll-up used to render a header row over an empty body, which reads
   // as a broken table rather than "nothing metered yet".
-  if (!rows.length) return h('div', { className: 'frame py-8 mb-2' },
-    h(EmptyState, {
-      art: EaArt.card(), delay: -1,
-      title: 'Nothing metered yet.',
-      hint: 'per-event costs appear here once sandboxes run',
-    }));
-  return h(React.Fragment, null,
-    h('div', { className: 'frame overflow-x-auto' },
-      h('table', { className: 'w-full data-table' },
-        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
-          h('tr', null,
-            h(SortTh, { sort, onSort, k: 'k',      label: 'event · size class' }),
-            h(SortTh, { sort, onSort, k: 'units',  label: 'units',   align: 'right' }),
-            h(SortTh, { sort, onSort, k: 'rows',   label: 'rows',    align: 'right' }),
-            h(SortTh, { sort, onSort, k: 'micros', label: 'micro-$', align: 'right' }),
-          ),
-        ),
-        h('tbody', { className: 'divide-y divide-zinc-900' },
-          pg.slice.map(r =>
-            h('tr', { key: r.k },
-              h('td', { className: 'font-mono text-zinc-300 text-[12px]' }, r.k),
-              h('td', { className: 'text-right tabular-nums' }, r.units.toLocaleString()),
-              h('td', { className: 'text-right tabular-nums text-zinc-500' }, r.rows.toLocaleString()),
-              h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.micros.toFixed(0)),
+  const body = byEvent == null
+    ? h('table', { className: 'w-full data-table text-[12px] fade-in' }, h('tbody', { className: 'divide-y divide-zinc-900' },
+        SkelRows([{ w: 160 }, { w: 120, num: true }, { w: 80, num: true }], 4)))
+    : !rows.length
+      ? h('div', { className: 'py-8' }, h(EmptyState, {
+          art: EaArt.card(), delay: -1,
+          title: 'Nothing metered yet.',
+          hint: 'costs appear here once sandboxes run',
+        }))
+      : !filtered.length
+        ? h('div', { className: 'py-8 text-center text-[12px] text-zinc-500' }, 'Nothing matches that search.')
+        : h(React.Fragment, null,
+            h('div', { className: 'overflow-x-auto -mx-4 sm:-mx-5 border-y border-zinc-900' },
+              h('table', { className: 'w-full data-table' },
+                h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+                  h('tr', null,
+                    h(SortTh, { sort, onSort, k: 'label',  label: 'resource' }),
+                    h(SortTh, { sort, onSort, k: 'qty',    label: 'usage', align: 'right' }),
+                    h(SortTh, { sort, onSort, k: 'micros', label: 'cost',  align: 'right' }),
+                  ),
+                ),
+                h('tbody', { className: 'divide-y divide-zinc-900' },
+                  pg.slice.map(r =>
+                    h('tr', { key: r.label },
+                      h('td', { className: 'text-zinc-200 text-[13px]' }, r.label),
+                      h('td', { className: 'text-right tabular-nums text-zinc-400' },
+                        fmtQty(r.qty), r.unit && h('span', { className: 'text-zinc-600 ml-1.5' }, r.unit)),
+                      h('td', { className: 'text-right tabular-nums text-zinc-300' }, '$', (r.micros / 1e6).toFixed(4)),
+                    ),
+                  ),
+                ),
+              ),
             ),
-          ),
-        ),
-      ),
+            h(TablePager, { ...pg, noun: 'resource' }),
+          );
+
+  return h(BillingCard, {
+    title: 'Cost by resource',
+    className: 'mb-4',
+    actions: rows.length > 0 && h(React.Fragment, null,
+      rows.length > 8 && h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Filter…', className: 'w-full sm:w-52' }),
+      h('button', { type: 'button', onClick: exportCsv, className: 'btn-secondary' }, 'Export CSV'),
     ),
-    h(TablePager, { ...pg, noun: 'class', nounPlural: 'classes' }),
-  );
+  }, body);
 }
 
 // ── invoices + charges (Billing → Invoices) ────────────────────────
@@ -6360,6 +6564,8 @@ const CHARGE_TONE = {
   canceled:           'border-zinc-700 text-zinc-500',
 };
 const INVOICE_TYPE_LABEL = { purchase: 'Credit purchase', topup: 'Auto top-up', other: 'Other' };
+// The statuses GET /v1/billing/invoices?status= accepts, plus "all".
+const INVOICE_STATUS_FILTERS = [['', 'All statuses'], ['paid', 'Paid'], ['open', 'Open'], ['draft', 'Draft'], ['void', 'Void'], ['uncollectible', 'Uncollectible']];
 
 // Postgres renders timestamptz as "2026-08-01 20:16:49+05:30" — a space, not a
 // 'T'. Chrome tolerates it, Safari returns Invalid Date, so the separator is
@@ -6375,6 +6581,16 @@ function fmtInvoiceDate(x) {
   return d ? d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '—';
 }
 
+// TablePager props for a server-paged list, so every table in Billing pages
+// with the same control whether it slices locally or asks the server.
+const serverPage = (total, offset, limit, setOffset, setLimit, noun) => ({
+  total, size: limit, noun,
+  page: Math.floor(offset / limit) + 1,
+  pages: Math.max(1, Math.ceil(total / limit)),
+  setPage: (p) => setOffset((p - 1) * limit),
+  setSize: (n) => { setLimit(n); setOffset(0); },
+});
+
 function InvoicesPanel({ api, authedAt }) {
   // Invoices — searchable + server-paged.
   const [invoices, setInvoices] = useState(null);
@@ -6383,6 +6599,7 @@ function InvoicesPanel({ api, authedAt }) {
   const [invLimit, setInvLimit] = useState(10);
   const [query, setQuery] = useState('');
   const q = useDebounced(query, 300);
+  const [status, setStatus] = useState('');   // '' = every status
   const [invErr, setInvErr] = useState('');
 
   // Charges — server-paged, no search: the interesting rows are the recent ones
@@ -6394,16 +6611,16 @@ function InvoicesPanel({ api, authedAt }) {
 
   // A new search starts at page 1 — otherwise a narrower result set leaves the
   // pager parked past the end and the table reads as empty.
-  useEffect(() => { setInvOffset(0); }, [q]);
+  useEffect(() => { setInvOffset(0); }, [q, status]);
 
   useEffect(() => {
     let live = true;
     setInvErr('');
-    api.get(`/v1/billing/invoices?limit=${invLimit}&offset=${invOffset}` + (q ? `&q=${encodeURIComponent(q)}` : ''))
+    api.get(`/v1/billing/invoices?limit=${invLimit}&offset=${invOffset}` + (q ? `&q=${encodeURIComponent(q)}` : '') + (status ? `&status=${status}` : ''))
       .then(r => { if (!live) return; setInvoices(r.invoices || []); setInvMeta({ total: r.total || 0, has_more: !!r.has_more }); })
-      .catch(e => { if (!live) return; setInvoices([]); setInvErr(String(e?.message || e)); });
+      .catch(() => { if (!live) return; setInvoices([]); setInvErr('Invoices are unavailable right now.'); });
     return () => { live = false; };
-  }, [api, authedAt, invLimit, invOffset, q]);
+  }, [api, authedAt, invLimit, invOffset, q, status]);
 
   useEffect(() => {
     let live = true;
@@ -6418,14 +6635,17 @@ function InvoicesPanel({ api, authedAt }) {
 
   return h(React.Fragment, null,
     // ── invoices ──
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      h('div', { className: 'flex flex-wrap items-baseline gap-3 mb-1' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'invoices'),
-        h('div', { className: 'ml-auto w-full sm:w-64' },
-          h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search invoices…' })),
+    h(BillingCard, {
+      title: 'Invoices',
+      className: 'mb-4',
+      actions: h(React.Fragment, null,
+        h(PlatinumSelect, {
+          'aria-label': 'Filter invoices by status', value: status, onChange: e => setStatus(e.target.value),
+          className: 'input text-[12px]', style: { width: 'auto' },
+        }, INVOICE_STATUS_FILTERS.map(([v, l]) => h('option', { key: v || 'all', value: v }, l))),
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search invoices…', className: 'w-full sm:w-64' }),
       ),
-      h('div', { className: 'text-[12px] text-zinc-600 mb-3' },
-        'Issued by Stripe for every credit purchase. Download the PDF or open the hosted invoice.'),
+    },
       invErr
         ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, invErr)
         : invoices == null
@@ -6434,11 +6654,11 @@ function InvoicesPanel({ api, authedAt }) {
           : !invoiceRows.length
             ? h('div', { className: 'py-8' }, h(EmptyState, {
                 art: EaArt.card(), delay: -2,
-                title: q ? 'No invoices match that search.' : 'No invoices yet.',
-                hint: q ? 'try the invoice number or a payment id' : 'one is issued each time you add credits',
+                title: q || status ? 'No invoices match.' : 'No invoices yet.',
+                hint: q || status ? 'try another status or the invoice number' : 'one is issued each time you add credits',
               }))
             : h(React.Fragment, null,
-                h('div', { className: 'frame overflow-x-auto' },
+                h('div', { className: 'overflow-x-auto -mx-4 sm:-mx-5 border-y border-zinc-900' },
                   h('table', { className: 'w-full data-table' },
                     h('thead', { className: 'bg-zinc-950 text-zinc-500' },
                       h('tr', null,
@@ -6457,13 +6677,13 @@ function InvoicesPanel({ api, authedAt }) {
                           // The number is the customer's handle on the document; the
                           // in_… id is the one support asks for. Show the number, copy the id.
                           h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
-                            h(CopyButton, { value: inv.id, label: inv.number || inv.id })),
+                            inv.number ? h(CopyButton, { value: inv.number, label: inv.number }) : h('span', { className: 'text-zinc-600' }, '—')),
                           h('td', { className: 'text-zinc-400 text-[12px] whitespace-nowrap' }, fmtInvoiceDate(inv.issued_at)),
                           h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtInvoiceDate(inv.due_at)),
                           h('td', { className: 'text-right tabular-nums text-zinc-300' },
                             '$', fmtUsd(inv.status === 'paid' ? inv.amount_paid_usd : inv.amount_due_usd)),
                           h('td', null, h('span', { className: 'badge ' + (INVOICE_TONE[inv.status] || 'border-zinc-700 text-zinc-500') }, inv.status)),
-                          h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, INVOICE_TYPE_LABEL[inv.type] || inv.type),
+                          h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, INVOICE_TYPE_LABEL[inv.type] || 'Other'),
                           h('td', { className: 'text-right whitespace-nowrap' },
                             // rel=noopener on both: these are third-party (Stripe) origins.
                             inv.pdf_url && h('a', {
@@ -6482,19 +6702,15 @@ function InvoicesPanel({ api, authedAt }) {
                     ),
                   ),
                 ),
-                h(Pager, {
-                  total: invMeta.total, offset: invOffset, limit: invLimit, has_more: invMeta.has_more,
-                  onOffset: setInvOffset, onLimit: (n) => { setInvLimit(n); setInvOffset(0); },
-                  sizes: [10, 25, 50, 100],
-                }),
+                h(TablePager, serverPage(invMeta.total, invOffset, invLimit, setInvOffset, setInvLimit, 'invoice')),
               ),
     ),
 
     // ── charges ──
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'charges'),
-      h('div', { className: 'text-[12px] text-zinc-600 mb-3' },
-        'Every payment attempt on this organization, including the ones that failed.'),
+    h(BillingCard, {
+      title: 'Charges',
+      className: 'mb-4',
+    },
       charges == null
         ? h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
             SkelRows([{ w: 90 }, { w: 140 }, { w: 70, num: true }, { w: 70 }], 4)))
@@ -6505,7 +6721,7 @@ function InvoicesPanel({ api, authedAt }) {
               hint: 'card payments appear here as they are attempted',
             }))
           : h(React.Fragment, null,
-              h('div', { className: 'frame overflow-x-auto' },
+              h('div', { className: 'overflow-x-auto -mx-4 sm:-mx-5 border-y border-zinc-900' },
                 h('table', { className: 'w-full data-table' },
                   h('thead', { className: 'bg-zinc-950 text-zinc-500' },
                     h('tr', null,
@@ -6529,7 +6745,7 @@ function InvoicesPanel({ api, authedAt }) {
                           // point of the table: "card declined (insufficient_funds)" is
                           // actionable, "top-up suspended" is not.
                           ch.failure_message && h('div', { className: 'text-[11px] text-red-400/80 mt-0.5' },
-                            ch.failure_message + (ch.failure_code ? ` (${ch.failure_code})` : '')),
+                            ch.failure_message),
                           ch.refunded_usd > 0 && h('div', { className: 'text-[11px] text-zinc-500 mt-0.5' },
                             '$', fmtUsd(ch.refunded_usd), ' refunded'),
                         ),
@@ -6549,11 +6765,7 @@ function InvoicesPanel({ api, authedAt }) {
                   ),
                 ),
               ),
-              h(Pager, {
-                total: chMeta.total, offset: chOffset, limit: chLimit, has_more: chMeta.has_more,
-                onOffset: setChOffset, onLimit: (n) => { setChLimit(n); setChOffset(0); },
-                sizes: [10, 25, 50, 100],
-              }),
+              h(TablePager, serverPage(chMeta.total, chOffset, chLimit, setChOffset, setChLimit, 'charge')),
             ),
     ),
   );
@@ -8828,19 +9040,19 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
     // rate-limited — the status endpoint told us to slow down. Not the same thing
     // as "can't reach the server", and nothing about the payment is at risk.
     if (r.rateLimited) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
-      'Too many status checks, so we are slowing down. Your payment is unaffected and credits are added automatically.'), cs);
+      'Still confirming your payment. Credits are added automatically, so it is safe to close this page.'), cs);
     // network trouble — zero successful polls in a row
     if ((r.failedPolls || 0) >= 3) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
-      "Can't reach the server to confirm your payment — retrying…"), cs);
+      "Couldn't confirm your payment yet — retrying…"), cs);
     // delayed — >5min without a grant (webhook slow / CP was down)
     if (age > 300_000) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
       r.state === 'processing'
-        ? 'Payment approved — confirmation from Stripe is delayed. Credits will be added automatically (retries continue for up to 72 hours). Safe to close this page.'
+        ? 'Payment approved. Your credits are taking a little longer than usual and will be added automatically. Safe to close this page.'
         : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically — safe to close this page."), cs);
     // fresh — confirming. Copy stays conditional until the server has spoken.
     return strip('border-zinc-800 bg-zinc-950/40', h('span', { className: 'text-[12px] text-zinc-300 flex items-center gap-2' },
       h('span', { className: 'inline-block w-3 h-3 border-2 border-zinc-600 border-t-zinc-200 rounded-full animate-spin' }),
-      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment with Stripe…'), cs);
+      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment…'), cs);
   }));
 }
 
