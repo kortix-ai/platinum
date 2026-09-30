@@ -87,10 +87,14 @@ type uploadState struct {
 	lens         map[volimg.SHA]int32 // sha -> chunk length
 	mu           sync.Mutex
 	missing      map[volimg.SHA]bool
-	staged       int64 // bytes of missing chunks this plan has stored so far
-	expires      time.Time
-	deadline     time.Time // expires never passes it
-	used         time.Time // last use, for fair eviction
+	staged       int64              // bytes of missing chunks this plan has stored so far
+	storing      map[volimg.SHA]int // missing chunks being stored right now, by writer count
+	// ended: cancelled, refused for good or committed. No chunk starts to be
+	// stored for it after that, and it cannot commit.
+	ended    bool
+	expires  time.Time
+	deadline time.Time // expires never passes it
+	used     time.Time // last use, for fair eviction
 }
 
 type uploadTable struct {
@@ -475,8 +479,20 @@ func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, shaHex string, 
 	if volimg.Sum(data) != sha {
 		return badRequest("hash mismatch")
 	}
+	// A body can take minutes to arrive: the plan may have ended meanwhile,
+	// and what it reported staged then must stay true.
 	st.mu.Lock()
+	if st.ended {
+		st.mu.Unlock()
+		return errUploadEnded()
+	}
 	missing := st.missing[sha]
+	if missing {
+		if st.storing == nil {
+			st.storing = map[volimg.SHA]int{}
+		}
+		st.storing[sha]++
+	}
 	st.mu.Unlock()
 	// The plan already HEADed every chunk: one it found missing goes
 	// straight to a PUT.
@@ -488,16 +504,42 @@ func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, shaHex string, 
 	} else {
 		_, _, err = g.cfg.Store.Put(ctx, org, data)
 	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if missing {
+		if st.storing[sha]--; st.storing[sha] <= 0 {
+			delete(st.storing, sha)
+		}
+	}
 	if err != nil {
 		return err
 	}
-	st.mu.Lock()
 	if st.missing[sha] {
 		st.staged += int64(n)
 	}
 	delete(st.missing, sha)
-	st.mu.Unlock()
 	return nil
+}
+
+func errUploadEnded() error {
+	return apiErr(404, "not_found", "upload not found or expired: it was cancelled or has ended", nil)
+}
+
+// end marks the plan ended and returns the bytes it may have left in the
+// store: the missing chunks it stored, and those still being stored (a PUT
+// already under way is not stopped, so it is counted as if it lands). Never
+// less than what it really stores, since no chunk starts after this.
+func (st *uploadState) end() int64 {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.ended = true
+	n := st.staged
+	for s := range st.storing {
+		if st.missing[s] {
+			n += int64(st.lens[s])
+		}
+	}
+	return n
 }
 
 // UploadCancelResult answers DELETE uploads/<id>.
@@ -514,9 +556,7 @@ func (g *Gateway) UploadCancel(id, org, vol string) (*UploadCancelResult, error)
 	if err != nil {
 		return nil, err
 	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return &UploadCancelResult{StagedBytes: st.staged}, nil
+	return &UploadCancelResult{StagedBytes: st.end()}, nil
 }
 
 // releaseOnRefusal ends a plan whose commit was refused for good: a path
@@ -533,11 +573,14 @@ func (g *Gateway) releaseOnRefusal(id string, st *uploadState, err error) error 
 	if _, incomplete := ae.Extra["missing"]; incomplete {
 		return err
 	}
-	g.uploads.remove(id)
 	st.mu.Lock()
-	staged := st.staged
+	ended := st.ended
 	st.mu.Unlock()
-	extra := map[string]any{"uploadReleased": true, "stagedBytes": staged}
+	if ended { // cancelled already: whoever ended it settled what it staged
+		return err
+	}
+	g.uploads.remove(id)
+	extra := map[string]any{"uploadReleased": true, "stagedBytes": st.end()}
 	for k, v := range ae.Extra {
 		extra[k] = v
 	}
@@ -579,6 +622,12 @@ func (st *uploadState) missingNow() []volimg.SHA {
 }
 
 func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, r UploadCommitReq) (*UploadCommitResult, error) {
+	st.mu.Lock()
+	ended := st.ended
+	st.mu.Unlock()
+	if ended {
+		return nil, errUploadEnded()
+	}
 	var missing []string
 	for _, s := range st.missingNow() {
 		ok, err := g.cfg.Store.Has(ctx, r.Org, s.String())
@@ -657,6 +706,7 @@ func (g *Gateway) uploadCommit(ctx context.Context, id string, st *uploadState, 
 		return nil, fsErr(err, "")
 	}
 	g.uploads.remove(id)
+	st.end()
 	return &UploadCommitResult{CommitOut: out, Files: len(files)}, nil
 }
 

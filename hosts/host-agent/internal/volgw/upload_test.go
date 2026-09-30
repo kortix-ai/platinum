@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -252,5 +254,124 @@ func TestRefusedUploadCommitReleasesPlan(t *testing.T) {
 			t.Fatalf("%v: release not reported: %v", c.err, out)
 		}
 		g.uploads.remove(st.id)
+	}
+}
+
+// gatedStore holds each Put until the test releases it.
+type gatedStore struct {
+	*volimg.MemStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *gatedStore) Put(ctx context.Context, org string, raw []byte) (string, bool, error) {
+	s.entered <- struct{}{}
+	<-s.release
+	return s.MemStore.Put(ctx, org, raw)
+}
+
+// stallReader delivers its bytes only once released, and says when the
+// gateway first reads it: a client that has sent its headers, not its body.
+type stallReader struct {
+	r       io.Reader
+	reading chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	s.once.Do(func() { close(s.reading); <-s.release })
+	return s.r.Read(p)
+}
+
+// A cancel never reports fewer bytes than the plan leaves in the store: a
+// block whose body is still arriving when the plan is cancelled is refused,
+// and one already being stored is counted.
+func TestUploadCancelCountsBlocksInFlight(t *testing.T) {
+	ctx := context.Background()
+	fresh := bytes.Repeat([]byte{5}, 700)
+	freshSha := volimg.Sum(fresh).String()
+	plan := planFor(UploadFile{Path: "/f", Size: int64(len(fresh)), Blocks: []string{freshSha}})
+
+	t.Run("body still arriving", func(t *testing.T) {
+		st := volimg.NewMemStore()
+		g, err := New(Config{Store: st})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := g.UploadPlan(ctx, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := &stallReader{r: bytes.NewReader(fresh), reading: make(chan struct{}), release: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() { done <- g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, body) }()
+		<-body.reading
+		r, err := g.UploadCancel(resp.UploadID, "org", "vol")
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(body.release)
+		blockErr := <-done
+		stored, _ := st.Has(ctx, "org", freshSha)
+		if stored && r.StagedBytes < int64(len(fresh)) {
+			t.Fatalf("block stored after the cancel reported %d staged bytes (block err %v)", r.StagedBytes, blockErr)
+		}
+		if blockErr == nil {
+			t.Fatalf("a block for a cancelled plan was accepted")
+		}
+	})
+
+	t.Run("block being stored", func(t *testing.T) {
+		st := &gatedStore{MemStore: volimg.NewMemStore(), entered: make(chan struct{}), release: make(chan struct{})}
+		g, err := New(Config{Store: st})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := g.UploadPlan(ctx, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 2)
+		for range 2 { // the same block twice at once is counted once
+			go func() { done <- g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, bytes.NewReader(fresh)) }()
+		}
+		<-st.entered
+		<-st.entered
+		r, err := g.UploadCancel(resp.UploadID, "org", "vol")
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(st.release)
+		<-done
+		<-done
+		if r.StagedBytes != int64(len(fresh)) {
+			t.Fatalf("cancel with the block being stored reported %d staged bytes, want %d", r.StagedBytes, len(fresh))
+		}
+	})
+}
+
+// A cancelled plan cannot commit, and a plan committing cannot be taken
+// out from under its commit by a cancel that then reports it ended.
+func TestUploadCancelAndCommitExclude(t *testing.T) {
+	ctx := context.Background()
+	g, err := New(Config{Store: volimg.NewMemStore()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := g.UploadPlan(ctx, planFor(UploadFile{Path: "/f", Size: 3, Blocks: []string{volimg.Sum([]byte("abc")).String()}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := g.uploads.get(resp.UploadID, "org", "vol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.UploadCancel(resp.UploadID, "org", "vol"); err != nil {
+		t.Fatal(err)
+	}
+	// A commit that fetched the plan before the cancel took it.
+	if _, err := g.uploadCommit(ctx, resp.UploadID, st, UploadCommitReq{Org: "org", Volume: "vol"}); codeOf(err) != "not_found" {
+		t.Fatalf("commit of a cancelled plan: %v", err)
 	}
 }
