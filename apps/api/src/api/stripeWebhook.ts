@@ -293,6 +293,10 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
         },
         status: 'error',
       });
+      // Terminal: a refused order is no longer owed a grant. Left 'quoted', a
+      // refund of this payment (the operator making the customer whole) read it
+      // as "grant pending" and returned 5xx on every retry for Stripe's 72h.
+      await markOrderState(order.id, 'canceled');
       return;                                                // 200 — retrying cannot fix a mismatch
     }
 

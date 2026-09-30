@@ -729,3 +729,21 @@ dbTest('a refund and a chargeback racing on one payment never claw more than it 
     expect(await ledgerSum(org)).toBeGreaterThanOrEqual(0);
   }
 });
+
+dbTest('refunding a purchase whose grant was refused (amount mismatch) settles, not a 72h retry loop', async () => {
+  const org = await newOrg();
+  const order = await createOrder({ orgId: org, packId: 'test-pack', quotedChargeCents: 500, quotedCreditMicros: 5_000_000 });
+  const sessionId = uid('cs'); const piId = uid('pi');
+  await attachSession(order.id, sessionId);
+  // Paid 999¢ against a 500¢ quote: the grant is refused and nothing is credited.
+  await grantFromCheckoutSession({ id: uid('evt'), type: 'checkout.session.completed', data: { object: {
+    id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 999, currency: 'usd',
+    payment_intent: piId, metadata: { org_id: org, order_id: order.id } } } });
+  expect(await balance(org)).toBe(0);
+  stripeSees({ piId, sessionId, chargeCents: 999 });
+  stripeState.refund = (id) => ({ id, status: 'succeeded' });
+  // The operator refunds the stiffed customer: must settle, not throw forever.
+  await expect(handleRefund(refund(piId, 999, uid('re')))).resolves.toBeUndefined();
+  expect(await balance(org)).toBe(0);
+  stripeState.refund = (id) => ({ id });
+});
