@@ -456,7 +456,9 @@ export async function restorableCommit(vol: VolumeRecord, c: CommitRecord): Prom
  * Bytes reserved by open file writes and upload plans, and by upload plans
  * that ended without a commit in the last 48 h: their blocks were staged in
  * the org's namespace before any commit existed and stay there until the
- * sweep reclaims them. A plan that did commit is counted by its commit.
+ * sweep reclaims them. A plan that did commit is counted by its commit. A
+ * plan reserves only the blocks the store lacked when it was planned, and a
+ * cancelled or refused one only what it really stored (vol/files.ts).
  */
 const PENDING_RESERVED = sql`pending_bytes > 0 AND (
       (state = 'active' AND lease_expires_at > now())
@@ -519,7 +521,7 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
  * fits. Returns the open intent.
  */
 export async function reserveStoredBytes(vol: VolumeRecord, adding: number, intent: {
-  hostId: string; commitId: string; baseCommitId: string;
+  hostId: string; commitId: string; baseCommitId: string; leaseMs?: number;
 }): Promise<{ intentId: string }> {
   const { beginIntent } = await import('./commits');
   return db.transaction(async (tx: Tx) => {

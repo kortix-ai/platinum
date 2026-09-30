@@ -60,8 +60,10 @@ export async function beginIntent(args: {
   volumeId: string; orgId: string; hostId: string; mountId?: string | null; commitId: string; baseCommitId?: string | null;
   /** Bytes reserved against the stored-bytes budget while the intent is open (file writes and upload plans). */
   pendingBytes?: number;
+  /** Lease length; default intentLeaseMs(). An upload plan's lapses with the plan on its gateway. */
+  leaseMs?: number;
 }, ex: Tx = db): Promise<{ intentId: string; leaseExpiresAt: Date }> {
-  const leaseExpiresAt = new Date(Date.now() + intentLeaseMs());
+  const leaseExpiresAt = new Date(Date.now() + (args.leaseMs ?? intentLeaseMs()));
   const [existing] = await ex.select().from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.commitId, args.commitId), eq(volumeCommitIntents.volumeId, args.volumeId))).limit(1);
   if (existing) {
