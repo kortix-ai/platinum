@@ -12,10 +12,10 @@ import { guestWrite, snapshot } from '../lib/util';
 const D = '/d';
 const SYNC_MS = 60_000;
 
-// The writer: WAL, synchronous=FULL, a row every 20 ms.
+// The writer: the given journal mode, synchronous=FULL, a row every 20 ms.
 const WRITER = `import sqlite3,time,sys,os
-db,dur=sys.argv[1],float(sys.argv[2])
-c=sqlite3.connect(db,timeout=30); c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA synchronous=FULL")
+db,dur,mode=sys.argv[1],float(sys.argv[2]),sys.argv[3]
+c=sqlite3.connect(db,timeout=30); c.execute(f"PRAGMA journal_mode={mode}"); c.execute("PRAGMA synchronous=FULL")
 c.execute("CREATE TABLE IF NOT EXISTS m(id INTEGER PRIMARY KEY, step INT, blob BLOB)"); c.commit()
 end=time.time()+dur; n=0
 while time.time()<end:
@@ -74,9 +74,9 @@ async function headDb(ctx: Ctx, vol: string, name: string): Promise<{ commit: st
   }
 }
 
-const sqliteReader: Scenario = {
-  id: 'dm01-drive-sqlite-reader',
-  title: 'drive mode: a SQLite writer on one host and a reader on another never corrupt the database, and head only grows',
+const sqliteReader = (id: string, mode: 'WAL' | 'DELETE'): Scenario => ({
+  id,
+  title: `drive mode: a SQLite writer (${mode} journal) on one host and a reader on another never corrupt the database, and head only grows`,
   tags: ['multi-host', 'guest'], minHosts: 2,
   async run(ctx) {
     const v = await ctx.volume('st-merge', 'drive');
@@ -87,7 +87,7 @@ const sqliteReader: Scenario = {
     await Promise.all([needPythonSqlite(w), needPythonSqlite(r)]);
     await guestWrite(w, '/tmp/w.py', WRITER);
     await guestWrite(r, '/tmp/r.py', READER);
-    await ctx.api.startProcess(w.id, `python3 /tmp/w.py ${D}/exp.db 40`);
+    await ctx.api.startProcess(w.id, `python3 /tmp/w.py ${D}/exp.db 40 ${mode}`);
     await ctx.until('the database reaches the reader', async () => (await r.out(`test -s ${D}/exp.db && echo y || true`)) === 'y', SYNC_MS, 500);
     await ctx.api.startProcess(r.id, `python3 /tmp/r.py ${D}/exp.db 45`);
 
@@ -134,7 +134,7 @@ const sqliteReader: Scenario = {
     const copies = snap.filter((e) => e.path.includes('(conflict'));
     ctx.eq(copies.map((e) => e.path), [], 'a reader makes no conflict copies');
   },
-};
+});
 
 const lww: Scenario = {
   id: 'dm02-drive-lww',
@@ -196,4 +196,5 @@ const rewriters: Scenario = {
   },
 };
 
-export const driveMergeScenarios: Scenario[] = [sqliteReader, lww, rewriters];
+export const driveMergeScenarios: Scenario[] = [sqliteReader('dm01-drive-sqlite-reader', 'WAL'), lww, rewriters,
+  sqliteReader('dm04-drive-sqlite-reader-rollback', 'DELETE')];

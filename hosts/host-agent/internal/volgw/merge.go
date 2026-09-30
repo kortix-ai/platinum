@@ -37,6 +37,10 @@ type MergeJob struct {
 	// KeepBoth is the volume's drive mode: a file this job and a newer
 	// commit both changed is kept twice instead of overwritten.
 	KeepBoth bool `json:"keepBoth,omitempty"`
+	// Given (drive mode) is the head the job's mount last synced to: the
+	// versions the sync gave it, which its next commit's base does not hold
+	// yet. A SQLite database a reader checkpointed is compared with it too.
+	Given *volimg.CommitRef `json:"given,omitempty"`
 }
 
 // MergeReq is the volume.gateway.merge payload.
@@ -115,11 +119,12 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	// which reads the head as earlier jobs left it, runs in FIFO order.
 	ins := g.loadJobs(ctx, s, r.Jobs, subs)
 	s.steps.mark("load")
+	given := map[string]*givenCommit{}
 	for i, job := range r.Jobs {
 		if ins[i].err != nil {
 			return nil, jobFailed(job.JobID, ins[i].err)
 		}
-		res, err := g.mergeJobSafe(ctx, s, view, job, subs[i], ins[i])
+		res, err := g.mergeJobSafe(ctx, s, view, job, subs[i], ins[i], given)
 		if err != nil {
 			return nil, jobFailed(job.JobID, err)
 		}
@@ -331,17 +336,23 @@ func (g *Gateway) prefetchSideBlocks(ctx context.Context, org string, in jobInpu
 
 // mergeJobSafe is mergeJob with a bug it trips (the side image is guest
 // written) turned into that job's failure, never the host-agent's crash.
-func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (res *JobResult, err error) {
+func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput, given map[string]*givenCommit) (res *JobResult, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			res, err = nil, fmt.Errorf("volgw: panic: %v", p)
 			logPanic("merge apply "+job.JobID, &volimg.PanicError{Value: p, Stack: debug.Stack()})
 		}
 	}()
-	return g.mergeJob(ctx, s, view, job, sub, in)
+	return g.mergeJob(ctx, s, view, job, sub, in, given)
 }
 
-func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (*JobResult, error) {
+// givenCommit is a job's Given head, loaded once per batch.
+type givenCommit struct {
+	idx *volimg.Index
+	img *volimg.Layered
+}
+
+func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput, given map[string]*givenCommit) (*JobResult, error) {
 	st := g.cfg.Store
 	b, m, sideMap := in.b, in.m, in.sideMap
 	side := volimg.NewLayered(ctx, st, s.org, sideMap, 1)
@@ -354,7 +365,35 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			}
 			base = volimg.NewLayered(ctx, st, s.org, bm, 1)
 		}
-		return sqliteSame(base, side, be, me)
+		if same, err := sqliteSame(base, side, be, me); err != nil || same || job.Given == nil {
+			return same, err
+		}
+		// The version the mount's last sync gave it, from that head.
+		gc := given[job.Given.CommitID]
+		if gc == nil {
+			idx, err := volimg.LoadIndex(ctx, st, s.org, s.vol, *job.Given)
+			if err != nil {
+				return false, fmt.Errorf("given index: %w", err)
+			}
+			gm, err := volimg.LoadImage(ctx, st, s.org, s.vol, *job.Given)
+			if err != nil {
+				return false, fmt.Errorf("given image: %w", err)
+			}
+			gc = &givenCommit{idx: idx, img: volimg.NewLayered(ctx, st, s.org, gm, 1)}
+			given[job.Given.CommitID] = gc
+		}
+		ge := volimg.SQLiteEntries{Path: me.Path}
+		mem := volimg.SQLiteMembers(volimg.Join(sub, me.Path))
+		for i, dst := range []**volimg.Entry{&ge.DB, &ge.WAL, &ge.Journal} {
+			e, ok, err := gc.idx.Lookup(ctx, mem[i])
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				*dst = e
+			}
+		}
+		return sqliteSame(gc.img, side, ge, me)
 	}
 	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, volimg.PlanOpts{
 		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),

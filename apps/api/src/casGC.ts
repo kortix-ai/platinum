@@ -1788,7 +1788,16 @@ async function runCasChunkGcInner(
   relive.seal();
   const revalidate = async () => {
     const now = await liveManifestKeys();
-    let added = 0;
+    // READ everything first, APPLY it in one synchronous block. relive is read
+    // concurrently — the trash purge's shard workers look SHAs up while one of
+    // them revalidates — and ShaPrefixSet refuses has() between add() and
+    // seal(). Adding as each manifest arrived left it unsealed across the
+    // awaits: prod 2026-09-30 13:16, a worker's lookup hit that window and the
+    // purge stopped fail-closed. With no await between the first add() and
+    // seal(), no other task can observe the set half-built. ingestedAt moves in
+    // the same block, so a revalidation that fails part way records nothing and
+    // the next one re-reads every manifest it did not finish.
+    const fresh: Array<{ key: string; publishedAt: number | null; shas: string[] }> = [];
     for (const m of now) {
       if (m.bucket && m.bucket !== cfg.bucket) continue;
       if (!isNewReference(m, ingestedAt)) continue;
@@ -1796,13 +1805,13 @@ async function runCasChunkGcInner(
       if (memoryStop) throw new Error(memoryStop);
       const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
       if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
-      for (const sha of chunks) if (typeof sha === 'string') { relive.add(sha); added++; }
-      ingestedAt.set(m.key, m.publishedAt);
+      fresh.push({ key: m.key, publishedAt: m.publishedAt, shas: chunks.filter((x: unknown): x is string => typeof x === 'string') });
     }
-    if (added) {
-      relive.seal();
-      console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
-    }
+    let added = 0;
+    for (const f of fresh) { for (const sha of f.shas) relive.add(sha); added += f.shas.length; }
+    if (added) relive.seal();
+    for (const f of fresh) ingestedAt.set(f.key, f.publishedAt);
+    if (added) console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
     return relive;
   };
   // 2b) TRASH PURGE, BEFORE the chunk pass. Same live set, same revalidation,

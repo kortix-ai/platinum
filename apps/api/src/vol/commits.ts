@@ -351,6 +351,24 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const baseIds = [...new Set(sides.map((s: CommitRecord) => s.baseId).filter(Boolean))] as string[];
     const bases = baseIds.length ? await tx.select().from(volumeCommits).where(inArray(volumeCommits.id, baseIds)) : [];
     const baseById = new Map<string, CommitRecord>(bases.map((b: CommitRecord) => [b.id, b]));
+    // Drive mode: the head each writing mount last synced to. A mount's side
+    // commit can hold a SQLite database the sync gave it that a reader's
+    // connection then checkpointed; compared with this version, the gateway
+    // sees that no transaction was made and drops it.
+    const givenByMount = new Map<string, CommitRecord>();
+    if (vol.syncMode === 'drive') {
+      const mountIds = [...new Set(sides.map((s: CommitRecord) => s.mountId).filter(Boolean))] as string[];
+      const mounts = mountIds.length
+        ? await tx.select({ id: volumeMounts.id, mounted: volumeMounts.mountedCommitId }).from(volumeMounts).where(inArray(volumeMounts.id, mountIds))
+        : [];
+      const givenIds = [...new Set(mounts.map((m: any) => m.mounted).filter(Boolean))] as string[];
+      const given = givenIds.length ? await tx.select().from(volumeCommits).where(inArray(volumeCommits.id, givenIds)) : [];
+      const byId = new Map<string, CommitRecord>(given.map((c: CommitRecord) => [c.id, c]));
+      for (const m of mounts) {
+        const c = m.mounted ? byId.get(m.mounted) : undefined;
+        if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
+      }
+    }
     const payloadJobs: any[] = [];
     for (const j of jobs) {
       const side = byId.get(j.sideCommitId);
@@ -368,7 +386,9 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // second and later commits): its image is the derived subtree, not the
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
-      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive' });
+      const given = side.mountId ? givenByMount.get(side.mountId) : undefined;
+      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
+        ...(given && given.id !== base.id ? { given: refOf(given) } : {}) });
     }
     if (!payloadJobs.length) return null;
     const newId = newCommitId();
