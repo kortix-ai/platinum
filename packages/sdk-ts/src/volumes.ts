@@ -918,13 +918,17 @@ export class Volume {
       const putBlocks = (uploadId: string, shas: string[]) => pool([...new Set(shas)], concurrency, (sha) => putBlock(uploadId, sha));
 
       // A gateway restart loses the plan (404): plan again; the blocks already
-      // stored are not sent twice.
+      // stored are not sent twice. Planning again goes on while each plan has
+      // less left to send than the one before, and three times without that.
       let result: CommitResult & { files?: number } | undefined;
-      for (let replans = 0; !result; replans++) {
+      let left = Infinity;
+      for (let stale = 0; !result;) {
         const plan = await whileRefused(() => this.client.request<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
           overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
         }, long), PLAN_WAIT_BUDGET_MS, signal, 3);
         const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
+        stale = (plan.missing ?? []).length < left ? 0 : stale + 1;
+        left = (plan.missing ?? []).length;
         try {
           await putBlocks(uploadId, plan.missing ?? []);
           for (let attempt = 0; ; attempt++) {
@@ -944,9 +948,10 @@ export class Volume {
           const lost = e instanceof NotFoundError && e.code === 'not_found';
           const released = e instanceof PlatinumError && (e.body as { upload_released?: boolean } | null)?.upload_released === true;
           // A failed or aborted upload must not hold one of the org's upload
-          // slots, or its reserved bytes, until the plan lapses.
-          if (!lost && !released) await this.cancelPlan(uploadId);
-          if (!lost || signal?.aborted || replans >= 3) throw signal?.aborted ? abortedError() : e;
+          // slots, or its reserved bytes, until the plan lapses; a lost one is
+          // closed too, so it stops being listed as open.
+          if (!released) await this.cancelPlan(uploadId);
+          if (!lost || signal?.aborted || stale >= 3) throw signal?.aborted ? abortedError() : e;
         }
       }
       commits.push(result!);

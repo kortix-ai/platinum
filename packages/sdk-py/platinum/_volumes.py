@@ -839,12 +839,17 @@ class _VolumeFiles:
                     if first is not None:
                         raise first
 
-                # A gateway restart loses the plan (404): plan again; stored blocks are not resent.
-                replans = 0
+                # A gateway restart loses the plan (404): plan again; stored blocks are not
+                # resent. That goes on while each plan has less left to send than the one
+                # before, and three times without that.
+                stale, left = 0, -1
                 while True:
                     plan = _sync_while_refused(lambda: self._c.request(
                         "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
                     uid = _resource_id_segment(plan["upload_id"], "upload id")
+                    n_left = len(plan.get("missing") or [])
+                    stale = 0 if left < 0 or n_left < left else stale + 1
+                    left = n_left
                     try:
                         put_all(uid, plan.get("missing") or [])
                         attempt = 0
@@ -863,11 +868,10 @@ class _VolumeFiles:
                         interrupted = not isinstance(e, Exception)
                         # A failed or interrupted upload must not hold one of the
                         # org's upload slots, or its reserved bytes, until it lapses.
-                        if not _plan_lost(e) and not _plan_released(e):
+                        if not _plan_released(e):
                             self._cancel_plan(uid)
-                        if interrupted or not _plan_lost(e) or replans >= 3:
+                        if interrupted or not _plan_lost(e) or stale >= 3:
                             raise
-                        replans += 1
                         stop.clear()
         finally:
             stop.set()
@@ -1385,13 +1389,18 @@ class _AsyncVolumeFiles:
                 if failed:
                     raise failed[0]
 
-            # A gateway restart loses the plan (404): plan again; stored blocks are not resent.
-            replans = 0
+            # A gateway restart loses the plan (404): plan again; stored blocks are not
+            # resent. That goes on while each plan has less left to send than the one
+            # before, and three times without that.
+            stale, left = 0, -1
             while True:
                 plan = await _async_while_refused(lambda: self._c.request(
                     "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
                 uid = _resource_id_segment(plan["upload_id"], "upload id")
                 route = f"{base}/files/upload/{uid}/commit"
+                n_left = len(plan.get("missing") or [])
+                stale = 0 if left < 0 or n_left < left else stale + 1
+                left = n_left
                 try:
                     await put_all(uid, plan.get("missing") or [])
                     attempt = 0
@@ -1411,11 +1420,10 @@ class _AsyncVolumeFiles:
                 except BaseException as e:
                     # A failed or cancelled upload must not hold one of the org's
                     # upload slots, or its reserved bytes, until it lapses.
-                    if not _plan_lost(e) and not _plan_released(e):
+                    if not _plan_released(e):
                         await self._cancel_plan(uid)
-                    if not isinstance(e, Exception) or not _plan_lost(e) or replans >= 3:
+                    if not isinstance(e, Exception) or not _plan_lost(e) or stale >= 3:
                         raise
-                    replans += 1
                     failed.clear()
         if commits and commits[-1].get("head_commit_id"):
             self._v._data["head_commit_id"] = commits[-1]["head_commit_id"]
