@@ -5256,6 +5256,8 @@ export function reapBatch(reapable: string[]): string[] {
 // merge reaper requeues the jobs within a minute; a sync is resent by the next
 // head move. Fifteen seconds covers a pick the heartbeat has not seen yet.
 const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.gateway.subimage'];
+// held is spelled out as ARRAY[...]: a bare ${held}::text[] renders as a
+// parenthesized list, which no length of held turns into valid SQL.
 async function failCommandsOfDeadAgent(hostId: string, held: string[]): Promise<void> {
   try {
     await db.execute(sql`
@@ -5263,7 +5265,7 @@ async function failCommandsOfDeadAgent(hostId: string, held: string[]): Promise<
              error_message = 'host agent restarted while this was running'
        WHERE host_id = ${hostId} AND status = 'in_progress' AND picked_at < now() - interval '15 seconds'
          AND op IN (${sql.join(DIES_WITH_AGENT.map((o) => sql`${o}`), sql`, `)})
-         AND NOT (id = ANY(${held}::text[]))
+         AND NOT (id = ANY(ARRAY[${sql.join(held.map((h) => sql`${h}`), sql`, `)}]::text[]))
     `);
   } catch (e: any) {
     console.warn(`[hosts] fail commands of the previous agent on ${hostId}: ${e?.message ?? e}`);
