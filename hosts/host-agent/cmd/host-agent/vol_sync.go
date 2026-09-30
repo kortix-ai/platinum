@@ -747,11 +747,21 @@ func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error 
 	return g.chown(ctx, p, e)
 }
 
+// chown gives p head's owner, and head's mode where the guest agent's
+// umask (022: it is the guest's init) narrowed it: a group- or
+// other-writable mode, or setuid, setgid and sticky. A chown clears setuid
+// and setgid, so the mode goes after it.
 func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error {
-	if e.UID == 0 && e.GID == 0 {
+	mode := e.Mode & 0o7777
+	own := e.UID != 0 || e.GID != 0
+	if !own && mode&0o7022 == 0 {
 		return nil
 	}
-	return g.exec(ctx, "chown", "-h", fmt.Sprintf("%d:%d", e.UID, e.GID), g.abs(p))
+	script := `chmod -- "$2" "$3"`
+	if own {
+		script = `chown -h -- "$1" "$3" && ` + script
+	}
+	return g.exec(ctx, "sh", "-c", script, "sh", fmt.Sprintf("%d:%d", e.UID, e.GID), fmt.Sprintf("%o", mode), g.abs(p))
 }
 
 func (g volGuestFS) symlink(ctx context.Context, p, target string) error {

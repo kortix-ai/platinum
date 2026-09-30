@@ -359,21 +359,24 @@ func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi 
 }
 
 // volPrepScript gives staged files head's metadata, then stats them all.
-// Its arguments are groups of "file sparse owner mtime mtime-in-seconds",
-// then "--" and the files again:
+// Its arguments are groups of "file sparse owner mode mtime
+// mtime-in-seconds", then "--" and the files again:
 //
 //   - sparse=1: head stores the file with holes; the zeros the copy wrote
 //     are punched back out (util-linux fallocate; skipped where missing).
 //   - owner "uid:gid", or "-" to leave the agent's root.
+//   - mode, octal: the agent created the file under its umask. After the
+//     owner (a chown clears setuid and setgid).
 //   - the mtime as "@sec.nsec", with "@sec" for a touch that takes no
 //     fraction (busybox). Written last: the other two move it.
 //
 // One line per file that exists: "size|ino|type|mtime|path".
 const volPrepScript = `
 while [ "$1" != -- ]; do
-  f=$1; sp=$2; own=$3; tn=$4; ts=$5; shift 5
+  f=$1; sp=$2; own=$3; mode=$4; tn=$5; ts=$6; shift 6
   [ "$sp" = 1 ] && fallocate -d -- "$f" 2>/dev/null
   [ "$own" = - ] || chown -h -- "$own" "$f" 2>/dev/null
+  chmod -- "$mode" "$f" 2>/dev/null
   touch -m -d "$tn" -- "$f" 2>/dev/null || touch -m -d "$ts" -- "$f" 2>/dev/null
 done
 shift
@@ -398,8 +401,12 @@ func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volSta
 		if it.e.UID != 0 || it.e.GID != 0 {
 			own = fmt.Sprintf("%d:%d", it.e.UID, it.e.GID)
 		}
+		mode := it.e.Mode & 0o7777
+		if mode == 0 {
+			mode = 0o644 // replace_file's own default
+		}
 		tn, ts := volTouchTimes(it.e.MtimeNs)
-		args = append(args, abs[i], sparse, own, tn, ts)
+		args = append(args, abs[i], sparse, own, fmt.Sprintf("%o", mode), tn, ts)
 	}
 	args = append(args, "--")
 	args = append(args, abs...)
