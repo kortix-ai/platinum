@@ -416,6 +416,7 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 	if err != nil {
 		return out, err
 	}
+	_, lfErr := s.fs.Stat(volimg.LostFound)
 	if err := s.fs.Close(); err != nil {
 		s.fs = nil
 		return out, fmt.Errorf("volgw: close: %w", err)
@@ -453,7 +454,7 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 	out.Base = s.base
 	out.BaseCommitID = s.base.CommitID
 	out.LogicalBytes = sf.UsedBytes()
-	out.FileCount = sf.Files()
+	out.FileCount = volimg.EntryFileCount(idx, lfErr == nil)
 	out.Overwritten, out.OverwrittenCount = s.overwritten, s.overwrittenCount
 	out.Stats = map[string]any{
 		"changed_paths":   changed,
