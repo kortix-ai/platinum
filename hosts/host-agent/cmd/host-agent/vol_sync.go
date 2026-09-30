@@ -170,9 +170,15 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		_ = c.Hold(rctx, mountID, mi.Generation, 0)
 	}()
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	// SQLite databases are applied whole, one guarded set each
+	// (vol_sync_sqlite.go), never file by file.
+	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes)
+	if err != nil {
+		return nil, fmt.Errorf("sync: sqlite: %w", err)
+	}
 	var dels, writes []volimg.Change
 	for _, ch := range changes {
-		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) {
+		if ch.Path == "" || !volimg.ValidIndexPath(ch.Path) || volimg.IsTransient(ch.Path) || fams.has(ch.Path) {
 			continue
 		}
 		if ch.Del {
@@ -189,9 +195,26 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	for _, ch := range changes {
 		paths = append(paths, ch.Path)
 	}
+	paths = append(paths, fams.paths()...)
 	locals, err := g.statAll(ctx, paths)
 	if err != nil {
 		return nil, err
+	}
+	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
+	done := synced.(map[string]volSyncedFile)
+	headBody := func(e *volimg.Entry) (func(io.Writer) error, error) {
+		x, err := img()
+		if err != nil {
+			return nil, fmt.Errorf("sync: head image: %w", err)
+		}
+		return func(w io.Writer) error { return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w) }, nil
+	}
+	var adopt []vold.AdoptEntry
+	famGone, famRest := fams.split()
+	if a, k, ad, err := g.applySQLite(ctx, famGone, locals, done, headBody); err != nil {
+		return nil, err
+	} else {
+		applied, kept, adopt = applied+a, kept+k, append(adopt, ad...)
 	}
 	// Files are removed and replaced by one guarded batch per sync (see
 	// volGuardedOps): each op re-checks the path right before it acts, so a
@@ -231,11 +254,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		}
 		applied++
 	}
-	var adopt []vold.AdoptEntry
 	var fileWrites []volGuardOp
 	var fileVids [][16]byte
-	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
-	done := synced.(map[string]volSyncedFile)
 	for _, ch := range writes {
 		e := ch.M
 		local := locals[ch.Path]
@@ -320,6 +340,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 				done[fileWrites[i].path] = volSyncedFile{vid: fileVids[i], raw: r.raw}
 			}
 		}
+	}
+	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, headBody); err != nil {
+		return nil, err
+	} else {
+		applied, kept, adopt = applied+a, kept+k, append(adopt, ad...)
 	}
 	steps.mark("apply")
 
