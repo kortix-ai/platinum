@@ -2076,7 +2076,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			for _, sid := range resp.Stale {
 				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
-				reapStaleVM(sid)
+				volReapStaleVM(sid)
 			}
 			reaped := 0
 			for _, sid := range resp.ReapDisk {

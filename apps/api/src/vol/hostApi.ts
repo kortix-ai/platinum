@@ -72,13 +72,23 @@ const MergeBody = z.object({
 
 type Authority = { kind: 'mount'; mount: typeof volumeMounts.$inferSelect; sandboxDeleted: boolean } | { kind: 'gateway' };
 
-/** The caller must own the mount (mountId given) or be the volume's gateway (no mountId). */
+/**
+ * The caller must own the mount (mountId given) or be the volume's gateway
+ * (no mountId). The host a sandbox just left also commits for its mounts:
+ * restore-from-backup and migrate re-point every mount at the new host when
+ * they place the sandbox, while the old VM still runs there with writes of
+ * its own. Its stale reap commits them before the kill; refused, they were
+ * lost, and the old generation retried against a 403 for good.
+ */
 async function authority(hostId: string, volumeId: string, mountId: string | null | undefined): Promise<Authority | null> {
   if (mountId) {
-    const [row] = await db.select({ m: volumeMounts, sbx: sandboxes.id, deletedAt: sandboxes.deletedAt }).from(volumeMounts)
-      .leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
-      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId))).limit(1);
-    return row ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
+    const [row] = await db.select({ m: volumeMounts, sbx: sandboxes.id, deletedAt: sandboxes.deletedAt, sbxHost: sandboxes.hostId, prevHost: sandboxes.prevHostId })
+      .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
+    if (!row) return null;
+    const owner = row.m.hostId === hostId;
+    const leftHost = !owner && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
+    return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
   }
   const [vol] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
   return vol?.gw === hostId ? { kind: 'gateway' } : null;
@@ -282,7 +292,12 @@ export async function hostReportMount(hostId: string, mountId: string, raw: unkn
   try {
     const b = ReportBody.parse(raw);
     const found = await reportMount(hostId, mountId, b);
-    return found ? ok({}) : deny('this host does not own that mount');
+    if (found) return ok({});
+    // The host the sandbox left closing the old generation: acknowledged, and
+    // not applied, since the row now describes the new host's generation.
+    const [m] = await db.select({ volumeId: volumeMounts.volumeId }).from(volumeMounts).where(eq(volumeMounts.id, mountId)).limit(1);
+    if (m && b.state !== 'mounted' && (await authority(hostId, m.volumeId, mountId))) return ok({ ignored: true });
+    return deny('this host does not own that mount');
   } catch (e) { return fail(e); }
 }
 

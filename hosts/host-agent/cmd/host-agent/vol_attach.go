@@ -1050,10 +1050,13 @@ func volCloseAll(sandboxID string, orphan bool) {
 		if err != nil {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
 		}
+		// The generation rides along: a boot that already re-pointed the
+		// mount at the next one (restore_from_backup on this host) must not
+		// read this close as its own and park.
 		if flushed || m.ReadOnly {
-			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted"})
+			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation})
 		} else {
-			volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying"})
+			volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: "final commit failed; retrying"})
 		}
 	}
 	volStopHelperListener(sandboxID)
@@ -1063,6 +1066,38 @@ func volCloseAll(sandboxID string, orphan bool) {
 func volFinalCommitAndClose(sandboxID string, guestAlive, orphan bool) {
 	volFinalCommit(sandboxID, guestAlive)
 	volCloseAll(sandboxID, orphan)
+}
+
+// volReaping holds the sandboxes whose stale reap is committing their volumes.
+var volReaping sync.Map
+
+// volReapStaleVM is reapStaleVM for the heartbeat's stale list, with the
+// final commit every other path that stops a guest runs first. A sandbox the
+// control plane no longer places here was deleted (and its delete deferred
+// behind other work) or moved to another host (restore_from_backup): killed
+// bare, its guest's last writes died with it, and its devices stayed open
+// with nothing left to close them. The commit freezes the guest, so it runs
+// off the heartbeat, once per sandbox however often the list repeats it.
+func volReapStaleVM(sandboxID string) {
+	if len(volSandboxMounts(sandboxID)) == 0 {
+		reapStaleVM(sandboxID)
+		return
+	}
+	if _, running := volReaping.LoadOrStore(sandboxID, true); running {
+		return
+	}
+	go func() {
+		defer volReaping.Delete(sandboxID)
+		vmsMu.Lock()
+		_, alive := vms[sandboxID]
+		vmsMu.Unlock()
+		log.Printf("[host-agent] %s: committing its volumes before the stale reap", sandboxID)
+		volFinalCommit(sandboxID, alive)
+		reapStaleVM(sandboxID)
+		// Orphan: the head has moved on without this generation, so what is
+		// left merges like any side commit.
+		volCloseAll(sandboxID, true)
+	}()
 }
 
 // volPrepareForRestore reopens every mount vol-meta.json names at the same
