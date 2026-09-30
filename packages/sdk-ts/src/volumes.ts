@@ -286,8 +286,11 @@ function retryWaitMs(e: unknown, attempt: number): number {
   return Number.isFinite(hinted) && hinted > 0 ? Math.min(RETRY_WAIT_CAP_MS, hinted * 1000) : back;
 }
 
-/** Retry calls the server refused (429/503), for up to budgetMs in all. */
-async function whileRefused<T>(fn: () => Promise<T>, budgetMs: number, signal?: AbortSignal): Promise<T> {
+/**
+ * Retry calls the server refused (429/503), for up to budgetMs in all, and
+ * up to `dropped` whose connection was refused or cut (the API restarting).
+ */
+async function whileRefused<T>(fn: () => Promise<T>, budgetMs: number, signal?: AbortSignal, dropped = 0): Promise<T> {
   const until = Date.now() + budgetMs;
   for (let attempt = 0; ; attempt++) {
     try {
@@ -295,7 +298,8 @@ async function whileRefused<T>(fn: () => Promise<T>, budgetMs: number, signal?: 
     } catch (e) {
       if (signal?.aborted) throw abortedError();
       const wait = retryWaitMs(e, attempt);
-      if (!refused(e) || Date.now() + wait > until) throw e;
+      const cut = e instanceof PlatinumConnectionError && dropped-- > 0;
+      if ((!refused(e) && !cut) || Date.now() + wait > until) throw e;
       await sleepFor(wait, signal);
     }
   }
@@ -919,7 +923,7 @@ export class Volume {
       for (let replans = 0; !result; replans++) {
         const plan = await whileRefused(() => this.client.request<{ upload_id: string; missing: string[] }>('POST', `${this.base}/files/upload`, {
           overwrite: !!opts?.overwrite, files: planFiles, dirs: i === 0 ? up._dirs : [],
-        }, long), PLAN_WAIT_BUDGET_MS, signal);
+        }, long), PLAN_WAIT_BUDGET_MS, signal, 3);
         const uploadId = resourceIdSegment(plan.upload_id, 'upload id');
         try {
           await putBlocks(uploadId, plan.missing ?? []);

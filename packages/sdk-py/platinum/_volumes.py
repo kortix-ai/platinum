@@ -843,7 +843,7 @@ class _VolumeFiles:
                 replans = 0
                 while True:
                     plan = _sync_while_refused(lambda: self._c.request(
-                        "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S)
+                        "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
                     uid = _resource_id_segment(plan["upload_id"], "upload id")
                     try:
                         put_all(uid, plan.get("missing") or [])
@@ -909,8 +909,9 @@ class _VolumeFiles:
                                     query={"path": _abs_path(path), "recursive": _flag(recursive)}))
 
 
-def _sync_while_refused(fn: Callable[[], Any], budget_s: float) -> Any:
-    """Retry a call the server refused (429/503), for up to budget_s in all."""
+def _sync_while_refused(fn: Callable[[], Any], budget_s: float, dropped: int = 0) -> Any:
+    """Retry a call the server refused (429/503), for up to budget_s in all, and up
+    to ``dropped`` whose connection was refused or cut (the API restarting)."""
     until = time.monotonic() + budget_s
     attempt = 0
     while True:
@@ -918,7 +919,9 @@ def _sync_while_refused(fn: Callable[[], Any], budget_s: float) -> Any:
             return fn()
         except PlatinumError as e:
             wait = _retry_wait(e, attempt)
-            if not _refused(e) or time.monotonic() + wait > until:
+            cut = isinstance(e, PlatinumConnectionError) and dropped > 0
+            dropped -= int(cut)
+            if (not _refused(e) and not cut) or time.monotonic() + wait > until:
                 raise
             time.sleep(wait)
             attempt += 1
@@ -1093,8 +1096,9 @@ class _SandboxVolumes:
 # ───────────────────────── async ─────────────────────────
 
 
-async def _async_while_refused(fn: Callable[[], Any], budget_s: float) -> Any:
-    """Retry a call the server refused (429/503), for up to budget_s in all."""
+async def _async_while_refused(fn: Callable[[], Any], budget_s: float, dropped: int = 0) -> Any:
+    """Retry a call the server refused (429/503), for up to budget_s in all, and up
+    to ``dropped`` whose connection was refused or cut (the API restarting)."""
     until = time.monotonic() + budget_s
     attempt = 0
     while True:
@@ -1102,7 +1106,9 @@ async def _async_while_refused(fn: Callable[[], Any], budget_s: float) -> Any:
             return await fn()
         except PlatinumError as e:
             wait = _retry_wait(e, attempt)
-            if not _refused(e) or time.monotonic() + wait > until:
+            cut = isinstance(e, PlatinumConnectionError) and dropped > 0
+            dropped -= int(cut)
+            if (not _refused(e) and not cut) or time.monotonic() + wait > until:
                 raise
             await asyncio.sleep(wait)
             attempt += 1
@@ -1383,7 +1389,7 @@ class _AsyncVolumeFiles:
             replans = 0
             while True:
                 plan = await _async_while_refused(lambda: self._c.request(
-                    "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S)
+                    "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
                 uid = _resource_id_segment(plan["upload_id"], "upload id")
                 route = f"{base}/files/upload/{uid}/commit"
                 try:
