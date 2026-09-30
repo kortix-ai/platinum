@@ -630,7 +630,35 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 // swap, which waits for its open files. The new generation is opened as a
 // view, so the swap happens once.
 func volPullView(ctx context.Context, sandboxID, mountID string) (map[string]any, error) {
-	return volPullOpts(ctx, sandboxID, mountID, nil, true)
+	out, err := volPullOpts(ctx, sandboxID, mountID, nil, true)
+	var ce *vold.CodedError
+	if errors.As(err, &ce) && ce.Code == "volume_busy" {
+		// Said on the mount (its error) until a catch-up lands: without it
+		// the mount reads as mounted and current while it stays behind.
+		return nil, &vold.CodedError{Code: ce.Code, Holders: ce.Holders,
+			Msg: "this read-only mount is behind the volume's head until these let go of it: " + volHoldersText(ce.Holders)}
+	}
+	return out, err
+}
+
+// volHoldersText names the first few holders of a mount for a person.
+func volHoldersText(hs []vold.Holder) string {
+	var parts []string
+	for i, h := range hs {
+		if i == 5 {
+			parts = append(parts, fmt.Sprintf("and %d more", len(hs)-5))
+			break
+		}
+		if h.Pid > 0 {
+			parts = append(parts, fmt.Sprintf("%s (pid %d, %s %s)", h.Comm, h.Pid, h.Kind, h.Path))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s %s", h.Kind, h.Path))
+		}
+	}
+	if len(parts) == 0 {
+		return "open files"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // volGuestFS drives the in-VM agent's file verbs under one mount path.
