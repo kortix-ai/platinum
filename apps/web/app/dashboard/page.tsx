@@ -4843,6 +4843,13 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
   // does have a card on file.
   const noCards = noCardKnown && cards != null && cards.length === 0;
   const suspended = atCfg?.suspended_reason ? String(atCfg.suspended_reason) : '';
+  // Automatic charging is not live on this deployment yet: settings are kept but
+  // no card is charged, so nothing may call it "active". Strict false, so an
+  // older server that omits the field never shows the notice.
+  const atUnavailable = atCfg?.available === false;
+  // The daily cap is used up; charging resumes by itself at paused_until.
+  const capPausedUntil = atCfg?.paused_until ? new Date(atCfg.paused_until) : null;
+  const dailyCapUsd = atCfg?.daily_cap_usd != null && Number.isFinite(Number(atCfg.daily_cap_usd)) ? Number(atCfg.daily_cap_usd) : null;
   // Dirty is now purely about the two VALUES. There is no master checkbox left to
   // stage an on/off flip: the buttons carry the intent, so `at.enabled` only ever
   // holds what the server last said and can never diverge from `seed`.
@@ -5354,7 +5361,8 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
         atBusy && h('span', { className: 'text-[11px] text-zinc-500' }, 'saving…'),
         !atBusy && atDirty && h('span', { className: 'text-[11px] text-amber-400' }, 'not saved yet'),
         !atBusy && !atDirty && h('span', { className: 'badge b-mut text-[10px]' },
-          !seed.enabled ? 'off' : suspended ? 'paused' : hasCard ? 'active' : 'needs a card'),
+          !seed.enabled ? 'off' : suspended ? 'paused' : !hasCard ? 'needs a card'
+            : atUnavailable ? 'not live yet' : capPausedUntil ? 'daily limit reached' : 'active'),
       ),
       // One line. The two labelled fields under it say the rest, and the fields
       // keep themselves legal, so the old paragraph about thresholds, targets,
@@ -5369,10 +5377,26 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
         h('div', { className: 'text-[12px] text-red-400/90 mt-1' }, suspendedFix),
         h('div', { className: 'text-[11px] text-zinc-500 mt-1.5' },
           'Reported reason: ', h('code', { className: 'text-zinc-400' }, suspended)),
-        needsAuth || cardIssue
-          ? h('button', { type: 'button', onClick: focusCards, className: 'btn-primary mt-2.5' }, 'Go to payment methods')
-          : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-primary mt-2.5' },
-              atBusy ? 'saving…' : 'Turn auto top-up back on'),
+        // Both actions, always. The copy tells a card-problem customer to fix
+        // the card THEN turn auto top-up back on; offering only the card link
+        // left no way back short of deactivating and activating again.
+        h('div', { className: 'flex flex-wrap gap-2 mt-2.5' },
+          (needsAuth || cardIssue) && h('button', { type: 'button', onClick: focusCards, className: 'btn-secondary' }, 'Go to payment methods'),
+          h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-primary' },
+            atBusy ? 'saving…' : 'Turn auto top-up back on'),
+        ),
+      ),
+
+      seed.enabled && !suspended && atUnavailable && h('div', { className: 'mt-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5 max-w-[520px]' },
+        h('div', { className: 'text-[12px] text-amber-300' }, 'Automatic top-ups are not live yet.'),
+        h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
+          'Your settings are saved and no card is charged until they go live. Until then, add credits manually when the balance runs low.'),
+      ),
+      seed.enabled && !suspended && !atUnavailable && capPausedUntil && h('div', { className: 'mt-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5 max-w-[520px]' },
+        h('div', { className: 'text-[12px] text-amber-300' },
+          'Daily limit reached' + (dailyCapUsd != null ? ` ($${fmtUsd(dailyCapUsd)} in 24 hours)` : '') + '.'),
+        h('div', { className: 'text-[12px] text-zinc-400 mt-1' },
+          'Auto top-up resumes on its own around ' + capPausedUntil.toLocaleString() + '. Nothing to turn back on.'),
       ),
 
       // Which card this charges. One line, because the cards themselves live in

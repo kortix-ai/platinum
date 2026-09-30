@@ -181,6 +181,10 @@ mock.module('../paymentMethods', () => ({
 mock.module('../autoTopup', () => ({
   topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 }),
   recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return { cleared: true, canceled: 0 }; },
+  autoTopupStatus: async () => {
+    if (state.statusThrows) throw new Error('topup_attempts unavailable');
+    return { available: true, dailyCapUsd: 500, charged24hUsd: 0, capPausedUntil: null };
+  },
 }));
 
 const { billingRoute, finiteInt } = await import('./billing');
@@ -497,6 +501,11 @@ test('GET /account returns the full contract the dashboard codes against', async
       amount_usd: 50,
       payment_method: { brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2030 },
       suspended_reason: 'card declined (expired_card)',
+      // Deployment-level state, so the panel never calls a dormant sweep "active".
+      available: true,
+      daily_cap_usd: 500,
+      charged_24h_usd: 0,
+      paused_until: null,
       min_usd: 5,
       max_usd: 2000,
       min_gap_usd: 10,
@@ -530,6 +539,21 @@ test('auto_topup.payment_method is null when the selected card was DETACHED', as
   const b: any = await (await get('/account')).json();
   expect(b.auto_topup.payment_method).toBeNull();
   expect(b.auto_topup.suspended_reason).toBe('saved card removed');
+});
+
+// The account view carries the balance and packs every member reads; an auto
+// top-up status failure must not take it down.
+test('/account still answers when the auto top-up status lookup fails', async () => {
+  state.cards = [];
+  state.account = { orgId: 'org_a', balanceMicros: 7_000_000, autoTopupEnabled: false, autoTopupThresholdMicros: 1, autoTopupAmountMicros: 1, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: null };
+  state.statusThrows = true;
+  try {
+    const r = await get('/account');
+    expect(r.status).toBe(200);
+    const b: any = await r.json();
+    expect(b.auto_topup).toBeDefined();
+    expect(b.auto_topup.available).toBeUndefined();
+  } finally { state.statusThrows = false; }
 });
 
 test('a member can read /account (viewing is not a capability)', async () => {
