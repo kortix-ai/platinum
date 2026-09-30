@@ -381,9 +381,26 @@ func decodeBodyMax(r *http.Request, v any, max int64) error {
 		if lr.N <= 0 {
 			return apiErr(413, "payload_too_large", fmt.Sprintf("the request body is over %d bytes", max), nil)
 		}
-		return badRequest("bad JSON body: " + err.Error())
+		return badRequest("bad JSON body: " + jsonErrText(err))
 	}
 	return nil
+}
+
+// jsonErrText describes a decode failure by the JSON field it hit, never by
+// the Go type behind it (the raw error names internal struct fields).
+func jsonErrText(err error) string {
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) {
+		if te.Field != "" {
+			return fmt.Sprintf("%s: a JSON %s is the wrong type or out of range", te.Field, te.Value)
+		}
+		return fmt.Sprintf("a JSON %s is the wrong type or out of range", te.Value)
+	}
+	var se *json.SyntaxError
+	if errors.As(err, &se) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return "not valid JSON"
+	}
+	return "not a valid request"
 }
 
 // serveRead answers a (possibly ranged) content read.
@@ -404,7 +421,7 @@ func (g *Gateway) serveRead(w http.ResponseWriter, r *http.Request, org, vol str
 		o, l, ok := parseRange(rh, size)
 		if !ok {
 			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(size, 10))
-			return apiErr(416, "bad_request", "range not satisfiable", nil)
+			return apiErr(416, "range_not_satisfiable", "range not satisfiable", map[string]any{"size": size})
 		}
 		off, n = o, l
 		status = http.StatusPartialContent
