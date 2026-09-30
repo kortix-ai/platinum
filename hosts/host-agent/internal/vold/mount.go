@@ -672,6 +672,45 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 	}
 }
 
+// adoptStash keeps the adoption records a mount generation still held when
+// it retired, for the next open of the same generation. A stop that froze a
+// drive sync's rename batch leaves the batch to finish once the memory image
+// resumes, on the generation reopened as a new Mount: without its records
+// those copies read as the mount's own writes and come back as conflict
+// copies.
+var adoptStash sync.Map // "<daemon>|<mount key>" -> adoptStashed
+
+type adoptStashed struct {
+	at      time.Time
+	entries []AdoptEntry
+}
+
+// adoptStashFor bounds how long a retired generation's records wait.
+const adoptStashFor = time.Hour
+
+func (m *Mount) adoptStashKey() string { return fmt.Sprintf("%p|%s", m.d, m.key()) }
+
+// stashAdopt keeps what a retiring mount still has to adopt.
+func (m *Mount) stashAdopt() {
+	now := time.Now()
+	adoptStash.Range(func(k, v any) bool {
+		if now.Sub(v.(adoptStashed).at) > adoptStashFor {
+			adoptStash.Delete(k)
+		}
+		return true
+	})
+	if e := m.adoptSnapshot(); len(e) > 0 {
+		adoptStash.Store(m.adoptStashKey(), adoptStashed{at: now, entries: e})
+	}
+}
+
+// takeAdoptStash gives a reopened generation the records it had.
+func (m *Mount) takeAdoptStash() {
+	if v, ok := adoptStash.LoadAndDelete(m.adoptStashKey()); ok && time.Since(v.(adoptStashed).at) <= adoptStashFor {
+		m.Adopt(v.(adoptStashed).entries)
+	}
+}
+
 // MaxHold bounds a commit hold, whatever the caller asks.
 const MaxHold = 60 * time.Second
 

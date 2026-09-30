@@ -1261,6 +1261,7 @@ func (m *Mount) report(ctx context.Context) {
 // ---- cadence ----
 
 func (m *Mount) startLoop() {
+	m.takeAdoptStash()
 	m.stopCh = make(chan struct{})
 	m.stopOnce = &sync.Once{}
 	m.loopDone = make(chan struct{})
@@ -1653,6 +1654,7 @@ func (d *Daemon) retire(m *Mount) {
 }
 
 func (d *Daemon) retireOnce(m *Mount) {
+	m.stashAdopt()
 	d.mu.Lock()
 	if d.mounts[m.key()] == m {
 		delete(d.mounts, m.key())
