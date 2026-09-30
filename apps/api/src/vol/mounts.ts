@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
@@ -190,6 +190,20 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord }>): { minVol
   if (fps.size > 1) throw new VolConflict(409, 'conflict', 'the requested volumes live on different object stores and cannot be mounted together');
   const fp = [...fps][0] || null;
   return { minVolV: 1, volFingerprint: fp };
+}
+
+/**
+ * The host that most recently mounted any of these volumes. Its local cache
+ * likely still holds their blocks, so the scheduler prefers it among the hosts
+ * that pass every hard constraint; one that is full, cordoned or elsewhere
+ * just loses the preference.
+ */
+export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }>): Promise<string | null> {
+  if (!prepared.length) return null;
+  const [row] = await db.select({ hostId: volumeMounts.hostId }).from(volumeMounts)
+    .where(and(inArray(volumeMounts.volumeId, [...new Set(prepared.map((p) => p.vol.id))]), isNotNull(volumeMounts.hostId)))
+    .orderBy(desc(volumeMounts.updatedAt)).limit(1);
+  return row?.hostId ?? null;
 }
 
 /** The same requirement for an existing sandbox, from its live mount rows. */
