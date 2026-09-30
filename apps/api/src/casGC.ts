@@ -1832,24 +1832,30 @@ async function runCasChunkGcInner(
     // third of 19.7 M in ten hours); TRASH_PURGE_CONCURRENCY shards at once
     // divide that wall time without changing a single decision. A key outside
     // a two-hex shard is never listed and so never purged — the safe direction.
-    const shards = Array.from({ length: 256 }, (_, i) => `${trashPrefix}${i.toString(16).padStart(2, '0')}/`);
+    const shards = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
     let nextShard = 0;
     const purgeWorker = async () => {
       while (!tStop) {
         const i = nextShard++;
         if (i >= shards.length) return;
         const pending: Array<{ key: string; sha: string; size: number }> = [];
-        let after: string | undefined;
+        // Listed under trashPrefix itself (vol/gc.test.ts pins every LIST in
+        // this file to chunkPrefix or trashPrefix), starting just before this
+        // shard's first key and stopping at the first key past it.
+        const shardKeys = `${trashPrefix}${shards[i]!}/`;
+        let after: string = `${trashPrefix}${shards[i]!}`;
+        let leftShard = false;
         for (;;) {
           if (tStop) return;
           const durationStop = sweepDurationAbort(t0) ?? leaseGuard?.stopReason();
           if (durationStop) { tStop ??= durationStop; return; }
           const mem = sweepMemoryAbort(await readOwnMemory());
           if (mem) { tStop ??= mem; return; }
-          const page: any = await defClient.list({ prefix: shards[i]!, maxKeys: 1000, ...(after ? { startAfter: after } : {}) });
+          const page: any = await defClient.list({ prefix: trashPrefix, maxKeys: 1000, startAfter: after });
           const contents: any[] = page?.contents ?? [];
           for (const obj of contents) {
             const key: string = obj.key;
+            if (!key.startsWith(shardKeys)) { leftShard = true; break; }
             tScanned++;
             const sha = key.slice(key.lastIndexOf('/') + 1);
             const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
@@ -1862,7 +1868,7 @@ async function runCasChunkGcInner(
               if (stop) { tStop ??= stop; return; }
             }
           }
-          if (!page?.isTruncated || !contents.length) break;
+          if (leftShard || !page?.isTruncated || !contents.length) break;
           after = contents[contents.length - 1].key;
         }
         const stop = await purge(pending.splice(0));
