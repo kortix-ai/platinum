@@ -6,15 +6,16 @@ import { drive2Scenarios } from './scenarios/drive2';
 import { perfScenarios } from './scenarios/perf';
 import { realWorldScenarios } from './scenarios/realworld';
 import { redteamScenarios } from './scenarios/redteam';
-import { uploadScenarios } from './scenarios/uploads';
 import { rebuildScenarios } from './scenarios/rebuild';
+import { uploadScenarios } from './scenarios/uploads';
 import { runScenarios } from './lib/harness';
 
-const all = [...contractScenarios, ...driveScenarios, ...drive2Scenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios, ...uploadScenarios]
+const all = [...contractScenarios, ...driveScenarios, ...drive2Scenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios]
   .sort((a, b) => (a.id < b.id ? -1 : 1));
 
 const args = process.argv.slice(2);
 const opt = (name: string) => { const i = args.indexOf(name); return i >= 0 ? (args[i + 1] ?? '').split(',').filter(Boolean) : undefined; };
+all.push(...uploadScenarios);
 
 if (args.includes('--list')) {
   for (const s of all) console.log(`${s.id.padEnd(26)} [${s.tags.join(',')}]${s.minHosts ? ` hosts>=${s.minHosts}` : ''}  ${s.title}`);
