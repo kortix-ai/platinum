@@ -17,8 +17,12 @@ const breaking = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({
   pull(c) { c.error(new TypeError('socket connection was closed unexpectedly')); },
 });
 
-/** Each content GET answers the requested window, broken after `cut[i]` bytes when set. */
-function server(cut: Array<number | undefined>) {
+/**
+ * Each content GET answers the requested window: broken after `cut[i]` bytes,
+ * or for `{ end: n }` ended cleanly after n bytes (what some runtimes make of
+ * a chunked body whose last chunk never came).
+ */
+function server(cut: Array<number | { end: number } | undefined>) {
   const reads: Array<{ at: string | null; range: string | null }> = [];
   const fetch = (async (url: any, init?: any) => {
     const u = new URL(String(url));
@@ -28,7 +32,8 @@ function server(cut: Array<number | undefined>) {
     const [a, b] = range ? range.slice(6).split('-').map(Number) : [0, FILE.length - 1];
     const want = FILE.subarray(a, b + 1);
     const n = cut[reads.length - 1];
-    return new Response(n === undefined ? want : breaking(want.subarray(0, n)), {
+    const body = n === undefined ? want : typeof n === 'number' ? breaking(want.subarray(0, n)) : want.slice(0, n.end);
+    return new Response(body, {
       status: range ? 206 : 200,
       headers: { 'x-pt-commit': 'vc_9', 'x-pt-content-length': String(want.length) },
     });
@@ -36,8 +41,8 @@ function server(cut: Array<number | undefined>) {
   return { reads, pt: new Platinum({ token: 't', apiUrl: 'http://t', fetch }) };
 }
 
-test('a read broken mid-body resumes at the same commit and returns the exact file', async () => {
-  const { reads, pt } = server([100_000, 50_000]);
+test('a read broken or cut short mid-body resumes at the same commit and returns the exact file', async () => {
+  const { reads, pt } = server([100_000, { end: 50_000 }]);
   const got = await (await pt.volumes.get('data')).files.readBytes('/f');
   expect(Buffer.compare(got, FILE)).toBe(0);
   expect(reads).toEqual([
@@ -48,8 +53,8 @@ test('a read broken mid-body resumes at the same commit and returns the exact fi
 });
 
 test('a read that keeps breaking fails instead of returning a short file', async () => {
-  const { reads, pt } = server([100_000, 0, 0, 0]);
+  const { reads, pt } = server([100_000, 0, 0, 0, 0, 0]);
   const err = await (await pt.volumes.get('data')).files.readBytes('/f').catch((e) => e);
   expect(err).toBeInstanceOf(PlatinumConnectionError);
-  expect(reads.length).toBe(4);
+  expect(reads.length).toBe(1 + readResume.attempts);
 });

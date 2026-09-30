@@ -13,7 +13,7 @@ import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from './
  * read fails. `backoffMs`: wait before the second and later ones, times the
  * attempt (a gateway whose host agent restarts is back within seconds).
  */
-export const readResume = { attempts: 3, backoffMs: 1000 };
+export const readResume = { attempts: 5, backoffMs: 1000 };
 
 const retryable = (e: unknown) => e instanceof PlatinumConnectionError || e instanceof PlatinumTimeoutError
   || (e instanceof PlatinumError && (e.status >= 500 || e.status === 429));
