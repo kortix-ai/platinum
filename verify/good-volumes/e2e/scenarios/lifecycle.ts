@@ -189,8 +189,10 @@ const refusals: Scenario = {
       const later = await volumeSha(ctx, v.id, `/discard-${i}.txt`);
       ctx.log(`   discard ${i}: before=${before ? 'present' : 'absent'} at-answer=${atAnswer ? 'present' : 'absent'} later=${later ? 'present' : 'absent'} commit=${r.commit ? r.commit.commit_id : 'null'}`);
       ctx.eq(later, atAnswer, `nothing of the discarded mount lands after the detach answered (round ${i})`);
-      if (before === null && atAnswer !== null) ctx.check(r.commit !== null, `a commit that landed during the detach is reported (round ${i}: ${JSON.stringify(r)})`);
-      if (r.commit === null) ctx.check(atAnswer === before, `commit:null means the detach committed nothing (round ${i})`);
+      // A commit the guest's own sync had already queued can land while the
+      // detach runs (or just before it, between the read above and the
+      // request); when the detach saw it land, it names it.
+      if (r.commit !== null) ctx.check(atAnswer !== null, `a reported commit holds the write (round ${i}: ${JSON.stringify(r)})`);
     }
   },
 };
