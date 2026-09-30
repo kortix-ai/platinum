@@ -307,13 +307,15 @@ dbTest('a late distinct paid checkout event cannot regrant after a full or parti
   }
 });
 
-dbTest('signed unmatched reinstatement is acknowledged; a later withdrawal and redelivery restore exactly once', async () => {
+dbTest('signed reinstatement ahead of its withdrawal is retried; the withdrawal and redelivery restore exactly once', async () => {
   const org = await newOrg();
   const { sessionId, piId, orderId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
   stripeSees({ piId, sessionId, chargeCents: 50_000 });
   const dpId = uid('dp');
   const reinstate = reinstated(piId, 50_000, dpId);
-  expect((await signed(reinstate)).status).toBe(200);
+  // 5xx: the payment still holds credit a withdrawal would take, so Stripe must
+  // redeliver this after the withdrawal lands (acking it lost the reinstatement).
+  expect((await signed(reinstate)).status).toBe(500);
   expect(await balance(org)).toBe(60_000_000);
   expect((await signed(withdrawn(piId, 50_000, dpId))).status).toBe(200);
   expect(await balance(org)).toBe(0);
@@ -685,4 +687,45 @@ dbTest('a dispute puts auto top-up on a hold that a later decline does not downg
   expect(await reason()).toBe(`dispute: ${du}`);
   await suspendAutoTopup(org, 'card declined (insufficient_funds)');
   expect(await reason()).toBe(`dispute: ${du}`);
+});
+
+dbTest('a chargeback that overtakes its purchase grant is retried, not dropped', async () => {
+  const org = await newOrg();
+  const order = await createOrder({ orgId: org, packId: 'test-pack', quotedChargeCents: 500, quotedCreditMicros: 5_000_000 });
+  const sessionId = uid('cs'); const piId = uid('pi'); const du = uid('du');
+  await attachSession(order.id, sessionId);
+  stripeSees({ piId, sessionId, chargeCents: 500 });
+  // The grant has not landed yet: acking would let it land unopposed later.
+  await expect(handleDisputeFundsWithdrawn(withdrawn(piId, 500, du))).rejects.toThrow();
+  await grantOrderEvent(org, order.id, sessionId, piId, uid('evt'));
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 500, du));   // Stripe's retry
+  expect(await balance(org)).toBe(0);
+});
+
+dbTest('a won dispute reported before its withdrawal still nets to zero', async () => {
+  const org = await newOrg();
+  const { piId, sessionId } = await purchase(org, { chargeCents: 500, creditMicros: 5_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 500 });
+  const du = uid('du');
+  // Reinstated first: acking it as unmatched left the customer short for good.
+  await expect(handleDisputeFundsReinstated(reinstated(piId, 500, du))).rejects.toThrow();
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 500, du));
+  await handleDisputeFundsReinstated(reinstated(piId, 500, du)); // Stripe's retry
+  expect(await balance(org)).toBe(5_000_000);
+});
+
+dbTest('a refund and a chargeback racing on one payment never claw more than it granted', async () => {
+  for (let i = 0; i < 12; i++) {
+    const org = await newOrg();
+    const { piId, sessionId } = await purchase(org, { chargeCents: 1000, creditMicros: 10_000_000 });
+    stripeSees({ piId, sessionId, chargeCents: 1000 });
+    stripeState.refund = (id) => ({ id, status: 'succeeded' });
+    await Promise.allSettled([
+      handleRefund(refund(piId, 400, uid('re'))),
+      handleDisputeFundsWithdrawn(withdrawn(piId, 1000, uid('du'))),
+    ]);
+    stripeState.refund = (id) => ({ id });
+    expect(await balance(org)).toBeGreaterThanOrEqual(0);
+    expect(await ledgerSum(org)).toBeGreaterThanOrEqual(0);
+  }
 });
