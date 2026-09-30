@@ -324,6 +324,19 @@ func volAbortBoot(sandboxID string) {
 	}
 }
 
+// volAbortBootReport is volAbortBoot for a boot that goes on without the
+// devices: each mount is reported unmounted, which parks it (the sandbox is
+// alive), so the next start remounts it at head.
+func volAbortBootReport(sandboxID, why string) {
+	volBootMu.Lock()
+	disks := volBootDisks[sandboxID]
+	volBootMu.Unlock()
+	volAbortBoot(sandboxID)
+	for _, d := range disks {
+		volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "unmounted", Generation: d.Mount.Generation, Error: why})
+	}
+}
+
 func volReport(sandboxID, mountID string, r vold.MountReport) {
 	if len(r.Error) > 1000 {
 		r.Error = r.Error[:1000]
