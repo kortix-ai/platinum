@@ -286,6 +286,9 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0):
 }
 
 
+/** Host capability (heartbeat volV) from which sandbox.restore commits, closes and remounts the sandbox's volumes. */
+export const VOL_V_RESTORE_MOUNTS = 4;
+
 /**
  * Called by enqueueHostCommand for boot and flush ops. Reads the sandbox's live
  * mounts ONCE and answers both questions: does it have a read/write mount (the
@@ -304,9 +307,12 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   if (!live.length) return { volMounts: null, hasRw: false };
   const hasRw = live.some((r) => r.read_only !== true);
   if (!boot) return { volMounts: null, hasRw };
+  const volV = await hostVolV(hostId, ex);
+  // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
+  // re-pointed here, the rows would wait for a boot that never opens them.
+  if (op === 'sandbox.restore' && volV < VOL_V_RESTORE_MOUNTS) return { volMounts: null, hasRw };
   const rows: MountRow[] = await ex.select().from(volumeMounts)
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
-  const volV = await hostVolV(hostId, ex);
   if (volV < VOL_V_INLINE_META) {
     // A host from before inline metadata reads commit metadata from S3 only.
     const { flushVolumeMeta } = await import('./meta');

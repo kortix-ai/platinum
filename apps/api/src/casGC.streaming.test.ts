@@ -15,7 +15,9 @@ let events: string[] = [];
 let cursor: string | null = null;
 const touched = new Set<string>(); // keys a writer refreshed after classification
 let batchSizes: number[] = [];
+let manifestFailures = 0; // the next N manifest GETs answer 403
 const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
+  if (manifestFailures > 0) { manifestFailures--; return new Response('AccessDenied', { status: 403 }); }
   const body = Buffer.from(JSON.stringify({ chunks: ['f'.repeat(64)] }));
   return new Response(body, { status: 206, headers: {
     'content-length': String(body.length), 'content-range': `bytes 0-${body.length - 1}/${body.length}`,
@@ -68,7 +70,7 @@ casGC.__setBatchDeleteImpl(async (_b, keys) => {
   return { deleted: keys.length, errors: [] };
 });
 
-beforeEach(() => { events = []; cursor = null; touched.clear(); batchSizes = []; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
+beforeEach(() => { events = []; cursor = null; touched.clear(); batchSizes = []; manifestFailures = 0; for (const c of chunks) present.add(c.key); casGC.__setOrphanFlushAt(2); process.env.PT_CAS_TRASH_PURGE = '0'; });
 afterAll(() => { server.stop(true); casGC.__setCopyImpl(null); casGC.__setBatchDeleteImpl(null); casGC.__setOrphanFlushAt(null); delete process.env.PT_CAS_TRASH_PURGE; });
 
 test('orphans are moved WHILE the listing continues, not after it', async () => {
@@ -118,4 +120,21 @@ test('sources are deleted in DeleteObjects batches, never more than 1,000 keys e
   expect(batchSizes.length).toBeGreaterThan(0);
   for (const n of batchSizes) expect(n).toBeLessThanOrEqual(1000);
   expect(batchSizes.reduce((a, b) => a + b, 0)).toBe(7);
+});
+
+// 2026-09-29: one manifest failing every attempt aborted the whole night. It is
+// now deferred and re-read once the fill drains; only a second failure aborts.
+test('a manifest that fails in the fill but reads on the deferred retry does not abort', async () => {
+  manifestFailures = 1;
+  const r = await casGC.runCasChunkGc({ dryRun: true });
+  expect(r.ran).toBe(true);
+  expect(r.liveChunks).toBe(1);
+});
+
+test('a manifest that also fails its deferred retry aborts fail-closed', async () => {
+  manifestFailures = 2;
+  const r = await casGC.runCasChunkGc({ dryRun: true });
+  expect(r.ran).toBe(false);
+  expect(r.reason).toContain('failed again on its deferred retry (abort, fail-closed)');
+  expect(r.orphans).toBe(0);
 });
