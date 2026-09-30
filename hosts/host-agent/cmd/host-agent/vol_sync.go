@@ -758,6 +758,9 @@ func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error 
 		return nil
 	}
 	script := `chmod -- "$2" "$3"`
+	if mode == 0 {
+		script = "true" // no mode recorded: keep the agent's
+	}
 	if own {
 		script = `chown -h -- "$1" "$3" && ` + script
 	}
