@@ -27,6 +27,7 @@ import { clientIpFromHeaders } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
 import { cacheNodeDepoolDecision } from '../cacheTopology';
 import { CACHE_NODE_STALE_AFTER_MS } from '../cacheNodeStaleWatch';
+import { CAS_TIER_WINDOWS, readCasTierStats, type CasTierWindow } from '../hostCasTierStats';
 
 const TOKEN_TTL_S = 24 * 60 * 60;
 const TOKEN_MAX_TTL_S = 7 * 24 * 60 * 60;
@@ -735,6 +736,17 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       created_at: r.createdAt.toISOString(),
     }));
     return c.json({ nodes: [...registered, ...pending] });
+  })
+
+  // Where compute hosts' CAS chunks came from (L1 / L2 / S3 / trash) and how
+  // their L2 requests went, summed from the hourly rollup of heartbeat totals.
+  .get('/cache-nodes/tier-stats', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const window = c.req.query('window') ?? '24h';
+    if (!Object.hasOwn(CAS_TIER_WINDOWS, window)) {
+      return c.json({ error: `window must be one of ${Object.keys(CAS_TIER_WINDOWS).join(', ')}` }, 400);
+    }
+    return c.json(await readCasTierStats(window as CasTierWindow));
   })
 
   // Mint an enrollment token. The response intentionally returns no shell

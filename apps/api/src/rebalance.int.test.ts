@@ -203,6 +203,24 @@ describe('the guard queries', () => {
     expect((await drainSql(pg!)).length).toBe(1);       // work pending → rebalance stands down
   });
 
+  // A disk-cordoned host cannot receive and cannot wait out a drain (node-6 on
+  // the 90 % floor while node-5 drained for hours, 2026-09-16): it keeps the
+  // gradient running even while a drain has work.
+  const cordonedSourceSql = (p: any) => p`
+    SELECT 1 FROM hosts h
+     WHERE h.state = 'ready' AND (h.metadata->>'cordoned') = 'true'
+       AND (h.metadata->>'cordonReason') = 'disk_pressure'
+     LIMIT 1`;
+
+  dbTest('a host cordoned for disk_pressure overrides the drain gate; any other cordon does not', async () => {
+    await pg!`UPDATE hosts SET metadata = metadata || '{"cordoned": true, "cordonReason": "disk_pressure"}'::jsonb WHERE id = ${EMPTY}`;
+    expect((await cordonedSourceSql(pg!)).length).toBe(1);
+    await pg!`UPDATE hosts SET metadata = metadata || '{"cordoned": true, "cordonReason": "slow_boot"}'::jsonb WHERE id = ${EMPTY}`;
+    expect((await cordonedSourceSql(pg!)).length).toBe(0);
+    await pg!`UPDATE hosts SET metadata = metadata - 'cordoned' - 'cordonReason' WHERE id = ${EMPTY}`;
+    expect((await cordonedSourceSql(pg!)).length).toBe(0);
+  });
+
   dbTest('does NOT defer to a drained host parked awaiting an RMA', async () => {
     // The live case. node-2 was drained down to archived-only rows and then sat
     // in 'draining' indefinitely; rebalancing must resume.

@@ -70,7 +70,7 @@ sbx = client.sandboxes.create(
 )
 ```
 
-`create` also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata`. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
+`create` also accepts lifecycle timers, `ssh_keys`, `gpus`, `metadata`, and `volumes`. The first inline image build can exceed the default wait. Raise `wait_timeout_ms` for it. See [regions](../regions.md), [networking](../networking.md), and [volumes](#volumes).
 
 Each `expose` entry is `{"port": int, "public": bool}`. Read the URLs from the handle with `sbx.exposed_url(port)`.
 
@@ -201,6 +201,53 @@ Disk snapshots and clones. See [snapshots](../snapshots.md).
 | `fork()` | snapshot and clone in one call |
 | `archive()` / `backup()` / `restore_from_backup()` | cold storage |
 
+## Volumes
+
+`client.volumes` manages persistent, versioned disks. Mount them at create with `volumes=`, or on a running sandbox with `sbx.volumes`. `vol.files` works without a sandbox. The async client has the same methods, awaited. See [volumes](../volumes.md).
+
+```python
+vol = client.volumes.open("data")                      # get or create
+vol.files.write("/config.json", '{"debug": true}')
+
+sbx = client.sandboxes.create(
+    template="pt-base",
+    volumes={"/data": vol, "/models": client.volumes.get("models").read_only()},
+    wait_for_running=True,
+)
+sbx.exec("echo done > /data/result.txt")
+r = sbx.volumes.get("/data").commit()                  # durable on return
+print(r["commit_id"], r["overwritten"])
+```
+
+| `client.volumes` | |
+|---|---|
+| `open(name)` / `create(name)` | get or create; create only (`VolumeExistsError` when taken) |
+| `get(name_or_id)` | a `Volume` handle |
+| `list(limit=None, before=None, include_temporary=False)` | iterate every volume, or `.page()` for `volumes` and `next_cursor` |
+| `rename(old_name, new_name)` / `delete(name_or_id, missing_ok=False)` | rename, or delete (refused while mounted) |
+| `temp()` | a temporary volume, deleted by `close()` or on leaving `with` |
+| `limits()` | this organization's volume limits and usage |
+
+| `Volume` | |
+|---|---|
+| `files.list(path="/", recursive=False, at=None, limit=None)` / `files.stat(path, at=None)` | entries / metadata, at head or a commit or tag |
+| `files.read(path, at=None, offset=None, length=None)` / `files.read_text(path, at=None)` | bytes (optionally a range), or text |
+| `files.write(path, data, overwrite=True, mode=None)` | write one file as one commit |
+| `files.upload(overwrite=False)` | `with ... as up:` then `up.dir(src, dst)`, `up.file(src, dst)`, `up.mkdir(dst)`; the answer is on `up.result`. Data the volume already holds is not sent |
+| `files.copy(src, dst, recursive=False, overwrite=False)` / `files.move(src, dst, overwrite=False)` / `files.remove(path, recursive=False)` | change files, one commit each |
+| `history(limit=None, before=None)` / `get_commit(ref)` | `{"commits", "next_cursor"}`, newest first; one commit by id, tag, or `head` |
+| `tag(name, commit=None)` / `untag(name)` / `tags()` | pin a commit by name |
+| `restore(ref)` / `fork(name, at=None)` | make a version current again; start a new volume from one |
+| `subdir(path)` / `read_only()` | mount specs for `volumes=` and `attach` |
+| `mounts()` / `refresh()` / `rename(name)` / `delete()` | live mounts, re-read, rename, delete |
+
+| `sbx.volumes` | |
+|---|---|
+| `attach(path, volume)` / `detach(path, commit=True)` / `list()` | mount on a running sandbox, unmount (commits first), list mounts |
+| `get(path).commit()` | commit now, durable on return (`ReadOnlyMountError` on a read-only mount) |
+| `get(path).pull()` | commit, then switch to the latest version (`VolumeBusyError` with `.holders` while files are open) |
+| `get(path).info()` | mount state and uncommitted bytes |
+
 ## Templates
 
 `Template` builds a custom image. Use it inline in `create(image=...)`, or build a named, reusable template. See [templates](../templates.md) and the [declarative builder](../declarative-builder.md).
@@ -268,7 +315,6 @@ The allowlist is the security boundary: a sandbox can spend the credential again
 
 | Method | |
 |---|---|
-| `client.volumes` | `create` / `list` / `get` / `delete` / `attach` / `detach` (see [volumes](../volumes.md)) |
 | `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retry_delivery` (see [webhooks](../webhooks.md)) |
 | `client.templates` | `build` / `list` / `get` / `delete` (see [templates](../templates.md)) |
 | `client.regions.list()` | regions that can place a sandbox now |
@@ -288,12 +334,14 @@ Every SDK exception subclasses `PlatinumError`. It carries `.status`, `.body`, a
 | `ValidationError` | the request is invalid |
 | `AuthenticationError` | the API key is missing, invalid, or revoked |
 | `ForbiddenError` | the API key lacks the scope for that call |
-| `NotFoundError` | the sandbox, template, or volume does not exist |
+| `NotFoundError` | the sandbox or template does not exist |
 | `ConflictError` | the resource is in the wrong state for the call |
 | `RateLimitError` | too many requests; back off with `.retry_after_seconds` |
 | `ServerError` | the API failed |
 | `PlatinumTimeoutError` | a client deadline or a wait helper expired |
 | `PlatinumConnectionError` | the connection failed; the original error is on `__cause__` |
+
+Volume calls raise subclasses keyed on `.code`: `VolumeNotFoundError` (a `NotFoundError`), `VolumeExistsError`, `VolumeBusyError` (with `.holders` and `.mounts`), `ReadOnlyMountError` (all `ConflictError`), `QuotaExceededError` (a `ForbiddenError`, with `.limit` and `.max`), and `CommitFailedError` (a `ServerError`, always safe to retry). See [volume errors](../volumes.md#errors).
 
 The SDK does not retry. Handle `RateLimitError` yourself.
 

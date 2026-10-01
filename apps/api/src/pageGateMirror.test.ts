@@ -102,6 +102,16 @@ const MIRRORS: Array<{
     host: 'isGuestIPConflictRefusal',
     incident: '2026-09-02 — a resume refusal filed twice at warn still raised a production Error',
   },
+  {
+    cp: 'isDataDiskHeadroomDeferral',
+    host: 'isDataDiskHeadroomDeferral',
+    incident: '2026-09-16/17 — node-6 filled to 100% under running guests; a backup deferred for headroom must not page from either side',
+  },
+  {
+    cp: 'isTransientCasGcAbort',
+    host: 'isTransientCasGcAbort',
+    incident: '2026-09-27..30 — every host\'s cas.gc aborted fail-closed on a nightly S3 stall and paged; the next run succeeded',
+  },
 ];
 
 /** Every predicate the CP actually uses to downgrade a failure below 'error'. */
@@ -205,5 +215,65 @@ describe('the gate itself', () => {
     // route around every mirror in this file.
     const sites = [...GO_MAIN_CODE.matchAll(/captureErr\(fmt\.Errorf\("host-command/g)];
     expect(sites.length).toBe(1);
+  });
+});
+
+// ── AND THE CONTROL PLANE MUST AGREE WITH ITSELF ───────────────────────────
+//
+// The four incidents above are all CP-vs-host. The fifth, prod 2026-09-22, was
+// CP-vs-CP — two gates in ONE handler, api/hosts.ts, disagreeing about ONE
+// request. A `sandbox.start` that lost the race to its own delete filed:
+//
+//   cmd_failed_benign / warn    ← the command arm, which asks isBenignCommandFailure
+//   failed_start     / error    ← the state arm, which never asked
+//
+// So the benign classifier was working and the page fired anyway, from fifteen
+// lines further down the same function. Worse than noise: reconciler.ts counts
+// `kind='failed_start' AND severity='error'` per host to decide a drain, so a
+// sandbox somebody deliberately deleted votes to cordon a healthy host.
+//
+// Both arms report the SAME command outcome, so both must consult the same
+// benign judgement. This proves they do.
+describe('the two paging arms inside api/hosts.ts agree', () => {
+  // The state arm: from the `failed-start` branch to the end of its recordHostEvent.
+  // Anchored on isGuestIpConflict, not on the `failed-start` string: that string
+  // also opens the synthetic ch_died arm earlier in the same handler, and
+  // anchoring there silently measured the wrong block (it passed while the real
+  // arm was unguarded).
+  const stateArm = (() => {
+    const start = CP_HOSTS.indexOf('const ipConflict = isGuestIpConflict(');
+    expect(start).toBeGreaterThan(-1);
+    const evt = CP_HOSTS.indexOf('recordHostEvent({', start);
+    expect(evt).toBeGreaterThan(-1);
+    const arm = CP_HOSTS.slice(start, CP_HOSTS.indexOf('});', evt));
+    // Prove we framed the arm we mean: it is the one that files failed_start.
+    expect(arm).toContain(`: 'failed_start'`);
+    return arm;
+  })();
+
+  test('the failed_start arm consults the benign classifier', () => {
+    // The omission that caused this. Without it the arm is blind to every
+    // benign race the command arm already knows about.
+    expect(stateArm).toContain('isBenignCommandFailure(');
+  });
+
+  test('and that judgement actually reaches its severity, not just a local', () => {
+    // A computed-but-unused predicate would pass the check above and page anyway.
+    const sev = /severity:\s*\(([^)]*)\)\s*\?\s*'warn'\s*:\s*'error'/.exec(stateArm);
+    expect(sev).not.toBeNull();
+    const operands = sev![1];
+    expect(operands).toMatch(/benign/i);
+    // The judgements that were already wired must stay wired.
+    expect(operands).toContain('ipConflict');
+    expect(operands).toContain('tenantFault');
+  });
+
+  test('the command arm still consults it too — neither side may drift', () => {
+    const cmdArm = CP_HOSTS.slice(
+      CP_HOSTS.indexOf('const benign = isBenignCommandFailure('),
+      CP_HOSTS.indexOf(`kind: benign || deferredDelete ? 'cmd_failed_benign' : 'cmd_failed'`),
+    );
+    expect(cmdArm).toContain('isBenignCommandFailure(');
+    expect(cmdArm.length).toBeGreaterThan(0);
   });
 });

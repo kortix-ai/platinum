@@ -6,7 +6,21 @@ import { test, expect } from 'bun:test';
 import { readBillingHealth, resetBillingHealthCache } from './billingHealth';
 
 const src = await Bun.file(new URL('./server.ts', import.meta.url)).text();
-const metricsFn = src.slice(src.indexOf("app.get('/metrics'"), src.indexOf("app.get('/metrics'") + 40_000);
+// THE WINDOW ENDS AT THE NEXT ROUTE, NOT AT A CHARACTER COUNT.
+//
+// It used to be a fixed 40,000 characters from the start of the handler. A
+// handler that grew past that length silently cut the tail off, and the
+// assertions below then reported that gauges declared AFTER the cut were "not
+// exposed" -- a test failing because it stopped reading, not because anything
+// regressed. Anchored on the next top-level route registration instead, with
+// both ends asserted so a rename fails loudly rather than widening the slice
+// to the rest of the file.
+const metricsStart = src.indexOf("app.get('/metrics'");
+const metricsEnd = src.indexOf('\napp.', metricsStart + 20);
+if (metricsStart < 0 || metricsEnd <= metricsStart) {
+  throw new Error('billingObservability: could not bound the /metrics handler in server.ts');
+}
+const metricsFn = src.slice(metricsStart, metricsEnd);
 // The health SQL itself now lives in its own module behind a TTL cache; the
 // gauge LINES stay in the handler, so the two are asserted against different
 // sources on purpose.

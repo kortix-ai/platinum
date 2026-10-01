@@ -94,6 +94,7 @@ async function stoppedSbx(
       snap_refs_descriptor_key = ${o.refs === false ? null : `${prefix}/resume-v2.json`},
       snap_refs_descriptor_etag = ${o.refs === false ? null : 'descriptor-etag'},
       snap_refs_generation = ${o.refs === false ? null : generation},
+      snap_capture_token = ${o.refs === false ? null : `cmd_capture_${id}`},
       snap_refs_uploaded_at = ${o.refs === false ? null : pg!`now()`}
     WHERE id = ${id}`;
   return id;
@@ -172,6 +173,10 @@ const hostAlloc = async (id: string) =>
 const cmdOps = async (hostId: string): Promise<string[]> =>
   (await pg!`SELECT op FROM host_commands WHERE host_id = ${hostId} ORDER BY created_at`).map((r: any) => r.op);
 
+const commandPayload = async (hostId: string, op: string): Promise<any> =>
+  (await pg!`SELECT payload FROM host_commands WHERE host_id = ${hostId} AND op = ${op}
+             ORDER BY created_at DESC LIMIT 1`)[0]?.payload;
+
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(8);
@@ -222,6 +227,12 @@ describe('cross-host resume: the migrate actually runs', () => {
           && (await cmdOps(tgt)).includes('sandbox.start');
       });
       expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
+      await waitUntil('source cleanup command with incarnation fence', async () =>
+        (await cmdOps(src)).includes('sandbox.delete_dir'));
+      expect(await commandPayload(src, 'sandbox.delete_dir')).toMatchObject({
+        sandboxId: id,
+        expectedCaptureToken: `cmd_capture_${id}`,
+      });
       // migrateSandbox's claim stamps this; it is only reachable from
       // 'running'/'stopped', so its presence is the state transition that used
       // to be impossible.
@@ -520,6 +531,21 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
 });
 
 describe('cross-host resume: concurrency', () => {
+  for (const state of ['starting', 'unarchiving', 'migrating']) {
+    dbTest(`a resume observing an existing ${state} claim returns the typed conflict`, async () => {
+      const src = await readyHost(uniqFamily());
+      const id = await stoppedSbx(src);
+      await pg!`UPDATE sandboxes SET state = ${state} WHERE id = ${id}`;
+      const before = await hostAlloc(src);
+      const response = await resume(id);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: 'in_progress', state });
+      expect((await sbxRow(id)).state).toBe(state);
+      expect(await hostAlloc(src)).toEqual(before);
+      expect(await cmdOps(src)).toEqual([]);
+    });
+  }
+
   dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {
     // The claim at the top of /resume is the serializer. One caller owns the
     // fail-closed decision; the other gets 409, and neither books the invalid

@@ -540,6 +540,237 @@
       "when": 1788998717538,
       "tag": "0085_billing_fence_storage_null",
       "breakpoints": true
+    },
+    {
+      "idx": 86,
+      "version": "7",
+      "when": 1789180912781,
+      "tag": "0086_usage_export_outbox",
+      "breakpoints": true
+    },
+    {
+      "idx": 87,
+      "version": "7",
+      "when": 1789181658858,
+      "tag": "0087_usage_export_retention",
+      "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "7",
+      "when": 1789224028341,
+      "tag": "0088_juicefs_recovery_handoffs",
+      "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "7",
+      "when": 1789224030467,
+      "tag": "0089_juicefs_transport_closures",
+      "breakpoints": true
+    },
+    {
+      "idx": 90,
+      "version": "7",
+      "when": 1789224032521,
+      "tag": "0090_juicefs_transport_closure_live_witness",
+      "breakpoints": true
+    },
+    {
+      "idx": 91,
+      "version": "7",
+      "when": 1789224034535,
+      "tag": "0091_juicefs_transport_closure_freeze",
+      "breakpoints": true
+    },
+    {
+      "idx": 92,
+      "version": "7",
+      "when": 1789224036844,
+      "tag": "0092_juicefs_runtime_recovery_abort",
+      "breakpoints": true
+    },
+    {
+      "idx": 93,
+      "version": "7",
+      "when": 1789224038947,
+      "tag": "0093_juicefs_transport_closure_supersede",
+      "breakpoints": true
+    },
+    {
+      "idx": 94,
+      "version": "7",
+      "when": 1789224040815,
+      "tag": "0094_juicefs_recovery_participants",
+      "breakpoints": true
+    },
+    {
+      "idx": 95,
+      "version": "7",
+      "when": 1789224042925,
+      "tag": "0095_juicefs_recovery_obligation_kinds",
+      "breakpoints": true
+    },
+    {
+      "idx": 96,
+      "version": "7",
+      "when": 1789224044903,
+      "tag": "0096_juicefs_recovery_rounds",
+      "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "7",
+      "when": 1789224046994,
+      "tag": "0097_juicefs_recovery_maintenance_gate",
+      "breakpoints": true
+    },
+    {
+      "idx": 98,
+      "version": "7",
+      "when": 1789224049320,
+      "tag": "0098_juicefs_recovery_absence_evidence",
+      "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1789224051632,
+      "tag": "0099_schema_snapshot_resync",
+      "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1789467736487,
+      "tag": "0100_juicefs_usage_batch_capability",
+      "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1789584138742,
+      "tag": "0101_snap_refs_capture_token",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1789663200589,
+      "tag": "0102_sandbox_billable_since",
+      "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1789749600589,
+      "tag": "0103_storage_nodes",
+      "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1789772291873,
+      "tag": "0104_volume_product_kind",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1789787193267,
+      "tag": "0105_volume_barriers",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1789800007221,
+      "tag": "0106_node_cache_generation",
+      "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "7",
+      "when": 1789812743498,
+      "tag": "0107_host_cas_tier_stats",
+      "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1789825084011,
+      "tag": "0108_volume_metering",
+      "breakpoints": true
+    },
+    {
+      "idx": 109,
+      "version": "7",
+      "when": 1789843756955,
+      "tag": "0109_juicefs_environment_namespaces",
+      "breakpoints": true
+    },
+    {
+      "idx": 110,
+      "version": "7",
+      "when": 1789921793038,
+      "tag": "0110_multiregion_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "7",
+      "when": 1790198763833,
+      "tag": "0111_vol_v1",
+      "breakpoints": true
+    },
+    {
+      "idx": 112,
+      "version": "7",
+      "when": 1790228027802,
+      "tag": "0112_vol_v1_hardening",
+      "breakpoints": true
+    },
+    {
+      "idx": 113,
+      "version": "7",
+      "when": 1790233425079,
+      "tag": "0113_vol_v1_hardening_2",
+      "breakpoints": true
+    },
+    {
+      "idx": 114,
+      "version": "7",
+      "when": 1790266436494,
+      "tag": "0114_vol_fast_commit",
+      "breakpoints": true
+    },
+    {
+      "idx": 115,
+      "version": "7",
+      "when": 1790374027394,
+      "tag": "0115_host_unarchive_refs_v",
+      "breakpoints": true
+    },
+    {
+      "idx": 116,
+      "version": "7",
+      "when": 1790510255247,
+      "tag": "0116_vol_sync_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 117,
+      "version": "7",
+      "when": 1790692505663,
+      "tag": "0117_sandbox_auto_resume",
+      "breakpoints": true
+    },
+    {
+      "idx": 118,
+      "version": "7",
+      "when": 1790786640455,
+      "tag": "0118_topup_notice_delivery",
+      "breakpoints": true
     }
   ]
 }

@@ -41,6 +41,9 @@ func caseBody(t *testing.T, src, op string) string {
 	if end := strings.Index(rest, "\n\tcase \""); end >= 0 { // next case at the same indent
 		rest = rest[:end]
 	}
+	if end := strings.Index(rest, "\n\tdefault:"); end >= 0 { // last case before the default
+		rest = rest[:end]
+	}
 	return rest
 }
 
@@ -130,7 +133,7 @@ func funcBody(t *testing.T, src, decl string) string {
 func TestTapCreatingPathsApplyThePolicyBeforeTheGuestCanReachTheNetwork(t *testing.T) {
 	for _, tc := range []struct{ file, decl, gate string }{
 		{"main.go", "func startVM(", "launchCH("},
-		{"pause.go", "func loadAndResume(", "launchCH("},
+		{"pause.go", "func loadAndResumeLocked(", "launchCH("},
 		{"snapshot.go", "func restoreVM(", "launchCH("},
 		{"snapshot.go", "func restoreClone(", "attachTAPBridge("},
 	} {

@@ -1,6 +1,52 @@
 # platinum-sdk changelog
 
-## Unreleased
+## 0.5.0
+
+### Added
+- **Volumes**, sync and async. `client.volumes.open/create/get/list/delete/rename/temp/limits`
+  return a `Volume` with `files.list/stat/read/read_text/write/upload/copy/move/remove`
+  (no sandbox needed), `history`, `tag`, `untag`, `tags`, `restore`, `fork` and `mounts`.
+  `with client.volumes.temp() as vol:` / `async with dn.volumes.temp() as vol:`.
+  Mount with `sandboxes.create(volumes={"/data": vol.subdir("/u").read_only()})` or
+  `sbx.volumes.attach()`; commit and pull with `sbx.volumes.get("/data").commit()`.
+  Typed errors: `VolumeNotFoundError`, `VolumeExistsError`, `VolumeBusyError`,
+  `QuotaExceededError`, `ReadOnlyMountError`, `CommitFailedError`.
+
+### Removed
+- **`client.volumes`** (sync and async), its Git workspace helpers,
+  `JuicefsManualRecoveryRequiredError`, the `VOLUME_GIB_BYTES` / `volume_gib_to_bytes` /
+  `volume_size_gib` helpers, the `volume_ids` / `volumes` create arguments, and the
+  `volume_policy` argument on `fork()` / `clone()`. The volume API they wrapped is gone;
+  a new volumes surface replaces it in a later release.
+
+## 0.4.0
+
+### Added
+- **Atomic file replace** — `sandbox.files.replace_file(path, body)`, sync and
+  async, writes a temporary file in the same directory, fsyncs it, then renames it over the
+  target, so readers never see a partial write. An older control plane raises
+  `AtomicReplaceUnsupportedError` instead of silently doing an ordinary write.
+- **Volumes** — `client.volumes`, sync and async. Lifecycle (`create`, `limits`, `list`,
+  `get`, `get_by_name`, `rename`, `resize`, `delete`), attachment (`attachments`,
+  `attach`, `detach`), snapshots (`create_snapshot`, `list_snapshots`,
+  `restore_snapshot`, `delete_snapshot`), durability (`sync_status`, `barrier`,
+  `get_barrier`), `reconcile_usage`, and file access (`upload`, `download`,
+  `download_stream`, `stat`, `list_files`, `mkdir`, `delete_file`, `copy`, `move`,
+  `presign`).
+  - JuiceFS lifecycle mutations are **durable asynchronous operations**: they return an
+    operation to poll with `wait_operation` / `get_operation` rather than completing
+    inline.
+  - **No idempotency key needed from the caller.** The client generates one per call when
+    none is supplied and never retries a request itself. The key a call used is on a failed
+    request's error as `err.idempotency_key`, and on a durability barrier's receipt; pass
+    it back to recover that same request. Supply your own only when a retry must survive a
+    process restart.
+  - `get_or_create(name, ...)` returns the volume with that name, or creates it and waits
+    for the create to finish.
+  - An operation fenced as `manual_required` raises
+    `JuicefsManualRecoveryRequiredError` instead of being polled forever.
+  - `limits()` reports the organization's effective capacity policy. Read it rather than
+    hardcoding a maximum, which drifts the moment an operator moves the limit.
 
 ### Added
 - **Managed processes** — `sandbox.process`, sync and async. A process started here is

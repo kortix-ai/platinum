@@ -361,19 +361,32 @@ export function settlementsFromRows(args: {
   computeSecs: number;
   storageFromMs: number;
   storageSecs: number;
+  /**
+   * Where the settlement ends. `toMs` is the shared default; the two optional
+   * per-resource overrides exist because a clamped compute interval and an
+   * unclamped storage one on the SAME sandbox end at different instants once
+   * the watermark advances only to what was billed. A segment's settled_through
+   * has to be the base the next settlement continues from — that equality IS
+   * the planner's continuity test — so a shared end would read as a gap and
+   * close and reopen a segment every cycle for anything in catch-up.
+   */
   toMs: number;
+  computeToMs?: number;
+  storageToMs?: number;
   shape: { cpu: number | null; ramMb: number | null; diskGb: number | null };
   prices: { cpu: number; ram: number; storage: number };
 }): ResourceSettlement[] {
   const out: ResourceSettlement[] = [];
   const pick = (classes: string[]) => args.rows.filter((r) => classes.includes(r.sizeClass));
+  const computeTo = args.computeToMs ?? args.toMs;
+  const storageTo = args.storageToMs ?? args.toMs;
 
   const compute = pick(['cpu', 'ram_gib']);
   if (compute.length > 0 && args.computeSecs > 0) {
     out.push({
       kind: 'compute',
       fromMs: args.computeFromMs,
-      toMs: args.toMs,
+      toMs: computeTo,
       secs: args.computeSecs,
       cpuSecs: compute.filter((r) => r.sizeClass === 'cpu').reduce((a, r) => a + Number(r.quantity), 0),
       ramGibSecs: compute.filter((r) => r.sizeClass === 'ram_gib').reduce((a, r) => a + Number(r.quantity), 0),
@@ -389,7 +402,7 @@ export function settlementsFromRows(args: {
     out.push({
       kind: 'storage',
       fromMs: args.storageFromMs,
-      toMs: args.toMs,
+      toMs: storageTo,
       secs: args.storageSecs,
       cpuSecs: 0, ramGibSecs: 0,
       storageGibSecs: storage.reduce((a, r) => a + Number(r.quantity), 0),

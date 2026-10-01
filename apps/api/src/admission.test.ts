@@ -94,3 +94,46 @@ test('SOURCE GUARD: the peak is recorded so the ceiling can be tightened', () =>
   expect(src).toContain('inFlightPeak');
   expect(src).toContain('registerInFlightProbe');
 });
+
+// ── The memory-admission valve — the OTHER dimension of admission control ────
+//
+// MAX_INFLIGHT above bounds the COUNT of in-flight requests. It did not stop
+// the 2026-09-18 OOM shape and structurally cannot: the retained bytes were
+// INCOMING request bodies buffered in Socket._readableState (Bun has no
+// server-side body backpressure), and the growth was driven by allocation
+// CHURN, not by the in-flight count — the cgroup climbed 0.23 → 5.45 GB in four
+// seconds with inFlight in single digits. So a second gate keys on MEMORY: once
+// the cgroup is over the engage fraction, customer WRITES (the body flood) are
+// shed with a braked 503 + Connection: close so the armed handover can land
+// before the kill. Pure logic is covered in memoryAdmission.test.ts; here we
+// guard the WIRING in server.ts, which the unit tests cannot see.
+
+test('SOURCE GUARD: the memory valve sheds writes AFTER MAX_INFLIGHT and BEFORE the slot', () => {
+  const src = require('fs').readFileSync(`${import.meta.dir}/server.ts`, 'utf8');
+  const gate = src.slice(src.indexOf('const drainExempt ='), src.indexOf('try { await next(); }'));
+  const code = gate.split('\n').filter((l: string) => !l.trim().startsWith('//')).join('\n');
+  // The valve is wired on the real admission path, gated on both the latch and
+  // the write-shape predicate (never sheds reads or fleet control).
+  expect(code).toContain('memoryShedEngaged()');
+  expect(code).toContain('isShedableWrite(c.req.method, path)');
+  expect(code).toMatch(/memoryShedEngaged\(\)\s*&&\s*isShedableWrite/);
+  // Connection: close — tear the flood's keep-alive sockets down so their
+  // buffered bodies are freed instead of reused for the next write.
+  expect(code).toMatch(/c\.header\('Connection',\s*'close'\)/);
+  // Ordering: the memory shed comes AFTER the count gate (memory is the more
+  // urgent, last-line refusal) and BEFORE the counter, so a shed request — like
+  // a count-shed one — occupies no admission slot it was refused.
+  expect(code.indexOf('MAX_INFLIGHT')).toBeLessThan(code.indexOf('memoryShedEngaged()'));
+  expect(code.indexOf('memoryShedEngaged()')).toBeLessThan(code.indexOf('inFlight++'));
+  // It counts each refusal for the metric/counter.
+  expect(code).toContain('countMemoryShed()');
+});
+
+test('SOURCE GUARD: the fast loop is the single writer of the valve latch', () => {
+  // The request path only READS memoryShedEngaged(); the latch is updated in one
+  // place — the memory sample loop — so there is no per-request race to set it.
+  const mw = require('fs').readFileSync(`${import.meta.dir}/memoryWatch.ts`, 'utf8');
+  expect(mw).toContain('updateMemoryShedLatch(');
+  const srv = require('fs').readFileSync(`${import.meta.dir}/server.ts`, 'utf8');
+  expect(srv).not.toContain('updateMemoryShedLatch');
+});

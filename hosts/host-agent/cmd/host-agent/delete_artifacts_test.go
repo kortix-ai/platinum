@@ -31,7 +31,9 @@ func TestDeleteRemovesLocalArchiveTarball(t *testing.T) {
 	mustMkFile(t, archTar, "fake archive tarball")
 	mustMkFile(t, backupTar, "fake backup tarball")
 
-	removeSandboxLocalArtifacts(id)
+	if err := removeSandboxLocalArtifacts(id); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, p := range []string{jail, snaps, archTar, backupTar} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
@@ -48,7 +50,9 @@ func TestDeleteArtifactsIdempotent(t *testing.T) {
 	dataRoot = t.TempDir()
 	defer func() { dataRoot = prev }()
 	// Nothing on disk — must not panic / must not error.
-	removeSandboxLocalArtifacts("sbx_never_existed")
+	if err := removeSandboxLocalArtifacts("sbx_never_existed"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestDeleteArtifactsIsIDScoped guards that removeSandboxLocalArtifacts refuses a
@@ -70,7 +74,9 @@ func TestDeleteArtifactsIsIDScoped(t *testing.T) {
 	removeSandboxLocalArtifacts("../../etc")
 	removeSandboxLocalArtifacts("a/b")
 
-	removeSandboxLocalArtifacts(victim)
+	if err := removeSandboxLocalArtifacts(victim); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := os.Stat(victimTar); !os.IsNotExist(err) {
 		t.Fatalf("victim tarball should be gone")

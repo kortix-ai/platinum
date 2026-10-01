@@ -214,6 +214,7 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 	var firstErr error
 	var errMu sync.Mutex
 	var fetched, hits int
+	var throttled bool
 
 	for i, sha := range manifest.Chunks {
 		if ctx.Err() != nil {
@@ -222,6 +223,7 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 		// Pause inside the loop too — if a spawn burst starts we stop
 		// adding new S3 GETs but let in-flight ones finish.
 		if w.throttle() {
+			throttled = true
 			break
 		}
 		localPath := LocalChunkPath(sha)
@@ -254,6 +256,11 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if throttled {
+		// Run must not advertise a partially cached target as warmed. A later
+		// heartbeat re-enqueues it and existing chunks make that retry cheap.
+		return errors.New("prefetch paused by host pressure")
 	}
 	log.Printf("[cas-warmer] template=%s chunks=%d already_cached=%d fetched=%d", t.TemplateID, manifest.ChunkCount, hits, fetched)
 	return nil

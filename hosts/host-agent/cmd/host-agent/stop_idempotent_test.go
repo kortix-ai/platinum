@@ -210,8 +210,14 @@ func TestStopOwnershipRevalidatedAfterUploadLock(t *testing.T) {
 	body := string(src)
 	lockAt := strings.Index(body, "mu.Lock()")
 	checkAt := strings.Index(body, "validateStopOwnershipAfterWait(sandboxID, v)")
-	quiesceAt := strings.Index(body, "quiesceSharedVolumesForPause(sandboxID, v)")
-	if lockAt < 0 || checkAt < lockAt || quiesceAt < checkAt {
-		t.Fatalf("stop ownership must be revalidated after the upload wait and before shared-volume/VM mutation (lock=%d check=%d quiesce=%d)", lockAt, checkAt, quiesceAt)
+	pauseAt := strings.Index(body, "func pauseAndSave(")
+	mutateAt := -1
+	if pauseAt >= 0 {
+		if i := strings.Index(body[pauseAt:], `os.RemoveAll(snapDir)`); i >= 0 {
+			mutateAt = pauseAt + i
+		}
+	}
+	if lockAt < 0 || checkAt < lockAt || mutateAt < checkAt {
+		t.Fatalf("stop ownership must be revalidated after the upload wait and before VM mutation (lock=%d check=%d mutate=%d)", lockAt, checkAt, mutateAt)
 	}
 }

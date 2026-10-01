@@ -86,8 +86,12 @@ async function installFailure(table: 'billing_events' | 'billing_usage_period_or
   };
 }
 
-for (const stage of ['billing_events', 'billing_usage_period_org', 'billing_usage_period_user', 'credit_ledger', 'credit_accounts', 'billing_request_watermarks'] as const) {
-  dbTest(`a ${stage} failure rolls back usage, accrual, debit, balance and receipt together`, async () => {
+// Two contracts, one per side of the database split (db/ownership.ts).
+//
+// REGIONAL stages (the usage row, the receipt): the settlement transaction is
+// one unit, and a failure in it rolls back everything, exactly as before.
+for (const stage of ['billing_events', 'billing_request_watermarks'] as const) {
+  dbTest(`a ${stage} failure rolls back usage and receipt together`, async () => {
     const b = batch();
     const before = await totals(b);
     const remove = await installFailure(stage, b);
@@ -103,7 +107,42 @@ for (const stage of ['billing_events', 'billing_usage_period_org', 'billing_usag
     expect(after.ledger - before.ledger).toBe(1);
   });
 }
-
+// GLOBAL stages (period accrual, the ledger, the balance): those writes live
+// in the home region's database and are applied through the settlement
+// outbox AFTER the receipt commits. A failure there leaves the receipt
+// committed and the money owed in the outbox with the error recorded; it is
+// applied exactly once as soon as it can be, and a replay of the receipt is a
+// no-op that ships it. Money is never lost and never applied twice; it is
+// late, by design, when the home database is unreachable.
+for (const stage of ['billing_usage_period_org', 'billing_usage_period_user', 'credit_ledger', 'credit_accounts'] as const) {
+  dbTest(`a ${stage} failure keeps the receipt, holds the money in the outbox, and applies it once when it can`, async () => {
+    const b = batch();
+    const before = await totals(b);
+    const remove = await installFailure(stage, b);
+    try {
+      expect(await settleRequestBucket(b)).toBe(3);            // the receipt committed
+    } finally {
+      await remove();
+    }
+    const held = await totals(b);
+    expect(held.receipts - before.receipts).toBe(1);           // regional side is done
+    expect(held.quantity - before.quantity).toBe(3);
+    expect(held.ledger).toBe(before.ledger);                   // global side is NOT applied yet
+    expect(held.balance).toBe(before.balance);
+    const pending = await pg!`SELECT count(*)::int AS n, bool_or(last_error IS NOT NULL) AS errored
+                               FROM billing_settlement_outbox WHERE key LIKE ${'requests:' + b.id + ':%'} AND shipped_at IS NULL`;
+    expect(pending[0].n).toBeGreaterThan(0);
+    expect(pending[0].errored).toBe(true);
+    // The replay ships what the interrupted attempt owed, once.
+    expect(await settleRequestBucket(b)).toBe(0);
+    const after = await totals(b);
+    expect(after.ledger - before.ledger).toBe(1);
+    expect(after.balance).toBe(before.balance - 21);
+    expect(after.org_accrued - before.org_accrued).toBe(21);
+    expect(await settleRequestBucket(b)).toBe(0);              // and never again
+    expect(await totals(b)).toEqual(after);
+  });
+}
 dbTest('a successful COMMIT with a lost client acknowledgement replays through the receipt without a second charge', async () => {
   const b = batch();
   const control = requestSettlementDb as any;
@@ -121,8 +160,17 @@ dbTest('a successful COMMIT with a lost client acknowledgement replays through t
   }
   const committed = await totals(b);
   expect(committed.receipts).toBeGreaterThan(0);
+  // The interrupted attempt committed the receipt but never shipped the money
+  // it owed (the throw landed between COMMIT and the ship). The replay is a
+  // no-op for usage — and ships that money, once.
   expect(await settleRequestBucket(b)).toBe(0);
-  expect(await totals(b)).toEqual(committed);
+  const settled = await totals(b);
+  expect(settled.quantity).toBe(committed.quantity);
+  expect(settled.receipts).toBe(committed.receipts);
+  expect(settled.ledger).toBe(committed.ledger + 1);
+  expect(settled.balance).toBe(committed.balance - 21);
+  expect(await settleRequestBucket(b)).toBe(0);
+  expect(await totals(b)).toEqual(settled);
 });
 
 dbTest('a lost acknowledgement leaves the RequestBuffer batch pending; retry plus traffic arriving during it records five requests once', async () => {
@@ -180,4 +228,51 @@ dbTest('an already-settled accumulator-only receipt replays harmlessly after exp
   expect(await settleRequestBucket(b)).toBe(0);
   const [receipt] = await pg!`SELECT quantity FROM billing_request_watermarks WHERE id = ${b.id}`;
   expect(Number(receipt.quantity)).toBe(2);
+});
+
+dbTest('a stream reclaimed under admission pressure charges every request exactly once, under a second receipt', async () => {
+  // Reclamation drops a stream that holds nothing and lets the same policy open
+  // a fresh receipt later. That is only safe if the money agrees: each request
+  // billed once, no receipt rewritten, and two distinct ledger idempotency keys
+  // so a redelivery of either cannot apply twice.
+  let now = Date.parse('2026-09-08T12:00:00.000Z');
+  const sandboxId = next('sbx_reclaim');
+  const p: RequestPolicy = { sandbox_id: sandboxId, org_id: org, user_id: 'user_reclaim',
+    ts: '2026-09-08T12:00:00.000Z', unit: 11, rows_enabled: true, accumulators: true, enforced: true };
+  // A one-stream buffer, so the second policy key can only be admitted by
+  // reclaiming the first — inside the same hour the stamp belongs to.
+  const queue = new RequestBuffer(settleRequestBucket, () => now,
+    { streams: 1, perOrg: 1, page: 256, flushMs: 5_000, maxQuantity: 1_000_000_000 });
+  queue.reserve(p).served(); queue.reserve(p).served();
+  await queue.flush();
+  const [first] = await pg!`SELECT id, quantity FROM billing_request_watermarks
+    WHERE org_id = ${org} AND sandbox_id = ${sandboxId}`;
+
+  // Another sandbox needs the only slot; the settled stream is reclaimed.
+  now += 60_000;
+  const other = next('sbx_other');
+  queue.reserve({ ...p, sandbox_id: other }).served();
+  await queue.flush();
+  expect(queue.diagnostics().reclaimed).toBeGreaterThan(0);
+
+  // The original sandbox comes back inside the same hour and settles again.
+  now += 60_000;
+  queue.reserve(p).served(); queue.reserve(p).served(); queue.reserve(p).served();
+  await queue.flush();
+
+  const receipts = await pg!`SELECT id, quantity FROM billing_request_watermarks
+    WHERE org_id = ${org} AND sandbox_id = ${sandboxId} ORDER BY quantity`;
+  const keys = await pg!`SELECT idempotency_key, amount_micros FROM credit_ledger
+    WHERE org_id = ${org} AND metadata->>'sandboxId' = ${sandboxId} ORDER BY created_at`;
+  const [rolled] = await pg!`SELECT COALESCE(sum(quantity), 0)::bigint AS quantity
+    FROM billing_events WHERE org_id = ${org} AND sandbox_id = ${sandboxId}`;
+
+  // Two receipts, not one rewritten: the first is final at the quantity it had.
+  expect(receipts.map(r => Number(r.quantity))).toEqual([2, 3]);
+  expect(receipts.map(r => r.id)).toContain(first.id);
+  expect(Number(first.quantity)).toBe(2);
+  expect(new Set(keys.map(k => k.idempotency_key)).size).toBe(keys.length);
+  // Five requests captured, five billed, once each.
+  expect(Number(rolled.quantity)).toBe(5);
+  expect(keys.reduce((n, k) => n + Math.abs(Number(k.amount_micros)), 0)).toBe(5 * 11);
 });

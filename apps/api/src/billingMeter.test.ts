@@ -7,13 +7,14 @@
 // verbatim below, and the meter must agree with them bit for bit across a wide
 // randomised input space plus every edge case the old code had a branch for.
 // If anyone ever "simplifies" the rounding or the /3600, this goes red.
-import { test, expect } from 'bun:test';
+import { test, expect, describe } from 'bun:test';
 import {
   MAX_SAMPLE_SECS, num, boundedSecs, computeSampleSecs,
   meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
   meterCpuMicros, meterRamMicros, meterStorageMicros, microsForClass,
   MAX_SAMPLE_REQUESTS, meterRequestDelta, meterRequestMicros,
   type SamplePrices, type MeterShape,
+  parkedFloorMs,
 } from './billingMeter';
 
 // ── the ORIGINAL expressions, copied verbatim from the pre-extraction code ──
@@ -222,4 +223,16 @@ test('requests price is per request — microsForClass must not apply the storag
   expect(meterRequestMicros(100, prices)).toBe(700);
   // The distinction that costs 3600x if it is ever collapsed.
   expect(microsForClass('requests', 3600, prices)).not.toBe(microsForClass('storage', 3600, prices));
+});
+
+describe('parkedFloorMs', () => {
+  test('the later of the resume epoch and billable_since; absent values impose nothing', () => {
+    expect(parkedFloorMs(null, null)).toBeNull();
+    expect(parkedFloorMs(1_000, null)).toBe(1_000);
+    expect(parkedFloorMs(null, 2_000)).toBe(2_000);
+    expect(parkedFloorMs(3_000, 2_000)).toBe(3_000);
+    expect(parkedFloorMs(1_000, 2_000)).toBe(2_000);
+    expect(parkedFloorMs(Number.NaN, 2_000)).toBe(2_000);
+    expect(parkedFloorMs(1_000, Number.NaN)).toBe(1_000);
+  });
 });

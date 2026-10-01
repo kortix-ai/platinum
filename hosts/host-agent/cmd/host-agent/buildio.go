@@ -617,12 +617,28 @@ func releaseBuildSlot() { <-buildGate }
 // STILL MORE archives: a self-reinforcing storm that pegged all 48 cores and
 // starved guest boots into runtime_not_ready_timeout (the 2026-07-21 incident).
 //
-// Cap = 2 (shared across archive AND backup, since both hit the same disk+NIC):
-// enough that two tenants' captures make progress, few enough that concurrent
-// uploads each get real NIC bandwidth and finish within their deadline. Excess
-// ops queue on the channel — each runs in its own command goroutine (handle()),
-// so nothing user-facing blocks; the capture just completes a little later.
-var archiveGate = make(chan struct{}, 2)
+// Cap = 4 (shared across archive AND backup, since both hit the same disk+NIC).
+// Excess ops queue on the channel — each runs in its own command goroutine
+// (handle()), so nothing user-facing blocks; the capture just completes later.
+//
+// It was 2 until 2026-09-24, and 2 had stopped covering demand. Every running
+// sandbox is backed up hourly, so a host needs one backup per running sandbox
+// per hour. Measured on prod that evening (host_commands, 90 min):
+//
+//	host   running   achieved/h   backup p50   p90
+//	.121      60        22.7        4.1 min   5.1 min
+//	.124      58        22.7
+//	.125      49        26.0
+//	.126      60        24.7
+//
+// 2 slots x ~4 min is ~29/h at best against 49-60/h of demand, so copies aged
+// to the 6 h backup_stale line on every busy host (12 sandboxes at once). The
+// 4 minutes are not NIC: ~2 GB in 4 min is ~8 MB/s. They are `zstd -T2` plus
+// the verify pass, both at nice 19 on hosts idling at 35-55% of 240 vCPU, so a
+// wider gate buys throughput instead of contention. The NIC bound below still
+// holds at 8, far under the ~21 that stormed, and each backup's reflink still
+// waits on reflinkGate, which this does not widen.
+var archiveGate = make(chan struct{}, 4)
 
 func acquireArchiveSlot() { archiveGate <- struct{}{} }
 func releaseArchiveSlot() { <-archiveGate }
@@ -636,7 +652,7 @@ func releaseArchiveSlot() { <-archiveGate }
 // one deadlines and RECOVERY ITSELF fails, the same shape as the 2026-07-21
 // archive storm. Kept SEPARATE from archiveGate so a background archive burst
 // can't block a foreground user resume (and vice-versa); max concurrent NIC
-// byte-movers is now archiveGate(2) + heavyOpsGate(2) + buildGate(2) = 6, far
+// byte-movers is now archiveGate(4) + heavyOpsGate(2) + buildGate(2) = 8, far
 // under the ~21 that stormed. Excess ops queue on the channel — each runs in its
 // own command goroutine (handle()), so nothing user-facing blocks.
 // PRIORITY, added 2026-08-09. The comment above ends "nothing user-facing
@@ -667,8 +683,8 @@ func releaseArchiveSlot() { <-archiveGate }
 // moved and re-runs the whole thing later, which is worse for the disk this is
 // protecting. Rule 1 is what makes preemption unnecessary.
 //
-// Total NIC byte-movers is unchanged at archiveGate(2) + heavyOpsGate(2) +
-// buildGate(2) = 6, so the 2026-07-21 storm bound still holds.
+// Total NIC byte-movers is archiveGate(4) + heavyOpsGate(2) + buildGate(2) = 8
+// (archiveGate widened 2026-09-24), so the 2026-07-21 storm bound still holds.
 //
 // THAT SENTENCE IS A NIC BUDGET AND IT IS ONLY A NIC BUDGET. It was read on
 // 2026-08-13 as if it were the host's whole I/O budget, and read that way it
@@ -911,7 +927,7 @@ func podmanCgroupParentArgs() []string {
 //	    virtiofsd's answer to CH's vhost-user handshake → CH stalled before binding
 //	    --vsock → the guest never went vsock-ready → 31s timeout → failed-start.
 //	    pt-builds.slice pins the ENTIRE build workload to CPUWeight=50 + CPUQuota=50%
-//	    (vs pt-vms.slice's CPUWeight=10000 that now also shelters virtiofsd), so a
+//	    (vs pt-vms.slice's CPUWeight=10000), so a
 //	    build can never win CPU against a booting VM. The scope is transient +
 //	    --collect (auto-GC'd on exit); a unique per-launch unit name avoids the
 //	    systemd deactivation-window name collision (same reason launchCH suffixes).
@@ -1522,7 +1538,8 @@ var backupPauseGate = make(chan struct{}, 1)
 // clone, n=161. A create must never wait on one of those, and now it cannot.
 //
 // This does NOT raise any per-class cap. cloneGate stays 4, backupPauseGate
-// stays 1, archiveGate/heavyOpsGate/buildGate stay 2 each. Those still bound
+// stays 1, heavyOpsGate/buildGate stay 2 each, and archiveGate (4 since
+// 2026-09-24, for backup throughput) still sends its reflink step through here. Those still bound
 // their class, still carry the fg/bg priority the class needs, and now funnel
 // into one bound on the disk.
 //
@@ -1559,6 +1576,66 @@ var reflinkGate = newHeavyGate(2, 1)
 // tail it replaces. It is a constant, not a knob: a host where this fires needs
 // less work sent to it, not a bigger number.
 const reflinkMaxWait = 60 * time.Second
+
+// reflinkBgMaxWait is the same refusal for the BACKGROUND class, and it is a
+// different number because it is derived from a different queue.
+//
+// The 60 s above is foreground arithmetic end to end — "cloneGate admits at most
+// 4 foreground clones and the slowest solo reflink is 4,384 ms, so a create can
+// honestly be 4 deep at 17.6 s". None of that describes background work, and
+// until 2026-09-07 the constant was applied to it anyway.
+//
+// What background actually queues against: bgCap is 1, so every background
+// reflink on this host serializes behind one slot — stop-snap staging clones,
+// warm-capture, backup, transfer, and the backup fsck in template_patch.go, five
+// callers deep. Measured on ams-3 over 24 h the WORK alone is p50 42,073 ms and
+// p90 125,552 ms, and staging clones have been observed at 490 s. So a
+// background reflink sitting behind ONE p90 predecessor blows a 60 s deadline
+// with room to spare, on a host that is otherwise idle.
+//
+// It did, on prod 2026-09-07 10:45:41: a warm-capture was refused after 60 s
+// with 1 of 2 slots in use and NOTHING queued in front of it. The disk was not
+// busy; the deadline was a foreground number on a background path, and the
+// template.snapshot it failed took a customer's paused sandbox down with it.
+//
+// 10 minutes = 4 x the measured p90, which covers a waiter behind every other
+// background caller on the host. The ceiling is the command's own deadline:
+// sandbox.create's visibility timeout is 2400 s (hostCommandPolicy.ts), so 600 s
+// of queue plus even a 490 s clone still finishes inside the window that decides
+// whether anyone is still listening. Foreground keeps its 60 s — a customer is
+// waiting on that one, and its derivation is unchanged.
+const reflinkBgMaxWait = 10 * time.Minute
+
+// reflinkBusyErr builds the refusal, and it exists as a function because the
+// message was WRONG and being wrong here costs an operator their first hour.
+//
+// The old text said one thing in every case: "it is saturated, not broken — this
+// host is taking more clone work than one XFS can serve, so retry elsewhere."
+// On 2026-09-07 that sentence went out over a host with a free slot and an empty
+// foreground queue. Nothing was saturated and there was nowhere better to retry;
+// the gate had refused a background op because background may hold only bgCap of
+// cap slots, which is rule 1 working exactly as designed. An operator who
+// believes the message drains a healthy host.
+//
+// So the two conditions get two messages, and the discriminator is whether the
+// disk was actually full of work at the moment we gave up.
+func reflinkBusyErr(what string, waited time.Duration, inUse, bgInUse, fgWaiting int) error {
+	cause := "The data root is reflink-capable; it is saturated, not broken — this host is taking " +
+		"more clone work than one XFS can serve, so retry elsewhere"
+	if inUse < reflinkGate.cap {
+		cause = fmt.Sprintf("At the moment of refusal a slot was FREE (%d of %d in use) and %d "+
+			"foreground ops were queued for it. This is the background RESERVATION, not disk "+
+			"saturation: background work may hold at most %d of the %d slots so a customer's create "+
+			"never queues behind a staging clone, and every background reflink on this host shares "+
+			"that reservation. Retrying elsewhere will not help — the queue is here, in front of one "+
+			"slot, and the thing to look at is what else is holding it",
+			inUse, reflinkGate.cap, fgWaiting, reflinkGate.bgCap, reflinkGate.cap)
+	}
+	return fmt.Errorf(
+		"%w: %s waited %s for one of the host's %d reflink slots (%d in flight, %d background, "+
+			"%d foreground queued). %s",
+		errReflinkBusy, what, waited, reflinkGate.cap, inUse, bgInUse, fgWaiting, cause)
+}
 
 // reflinkSlowQueueMs is the contention diagnostic's threshold. Contention on
 // this disk is only ever visible as QUEUE, and queue is only greppable if
@@ -1598,13 +1675,14 @@ func runReflink(what string, background bool, argv ...string) (out []byte, queue
 // stays nil for every other caller and the gate logic has one implementation.
 func runReflinkAdmitted(what string, background bool, onAdmit func(), argv ...string) (out []byte, queuedMs, workMs int64, err error) {
 	tq := time.Now()
-	if !reflinkGate.acquireWithin(background, reflinkMaxWait) {
+	wait := reflinkMaxWait
+	if background {
+		wait = reflinkBgMaxWait
+	}
+	if !reflinkGate.acquireWithin(background, wait) {
 		inUse, bgInUse, fgWaiting := reflinkGate.stats()
-		return nil, time.Since(tq).Milliseconds(), 0, fmt.Errorf(
-			"%w: %s waited %s for one of the host's %d reflink slots (%d in flight, %d background, "+
-				"%d foreground queued). The data root is reflink-capable; it is saturated, not broken — "+
-				"this host is taking more clone work than one XFS can serve, so retry elsewhere",
-			errReflinkBusy, what, reflinkMaxWait, reflinkGate.cap, inUse, bgInUse, fgWaiting)
+		return nil, time.Since(tq).Milliseconds(), 0,
+			reflinkBusyErr(what, wait, inUse, bgInUse, fgWaiting)
 	}
 	defer reflinkGate.release(background)
 	queuedMs = time.Since(tq).Milliseconds()

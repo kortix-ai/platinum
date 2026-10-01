@@ -17,6 +17,8 @@ export class RequestBuffer {
   private orgSizes = new Map<string, number>();
   private running?: Promise<Settlement[]>;
   private nextSweep = 0;
+  private nextReclaim = 0;
+  private reclaimed = 0;
   private lastOrg = '';
   private lastDiagnostic = -Infinity;
   private lastFailureDiagnostic = -Infinity;
@@ -31,9 +33,14 @@ export class RequestBuffer {
     const key = JSON.stringify(policy);
     let s = this.streams.get(key);
     // A fully acknowledged stream can start a new receipt at the numeric cap.
-    if (s && s.acknowledged >= this.limits.maxQuantity && !s.active && !s.batch && !s.reserved) {
+    if (s && s.acknowledged >= this.limits.maxQuantity && this.idle(s)) {
       this.remove(key, s); s = undefined;
     }
+    // A cap that binds reclaims NOW. The timed sweep alone cannot keep this map
+    // open: its age test pins every stream of the CURRENT hour, so a buffer full
+    // of fully settled, idle streams stays full until the next hour begins.
+    if (!s && (this.streams.size >= this.limits.streams ||
+        (this.orgSizes.get(policy.org_id) ?? 0) >= this.limits.perOrg)) this.reclaim();
     if (!this.accepting || (!s && (this.streams.size >= this.limits.streams ||
         (this.orgSizes.get(policy.org_id) ?? 0) >= this.limits.perOrg)) ||
         (s && s.acknowledged + s.active + s.reserved + (s.batch ? s.batch.quantity - s.batch.from : 0) >= this.limits.maxQuantity)) {
@@ -65,11 +72,40 @@ export class RequestBuffer {
     const n = this.orgSizes.get(s.policy.org_id)! - 1;
     if (n) this.orgSizes.set(s.policy.org_id, n); else this.orgSizes.delete(s.policy.org_id);
   }
+  /** A stream holds nothing: no reservation in flight, no captured request
+   *  awaiting capture into a batch, no batch awaiting settlement. Everything it
+   *  ever captured is already committed to billing_request_watermarks under its
+   *  own receipt id, so dropping it loses no usage — the next request on the
+   *  same policy simply opens a fresh receipt. That is the move reserve() already
+   *  makes for a stream that has reached the numeric quantity cap. */
+  private idle(s: Stream) { return !s.active && !s.batch && !s.reserved; }
+  /** Reclaim under admission pressure.
+   *
+   *  The age test in sweep() is a CHURN heuristic — it keeps a hot key's receipt
+   *  open so a busy sandbox does not open a new watermark row every minute. It is
+   *  not a safety property, and applying it here would be the defect: `policy.ts`
+   *  is the start of the request's UTC hour, so `ts + 1h <= now` is false for
+   *  every stream of the current hour and only turns true at the next boundary.
+   *  A buffer that fills inside one hour therefore refuses every new policy key
+   *  until that hour ends, with a map of 10,000 idle, fully settled streams it
+   *  will not touch. Pressure reclaims on idleness alone.
+   *
+   *  A scan that frees nothing means every stream really does hold unsettled
+   *  work; that is genuine backpressure, so do not pay for the walk again until
+   *  the settler has had a tick to make progress. */
+  private reclaim(): number {
+    if (this.clock() < this.nextReclaim) return 0;
+    let freed = 0;
+    for (const [key, s] of this.streams) if (this.idle(s)) { this.remove(key, s); freed++; }
+    this.nextReclaim = freed ? 0 : this.clock() + 1_000;
+    this.reclaimed += freed;
+    return freed;
+  }
   private sweep() {
     if (this.clock() < this.nextSweep) return;
     this.nextSweep = this.clock() + 60_000;
     for (const [key, s] of this.streams) {
-      if (!s.active && !s.batch && !s.reserved && Date.parse(s.policy.ts) + 3_600_000 <= this.clock()) this.remove(key, s);
+      if (this.idle(s) && Date.parse(s.policy.ts) + 3_600_000 <= this.clock()) this.remove(key, s);
     }
   }
   counts(): ReadonlyMap<string, number> {
@@ -81,15 +117,20 @@ export class RequestBuffer {
     return counts;
   }
   diagnostics() {
-    let active = 0, pending = 0, batches = 0, reserved = 0, oldest = this.clock(), failures = 0;
+    let active = 0, pending = 0, batches = 0, reserved = 0, oldest = this.clock(), failures = 0, idle = 0;
     for (const s of this.streams.values()) {
       active += s.active; reserved += s.reserved;
       if (s.batch) { pending += s.batch.quantity - s.batch.from; batches++; }
       if (s.active || s.batch) oldest = Math.min(oldest, s.firstAt);
       if (s.failures) failures++;
+      if (this.idle(s)) idle++;
     }
-    return { streams: this.streams.size, active, pending, batches, reserved,
-      oldestMs: this.clock() - oldest, failingStreams: failures, attempts: this.attempts, rejected: this.rejected };
+    // `idle` next to `streams` is what separates real backpressure (the map is
+    // full of unsettled work) from a reclaim that is not running (the map is
+    // full of streams holding nothing). Refusing with idle > 0 is a bug.
+    return { streams: this.streams.size, idle, active, pending, batches, reserved,
+      oldestMs: this.clock() - oldest, failingStreams: failures, attempts: this.attempts,
+      rejected: this.rejected, reclaimed: this.reclaimed };
   }
   flush(captureActive = true): Promise<Settlement[]> {
     if (this.running) return this.running;
@@ -155,7 +196,12 @@ export class RequestBuffer {
     }
     this.sweep();
     const d = this.diagnostics();
-    if ((d.active || d.pending) && (attempted || this.clock() - this.lastDiagnostic >= 60_000)) {
+    // A gauge, once a minute. The periodic flush runs every 5 s and, under any
+    // steady traffic, both settles something AND leaves the sub-minute streams
+    // held, so a line per attempt is a line per flush: prod printed this 12
+    // times a minute, all of them healthy (pending 0, failing 0, rejected 0).
+    // Failures have their own sampled line below; refusals log in reserve().
+    if ((d.active || d.pending) && this.clock() - this.lastDiagnostic >= 60_000) {
       console.warn('[request-meter] backlog', d); this.lastDiagnostic = this.clock();
     }
     if (failures.length && this.clock() - this.lastFailureDiagnostic >= 60_000) {

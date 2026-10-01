@@ -98,6 +98,12 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: number;
       juicefsStorageIdentityAuditColumns: number;
       juicefsRecoveryEpochWithoutBootstrap: number;
+      finalMigrationApplied: boolean;
+      juicefsRecoveryHandoffImmutable: boolean;
+      juicefsTransportClosureSupersedeState: boolean;
+      juicefsRecoveryAuthorityTables: number;
+      juicefsRecoveryEvidenceTables: number;
+      juicefsRecoveryEvidenceDeferredFences: number;
       requestWatermarks: boolean;
       requestWatermarkColumns: number;
       requestWatermarkIndex: boolean;
@@ -249,6 +255,39 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
             and not exists (select 1 from juicefs_filesystem_bootstraps b
                              where b.namespace = e.namespace
                                and b.state = 'ready')) as "juicefsRecoveryEpochWithoutBootstrap",
+        -- 0086–0096 are the append-only JuiceFS recovery authority chain.
+        -- 0097 is its no-op snapshot resync, so pin the actual tables and
+        -- fences as well as the final ledger entry.
+        exists(select 1 from drizzle.__drizzle_migrations
+               where hash = ${finalMigration.hash}
+                 and created_at = ${finalMigration.folderMillis}) as "finalMigrationApplied",
+        exists(select 1 from pg_trigger
+                where tgname = 'juicefs_recovery_handoff_immutable'
+                  and not tgisinternal) as "juicefsRecoveryHandoffImmutable",
+        exists(select 1 from pg_constraint
+                where conname = 'juicefs_transport_closures_state_ck'
+                  and pg_get_constraintdef(oid) like '%superseding%'
+                  and pg_get_constraintdef(oid) like '%reproving%') as "juicefsTransportClosureSupersedeState",
+        (select count(*)::int from pg_class
+          where relkind = 'r' and relname in (
+            'juicefs_recovery_handoffs',
+            'juicefs_transport_closures',
+            'juicefs_filesystem_recovery_participants',
+            'juicefs_filesystem_recovery_resource_obligations',
+            'juicefs_filesystem_recovery_rounds',
+            'juicefs_filesystem_recovery_round_observations',
+            'juicefs_filesystem_recovery_maintenance_members'
+          )) as "juicefsRecoveryAuthorityTables",
+        (select count(*)::int from pg_class
+          where relkind = 'r' and relname in (
+            'juicefs_filesystem_recovery_evidence_attempts',
+            'juicefs_filesystem_recovery_evidence_submissions'
+          )) as "juicefsRecoveryEvidenceTables",
+        (select count(*)::int from pg_trigger
+          where tgname in (
+            'juicefs_recovery_evidence_attempt_first_submission_trg',
+            'juicefs_recovery_evidence_submission_first_attempt_trg'
+          ) and tgdeferrable and tginitdeferred) as "juicefsRecoveryEvidenceDeferredFences",
         -- The cumulative request receipt and frozen policy must be present
         -- with its complete shape on both fresh and upgraded databases.
         to_regclass('public.billing_request_watermarks') is not null as "requestWatermarks",
@@ -384,6 +423,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
+      finalMigrationApplied: true,
       cacheNodes: true,
       bootstrapTokens: true,
       cacheBinding: true,
@@ -414,6 +454,11 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       juicefsIdentityBindingFences: 7,
       juicefsStorageIdentityAuditColumns: 2,
       juicefsRecoveryEpochWithoutBootstrap: 0,
+      juicefsRecoveryHandoffImmutable: true,
+      juicefsTransportClosureSupersedeState: true,
+      juicefsRecoveryAuthorityTables: 7,
+      juicefsRecoveryEvidenceTables: 2,
+      juicefsRecoveryEvidenceDeferredFences: 2,
       requestWatermarks: true,
       requestWatermarkColumns: 10,
       requestWatermarkIndex: true,
@@ -454,11 +499,63 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
   }
 }
 
-test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades the pre-regional-cache schema', async () => {
-  // Tripwire: this pins the CURRENT final migration timestamp while the schema
-  // assertion below pins every object introduced by it. A new migration must
-  // update both deliberately; changing only a timestamp cannot pass.
-  expect(finalMigration.folderMillis).toBe(1788998717538);
+test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades current main and the old draft schema', async () => {
+  // 0099 is the generated no-op snapshot after the append-only recovery
+  // migrations. The schema assertions above pin both the main billing chain
+  // and the recovery authority objects; this timestamp prevents either side
+  // from being silently omitted from a future chain update.
+  //
+  // It moved with the renumber from 0086-0097 to 0088-0099, and again for 0100
+  // (the JuiceFS usage-batch capability column). The value is what matters, not
+  // the number in it: it has to sit ABOVE the entries the other branch numbered
+  // from the same base, or drizzle skips this whole chain on any database that
+  // took that branch first. 1789467736487 > 1789224051632, so that holds.
+  // Moved again for 0101 (sandboxes.snap_refs_capture_token): 1789584138742.
+  // Moved again for 0102 (sandboxes.billable_since + its state trigger):
+  // 1789663200589.
+  // Moved for 0103 (storage_nodes, storage_node_bootstrap_tokens, and the
+  // api_keys machine binding widened to three columns): 1789749600589.
+  //
+  // Moved again for 0104 (volumes.kind, the customer-facing product word):
+  // 1789772291873. 0103 and 0104 were authored on separate branches from the
+  // same base; the numbers are cosmetic, but the one that lands SECOND must
+  // carry the higher `when`, or drizzle reads it as below the watermark and
+  // skips it in silence.
+  //
+  // Moved for 0105 (volume_barriers, the durability barrier receipt):
+  // 1789787193267, which sits above 0104's.
+  //
+  // Moved for 0106 (cache_generation on storage_nodes, and the same column on
+  // cache_nodes, which schema.ts has declared since the regional cache landed
+  // and no migration ever created): 1789800007221.
+  //
+  // Moved for 0107 (host_cas_tier_hourly + host_cas_tier_cursor, the per-host
+  // CAS chunk-source rollup): 1789812743498.
+  //
+  // Moved for 0108 (volume_billing_intervals / _config_epochs / _usage, the
+  // Volume meter): 1789825084011. Its first draft was
+  // hand-numbered 0101, which now sits far below this watermark and would have
+  // been skipped with exit 0 — the exact silence this pin exists to catch.
+  //
+  // Moved for 0109 (JuiceFS deployment namespace constraints): 1789843756955.
+  //
+  // Moved for 0111-0114 (volumes: commits, mounts, merge jobs, hardening, and
+  // inline commit metadata): 1790266436494.
+  //
+  // Moved for 0115 (hosts.unarchive_refs_v, the unarchive-reader capability the
+  // archive-tarball reaper is gated on): 1790374027394.
+  //
+  // Moved for 0116 (volumes.sync_mode, drive or git sync): 1790510255247.
+  //
+  // Moved for 0117 (sandboxes.auto_resume, whether an inbound preview request
+  // may wake a stopped sandbox): 1790692505663.
+  //
+  // Moved for 0118 (billing_notifications.delivered_at / delivery_attempted_at,
+  // the delivery state of auto top-up pause notices): 1790786640455.
+  //
+  // Updating this pin is the deliberate act the guard exists to force: a chain
+  // update that did not mean to move the tail will fail here first.
+  expect(finalMigration.folderMillis).toBe(1790786640455);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
@@ -476,7 +573,11 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
     await assertFinalSchema(databaseUrl(names[0]));
 
     const main = postgres(databaseUrl(names[1]), { max: 1, prepare: false, onnotice: () => {} });
-    await applyPrefix(main, migrations.length - 1);
+    // Exercise the actual published main boundary, not the final no-op
+    // snapshot: every appended JuiceFS recovery migration must run here.
+    const mainBoundary = migrations.findIndex((migration) => migration.folderMillis === 1788998717538); // 0085
+    expect(mainBoundary).toBeGreaterThanOrEqual(0);
+    await applyPrefix(main, mainBoundary + 1);
     await main.end();
     await runMigrator(databaseUrl(names[1]));
     await assertFinalSchema(databaseUrl(names[1]));

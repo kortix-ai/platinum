@@ -17,6 +17,7 @@ import { createAuthMiddleware, APIError } from 'better-auth/api';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
@@ -30,7 +31,12 @@ import {
   oauthResource,
 } from '../oauth';
 import * as schema from './schema';
+import { surfaceInfrastructureFailures } from './dbAdapterInfra';
 
+// Thrown by the signup gate as an APIError, not a plain Error: better-auth
+// replaces a plain Error from a user.create hook with a bare "Failed to create
+// user", so the visitor never learned why they were refused.
+const SIGNUP_RESTRICTED = 'Signups are currently restricted. Contact the team if you need access.';
 const isProd = process.env.PT_PRODUCTION === '1';
 
 // Resolved baseURL: api.platinum.dev in prod, localhost:3000 in dev. Used by
@@ -228,7 +234,12 @@ export const auth = betterAuth({
   secret: SECRET,
   trustedOrigins: TRUSTED_ORIGINS,
 
-  database: drizzleAdapter(db, {
+  // Wrapped so a Postgres outage is still recognisable after Better Auth has
+  // handled it. `/api/auth/get-session` replaces any non-APIError with a bare
+  // FAILED_TO_GET_SESSION and drops the original — SQLSTATE and all — which
+  // reaches auth.ts looking exactly like "no such credential" and signs every
+  // dashboard user out for the duration. See dbAdapterInfra.ts.
+  database: surfaceInfrastructureFailures(drizzleAdapter(db, {
     provider: 'pg',
     schema: {
       user:         schema.bauthUser,
@@ -244,7 +255,7 @@ export const auth = betterAuth({
       oauthConsent:      schema.bauthOAuthConsent,
       jwks:              schema.bauthJwks,
     },
-  }),
+  })),
 
   // Email/password — argon2id via Bun.password. Wired as a custom hasher so:
   //   (a) freshly migrated legacy users keep their existing $argon2id$… hashes
@@ -402,13 +413,13 @@ export const auth = betterAuth({
           // disableSignUp is set to false — this hook is the sole gate.
           const mode = (process.env.PT_SIGNUP_MODE ?? 'open').toLowerCase();
           if (mode === 'closed' || mode === 'invite-only') {
-            throw new Error(`Signups are currently restricted. Contact the team if you need access.`);
+            throw new APIError('FORBIDDEN', { message: SIGNUP_RESTRICTED });
           }
 
           // Open mode — optional email-domain allowlist (comma-separated).
           const allowed = list(process.env.PT_SIGNUP_DOMAIN_ALLOWLIST);
           if (allowed.length && !allowed.includes(email.split('@')[1] ?? '')) {
-            throw new Error(`Signups are currently restricted. Contact the team if you need access.`);
+            throw new APIError('FORBIDDEN', { message: SIGNUP_RESTRICTED });
           }
           return { data: user };
         },
@@ -926,7 +937,7 @@ export async function reconcileAdminEmails(): Promise<void> {
     .toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
   if (!admins.length) return;
   try {
-    const promoted = await db
+    const promoted = await dbGlobal   // bauth_user is a global table (db/ownership.ts)
       .update(schema.bauthUser)
       .set({ role: 'admin' })
       .where(and(

@@ -156,6 +156,53 @@ curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/bootstrap-tokens \
 
 ---
 
+## 5b. One-command install (the path prod hosts actually use)
+
+Steps 5-6 are the manual path. Every prod host since node-2-replacement was
+installed with the CP-served installer instead, and that is the path to use for
+a new box. Mint a token (region **and** zone — the fleet is `eu-west` /
+`nl-ams-2`; the token endpoint's `install_command` carries both):
+
+```sh
+curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/bootstrap-tokens \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"label":"node-7","region":"eu-west","zone":"nl-ams-2","ttl_seconds":3600}' | jq -r .install_command
+```
+
+Paste the printed command on the fresh box as `ubuntu` (it sudo's). It phones
+home immediately (the host shows as `installing` in the admin topology), then:
+RAID0 xfs data volume across the free NVMe partitions (a small-OS Scaleway
+layout; a whole-disk image falls back to a loop file), bridge/NAT, Cloud
+Hypervisor fork, guest kernel, the `:18048` vsock proxy with CP auto-trust,
+`host.env` with the fleet S3 + observability env, the **edge proxy on :80**
+(the install FAILS before enabling the host-agent if :80 does not answer), and
+reboots into the hardened kernel cmdline. After the reboot the agent registers,
+self-tests and promotes the host to `ready` on its own.
+
+A host **cannot be held out of traffic during install**: a bootstrap-token
+register is refused (409) against any row state other than `installing` /
+`verifying`, so setting the row `draining` before the reboot makes the
+post-reboot register fail and the host never adopts its key. If that happens,
+`DELETE /v1/admin/hosts/<host_id>` and let the installer's announce re-create
+the row. A new host takes traffic the moment its self-test passes; the
+installer's `:80` gate and the CP's proxy/edge probes stand between a broken
+host and `ready`. To check a host after the fact, migrate a stopped sandbox
+onto it and resume it (the target only needs a fresh heartbeat):
+
+```sh
+curl -fsS -X POST https://api.platinum.dev/v1/sandboxes/<sbx>/migrate \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"target_host_id":"<host_id>"}'
+```
+
+Expect the first spawn of each template on a fresh host to take 60-120 s
+(cold CAS: a 7 GB rootfs comes from S3); the slow-boot cordon that fires on
+it lifts by itself once boots complete.
+
+Then add the public IP to the GitHub `Production` environment's `HOSTS`
+variable so `Deploy Hosts` rolls it with the fleet.
+
+---
+
 ## 6. Install the host (auto-gens the CA:TRUE proxy cert)
 
 The headline footgun this automates: the `:18048` cert **must** be self-signed

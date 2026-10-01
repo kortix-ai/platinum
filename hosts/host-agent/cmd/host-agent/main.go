@@ -83,6 +83,11 @@ var (
 	// It is never used for heartbeats, commands, or any other host route.
 	initialRegisterBootstrapToken = validInitialRegisterBootstrapToken(adminToken)
 	persistedHostKeyAtBoot        bool
+	// The control plane recorded alongside the persisted key, and whether it
+	// disagrees with CONTROL_PLANE_URL. Set once at boot; see
+	// hostKeyControlPlaneFile.
+	hostKeyMintedBy            string
+	hostKeyControlPlaneChanged bool
 	// host→CP credential OVERRIDE. When PT_HOST_KEY is set it pins the outbound
 	// bearer (operator escape hatch). When EMPTY (the default) the bearer tracks
 	// adminToken via bearerToken() — and adminToken becomes the per-host pt_live_…
@@ -126,6 +131,85 @@ var (
 	// 401 on the first /commands/poll if we kept using it.
 	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/platinum/host-api-key")
 )
+
+// A host key is minted BY one control plane and is meaningless to any other:
+// it is a row in that control plane's database, bound to a host id in the same
+// database. The key file survives every restart and is preferred over
+// ADMIN_TOKEN, so re-pointing CONTROL_PLANE_URL at a different control plane
+// left the agent presenting a credential the new one had never issued. It then
+// answered 403 "host credential not authorized for this host id" for ever, the
+// host never appeared in its fleet, and the only thing an operator saw was
+// {"error":"no capacity"} from creates.
+//
+// Recording which control plane minted the key is what makes that legible, and
+// it is also what makes a supported re-home possible: a key belonging to
+// somewhere else is not a credential to keep retrying, it is a credential to
+// set aside in favour of the bootstrap token the operator supplied.
+func hostKeyControlPlaneFile() string { return hostKeyFile + ".control-plane" }
+
+func loadHostKeyControlPlane() string {
+	b, err := os.ReadFile(hostKeyControlPlaneFile())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func saveHostKeyControlPlane(url string) {
+	if err := os.WriteFile(hostKeyControlPlaneFile(), []byte(url), 0600); err != nil {
+		log.Printf("[host-agent] could not record the control plane for the host key: %v", err)
+	}
+}
+
+// hostKeyBelongsToAnotherControlPlane is true only when we KNOW the key was
+// minted elsewhere. An absent record means the key predates this bookkeeping,
+// which must keep working exactly as before — a missing file is never evidence
+// of a re-home.
+func hostKeyBelongsToAnotherControlPlane(recorded, current string) bool {
+	recorded, current = strings.TrimRight(strings.TrimSpace(recorded), "/"), strings.TrimRight(strings.TrimSpace(current), "/")
+	return recorded != "" && current != "" && recorded != current
+}
+
+// hostCredentialRehomeAdvice is the one line an operator needs when a control
+// plane refuses this host's own credential. It names the file to remove, the
+// two control planes involved, and the action — nothing else about it is
+// discoverable from either side of the connection.
+// noteHostCredentialRefused turns a repeated 403 on a host-self route into one
+// actionable line a minute. Rate-limited for the same reason the heartbeat
+// failure log is: this loop runs twice a second and the condition persists
+// until an operator acts.
+var hostCredentialRefusedState struct {
+	sync.Mutex
+	last time.Time
+}
+
+func noteHostCredentialRefused(err error) {
+	if !isHTTPStatus(err, http.StatusForbidden) && !isHTTPStatus(err, http.StatusUnauthorized) {
+		return
+	}
+	hostCredentialRefusedState.Lock()
+	speak := time.Since(hostCredentialRefusedState.last) > time.Minute
+	if speak {
+		hostCredentialRefusedState.last = time.Now()
+	}
+	hostCredentialRefusedState.Unlock()
+	if !speak {
+		return
+	}
+	log.Printf("[host-agent] THIS CONTROL PLANE IS REFUSING THIS HOST'S CREDENTIAL — the host will receive no work and creates will report no capacity: %s",
+		hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+}
+
+func hostCredentialRehomeAdvice(recorded, current string) string {
+	from := recorded
+	if from == "" {
+		from = "an unrecorded control plane"
+	}
+	return fmt.Sprintf("this host's persisted key in %s was minted by %s but CONTROL_PLANE_URL is now %s; "+
+		"to re-home, set ADMIN_TOKEN to a fresh htok_ bootstrap token for the new control plane and restart the agent "+
+		"(or remove %s and %s to force a clean registration)",
+		hostKeyFile, from, current, hostKeyFile, hostKeyControlPlaneFile())
+}
 
 var initialRegisterBootstrapTokenShape = regexp.MustCompile(`^htok_[A-Za-z0-9]{8,128}$`)
 
@@ -174,33 +258,22 @@ func saveHostKey(token string) {
 	}
 	if err := os.WriteFile(hostKeyFile, []byte(token), 0600); err != nil {
 		log.Printf("[host-agent] could not persist host key: %v", err)
+		return
 	}
+	// Written second and only after the key itself, so the record can never
+	// claim a control plane for a key that was not stored.
+	saveHostKeyControlPlane(cpURL)
 }
 
 // In-memory registry of running VM processes (by sandbox id).
 type vmEntry struct {
-	cmd *exec.Cmd
-	// virtiofsdCmd is the per-sandbox virtio-fs daemon. It exports
-	// <jailDir>/share to the guest (mounted at /mnt/pt-share). On the cold-boot
-	// path it is nil until attachShareHotplug hot-plugs the share AFTER the guest
-	// is ready (the boot must carry no fs device — see startVM's wantShare block).
-	// The snapshot/restore paths still populate it at launch. Guarded by vmsMu.
-	virtiofsdCmd *exec.Cmd
-	// wantShare records that this cold-boot sandbox should get the virtio-fs share
-	// hot-plugged once it's ready (false for warm-pool skipVirtiofs spawns). Read
-	// by the create/resize caller to decide whether to call attachShareHotplug.
-	wantShare bool
-	// sharedVolumes is intentionally separate from virtiofsdCmd/the disabled
-	// generic pt-share. Each entry owns one host S3-FUSE mount and one
-	// guest-visible virtio-fs device, so a sandbox can carry several shared
-	// attachments alongside local virtio-blk volumes. Guarded by vmsMu.
-	sharedVolumes map[string]*sharedVolumeMount
-	jailDir       string
-	apiSock       string
-	vsockCid      uint32
-	tapName       string
-	ip            string // 10.42.0.X
-	mac           string
+	cmd      *exec.Cmd
+	jailDir  string
+	apiSock  string
+	vsockCid uint32
+	tapName  string
+	ip       string // 10.42.0.X
+	mac      string
 	// cpu + ramMb track the resource spec so we can recreate the per-VM
 	// cgroup scope on stop/start cycles (loadAndResume). 0 when launched
 	// by older code paths that didn't carry the spec through.
@@ -216,6 +289,10 @@ type vmEntry struct {
 	// confirms full residency. Persisted as <jailDir>/resumed-ondemand so it
 	// survives host-agent restarts; entryFromDisk repopulates it.
 	resumedOndemand bool
+	// chState is the hypervisor's own vm.info state (Running, Paused, ...) as
+	// read by entryFromDisk. Only recovery reads it, to tell a VM to adopt from
+	// the leftover of a stop whose kill never landed (recovery.IsGhost).
+	chState string
 	// epoch uniquely identifies THIS boot of the sandbox. The vms map is keyed
 	// by sandboxID, which a stop→start / resize reuses for a brand-new VM — so
 	// the boot-watchdog carries the epoch it was spawned with and only acts while
@@ -363,23 +440,6 @@ var (
 	envVarsMu      sync.Mutex
 	pendingEnvVars = map[string]map[string]string{}
 )
-
-// Warm-pool snapshot builders set skipVirtiofs=true on sandbox.create. Drained
-// in startVM, which then bypasses --fs / startVirtiofsd. Required because CH
-// snapshot/restore cannot replay a vhost-user virtio-fs handshake across
-// processes — restoring against a fresh virtiofsd hangs CH silently.
-var (
-	skipVirtiofsMu         sync.Mutex
-	skipVirtiofsForSandbox = map[string]bool{}
-)
-
-func consumeSkipVirtiofs(sandboxID string) bool {
-	skipVirtiofsMu.Lock()
-	defer skipVirtiofsMu.Unlock()
-	v := skipVirtiofsForSandbox[sandboxID]
-	delete(skipVirtiofsForSandbox, sandboxID)
-	return v
-}
 
 // bootRetrying marks sandboxes whose cold-boot is mid RETRY (the create handler
 // relaunches a stalled guest once — see sandbox.create). While set, an attempt's
@@ -636,6 +696,12 @@ func acquireSingletonLock() {
 }
 
 func main() {
+	// The volume daemon is this binary run as a child of the agent; see
+	// vol_daemon.go. It must not take the agent's singleton lock.
+	if len(os.Args) > 1 && os.Args[1] == voldSubcommand {
+		runVoldChild()
+		return
+	}
 	// One-shot CAS chunk GC. Runs WITHOUT the singleton lock / server so an
 	// operator can invoke it alongside the live agent:
 	//   host-agent --cas-gc-dryrun   (report orphaned chunks, delete nothing)
@@ -803,13 +869,17 @@ func main() {
 				}
 			}
 			log.Printf("[host-agent] warmer cpu-throttle threshold: >%.0f%%", warmerCpuLimit)
+			warmerDisk := &warmerDiskGate{}
 			casWarm = cas.NewWarmerWithMaterializer(c.Mc(), c.Bucket(), func() bool {
 				// Pause on EITHER a CPU ceiling OR an in-flight cold boot. The
 				// warmer's per-chunk stat sweep (20480 stats per 20 GB template)
 				// is disk-metadata-heavy; letting it run while a guest boots
 				// stretches the guest's virtio-blk reads past the ready deadline
 				// (root cause of the 2026-07-08 new-project first-boot failures).
-				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit
+				//
+				// Optional cache writes yield before reclaim has to fight them.
+				// Checked per chunk; resumes after real disk headroom recovers.
+				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit || warmerDisk.throttle()
 			}, casMat)
 			// Prove the credentials before claiming the capability. s3.New()
 			// makes no network call, so this line used to assert "ready" on the
@@ -853,11 +923,6 @@ func main() {
 	// ctx.Done, but this covers the paths where the loop never started (secrets
 	// disabled, an early fatal) and costs nothing when there is nothing armed.
 	defer zeroizeAllSecrets("graceful shutdown")
-	// Shared-volume rclone processes are direct children and this unit uses
-	// KillMode=process, so a normal agent roll otherwise leaves their VFS cache
-	// behind.  This defer drains them before main exits; it intentionally keeps
-	// rclone alive if the bounded syncfs barrier fails.
-	defer shutdownSharedVolumes()
 
 	// 1. Register (reuse persisted host id if any). If we have a persisted
 	// host api key from a prior register, prefer it over the env-provided
@@ -867,7 +932,16 @@ func main() {
 	if k := loadHostKey(); k != "" && hostKey == "" {
 		adminToken = k
 		persistedHostKeyAtBoot = true
-		log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
+		hostKeyMintedBy = loadHostKeyControlPlane()
+		if hostKeyBelongsToAnotherControlPlane(hostKeyMintedBy, cpURL) {
+			hostKeyControlPlaneChanged = true
+			// LOUD, once, at boot — before the first 403 that would otherwise be
+			// the only symptom. A silent brick is the defect; a re-home that is
+			// simply not authorized must still say what it tried and what to do.
+			log.Printf("[host-agent] CONTROL PLANE CHANGED: %s", hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+		} else {
+			log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
+		}
 	}
 	id, err := register()
 	if err != nil {
@@ -878,6 +952,7 @@ func main() {
 	hostID = id
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
+	reportCHCapabilities()
 
 	// Self-heal vsock trust: re-publish our :18048 cert to the CP (idempotent).
 	// Closes the window where a failed install-time cert POST would leave us
@@ -899,6 +974,10 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
+	// 1.505. Volumes: adopt (or start) the volume daemon, which recovers every
+	// mount's device, and re-open the in-guest helper sockets of the VMs just
+	// recovered. Before pollLoop, so no volume command runs ahead of it.
+	volStartup(ctx)
 	// 1.51. Re-apply the canonical egress policy to every VM we just recovered.
 	//
 	// nft rules are KERNEL state and survive an agent restart; proxyReg and the
@@ -968,6 +1047,20 @@ func main() {
 	// agent. Must run BEFORE pollLoop (1.9) — that is what makes a blanket
 	// RemoveAll provably safe, since no upload of ours can be in flight yet.
 	sweepSnapUploadStaging()
+	// A host roll can interrupt the two-path rootfs + stop-snap publication.
+	// Recover or roll it back before command polling can expose a mixed generation.
+	sweepInterruptedSnapshotRestores()
+	// 1.57. Deletes reaped jaildirs off the heartbeat goroutine (see jail_trash.go).
+	// vms-trash is the queue; the loop's boot kick clears what a crash left behind.
+	go func() { defer guard("jailTrash"); jailTrashLoop(ctx) }()
+	// Built whether or not PT_PLATFORM_AGENT is on: a VM booted with it on
+	// another host restores here with the path in its saved config.
+	go func() {
+		defer guard("platformInitramfs")
+		if _, err := ensurePlatformInitramfs(); err != nil {
+			log.Printf("[host-agent] platform boot: initramfs: %v", err)
+		}
+	}()
 	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
 	// vmEntry we recovered above is leftover from prior runs and would slowly
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
@@ -992,6 +1085,10 @@ func main() {
 	// boot, but this also covers spares restored before it shipped and re-launches
 	// any that died. Idempotent → steady-state no-op. Boot-time + every 30s.
 	ensureNetKeepalives()
+	// 1.651. Bring every running guest booted before the disk-backed /tmp onto
+	// it (guest_tmp.go). Restores and resumes do the same for guests that wake
+	// later. Once per host-agent start: the script is idempotent, not free.
+	migrateAllGuestsTmp()
 	go func() {
 		defer guard("ensureNetKeepalives")
 		t := time.NewTicker(30 * time.Second)
@@ -1057,6 +1154,9 @@ func main() {
 	// 5 min so one created by a crash between deploys can't sit for days.
 	// See buildorphan.go for why ppid==1 AND pt-builds.slice, never age.
 	reapOrphanedBuilds("startup")
+	// Before the first new build: keep podman's image store and layer staging
+	// on the data volume, not the OS root. See podman_storage.go.
+	ensurePodmanStorage()
 	go func() {
 		defer guard("reapOrphanedBuilds")
 		t := time.NewTicker(5 * time.Minute)
@@ -1065,7 +1165,7 @@ func main() {
 		}
 	}()
 	// 1.75. Runtime capability watcher. The self-test proves every boot-critical
-	// capability (kvm + tun/TAP + CH/virtiofsd/invm-agent/kernel + data root) at
+	// capability (kvm + tun/TAP + CH/invm-agent/kernel + data root) at
 	// register-time and heals it; this keeps re-proving + healing them on a
 	// RUNNING host every 30s so a mid-flight rmmod / deleted /dev node / kernel
 	// swap (the node-2 .119 failure mode was a RUNTIME loss of /dev/net/tun)
@@ -1155,6 +1255,10 @@ func main() {
 			reclaimUnderDiskPressure()
 		}
 	}()
+	// The steady-state twin: a stopped sandbox's pushed memory image lives on
+	// this host for stopSnapLocalTTL and is then dropped, so the disk settles
+	// at an equilibrium instead of walking to the 85% line (stopsnap_evict.go).
+	go func() { defer guard("stopSnapSweep"); stopSnapSweepLoop() }()
 	// Fallback chmod for vsock.sock — the primary path is the per-spawn
 	// goroutine inside startVM (100×20 ms = 2 s of polling). This catches
 	// the rare cases where CH took longer than 2 s to bind (heavy host load)
@@ -1211,34 +1315,7 @@ func main() {
 	}
 
 	// 4. Heartbeat loop
-	// The host-only JuiceFS client can restart beneath still-mounted bind
-	// exports. Observe the kernel generation before advertising capabilities so
-	// an old FUSE superblock is never reused by a guest transport.
-	//
-	// This synchronous disk fence is deliberately before the heartbeat
-	// goroutine. A prior process may have persisted a quota repair that is
-	// strict-repaired but not yet CP-acknowledged; starting heartbeat first
-	// would create a one-beat v2/RW scheduling bypass after agent restart.
-	juicefsInitializeRootRecoveryFence()
-	go func() { defer guard("juicefsMountSupervisor"); juicefsMountSupervisorLoop(ctx) }()
 	go func() { defer guard("heartbeat"); heartbeatLoop(ctx) }()
-
-	// Reserve persisted Shared attachment IDs synchronously before pollLoop can
-	// receive a redelivered shared_attach. This phase performs bounded local
-	// directory/metadata reads only; heartbeat is already running. Slow guest,
-	// FUSE, and virtio-fs recovery remains asynchronous, and owns each reservation
-	// until it has made a terminal recovery/cleanup decision.
-	sharedVolumeRecoveryReservations := reservePersistedSharedVolumeAttachments()
-	go func() {
-		defer guard("sharedVolumeRecovery")
-		recoverSharedVolumes(sharedVolumeRecoveryReservations)
-	}()
-	// JuiceFS attachment records are separately persisted desired state.  The
-	// replay path first proves any inherited vhost-user transport is gone, then
-	// recreates the exact attachment; it never assumes an agent restart detached
-	// a guest device.
-	go func() { defer guard("juicefsVolumeRecovery"); recoverJuiceFSVolumes() }()
-	go func() { defer guard("sharedVolumeCleanupDebt"); sharedVolumeCleanupDebtLoop(ctx) }()
 
 	// Freeze in-flight template builds while any guest is in its cold-boot window
 	// so uncapped buildah I/O can't starve the boot's virtio-blk reads (the
@@ -1253,6 +1330,7 @@ func main() {
 		})
 	}()
 	pollLoop(ctx)
+	drainInFlightCommands(inflightDrainTimeout)
 }
 
 // ───────────────────────── Control plane RPC ─────────────────────────
@@ -1272,7 +1350,7 @@ func runSelfTestAndMarkReady() error {
 	// Runtime-critical capabilities (device nodes + kernel modules + core
 	// binaries every sandbox boot depends on, ALL of which can vanish at
 	// runtime): /dev/kvm, /dev/net/tun + a real TAP create, data root writable,
-	// cloud-hypervisor, virtiofsd, invm-agent, guest vmlinux. This is the SINGLE
+	// cloud-hypervisor, invm-agent, guest vmlinux. This is the SINGLE
 	// capability authority — it heals what's healable (modprobe + mknod) before
 	// judging, and the SAME function runs on a 30s runtime ticker (capabilityWatcher)
 	// so a host that loses TAP/kvm mid-flight self-quarantines instead of failing
@@ -1376,7 +1454,7 @@ func runSelfTestAndMarkReady() error {
 	if err := postJSON("/internal/hosts/"+hostID+"/state", body, &resp); err != nil {
 		return fmt.Errorf("POST /state ready: %w", err)
 	}
-	log.Printf("[host-agent] self-test passed (kvm + tap + data + cloud-hypervisor + virtiofsd + invm-agent + kernel + builder + podman + zstd + host modules) → state=ready")
+	log.Printf("[host-agent] self-test passed (kvm + tap + data + cloud-hypervisor + invm-agent + kernel + builder + podman + zstd + host modules) → state=ready")
 	return nil
 }
 
@@ -1415,6 +1493,12 @@ func register() (string, error) {
 		// the fallback is a code path with nothing to arm, so it is already
 		// true at register.
 		"casTrashV": cas.TrashWireVersion,
+		// Unarchive READER contract — see UnarchiveRefsWireVersion. Top-level and
+		// unconditional for the same reason as casTrashV: the control plane
+		// REPLACES hosts.unarchive_refs_v from it, so a rolled-back agent has to
+		// be able to LOSE the capability. A merged metadata key never falls, and a
+		// tarball reaper reading a stale capability deletes the only copy.
+		"unarchiveRefsV": UnarchiveRefsWireVersion,
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
@@ -1430,11 +1514,6 @@ func register() (string, error) {
 			"netPolicyV": netPolicyVersion,
 		},
 	}
-	sharedCapabilityReason := addSharedVolumeCapability(body)
-	// JuiceFS has an independent fail-closed capability. Its fingerprint is a
-	// digest only: neither the metadata URL nor object-store coordinates cross
-	// this host heartbeat.
-	addJuiceFSVolumeCapability(body)
 	// Provider provenance — populated by host-install.sh from the cloud
 	// provider that booted this host. Empty for manually-deployed hosts, in
 	// which case the CP just stores empty strings and the host shows up as
@@ -1461,7 +1540,6 @@ func register() (string, error) {
 	if err := postInitialRegisterWithBootstrapFallback(body, &resp); err != nil {
 		return "", err
 	}
-	noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 	// Swap in the long-lived key for every subsequent request. The bootstrap
 	// token we used to call /register has just been marked usedAt and would
 	// 401 on the next /commands/poll. Persist + adopt the new key.
@@ -1571,31 +1649,27 @@ func heartbeatLoop(ctx context.Context) {
 			// without this the database could keep reporting an older candidate
 			// even while the new binary is serving mounts.
 			body["agentVersion"] = agentVersion
-			sharedCapabilityReason := addSharedVolumeCapability(body)
-			addJuiceFSVolumeCapability(body)
-			body["juicefsMetrics"] = juicefsHeartbeatMetricSnapshot()
-			// Aggregate, non-secret Shared Volume gateway telemetry. This is sent
-			// on every beat, including when no RW attachment is mounted, so a
-			// rollback or disabled gateway cannot leave stale activity/capacity
-			// values in hosts.metadata. The snapshot contains no tenant IDs,
-			// object names, provider coordinates, credentials, headers, or data.
-			body["sharedVolumeGatewayMetrics"] = sharedVolumeGatewayMetricSnapshot()
-			// Observed data-disk capacity. hosts.disk_allocated_gb is what the
-			// scheduler handed out; Local Volume admission needs what the
-			// filesystem actually reports after templates, CAS chunks and guest
-			// writes. Omitted entirely when it cannot be measured, so the control
-			// plane sees stale/absent telemetry and fails closed.
-			if freeGiB, totalGiB, ok := dataDiskGiB(); ok {
-				body["dataDiskFreeGb"] = freeGiB
-				body["dataDiskTotalGb"] = totalGiB
-				// Bytes Local Volume files really occupy. Free space already
-				// reflects these, so the control plane reserves only the
-				// declared-but-unwritten remainder instead of charging the
-				// written part twice. Reported together with free/total: a
-				// partial answer would make that subtraction wrong.
-				if usedGiB, ok := localVolumeAllocatedGiB(); ok {
-					body["localVolumeAllocatedGb"] = usedGiB
+			// The commands this process holds: one the control plane still
+			// has in progress here and this list lacks died with an earlier
+			// process (failCommandsOfDeadAgent in api/hosts.ts).
+			held := []string{} // never null: an older control plane refuses a null list
+			inflightCmds.Range(func(k, _ any) bool {
+				if id, ok := k.(string); ok && len(held) < 2000 {
+					held = append(held, id)
 				}
+				return true
+			})
+			body["heldCommands"] = held
+			// Observed data-disk capacity. hosts.disk_allocated_gb is what the
+			// scheduler handed out; this is what the filesystem actually reports
+			// after templates, CAS chunks and guest writes. Omitted entirely when
+			// it cannot be measured, so the control plane sees stale/absent
+			// telemetry and fails closed.
+			if freeGiB, totalGiB, ok := dataDiskGiB(); ok {
+				// The volume block cache may still grow to its limit on this
+				// disk; that headroom is not free for placement.
+				body["dataDiskFreeGb"] = max(freeGiB-volDiskReserveBytes()/(1<<30), 0)
+				body["dataDiskTotalGb"] = totalGiB
 			}
 			// Stamp the snapshot-compatibility family on every heartbeat. The
 			// register-time field is the canonical source on bootstrap; this
@@ -1611,6 +1685,10 @@ func heartbeatLoop(ctx context.Context) {
 			if hostCpuModel != "" {
 				body["cpuModel"] = hostCpuModel
 			}
+			// Whether this host's CH skips snapshot holes on prefault (see
+			// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
+			// after the agent restarts, and the fleet view shows which hosts lag.
+			body["chPrefaultHoleAware"] = chHasHoleAwarePrefault()
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
 			// Without this, the CP can't tell if `sandbox.fetch_snap` would
@@ -1633,6 +1711,8 @@ func heartbeatLoop(ctx context.Context) {
 					"fillsDropped":   m.FillsDropped, "fillErrors": m.FillErrors,
 					"fillsSuppressed": m.FillsSuppressed,
 					"corruptions":     m.Corruptions, "slowResponses": m.SlowResponses,
+					"runnerUpHits": m.RunnerUpHits, "readRepairs": m.ReadRepairs,
+					"fillsRedirected": m.FillsRedirected,
 				}
 			}
 			// Org-secret DELIVERY capability. Every beat, because this is the
@@ -1651,6 +1731,16 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
+			// Unarchive-reader contract, on every beat and unconditionally, for the
+			// reason above it: the CP writes hosts.unarchive_refs_v with absent => 0,
+			// so a beat that omitted it would retract the capability and stall the
+			// tarball reaper until the next beat that carried it.
+			body["unarchiveRefsV"] = UnarchiveRefsWireVersion
+			// Volumes: unconditional, a missing field reads as 0 (same discipline
+			// as casTrashV). The CP places mounts and gateways only on volV>=1
+			// hosts whose fingerprint matches the volume's storage.
+			volBeatFields(body)
+			body["snapRepushV"] = snapRepushWireVersion // sandbox.push_snap is served (snappush_repush.go)
 			// Which executors this host can run, for the CP's placement gate.
 			// Unconditional, same discipline as secretsV and casTrashV above: a
 			// field that is sometimes present would make "absent" ambiguous
@@ -1746,6 +1836,16 @@ func heartbeatLoop(ctx context.Context) {
 				// any candidate, causing failed-start when the snapshot
 				// isn't there. Cheap: stat + readdir of one shallow dir.
 				body["snapshotTemplates"] = scanSnapshotTemplates()
+				// Where this host's CAS chunks came from (L1 / L2 / S3 / trash)
+				// plus L2 request outcomes, cumulative since the agent started.
+				// The CP diffs consecutive beats into hourly rows, using
+				// agentInstanceId to spot a restart, so a dropped beat loses
+				// nothing. Separate from `regionalCache` above: that is the L2
+				// client's own view (no L1/S3 split, no timeout split).
+				// Absent when S3 is off — no data, never zero.
+				if casMat != nil {
+					body["casTierTotals"] = cas.TierTotalsSnapshot()
+				}
 			}
 			// Per-host storage breakdown (macOS-style storage panel).
 			// Decoupled from the 30 s tick above because the recursive
@@ -1906,6 +2006,8 @@ func heartbeatLoop(ctx context.Context) {
 				// would never be leased again.
 				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
 				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
+				// Public keys the volume gateway verifies X-Pt-Vol-Grant with.
+				VolGrantKeys *volGrantKeyring `json:"volGrantKeys"`
 				// Sandbox groups the CP authorises to talk to each other on the
 				// guest bridge (infra/celld/PEERING.md). ABSENT MEANS NONE here,
 				// unlike SecretsEpochs two fields up where absent means "no
@@ -1928,7 +2030,6 @@ func heartbeatLoop(ctx context.Context) {
 			heartbeatFailureState.Lock()
 			heartbeatFailureState.reason = ""
 			heartbeatFailureState.Unlock()
-			noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 			noteAcceptedSecretsCapability(advertisedSecretsV)
 			if regionalCacheClient != nil && resp.RegionalCacheConfig != nil {
 				if err := applyRegionalCacheHeartbeat(regionalCacheClient, regionalCacheHTTPConfig, hostID, region, *resp.RegionalCacheConfig); err != nil {
@@ -1936,8 +2037,11 @@ func heartbeatLoop(ctx context.Context) {
 					// malformed/transient CP response must never replace a working
 					// topology, and expiry naturally returns this path to static/S3.
 					log.Printf("[host-agent] regional cache: rejected heartbeat topology: %v", err)
+				} else {
+					volNoteL2Topology(*resp.RegionalCacheConfig)
 				}
 			}
+			volNoteGrantKeys(resp.VolGrantKeys)
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 			// Only a CHANGED answer costs a reconcile. A cell ensemble that has
 			// to re-form is the expensive failure mode here (PEERING.md), so the
@@ -1994,16 +2098,18 @@ func heartbeatLoop(ctx context.Context) {
 					log.Printf("[host-agent] heartbeat: NOT reaping %s — a command is in flight on it", sid)
 					continue
 				}
-				dir := filepath.Join(dataRoot, "vms", sid)
-				if err := os.RemoveAll(dir); err != nil {
+				moved, err := trashJailDir(sid)
+				if err != nil {
 					log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
 					continue
 				}
-				releaseStoppedIPHold(sid) // no jaildir, no resume, no claim on the address
-				reaped++
+				releaseStoppedIPHold(sid) // the jaildir has left vms/ (or was already gone): no resume, no claim on the address
+				if moved {
+					reaped++
+				}
 			}
 			if reaped > 0 {
-				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", reaped)
+				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs (moved to vms-trash, deleting in background)", reaped)
 			}
 			for _, name := range resp.ReapTemplates {
 				if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
@@ -2053,20 +2159,12 @@ func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 // heartbeat reconciliation path to drain orphans left over from races between
 // host-agent restarts and sandbox deletes.
 func reapStaleVM(sandboxID string) {
-	// Serialize with the attach publication edge for the same reason as
-	// teardownVM: a stale reaper must either see the new attachment in v or
-	// prevent it from starting before it removes the VM registry entry.
-	sharedVolumeTeardownMu.Lock()
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
 		delete(vms, sandboxID)
 	}
 	vmsMu.Unlock()
-	// The global writer protects only attach publication versus registry removal.
-	// Never hold it across CH SIGKILL or a bounded rclone drain: unrelated
-	// sandbox attaches must keep making progress while this stale VM is dying.
-	sharedVolumeTeardownMu.Unlock()
 	if !ok {
 		// Held for re-adoption and the control plane says it is gone (the row
 		// was deleted while this agent was down). The CP is the authority on
@@ -2082,13 +2180,11 @@ func reapStaleVM(sandboxID string) {
 			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
 				log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
 			}
-			return // forceKillWedgedCHFromDisk drains persisted shared mounts on confirmed death
+			return
 		}
 		// A stopped/deleted sandbox has no vmEntry.  Do not infer that from a
 		// missing map entry alone: if a CH still owns its api socket, make the
-		// verified wedge killer prove death first.  Once no VMM remains, the
-		// persisted attachment metadata is sufficient to converge abandoned
-		// rclone/virtiofsd plumbing left by an agent crash or stale command.
+		// verified wedge killer prove death first.
 		jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 		if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
 			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
@@ -2096,20 +2192,14 @@ func reapStaleVM(sandboxID string) {
 			}
 			return
 		}
-		cleanupSharedVolumesForSandboxFromDisk(sandboxID, "stale disk cleanup")
 		return
 	}
 	// Use the verified jail-scoped killer rather than an unbounded pgrep loop.
-	// A stale control-plane row is still not authorization to terminate shared
-	// FUSE while an uninterruptible CH survives SIGKILL: it may be the last
-	// writer behind rclone's VFS cache.
 	if survivors := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "stale reap")
-		log.Printf("[host-agent] reapStaleVM: %s CH pid(s) %v survived; shared-volume plumbing retained for retry", sandboxID, survivors)
+		log.Printf("[host-agent] reapStaleVM: %s CH pid(s) %v survived; retained for retry", sandboxID, survivors)
 		return
 	}
-	killVirtiofsd(v.virtiofsdCmd)
-	cleanupSharedVolumesForTeardown(v)
 	// Full TAP teardown, not a bare `ip link del`: teardownTAP also drops the
 	// per-TAP egress jump+chain (in the right order — nft won't delete a
 	// referenced chain). A bare link-del leaked the chain, so a recycled IP
@@ -2252,6 +2342,12 @@ func pollLoop(ctx context.Context) {
 		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
 		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
 			log.Printf("[host-agent] poll error: %v", err)
+			// A 403 on our OWN command queue is not a transport problem and is
+			// never going to clear on its own: this control plane does not
+			// accept this host's credential. Left as a bare `status=403` it is
+			// indistinguishable from a blip, repeated twice a second for ever,
+			// while every create anywhere answers "no capacity".
+			noteHostCredentialRefused(err)
 			noteCPUnreachable(err)
 			time.Sleep(500 * time.Millisecond)
 			continue
@@ -2281,7 +2377,9 @@ func pollLoop(ctx context.Context) {
 		//     (our ack got lost instead) must not execute twice.
 		ids := make([]string, 0, len(cmds))
 		fresh := cmds[:0]
+		receivedAt := time.Now()
 		for _, c := range cmds {
+			c.receivedAt = receivedAt
 			ids = append(ids, c.ID)
 			if _, dup := inflightCmds.LoadOrStore(c.ID, struct{}{}); dup {
 				continue
@@ -2313,7 +2411,15 @@ func pollLoop(ctx context.Context) {
 				continue
 			}
 			go func(c hostCommand) {
-				executeHostCommand(ctx, c)
+				// NOT the shutdown context. SIGTERM cancels `ctx`, and a handler
+				// that was mid-materialize on the old agent died with "context
+				// canceled" (node-1, 2026-09-15 19:17:56) - the create failed
+				// for the tenant so that the roll could proceed a second
+				// sooner. Commands run to completion; drainInFlightCommands
+				// bounds how long main waits for them after the poll loop ends.
+				trackCommandStart(c)
+				defer trackCommandDone(c)
+				executeHostCommand(context.WithoutCancel(ctx), c)
 			}(c)
 		}
 	}
@@ -2353,6 +2459,12 @@ type hostCommand struct {
 	SandboxID *string         `json:"sandbox_id"`
 	Op        string          `json:"op"`
 	Payload   json.RawMessage `json:"payload"`
+	// The control plane's reaper deadline for this command, counted from when
+	// it was picked. Absent from an older control plane; see offload_deadline.go.
+	VisibilityTimeoutS *int64 `json:"visibility_timeout_s,omitempty"`
+	// When this agent first received the command (monotonic). Set by the poll
+	// loop; zero for a command that did not arrive through it.
+	receivedAt time.Time
 }
 
 type templateMaterializeFn func(
@@ -2438,46 +2550,22 @@ func handle(ctx context.Context, c hostCommand) {
 		defer removeInflightMarker(c)
 	}
 	var (
-		result                  any
-		errMsg                  string
-		stateUpdate             map[string]any
-		juicefsOperationErr     error
-		juicefsReceiptUncertain bool
+		result      any
+		errMsg      string
+		stateUpdate map[string]any
 	)
-	juicefsReplayed := false
-	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" {
-		if replay, handled, replayErr := juicefsRecoverReceiptReplay(c.Op, c.Payload); handled {
-			// A durable started/manual receipt is itself a replay answer.  Never
-			// fall through to the mutating switch after a restart: recovery either
-			// reconstructed and promoted the exact receipt or returns retryable so
-			// CP keeps the original lifecycle fence and asks status.
-			juicefsReplayed = true
-			if replayErr != nil {
-				juicefsOperationErr = replayErr
-				errMsg = replayErr.Error()
-			} else {
-				result = replay
-			}
-			goto commandCompletion
-		}
-		if err := juicefsPersistOperationIntent(c.Op, c.Payload); err != nil {
-			errMsg = "JuiceFS operation intent was not durably recorded"
-			goto commandCompletion
-		}
-	}
 	switch c.Op {
 	case "sandbox.create":
 		var p struct {
-			SandboxID    string            `json:"sandboxId"`
-			CPU          int               `json:"cpu"`
-			RamMb        int               `json:"ramMb"`
-			DiskGb       int               `json:"diskGb"`
-			Gpus         int               `json:"gpus"`
-			VsockCid     uint32            `json:"vsockCid"`
-			KernelPath   string            `json:"kernelPath"`
-			RootfsPath   string            `json:"rootfsPath"`
-			EnvVars      map[string]string `json:"envVars"`
-			SkipVirtiofs bool              `json:"skipVirtiofs,omitempty"`
+			SandboxID  string            `json:"sandboxId"`
+			CPU        int               `json:"cpu"`
+			RamMb      int               `json:"ramMb"`
+			DiskGb     int               `json:"diskGb"`
+			Gpus       int               `json:"gpus"`
+			VsockCid   uint32            `json:"vsockCid"`
+			KernelPath string            `json:"kernelPath"`
+			RootfsPath string            `json:"rootfsPath"`
+			EnvVars    map[string]string `json:"envVars"`
 			// Chunked-template materialization: when control plane has chunked the
 			// template into S3, it sends the manifest key + expected size so the
 			// host-agent can fetch it on demand. Legacy templates leave these
@@ -2491,11 +2579,6 @@ func handle(ctx context.Context, c hostCommand) {
 			// at materialize.
 			ManifestS3Bucket string `json:"manifestS3Bucket,omitempty"`
 			TotalSizeBytes   int64  `json:"totalSizeBytes,omitempty"`
-			Volumes          []struct {
-				ID          string `json:"id"`
-				BackingPath string `json:"backingPath"`
-				MountPath   string `json:"mountPath"`
-			} `json:"volumes"`
 			// Create-time network policy. Applied by startVM the moment the TAP
 			// exists and BEFORE cloud-hypervisor starts, so a sandbox created
 			// with a locked-down policy never had a route out — not even for
@@ -2510,6 +2593,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// The Worker this cell serves: its folder under the org prefix.
 			// Absent (older CP, or a cell created without one) means the org root.
 			Worker string `json:"worker,omitempty"`
+			// Volume mounts: opened before the boot, attached as disks, and
+			// mounted in the guest once it answers (vol_attach.go).
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
@@ -2532,10 +2618,6 @@ func handle(ctx context.Context, c hostCommand) {
 				break
 			}
 			log.Printf("[perf] %s materialize=%dms (template=%s)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
-		}
-		vols := make([]volumeAttach, 0, len(p.Volumes))
-		for _, v := range p.Volumes {
-			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
 		}
 		// Stash envVars for startVM to fold into the kernel cmdline.
 		//
@@ -2568,24 +2650,17 @@ func handle(ctx context.Context, c hostCommand) {
 			pendingEnvVars[p.SandboxID] = env
 			envVarsMu.Unlock()
 		}
-		// Warm-pool snapshot builders set skipVirtiofs=true. CH snapshot/restore
-		// cannot recover the vhost-user virtio-fs handshake state across
-		// processes — restoring against a fresh virtiofsd hangs CH silently.
-		// So pool-built snapshots must boot without --fs.
-		if p.SkipVirtiofs {
-			skipVirtiofsMu.Lock()
-			skipVirtiofsForSandbox[p.SandboxID] = true
-			skipVirtiofsMu.Unlock()
+		// Volume devices open before the first boot attempt; every attempt's
+		// startVM attaches them (vol_attach.go).
+		if err := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); err != nil {
+			errMsg = fmt.Sprintf("sandbox.create: %v", err)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			clearPendingEnv(p.SandboxID)
+			break
 		}
 		// Cold-boot the guest, retrying the WHOLE VM bring-up if it doesn't reach
-		// vsock-ready in time. The virtio-fs-at-boot failure this once papered
-		// over is now ROOT-FIXED (2026-07-08): virtio-fs is no longer attached at
-		// boot — a virtiofsd hiccup during device activation used to fatally
-		// BrokenPipe-kill CH (ActivateVirtioDevices), especially on slow/loaded cold
-		// boots; the share is now hot-plugged post-ready (see startVM's wantShare
-		// block + attachShareHotplug), which CH treats non-fatally. The retry stays
-		// as a backstop for the OTHER transient cause of "in-VM agent didn't respond":
-		// an intermittent CH-v52 virtio/vsock device-activation MISS where the guest
+		// vsock-ready in time. The retry is a backstop for a transient cause of
+		// "in-VM agent didn't respond": an intermittent CH-v52 virtio/vsock device-activation MISS where the guest
 		// kernel finishes early boot (reaches pt-init, registers PF_VSOCK) but the
 		// vsock device never becomes usable, so invm-agent's :18047 listener is
 		// unreachable and the box hangs for the whole ready timeout. Isolated on
@@ -2614,7 +2689,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// have a retry left; the handler publishes the authoritative final state.
 		setBootRetrying(p.SandboxID, true)
 		for attempt := 1; attempt <= guestBootAttempts; attempt++ {
-			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols, p.Egress)
+			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, p.Egress)
 			log.Printf("[perf] %s startVM=%dms (attempt %d/%d)", p.SandboxID, time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
 			if err != nil {
 				// startVM itself failed (bad rootfs/kernel/TAP) — not a vsock stall.
@@ -2637,7 +2712,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 				vmsMu.Unlock()
 			}
-			// Not ready: tear the whole VM down (frees CH+virtiofsd+TAP+IP) so the
+			// Not ready: tear the whole VM down (frees CH+TAP+IP) so the
 			// next attempt starts from a clean slate. On the last attempt this is
 			// the same teardown the failed-start path always did.
 			stopVM(p.SandboxID)
@@ -2651,18 +2726,22 @@ func handle(ctx context.Context, c hostCommand) {
 		// retried attempt would boot env-less → daemon 503s forever, never ready).
 		clearPendingEnv(p.SandboxID)
 		if err != nil {
+			volAbortBoot(p.SandboxID)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
-			// Attach the virtio-fs share now that the guest is READY (never at boot —
-			// see startVM's wantShare block for the disconnect-loop root cause). Async +
-			// best-effort: the sandbox is already usable, so this can't block or fail it.
-			vmsMu.Lock()
-			v, vok := vms[p.SandboxID]
-			vmsMu.Unlock()
-			if vok && v != nil && v.wantShare {
-				go attachShareHotplug(p.SandboxID, v.jailDir, v.cpu, v.ramMb, v.epoch)
+			if refused := volAfterBoot(ctx, p.SandboxID); refused != nil {
+				// The template's agent cannot mount volumes: a sandbox created
+				// with volumes must not run without them (writes would land on
+				// its rootfs). The result carries the code and the caps the CP
+				// records on the template, so the next create is refused up front.
+				stopVM(p.SandboxID)
+				refused.closeDisks()
+				errMsg = refused.Error()
+				result = map[string]any{"code": refused.Code, "guestCaps": refused.GuestCaps}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				break
 			}
 			// Finish a create-time transform policy: the nft half was in force
 			// before the guest booted, but importing the MITM authority into
@@ -2673,6 +2752,7 @@ func handle(ctx context.Context, c hostCommand) {
 			syncGuestCA(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
+			volAbortBoot(p.SandboxID)
 			errMsg = fmt.Sprintf("in-VM agent didn't respond across %d boot attempts", guestBootAttempts)
 			if bootDiag != "" {
 				errMsg = bootDiag // a kernel-panic-at-init cause beats the generic timeout
@@ -2705,15 +2785,40 @@ func handle(ctx context.Context, c hostCommand) {
 			SandboxID string `json:"sandboxId"`
 			VsockCid  uint32 `json:"vsockCid"`
 		}
-		_ = json.Unmarshal(c.Payload, &p)
+		if json.Unmarshal(c.Payload, &p) != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil ||
+			(c.SandboxID != nil && *c.SandboxID != p.SandboxID) {
+			errMsg = "sandbox.delete invalid target identity"
+			break
+		}
 		// Refuse before *any* destructive side effect. stopVM tears down a live
 		// VM and can remove its jaildir, so checking only before the final
 		// RemoveAll still lets delete interrupt a concurrent backup/create.
 		// Leaving the tombstoned directory for a retry/reaper is recoverable;
 		// tearing it out from under active work is not.
+		//
+		// Checked BEFORE the snapshot lifecycle lock as well as after it. A
+		// sandbox.start holds that lock across a fetch of up to 30 minutes; a
+		// delete that queued behind it would sit there instead of returning the
+		// deferral the control plane retries. The second check, under the lock,
+		// closes the window in between: a start that took the lock first and has
+		// since released it (post-resume steps) is still a command in flight, and
+		// a start that arrives after the second check waits on the lock and then
+		// finds the jail gone.
+		// A drive-mode sync is no reason to wait: the delete commits and
+		// closes the mounts itself. Cancel it and give it a moment to let go.
+		if volCancelSyncs(p.SandboxID) {
+			for deadline := time.Now().Add(5 * time.Second); sandboxBusyElsewhere(p.SandboxID) && time.Now().Before(deadline); {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
 		if sandboxBusyElsewhere(p.SandboxID) {
-			errMsg = fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
-				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
+			errMsg = sandboxDeleteDeferral(p.SandboxID)
+			break
+		}
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
+		if sandboxBusyElsewhere(p.SandboxID) {
+			errMsg = sandboxDeleteDeferral(p.SandboxID)
 			break
 		}
 		// Revoke this sandbox's storage credential before anything else, and
@@ -2723,7 +2828,15 @@ func handle(ctx context.Context, c hostCommand) {
 		// L2 (see l2iso.go). Placed above the refusal-free part of the teardown
 		// so a later failure cannot leave it behind.
 		releaseCellS3Identity(p.SandboxID)
+		// Final commit of every volume mount while the guest can still freeze.
+		// A failed one keeps its overlay and keeps retrying through the merge
+		// path; the delete itself goes on.
+		vmsMu.Lock()
+		_, volGuestAlive := vms[p.SandboxID]
+		vmsMu.Unlock()
+		volFinalCommit(p.SandboxID, volGuestAlive)
 		stopVM(p.SandboxID)
+		volCloseAll(p.SandboxID, true)
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
 		// (its VCPU is gone; only disk remains), so teardownVM early-returns and
@@ -2785,17 +2898,20 @@ func handle(ctx context.Context, c hostCommand) {
 
 	case "sandbox.restore":
 		var p struct {
-			SandboxID               string   `json:"sandboxId"`
-			SnapshotID              string   `json:"snapshotId"`
-			VsockCid                uint32   `json:"vsockCid"`
-			KernelPath              string   `json:"kernelPath"`
-			RootfsPath              string   `json:"rootfsPath"`
-			SupersededAttachmentIDs []string `json:"supersededAttachmentIds,omitempty"`
+			SandboxID  string `json:"sandboxId"`
+			SnapshotID string `json:"snapshotId"`
+			VsockCid   uint32 `json:"vsockCid"`
+			KernelPath string `json:"kernelPath"`
+			RootfsPath string `json:"rootfsPath"`
 			// restoreVM tears the old TAP down and builds a new one, taking the
 			// per-sandbox nft chain with it — same replay contract as
 			// sandbox.start. Without this an in-place restore returns a
 			// locked-down sandbox to open egress.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The sandbox's volume mounts, re-pointed at head: the snapshot is
+			// the rootfs only, so the restored guest gets its volumes back as
+			// fresh devices, the way a cold start does.
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// THE THIRD DOOR. restoreVM overwrites the live rootfs, so it must not run
@@ -2818,12 +2934,34 @@ func handle(ctx context.Context, c hostCommand) {
 		// carries 900s and restore_from_backup falls through to the 1800s default,
 		// both far above the 104s worst measured clone. Adding them would SHORTEN
 		// their deadlines — the trap this file's resize_boot note already describes.
-		awaitSnapStaging(p.SandboxID)
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress, p.SupersededAttachmentIDs)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
+		if rerr := recoverSnapshotRestoreTransaction(p.SandboxID, filepath.Join(dataRoot, "vms", p.SandboxID)); rerr != nil {
+			errMsg = fmt.Sprintf("restore: recover interrupted stop snapshot publication: %v", rerr)
+			break
+		}
+		// restoreVM kills the running guest. Its volumes commit first, while
+		// it can still freeze, and close; otherwise the guest's last writes
+		// die with it and the old devices stay open behind the new VM.
+		if len(volSandboxMounts(p.SandboxID)) > 0 {
+			volFinalCommitAndClose(p.SandboxID, true, false)
+		}
+		restoreMounts := volParseMounts(p.VolMounts)
+		if verr := volPrepareBoot(ctx, p.SandboxID, restoreMounts); verr != nil {
+			errMsg = fmt.Sprintf("restore: %v", verr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress)
 		if err != nil {
+			volAbortBoot(p.SandboxID)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
+			volAfterBoot(ctx, p.SandboxID)
+			// The devices opened at the head the control plane read when it
+			// sent the restore, which is older than the final commit above.
+			go volPullToHead(p.SandboxID, restoreMounts)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after restore", guestReadyTimeout())
@@ -2832,6 +2970,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// it, turning a transient resume failure into data loss. Kill the
 			// half-restored VM, keep the disk so a retried /start can succeed.
 			stopVMKeepDisk(p.SandboxID)
+			volAbortBoot(p.SandboxID) // the VM is down; its devices never reached the guest
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
@@ -2849,7 +2988,7 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.Egress, nil)
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.Egress)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -2868,10 +3007,57 @@ func handle(ctx context.Context, c hostCommand) {
 		// already be stopped (no live CH). Archive is the
 		// "source of truth in object storage" tier.
 		var p struct {
-			SandboxID string `json:"sandboxId"`
+			SandboxID string    `json:"sandboxId"`
+			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
+		// Converge an interrupted stop snapshot publication and drop orphaned
+		// restore candidates before the jail is tarred: the archive must never
+		// carry a half-published pair, nor a multi-GB candidate nothing will
+		// read. Quarantine directories stay in (see prepareJailForCopy).
+		archiveExcludes, prepErr := prepareJailForCopy(p.SandboxID, src)
+		if prepErr != nil {
+			errMsg = fmt.Sprintf("archive: %v", prepErr)
+			break
+		}
+		// NO TARBALL WHEN THE CAS ALREADY HOLDS THESE BYTES.
+		//
+		// The refs the control plane attached point at the same rootfs, the same
+		// guest RAM and the same stop-meta this tar would carry — the sidecar IS
+		// the stop-snap trio — except deduplicated against every sandbox built
+		// from the same template. Measured over the 7 days to 2026-09-25: 8,628
+		// of 10,695 archives (80.7%) already had complete refs when we wrote the
+		// duplicate anyway, 17.77 TiB in one week.
+		//
+		// The control plane only attaches refs while EVERY host advertises
+		// UnarchiveRefsWireVersion, so this host does not have to reason about
+		// the fleet — it only verifies what it was handed, and refuses to skip
+		// on anything it cannot confirm. Both refusals below fall through to the
+		// tar, which is the old behaviour exactly.
+		//
+		// Deliberately AFTER prepareJailForCopy: that converges an interrupted
+		// stop-snapshot publication, and skipping before it ran could drop the
+		// jail while a half-published pair was still the only complete copy.
+		if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+			if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
+				log.Printf("[host-agent] sandbox %s archive: refs rejected (%v) — writing the tarball", p.SandboxID, verr)
+			} else if missing := snapRefsMissingFromS3(*p.SnapRefs); missing != "" {
+				// The control plane believes; the store decides. A ref that does
+				// not resolve now would not resolve at restore either.
+				log.Printf("[host-agent] sandbox %s archive: %s — writing the tarball", p.SandboxID, missing)
+			} else {
+				_ = os.RemoveAll(src)
+				releaseStoppedIPHold(p.SandboxID) // the snapshot is off this host; the address must not stay pinned
+				log.Printf("[host-agent] sandbox %s archived WITHOUT a tarball (restores from snap_refs generation %s)",
+					p.SandboxID, p.SnapRefs.Generation)
+				result = map[string]any{"ok": true, "tarballSkipped": true, "generation": p.SnapRefs.Generation}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
+				break
+			}
+		}
 		archDir := filepath.Join(dataRoot, "archive")
 		_ = os.MkdirAll(archDir, 0755)
 		archPath := filepath.Join(archDir, p.SandboxID+".tar.zst")
@@ -2932,9 +3118,16 @@ func handle(ctx context.Context, c hostCommand) {
 			// gone. Fall through so tar produces the "Cannot stat" the CP
 			// terminalizes on; that path is still correct.
 		}
+		// After the idempotence check above, which is cheap and must still report a
+		// redelivered archive that already landed: failing it would revert a row
+		// whose local files are gone to 'stopped'.
+		if err := offloadExpiredOnSlot(c); err != nil {
+			errMsg = fmt.Sprintf("archive s3 upload: %v", err)
+			break
+		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
-		out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-cf", archPath, "-C", filepath.Join(dataRoot, "vms"), p.SandboxID).CombinedOutput()
+		out, err := exec.Command("nice", archiveTarArgs(archPath, filepath.Join(dataRoot, "vms"), p.SandboxID, archiveExcludes)...).CombinedOutput()
 		if err != nil {
 			errMsg = fmt.Sprintf("archive tar: %v: %s", err, string(out))
 			break
@@ -2970,7 +3163,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if s3Client != nil {
 			s3Key = s3Client.Key("archives", p.SandboxID+".tar.zst")
 			t0 := time.Now()
-			etag, n, uerr := s3Client.Upload(context.Background(), archPath, s3Key)
+			uctx, ucancel, derr := offloadUploadContext(c, time.Now())
+			if derr != nil {
+				errMsg = fmt.Sprintf("archive s3 upload: %v", derr)
+				break
+			}
+			etag, n, uerr := s3Client.Upload(uctx, archPath, s3Key)
+			ucancel()
 			if uerr != nil {
 				errMsg = fmt.Sprintf("archive s3 upload: %v", uerr)
 				break
@@ -3017,37 +3216,83 @@ func handle(ctx context.Context, c hostCommand) {
 		// that's how a different host (re-scheduled by the control plane
 		// after the original host went away) can restore the same sandbox.
 		var p struct {
-			SandboxID string `json:"sandboxId"`
-			S3Key     string `json:"s3Key,omitempty"`
+			SandboxID string    `json:"sandboxId"`
+			S3Key     string    `json:"s3Key,omitempty"`
+			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		// Gate the S3 download + tar extract — the failover unarchive storm vector.
-		acquireHeavyOp()
-		defer releaseHeavyOp()
-		archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
-		if _, err := os.Stat(archPath); err != nil {
-			if s3Client == nil || p.S3Key == "" {
-				errMsg = fmt.Sprintf("archive not found locally and no s3 key: %s", archPath)
-				break
+		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		keptLocal, err := runSandboxUnarchive(p.SandboxID, jailDir, func() error {
+			// PREFER THE CAS. The refs point at the same stop-snap the tarball
+			// carries — rootfs, guest RAM, and the sidecar that holds
+			// stop-meta.json — except deduplicated against every other sandbox
+			// built from the same template. Measured on prod 2026-09-25: 815.1
+			// TiB of logical snap_refs + templates occupy 60.4 TiB of chunks,
+			// 13.5x, while prod/archives is 71.7 TiB of tar.zst that dedups
+			// against nothing because compressing before chunking destroys the
+			// shared bytes the chunker exists to find.
+			//
+			// Same call the cross-host /resume and /migrate already make, with
+			// the lifecycle lock held — runSandboxUnarchive took it above, which
+			// is why lifecycleHeld is true here as it is there.
+			//
+			// FALLS BACK to the tarball on any refusal, and that fallback is
+			// load-bearing until the control plane's reaper is enabled: a failed
+			// fetch is staged and validated before it is published, so it never
+			// reaches the live stop-snap directory and the tar below still sees
+			// a clean jail. Once a tarball has been reaped there is nothing to
+			// fall back to, which is why the reaper verifies each sandbox first
+			// and refuses the whole fleet until every host advertises
+			// UnarchiveRefsWireVersion.
+			//
+			// NOT under heavyOpsGate here: downloadVMDirFromS3WithLifecycle takes
+			// its own slot, and the gate is not reentrant. Holding one slot while
+			// asking for another deadlocks the host as soon as two unarchives
+			// overlap (gate capacity 2), and every create, resume fetch and
+			// unarchive queued behind them waits forever (prod 2026-09-26).
+			if p.SnapRefs != nil && p.SnapRefs.HasRootfs() && p.SnapRefs.HasMemory() {
+				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
+					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
+				} else {
+					fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+					derr := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
+					fcancel()
+					if derr == nil {
+						log.Printf("[host-agent] sandbox %s unarchived from snap_refs over the CAS (no tarball read)", p.SandboxID)
+						return nil
+					}
+					log.Printf("[host-agent] sandbox %s unarchive from snap_refs failed (%v) — falling back to the tarball", p.SandboxID, derr)
+				}
 			}
-			t0 := time.Now()
-			s3Ctx, s3Cancel := s3RestoreCtx(ctx)
-			n, derr := s3Client.Download(s3Ctx, p.S3Key, archPath)
-			s3Cancel()
-			if derr != nil {
-				errMsg = fmt.Sprintf("archive s3 download: %v", derr)
-				break
+			// Gate the S3 download + tar extract — the failover unarchive storm vector.
+			acquireHeavyOp()
+			defer releaseHeavyOp()
+			archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
+			if _, err := os.Stat(archPath); err != nil {
+				if s3Client == nil || p.S3Key == "" {
+					return fmt.Errorf("archive not found locally and no s3 key: %s", archPath)
+				}
+				t0 := time.Now()
+				s3Ctx, s3Cancel := s3RestoreCtx(ctx)
+				n, derr := s3Client.Download(s3Ctx, p.S3Key, archPath)
+				s3Cancel()
+				if derr != nil {
+					return fmt.Errorf("archive s3 download: %w", derr)
+				}
+				log.Printf("[host-agent] sandbox %s archive fetched from s3://%s/%s (%d bytes, %dms)",
+					p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
 			}
-			log.Printf("[host-agent] sandbox %s archive fetched from s3://%s/%s (%d bytes, %dms)",
-				p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
-		}
-		_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
-		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
+			_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
+			out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
+			}
+			return nil
+		})
 		if err != nil {
-			errMsg = fmt.Sprintf("unarchive tar: %v: %s", err, string(out))
+			errMsg = err.Error()
 			break
 		}
-		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		if !reserveStoppedIPFromJail(p.SandboxID, jailDir) {
 			// Expected when this address is already live/in-flight. The later
 			// sandbox.start refuses rather than double-allocating, and the CP can
@@ -3057,7 +3302,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Keep the local copy as a hot cache — next archive cycle can re-use
 		// it if nothing changed. S3 is the master, this is just convenience.
 		result = map[string]any{"ok": true}
-		log.Printf("[host-agent] sandbox %s unarchived from %s", p.SandboxID, archPath)
+		log.Printf("[host-agent] sandbox %s unarchive complete (kept local snapshot=%t)", p.SandboxID, keptLocal)
 
 	case "sandbox.backup":
 		// Continuous filesystem backup of a *running* sandbox.
@@ -3124,6 +3369,20 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("backup staging dir %s: %v", bkDir, mkErr)
 			break
 		}
+		// HEADROOM FLOOR, before the reflink clone and before an archive slot is
+		// taken. The clone shares blocks only until the guest overwrites them, and
+		// the tar.zst is new bytes outright, so staging a backup on a disk at the
+		// floor spends the room running guests need for their own writes (node-6
+		// 2026-09-16: a guest whose writes hit StorageFull at 100% came back with
+		// ext4 damage no later backup could get past). Deferred, not failed hard:
+		// the next due cycle retries once the disk has room.
+		if herr := dataDiskHeadroomErr(allocatedBytes(filepath.Join(v.jailDir, "rootfs.ext4")), "backup "+p.SandboxID); herr != nil {
+			// Logged here because the page gate below keeps it out of captureErr,
+			// which is otherwise the only journal line a failed command gets.
+			log.Printf("[backup] %s", herr)
+			errMsg = herr.Error()
+			break
+		}
 		stagingRootfs := filepath.Join(bkDir, p.SandboxID+".rootfs.ext4")
 		liveRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
 		metaPath := filepath.Join(bkDir, p.SandboxID+".meta.json")
@@ -3132,6 +3391,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// saturate the NIC and stall every S3 upload past its deadline (2026-07-21).
 		acquireArchiveSlot()
 		defer releaseArchiveSlot()
+		if err := offloadExpiredOnSlot(c); err != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", err)
+			break
+		}
 		// Local staging (reflink rootfs copy + tar + meta) is always transient (S3 is
 		// the store). A failed upload used to strand the multi-GB rootfs copy here,
 		// filling disk — always clean it up on exit.
@@ -3328,6 +3591,9 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("%s%v", unfrozenCaptureRefusalPrefix, ferr)
 			} else {
 				errMsg = fmt.Sprintf("%s%v", frozenCaptureRefusalPrefix, ferr)
+				// The damage is on the disk itself; make the next stop/start
+				// cycle the one that repairs it (rootfs_repair.go).
+				noteRootfsDamage(v.jailDir, ferr.Error())
 			}
 			break
 		}
@@ -3402,7 +3668,15 @@ func handle(ctx context.Context, c hostCommand) {
 		bfi, _ := os.Stat(bkPath)
 
 		s3Key := s3Client.Key("backups", p.SandboxID+".tar.zst")
-		etag, n, uerr := s3Client.Upload(context.Background(), bkPath, s3Key)
+		uploadStart := time.Now()
+		uctx, ucancel, derr := offloadUploadContext(c, uploadStart)
+		if derr != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", derr)
+			break
+		}
+		etag, n, uerr := s3Client.Upload(uctx, bkPath, s3Key)
+		ucancel()
+		uploadMs := time.Since(uploadStart).Milliseconds()
 		if uerr != nil {
 			errMsg = fmt.Sprintf("backup s3 upload: %v", uerr)
 			break
@@ -3414,8 +3688,8 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("backup s3 upload: wrote %d bytes, local backup is %d", n, bfi.Size())
 			break
 		}
-		log.Printf("[host-agent] sandbox %s backup uploaded (clone=%dms live total=%dms %d bytes → s3://%s/%s)",
-			p.SandboxID, cloneMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
+		log.Printf("[host-agent] sandbox %s backup uploaded (clone=%dms upload=%dms live total=%dms %d bytes → s3://%s/%s)",
+			p.SandboxID, cloneMs, uploadMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
 		// Drop local staging — S3 is the master.
 		_ = os.Remove(stagingRootfs)
 		_ = os.Remove(metaPath)
@@ -3427,8 +3701,13 @@ func handle(ctx context.Context, c hostCommand) {
 			"s3ETag":    etag,
 			"sizeBytes": n,
 			"cloneMs":   cloneMs,
-			"pausedMs":  0, // kept, and always 0: the VM is never paused for a backup now
-			"tookMs":    time.Since(t0).Milliseconds(),
+			// The upload on its own, because tookMs minus cloneMs is not it —
+			// tar+zstd sits between them. Sizing the upload budget and its
+			// matching CP deadline (backupVisibilityTimeoutS) needed this number
+			// and had to infer it from the other two.
+			"uploadMs": uploadMs,
+			"pausedMs": 0, // kept, and always 0: the VM is never paused for a backup now
+			"tookMs":   time.Since(t0).Milliseconds(),
 			// TRUE means the guest flush failed and this image is not
 			// crash-consistent. Always present, never omitted: a field that only
 			// appears on failure is one an operator cannot query for absence,
@@ -3461,14 +3740,12 @@ func handle(ctx context.Context, c hostCommand) {
 			RamMb      int    `json:"ramMb"`
 			Gpus       int    `json:"gpus"`
 			KernelPath string `json:"kernelPath"`
-			// The control plane retains attachment identities across a recovery.
-			// Drain any matching host-local metadata before cold-booting so a
-			// previous VM generation cannot later resurrect a duplicate mount.
-			SupersededAttachmentIDs []string `json:"supersededAttachmentIds,omitempty"`
 			// Cold boot via startVM → a brand-new TAP, usually on a DIFFERENT
 			// host (this is the host-loss failover path), so there is no chain
 			// anywhere to inherit. Replayed by the control plane.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// Volume mounts at head (backups never hold volume data).
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Same third door as sandbox.restore above: this tears down and cold-boots
@@ -3476,7 +3753,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// staging clone is still reading it. Not added to STAGE_FENCED_OPS — this op
 		// falls through to the 1800s default, far above the 104s worst measured
 		// clone, and adding it would SHORTEN that.
-		awaitSnapStaging(p.SandboxID)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
+		if rerr := recoverSnapshotRestoreTransaction(p.SandboxID, filepath.Join(dataRoot, "vms", p.SandboxID)); rerr != nil {
+			errMsg = fmt.Sprintf("restore_from_backup: recover interrupted stop snapshot publication: %v", rerr)
+			break
+		}
 		if s3Client == nil || p.S3Key == "" {
 			errMsg = "restore_from_backup needs PT_S3_* configured AND a backup s3Key on the sandbox"
 			break
@@ -3616,32 +3898,35 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-placing it where the cmd would have written. We pass the
 		// staged file path AS the templateRootfsPath so startVM clones from
 		// IT instead of the template's pristine image.
+		// A copy still running here commits its volumes before it goes away.
+		if len(volSandboxMounts(p.SandboxID)) > 0 {
+			volFinalCommitAndClose(p.SandboxID, true, false)
+		}
 		stopVM(p.SandboxID) // safe even if not running
-		if err := cleanupSupersededSharedVolumeAttachments(p.SandboxID, p.SupersededAttachmentIDs); err != nil {
+		if verr := volPrepareBoot(ctx, p.SandboxID, volParseMounts(p.VolMounts)); verr != nil {
 			_ = os.RemoveAll(stageDir)
-			errMsg = fmt.Sprintf("restore_from_backup: retire superseded shared-volume attachments: %v", err)
+			errMsg = fmt.Sprintf("restore_from_backup: %v", verr)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
-		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, 0, p.KernelPath, stagedRootfs, p.VsockCid, nil, p.Egress)
+		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, 0, p.KernelPath, stagedRootfs, p.VsockCid, p.Egress)
 		if err != nil {
+			volAbortBoot(p.SandboxID)
 			_ = os.RemoveAll(stageDir)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if waitForGuestReady(p.SandboxID, 30*time.Second) {
 			_ = os.RemoveAll(stageDir)
-			// Hot-plug the virtio-fs share post-ready (never at boot — see startVM).
-			vmsMu.Lock()
-			bv, bok := vms[p.SandboxID]
-			vmsMu.Unlock()
-			if bok && bv != nil && bv.wantShare {
-				go attachShareHotplug(p.SandboxID, bv.jailDir, bv.cpu, bv.ramMb, bv.epoch)
-			}
+			volAfterBoot(ctx, p.SandboxID)
+			// Same as sandbox.restore: a copy that ran here committed after the
+			// control plane read the head these devices opened at.
+			go volPullToHead(p.SandboxID, volParseMounts(p.VolMounts))
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		} else {
 			_ = os.RemoveAll(stageDir)
 			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
+			volAbortBoot(p.SandboxID)
 			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		}
@@ -3656,7 +3941,16 @@ func handle(ctx context.Context, c hostCommand) {
 			TargetHost string `json:"targetHost"` // optional: ssh+rsync if non-empty
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
+		// Same preparation as sandbox.archive: the target must receive a
+		// converged pair, not a journal mid-rename or orphaned candidates.
+		transferExcludes, prepErr := prepareJailForCopy(p.SandboxID, src)
+		if prepErr != nil {
+			errMsg = fmt.Sprintf("transfer: %v", prepErr)
+			break
+		}
 		var out []byte
 		var err error
 		if p.TargetHost == "" || p.TargetHost == publicIP {
@@ -3671,12 +3965,13 @@ func handle(ctx context.Context, c hostCommand) {
 			out, _, _, err = runReflink("transfer "+p.SandboxID, true, "cp", "-a", "--reflink=auto", src, p.TargetPath)
 		} else if serr := hostSSHUsable(p.TargetHost); serr != nil {
 			// Cross-host rsync needs host→host ssh, and host-agent runs as ROOT,
-			// so it connects as root@<target>. Production hosts disallow root
-			// login — so this path CANNOT succeed there. Left unprobed it turned
-			// the 2026-07-21 S3 incident into 684 identical
-			// "Permission denied (publickey)" failures that buried the real
-			// cause (archive uploads blowing their deadline) under an error
-			// about ssh keys. Probe, then fail with the truth.
+			// so it connects as root@<target> with the fleet migration key
+			// (rsync-only forced command on the peer — see hostSSHUsable).
+			// Left unprobed, a fleet without that key turned the 2026-07-21 S3
+			// incident into 684 identical "Permission denied (publickey)"
+			// failures that buried the real cause (archive uploads blowing
+			// their deadline) under an error about ssh keys. Probe, then fail
+			// with the truth.
 			errMsg = fmt.Sprintf("transfer: cross-host rsync unavailable on this fleet (%v). "+
 				"The supported cross-host path is S3 CAS (sandbox.fetch_snap); this rsync fallback only works "+
 				"where host→host ssh is permitted. If you are seeing this, the S3 step failed FIRST — "+
@@ -3687,7 +3982,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// /vms/. With src bare, rsync recreates /vms/SBX/ remotely (matching
 			// the same-box cp -a path).
 			dst := fmt.Sprintf("%s:%s/", p.TargetHost, p.TargetPath)
-			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes", src, dst).CombinedOutput()
+			out, err = exec.Command("rsync", transferRsyncArgs(src, dst, p.SandboxID, transferExcludes)...).CombinedOutput()
 		}
 		if err != nil {
 			errMsg = fmt.Sprintf("transfer: %v: %s", err, string(out))
@@ -3695,24 +3990,51 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"ok": true}
 		}
 
+	case "sandbox.push_snap":
+		var p struct {
+			SandboxID    string `json:"sandboxId"`
+			CaptureToken string `json:"captureToken"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		pushed, reason, err := repushStopSnap(p.SandboxID, p.CaptureToken)
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			if pushed {
+				log.Printf("[host-agent] push_snap %s: memory image re-push handed to the background path (token %s)", p.SandboxID, p.CaptureToken)
+			} else {
+				log.Printf("[host-agent] push_snap %s: nothing to push — %s", p.SandboxID, reason)
+			}
+			result = map[string]any{"ok": true, "pushed": pushed, "reason": reason}
+		}
 	case "sandbox.delete_dir":
 		// Remove a sandbox's jail dir on this host. Used for cleanup after migration.
 		var p struct {
-			SandboxID  string `json:"sandboxId"`
-			NotAfterMs int64  `json:"notAfterMs"`
+			SandboxID            string `json:"sandboxId"`
+			NotAfterMs           int64  `json:"notAfterMs"`
+			ExpectedCaptureToken string `json:"expectedCaptureToken"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		dir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		// FMEA G3/C4: host_commands are at-least-once. A redelivered delete_dir
 		// must NOT wipe a dir the sandbox round-tripped back to (A→B→A) and
 		// re-materialized. If the rootfs was (re)written AFTER the migration
 		// scheduled this cleanup, the dir is the fresh copy — skip the delete.
-		if p.NotAfterMs > 0 {
-			if fi, err := os.Stat(filepath.Join(dir, "rootfs.ext4")); err == nil && fi.ModTime().UnixMilli() > p.NotAfterMs {
-				log.Printf("[host-agent] delete_dir %s SKIPPED: rootfs re-materialized after cleanup was scheduled (round-trip guard)", p.SandboxID)
-				result = map[string]any{"ok": true, "skipped": "round-trip-guard"}
-				break
-			}
+		// A command in flight on this sandbox here (for instance a sandbox.start
+		// in its post-resume steps, which run after the lifecycle lock is
+		// released) means the dir is not a migration leftover right now. Skip;
+		// the heartbeat disk reaper still collects a dir that really is one.
+		if sandboxBusyElsewhere(p.SandboxID) {
+			log.Printf("[host-agent] delete_dir %s SKIPPED: sandbox-busy", p.SandboxID)
+			result = map[string]any{"ok": true, "skipped": "sandbox-busy"}
+			break
+		}
+		if allowed, reason := migratedSandboxDirCleanupAllowed(p.SandboxID, dir, p.NotAfterMs, p.ExpectedCaptureToken); !allowed {
+			log.Printf("[host-agent] delete_dir %s SKIPPED: %s", p.SandboxID, reason)
+			result = map[string]any{"ok": true, "skipped": reason}
+			break
 		}
 		_ = os.RemoveAll(dir)
 		releaseStoppedIPHold(p.SandboxID) // the box lives on another host now
@@ -3745,7 +4067,7 @@ func handle(ctx context.Context, c hostCommand) {
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		t0 := time.Now()
 		fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		ferr := heavyOp(func() error { return downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs) })
+		ferr := downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs)
 		fcancel()
 		if ferr != nil {
 			errMsg = fmt.Sprintf("fetch_snap: %v", ferr)
@@ -3874,8 +4196,26 @@ func handle(ctx context.Context, c hostCommand) {
 			// back wide open. loadAndResume applies it to the new TAP before CH
 			// runs.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The sandbox's own env, replayed by the control plane. A resume is a
+			// COLD BOOT: the guest's environment comes from the kernel cmdline this
+			// agent writes, and pendingEnvVars is in-memory and filled by
+			// sandbox.create. Without this a stopped sandbox comes back with none
+			// of what the caller set. Absent on an older CP, which reads as the
+			// pre-fix behaviour.
+			EnvVars map[string]string `json:"envVars,omitempty"`
+			// The sandbox's shape, so a jail with a kept rootfs and no
+			// stop-meta can still cold-boot (recoverMissingStopMeta). Absent on
+			// an older CP, which keeps the old hard failure.
+			Cpu      int    `json:"cpu,omitempty"`
+			RamMb    int    `json:"ramMb,omitempty"`
+			VsockCid uint32 `json:"vsockCid,omitempty"`
+			// Volume mounts at head, for a start that cold-boots. A memory
+			// resume reopens the mounts its vol-meta.json names instead.
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		volStashStart(p.SandboxID, volParseMounts(p.VolMounts))
+		defer volTakeStart(p.SandboxID)
 		// Cell storage on the RESUME path, and it matters most when this host has
 		// never seen the sandbox before — the cross-host case the comment below
 		// already handles for the disk bytes but not for the credential.
@@ -3891,15 +4231,33 @@ func handle(ctx context.Context, c hostCommand) {
 		// already running with the old environment — so a cell that must move
 		// hosts should be recreated rather than migrated. infra/celld/RUNBOOK.md
 		// says so.
+		//
+		// The caller's env FIRST and the managed storage settings ON TOP — the
+		// same order sandbox.create uses, and for the same reason: the runner
+		// reads its configuration from the environment, so a caller-set AWS_* or
+		// CELLD_ENDPOINT must not displace the gateway that scopes it to its
+		// org's prefix. This used to ASSIGN `managed`, which threw the caller's
+		// own env away on every resume.
+		startEnv := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
 			if managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker); err != nil {
 				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
 				break
 			} else {
-				envVarsMu.Lock()
-				pendingEnvVars[p.SandboxID] = managed
-				envVarsMu.Unlock()
+				if startEnv == nil {
+					startEnv = map[string]string{}
+				} else {
+					startEnv = cloneStringMap(startEnv)
+				}
+				for k, v := range managed {
+					startEnv[k] = v
+				}
 			}
+		}
+		if startEnv != nil {
+			envVarsMu.Lock()
+			pendingEnvVars[p.SandboxID] = startEnv
+			envVarsMu.Unlock()
 		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),
@@ -3908,43 +4266,58 @@ func handle(ctx context.Context, c hostCommand) {
 		// triggered from /resume instead of /migrate. No-op when the
 		// local files are already present.
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
-		if _, statErr := os.Stat(filepath.Join(jailDir, "stop-snap", "stop-meta.json")); os.IsNotExist(statErr) && p.SnapRefs != nil && (p.SnapRefs.HasMemory() || p.SnapRefs.HasRootfs()) {
-			log.Printf("[host-agent] sandbox %s: local stop-snap missing; fetching from S3 via snap_refs", p.SandboxID)
+		fetchAuthoritative := func() error {
+			log.Printf("[host-agent] sandbox %s: local stop-snap is missing or from another capture; fetching authoritative S3 snap_refs", p.SandboxID)
 			fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
-			ferr := heavyOp(func() error { return downloadVMDirFromS3(fctx, p.SandboxID, jailDir, *p.SnapRefs) })
-			fcancel()
-			if ferr != nil {
-				errMsg = fmt.Sprintf("snap fetch before start: %v", ferr)
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-				break
+			defer fcancel()
+			return downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
+		}
+		recoveredStopMeta := false
+		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
+			// After the source decision, so an authoritative fetch always wins
+			// over booting whatever disk was left behind.
+			recovered, rerr := recoverMissingStopMeta(p.SandboxID, jailDir, p.Cpu, p.RamMb, p.VsockCid)
+			if rerr != nil {
+				return "", fmt.Errorf("recover missing stop-meta: %w", rerr)
+			}
+			recoveredStopMeta = recovered
+			return loadAndResumeLocked(p.SandboxID, p.Egress)
+		})
+		if err == nil && recoveredStopMeta {
+			if perr := postGuestStateEvent(p.SandboxID, "kept-disk-cold-booted", ""); perr != nil {
+				log.Printf("[host-agent] sandbox %s: could not report the recovered stop-meta: %v", p.SandboxID, perr)
 			}
 		}
-		ip, err := loadAndResume(p.SandboxID, p.Egress)
+		// Safety net only: both success branches release the lock themselves as
+		// soon as the guest is restored, and releaseLifecycle is idempotent.
+		defer startLifecycle.releaseLifecycle()
 		if err != nil {
 			errMsg = err.Error()
+			// A failed fetch never reaches the live stop-snap directory (it is
+			// staged and validated first), so the control plane may replay it.
+			// Older agents omit this and keep their one-shot failure.
+			result = map[string]any{"snapshotRestoreStaged": true}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if startLifecycle.AlreadyRunning {
+			startLifecycle.releaseLifecycle()
+			result = snapshotStartCompletionResult(startLifecycle)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": startLifecycle.IP}
 		} else {
+			// CH has restored from the published files: the lock's guarantee
+			// (no cleanup between source selection and CH readiness) is met.
+			// Release it now rather than at handler exit, so the next stop's
+			// staging clone, a delete and eviction do not wait out the CA sync
+			// below. That step stays protected without it: this command is
+			// still in flight, and sandbox.delete, stop-snap eviction and
+			// migration cleanup all refuse a sandbox with a command in flight
+			// (sandboxBusy / sandboxBusyElsewhere).
+			startLifecycle.releaseLifecycle()
+			ip := startLifecycle.IP
 			// A restored guest carries the trust store from the snapshot it was
 			// taken with; re-import so a rotated authority still verifies.
 			syncGuestCA(p.SandboxID)
-			// Attachments persist independently of a stopped sandbox. Recreate the
-			// dedicated S3-FUSE/virtio-fs path before reporting this start complete;
-			// metadata contains no credentials and each replay uses host config.
-			if recoveryErr := recoverSharedVolumesForSandbox(p.SandboxID); recoveryErr != nil {
-				// Do not report a restored VM as healthy when its requested shared
-				// attachment remains dirty/unknown. Keep the disk for a retry and
-				// preserve cleanup metadata rather than serving a stale virtio-fs
-				// session or silently omitting user storage.
-				stopVMKeepDisk(p.SandboxID)
-				errMsg = fmt.Sprintf("shared-volume recovery: %v", recoveryErr)
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-			} else if recoveryErr := recoverJuiceFSVolumesForSandbox(p.SandboxID); recoveryErr != nil {
-				stopVMKeepDisk(p.SandboxID)
-				errMsg = fmt.Sprintf("JuiceFS volume recovery: %v", recoveryErr)
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-			} else {
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
-			}
+			result = snapshotStartCompletionResult(startLifecycle)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
 	case "sandbox.resize_boot":
@@ -3963,15 +4336,12 @@ func handle(ctx context.Context, c hostCommand) {
 			Gpus       int    `json:"gpus"`
 			VsockCid   uint32 `json:"vsockCid"`
 			KernelPath string `json:"kernelPath"`
-			Volumes    []struct {
-				ID          string `json:"id"`
-				BackingPath string `json:"backingPath"`
-				MountPath   string `json:"mountPath"`
-			} `json:"volumes"`
 			// A resize is a cold RESTART: startVM builds a new TAP, so the nft
 			// chain the sandbox had before its /stop is long gone. Replayed by
 			// the control plane like every other fresh-TAP op.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// Volume mounts at head: a resize is a cold boot like any other.
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// THE SECOND DOOR into the stop-snap tear. loadAndResume fences against
@@ -3990,20 +4360,28 @@ func handle(ctx context.Context, c hostCommand) {
 		//
 		// Same barrier as loadAndResume: wait for the clone (seconds), never for
 		// the upload (up to 30 minutes).
-		awaitSnapStaging(p.SandboxID)
+		unlockSnapshotLifecycle := lockSnapLifecycle(p.SandboxID)
+		defer unlockSnapshotLifecycle()
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		if rerr := recoverSnapshotRestoreTransaction(p.SandboxID, jailDir); rerr != nil {
+			errMsg = fmt.Sprintf("resize_boot: recover interrupted stop snapshot publication: %v", rerr)
+			break
+		}
 		overlay := filepath.Join(jailDir, "rootfs.ext4")
 		if _, statErr := os.Stat(overlay); statErr != nil {
 			errMsg = fmt.Sprintf("resize_boot: per-sandbox rootfs %s missing on this host", overlay)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
-		rbVols := make([]volumeAttach, 0, len(p.Volumes))
-		for _, v := range p.Volumes {
-			rbVols = append(rbVols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
+		resizeMounts := volParseMounts(p.VolMounts)
+		if verr := volPrepareBoot(ctx, p.SandboxID, resizeMounts); verr != nil {
+			errMsg = fmt.Sprintf("resize_boot: %v", verr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
 		}
-		ipR, errR := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, overlay, p.VsockCid, rbVols, p.Egress)
+		ipR, errR := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, overlay, p.VsockCid, p.Egress)
 		if errR != nil {
+			volAbortBoot(p.SandboxID)
 			// Boot failed: KEEP the stop-snap so the sandbox can still recover via a
 			// resume — deleting it up-front would make a failed resize strictly worse
 			// than a failed start (no snapshot left to fall back to).
@@ -4014,16 +4392,17 @@ func handle(ctx context.Context, c hostCommand) {
 			// cpu/ram) so a later host-loss→stopped→start can't --restore an
 			// incompatible snapshot. The next /stop writes a fresh one.
 			_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
-			// Hot-plug the virtio-fs share post-boot (never at boot — see startVM's
-			// wantShare block). attachShareHotplug self-waits for guest readiness, so
-			// it's safe to fire here even though resize_boot doesn't gate on ready.
-			vmsMu.Lock()
-			rv, rok := vms[p.SandboxID]
-			vmsMu.Unlock()
-			if rok && rv != nil && rv.wantShare {
-				go attachShareHotplug(p.SandboxID, rv.jailDir, rv.cpu, rv.ramMb, rv.epoch)
-			}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
+			if len(resizeMounts) > 0 {
+				// This op reports running without waiting for the guest; the
+				// guest mounts follow once its agent answers.
+				go func(id string) {
+					defer guard("volResizeMounts")
+					if waitForGuestReady(id, guestReadyTimeout()) {
+						volAfterBoot(context.Background(), id)
+					}
+				}(p.SandboxID)
+			}
 		}
 
 	case "sandbox.warm_chunks":
@@ -4054,23 +4433,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Failure model: best-effort. A failed materialize means /resume
 		// falls back to the existing fetch_snap path on the same peer
 		// (which re-runs the same materialize). No correctness risk.
-		var p struct {
-			SandboxID   string `json:"sandboxId"`
-			SnapVersion int64  `json:"snapVersion"`
-			Refs        struct {
-				RootfsManifestKey string `json:"rootfsManifestKey,omitempty"`
-				RootfsSizeBytes   int64  `json:"rootfsSizeBytes,omitempty"`
-				MemManifestKey    string `json:"memManifestKey,omitempty"`
-				MemSizeBytes      int64  `json:"memSizeBytes,omitempty"`
-				SidecarS3Key      string `json:"sidecarS3Key,omitempty"`
-				SidecarSizeBytes  int64  `json:"sidecarSizeBytes,omitempty"`
-				S3Bucket          string `json:"s3Bucket,omitempty"`
-				DescriptorKey     string `json:"descriptorKey,omitempty"`
-				DescriptorETag    string `json:"descriptorETag,omitempty"`
-				Generation        string `json:"generation,omitempty"`
-			} `json:"refs"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
+		p := parseWarmChunksPayload(c.Payload)
 		if casMat == nil {
 			errMsg = "s3/cas not configured on this host"
 			break
@@ -4079,18 +4442,7 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "warm_chunks: empty manifest refs"
 			break
 		}
-		refs := SnapRefs{
-			RootfsManifestKey: p.Refs.RootfsManifestKey,
-			RootfsSizeBytes:   p.Refs.RootfsSizeBytes,
-			MemManifestKey:    p.Refs.MemManifestKey,
-			MemSizeBytes:      p.Refs.MemSizeBytes,
-			SidecarS3Key:      p.Refs.SidecarS3Key,
-			SidecarSizeBytes:  p.Refs.SidecarSizeBytes,
-			S3Bucket:          p.Refs.S3Bucket,
-			DescriptorKey:     p.Refs.DescriptorKey,
-			DescriptorETag:    p.Refs.DescriptorETag,
-			Generation:        p.Refs.Generation,
-		}
+		refs := p.snapRefs()
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		// Generous timeout — 24 GiB cold fetch at our prior measured
 		// throughput is ~3-4 min, plus disk-write tail. The host_commands
@@ -4098,7 +4450,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (1800 s default for background ops), so cap our context just
 		// under that.
 		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
-		ferr := heavyOpBackground(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
+		ferr := downloadVMDirFromS3Background(wctx, p.SandboxID, jailDir, refs)
 		wcancel()
 		if ferr != nil {
 			errMsg = ferr.Error()
@@ -4494,700 +4846,20 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
-	case "volume.create":
-		var p struct {
-			VolumeID string `json:"volumeId"`
-			SizeGb   int    `json:"sizeGb"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		path, err := createVolume(p.VolumeID, p.SizeGb)
-		if err != nil {
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"path": path, "size_gb": p.SizeGb}
-		}
-
-	case "volume.delete":
-		var p struct {
-			VolumeID    string `json:"volumeId"`
-			BackingPath string `json:"backingPath"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		unlock := lockLocalVolumeOperation(p.VolumeID)
-		backing, pathErr := localVolumeDeletePath(p.VolumeID, p.BackingPath)
-		if pathErr != nil {
-			errMsg = pathErr.Error()
-		} else if backing != "" {
-			if removeErr := os.Remove(backing); removeErr != nil && !os.IsNotExist(removeErr) {
-				errMsg = removeErr.Error()
-			} else {
-				log.Printf("[host-agent] volume %s deleted (%s)", p.VolumeID, backing)
-			}
-		}
-		unlock()
-
-	case "volume.local_snapshot":
-		var p struct {
-			VolumeID    string `json:"volumeId"`
-			SnapshotID  string `json:"snapshotId"`
-			BackingPath string `json:"backingPath"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		size, err := createLocalVolumeSnapshot(p.VolumeID, p.SnapshotID, p.BackingPath)
-		if err != nil {
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"sizeBytes": size}
-		}
-
-	case "volume.local_restore":
-		var p struct {
-			VolumeID    string `json:"volumeId"`
-			SnapshotID  string `json:"snapshotId"`
-			BackingPath string `json:"backingPath"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		if err := restoreLocalVolumeSnapshot(p.VolumeID, p.SnapshotID, p.BackingPath); err != nil {
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"restored": true}
-		}
-
-	case "volume.local_snapshot_delete":
-		var p struct {
-			VolumeID   string `json:"volumeId"`
-			SnapshotID string `json:"snapshotId"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		if err := deleteLocalVolumeSnapshot(p.VolumeID, p.SnapshotID); err != nil {
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"deleted": true}
-		}
-
-	case "volume.attach":
-		// Hot-attach a volume to a running sandbox via CH add-disk + guest mount.
-		// We diff /dev/vd* before/after add-disk to learn the new device path
-		// (CH's add-disk doesn't return the assigned letter), then mount in-VM.
-		var p struct {
-			SandboxID   string `json:"sandboxId"`
-			VolumeID    string `json:"volumeId"`
-			BackingPath string `json:"backingPath"`
-			MountPath   string `json:"mountPath"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		dev, err := attachVolume(p.SandboxID, p.VolumeID, p.BackingPath, p.MountPath)
-		if err != nil {
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"device_path": dev, "mount_path": p.MountPath}
-		}
-
-	case "volume.detach":
-		// Reverse: umount in-VM, then ch-remote remove-disk.
-		var p struct {
-			SandboxID  string `json:"sandboxId"`
-			VolumeID   string `json:"volumeId"`
-			MountPath  string `json:"mountPath"`
-			DevicePath string `json:"devicePath"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		if err := detachVolume(p.SandboxID, p.VolumeID, p.MountPath, p.DevicePath); err != nil {
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"detached": true}
-		}
-
-	case "volume.shared_attach":
-		// Credentials are deliberately absent.  Shared-volume S3 credentials are
-		// read only from the host's PT_VOLUME_S3_* configuration and written to a
-		// root-only short-lived FUSE config; no guest or command payload receives
-		// them.
-		if err := rejectSharedVolumePayloadCredentials(c.Payload); err != nil {
-			errMsg = err.Error()
-			break
-		}
-		var p struct {
-			AttachmentID         string `json:"attachmentId"`
-			VolumeID             string `json:"volumeId"`
-			OrganizationID       string `json:"organizationId"`
-			NamespaceFingerprint string `json:"namespaceFingerprint"`
-			SandboxID            string `json:"sandboxId"`
-			MountPath            string `json:"mountPath"`
-			Subpath              string `json:"subpath"`
-			Mode                 string `json:"mode"`
-			RWGateway            *struct {
-				CapabilityFingerprint string `json:"capabilityFingerprint"`
-			} `json:"rwGateway,omitempty"`
-		}
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid shared-volume attach payload"
-			break
-		}
-		gatewaySession := sharedVolumeWriteGatewaySession{}
-		if p.RWGateway != nil {
-			gatewaySession.CapabilityFingerprint = p.RWGateway.CapabilityFingerprint
-		}
-		m, err := attachSharedVolumeWithGateway(p.AttachmentID, p.VolumeID, p.OrganizationID, p.NamespaceFingerprint, p.SandboxID, p.MountPath, p.Subpath, p.Mode, gatewaySession)
-		if err != nil {
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"attachment_id": m.AttachmentID, "mount_path": m.MountPath, "subpath": m.Subpath, "mode": m.Mode, "tag": m.Tag}
-		}
-
-	case "volume.shared_detach":
-		if err := rejectSharedVolumePayloadCredentials(c.Payload); err != nil {
-			errMsg = err.Error()
-			break
-		}
-		var p struct {
-			AttachmentID string `json:"attachmentId"`
-			SandboxID    string `json:"sandboxId"`
-			MountPath    string `json:"mountPath"`
-		}
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid shared-volume detach payload"
-			break
-		}
-		if err := detachSharedVolume(p.AttachmentID, p.SandboxID, p.MountPath); err != nil {
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"detached": true}
-		}
-
-	case "volume.juicefs_create":
-		var p juicefsVolumeRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS create payload"
-			break
-		}
-		if err := p.validated(true); err != nil {
-			errMsg = err.Error()
-			break
-		}
-		m, err := juicefsCreateVolume(p.VolumeID, p.OrganizationID, p.QuotaBytes, p.InodeQuota, p.NamespaceFingerprint, p.OperationID)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"volumeId": m.VolumeID, "organizationId": m.OrganizationID, "quotaBytes": m.QuotaBytes, "inodeQuota": m.InodeQuota, "volumeGeneration": p.VolumeGeneration, "namespaceFingerprint": m.NamespaceFingerprint}
-		}
-
-	case "volume.juicefs_bootstrap":
-		var p struct {
-			OperationID          string `json:"operationId"`
-			LeaseID              string `json:"leaseId"`
-			BootstrapFingerprint string `json:"bootstrapFingerprint"`
-		}
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS bootstrap payload"
-			break
-		}
-		r, err := bootstrapJuiceFS(p.OperationID, p.LeaseID, p.BootstrapFingerprint)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_join":
-		var p struct {
-			OperationID, FilesystemUUID, BootstrapFingerprint, ConfigFingerprint string
-		}
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS join payload"
-			break
-		}
-		r, err := joinJuiceFS(p.OperationID, p.FilesystemUUID, p.BootstrapFingerprint, p.ConfigFingerprint)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_resize":
-		var p juicefsResizeRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS resize payload"
-			break
-		}
-		if err := p.validated(); err != nil {
-			errMsg = err.Error()
-			break
-		}
-		m, err := juicefsResizeVolume(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"volumeId": m.VolumeID, "organizationId": m.OrganizationID, "quotaBytes": m.QuotaBytes, "inodeQuota": m.InodeQuota, "volumeGeneration": p.VolumeGeneration, "namespaceFingerprint": m.NamespaceFingerprint}
-		}
-
-	case "volume.juicefs_quota_repair":
-		var p juicefsQuotaRepairRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS quota repair payload"
-			break
-		}
-		r, err := repairJuiceFSVolumeQuota(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_quota_repair_ack":
-		var p juicefsQuotaRepairRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS quota repair acknowledgement payload"
-			break
-		}
-		r, err := acknowledgeJuiceFSVolumeQuota(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_root_recovery_ack":
-		var p juicefsRootRecoveryAckRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS root recovery acknowledgement payload"
-			break
-		}
-		r, err := acknowledgeJuiceFSRootRecovery(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_root_recovery_incident_ack":
-		var p juicefsRootRecoveryIncidentAckRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS root recovery incident acknowledgement payload"
-			break
-		}
-		r, err := acknowledgeJuiceFSRootRecoveryIncident(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_root_recovery_conservative_init":
-		var p juicefsRootRecoveryConservativeInitRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS conservative recovery payload"
-			break
-		}
-		r, err := initializeJuiceFSRootRecoveryConservatively(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_git_project_quota_repair":
-		var p juicefsGitProjectQuotaRepairRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git project quota repair payload"
-			break
-		}
-		r, err := repairJuiceFSGitProjectQuota(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_git_project_quota_repair_ack":
-		var p juicefsGitProjectQuotaRepairRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git project quota repair acknowledgement payload"
-			break
-		}
-		r, err := acknowledgeJuiceFSGitProjectQuotaRepair(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_attach":
-		var p juicefsAttachmentMeta
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS attach payload"
-			break
-		}
-		m, err := attachJuiceFSVolume(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"attachmentId": m.meta.AttachmentID, "volumeId": m.meta.VolumeID, "organizationId": m.meta.OrganizationID, "volumeGeneration": m.meta.VolumeGeneration, "attachEpoch": m.meta.AttachEpoch, "guestVerified": true}
-		}
-
-	case "volume.juicefs_root_recovery_attach":
-		var p juicefsRootRecoveryAttachRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS recovery-owned attach payload"
-			break
-		}
-		r, err := attachJuiceFSRootRecoveryAttachment(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_recovery_attach":
-		var p juicefsRootRecoveryAttachRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS peer recovery attach payload"
-			break
-		}
-		r, err := attachJuiceFSPeerRecoveryAttachment(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_detach":
-		var p juicefsDetachRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS detach payload"
-			break
-		}
-		volumeID, err := detachJuiceFSVolume(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"attachmentId": p.AttachmentID, "volumeId": volumeID, "volumeGeneration": p.VolumeGeneration, "attachEpoch": p.AttachEpoch, "detached": true}
-		}
-
-	case "volume.juicefs_checkpoint_quiesce":
-		var p juicefsCheckpointQuiesceRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS checkpoint quiesce payload"
-			break
-		}
-		r, err := checkpointQuiesceJuiceFSAttachment(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_checkpoint_resume":
-		var p juicefsCheckpointQuiesceRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS checkpoint resume payload"
-			break
-		}
-		r, err := checkpointResumeJuiceFSAttachment(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_quiesce":
-		// Emergency write lock is deliberately a bounded, proven detach rather
-		// than a live RW->RO remount. A remount can leave a guest with an old RW
-		// superblock; a verified detach fences writes before CP reports lock-on.
-		var p juicefsDetachRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS quiesce payload"
-			break
-		}
-		if err := p.validated(); err != nil {
-			errMsg = err.Error()
-			break
-		}
-		volumeID, err := detachJuiceFSVolume(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"attachmentId": p.AttachmentID, "volumeId": volumeID, "volumeGeneration": p.VolumeGeneration, "attachEpoch": p.AttachEpoch, "detached": true, "quiesced": true}
-		}
-
-	case "volume.juicefs_usage":
-		var p juicefsVolumeRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS usage payload"
-			break
-		}
-		r, err := juicefsUsage(p)
-		if err != nil {
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_status":
-		var p struct {
-			OperationID string `json:"operationId"`
-		}
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS status payload"
-			break
-		}
-		result, errMsg = func() (map[string]any, string) {
-			r, err := juicefsOperationStatus(p.OperationID)
-			if err != nil {
-				return nil, "JuiceFS operation receipt is unavailable"
-			}
-			return r, ""
-		}()
-
-	case "volume.juicefs_git_workspace_create":
-		var p juicefsGitRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git workspace payload"
-			break
-		}
-		state, err := createJuiceFSGitWorkspace(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = juicefsGitWorkspaceResult(state)
-		}
-
-	case "volume.juicefs_git_project_usage":
-		var p juicefsGitRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git project usage payload"
-			break
-		}
-		r, err := juicefsGitProjectUsage(p)
-		if err != nil {
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_git_project_delete":
-		var p juicefsGitRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git project delete payload"
-			break
-		}
-		r, err := juicefsGitProjectDelete(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_git_status", "volume.juicefs_git_diff", "volume.juicefs_git_log", "volume.juicefs_git_branches":
-		var p juicefsGitRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git workspace payload"
-			break
-		}
-		mode := strings.TrimPrefix(c.Op, "volume.juicefs_git_")
-		result, errMsg = func() (map[string]any, string) {
-			r, err := juicefsGitReadOnly(p, mode)
-			if err != nil {
-				return nil, err.Error()
-			}
-			return r, ""
-		}()
-
-	case "volume.juicefs_git_checkpoint":
-		var p juicefsGitRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git checkpoint payload"
-			break
-		}
-		r, err := juicefsGitCheckpoint(p)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_git_merge":
-		var p struct {
-			juicefsGitRequest
-			SourceBranch, TargetBranch, ExpectedTarget string
-		}
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git merge payload"
-			break
-		}
-		r, err := juicefsGitMerge(p.juicefsGitRequest, p.SourceBranch, p.TargetBranch, p.ExpectedTarget)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_git_restore":
-		var p struct {
-			juicefsGitRequest
-			Commit string
-		}
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git restore payload"
-			break
-		}
-		r, err := juicefsGitRestore(p.juicefsGitRequest, p.Commit)
-		if err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_git_workspace_delete":
-		var p struct {
-			juicefsGitRequest
-			RetainUntil time.Time `json:"retainUntil"`
-		}
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS Git delete payload"
-			break
-		}
-		if r, err := juicefsGitDelete(p.juicefsGitRequest, p.RetainUntil); err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = r
-		}
-
-	case "volume.juicefs_snapshot":
-		var p juicefsSnapshotRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS snapshot payload"
-			break
-		}
-		if err := snapshotJuiceFSVolume(p.juicefsVolumeRequest, p.SnapshotID, p.SourceGeneration); err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			state, stateErr := juicefsSnapshotCompletionEvidence(p, p.SnapshotID, p.SourceGeneration)
-			if stateErr != nil {
-				juicefsOperationErr = juicefsPostEffectUncertain("checkpoint completion evidence", stateErr)
-				errMsg = juicefsOperationErr.Error()
-				break
-			}
-			result = map[string]any{"volumeId": p.VolumeID, "snapshotId": p.SnapshotID, "sourceGeneration": p.SourceGeneration, "volumeGeneration": p.VolumeGeneration, "logicalBytes": state.LogicalBytes, "inodes": state.Inodes, "published": true}
-		}
-
-	case "volume.juicefs_snapshot_delete":
-		var p juicefsSnapshotDeleteRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS snapshot delete payload"
-			break
-		}
-		if err := deleteJuiceFSSnapshot(p.juicefsVolumeRequest, p.SnapshotID); err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"volumeId": p.VolumeID, "snapshotId": p.SnapshotID, "volumeGeneration": p.VolumeGeneration, "deleted": true}
-		}
-
-	case "volume.juicefs_restore":
-		var p juicefsRestoreRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS restore payload"
-			break
-		}
-		if p.SourceVolumeID != "" && p.SourceVolumeID != p.VolumeID {
-			errMsg = "JuiceFS restore source identity conflicts with request"
-			break
-		}
-		if err := restoreJuiceFSVolume(p); err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"sourceVolumeId": p.VolumeID, "targetVolumeId": p.TargetVolumeID, "snapshotId": p.SnapshotID, "volumeGeneration": p.VolumeGeneration, "targetGeneration": p.TargetGeneration, "verified": true}
-		}
-
-	case "volume.juicefs_delete":
-		var p juicefsVolumeRequest
-		if err := json.Unmarshal(c.Payload, &p); err != nil {
-			errMsg = "invalid JuiceFS delete payload"
-			break
-		}
-		if err := juicefsDeleteVolume(p); err != nil {
-			juicefsOperationErr = err
-			errMsg = err.Error()
-		} else {
-			result = map[string]any{"volumeId": p.VolumeID, "volumeGeneration": p.VolumeGeneration, "deleted": true}
-		}
-
 	default:
+		if res, msg, ok := handleVolCommand(ctx, c); ok {
+			result, errMsg = res, msg
+			break
+		}
 		errMsg = "unknown op: " + c.Op
 	}
 
-commandCompletion:
-	if juicefsIsPostEffectUncertain(juicefsOperationErr) {
-		// The operation's started intent and operation-specific durable markers
-		// are intentionally retained. CP treats this as non-terminal and asks
-		// status/replays the exact request; it must never compensate a possibly
-		// completed quota, delete, publish, attachment, or Git ref update.
-		juicefsReceiptUncertain = true
+	if errMsg == "" {
+		result = volBootResult(c.Op, result, stateUpdate)
 	}
-	// Do this before error tracking, log capture, and the completion POST. A
-	// lower-level filesystem/command error can contain the root mount path,
-	// metadata URL, endpoint, bucket, or credential-like material; none is a
-	// valid control-plane error surface for any JuiceFS command.
-	if strings.HasPrefix(c.Op, "volume.juicefs_") && errMsg != "" {
-		// The redacted string is all the control plane may see, but it is also
-		// all anybody saw anywhere: a failing attach/detach/quiesce reported
-		// only "JuiceFS command failed", with no way to learn the real cause
-		// on the host either. Keep the raw error in the root-only agent
-		// journal, which already carries mount paths and command lines, so an
-		// operator has one place to look before the CP boundary erases it.
-		log.Printf("[juicefs] %s failed on this host: %v", c.Op, juicefsOperationErr)
-		errMsg = juicefsCompletionError(c.Op, errMsg, juicefsReceiptUncertain)
-	}
-	if strings.HasPrefix(c.Op, "volume.juicefs_") && c.Op != "volume.juicefs_status" && !juicefsReplayed && errMsg == "" {
-		if err := juicefsPersistCompletionReceipt(c.Op, c.Payload, result); err != nil {
-			// A receipt is the recovery authority for mutations. The durable
-			// started intent remains on disk, but a post-side-effect receipt I/O
-			// failure must never terminalize as `failed`: CP would roll back a
-			// resource that may already be attached/deleted/pushed. Return an
-			// explicit non-terminal response and require status/replay of this
-			// exact operation identity instead.
-			errMsg = "JuiceFS operation completion receipt is uncertain; query status or replay the same operation"
-			result = nil
-			juicefsReceiptUncertain = true
-		}
-	}
-	if strings.HasPrefix(c.Op, "volume.juicefs_") {
-		recordJuiceFSCommandMetric(c.Op, errMsg == "", time.Since(t0))
-	}
-
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
-		if juicefsReceiptUncertain {
-			status = "retryable"
-		}
 		// Surface command failures in error tracking (Better Stack). Until now a
 		// failed command only set errMsg (returned to the CP + logged locally), so
 		// real infra failures — s3.upload deadline-exceeded, podman build errors,
@@ -5235,9 +4907,16 @@ commandCompletion:
 		// only for a refusal that would genuinely have paged: recording a page that
 		// another predicate then silenced would start a 6h silence nobody was told
 		// about.
-		if !juicefsReceiptUncertain && !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
+		// AND a backup deferred at the data-disk headroom floor: the host is at
+		// the floor, which the CP's cordon and disk alerts already report, and
+		// every due sandbox would otherwise page once per attempt. The CP files
+		// it warn. See isDataDiskHeadroomDeferral.
+		// AND a cas.gc that aborted fail-closed on an S3/CP timeout: nothing was
+		// deleted and the next run starts over. See isTransientCasGcAbort.
+		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
-			!isGuestIPConflictRefusal(errMsg) {
+			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) &&
+			!isTransientCasGcAbort(c.Op, errMsg) && !isTemplateVolumeRefusal(result) && !isVolumeBusyRefusal(result) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {
@@ -5276,50 +4955,14 @@ commandCompletion:
 
 // ───────────────────────── Cloud Hypervisor ─────────────────────────
 
-type volumeAttach struct {
-	ID          string
-	BackingPath string
-	MountPath   string
-}
-
 // startVM returns (internalIP, error).
-// httpStatusForFsErr maps filesystem errors to HTTP status codes so the
-// share routes behave like a real REST API instead of always 500'ing.
-func httpStatusForFsErr(err error) int {
-	switch {
-	case err == nil:
-		return http.StatusOK
-	case os.IsNotExist(err):
-		return http.StatusNotFound
-	case os.IsPermission(err):
-		return http.StatusForbidden
-	case os.IsExist(err):
-		return http.StatusConflict
-	default:
-		return http.StatusInternalServerError
-	}
-}
-
-// Per-VM cgroup isolation (initLaunchMode, launchCH, useSystemdRun)
-// moved to cgroup.go.
-
-// startVirtiofsd spawns the per-sandbox virtio-fs daemon. The daemon exports
-// <jailDir>/share over a unix socket which CH attaches as a virtio-fs device
-// (tag=pt-share). Returns the unix socket path on success. Caller must
-// pass --fs tag=pt-share,socket=<sockPath> to cloud-hypervisor.
 //
-// --sandbox=none means virtiofsd doesn't chroot/mount-ns; we already have
-// the dir locked down at file-mode level. --xattr enables xattr passthrough
-// which is needed for git/POSIX semantics. --cache=auto trades a bit of
-// per-host RAM for read throughput.
-// startVirtiofsd moved to share.go
-
 // egress is the sandbox's network policy as the control plane replayed it, nil
 // when it sent none. It is a PARAMETER rather than a lookup because the caller
 // may invoke this several times for one command (the boot retry loop below gets a
 // fresh TAP each attempt) while a concurrent command for the same sandbox is
 // running its own bring-up — see the note above applyEgressPolicyToTap.
-func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach, egress *egresspolicy.Wire) (string, error) {
+func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, egress *egresspolicy.Wire) (string, error) {
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -5492,21 +5135,38 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			if out, err := exec.Command("truncate", "-s", target, overlayPath).CombinedOutput(); err != nil {
 				return "", fmt.Errorf("grow rootfs truncate %s: %w: %s", target, err, out)
 			}
-			// resize2fs refuses an unchecked fs; the cloned template is clean but
-			// e2fsck -fy is cheap insurance (non-zero exit just means it tidied).
-			// TIMED SEPARATELY: fsck cost scales with INODE count, not extents or
-			// bytes, so on an image with a large node_modules it can dominate a
-			// stage that reads as "clone". Measured 2026-08-09, this branch fires
-			// on only ~22% of clones and almost always grows to 4G — so it is
-			// probably NOT the 20-40 s, but "probably" is why it gets its own number.
-			tF := time.Now()
-			_ = exec.Command("e2fsck", "-fy", overlayPath).Run()
-			msFsck = time.Since(tF).Milliseconds()
+			// resize2fs is its OWN gate: it refuses a filesystem that needs
+			// checking ("Please run 'e2fsck -f' first") and changes nothing. So
+			// try the grow first and pay for a check only when it says to. The
+			// image being grown is a fresh reflink clone of a template that was
+			// never mounted read-write here, so the check virtually always found
+			// nothing — and it is not free: 26 ms on a 1 GiB template, 41 ms on
+			// the US stack's default, on EVERY create that grows (measured
+			// 2026-09-17, 3 rounds each: 45 ms with the check, 19 ms without).
+			//
+			// TIMED SEPARATELY, because fsck cost scales with INODE count, not
+			// bytes: on an image with a large node_modules a fallback check can
+			// dominate a stage that reads as "clone".
 			tR := time.Now()
-			if out, err := exec.Command("resize2fs", overlayPath).CombinedOutput(); err != nil {
-				return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err, out)
-			}
+			out, err := exec.Command("resize2fs", overlayPath).CombinedOutput()
 			msResize = time.Since(tR).Milliseconds()
+			if err != nil {
+				// Only now: check, then grow again. A second failure is real.
+				tF := time.Now()
+				fsckOut, fsckErr := exec.Command("e2fsck", "-fy", overlayPath).CombinedOutput()
+				msFsck = time.Since(tF).Milliseconds()
+				// e2fsck exits non-zero when it CORRECTED something (1) or wants a
+				// reboot (2) — on a fresh clone of a template that is a finding
+				// about the template, so say so with what it printed.
+				log.Printf("[host-agent] %s resize2fs asked for a check (%s) — e2fsck %dms corrected=%v: %s",
+					sandboxID, strings.TrimSpace(lastLine(string(out))), msFsck, fsckErr != nil,
+					strings.TrimSpace(lastLine(string(fsckOut))))
+				tR2 := time.Now()
+				if out2, err2 := exec.Command("resize2fs", overlayPath).CombinedOutput(); err2 != nil {
+					return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err2, out2)
+				}
+				msResize += time.Since(tR2).Milliseconds()
+			}
 			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
 		}
 	}
@@ -5608,14 +5268,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// Network config passed via custom kernel cmdline tokens — pt-init parses these.
 	netCmdline := fmt.Sprintf("pt_ip=%s pt_gw=%s pt_mask=%d", ip, hostGwIP, netmaskBits)
 
-	// Build cmdline with volume hints so pt-init can mount each disk
-	volCmdline := ""
-	for i, v := range vols {
-		// volume_N=<mountPath>:<dev>  where dev follows ordering vda(rootfs), vdb, vdc, ...
-		devLetter := string('b' + byte(i))
-		volCmdline += fmt.Sprintf(" pt_vol%d=/dev/vd%s:%s", i, devLetter, v.MountPath)
-	}
-
 	// User env is injected via overlay file (above, just after rootfs clone),
 	// NOT via kernel cmdline — see writeEnvIntoOverlay. No env-related cmdline
 	// token needed here anymore.
@@ -5624,6 +5276,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		"--api-socket", apiSock,
 		"--kernel", kernelPath,
 	}
+	// PT_PLATFORM_AGENT: boot through the host's agent, not the template's
+	// (platform_boot.go).
+	args = append(args, platformBootArgs()...)
 	// Disks: CH takes ONE --disk flag with multiple space-separated specs.
 	// CH maps them to vda, vdb, vdc, ... in order.
 	//
@@ -5653,9 +5308,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
 	}
 	diskArgs := []string{diskSpec(overlayPath)}
-	for _, v := range vols {
-		diskArgs = append(diskArgs, diskSpec(v.BackingPath))
-	}
+	// Volume disks follow the rootfs (and the guest finds them by serial, not
+	// by vd letter). Only a cold boot that opened them carries any.
+	diskArgs = append(diskArgs, volDiskSpecs(sandboxID, blkQueues)...)
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
 	// Serial console. Default is "null" (a DRAINING sink), NOT "off". The guest
@@ -5671,11 +5326,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if os.Getenv("PT_SERIAL_LOG") == "1" {
 		serialArg = "file=" + filepath.Join(jailDir, "console.log")
 	}
-	// shared=on is REQUIRED when we attach --fs (virtio-fs uses vhost-user
-	// which mandates a shared memory backend). Without it CH dies in <30 ms
-	// with "VhostUserRequiresSharedMemory" before the guest even runs. We
-	// always pass shared=on so the same args work whether virtiofsd starts
-	// or not — perf cost is negligible (still THP + KSM-mergeable).
 	args = append(args,
 		// clocksource=kvm-clock: force the guest onto the paravirt clock instead
 		// of raw TSC. Guest kernel 6.8 otherwise picks `tsc` (CH advertises
@@ -5703,7 +5353,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
-		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline,
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestCmdlineExtra(),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -5731,34 +5381,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	args = append(args, "--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock))
 
-	// virtio-fs share: DELIBERATELY NOT attached at boot.
-	//
-	// ROOT CAUSE of the cold-boot disconnect-loop (deterministically reproduced
-	// 2026-07-08 on node-1, both sides): CH v52 treats a vhost-user socket that
-	// breaks DURING virtio device ACTIVATION as a FATAL VMM error. When the guest
-	// kernel probes the virtio-fs device at boot (pt-init's `mount -t virtiofs`,
-	// ~1.1-1.5s in), CH runs VhostUserSetFeatures on the backend; if virtiofsd's
-	// connection drops in that exact window the VMM thread aborts with:
-	//   ActivateVirtioDevices(...VhostUserSetFeatures(...SocketBroken(BrokenPipe)))
-	// → CH exits → guest gone → "vsock unreachable" → failed-start. On a SLOW/
-	// LOADED cold boot the activation window is wide, so a transient virtiofsd
-	// hiccup lands inside it far more often. superviseVirtiofsd cannot heal this:
-	// by the time it respawns the daemon, CH is ALREADY DEAD (proven: killing
-	// virtiofsd at boot+1.1s dies with the exact BrokenPipe chain, respawn or not).
-	//
-	// THE FIX: never put virtio-fs on the boot critical path. Boot the guest with
-	// ZERO fs device (nothing to BrokenPipe-kill CH), then HOT-PLUG the share via
-	// `ch-remote add-fs` AFTER the guest is ready (attachShareHotplug, called by
-	// the create/resize caller). A hot-plug against a broken/missing virtiofsd
-	// returns a graceful API error and CH STAYS ALIVE (proven on node-1) — the
-	// exact opposite of the fatal boot-time activation. The share still mounts and
-	// works end-to-end (proven: cat /mnt/pt-share/HOSTFILE after hot-plug). We keep
-	// --memory shared=on unconditionally (above) so the hot-plug's vhost-user
-	// backend has the shared-memory region it needs.
-	//
-	// skipVirtiofs (warm-pool snapshot builders) still means "no share at all":
-	// consume the flag here so those spawns never hot-plug either.
-	wantShare := !consumeSkipVirtiofs(sandboxID)
 	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
 	// bound pool (detectGPUs() at register time). CH gets `--device path=/sys/bus/...`.
 	if gpus > 0 {
@@ -5784,8 +5406,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if err := cmd.Start(); err != nil {
 		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
 		// reap these — release everything startVM acquired above, or a failed CH
-		// start leaks the GPU BDF forever. (No virtiofsd is started at boot now —
-		// the share is hot-plugged post-ready — so there's nothing to kill here.)
+		// start leaks the GPU BDF forever.
 		vmGpuAssignmentsMu.Lock()
 		if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
 			releaseGPUs(bdfs)
@@ -5816,12 +5437,10 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
-		cmd:     cmd, // virtiofsdCmd is nil until attachShareHotplug wires it
+		cmd:     cmd,
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
-		wantShare:     wantShare,
-		sharedVolumes: make(map[string]*sharedVolumeMount),
 	}
 	vmsMu.Unlock()
 	// Coalesced and non-blocking. For an ordinary sandbox secretSweep returns
@@ -5833,12 +5452,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// Watch for CH death (kill -9, panic, OOM) and publish failed-start so the
 	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
 	go watchCHExit(sandboxID, cmd, epoch)
-
-	// The virtio-fs share is attached AFTER the guest reaches ready, via
-	// attachShareHotplug (called by the create/resize caller once waitForGuestReady
-	// returns). It is NOT started here — see the wantShare comment above for why the
-	// boot path must carry no fs device. The supervisor is started by
-	// attachShareHotplug for the hot-plugged daemon.
 
 	// Boot-readiness watchdog: a corrupt-rootfs guest kernel-panics at init and
 	// pins a vCPU forever WITHOUT CH ever exiting — so watchCHExit (which blocks
@@ -6027,7 +5640,6 @@ func scrubDataLostMarker(err error) string {
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
 // Idempotent: only the first caller that finds the entry still tracked acts.
 func releaseDeadVM(sandboxID, who string, epoch uint64) {
-	sharedVolumeTeardownMu.Lock()
 	vmsMu.Lock()
 	v, stillTracked := vms[sandboxID]
 	// The vms map is keyed by sandbox id, which a stop→start reuses for a BRAND
@@ -6042,17 +5654,15 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	//   12:21:40  resumed from stop-snap in 826ms      ← the NEW VM was fine
 	// The release dropped the healthy replacement out of ownedSandboxes, so 60s
 	// later the control plane's phantom reaper marked a running customer box
-	// failed-start. Same guard the boot-watchdog and virtiofsd supervisor use.
+	// failed-start. Same guard the boot-watchdog uses.
 	if stillTracked && v != nil && v.epoch != epoch {
 		vmsMu.Unlock()
-		sharedVolumeTeardownMu.Unlock()
 		return
 	}
 	if stillTracked {
 		delete(vms, sandboxID)
 	}
 	vmsMu.Unlock()
-	sharedVolumeTeardownMu.Unlock()
 	if !stillTracked {
 		return
 	} // intentional stop/delete already cleaned up
@@ -6071,8 +5681,6 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
 	// even though this wasn't a deliberate stop.
 	if v != nil {
-		killVirtiofsd(v.virtiofsdCmd)
-		cleanupSharedVolumesForTeardown(v)
 		if v.tapName != "" {
 			teardownTAP(v.tapName)
 		}
@@ -6196,6 +5804,8 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		return nil, fmt.Errorf("ch-remote info: %w", err)
 	}
 	var info struct {
+		// vm.info's state: Created | Running | Shutdown | Paused | BreakPoint.
+		State  string `json:"state"`
 		Config struct {
 			Net  []struct{ Tap, Mac string } `json:"net"`
 			Cpus struct {
@@ -6236,6 +5846,7 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
+		chState:         info.State,
 		cpu:             info.Config.Cpus.BootVcpus,
 		ramMb:           int(info.Config.Memory.Size / (1024 * 1024)),
 	}, nil
@@ -6341,9 +5952,9 @@ func reserveIPsFromLiveCH() {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		b, err := procCmdline(e.Name())
 		if err != nil {
-			continue // exited mid-scan
+			continue // exited mid-scan, or wedged inside its own exit (procread.go)
 		}
 		raw := string(b)
 		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")
@@ -6775,6 +6386,25 @@ func recoverRunningVMs() {
 	if err != nil {
 		return
 	}
+	// Register every jail a live hypervisor still serves as HELD before probing
+	// anything. From this instant the owned set and isPendingRecovery are right
+	// for every live VM, whatever its probe later says; a probe that answers
+	// moves it into vms[], one that fails leaves it held. Nothing below may
+	// read a slow probe as a reason to kill.
+	preIdx, preOK := scanCHProcs()
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") {
+			continue
+		}
+		apiSock := filepath.Join(dataRoot, "vms", e.Name(), "api.sock")
+		if _, err := os.Stat(apiSock); err != nil {
+			continue
+		}
+		// A failed /proc scan cannot prove death: hold every socketed jail.
+		if pid := preIdx[apiSock]; pid > 0 || !preOK {
+			addPending(e.Name(), newHeldVM(e.Name(), pid))
+		}
+	}
 	// Parallelize the ch-remote probes so a host with N live VMs doesn't
 	// take N×timeout to come up. Each entryFromDisk runs in its own
 	// goroutine with its own 2 s context (set inside the helper). A
@@ -6822,10 +6452,20 @@ func recoverRunningVMs() {
 			held += handleRecoveryFailure(r.name, r.err, sockIdx, procScanOK)
 			continue
 		}
+		// The probe answered, so there is evidence to judge a ghost on.
+		if ghost, _ := killIfGhost(r.name, r.v); ghost {
+			continue
+		}
+		// trackVM before dropPending, so the VM is never in neither set.
 		trackVM(r.name, r.v)
+		dropPending(r.name)
 		// FMEA G8: attach a death-watcher so a recovered CH that later dies
 		// releases its TAP/IP/GPU promptly (it's not our child → PID-poll).
-		if pid := findCHPidForSock(r.v.apiSock); pid > 0 {
+		pid := sockIdx[r.v.apiSock]
+		if pid == 0 && !procScanOK {
+			pid = findCHPidForSock(r.v.apiSock)
+		}
+		if pid > 0 {
 			go watchCHByPid(r.name, pid, r.v.epoch)
 		}
 		recovered++
@@ -6856,34 +6496,27 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 // pauseAndSave + loadAndResume + stopSnapMeta moved to pause.go
 
 // teardownVM is the shared kill path for both stop variants — kills CH,
-// kills virtiofsd, tears down the TAP, releases the IP slot. The keepDisk
+// tears down the TAP, releases the IP slot. The keepDisk
 // flag controls whether the per-VM jail dir on disk and any GPU passthrough
 // stays put (pause path) or is reclaimed (delete path).
 //
 // Map deletion happens BEFORE the kill so a concurrent op can't find the
 // half-destroyed entry and try to act on it.
 func teardownVM(sandboxID string, keepDisk bool) {
-	// An attach holds the read side from guest hotplug through atomic registry
-	// publication. Take the writer before removing vms[sandboxID], so teardown
-	// cannot miss a just-created rclone/virtiofsd pair in that small window.
-	sharedVolumeTeardownMu.Lock()
 	// Credentials go first, unconditionally and before the early return: a
 	// sandbox that is no longer in vms[] is a sandbox nothing on this host is
 	// entitled to hold a credential for, and the "not in the map" path is
 	// exactly the one a stopped-then-deleted box takes.
 	zeroizeSandbox(sandboxID, "vm teardown")
+	forgetPlatformAgentState(sandboxID)
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	delete(vms, sandboxID)
 	vmsMu.Unlock()
-	// Publication is now impossible for this VM entry. Release the global gate
-	// before any potentially slow CH kill or rclone durability drain.
-	sharedVolumeTeardownMu.Unlock()
 	if !ok {
 		return
 	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
-	killVirtiofsd(v.virtiofsdCmd)
 	if len(survivors) > 0 {
 		// A hypervisor on this jail outlived SIGKILL, so the VM is still
 		// running. For a tracked child the Wait inside killCHAndWait is proof of
@@ -6898,13 +6531,6 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		return
 	}
-	// The guest/CH are confirmed down at this point, so do not run a guest
-	// umount or re-enable generic pt-share.  Only now is it safe to drain and
-	// terminate each attachment's dedicated virtiofsd + host S3-FUSE mount: a
-	// surviving VMM may still issue writes, and killing rclone first would turn
-	// those acknowledged writes into EIO.
-	deactivateJuiceFSVolumesForSandboxAfterGuestDeath(sandboxID)
-	cleanupSharedVolumesForTeardown(v)
 	if v.tapName != "" {
 		teardownTAP(v.tapName)
 	}
@@ -6915,7 +6541,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		settleStoppedIP(sandboxID, v.jailDir, v.ip, keepDisk)
 	}
 	if keepDisk {
-		// jailDir kept on disk so resume can find rootfs + stop-snap + share/.
+		// jailDir kept on disk so resume can find rootfs + stop-snap.
 		log.Printf("[host-agent] sandbox %s paused (kept disk, ip=%s held for its resume, tap=%s)", sandboxID, v.ip, v.tapName)
 		return
 	}
@@ -6969,15 +6595,6 @@ func removeSandboxLocalArtifacts(sandboxID string) error {
 			log.Printf("[host-agent] sandbox.delete %s: remove %s/ failed: %v", sandboxID, dir, err)
 		}
 	}
-	// Shared-volume metadata is local plumbing, not volume data. The CP owns
-	// its S3 tombstone/reaper; deleting a sandbox must merely stop this host
-	// from trying to remount its former attachments after an agent restart.
-	if err := removeSharedVolumeMetadataForSandbox(sandboxID); err != nil {
-		// Keep the delete command retryable. The attachment directory contains a
-		// root-only rclone config/cache whose durability drain failed; reporting
-		// deleted here would terminalize the CP row and strand that debt forever.
-		return fmt.Errorf("shared-volume cleanup pending: %w", err)
-	}
 	for _, tarDir := range []string{"archive", "backups"} {
 		p := filepath.Join(dataRoot, tarDir, sandboxID+".tar.zst")
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
@@ -7017,18 +6634,35 @@ func postJSON(path string, body, out any) error {
 // postInitialRegisterWithBootstrapFallback repairs one interrupted/reimaged
 // host state: a stale persisted host key may 401 while the root-only installer
 // still has a live one-time bootstrap htok_. Persisted credentials remain the
-// first choice; only that initial register, only a typed HTTP 401, and only one
-// exact-shape htok_ retry may use the fallback. The CP's bootstrap claim and
+// first choice; only that initial register, only a typed HTTP 401/403, and only
+// one exact-shape htok_ retry may use the fallback. The CP's bootstrap claim and
 // anti-hijack transaction remains the authority for whether it succeeds.
+//
+// 403 IS PART OF THE SAME REPAIR, and it is the RE-HOME case. A key minted by
+// control plane A can still resolve at control plane B — to a different host,
+// or to nothing bound to this host id — and B answers 403 "host credential not
+// authorized for this host id" rather than 401. Without this the agent retried
+// that credential for ever: /register never succeeded, the host never appeared
+// in B's fleet, and the only symptom anywhere was {"error":"no capacity"}.
+// Handing B the operator's fresh bootstrap token is the supported way across,
+// and B's own anti-hijack claim still decides whether the host may have the id.
 func postInitialRegisterWithBootstrapFallback(body, out any) error {
 	err := postJSON("/internal/hosts/register", body, out)
-	if err == nil || !persistedHostKeyAtBoot || hostKey != "" || !isHTTPStatus(err, http.StatusUnauthorized) {
+	if err == nil || !persistedHostKeyAtBoot || hostKey != "" {
+		return err
+	}
+	if !isHTTPStatus(err, http.StatusUnauthorized) && !isHTTPStatus(err, http.StatusForbidden) {
 		return err
 	}
 	bootstrap := initialRegisterBootstrapToken
 	if bootstrap == "" {
+		// Nothing to fall back to. Say what happened in the one line an
+		// operator can act on rather than leaving a bare status=403.
+		log.Printf("[host-agent] register refused this host's persisted credential (%v) — %s",
+			err, hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
 		return err
 	}
+	log.Printf("[host-agent] register refused this host's persisted credential (%v); retrying once with the supplied bootstrap token", err)
 	prior := adminToken
 	adminToken = bootstrap
 	retryErr := postJSON("/internal/hosts/register", body, out)
@@ -7036,6 +6670,9 @@ func postInitialRegisterWithBootstrapFallback(body, out any) error {
 	// the persisted credential on every outcome; register() installs the fresh
 	// response ApiKey after a successful bootstrap claim.
 	adminToken = prior
+	if retryErr != nil {
+		log.Printf("[host-agent] bootstrap retry also refused (%v) — %s", retryErr, hostCredentialRehomeAdvice(hostKeyMintedBy, cpURL))
+	}
 	return retryErr
 }
 
@@ -7058,6 +6695,9 @@ type httpStatusError struct {
 }
 
 func (e *httpStatusError) Error() string { return fmt.Sprintf("status=%d body=%s", e.status, e.body) }
+
+// HTTPStatus lets packages that cannot name this type read the status.
+func (e *httpStatusError) HTTPStatus() int { return e.status }
 
 func isHTTPStatus(err error, want int) bool {
 	var statusErr *httpStatusError
@@ -7082,7 +6722,7 @@ func postJSONClient(client *http.Client, path string, body, out any) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		return &httpStatusError{status: resp.StatusCode, body: string(b)}
@@ -7092,6 +6732,29 @@ func postJSONClient(client *http.Client, path string, body, out any) error {
 	}
 	return nil
 }
+
+// drainClose reads what is left of a response body before closing it: a
+// connection goes back to the idle pool only once its body hit EOF, and a
+// JSON decoder stops short of the trailing newline.
+func drainClose(b io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(b, 64<<10))
+	_ = b.Close()
+}
+
+// cpTransport carries the agent's plain requests to the control plane. The
+// default transport keeps two idle connections per host, and command
+// completions, heartbeats and volume calls all share this one host, so most
+// requests dialled afresh and paid a TCP handshake: a full extra round trip
+// to a control plane that is not next door.
+var cpTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 32
+	// Below the CP's 60 s server idle timeout (limits.ts), so the agent drops
+	// an idle connection before the CP does. Otherwise a POST reused at the
+	// moment the CP closes it fails with a bare EOF.
+	t.IdleConnTimeout = 30 * time.Second
+	return t
+}()
 
 func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 	var buf bytes.Buffer
@@ -7104,11 +6767,11 @@ func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	resp, err := (&http.Client{Transport: cpTransport, Timeout: timeout}).Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		return &httpStatusError{status: resp.StatusCode, body: string(b)}
@@ -7145,11 +6808,26 @@ func guestReadyTimeout() time.Duration {
 func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANIC")) }
 
 // hostSSHUsable reports whether THIS host can ssh to a peer host-agent box,
-// which is what the cross-host rsync transfer fallback needs. host-agent runs
-// as root and prod hosts refuse root login, so the honest answer there is "no"
-// — and knowing that up front is the whole point: it is advertised on every
-// heartbeat (`transferSsh`) so an operator sees it BEFORE a migration needs it,
-// instead of discovering it inside an incident.
+// which is what the cross-host rsync transfer fallback needs. It is advertised
+// on every heartbeat (`transferSsh`) so an operator sees a broken transport
+// BEFORE a migration needs it, instead of discovering it inside an incident
+// (2026-07-21: 684 identical "Permission denied (publickey)" failures hid the
+// real cause).
+//
+// THE PROBE MUST LOOK LIKE AN RSYNC. host-agent runs as root and connects as
+// root@<peer>; the peer's authorized_keys entry for the fleet migration key
+// (host-install.sh step 5b) is `restrict` plus a forced command that execs the
+// client's command ONLY when its first word is `rsync`, and answers
+// "pt-host-migrate: rsync only" / exit 1 to anything else. This probe used to
+// run `true`, which that forced command refuses — so from the day the key
+// shipped, every probe was a false negative and every cross-host transfer was
+// refused as "rsync unavailable on this fleet" while the transport itself
+// worked. Prod 2026-09-15, node-1 → node-4: `ssh <peer> true` → "pt-host-migrate:
+// rsync only"; `ssh <peer> rsync --version` → exit 0; `rsync --dry-run` to the
+// same peer fine. The 2026-08-04 and 2026-08-17 "fleet does not permit ssh"
+// diagnoses were this probe, not the fleet. `rsync --version` passes the forced
+// command and also proves the peer has rsync at all — the other way a transfer
+// can fail.
 //
 // Result is cached per target (60 s) so a burst of transfers costs one probe.
 // BatchMode=yes guarantees it can never hang on a password prompt.
@@ -7176,10 +6854,7 @@ func hostSSHUsable(target string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ssh",
-		"-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
-		"-o", "StrictHostKeyChecking=accept-new",
-		target, "true").CombinedOutput()
+	out, err := exec.CommandContext(ctx, "ssh", sshProbeArgs(target)...).CombinedOutput()
 	if err != nil {
 		err = fmt.Errorf("ssh %s: %v: %s", target, err, strings.TrimSpace(string(out)))
 	}
@@ -7187,6 +6862,18 @@ func hostSSHUsable(target string) error {
 	sshProbeCache[target] = sshProbeResult{at: time.Now(), err: err}
 	sshProbeMu.Unlock()
 	return err
+}
+
+// sshProbeArgs is the exact ssh invocation hostSSHUsable runs. Kept apart so a
+// test can pin the remote command: its first word has to be `rsync`, or the
+// peer's rsync-only forced command refuses it and the fleet silently loses
+// cross-host transfer again.
+func sshProbeArgs(target string) []string {
+	return []string{
+		"-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+		"-o", "StrictHostKeyChecking=accept-new",
+		target, "rsync", "--version",
+	}
 }
 
 // lastSSHProbe reports the most recent host→host ssh probe result, if any has
@@ -7209,6 +6896,18 @@ func lastSSHProbe() (ok bool, known bool) {
 // a measured 100ms+ of every boot); full output when PT_SERIAL_LOG=1 is set,
 // because that is the flag an operator flips precisely to read the boot log.
 // Returns a trailing space so it concatenates cleanly, or "" when verbose.
+// PT_GUEST_CMDLINE_EXTRA: operator-supplied kernel parameters appended to
+// every cold boot's command line, for measuring boot-time knobs on one host
+// (e.g. "pci=lastbus=0 i8042.nokbd") without a rebuild per experiment. Empty
+// in production; a value is a deliberate, per-host choice.
+func guestCmdlineExtra() string {
+	v := strings.TrimSpace(os.Getenv("PT_GUEST_CMDLINE_EXTRA"))
+	if v == "" {
+		return ""
+	}
+	return " " + v
+}
+
 func guestQuietArg() string {
 	if os.Getenv("PT_SERIAL_LOG") == "1" {
 		return ""
@@ -7686,9 +7385,16 @@ func readCPUStat() (total, idle, steal int64, ok bool) {
 			return 0, 0, 0, false
 		}
 		sum += v
-		if i == 4 {
-			idleVal = v
-		} // /proc/stat columns 1..N; field 4 (1-indexed) = idle
+		// /proc/stat columns 1..N; field 4 (1-indexed) = idle, 5 = iowait.
+		// iowait is idle time too: the CPU was free to run anything. It is
+		// not a load signal on this kernel line either, where a thread
+		// parked in io_uring_enter with requests outstanding counts as
+		// iowait: every volume device's server queues sit there, so one
+		// mount read as 66% busy on an idle 6-core host and the scheduler
+		// refused it as cpu_saturated.
+		if i == 4 || i == 5 {
+			idleVal += v
+		}
 		if i == 8 {
 			stealVal = v
 		} // field 8 = steal
@@ -7729,7 +7435,17 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 		}
 		return 0
 	}()
-	out, _ := exec.Command("sh", "-c", "df -BG --output=avail /var/platinum/data 2>/dev/null | tail -1 | tr -d 'G '").Output()
+	// THE DISK'S SIZE, NOT ITS FREE SPACE. This read df's AVAILABLE-space column from the
+	// day it was written, so hosts.disk_total_gb - the ceiling the scheduler's
+	// `disk_total_gb - disk_allocated_gb >= disk_gb` predicate places against -
+	// was whatever happened to be free when the agent last started. Each
+	// restart on a fuller disk lowered the ceiling. Prod 2026-09-15 20:47 UTC:
+	// node-1 registered 1,165 GB on a 6,940 GB data disk, had 1,162 GB of live
+	// sandboxes allocated, and refused every 20 GB create - 117 in fifteen
+	// minutes - with 1.4 TB actually free. Real fill is guarded elsewhere (the
+	// live-disk gate and the predictive over-commit guard both read the
+	// measured diskUsage from the heartbeat); this number is the disk.
+	out, _ := exec.Command("sh", "-c", "df -BG --output=size /var/platinum/data 2>/dev/null | tail -1 | tr -d 'G '").Output()
 	fmt.Sscanf(string(bytes.TrimSpace(out)), "%d", &diskGb)
 	return
 }
@@ -7755,4 +7471,181 @@ func detectPublicIP() string {
 		return ip
 	}
 	return ""
+}
+
+// sandboxDeleteDeferral is the sandbox.delete refusal while another command is
+// executing on the sandbox. The "deferred: another command is still executing"
+// wording is the benign-retry classifier on both sides (buildfault.go,
+// buildRetry.ts); keep it.
+func sandboxDeleteDeferral(sandboxID string) string {
+	return fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
+		"— refusing to remove its on-disk state underneath a live operation", sandboxID)
+}
+
+// snapshotStartCompletionResult is the sandbox.start completion result. Next to
+// ok/ip it reports which capture the guest was resumed from, so the control
+// plane can tell a legitimately newer local capture from a resume of the wrong
+// stop epoch. The fields are free-form result JSON: an older control plane
+// stores them opaquely. Empty values are omitted (an AlreadyRunning start
+// makes no identity claim).
+func snapshotStartCompletionResult(lifecycle snapshotStartLifecycleResult) map[string]any {
+	result := map[string]any{"ok": true, "ip": lifecycle.IP}
+	if lifecycle.AlreadyRunning {
+		result["alreadyRunning"] = true
+	}
+	for key, value := range map[string]string{
+		"resumedCaptureToken": lifecycle.ResumedCaptureToken,
+		"resumedGeneration":   lifecycle.ResumedGeneration,
+		"resumedFrom":         lifecycle.ResumedFrom,
+	} {
+		if value != "" {
+			result[key] = value
+		}
+	}
+	return result
+}
+
+// warmChunksPayload is the sandbox.warm_chunks payload: the refs of a
+// published stop generation a peer should materialize ahead of a /resume.
+type warmChunksPayload struct {
+	SandboxID   string `json:"sandboxId"`
+	SnapVersion int64  `json:"snapVersion"`
+	Refs        struct {
+		RootfsManifestKey string `json:"rootfsManifestKey,omitempty"`
+		RootfsSizeBytes   int64  `json:"rootfsSizeBytes,omitempty"`
+		MemManifestKey    string `json:"memManifestKey,omitempty"`
+		MemSizeBytes      int64  `json:"memSizeBytes,omitempty"`
+		SidecarS3Key      string `json:"sidecarS3Key,omitempty"`
+		SidecarSizeBytes  int64  `json:"sidecarSizeBytes,omitempty"`
+		S3Bucket          string `json:"s3Bucket,omitempty"`
+		DescriptorKey     string `json:"descriptorKey,omitempty"`
+		DescriptorETag    string `json:"descriptorETag,omitempty"`
+		Generation        string `json:"generation,omitempty"`
+		// The stop epoch the generation was published under. Carried into the
+		// replica's incarnation marker, so a later /resume with the same token
+		// recognizes the replica instead of materializing it again. An older
+		// control plane omits it; generation equality alone then matches.
+		CaptureToken string `json:"captureToken,omitempty"`
+	} `json:"refs"`
+}
+
+// parseWarmChunksPayload ignores decode errors on purpose, as the handler
+// always has: a malformed payload yields empty refs and fails as such.
+func parseWarmChunksPayload(raw json.RawMessage) warmChunksPayload {
+	var p warmChunksPayload
+	_ = json.Unmarshal(raw, &p)
+	return p
+}
+
+func (p warmChunksPayload) snapRefs() SnapRefs {
+	return SnapRefs{
+		RootfsManifestKey: p.Refs.RootfsManifestKey,
+		RootfsSizeBytes:   p.Refs.RootfsSizeBytes,
+		MemManifestKey:    p.Refs.MemManifestKey,
+		MemSizeBytes:      p.Refs.MemSizeBytes,
+		SidecarS3Key:      p.Refs.SidecarS3Key,
+		SidecarSizeBytes:  p.Refs.SidecarSizeBytes,
+		S3Bucket:          p.Refs.S3Bucket,
+		DescriptorKey:     p.Refs.DescriptorKey,
+		DescriptorETag:    p.Refs.DescriptorETag,
+		Generation:        p.Refs.Generation,
+		CaptureToken:      p.Refs.CaptureToken,
+	}
+}
+
+// prepareJailForCopy readies a stopped sandbox's jail for sandbox.archive or
+// sandbox.transfer. The caller holds the snapshot lifecycle lock.
+//
+//  1. An interrupted stop snapshot publication is converged
+//     (recoverSnapshotRestoreTransaction): rolled back, finished, or
+//     quarantined. Its only remaining error, a running sandbox, fails the
+//     command as before.
+//  2. Restore candidates (.stop-snap-restore-*) are removed: with no journal
+//     left none of them can ever be published. A standalone fetch or warm
+//     replica materializes its candidate WITHOUT the lifecycle lock, so while
+//     another command is in flight on the sandbox nothing is removed; those
+//     candidates are returned instead, for the caller to leave out of the copy.
+//     A candidate that unexpectedly holds an old generation backup is
+//     quarantined, never deleted (removeOrphanRestoreCandidate).
+//  3. Quarantine directories (.stop-snap-broken-*) are left alone and ride
+//     along with the copy. One can hold the only copy of the guest's newest
+//     disk, and both callers lose the source: archive removes the jail once
+//     the tarball is in object storage, and a migration's delete_dir removes
+//     the source jail after a transfer. Nothing on the receiving side reads
+//     them (resume only looks at rootfs.ext4 and stop-snap/ at the jail root),
+//     so shipping them costs bytes, not correctness.
+func prepareJailForCopy(sandboxID, jailDir string) (excludes []string, err error) {
+	if _, statErr := os.Lstat(jailDir); os.IsNotExist(statErr) {
+		return nil, nil
+	}
+	// Volume block nodes and the volume helper socket are this host's view of
+	// devices the volume daemon serves; volume data travels through its own
+	// commits, never with the jail.
+	var volExcludes []string
+	for _, name := range []string{"vol", filepath.Base(volHelperSocket(sandboxID))} {
+		if _, statErr := os.Lstat(filepath.Join(jailDir, name)); statErr == nil {
+			volExcludes = append(volExcludes, name)
+		}
+	}
+	excludes, err = prepareJailForCopyRestore(sandboxID, jailDir)
+	return append(volExcludes, excludes...), err
+}
+
+func prepareJailForCopyRestore(sandboxID, jailDir string) (excludes []string, err error) {
+	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+		return nil, fmt.Errorf("recover interrupted stop snapshot restore: %w", err)
+	}
+	leftovers := listSnapshotRestoreLeftovers(jailDir)
+	if len(leftovers.candidates) == 0 {
+		return nil, nil
+	}
+	journalPresent := false
+	if _, statErr := os.Lstat(snapshotRestoreJournalPath(jailDir)); !os.IsNotExist(statErr) {
+		journalPresent = true
+	}
+	busy := sandboxBusyElsewhere(sandboxID)
+	removed := 0
+	for _, candidate := range leftovers.candidates {
+		if !busy && !journalPresent {
+			if rmErr := removeOrphanRestoreCandidate(jailDir, candidate); rmErr == nil {
+				removed++
+				continue
+			} else {
+				log.Printf("[host-agent] sandbox %s: restore candidate %s not removed before copy: %v", sandboxID, filepath.Base(candidate), rmErr)
+			}
+		}
+		excludes = append(excludes, filepath.Base(candidate))
+	}
+	if removed > 0 {
+		log.Printf("[host-agent] sandbox %s: removed %d orphaned restore candidate(s) before copying the jail", sandboxID, removed)
+	}
+	return excludes, nil
+}
+
+// archiveTarArgs are the arguments to `nice` for the archive tarball. nice +
+// idle-ionice + bounded zstd threads so archiving a stopped box cannot
+// CPU-starve serving VMs on the host. Excludes are jail-root entry names,
+// matched anchored and literally so an entry of the same name nested inside a
+// quarantine directory is still archived.
+func archiveTarArgs(archPath, vmsRoot, sandboxID string, excludes []string) []string {
+	args := []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-cf", archPath}
+	if len(excludes) > 0 {
+		args = append(args, "--anchored", "--no-wildcards")
+		for _, name := range excludes {
+			args = append(args, "--exclude="+sandboxID+"/"+name)
+		}
+	}
+	return append(args, "-C", vmsRoot, sandboxID)
+}
+
+// transferRsyncArgs are the rsync arguments for a cross-host transfer of the
+// bare jail directory (no trailing slash: rsync recreates vms/<id>/ remotely).
+// Exclude patterns are anchored at the transfer root, so they only match
+// jail-root entries.
+func transferRsyncArgs(src, dst, sandboxID string, excludes []string) []string {
+	args := []string{"-a", "-e", "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes"}
+	for _, name := range excludes {
+		args = append(args, "--exclude=/"+sandboxID+"/"+name)
+	}
+	return append(args, src, dst)
 }

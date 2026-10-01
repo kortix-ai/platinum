@@ -15,12 +15,16 @@
 // change propagates fleet-wide within REFRESH_MS.
 
 import { db } from './db/client';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { isHomeRegion, PT_HOME_REGION } from './cpRegion';
 import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { accumulatorsReadiness } from './accumulatorsReadiness';
 import { DEFAULT_REGIONS } from './regionsDefault';
+import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
+import { capabilityLost } from './capabilityLoss';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -136,40 +140,15 @@ const TIER_NUMERIC_FIELDS = new Set([
   // boolean here, and orgTemplateSizeCapMb's Number() coercion turns `true`
   // into a 1 MB cap that rejects every build the org attempts.
   'maxTemplateSizeMb',
-  'sharedVolumeMaxCount', 'sharedVolumeMaxSizeGiB', 'sharedVolumeMaxTotalGiB',
-  'sharedVolumeMaxSnapshotsPerVolume', 'sharedVolumeMaxMountedPerSandbox',
-  'sharedVolumeMaxRwAttachments', 'sharedVolumeCreatePerMinute',
-  'sharedVolumeCreatePerHour', 'sharedVolumeSnapshotPerTenMinutes', 'sharedVolumeSnapshotPerDay',
-  // JuiceFS is independently admitted. A zero in every one of these fields is
-  // deliberately DISABLED, never "unlimited"; the feature is Development-only
-  // until its host fleet and filesystem bootstrap are proven compatible.
-  'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
-  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
-  'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
-  'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
-  'juicefsVolumeCreatePerMinute', 'juicefsVolumeCreatePerHour',
-  'juicefsVolumeSnapshotPerTenMinutes', 'juicefsVolumeSnapshotPerDay',
-  // Canonical Git repositories live under the hidden JuiceFS system namespace,
-  // outside a volume's directory quota. These explicit limits are therefore
-  // mandatory hard-admission inputs; zero means Git workspace creation is off.
-  'juicefsGitProjectMaxCount', 'juicefsGitProjectMaxSizeGiB',
-  'juicefsGitProjectMaxTotalGiB', 'juicefsGitProjectMaxInodes',
-  'localVolumeMaxCount', 'localVolumeMaxSizeGiB', 'localVolumeMaxTotalGiB',
-  'localVolumeMaxSnapshotsPerVolume', 'localVolumeMaxMountedPerSandbox',
-  'localVolumeCreatePerMinute', 'localVolumeCreatePerHour',
-  'localVolumeSnapshotPerTenMinutes', 'localVolumeSnapshotPerDay',
+  // Volumes v1 tier bundle (volLimits below).
+  'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
-// appsEnabled() reads `apps !== false` and volumesEnabled() reads
-// `volumes !== false` (config.ts, and the flags.apps_enabled /
-// flags.volumes_enabled descriptions). A validator that only understood numbers
-// would reject the documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
-const TIER_BOOLEAN_FIELDS = new Set([
-  'sharedVolumes', 'localVolumes', 'sharedVolumeAllowRwMount', 'localVolumeAllowCreate',
-  'juicefsVolumeAllowRwMount',
-]);
+// appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
+// description). A validator that only understood numbers would reject the
+// documented dark-launch value {"apps": false}.
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -177,20 +156,15 @@ const TIER_BOOLEAN_FIELDS = new Set([
 // patch never deletes or overwrites an unknown field.
 export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'tier',
-  'apps', 'volumes', 'sharedVolumes', 'localVolumes',
+  // A region is granted per org (orgGrantedRegions). Without this the grant can
+  // only be written by replacing limits.org_overrides whole — a read-modify-write
+  // across every org's settings — so the capability existed and was unusable.
+  'regions',
+  'apps',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'sharedVolumeMaxCount', 'sharedVolumeMaxSizeGiB', 'sharedVolumeMaxTotalGiB',
-  'sharedVolumeMaxSnapshotsPerVolume', 'sharedVolumeMaxMountedPerSandbox',
-  'sharedVolumeMaxRwAttachments', 'sharedVolumeAllowRwMount',
-  'sharedVolumeCreatePerMinute', 'sharedVolumeCreatePerHour',
-  'sharedVolumeSnapshotPerTenMinutes', 'sharedVolumeSnapshotPerDay',
-  'localVolumeMaxCount', 'localVolumeMaxSizeGiB', 'localVolumeMaxTotalGiB',
-  'localVolumeMaxSnapshotsPerVolume', 'localVolumeMaxMountedPerSandbox',
-  'localVolumeAllowCreate', 'localVolumeCreatePerMinute',
-  'localVolumeCreatePerHour', 'localVolumeSnapshotPerTenMinutes',
-  'localVolumeSnapshotPerDay',
+  'volumes', 'volV1', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox',
 ]);
 
 /**
@@ -201,57 +175,13 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
  * default. So an over-strict validator does not reject one bad entry, it
  * silently reverts every org's overrides (or every tier) platform-wide, on a
  * console.warn. That is a far worse outcome than the typo it would have caught,
- * and this list falling behind the code is not hypothetical: `apps`, `volumes`
- * and `sandboxes` are all live fields that an "exhaustive" list missed.
+ * and this list falling behind the code is not hypothetical: `apps` and
+ * `sandboxes` are both live fields that an "exhaustive" list missed.
  *
  * So: validate the VALUE of fields we know, and the overall shape. Do not
  * pretend to own the field set.
  */
-/**
- * Outer bound on what Admin configuration may express for Local Volumes.
- *
- * A tier default can be lowered freely; nothing may raise a cap past these.
- * They exist because the Admin panel is a live write path into scheduling
- * authority over physical host disks: a fat-fingered 100000 in a tier bundle
- * must be refused at the config gate, not discovered when a host fills.
- */
-export const LOCAL_VOLUME_HARD_CEILINGS = {
-  localVolumeMaxCount: 100,
-  localVolumeMaxTotalGiB: 1_024,
-  localVolumeMaxSizeGiB: 500,
-  localVolumeMaxSnapshotsPerVolume: 20,
-  localVolumeMaxMountedPerSandbox: 16,
-  localVolumeCreatePerMinute: 10,
-  localVolumeCreatePerHour: 100,
-  localVolumeSnapshotPerTenMinutes: 10,
-  localVolumeSnapshotPerDay: 100,
-} as const;
-
-function localVolumeBundleError(at: string, bundle: Record<string, unknown>): string | null {
-  const num = (f: string) => (typeof bundle[f] === 'number' ? bundle[f] as number : undefined);
-  const perVolume = num('localVolumeMaxSizeGiB');
-  const total = num('localVolumeMaxTotalGiB');
-  if (perVolume !== undefined && total !== undefined && perVolume > total) {
-    return `${at}.localVolumeMaxSizeGiB cannot exceed localVolumeMaxTotalGiB`;
-  }
-  const perMinute = num('localVolumeCreatePerMinute');
-  const perHour = num('localVolumeCreatePerHour');
-  if (perMinute !== undefined && perHour !== undefined && perMinute > perHour) {
-    return `${at}.localVolumeCreatePerMinute cannot exceed localVolumeCreatePerHour`;
-  }
-  const snapTen = num('localVolumeSnapshotPerTenMinutes');
-  const snapDay = num('localVolumeSnapshotPerDay');
-  if (snapTen !== undefined && snapDay !== undefined && snapTen > snapDay) {
-    return `${at}.localVolumeSnapshotPerTenMinutes cannot exceed localVolumeSnapshotPerDay`;
-  }
-  return null;
-}
-
 function checkLimitField(at: string, field: string, raw: unknown): string | null {
-  if (TIER_BOOLEAN_FIELDS.has(field)) {
-    if (typeof raw === 'boolean') return null;
-    return `${at}.${field} must be a boolean, got ${j(raw)}`;
-  }
   if (TIER_BOOL_OR_NUMERIC_FIELDS.has(field)) {
     if (typeof raw === 'boolean') return null;
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
@@ -261,226 +191,9 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
     if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
       return `${at}.${field} must be a non-negative safe integer, got ${j(raw)}`;
     }
-    const maximums: Record<string, number> = {
-      // Local Volumes are sparse files on ONE host's data disk. Unlike a
-      // Shared Volume (whose bytes live in an object store that no single
-      // sandbox host has to survive), an over-generous Local cap is a direct
-      // route to filling a box and taking every sandbox on it down with it.
-      // These ceilings are the outer bound Admin configuration may express;
-      // per-tier defaults sit far below them.
-      localVolumeMaxCount: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxCount,
-      localVolumeMaxSizeGiB: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxSizeGiB,
-      localVolumeMaxTotalGiB: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxTotalGiB,
-      localVolumeMaxSnapshotsPerVolume: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxSnapshotsPerVolume,
-      localVolumeMaxMountedPerSandbox: LOCAL_VOLUME_HARD_CEILINGS.localVolumeMaxMountedPerSandbox,
-      localVolumeCreatePerMinute: LOCAL_VOLUME_HARD_CEILINGS.localVolumeCreatePerMinute,
-      localVolumeCreatePerHour: LOCAL_VOLUME_HARD_CEILINGS.localVolumeCreatePerHour,
-      localVolumeSnapshotPerTenMinutes: LOCAL_VOLUME_HARD_CEILINGS.localVolumeSnapshotPerTenMinutes,
-      localVolumeSnapshotPerDay: LOCAL_VOLUME_HARD_CEILINGS.localVolumeSnapshotPerDay,
-      sharedVolumeMaxCount: 1_000,
-      sharedVolumeMaxSizeGiB: 8_192,
-      sharedVolumeMaxTotalGiB: 65_536,
-      sharedVolumeMaxSnapshotsPerVolume: 100,
-      sharedVolumeMaxMountedPerSandbox: 32,
-      sharedVolumeMaxRwAttachments: 1,
-      sharedVolumeCreatePerMinute: 1_000,
-      sharedVolumeCreatePerHour: 10_000,
-      sharedVolumeSnapshotPerTenMinutes: 1_000,
-      sharedVolumeSnapshotPerDay: 10_000,
-      juicefsVolumeMaxCount: 1_000,
-      juicefsVolumeMaxSizeGiB: 8_192,
-      juicefsVolumeMaxTotalGiB: 65_536,
-      juicefsVolumeMaxInodes: 100_000_000,
-      juicefsVolumeMaxSnapshotsPerVolume: 100,
-      juicefsSnapshotMaxTotalGiB: 65_536,
-      juicefsSnapshotMaxTotalInodes: 100_000_000,
-      juicefsSnapshotRetentionDays: 30,
-      juicefsVolumeMaxMountedPerSandbox: 32,
-      juicefsVolumeMaxRwAttachments: 32,
-      juicefsVolumeCreatePerMinute: 1_000,
-      juicefsVolumeCreatePerHour: 10_000,
-      juicefsVolumeSnapshotPerTenMinutes: 1_000,
-      juicefsVolumeSnapshotPerDay: 10_000,
-      juicefsGitProjectMaxCount: 1_000,
-      juicefsGitProjectMaxSizeGiB: 8_192,
-      juicefsGitProjectMaxTotalGiB: 65_536,
-      juicefsGitProjectMaxInodes: 100_000_000,
-    };
-    if (maximums[field] !== undefined && raw > maximums[field]!) {
-      return `${at}.${field} exceeds the hard safety maximum ${maximums[field]}`;
-    }
   }
   return null;
 }
-
-function sharedVolumeBundleError(at: string, bundle: Record<string, unknown>): string | null {
-  const perVolume = bundle.sharedVolumeMaxSizeGiB;
-  const total = bundle.sharedVolumeMaxTotalGiB;
-  if (typeof perVolume === 'number' && typeof total === 'number' && perVolume > total) {
-    return `${at}.sharedVolumeMaxSizeGiB cannot exceed sharedVolumeMaxTotalGiB`;
-  }
-  const mounted = bundle.sharedVolumeMaxMountedPerSandbox;
-  const rw = bundle.sharedVolumeMaxRwAttachments;
-  if (typeof mounted === 'number' && typeof rw === 'number' && rw > mounted) {
-    return `${at}.sharedVolumeMaxRwAttachments cannot exceed sharedVolumeMaxMountedPerSandbox`;
-  }
-  const perMinute = bundle.sharedVolumeCreatePerMinute;
-  const perHour = bundle.sharedVolumeCreatePerHour;
-  if (typeof perMinute === 'number' && typeof perHour === 'number' && perMinute > perHour) {
-    return `${at}.sharedVolumeCreatePerMinute cannot exceed sharedVolumeCreatePerHour`;
-  }
-  return null;
-}
-
-function juicefsVolumeBundleError(at: string, bundle: Record<string, unknown>): string | null {
-  const perVolume = bundle.juicefsVolumeMaxSizeGiB;
-  const total = bundle.juicefsVolumeMaxTotalGiB;
-  if (typeof perVolume === 'number' && typeof total === 'number' && perVolume > total) {
-    return `${at}.juicefsVolumeMaxSizeGiB cannot exceed juicefsVolumeMaxTotalGiB`;
-  }
-  const mounted = bundle.juicefsVolumeMaxMountedPerSandbox;
-  const rw = bundle.juicefsVolumeMaxRwAttachments;
-  if (typeof mounted === 'number' && typeof rw === 'number' && rw > mounted) {
-    return `${at}.juicefsVolumeMaxRwAttachments cannot exceed juicefsVolumeMaxMountedPerSandbox`;
-  }
-  const perMinute = bundle.juicefsVolumeCreatePerMinute;
-  const perHour = bundle.juicefsVolumeCreatePerHour;
-  if (typeof perMinute === 'number' && typeof perHour === 'number' && perMinute > perHour) {
-    return `${at}.juicefsVolumeCreatePerMinute cannot exceed juicefsVolumeCreatePerHour`;
-  }
-  const snapTen = bundle.juicefsVolumeSnapshotPerTenMinutes;
-  const snapDay = bundle.juicefsVolumeSnapshotPerDay;
-  if (typeof snapTen === 'number' && typeof snapDay === 'number' && snapTen > snapDay) {
-    return `${at}.juicefsVolumeSnapshotPerTenMinutes cannot exceed juicefsVolumeSnapshotPerDay`;
-  }
-  const snapshotGiB = bundle.juicefsSnapshotMaxTotalGiB;
-  if (typeof snapshotGiB === 'number' && snapshotGiB > 65_536) {
-    return `${at}.juicefsSnapshotMaxTotalGiB exceeds the Development safety ceiling`;
-  }
-  const gitProject = bundle.juicefsGitProjectMaxSizeGiB;
-  const gitProjectTotal = bundle.juicefsGitProjectMaxTotalGiB;
-  if (typeof gitProject === 'number' && typeof gitProjectTotal === 'number' && gitProject > gitProjectTotal) {
-    return `${at}.juicefsGitProjectMaxSizeGiB cannot exceed juicefsGitProjectMaxTotalGiB`;
-  }
-  const retention = bundle.juicefsSnapshotRetentionDays;
-  if (typeof retention === 'number' && retention > 30) {
-    return `${at}.juicefsSnapshotRetentionDays exceeds the Development safety ceiling`;
-  }
-  return null;
-}
-
-/**
- * Per-tier Local Volume policy.
- *
- * Deliberately far more conservative than the Shared Volume table above. A
- * Local Volume is a sparse ext4 file pinned to ONE host's data disk: its
- * declared size is scheduling authority over physical capacity that every
- * other sandbox on that box shares, and a snapshot is a second full-size
- * reservation. Zero always means DISABLED, never unlimited.
- */
-export const LOCAL_VOLUME_TIER_DEFAULTS = {
-  free: {
-    localVolumeMaxCount: 0, localVolumeMaxTotalGiB: 0, localVolumeMaxSizeGiB: 0,
-    localVolumeMaxSnapshotsPerVolume: 0, localVolumeMaxMountedPerSandbox: 0,
-    localVolumeCreatePerMinute: 0, localVolumeCreatePerHour: 0,
-    localVolumeSnapshotPerTenMinutes: 0, localVolumeSnapshotPerDay: 0,
-    localVolumeAllowCreate: false,
-  },
-  t1: {
-    localVolumeMaxCount: 1, localVolumeMaxTotalGiB: 5, localVolumeMaxSizeGiB: 5,
-    localVolumeMaxSnapshotsPerVolume: 0, localVolumeMaxMountedPerSandbox: 1,
-    localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 3,
-    localVolumeSnapshotPerTenMinutes: 0, localVolumeSnapshotPerDay: 0,
-    localVolumeAllowCreate: true,
-  },
-  t2: {
-    localVolumeMaxCount: 2, localVolumeMaxTotalGiB: 20, localVolumeMaxSizeGiB: 10,
-    localVolumeMaxSnapshotsPerVolume: 1, localVolumeMaxMountedPerSandbox: 2,
-    localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 5,
-    localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 2,
-    localVolumeAllowCreate: true,
-  },
-  t3: {
-    localVolumeMaxCount: 5, localVolumeMaxTotalGiB: 100, localVolumeMaxSizeGiB: 25,
-    localVolumeMaxSnapshotsPerVolume: 2, localVolumeMaxMountedPerSandbox: 4,
-    localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 10,
-    localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 5,
-    localVolumeAllowCreate: true,
-  },
-  t4: {
-    localVolumeMaxCount: 10, localVolumeMaxTotalGiB: 250, localVolumeMaxSizeGiB: 50,
-    localVolumeMaxSnapshotsPerVolume: 3, localVolumeMaxMountedPerSandbox: 6,
-    localVolumeCreatePerMinute: 1, localVolumeCreatePerHour: 10,
-    localVolumeSnapshotPerTenMinutes: 1, localVolumeSnapshotPerDay: 5,
-    localVolumeAllowCreate: true,
-  },
-  enterprise: {
-    localVolumeMaxCount: 20, localVolumeMaxTotalGiB: 1_000, localVolumeMaxSizeGiB: 100,
-    localVolumeMaxSnapshotsPerVolume: 5, localVolumeMaxMountedPerSandbox: 8,
-    localVolumeCreatePerMinute: 2, localVolumeCreatePerHour: 20,
-    localVolumeSnapshotPerTenMinutes: 2, localVolumeSnapshotPerDay: 10,
-    localVolumeAllowCreate: true,
-  },
-} as const;
-
-export const SHARED_VOLUME_TIER_DEFAULTS = {
-  free: {
-    sharedVolumeMaxCount: 0, sharedVolumeMaxTotalGiB: 0, sharedVolumeMaxSizeGiB: 0,
-    sharedVolumeMaxSnapshotsPerVolume: 0, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 0, sharedVolumeAllowRwMount: false,
-    sharedVolumeCreatePerMinute: 0, sharedVolumeCreatePerHour: 0, sharedVolumeSnapshotPerTenMinutes: 0, sharedVolumeSnapshotPerDay: 0,
-  },
-  t1: {
-    sharedVolumeMaxCount: 1, sharedVolumeMaxTotalGiB: 5, sharedVolumeMaxSizeGiB: 5,
-    sharedVolumeMaxSnapshotsPerVolume: 0, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 0, sharedVolumeAllowRwMount: false,
-    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 0, sharedVolumeSnapshotPerDay: 0,
-  },
-  t2: {
-    sharedVolumeMaxCount: 3, sharedVolumeMaxTotalGiB: 50, sharedVolumeMaxSizeGiB: 25,
-    sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: false,
-    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
-  },
-  t3: {
-    sharedVolumeMaxCount: 10, sharedVolumeMaxTotalGiB: 250, sharedVolumeMaxSizeGiB: 100,
-    sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: false,
-    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
-  },
-  t4: {
-    sharedVolumeMaxCount: 20, sharedVolumeMaxTotalGiB: 1024, sharedVolumeMaxSizeGiB: 250,
-    sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: false,
-    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
-  },
-  enterprise: {
-    sharedVolumeMaxCount: 50, sharedVolumeMaxTotalGiB: 5120, sharedVolumeMaxSizeGiB: 500,
-    sharedVolumeMaxSnapshotsPerVolume: 3, sharedVolumeMaxMountedPerSandbox: 4,
-    sharedVolumeMaxRwAttachments: 1, sharedVolumeAllowRwMount: false,
-    sharedVolumeCreatePerMinute: 2, sharedVolumeCreatePerHour: 10, sharedVolumeSnapshotPerTenMinutes: 1, sharedVolumeSnapshotPerDay: 5,
-  },
-} as const;
-
-/**
- * Development JuiceFS policy. All zeros deliberately deny the operation: a
- * global flag alone cannot allocate a filesystem, let a sandbox write, or
- * create metadata clones. An operator must grant a specific organization and
- * configure a positive tier/override after host capability is healthy.
- */
-export const JUICEFS_VOLUME_TIER_DEFAULTS = {
-  free: {
-    juicefsVolumeMaxCount: 0, juicefsVolumeMaxTotalGiB: 0, juicefsVolumeMaxSizeGiB: 0,
-    juicefsVolumeMaxInodes: 0, juicefsVolumeMaxSnapshotsPerVolume: 0,
-    juicefsSnapshotMaxTotalGiB: 0, juicefsSnapshotMaxTotalInodes: 0, juicefsSnapshotRetentionDays: 0,
-    juicefsVolumeMaxMountedPerSandbox: 0, juicefsVolumeMaxRwAttachments: 0,
-    juicefsVolumeAllowRwMount: false,
-    juicefsVolumeCreatePerMinute: 0, juicefsVolumeCreatePerHour: 0,
-    juicefsVolumeSnapshotPerTenMinutes: 0, juicefsVolumeSnapshotPerDay: 0,
-    juicefsGitProjectMaxCount: 0, juicefsGitProjectMaxSizeGiB: 0,
-    juicefsGitProjectMaxTotalGiB: 0, juicefsGitProjectMaxInodes: 0,
-  },
-} as const;
 
 /**
  * limits.tiers — { "<tierName>": { inflight, maxCpu, ... } }.
@@ -505,10 +218,6 @@ export function validateTiers(v: unknown): string | null {
       const bad = checkLimitField(at, field, raw);
       if (bad) return bad;
     }
-    const contradictory = sharedVolumeBundleError(at, bundle as Record<string, unknown>)
-      ?? juicefsVolumeBundleError(at, bundle as Record<string, unknown>)
-      ?? localVolumeBundleError(at, bundle as Record<string, unknown>);
-    if (contradictory) return contradictory;
   }
   return null;
 }
@@ -542,10 +251,6 @@ export function validateOrgOverrides(v: unknown): string | null {
       const bad = checkLimitField(at, field, raw);
       if (bad) return bad;
     }
-    const contradictory = sharedVolumeBundleError(at, entry as Record<string, unknown>)
-      ?? juicefsVolumeBundleError(at, entry as Record<string, unknown>)
-      ?? localVolumeBundleError(at, entry as Record<string, unknown>);
-    if (contradictory) return contradictory;
   }
   return null;
 }
@@ -622,6 +327,8 @@ function validateCompactReadFrom(v: unknown): string | null {
   if (!Number.isFinite(t)) return `must be an ISO-8601 instant or empty, got ${JSON.stringify(v)}`;
   return null;
 }
+
+import { resolveMeteringSource, validateMeteringSource, type MeteringSource } from './openmeter/meteringSource';
 
 const BILLING_WRITE_MODES = ['disabled', 'events', 'dual', 'accumulators'] as const;
 function validateBillingWriteMode(v: unknown): string | null {
@@ -797,6 +504,17 @@ export const REGISTRY: Record<string, CfgDef> = {
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
+  // Volumes. flags.volumes_enabled is the namespace switch; flags.vol_v1_enabled
+  // dark-launches this implementation under it (per-org override .volV1 wins).
+  'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
+  'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
+  'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
+  'flags.archive_skip_tarball_when_refs': { type: 'boolean', default: false, category: 'flags', description: 'Stop WRITING archive/<id>.tar.zst when the sandbox already carries a complete, current stop-snapshot in the CAS. Writes nothing new; deletes nothing that exists — that is flags.archive_tarball_reap_enabled, which is separate on purpose so this half can go on without arming any deletion. Measured 2026-09-25: 8,628 of 10,695 archives in one week (80.7%) already had complete refs, 17.77 TiB of duplicate writes against 21.5 TiB of weekly intake. Still requires every host to advertise unarchiveRefsV; the control plane attaches no refs while any lags, so the tarball is written as before. Each refusal on the host falls back to the tarball too.' },
+  'flags.archive_tarball_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive-tarball reaper DELETE prod/archives/<id>.tar.zst for archived sandboxes that carry complete, current snap_refs. OFF is a hard stop, not a dry run — the reaper returns without listing. Deletion is IRREVERSIBLE: the bucket has no lifecycle rule and versioning was never enabled, so the tarball is the only copy unless the refs restore. Every host must advertise unarchiveRefsV >= the CP constant first; the reaper refuses the whole fleet otherwise. Turn on only after reading a dryRun plan. Coupled to chunks-trash retention — see archiveTarballReap.ts.' },
+  'flags.archived_backup_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the storage-reclaim loop DELETE prod/backups/<id>.tar.zst for ARCHIVED sandboxes that carry complete, current snap_refs which resolve in S3. The backup is the third copy of an archived box (tarball and CAS refs are the other two) and no automatic path reads it; only an explicit restore-from-backup would, and that is a cold boot from an older rootfs. Measured 2026-09-29: 52.2 TiB. Deletion is IRREVERSIBLE (no lifecycle, no versioning). Same fleet gate as flags.archive_tarball_reap_enabled. A row without refs keeps its backup.' },
+  'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
+  'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter and charge for Volumes. v1 volumes bill their unique stored bytes, sampled daily by the block sweep. Rates default to 0, so ON alone meters without charging; flags.billing_enforced separately controls whether credits are deducted. Enrollment starts now and never back-bills.' },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -811,41 +529,65 @@ export const REGISTRY: Record<string, CfgDef> = {
   // It has never run on a real Platinum host. Turn this on deliberately, per
   // environment, after it has.
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
-  // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
-  // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
-  // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
-  'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
-  // Shared Volumes are deliberately a second, rollout gate beneath the
-  // volume master switch. A local volume remains available to every org that
-  // has `volumes_enabled`; object-backed multi-attach storage is never exposed
-  // merely because the legacy product is on.
-  'flags.shared_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Shared Volumes. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].sharedVolumes=true grant.' },
-  'flags.shared_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume creation switch. Reads and deletes remain available while disabled.' },
-  'flags.shared_volume_rw_mounts_enabled': {
-    type: 'boolean', default: false, category: 'flags',
-    description: 'Global admission switch for the versioned host-local Shared Volume write gateway. OFF by default and still requires exact fresh host capability plus per-org/tier permission.',
-  },
-  'flags.shared_volume_snapshots_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Shared Volume snapshot creation switch. Snapshot reads/deletes remain available while disabled.' },
-  'flags.shared_volume_emergency_write_lock': { type: 'boolean', default: false, category: 'flags', description: 'Emergency Shared Volume write/snapshot lock. Reads, detach, and deletes remain available.' },
-  'limits.shared_volume_reconcile_drift_gib': { type: 'number', default: 1, min: 1, max: 1024, category: 'limits', description: 'Unexplained actual-vs-accounted Shared Volume growth that activates the emergency write lock.' },
-  // JuiceFS never inherits the legacy object-FUSE Shared Volume switch. Every
-  // subfeature is independently default-off and requires `juicefsVolumes:true`
-  // in the organization override, preventing an accidental fleet-wide mount.
-  'flags.juicefs_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY JuiceFS Shared Volumes. Requires flags.volumes_enabled plus explicit limits.org_overrides[orgId].juicefsVolumes=true.' },
-  'flags.juicefs_multi_rw_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY multi-writer JuiceFS mounts. Requires fresh exact JuiceFS host capability and a positive per-tier RW cap.' },
-  'flags.juicefs_snapshots_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY JuiceFS metadata-clone checkpoints. Requires the exact snapshot capability on the selected host.' },
-  'flags.juicefs_git_workspaces_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY per-sandbox JuiceFS Git workspaces. Canonical bare repositories and worktrees remain host-only.' },
-  'flags.juicefs_billing_evidence_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY observe-mode JuiceFS logical-usage evidence. Writes replay-safe quota/status/clone samples and a non-financial outbox; it never prices, bills, settles credits, or measures cache/object allocation.' },
-  'flags.juicefs_emergency_write_lock': { type: 'boolean', default: false, category: 'flags', description: 'Emergency JuiceFS write/checkpoint lock. Reads and safe detach remain available.' },
-  // Local Volumes get their own gate for the same reason Shared Volumes do:
-  // flags.volumes_enabled is an old, broadly-on switch, and Local Volume
-  // creation is scheduling authority over a physical host disk. This one is
-  // opt-IN per org (limits.org_overrides[orgId].localVolumes=true) rather than
-  // opt-out, so turning the master switch on grants nobody anything by itself.
-  'flags.local_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Local Volume creation and new attachments. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].localVolumes=true grant. OFF still allows list, detach, snapshot read, download and delete so no data is stranded.' },
-  'flags.local_volume_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master Local Volume creation/snapshot switch. Reads, detaches and deletes remain available while disabled.' },
-  'limits.local_volume_host_min_free_gib': { type: 'number', default: 50, min: 0, max: 16_384, category: 'limits', description: 'Absolute free-space floor (GiB) that must remain on a host data disk AFTER a Local Volume reservation. Admission fails closed when host disk telemetry is missing or stale.' },
-  'limits.local_volume_host_min_free_pct': { type: 'number', default: 15, min: 0, max: 90, category: 'limits', description: 'Percentage of the host data disk that must remain free AFTER a Local Volume reservation. Applied together with the absolute floor; the stricter of the two wins.' },
+  // Shadow usage export (OpenMeter). Capture and delivery are separate gates on
+  // purpose. Capture OFF means the settlement transaction runs exactly as it
+  // does today -- no outbox row, no extra statement, no added failure mode.
+  // Delivery OFF means captured rows accumulate and nothing leaves the network;
+  // that is the safe way to pause an aggregator without losing usage, bounded
+  // by the backlog budget below. Neither gate can price, bill, settle credits,
+  // or influence enforcement, and turning either on changes no native total.
+  'flags.usage_export_capture_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY observe-mode shadow usage capture. Writes a non-financial outbox row inside native settlement; it never prices, bills, settles credits, or gates enforcement. OFF adds no statement to the settlement transaction. Enabling covers new committed usage only; earlier usage needs an explicit backfill.' },
+  'flags.usage_export_delivery_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY shadow usage delivery to the external aggregator. OFF stops all polling and network calls while captured rows are retained, bounded by limits.usage_export_max_backlog. Pausing delivery never changes native billing.' },
+  // Reconciliation is the only thing that proves the export works, and it is a
+  // separate gate from delivery because it is a READ sweep with its own cost:
+  // one windowed native query and one aggregator query per organization and
+  // period. Off by default, leader-scheduled, and bounded by the limits below.
+  'flags.usage_export_reconcile_enabled': { type: 'boolean', default: false, category: 'flags', description: 'DEVELOPMENT ONLY shadow usage reconciliation sweep. Compares committed native usage against the aggregator for settled periods and reports match/mismatch/gap/pending. Read-only: it never writes usage, prices, credits, or enforcement state.' },
+  // Storage budget for the shadow outbox. This is a real trade-off, not a
+  // formality: the outbox INSERT lives inside the native settlement transaction,
+  // so a table that cannot accept a row would fail the billing write with it.
+  // At the backlog ceiling capture stops instead, native settlement continues
+  // untouched, and the skipped interval is recorded as a coverage gap rather
+  // than reported as parity. Shadow metering must never be the reason billing
+  // stops.
+  'limits.usage_export_max_backlog': { type: 'number', default: 1_000_000, min: 0, max: 100_000_000, category: 'limits', description: 'Undelivered shadow usage rows tolerated before capture sheds. At the ceiling new capture is skipped and recorded as a coverage gap; native settlement is never blocked by shadow metering. 0 disables the ceiling.' },
+  'limits.usage_export_batch_size': { type: 'number', default: 100, min: 1, max: 1000, category: 'limits', description: 'Shadow usage rows claimed and delivered per export batch.' },
+  // How often each writer process re-reads the backlog. The ceiling is what
+  // protects the settlement transaction, so EVERY process that settles samples
+  // for itself -- a leader-only sample leaves followers blind to a ceiling that
+  // has already been reached. The probe is bounded by the ceiling, so this is
+  // the knob that trades ceiling accuracy against that bounded cost.
+  'limits.usage_export_backlog_sample_seconds': { type: 'number', default: 30, min: 1, max: 3600, category: 'limits', description: 'Seconds between shadow backlog samples in EVERY control-plane process. The sample is a ceiling-bounded index probe taken off the settlement path; it is never counted inside the settlement transaction.' },
+  // Delivery concurrency. Batches are claimed with FOR UPDATE SKIP LOCKED and
+  // are therefore disjoint, so parallel batches do not contend; the bound that
+  // matters is the aggregator's, which answers with 429 and throttles the whole
+  // exporter rather than any one batch.
+  'limits.usage_export_concurrency': { type: 'number', default: 1, min: 1, max: 16, category: 'limits', description: 'Shadow usage batches delivered in parallel per drain round. Raising it raises export throughput and the aggregator request rate together; a 429 still throttles the whole exporter.' },
+  // Retention. Delivered rows otherwise accumulate for ever, and the backlog
+  // probe, the delivery scan and the reconciliation read all pay for them. A
+  // pruned row is never simply dropped: its quantity is folded into a durable
+  // per-period rollup first, which is what reconciliation reads afterwards.
+  // 0 means keep everything, which is the shipped default.
+  'limits.usage_export_retention_days': { type: 'number', default: 0, min: 0, max: 3650, category: 'limits', description: 'Days a DELIVERED shadow usage row is kept before being folded into the durable per-period rollup and removed. Pending, delivering and quarantined rows are never pruned, and the effective floor is never below the aggregator deduplication window. 0 keeps every row for ever.' },
+  // How a retention run is bounded. None of these widen what is ELIGIBLE --
+  // that is limits.usage_export_retention_days and its floors. They decide how
+  // fast eligible history is actually removed, which is a separate question and
+  // the one that decides whether an append-only table has a ceiling at all.
+  //
+  // The measured drain rate is ~16,000 rows/s and is flat across batch sizes
+  // from 1,000 to 10,000, so a run's throughput comes from its budget and its
+  // cadence, not from a bigger statement. Defaults sustain roughly 30x the
+  // 260 settlements/s the two-process rig measured.
+  'limits.usage_export_retention_batch_rows': { type: 'number', default: 1_000, min: 100, max: 10_000, category: 'limits', description: 'Delivered shadow usage rows folded into the rollup and removed per retention statement. This is a lock-hold bound, not a throughput knob: measured drain rate is flat from 1,000 to 10,000 rows and collapses above it. The pruner lowers it by itself while statements are slow.' },
+  'limits.usage_export_retention_run_budget_ms': { type: 'number', default: 5_000, min: 250, max: 60_000, category: 'limits', description: 'Wall-clock a single retention run may spend. A run that reaches it stops with work remaining and is rescheduled at the busy interval instead of the idle one, so a backlog is worked down by running more often rather than by deleting more per statement.' },
+  'limits.usage_export_retention_pace_ms': { type: 'number', default: 25, min: 0, max: 1_000, category: 'limits', description: 'Pause between retention statements. The connection is returned to the pool for this pause, which is what stops a long catch-up from holding one slot of PT_DB_POOL_MAX continuously. 0 paces as fast as the database allows.' },
+  'limits.usage_export_retention_busy_interval_seconds': { type: 'number', default: 30, min: 1, max: 3600, category: 'limits', description: 'Seconds before the next retention run when the last one stopped on its budget or left history behind the cutoff. The idle interval is one hour and applies only once a run drains.' },
+  'limits.usage_export_retention_lag_alert_seconds': { type: 'number', default: 21_600, min: 60, max: 2_592_000, category: 'limits', description: 'How far the oldest unpruned delivered row may fall behind the retention cutoff before retention is reported as not keeping up. Reaching it means the outbox is growing faster than it is pruned.' },
+  // Reconciliation sweep bounds. Each is a ceiling on one run, not a target.
+  'limits.usage_export_reconcile_interval_minutes': { type: 'number', default: 15, min: 1, max: 1440, category: 'limits', description: 'Minutes between shadow usage reconciliation sweeps on the leader.' },
+  'limits.usage_export_reconcile_lookback_hours': { type: 'number', default: 6, min: 1, max: 168, category: 'limits', description: 'How many recent settled UTC hours one reconciliation sweep re-checks. A period is re-checked until it reports match or mismatch, so this is also how long a pending period has to settle before it stops being watched.' },
+  'limits.usage_export_reconcile_settlement_delay_minutes': { type: 'number', default: 10, min: 0, max: 1440, category: 'limits', description: 'How far behind the current UTC hour reconciliation starts comparing. Ingest acceptance and query visibility are not the same event; comparing a window that is still filling reports lag as loss.' },
+  'limits.usage_export_reconcile_max_orgs': { type: 'number', default: 200, min: 1, max: 5000, category: 'limits', description: 'Organizations compared per period in one reconciliation sweep. A sweep that hits this ceiling reports reduced coverage rather than silently checking a subset.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.
@@ -868,6 +610,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
   'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Whether usage is metered at all, and where it is recorded. disabled = NO metering: the 60s sampler is not scheduled, no watermark moves, no credit is debited, no spend-limit scan runs, and no row is written. Correct while billing is not live — a per-minute accounting loop for usage nobody is charged for is pure cost. events = the per-minute billing_events rows only. dual = rows AND accumulators, so the two can be reconciled. accumulators = accumulators only; the per-minute rows stop but metering continues. ONE value rather than several booleans on purpose: independently mutable flags can combine into states that advance the watermark past seconds recorded nowhere. Re-enabling records a global resume epoch; each next settlement floors its interval there, so disabled time is never retro-billed.' },
+  // THE ONE SWITCH: which system meters and bills.
+  //
+  // Separate from billing.write_mode, which chooses where NATIVE accounting
+  // records what it settled. This chooses WHICH SYSTEM is in charge at all, and
+  // today it accepts exactly one answer: the shadow integration is observe-only,
+  // so `openmeter` is refused at write time with the reason rather than accepted
+  // and then ignored. See openmeter/meteringSource.ts for what has to exist
+  // before that changes.
+  'billing.metering_source': { type: 'string', default: 'native', category: 'billing', validate: validateMeteringSource, description: 'Which system is authoritative for metering and billing. native = Platinum meters, prices, debits and enforces, and any external export is observe-only. openmeter is refused while the integration cannot be authoritative; the refusal names what is missing.' },
   // Written only by the write-mode transition.  Every watermark writer floors
   // its own anchor at this instant, which lets a resume be atomic without
   // locking the entire fleet of watermark rows in an admin transaction.
@@ -886,6 +637,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // the pool. orgMaxSandboxes() derives the display value from pool ÷ min.
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org — a burst/stampede guard on the create pipeline, NOT a resource cap (the pool governs total resources).' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // Template RETENTION. 0 = OFF, and OFF is the default on purpose: this sweep
+  // deprecates templates a customer built, so turning it on fleet-wide is an
+  // operator decision made after a dry run, not a deploy-time surprise. Flip it
+  // with PUT /internal/admin/config/limits.template_retention_days (no deploy,
+  // live in ~20s) once POST /internal/gc/template-retention?dryRun=1 shows a
+  // set you are happy to lose. Recoverable either way: the sweep only ever sets
+  // state='deprecated' and frees the name, so the template can be rebuilt under
+  // the same name, exactly like DELETE /v1/templates/:id.
+  'limits.template_retention_days': { type: 'number', default: parseInt(process.env.PT_TEMPLATE_RETENTION_DAYS ?? '0'), min: 0, max: 3650, category: 'limits', description: 'Days a SUPERSEDED base template (ready, not derived, org-owned, unused, pinned by no live sandbox) is kept before the reconciler deprecates it. 0 = OFF (default) — nothing is ever reaped for age.' },
   // Max BUILT SIZE of one template rootfs, per org. Previously a hardcoded 20480
   // constant in api/templates.ts, which meant an enterprise org building a large
   // image got the same ceiling as a free workspace. Now resolved override > tier >
@@ -960,14 +720,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // for existing manual assignments and are NOT part of the auto-ladder — the
   // engine never touches an org sitting on a non-ladder tier.
   'limits.tiers':             { type: 'json',   default: {
-    free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320, ...SHARED_VOLUME_TIER_DEFAULTS.free, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480, ...SHARED_VOLUME_TIER_DEFAULTS.t1, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, ...SHARED_VOLUME_TIER_DEFAULTS.t2, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000, ...SHARED_VOLUME_TIER_DEFAULTS.t3, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000, ...SHARED_VOLUME_TIER_DEFAULTS.t4, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, ...SHARED_VOLUME_TIER_DEFAULTS.t2, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0, ...SHARED_VOLUME_TIER_DEFAULTS.enterprise, ...JUICEFS_VOLUME_TIER_DEFAULTS.free },
-  }, validate: validateTiers, category: 'limits', description: 'Named resource tiers, including hard Shared Volume count, size, aggregate, snapshot, mount, and rate limits. Zero Shared Volume counts/sizes disable creation; no Shared Volume limit uses zero to mean unlimited.' },
+    free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 },
+    t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480 },
+    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
+    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 },
+    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 },
+    pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
+    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 },
+  }, validate: validateTiers, category: 'limits', description: 'Named resource tiers: per-sandbox and aggregate compute caps plus inflight/template/sandbox counts.' },
   'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
@@ -1058,11 +818,61 @@ export const REGISTRY: Record<string, CfgDef> = {
   // sampling cadence: a box legitimately runs a little past $0.
   // BOUNDED (0..10080 = 7 days): the reaper's grace window. Unbounded, a typo
   // could park it far enough out that no negative org is ever stopped.
+  // HOW FAR BEHIND A SANDBOX MAY FALL BEFORE THE EXCESS IS WRITTEN OFF.
+  //
+  // The sampler bills at most MAX_SAMPLE_SECS (900) per sandbox per cycle, and
+  // the watermark now advances only to the instant actually billed, so a backlog
+  // DRAINS at roughly 15x wall-clock instead of being forgiven. That is the right
+  // default — the alternative destroyed 9.5% of revenue under ordinary peak load
+  // — but an unbounded catch-up is its own hazard: a fleet that stopped settling
+  // for a month would eventually present one customer with a month of arrears in
+  // a single invoice, for usage they were never charged for as it happened.
+  //
+  // So the catch-up is bounded. Anything older than this is skipped: the
+  // watermark jumps over it, the seconds are NOT billed, and every one of them is
+  // counted into platinum_billing_forgiven_secs_total and logged with the sandbox
+  // id. The loss is explicit and alarmed rather than silent and structural, which
+  // is the whole difference from the behaviour this replaces.
+  //
+  // 24h is deliberately far outside normal operation: at a 15x drain rate a
+  // sandbox only reaches it if settlement has been broken for over a day, at
+  // which point billing a day-and-a-half lump is a decision somebody should make
+  // knowingly. 0 disables the write-off entirely (unbounded catch-up).
+  // WHAT AN EXPIRED SPEND-LIMIT VERDICT MEANS. See spendGatePolicy.ts for the
+  // full argument; in short, the gate caches a per-org verdict for 10 minutes
+  // and then discards it, which means a sweep that stops completing silently
+  // stops enforcing every limit it was computing. 'open' is the shipped
+  // behaviour and stays the default; 'last_known' keeps serving the last
+  // computed verdict instead, so an org already found over its limit is not
+  // un-blocked by the evaluator falling behind.
+  // HOW LONG ONE SETTLEMENT MAY PIN AN ORG'S WALLET ROW.
+  //
+  // The sampler debits every org in a batch inside one transaction, so the first
+  // org's credit_accounts row is locked until COMMIT: measured 679 ms at 500
+  // orgs and 942 ms at 1,000. Live request settlement runs with
+  // lock_timeout = '500ms', so past that it dies 55P03 and rolls back, and its
+  // backlog lives in process memory. At production's 13.75 ms round trip the
+  // crossover is ~18 orgs, because each debit is three statements and each pays
+  // the RTT — hence the default of 16.
+  //
+  // Lower = shorter lock hold, more commits. 0 = one transaction per batch, the
+  // behaviour before this knob existed.
+  'billing.settle_orgs_per_tx': { type: 'number', default: 16, min: 0, max: 100000, category: 'billing', description: 'Maximum organizations one uptime-settlement transaction may debit, and therefore how long it pins the first one\'s credit_accounts row. Bounds the window in which live request settlement (lock_timeout 500ms) is evicted. 0 = no chunking (one transaction per batch).' },
+  // How long a settlement waits for a row lock before giving up on its chunk.
+  // Without a bound the sampler blocks indefinitely behind any other writer of
+  // the same row while HOLDING everything it has already locked, so one stuck
+  // row freezes the batch. 2s is far above the ~20ms a healthy chunk needs and
+  // far below the cycle.
+  'billing.settle_lock_timeout_ms': { type: 'number', default: 2000, min: 100, max: 30000, category: 'billing', description: 'Milliseconds one uptime-settlement transaction waits for a row lock before deferring that chunk to the next cycle (55P03). Bounds how long a single contended row can freeze the sampler.' },
+  'billing.spend_limit_stale_policy': { type: 'string', default: 'open', category: 'billing', description: "What the spend-limit gate answers once a cached verdict is older than 10 minutes: 'open' (discard it, block nobody — the shipped behaviour) or 'last_known' (keep serving the last verdict, so an org already found OVER its limit stays blocked). Never invents a block: an org the evaluator never found over is never blocked under either setting.", validate: (v: unknown) => (v === 'open' || v === 'last_known') ? null : "must be 'open' or 'last_known'" },
+  'billing.max_arrears_secs': { type: 'number', default: 86400, min: 0, max: 2592000, category: 'billing', description: 'Seconds of unsettled usage a sandbox may accumulate before the excess is WRITTEN OFF instead of billed. Bounds how large a catch-up invoice can get after a settlement outage. Every forgiven second is counted in platinum_billing_forgiven_secs_total and logged. 0 = never write off (unbounded catch-up).' },
   'billing.negative_grace_minutes': { type: 'number', default: 60, min: 0, max: 10080, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
   // Pilot-rollout scope for enforcement. Non-empty = ONLY these org ids are
   // enforced (gated + debited + reaped); everyone else stays metering-only.
   // Empty [] = enforcement applies to all orgs. Lets real-money enforcement
   // roll out org-by-org instead of a cluster-wide flip.
+  'billing.volume_gib_hour_micros':          { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored Volume GiB-hour. v1 volumes meter unique stored bytes; legacy rows meter provisioned capacity.', validate: validateMicrosPrice('per GiB-hour') },
+  'billing.volume_snapshot_gib_hour_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored legacy Volume snapshot GiB-hour.', validate: validateMicrosPrice('per GiB-hour') },
   'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.', validate: validateOrgIdList },
   // ── auto top-up (autoTopup.ts) ───────────────────────────────────────────
   // Master kill switch for the off-session recharge sweep. DEFAULT OFF, and that
@@ -1108,6 +918,16 @@ export const REGISTRY: Record<string, CfgDef> = {
   // placeable + to render (else its templates/sandboxes would show the raw DC).
   // Edit to add a region or move a datacenter between regions — live, no deploy.
   // Default seeded from code (regionsDefault.ts); blanking to {} falls back to it.
+  // Volumes v1 knobs. Tier-dependent caps live in the tier bundle (volLimits).
+  'vol.background_commit_ms': { type: 'number', default: 5000, min: 1000, max: 600000, category: 'volumes', description: 'A dirty mount commits in the background at most this often (policy.backgroundMs in every mount payload).' },
+  'vol.retention_commits':    { type: 'number', default: 50, min: 1, max: 100000, category: 'volumes', description: 'The newest N head-chain commits of a volume are always retained.' },
+  'vol.retention_days':       { type: 'number', default: 7, min: 1, max: 3650, category: 'volumes', description: 'Head-chain commits younger than this are retained (thinned to one per 10 minutes once older than an hour); side commits younger than this are retained.' },
+  'vol.temp_ttl_s':           { type: 'number', default: 600, min: 60, max: 604800, category: 'volumes', description: 'A temporary volume is deleted this long after its last heartbeat or live mount.' },
+  'vol.intent_lease_s':       { type: 'number', default: 7200, min: 300, max: 86400, category: 'volumes', description: 'Lease of a commit intent. The block sweep never reclaims an object younger than the oldest active intent of its org.' },
+  'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
+  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Largest subtree a sub_path mount may derive (bytes). Over it the mount fails with sub_path_too_large.' },
+  'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'A volume may store at most this many times its size cap in object storage, counting retained history, tags and pending uploads. Past it, file-API writes and upload plans answer quota_exceeded (limit "stored_bytes") until retention or the sweep brings it back under. Mount commits are never refused.' },
+  'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Tags per volume. Each tag pins its commit (and its blocks) forever.' },
   'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
 };
 
@@ -1137,25 +957,45 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  VOLUMES_ENABLED:  'flags.volumes_enabled',
+  VOL_V1_ENABLED:   'flags.vol_v1_enabled',
+  VOL_L2_ENABLED:   'flags.vol_l2_enabled',
+  VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
+  ARCHIVE_SKIP_TAR: 'flags.archive_skip_tarball_when_refs',
+  ARCHIVE_REAP:     'flags.archive_tarball_reap_enabled',
+  ARCHIVED_BACKUP_REAP: 'flags.archived_backup_reap_enabled',
+  BILL_VOLUMES:     'flags.bill_volumes',
+  VOLUME_PRICE:     'billing.volume_gib_hour_micros',
+  VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',
+  VOL_BACKGROUND_COMMIT_MS: 'vol.background_commit_ms',
+  VOL_RETENTION_COMMITS: 'vol.retention_commits',
+  VOL_RETENTION_DAYS: 'vol.retention_days',
+  VOL_TEMP_TTL_S:   'vol.temp_ttl_s',
+  VOL_INTENT_LEASE_S: 'vol.intent_lease_s',
+  VOL_GC_TRASH_HOURS: 'vol.gc_trash_hours',
+  VOL_SUBDIR_MAX_BYTES: 'vol.subdir_max_bytes',
+  VOL_STORED_BYTES_FACTOR: 'vol.stored_bytes_factor',
+  VOL_MAX_TAGS:     'vol.max_tags',
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
   PROMOTIONS:       'flags.promotions',
-  VOLUMES_ENABLED:  'flags.volumes_enabled',
-  SHARED_VOLUMES_ENABLED: 'flags.shared_volumes_enabled',
-  SHARED_VOLUME_CREATION_ENABLED: 'flags.shared_volume_creation_enabled',
-  SHARED_VOLUME_RW_MOUNTS_ENABLED: 'flags.shared_volume_rw_mounts_enabled',
-  SHARED_VOLUME_SNAPSHOTS_ENABLED: 'flags.shared_volume_snapshots_enabled',
-  SHARED_VOLUME_EMERGENCY_WRITE_LOCK: 'flags.shared_volume_emergency_write_lock',
-  SHARED_VOLUME_RECONCILE_DRIFT_GIB: 'limits.shared_volume_reconcile_drift_gib',
-  JUICEFS_VOLUMES_ENABLED: 'flags.juicefs_volumes_enabled',
-  JUICEFS_MULTI_RW_ENABLED: 'flags.juicefs_multi_rw_enabled',
-  JUICEFS_SNAPSHOTS_ENABLED: 'flags.juicefs_snapshots_enabled',
-  JUICEFS_GIT_WORKSPACES_ENABLED: 'flags.juicefs_git_workspaces_enabled',
-  JUICEFS_BILLING_EVIDENCE_ENABLED: 'flags.juicefs_billing_evidence_enabled',
-  JUICEFS_EMERGENCY_WRITE_LOCK: 'flags.juicefs_emergency_write_lock',
-  LOCAL_VOLUMES_ENABLED: 'flags.local_volumes_enabled',
-  LOCAL_VOLUME_CREATION_ENABLED: 'flags.local_volume_creation_enabled',
-  LOCAL_VOLUME_HOST_MIN_FREE_GIB: 'limits.local_volume_host_min_free_gib',
-  LOCAL_VOLUME_HOST_MIN_FREE_PCT: 'limits.local_volume_host_min_free_pct',
+  USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
+  USAGE_EXPORT_DELIVERY_ENABLED: 'flags.usage_export_delivery_enabled',
+  USAGE_EXPORT_MAX_BACKLOG:      'limits.usage_export_max_backlog',
+  USAGE_EXPORT_BATCH_SIZE:       'limits.usage_export_batch_size',
+  USAGE_EXPORT_RECONCILE_ENABLED: 'flags.usage_export_reconcile_enabled',
+  USAGE_EXPORT_BACKLOG_SAMPLE_SECONDS: 'limits.usage_export_backlog_sample_seconds',
+  USAGE_EXPORT_CONCURRENCY:      'limits.usage_export_concurrency',
+  USAGE_EXPORT_RETENTION_DAYS:   'limits.usage_export_retention_days',
+  USAGE_EXPORT_RETENTION_BATCH_ROWS: 'limits.usage_export_retention_batch_rows',
+  USAGE_EXPORT_RETENTION_RUN_BUDGET_MS: 'limits.usage_export_retention_run_budget_ms',
+  USAGE_EXPORT_RETENTION_PACE_MS: 'limits.usage_export_retention_pace_ms',
+  USAGE_EXPORT_RETENTION_BUSY_INTERVAL_SECONDS: 'limits.usage_export_retention_busy_interval_seconds',
+  USAGE_EXPORT_RETENTION_LAG_ALERT_SECONDS: 'limits.usage_export_retention_lag_alert_seconds',
+  USAGE_EXPORT_RECONCILE_INTERVAL_MINUTES: 'limits.usage_export_reconcile_interval_minutes',
+  USAGE_EXPORT_RECONCILE_LOOKBACK_HOURS: 'limits.usage_export_reconcile_lookback_hours',
+  USAGE_EXPORT_RECONCILE_SETTLEMENT_DELAY_MINUTES: 'limits.usage_export_reconcile_settlement_delay_minutes',
+  USAGE_EXPORT_RECONCILE_MAX_ORGS: 'limits.usage_export_reconcile_max_orgs',
+  METERING_SOURCE:               'billing.metering_source',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
@@ -1165,6 +1005,7 @@ export const K = {
   COMPACT_READ_FROM: 'billing.compact_read_from',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
+  TEMPLATE_RETENTION_DAYS: 'limits.template_retention_days',
   ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',
   ORG_MAX_CPU:      'limits.org_max_cpu',
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
@@ -1195,6 +1036,10 @@ export const K = {
   TIER_LADDER:              'billing.tier_ladder',
   TIER_RECLAIM:             'billing.tier_reclaim',
   TIER_ELIGIBILITY_STARTED_AT: 'billing.tier_eligibility_started_at',
+  MAX_ARREARS_SECS:      'billing.max_arrears_secs',
+  SPEND_LIMIT_STALE_POLICY: 'billing.spend_limit_stale_policy',
+  SETTLE_ORGS_PER_TX:    'billing.settle_orgs_per_tx',
+  SETTLE_LOCK_TIMEOUT_MS: 'billing.settle_lock_timeout_ms',
   NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
   ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
   AUTO_TOPUP:            'flags.auto_topup',
@@ -1287,6 +1132,22 @@ function isValid(def: CfgDef, v: unknown): boolean {
 // keeps the last-known cache (or, if never loaded, leaves it empty == defaults).
 let boundaryWrittenAtMs: number | null = null;
 
+/**
+ * Keys whose stored row was refused, and when that was last alerted.
+ *
+ * Also the memo that clears the throttle: a key that loads cleanly is deleted
+ * from here, so when somebody fixes a row and then breaks it again the second
+ * break alerts immediately rather than waiting out the interval.
+ */
+const rejectedKeys = new Map<string, number>();
+const REJECTED_ALERT_INTERVAL_MS = 60 * 60_000;
+
+/** For /metrics and tests: config keys currently stored with an invalid value. */
+export function rejectedConfigKeys(): string[] {
+  return [...rejectedKeys.keys()].sort();
+}
+export function __resetRejectedConfigForTest(): void { rejectedKeys.clear(); }
+
 /** When `billing.compact_read_from` was last written, or null if it is unset. */
 export function boundarySetAtMs(): number | null {
   return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
@@ -1301,8 +1162,57 @@ export async function loadConfig(): Promise<void> {
       if (!def) continue; // unknown/retired key — ignore
       const v = r.value as unknown;
       const why = configValidationError(def, v);
-      if (!why) next.set(r.key, v as any);
-      else console.warn(`[config] ignoring invalid ${r.key}=${j(v)} (${why}) — using default ${j(def.default)}`);
+      if (!why) { next.set(r.key, v as any); rejectedKeys.delete(r.key); continue; }
+      // ── A REJECTED ROW MUST NOT SILENTLY BECOME THE SHIPPED DEFAULT ───────
+      //
+      // It did, and the default can be far STRICTER than what the operator had
+      // — so the failure mode of asking for more was getting much less, quietly.
+      // Measured on a live loader:
+      //
+      //   limits.spawn_org_rate_per_s raised 200 -> 5000 (ceiling 1000).
+      //   Applied: 20. A quarter of what was already in force, 250x less than
+      //   was asked for, and the only trace was one console line.
+      //
+      //   limits.org_overrides with ONE bad field among four orgs.
+      //   Applied: {} — every per-org grant in the map gone at once. Three live
+      //   grants were replaced by nothing.
+      //
+      // KEEP THE LAST KNOWN GOOD VALUE instead. A rejected row changes nothing:
+      // whatever was in force stays in force, which is the only answer that
+      // cannot make things worse than before the write. The code default is
+      // still the fallback when this process has never had a good value for the
+      // key — there is nothing else to hold — and THAT case is alerted, not
+      // logged, because it is the one where behaviour really does change.
+      const prev = cache.get(r.key);
+      const kept = prev !== undefined ? 'previous' : 'default';
+      if (prev !== undefined) next.set(r.key, prev);
+      console.warn(
+        `[config] REFUSING invalid ${r.key}=${j(v)} (${why}) — keeping ${kept === 'previous'
+          ? `the value already in force ${j(prev)}`
+          : `the code default ${j(def.default)} (no previously loaded value to keep)`}`,
+      );
+      // Rate-limited: loadConfig runs on a refresh interval, and a stored row
+      // stays invalid until somebody fixes it, so an unthrottled alert here is
+      // a permanent storm rather than a signal.
+      const lastAt = rejectedKeys.get(r.key) ?? 0;
+      if (Date.now() - lastAt >= REJECTED_ALERT_INTERVAL_MS) {
+        rejectedKeys.set(r.key, Date.now());
+        capabilityLost(
+          'cp.config.rejected',
+          `the stored value for ${r.key} is INVALID and is not being applied: ${why}. ` +
+            `Stored: ${j(v)}. In force instead: ${j(kept === 'previous' ? prev : def.default)}` +
+            (kept === 'previous'
+              ? ' — the value already loaded, so nothing changed on this process.'
+              : ' — the SHIPPED DEFAULT, because this process has no previously loaded value for this key. ' +
+                'That default may be far stricter than what was intended: a rate limit raised past its ' +
+                'ceiling lands on the default, not on the ceiling, and a per-org grant map with one bad ' +
+                'field applies as EMPTY, revoking every grant in it.') +
+            ` Fix the row (PUT /v1/admin/config validates before writing, and refuses this value) or ` +
+            `remove it to fall back deliberately. A row that was valid when written can become invalid ` +
+            `later if a release tightens the key's bounds — check the registry entry for ${r.key}.`,
+          { key: r.key, stored: v, inForce: kept === 'previous' ? prev : def.default, kept, reason: why },
+        );
+      }
     }
     cache.clear();
     for (const [k, v] of next) cache.set(k, v);
@@ -1365,19 +1275,6 @@ export const cfgBool   = (key: string): boolean => Boolean(effective(key));
 export const cfgString = (key: string): string  => String(effective(key));
 export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 
-/**
- * JuiceFS is intentionally a Development-rig feature, independent of the
- * database-backed rollout switches.  A copied flag row must never make it
- * reachable in staging or production: the process has to opt in with this
- * non-secret, deployment-owned environment marker as well.
- *
- * The parameter keeps this small safety boundary deterministic in tests and
- * avoids making callers parse a potentially inherited NODE_ENV value.
- */
-export function juicefsDevelopmentEnvironment(env: Record<string, string | undefined> = process.env): boolean {
-  return env.PT_JUICEFS_ENVIRONMENT === 'development';
-}
-
 // Per-org capacity limits. Resolution per field is: an explicit number on the
 // org's override entry wins; else the org's named tier (limits.tiers[entry.tier])
 // supplies it; else the global default. So {tier:"pro"} adopts the pro caps,
@@ -1391,12 +1288,9 @@ export const RETENTION_CEILING_DAYS = 30;
 
 // Explicit numeric limit fields a manual override may carry. Their presence (or a
 // `tier`) marks an org as ADMIN-managed, so the auto-tier engine leaves it alone
-// and the manual entry wins in the resolvers. Orthogonal booleans (apps/volumes
+// and the manual entry wins in the resolvers. Orthogonal booleans (apps
 // dark-launch) are deliberately NOT here — they don't express tier intent.
-const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDiskGb','maxTotalCpu','maxTotalRamMb','maxTotalDiskGb','maxRetentionDays','auditMaxRows','auditMaxAgeDays',
-  'sharedVolumeMaxCount','sharedVolumeMaxSizeGiB','sharedVolumeMaxTotalGiB','sharedVolumeMaxSnapshotsPerVolume',
-  'sharedVolumeMaxMountedPerSandbox','sharedVolumeMaxRwAttachments','sharedVolumeCreatePerMinute',
-  'sharedVolumeCreatePerHour','sharedVolumeSnapshotPerTenMinutes','sharedVolumeSnapshotPerDay'] as const;
+const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDiskGb','maxTotalCpu','maxTotalRamMb','maxTotalDiskGb','maxRetentionDays','auditMaxRows','auditMaxAgeDays'] as const;
 
 // Does a manual override entry express a TIER or an explicit LIMIT (vs only an
 // orthogonal dark-launch flag)? If so the org is admin-managed. Never throws.
@@ -1586,9 +1480,8 @@ export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
   } catch { return true; }
 }
 
-// Volumes gate — same shape as appsEnabled(). Master flag off → nobody; admin
-// bypasses when on; otherwise honour a per-org override (default on for orgs
-// once the master flag is enabled).
+// Volumes namespace gate — same shape as appsEnabled(): master off → nobody,
+// admin bypasses when on, otherwise an explicit per-org `volumes: false` opts out.
 export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
   if (!cfgBool(K.VOLUMES_ENABLED)) return false;
   if (isAdmin) return true;
@@ -1598,315 +1491,95 @@ export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
   } catch { return true; }
 }
 
-/** Shared Volumes gate. Unlike the legacy volume gate this is an
- * explicit opt-in per organization. Admin is deliberately not a bypass: a
- * request-scoped bypass could admit an attachment that the durable background
- * dispatcher is forbidden to replay, stranding it in `pending`. */
-export function sharedVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
-  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return false;
-  void isAdmin;
-  return sharedVolumesGranted(orgId);
+/**
+ * Volumes v1 gate: the namespace switch AND (the org's explicit volV1 override,
+ * else the global dark-launch flag). An override of `true` enables one org while
+ * flags.vol_v1_enabled is off; `false` disables one org while it is on. Every
+ * /v1/volumes* route and the `volumes` field on sandbox create go through it.
+ */
+export function volV1Enabled(orgId: string): boolean {
+  if (!cfgBool(K.VOLUMES_ENABLED)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { volV1?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volV1; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.VOL_V1_ENABLED);
 }
 
-/** Raw organization grant, intentionally separate from global feature flags.
- * Admin must be able to show and revoke a durable grant while the product is
- * globally disabled; combining the two makes "not granted" ambiguous. */
-export function sharedVolumesGranted(orgId: string): boolean {
-  try {
-    const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return map?.[orgId]?.sharedVolumes === true;
-  } catch { return false; }
-}
+export type VolLimits = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number };
 
-/** Organizations the background attachment dispatcher may serve. Admin
- * bypasses are request-scoped and intentionally do not apply to autonomous
- * replay: only explicit organization grants are eligible here. */
-export function sharedVolumeEnabledOrgIds(): string[] {
-  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return [];
-  try {
-    const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return Object.entries(map)
-      .filter(([, override]) => override?.sharedVolumes === true)
-      .map(([orgId]) => orgId);
-  } catch { return []; }
-}
-
-/** Development-only JuiceFS grant. Like the existing private-beta shared
- * gate, this is intentionally not admin-bypassed: durable host reconciliation
- * must obey the identical grant that admitted the original request. */
-export function juicefsVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
-  if (!juicefsDevelopmentEnvironment() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return false;
-  void isAdmin;
-  try {
-    const map = cfgJson<Record<string, { juicefsVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return map?.[orgId]?.juicefsVolumes === true;
-  } catch { return false; }
-}
-
-export function juicefsVolumeEnabledOrgIds(): string[] {
-  if (!juicefsDevelopmentEnvironment() || !cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.JUICEFS_VOLUMES_ENABLED)) return [];
-  try {
-    const map = cfgJson<Record<string, { juicefsVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return Object.entries(map)
-      .filter(([, override]) => override?.juicefsVolumes === true)
-      .map(([orgId]) => orgId);
-  } catch { return []; }
-}
-
-/** Observe-only logical-storage evidence has its own default-off flag. It is
- * intentionally composed with the exact Development/org feature gate so a
- * copied config row cannot sample a non-granted tenant or another deployment. */
-export function juicefsBillingEvidenceEnabled(orgId: string, isAdmin = false): boolean {
-  return juicefsVolumesEnabled(orgId, isAdmin) && cfgBool(K.JUICEFS_BILLING_EVIDENCE_ENABLED);
-}
-
-export type JuicefsVolumeLimits = {
-  tier: string;
-  juicefsVolumeMaxCount: number;
-  juicefsVolumeMaxSizeGiB: number;
-  juicefsVolumeMaxTotalGiB: number;
-  juicefsVolumeMaxInodes: number;
-  juicefsVolumeMaxSnapshotsPerVolume: number;
-  juicefsSnapshotMaxTotalGiB: number;
-  juicefsSnapshotMaxTotalInodes: number;
-  juicefsSnapshotRetentionDays: number;
-  juicefsVolumeMaxMountedPerSandbox: number;
-  juicefsVolumeMaxRwAttachments: number;
-  juicefsVolumeAllowRwMount: boolean;
-  juicefsVolumeCreatePerMinute: number;
-  juicefsVolumeCreatePerHour: number;
-  juicefsVolumeSnapshotPerTenMinutes: number;
-  juicefsVolumeSnapshotPerDay: number;
-  juicefsGitProjectMaxCount: number;
-  juicefsGitProjectMaxSizeGiB: number;
-  juicefsGitProjectMaxTotalGiB: number;
-  juicefsGitProjectMaxInodes: number;
-  allowCreate: boolean;
-  allowRwMount: boolean;
-  allowSnapshots: boolean;
-  allowGitWorkspaces: boolean;
-  emergencyWriteLock: boolean;
+/** Code defaults per tier. A tier not listed here falls back to `free`. */
+export const VOL_TIER_DEFAULTS: Record<string, VolLimits> = {
+  free:       { volMaxCount: 3,  volMaxGiB: 10,  volCommitsPerMinute: 30,  volMaxMountsPerSandbox: 8 },
+  t1:         { volMaxCount: 10, volMaxGiB: 50,  volCommitsPerMinute: 120, volMaxMountsPerSandbox: 8 },
+  t2:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  t3:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  t4:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  pro:        { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  enterprise: { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
 };
-
-/** Explicit override > tier bundle > deny-by-default. This does not borrow the
- * object-FUSE policy: a nonzero legacy Shared Volume limit does not authorize
- * JuiceFS. Zero is disabled for every capacity/rate operation. */
-export function juicefsVolumeLimits(orgId: string): JuicefsVolumeLimits {
-  const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
-  const tier = typeof entry.tier === 'string' && entry.tier ? entry.tier : 'free';
-  const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
-  const base = tiers[tier] && typeof tiers[tier] === 'object' ? tiers[tier] : {};
-  const fallback = JUICEFS_VOLUME_TIER_DEFAULTS.free;
-  const numeric = (field: keyof typeof JUICEFS_VOLUME_TIER_DEFAULTS.free): number => {
-    const direct = entry[field];
-    if (typeof direct === 'number' && Number.isSafeInteger(direct) && direct >= 0) return direct;
-    const inherited = base[field];
-    if (typeof inherited === 'number' && Number.isSafeInteger(inherited) && inherited >= 0) return inherited;
-    return Number(fallback[field]);
-  };
-  const tierAllowsRw = typeof entry.juicefsVolumeAllowRwMount === 'boolean'
-    ? entry.juicefsVolumeAllowRwMount
-    : typeof base.juicefsVolumeAllowRwMount === 'boolean'
-      ? base.juicefsVolumeAllowRwMount
-      : fallback.juicefsVolumeAllowRwMount;
-  const emergencyWriteLock = cfgBool(K.JUICEFS_EMERGENCY_WRITE_LOCK);
-  return {
-    tier,
-    juicefsVolumeMaxCount: numeric('juicefsVolumeMaxCount'),
-    juicefsVolumeMaxSizeGiB: numeric('juicefsVolumeMaxSizeGiB'),
-    juicefsVolumeMaxTotalGiB: numeric('juicefsVolumeMaxTotalGiB'),
-    juicefsVolumeMaxInodes: numeric('juicefsVolumeMaxInodes'),
-    juicefsVolumeMaxSnapshotsPerVolume: numeric('juicefsVolumeMaxSnapshotsPerVolume'),
-    juicefsSnapshotMaxTotalGiB: numeric('juicefsSnapshotMaxTotalGiB'),
-    juicefsSnapshotMaxTotalInodes: numeric('juicefsSnapshotMaxTotalInodes'),
-    juicefsSnapshotRetentionDays: numeric('juicefsSnapshotRetentionDays'),
-    juicefsVolumeMaxMountedPerSandbox: numeric('juicefsVolumeMaxMountedPerSandbox'),
-    juicefsVolumeMaxRwAttachments: numeric('juicefsVolumeMaxRwAttachments'),
-    juicefsVolumeAllowRwMount: tierAllowsRw,
-    juicefsVolumeCreatePerMinute: numeric('juicefsVolumeCreatePerMinute'),
-    juicefsVolumeCreatePerHour: numeric('juicefsVolumeCreatePerHour'),
-    juicefsVolumeSnapshotPerTenMinutes: numeric('juicefsVolumeSnapshotPerTenMinutes'),
-    juicefsVolumeSnapshotPerDay: numeric('juicefsVolumeSnapshotPerDay'),
-    juicefsGitProjectMaxCount: numeric('juicefsGitProjectMaxCount'),
-    juicefsGitProjectMaxSizeGiB: numeric('juicefsGitProjectMaxSizeGiB'),
-    juicefsGitProjectMaxTotalGiB: numeric('juicefsGitProjectMaxTotalGiB'),
-    juicefsGitProjectMaxInodes: numeric('juicefsGitProjectMaxInodes'),
-    allowCreate: !emergencyWriteLock,
-    allowRwMount: !emergencyWriteLock && cfgBool(K.JUICEFS_MULTI_RW_ENABLED) && tierAllowsRw,
-    allowSnapshots: !emergencyWriteLock && cfgBool(K.JUICEFS_SNAPSHOTS_ENABLED),
-    // A hidden canonical bare repository has its own real JuiceFS directory
-    // quota.  Missing/zero policy is a denial, never an implicit unlimited
-    // repository outside the volume quota boundary.
-    allowGitWorkspaces: !emergencyWriteLock && cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED)
-      && numeric('juicefsGitProjectMaxCount') > 0 && numeric('juicefsGitProjectMaxSizeGiB') > 0
-      && numeric('juicefsGitProjectMaxTotalGiB') > 0 && numeric('juicefsGitProjectMaxInodes') > 0,
-    emergencyWriteLock,
-  };
-}
-
-/** Development-only Git workspace gate. It deliberately composes the exact
- * JuiceFS org grant with the independent global flag and tier/emergency policy;
- * an administrator request must not admit a durable workspace that a later
- * reconciler is forbidden to replay. */
-export function juicefsGitWorkspacesEnabled(orgId: string, isAdmin: boolean): boolean {
-  return juicefsVolumesEnabled(orgId, isAdmin) && juicefsVolumeLimits(orgId).allowGitWorkspaces;
-}
-
-export type SharedVolumeLimits = {
-  tier: string;
-  sharedVolumeMaxCount: number;
-  sharedVolumeMaxSizeGiB: number;
-  sharedVolumeMaxTotalGiB: number;
-  sharedVolumeMaxSnapshotsPerVolume: number;
-  sharedVolumeMaxMountedPerSandbox: number;
-  sharedVolumeMaxRwAttachments: number;
-  sharedVolumeAllowRwMount: boolean;
-  sharedVolumeCreatePerMinute: number;
-  sharedVolumeCreatePerHour: number;
-  sharedVolumeSnapshotPerTenMinutes: number;
-  sharedVolumeSnapshotPerDay: number;
-  allowCreate: boolean;
-  allowRwMount: boolean;
-  allowSnapshots: boolean;
-  emergencyWriteLock: boolean;
-};
-
-/** Single authoritative Shared Volume policy resolver. Resolution is explicit
- * org override > effective tier > free defaults. Unlike legacy resource pools,
- * zero is never unlimited here: zero count/bytes/snapshots disables that write
- * class. Global switches can only tighten the resolved organization policy. */
-export function sharedVolumeLimits(orgId: string): SharedVolumeLimits {
-  const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
-  const tier = typeof entry.tier === 'string' && entry.tier ? entry.tier : 'free';
-  const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
-  const fallback = SHARED_VOLUME_TIER_DEFAULTS[tier as keyof typeof SHARED_VOLUME_TIER_DEFAULTS]
-    ?? SHARED_VOLUME_TIER_DEFAULTS.free;
-  const base = tiers[tier] && typeof tiers[tier] === 'object' ? tiers[tier] : {};
-  const numeric = (field: keyof typeof SHARED_VOLUME_TIER_DEFAULTS.free): number => {
-    const direct = entry[field];
-    if (typeof direct === 'number' && Number.isSafeInteger(direct) && direct >= 0) return direct;
-    const inherited = base[field];
-    if (typeof inherited === 'number' && Number.isSafeInteger(inherited) && inherited >= 0) return inherited;
-    return Number(fallback[field]);
-  };
-  const tierAllowsRw = typeof entry.sharedVolumeAllowRwMount === 'boolean'
-    ? entry.sharedVolumeAllowRwMount
-    : typeof base.sharedVolumeAllowRwMount === 'boolean'
-      ? base.sharedVolumeAllowRwMount
-      : fallback.sharedVolumeAllowRwMount;
-  const emergencyWriteLock = cfgBool(K.SHARED_VOLUME_EMERGENCY_WRITE_LOCK);
-  return {
-    tier,
-    sharedVolumeMaxCount: numeric('sharedVolumeMaxCount'),
-    sharedVolumeMaxSizeGiB: numeric('sharedVolumeMaxSizeGiB'),
-    sharedVolumeMaxTotalGiB: numeric('sharedVolumeMaxTotalGiB'),
-    sharedVolumeMaxSnapshotsPerVolume: numeric('sharedVolumeMaxSnapshotsPerVolume'),
-    sharedVolumeMaxMountedPerSandbox: numeric('sharedVolumeMaxMountedPerSandbox'),
-    sharedVolumeMaxRwAttachments: numeric('sharedVolumeMaxRwAttachments'),
-    sharedVolumeAllowRwMount: tierAllowsRw,
-    sharedVolumeCreatePerMinute: numeric('sharedVolumeCreatePerMinute'),
-    sharedVolumeCreatePerHour: numeric('sharedVolumeCreatePerHour'),
-    sharedVolumeSnapshotPerTenMinutes: numeric('sharedVolumeSnapshotPerTenMinutes'),
-    sharedVolumeSnapshotPerDay: numeric('sharedVolumeSnapshotPerDay'),
-    allowCreate: cfgBool(K.SHARED_VOLUME_CREATION_ENABLED) && !emergencyWriteLock,
-    allowRwMount: cfgBool(K.SHARED_VOLUME_RW_MOUNTS_ENABLED) && tierAllowsRw && !emergencyWriteLock,
-    allowSnapshots: cfgBool(K.SHARED_VOLUME_SNAPSHOTS_ENABLED) && !emergencyWriteLock,
-    emergencyWriteLock,
-  };
-}
-
-export type LocalVolumeLimits = {
-  tier: string;
-  localVolumeMaxCount: number;
-  localVolumeMaxSizeGiB: number;
-  localVolumeMaxTotalGiB: number;
-  localVolumeMaxSnapshotsPerVolume: number;
-  localVolumeMaxMountedPerSandbox: number;
-  localVolumeCreatePerMinute: number;
-  localVolumeCreatePerHour: number;
-  localVolumeSnapshotPerTenMinutes: number;
-  localVolumeSnapshotPerDay: number;
-  localVolumeAllowCreate: boolean;
-  /** Tier permission AND the global switch AND the per-org grant. */
-  allowCreate: boolean;
-  allowSnapshots: boolean;
-  /** Host admission floors, resolved here so one call site sees the whole policy. */
-  hostMinFreeGiB: number;
-  hostMinFreePct: number;
-};
+/** The size classes an empty image exists for. volMaxGiB always resolves to one of them. */
+export const VOL_SIZE_CLASSES_GIB = [10, 50, 100] as const;
 
 /**
- * Local Volumes are a SECOND explicit gate beneath flags.volumes_enabled.
- *
- * Turning the volume master switch on must not silently hand every existing
- * organization the ability to reserve capacity on a physical host. Unlike
- * volumesEnabled() (which is opt-OUT: `volumes !== false`), this is opt-IN.
- *
- * Deliberately NOT admin-bypassed: an operator browsing another org must not
- * be able to provision host storage the org itself was never granted. Reads,
- * detach and delete do not call this — revoking a grant strands no data.
+ * Volume limits for an org: explicit per-org override, then the org's tier
+ * bundle in limits.tiers, then the code default for that tier, then free.
+ * volMaxGiB is rounded UP to a size class, because an empty image exists only
+ * for those. Never throws.
  */
-export function localVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
-  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.LOCAL_VOLUMES_ENABLED)) return false;
-  void isAdmin;
-  return localVolumesGranted(orgId);
-}
-
-/** Raw Local Volume product grant; see sharedVolumesGranted(). */
-export function localVolumesGranted(orgId: string): boolean {
-  try {
-    const map = cfgJson<Record<string, { localVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return map?.[orgId]?.localVolumes === true;
-  } catch { return false; }
-}
-
-/** Same resolution order as sharedVolumeLimits: explicit override > tier bundle > code default. */
-export function localVolumeLimits(orgId: string): LocalVolumeLimits {
-  const entry = (resolveOrgEntry(orgId) || {}) as Record<string, unknown> & { tier?: string };
-  const tier = typeof entry.tier === 'string' && entry.tier ? entry.tier : 'free';
-  const tiers = cfgJson<Record<string, Record<string, unknown>>>(K.TIERS) || {};
-  // `pro` is an alias of t2 in the shared table; keep the two products aligned
-  // so an org does not silently get a different Local posture than Shared.
-  const fallbackKey = tier === 'pro' ? 't2' : tier;
-  const fallback = LOCAL_VOLUME_TIER_DEFAULTS[fallbackKey as keyof typeof LOCAL_VOLUME_TIER_DEFAULTS]
-    ?? LOCAL_VOLUME_TIER_DEFAULTS.free;
-  const base = tiers[tier] && typeof tiers[tier] === 'object' ? tiers[tier] : {};
-  const numeric = (field: keyof typeof LOCAL_VOLUME_TIER_DEFAULTS.free): number => {
-    const direct = entry[field];
-    if (typeof direct === 'number' && Number.isSafeInteger(direct) && direct >= 0) return direct;
-    const inherited = base[field];
-    if (typeof inherited === 'number' && Number.isSafeInteger(inherited) && inherited >= 0) return inherited;
-    return Number(fallback[field]);
+export function volLimits(orgId: string): VolLimits {
+  let o: any;
+  try { o = resolveOrgEntry(orgId); } catch { o = undefined; }
+  const tierName = typeof o?.tier === 'string' ? o.tier : 'free';
+  let tierBundle: any = {};
+  try { tierBundle = (cfgJson<Record<string, any>>(K.TIERS) || {})[tierName] ?? {}; } catch { tierBundle = {}; }
+  const def = VOL_TIER_DEFAULTS[tierName] ?? VOL_TIER_DEFAULTS.free!;
+  const pick = (k: keyof VolLimits): number => {
+    const explicit = Number(o?.[k]); if (Number.isFinite(explicit) && explicit > 0) return explicit;
+    const fromTier = Number(tierBundle?.[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
+    return def[k];
   };
-  // Clamp to the hard ceiling on READ too, not only on write. A tier bundle
-  // persisted before a ceiling existed must not keep out-scaling it.
-  const capped = (field: keyof typeof LOCAL_VOLUME_HARD_CEILINGS): number =>
-    Math.min(numeric(field as keyof typeof LOCAL_VOLUME_TIER_DEFAULTS.free), LOCAL_VOLUME_HARD_CEILINGS[field]);
-  const tierAllowsCreate = typeof entry.localVolumeAllowCreate === 'boolean'
-    ? entry.localVolumeAllowCreate
-    : typeof base.localVolumeAllowCreate === 'boolean'
-      ? base.localVolumeAllowCreate
-      : fallback.localVolumeAllowCreate;
-  const globalCreate = cfgBool(K.LOCAL_VOLUME_CREATION_ENABLED);
+  const gib = pick('volMaxGiB');
+  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
   return {
-    tier,
-    localVolumeMaxCount: capped('localVolumeMaxCount'),
-    localVolumeMaxSizeGiB: capped('localVolumeMaxSizeGiB'),
-    localVolumeMaxTotalGiB: capped('localVolumeMaxTotalGiB'),
-    localVolumeMaxSnapshotsPerVolume: capped('localVolumeMaxSnapshotsPerVolume'),
-    localVolumeMaxMountedPerSandbox: capped('localVolumeMaxMountedPerSandbox'),
-    localVolumeCreatePerMinute: capped('localVolumeCreatePerMinute'),
-    localVolumeCreatePerHour: capped('localVolumeCreatePerHour'),
-    localVolumeSnapshotPerTenMinutes: capped('localVolumeSnapshotPerTenMinutes'),
-    localVolumeSnapshotPerDay: capped('localVolumeSnapshotPerDay'),
-    localVolumeAllowCreate: tierAllowsCreate,
-    allowCreate: globalCreate && tierAllowsCreate,
-    allowSnapshots: globalCreate && tierAllowsCreate,
-    hostMinFreeGiB: cfgNumber(K.LOCAL_VOLUME_HOST_MIN_FREE_GIB),
-    hostMinFreePct: cfgNumber(K.LOCAL_VOLUME_HOST_MIN_FREE_PCT),
+    volMaxCount: Math.floor(pick('volMaxCount')),
+    volMaxGiB: sizeClass,
+    volCommitsPerMinute: Math.floor(pick('volCommitsPerMinute')),
+    volMaxMountsPerSandbox: Math.min(8, Math.floor(pick('volMaxMountsPerSandbox'))),
   };
 }
 
+/** The non-home regions this org may see and place into.
+ *
+ *  A region is OPT-IN PER ORG, like every other dark-launched capability here
+ *  (limits.org_overrides[orgId].<feature>). A new region starts with one host
+ *  and no second control plane, so "reachable" and "ready for your traffic" are
+ *  different questions, and the second one is answered per customer.
+ *
+ *  Absent or malformed reads as an empty list — no grant — because the failure
+ *  a typo should cause is "this org keeps using the region it already had",
+ *  never "this org is silently moved to a region nobody has tested for it".
+ */
+export function grantedRegionsFrom(map: unknown, orgId: string | null | undefined): string[] {
+  if (!orgId || !map || typeof map !== 'object') return [];
+  const r = (map as any)?.[orgId]?.regions;
+  return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x) : [];
+}
+
+export function orgGrantedRegions(orgId: string | null | undefined): string[] {
+  try { return grantedRegionsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
+  catch { return []; }
+}
+
+/** True when this org may use `region`. The home region is always allowed: it is
+ *  what every existing caller already uses, and a grant must never be needed to
+ *  keep doing what you were doing before the second region existed. */
+export function orgMayUseRegion(orgId: string | null | undefined, region: string | null | undefined): boolean {
+  if (!region) return true;                       // no region asked for → placement decides
+  if (region === PT_HOME_REGION_FOR_GRANTS) return true;
+  return orgGrantedRegions(orgId).includes(region);
+}
 
 // Per-org live-app quota. Explicit override number wins, else the tier's, else
 // the global default. Same resolution shape as orgLimits(); never throws.
@@ -1979,7 +1652,13 @@ export async function patchOrgOverride(
     if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
   }
 
-  const result = await db.transaction(async (tx) => {
+  // app_config is a GLOBAL table. This was the fourth writer of it still on the
+  // regional client, and the only one a test caught rather than a reader: from a
+  // regional control plane every org-override patch died on "permission denied
+  // for table app_config", because the regional copy is REVOKEd (see
+  // scripts/regional-grants.ts). dbGlobal IS db in a single-database
+  // deployment, so nothing changes there.
+  const result = await dbGlobal.transaction(async (tx) => {
     // hashtext is available on every PostgreSQL version Platinum supports.
     // A collision can only serialize two unrelated config writers; it cannot
     // weaken the lock for this key.
@@ -2111,9 +1790,19 @@ export async function lockBillingConfig(
   } else await tx.execute(lockMode === 'shared'
     ? sql`SELECT pg_advisory_xact_lock_shared(hashtext(${BILLING_CONFIG_LOCK}))`
     : sql`SELECT pg_advisory_xact_lock(hashtext(${BILLING_CONFIG_LOCK}))`);
-  const rows = await tx.execute(sql`
-    SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
-  `) as unknown as Array<{ txt: string | null; updated_at: unknown }>;
+  // Both reads happen AFTER the lock is held (the awaits above), and they do
+  // not depend on each other, so they are issued together: on postgres.js
+  // they share one round trip on the transaction's connection. Same rows,
+  // same lock, one fewer wait on the critical path of every stop and delete.
+  const [rows, mrows] = await Promise.all([
+    tx.execute(sql`
+      SELECT value #>> '{}' AS txt, updated_at FROM app_config WHERE key = ${K.COMPACT_READ_FROM}
+    `) as unknown as Promise<Array<{ txt: string | null; updated_at: unknown }>>,
+    tx.execute(sql`
+      SELECT key, value #>> '{}' AS txt FROM app_config
+       WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})
+    `) as unknown as Promise<Array<{ key: string; txt: string | null }>>,
+  ]);
   const r = rows[0];
   // `value` is jsonb and the extraction is bare or quoted depending on which
   // driver wrote the row -- drizzle binds the parameter as text, postgres.js
@@ -2126,10 +1815,6 @@ export async function lockBillingConfig(
   // the lock is held: a caller that re-reads one and trusts its cache for the
   // other is protected against interleaving and not against ORDERING, which is
   // the case that actually happens.
-  const mrows = await tx.execute(sql`
-    SELECT key, value #>> '{}' AS txt FROM app_config
-     WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_RESUME_AT})
-  `) as unknown as Array<{ txt: string | null }>;
   const valueFor = (key: string) => String((mrows as any[]).find((x) => x.key === key)?.txt ?? '').trim();
   const mraw = valueFor(K.BILLING_WRITE_MODE);
   const mode = (mraw.length >= 2 && mraw.startsWith('"') && mraw.endsWith('"')
@@ -2343,6 +2028,7 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
   refuseFreeformCutover(key, updatedBy);
+  refuseCrossRegionPairedEdit(key);
   let old = cache.has(key) ? cache.get(key) : def.default;
   // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
   // on must not bill that week. A persisted epoch floors each later settlement,
@@ -2374,20 +2060,54 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
         .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
     });
   } else {
-    await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+    // app_config is a GLOBAL table: the write goes to the global database, not
+    // to this region's read-only replica of it. Writing through `db` worked
+    // only in the home region — anywhere else the regional REVOKE (see
+    // scripts/regional-grants.ts) turned every config edit into a raw
+    // "permission denied for table app_config", so an operator on a regional
+    // admin could not change a flag, a limit or the region map at all.
+    // `dbGlobal` is `db` in a single-database deployment, so this is a no-op
+    // there.
+    await dbGlobal.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
       .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   }
   if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${value}): ` +
     `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
+  // loadConfig() reads this region's REPLICA of app_config. The row was just
+  // written to the global primary, so on a regional control plane it is one
+  // replication lag away — the admin's own next request would answer with the
+  // pre-edit value and read as "the write did nothing". The value was already
+  // validated above, so seed it: fleet-wide convergence still happens on the
+  // normal refresh, but the writing instance is instant, which is what the
+  // endpoint has always promised.
+  cache.set(key, value as any);
   return { old, value };
+}
+
+/**
+ * The two billing keys move a boundary that only the home region can move: the
+ * transition closes open segments and bumps open_ver in `billing_usage_segments`
+ * — a REGIONAL table — inside the same transaction as the config write, under
+ * the lock a settlement takes. From another region those two halves would land
+ * in two different databases and could not be one decision. Refuse in words
+ * instead of failing later on a permission error that names a table.
+ */
+function refuseCrossRegionPairedEdit(key: string): void {
+  if (!BILLING_PAIRED_KEYS.has(key)) return;
+  if (!GLOBAL_DB_IS_SEPARATE || isHomeRegion()) return;
+  throw new Error(
+    `${key} can only be changed from the home region (${PT_HOME_REGION}): the transition closes this `
+    + 'region\'s open billing segments in the same transaction as the config write, and a regional '
+    + 'control plane cannot hold both. Every other config key is editable from any region.',
+  );
 }
 
 /**
  * Atomically edit one JSON configuration document.  Admin views for a single
  * product must never read the full tier/organization map in the browser and
- * then replace it: those maps also carry unrelated Local Volume, object-FUSE,
- * billing and future product fields.  The row lock makes two independent
+ * then replace it: those maps also carry unrelated billing and future
+ * product fields.  The row lock makes two independent
  * product panels serialize their read/merge/write cycles.
  *
  * The merger is deliberately supplied by server code only.  It receives a
@@ -2403,7 +2123,7 @@ export async function mergeJsonConfig(
   if (!def || def.type !== 'json') throw new Error(`unknown JSON config key: ${key}`);
   let old: Record<string, unknown> = {};
   let value: Record<string, unknown> = {};
-  await db.transaction(async (tx) => {
+  await dbGlobal.transaction(async (tx) => {
     // `FOR UPDATE` cannot lock an absent override row. Serialize by the
     // immutable config key first so two first-tier/org edits merge against the
     // same post-default JSON instead of racing two last-writer-wins upserts.
@@ -2425,6 +2145,7 @@ export async function mergeJsonConfig(
       .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   });
   await loadConfig();
+  cache.set(key, value as any);   // see setConfig: the replica is one lag behind
   return { old, value };
 }
 
@@ -2437,6 +2158,7 @@ export async function mergeJsonConfig(
 export async function resetConfig(key: string, _updatedBy: string): Promise<void> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
+  refuseCrossRegionPairedEdit(key);
   // A RESET IS A WRITE. It was not going through either refusal, so
   // `DELETE /internal/admin/config/billing.compact_read_from` -- the ordinary
   // "put billing config back to defaults" gesture -- unset the coverage boundary
@@ -2469,11 +2191,12 @@ export async function resetConfig(key: string, _updatedBy: string): Promise<void
       await tx.delete(appConfig).where(eq(appConfig.key, key));
     });
   } else {
-    await db.delete(appConfig).where(eq(appConfig.key, key));
+    await dbGlobal.delete(appConfig).where(eq(appConfig.key, key));
   }
   if (reanchored != null) console.log(`[billing] re-enabling metering (${old} -> ${def.default}): ` +
     `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
+  cache.delete(key);   // the override is gone; the writer must read the default now
 }
 
 // ── the billing write mode, as a snapshot ──────────────────────────────────
@@ -2491,6 +2214,11 @@ export type BillingSinks = {
 };
 
 let warnedUnreadableMode = 0;
+
+/** The metering source in effect. See openmeter/meteringSource.ts. */
+export function meteringSource(): MeteringSource {
+  return resolveMeteringSource(cfgString(K.METERING_SOURCE));
+}
 
 export function billingSinks(): BillingSinks {
   const raw = String(cfgString(K.BILLING_WRITE_MODE) ?? 'events');

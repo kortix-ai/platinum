@@ -56,6 +56,7 @@ roll_node() {
     infra/systemd/platinum-cache-agent.service \
     infra/systemd/platinum-cache-agent-alert.service \
     infra/scripts/onfailure-alert.sh \
+    infra/scripts/install-cache-node.sh \
     "$node:$remote_stage/" || return 1
 
   ssh -o BatchMode=yes "$node" "sudo -n bash -s -- '$remote_stage' '$want' '$binary_sha'" <<'REMOTE'
@@ -70,6 +71,37 @@ test -f /etc/platinum/cache-agent.env
 test -f /etc/platinum/cache-node-api-key
 test -f /var/lib/platinum-cache-agent/cache-grant-public-keys.json
 test -f /etc/systemd/system/platinum-cache-agent.service.d/20-storage.conf
+
+# Refresh the memory envelope from the box this is actually running on.
+#
+# MemoryHigh/MemoryMax are computed once, at install time, into 20-storage.conf.
+# Nothing ever recomputed them, so a node kept whatever its original install
+# derived no matter how the derivation or the hardware changed. storage-l2-node
+# sat at MemoryHigh=8.34 GB on a 125 GB box and reclaimed ~33 times a second
+# against its own soft limit, on the write path, with 109 GB unused.
+#
+# The derivation has exactly one home: install-cache-node.sh, sourced here for
+# its functions only (its main is guarded by BASH_SOURCE). Only the two limit
+# lines are rewritten; the mount conditions and ReadWritePaths in the same
+# drop-in belong to the data root, which this script has no business deciding.
+# GOMEMLIMIT lives in the env file and is unchanged by construction: it has
+# always followed the index estimate, which this does not touch.
+dropin=/etc/systemd/system/platinum-cache-agent.service.d/20-storage.conf
+# shellcheck source=/dev/null
+source "$stage/install-cache-node.sh"
+derive_memory_limits
+cur_high="$(awk -F= '/^MemoryHigh=/ { print $2; exit }' "$dropin")"
+cur_max="$(awk -F= '/^MemoryMax=/ { print $2; exit }' "$dropin")"
+if [ "$cur_high" != "$PROCESS_MEMORY_HIGH_BYTES" ] || [ "$cur_max" != "$PROCESS_MEMORY_MAX_BYTES" ]; then
+  dropin_new="$(mktemp)"
+  sed -e "s/^MemoryHigh=.*/MemoryHigh=$PROCESS_MEMORY_HIGH_BYTES/" \
+      -e "s/^MemoryMax=.*/MemoryMax=$PROCESS_MEMORY_MAX_BYTES/" "$dropin" > "$dropin_new"
+  grep -q "^MemoryHigh=$PROCESS_MEMORY_HIGH_BYTES$" "$dropin_new"
+  grep -q "^MemoryMax=$PROCESS_MEMORY_MAX_BYTES$" "$dropin_new"
+  install -m 0644 -o root -g root "$dropin_new" "$dropin"
+  rm -f "$dropin_new"
+  echo "memory envelope refreshed: MemoryHigh $cur_high -> $PROCESS_MEMORY_HIGH_BYTES, MemoryMax $cur_max -> $PROCESS_MEMORY_MAX_BYTES"
+fi
 
 install -d -m 0755 /usr/local/libexec
 install -m 0755 "$stage/cache-agent" /usr/local/bin/platinum-cache-agent

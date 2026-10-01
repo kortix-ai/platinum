@@ -80,7 +80,7 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 
 | Command | What it does |
 |---|---|
-| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--runtime r] [--env K=V,K2=V2] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). |
+| `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--runtime r] [--env K=V,K2=V2] [-v NAME:/mount] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). `-v` mounts a [volume](#manage-volumes). |
 | `pt sandbox list [--state s] [--runtime r] [--limit n]` | List sandboxes (default 50). `ls` works too. |
 | `pt sandbox get <id>` | Show one sandbox. |
 | `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
@@ -140,14 +140,38 @@ Build flags: `--cpu`, `--ram`, and `--disk` set the template's sandbox defaults.
 
 ## Manage volumes
 
-`pt volume` is feature-gated per org. If the API reports the feature is not enabled, it is not available for your org yet. See [Volumes](volumes.md).
+`pt vol` (or `pt volume`) manages persistent, versioned disks. A `NAME:/path` operand is a path on a volume; anything else is local. See [Volumes](volumes.md).
+
+```bash
+pt vol cp -r ./dataset data:/dataset          # upload a tree (creates `data` if missing)
+pt sandbox create -t pt-base -v data:/data -v models:/models:ro
+pt vol cp data:/out/report.pdf .              # download
+pt vol log data                               # history, newest first
+```
 
 | Command | What it does |
 |---|---|
-| `pt volume create --size <GB> [--mount-path p] [--sandbox id] [--host id]` | Create a volume. Pin to a sandbox (hot-attaches if running) or a host. |
-| `pt volume attach <id> --sandbox <id> [--mount-path p]` | Attach a volume to a running sandbox on the same host. |
-| `pt volume detach <id>` | Detach a volume from its sandbox. |
-| `pt volume list` / `get <id>` / `rm <id>` | List / show / delete. |
+| `pt vol create <name>` | Create a volume. |
+| `pt vol list [--all] [--limit n]` | List volumes. `--all` includes temporary ones. |
+| `pt vol info <name>` | Show one volume and its live mounts. |
+| `pt vol mounts <name>` | List the volume's live mounts across every sandbox. |
+| `pt vol rename <name> <new>` | Rename. Mounts keep working. |
+| `pt vol delete <name> [--missing-ok]` | Delete a volume and its history. Refused while it is mounted. |
+| `pt vol limits` | Your organization's volume limits and usage. |
+| `pt vol ls <NAME:/dir> [-r] [--at ref]` | List a directory, at head or at a commit or tag. |
+| `pt vol cat <NAME:/file> [--at ref]` | Print a file. |
+| `pt vol cp <src> <dst> [-r] [--overwrite] [--at ref]` | Upload, download, or copy inside a volume. `-` is stdin or stdout. Uploads skip data the volume already holds. |
+| `pt vol mv <NAME:/a> <NAME:/b> [--overwrite]` | Move or rename inside one volume. |
+| `pt vol rm <NAME:/path> [-r]` | Remove a file, or a directory with `-r`. |
+| `pt vol log <name> [--limit n] [--before cursor]` | Commit history, newest first (default 20). |
+| `pt vol tag <name> [tag] [ref] [-d]` | Tag a commit (head by default). No tag lists tags; `-d` removes one. |
+| `pt vol restore <name> <ref>` | Make a commit or tag current again, as a new commit. |
+| `pt vol fork <name> <new> [--at ref]` | Create a new volume from a commit (head by default). |
+| `pt vol commit\|pull\|status <sbx_id>:/mount` | Commit a mount now, pull the latest version into it, or show its state. |
+| `pt sandbox create -v NAME:/mount[:ro][:subdir=/path]` | Mount volumes at create. Repeatable. |
+| `pt shell -v NAME[:/mount][:ro]` | Open a shell in a throwaway sandbox with volumes mounted (at `/mnt/NAME` by default). On exit it commits every read/write mount and deletes the sandbox, unless `--keep`. |
+
+Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount without naming the sandbox. `pt vol commit /data` works too when the CLI is installed in the sandbox.
 
 ## Deploy apps
 

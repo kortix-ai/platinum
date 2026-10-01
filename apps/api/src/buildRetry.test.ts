@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -592,5 +592,37 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     // The one that must still page.
     expect(q, 'a host missing unqualified-search-registries is OURS — it must not be filtered')
       .not.toContain('did not resolve to an alias');
+  });
+});
+
+describe('isDataDiskHeadroomDeferral', () => {
+  const msg = 'backup deferred (data disk headroom below floor): backup sbx_x: 12 GiB free, 3072 MiB needed, floor 5% = 42 GiB of 840 GiB';
+  test('matches a backup deferred by the host for headroom', () => {
+    expect(isDataDiskHeadroomDeferral('sandbox.backup', msg)).toBe(true);
+  });
+  test('is scoped to sandbox.backup and the exact prefix', () => {
+    expect(isDataDiskHeadroomDeferral('sandbox.archive', msg)).toBe(false);
+    expect(isDataDiskHeadroomDeferral('sandbox.backup',
+      'backup rootfs integrity gate (FROZEN capture — this is real): refusing to upload x')).toBe(false);
+    expect(isDataDiskHeadroomDeferral('sandbox.backup', '')).toBe(false);
+    expect(isDataDiskHeadroomDeferral('sandbox.backup', null)).toBe(false);
+  });
+  test('stays severity-only: it is not a retry short-circuit', () => {
+    expect(isBenignCommandFailure('sandbox.backup', msg)).toBe(false);
+  });
+});
+
+// Prod 2026-09-30 00:30:57Z, verbatim from all five hosts.
+describe('isTransientCasGcAbort', () => {
+  const stall = 'cas.gc: get manifest platinum-production/prod/templates/tpl_01M0MV36GRY7DV7PQQ1YC60DT5/manifest.json (abort, fail-closed): after 8 attempts: read: Get "https://s3.nl-ams.scw.cloud/platinum-production/prod/templates/tpl_01M0MV36GRY7DV7PQQ1YC60DT5/manifest.json": context deadline exceeded';
+  test('an S3 or CP timeout while building the live set does not page', () => {
+    expect(isTransientCasGcAbort('cas.gc', stall)).toBe(true);
+    expect(isTransientCasGcAbort('cas.gc', 'cas.gc: fetch live-manifest list from CP: context deadline exceeded')).toBe(true);
+  });
+  test('a broken live set still pages', () => {
+    expect(isTransientCasGcAbort('cas.gc', 'cas.gc: get manifest b/k/manifest.json (abort, fail-closed): after 8 attempts: The specified key does not exist.')).toBe(false);
+    expect(isTransientCasGcAbort('cas.gc', 'cas.gc: get manifest b/k/manifest.json (abort, fail-closed): after 8 attempts: decode: unexpected EOF')).toBe(false);
+    expect(isTransientCasGcAbort('cas.gc', 'cas.gc: live set is empty after fetching 12 manifests — refusing to sweep')).toBe(false);
+    expect(isTransientCasGcAbort('sandbox.backup', stall)).toBe(false);
   });
 });

@@ -163,18 +163,17 @@ dbTest('a rolled-back agent stops advertising isolate, rather than keeping a sta
   expect(await kinds(), 'a stale isolate claim survived an agent rollback').toBeNull();
 });
 
-dbTest('the withdrawal is guarded, and a legacy beat leaves metadata alone', async () => {
+dbTest('the withdrawal preserves unrelated metadata', async () => {
   // What I first tried to assert here was "no extra UPDATE fires", using xmin.
   // That cannot work: the heartbeat rewrites the row every beat anyway to move
   // last_heartbeat, so xmin changes regardless and says nothing about the
   // metadata statement. The premise was wrong, not the guard.
   //
   // What IS observable: once the key is gone, repeated legacy beats leave the
-  // metadata blob untouched — the withdrawal does not resurrect it, corrupt it,
-  // or strip anything else.
+  // unrelated metadata untouched.
   await pg!`UPDATE hosts SET metadata = '{"cpu_used_pct":1,"keepMe":"yes"}'::jsonb WHERE id = ${hostId}`;
   const read = async () => (await pg!`SELECT metadata FROM hosts WHERE id = ${hostId}`)[0] as any;
-  const before = JSON.stringify((await read()).metadata);
+  const before = (await read()).metadata;
   for (let i = 0; i < 3; i++) {
     await app.request(`/h/${hostId}/heartbeat`, {
       method: 'POST',
@@ -185,15 +184,14 @@ dbTest('the withdrawal is guarded, and a legacy beat leaves metadata alone', asy
   const after = (await read()).metadata;
   expect(after.runnerKinds, 'the key must stay gone').toBeUndefined();
   expect(after.keepMe, 'the withdrawal stripped an unrelated key').toBe('yes');
-  expect(JSON.stringify(after)).toBe(before);
+  expect(after).toEqual(before);
 });
 
 dbTest('and the statement itself carries the existence guard', async () => {
   // The reason for the guard is not correctness but churn: without it a legacy
   // heartbeat issues the same no-op UPDATE every five seconds, on every host,
   // forever. That cost is invisible from outside the process, so it is pinned in
-  // the source instead — the same way the sharedVolumeGatewayMetrics rollback
-  // below it is.
+  // the source instead.
   const { readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const src = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');

@@ -184,7 +184,11 @@ func TestGetVerifiedReturnsDecodedBytesWithoutASecondFetch(t *testing.T) {
 	}
 }
 
-func TestSlowSuccessFeedsCircuitHealth(t *testing.T) {
+// A slow hit is a hit. Counting it against the endpoint opened the circuit
+// after three slow hits in a burst and sent the rest of a materialization to
+// S3: one prod host logged 210 L2 hits, 0 misses, then 1,404 skipped reads of
+// one template.
+func TestSlowSuccessDoesNotOpenTheCircuit(t *testing.T) {
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -196,14 +200,13 @@ func TestSlowSuccessFeedsCircuitHealth(t *testing.T) {
 		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
 		SlowThreshold: time.Millisecond, OpenAfter: 1, OpenFor: time.Minute,
 	})
-	if _, err := c.Get(context.Background(), testSHA); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Get(context.Background(), testSHA); err == nil {
-		t.Fatal("open circuit returned success")
+	for i := 0; i < 3; i++ {
+		if _, err := c.Get(context.Background(), testSHA); err != nil {
+			t.Fatalf("read %d: %v (a slow hit opened the circuit)", i, err)
+		}
 	}
 	m := c.Snapshot()
-	if calls.Load() != 1 || m.Hits != 1 || m.SlowResponses != 1 || m.CircuitSkips != 1 {
+	if calls.Load() != 3 || m.Hits != 3 || m.SlowResponses != 3 || m.CircuitSkips != 0 {
 		t.Fatalf("calls=%d metrics=%+v", calls.Load(), m)
 	}
 }
@@ -324,8 +327,7 @@ func TestBackgroundFillCannotResetForegroundReadFailures(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			getCalls.Add(1)
-			time.Sleep(10 * time.Millisecond)
-			_, _ = io.WriteString(w, "ok")
+			w.WriteHeader(http.StatusInternalServerError)
 		case http.MethodPut:
 			putDone <- struct{}{}
 			w.WriteHeader(http.StatusCreated)
@@ -334,11 +336,11 @@ func TestBackgroundFillCannotResetForegroundReadFailures(t *testing.T) {
 	defer srv.Close()
 	c := newTestClient(t, Config{
 		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
-		SlowThreshold: time.Millisecond, OpenAfter: 2, OpenFor: time.Minute,
+		OpenAfter: 2, OpenFor: time.Minute,
 		MaxBlobBytes: 64, FillQueue: 1, FillQueueBytes: 64, FillWorkers: 1,
 	})
-	if _, err := c.Get(context.Background(), testSHA); err != nil {
-		t.Fatal(err)
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("a failing read succeeded")
 	}
 	if err := c.Put(context.Background(), testSHA, []byte("fill")); err != nil {
 		t.Fatal(err)
@@ -348,14 +350,10 @@ func TestBackgroundFillCannotResetForegroundReadFailures(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("background fill did not complete")
 	}
-	if _, err := c.Get(context.Background(), testSHA); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Get(context.Background(), testSHA); err == nil {
-		t.Fatal("two slow foreground reads did not open the circuit")
-	}
+	_, _ = c.Get(context.Background(), testSHA)
+	_, _ = c.Get(context.Background(), testSHA)
 	if getCalls.Load() != 2 {
-		t.Fatalf("GET calls=%d, want two before open circuit", getCalls.Load())
+		t.Fatalf("GET calls=%d, want two before open circuit: the fill between them reset the read failures", getCalls.Load())
 	}
 }
 
@@ -699,84 +697,6 @@ func TestPerEndpointReadAdmissionPreventsBurstOversubscription(t *testing.T) {
 	}
 	if got := peak.Load(); got != 2 {
 		t.Fatalf("final peak active GETs=%d, want 2", got)
-	}
-}
-
-// Reads have been admission-bounded per endpoint since the beginning; producer
-// writes were not, so one host's upload workers (PT_CAS_PARALLELISM is 64) could
-// hold 64 concurrent writes against a single node while its reads were limited
-// to eight. A fill that loses the slot is dropped rather than queued: the bytes
-// are already authoritative in S3 and the read path refills L2 on the first miss.
-func TestPerEndpointProducerWriteAdmissionBoundsFillsAndCountsThemSuppressed(t *testing.T) {
-	const limit = 2
-	var active, peak atomic.Int64
-	entered := make(chan struct{}, 8)
-	release := make(chan struct{})
-	releaseOnce := sync.OnceFunc(func() { close(release) })
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		current := active.Add(1)
-		defer active.Add(-1)
-		for previous := peak.Load(); current > previous && !peak.CompareAndSwap(previous, current); previous = peak.Load() {
-		}
-		entered <- struct{}{}
-		<-release
-		w.WriteHeader(http.StatusCreated)
-	}))
-	t.Cleanup(srv.Close)
-	var leaders sync.WaitGroup
-	leaderErrs := make(chan error, limit)
-	// Parked handlers must be let go before httptest.Server.Close, including on
-	// a Fatal, or the failure turns into a hang.
-	t.Cleanup(func() {
-		releaseOnce()
-		leaders.Wait()
-	})
-	c := newTestClient(t, Config{
-		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
-		MaxConcurrentProducerWritesPerEndpoint: limit,
-		FillTimeout:                            10 * time.Second, MaxBlobBytes: 64,
-	})
-
-	for i := 0; i < limit; i++ {
-		sha := testSHAFor(i)
-		leaders.Add(1)
-		go func() {
-			defer leaders.Done()
-			leaderErrs <- c.PutProducer(context.Background(), sha, []byte("parked"))
-		}()
-	}
-	for i := 0; i < limit; i++ {
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("admitted producer fills did not reach the node")
-		}
-	}
-
-	const overflow = 6
-	for i := 0; i < overflow; i++ {
-		if err := c.PutProducer(context.Background(), testSHAFor(limit+i), []byte("over-limit")); !errors.Is(err, ErrUnavailable) {
-			t.Fatalf("over-limit fill %d error=%v, want the suppression sentinel", i, err)
-		}
-	}
-	if got := peak.Load(); got != limit {
-		t.Fatalf("peak concurrent writes at the node=%d, want the configured %d", got, limit)
-	}
-	// Never offered is not the same as offered and refused; the endpoint did
-	// nothing wrong and its health must not record a failure.
-	if m := c.Snapshot(); m.FillsSuppressed != overflow || m.FillErrors != 0 {
-		t.Fatalf("metrics=%+v, want %d suppressed and no errors", m, overflow)
-	}
-	releaseOnce()
-	leaders.Wait()
-	close(leaderErrs)
-	for err := range leaderErrs {
-		if err != nil {
-			t.Fatalf("admitted producer fill failed: %v", err)
-		}
-	}
-	if m := c.Snapshot(); m.FillsStored != limit || m.FillErrors != 0 {
-		t.Fatalf("metrics=%+v, want %d stored", m, limit)
 	}
 }
 

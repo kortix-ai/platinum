@@ -87,7 +87,7 @@ export async function sweepFailedSandboxes(
     kept: rows(keptRows).map((r) => ({
       id: r.id as string,
       org_id: r.org_id as string,
-      reason: 'restorable from backup — use POST /v1/sandboxes/:id/restore-from-backup, or DELETE it explicitly',
+      reason: 'restorable — from a completed backup (POST /v1/sandboxes/:id/restore-from-backup) or from its stop-snapshot in the CAS (POST /v1/sandboxes/:id/start); or DELETE it explicitly',
     })),
   };
 }

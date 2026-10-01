@@ -60,6 +60,60 @@ import (
 // The caller checks per-field and falls back gracefully when a field
 // is empty (e.g. a sandbox that was uploaded by an older host-agent
 // that didn't know how to ship the rootfs).
+// UnarchiveRefsWireVersion is the unarchive READER contract this binary
+// implements: it says "my sandbox.unarchive can rebuild the jail directory from
+// snap_refs over the CAS, and no longer needs archive/<id>.tar.zst".
+//
+// WHY IT EXISTS, and why it is a fleet gate rather than a flag. An archive
+// tarball is the ONLY copy of an archived sandbox: the bucket has no lifecycle
+// rule, versioning was never enabled, and archive tears down the local jaildir.
+// The control plane may therefore delete a tarball only once EVERY host can
+// restore without one — measured 2026-09-25, prod/archives is 71.7 TiB across
+// 34,689 sandboxes and 29,248 of them carry complete, current refs, so the
+// deletion is worth 59.4 TiB and is also irreversible.
+//
+// This is the same hazard cas.TrashWireVersion guards one prefix over, in its
+// own words: "the sweep and the reader ship in the same commit but reach
+// production on two different rollouts, and in between 'quarantined' and
+// 'deleted' are the same thing to a host that does not look in the trash."
+// Here, between "reader shipped" and "reaper enabled", a deleted tarball and an
+// unrestorable sandbox are the same thing to a host that still only knows tar.
+//
+// A build constant, not a runtime probe, for cas.TrashWireVersion's reason: the
+// fallback is a code path in this handler, so there is nothing to arm and it is
+// already true at register. Bump ONLY together with a change to what the reader
+// can consume, and expect the control plane to refuse to reap until the roll
+// completes — that refusal is the feature.
+// snapRefsMissingFromS3 HEADs every object a refs restore will read and returns
+// a human-readable reason when one is absent, or "" when all four are present.
+//
+// The four are per-sandbox: the descriptor, both manifests and the sidecar. The
+// thousands of chunk SHAs under those manifests are shared and separately
+// protected by the control plane's live set, and walking them here would turn
+// every archive into a full manifest read.
+func snapRefsMissingFromS3(refs SnapRefs) string {
+	if s3Client == nil {
+		return "no S3 client, cannot verify refs"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for _, k := range []string{refs.DescriptorKey, refs.RootfsManifestKey, refs.MemManifestKey, refs.SidecarS3Key} {
+		if k == "" {
+			return "refs incomplete (empty key)"
+		}
+		size, _, exists, err := s3Client.Stat(ctx, k)
+		if err != nil {
+			return fmt.Sprintf("refs do not resolve: stat %s: %v", k, err)
+		}
+		if !exists || size <= 0 {
+			return fmt.Sprintf("refs do not resolve: %s absent or empty (size %d)", k, size)
+		}
+	}
+	return ""
+}
+
+const UnarchiveRefsWireVersion = 1
+
 type SnapRefs struct {
 	RootfsManifestKey string `json:"rootfsManifestKey,omitempty"`
 	RootfsSizeBytes   int64  `json:"rootfsSizeBytes,omitempty"`
@@ -127,6 +181,11 @@ func (s SnapRefs) HasRootfs() bool { return s.RootfsManifestKey != "" }
 // that exist.
 var sidecarFileNames = []string{"config.json", "state.json", "stop-meta.json"}
 
+// optionalSidecarFileNames travel with the sidecar when present. vol-meta.json
+// names the volume mounts a memory resume must reopen (vol_attach.go); the
+// volume overlays themselves never travel.
+var optionalSidecarFileNames = []string{volMetaFile}
+
 // uploadVMDirToS3 pushes the sandbox's rootfs + stop-snap to S3.
 // Returns partial refs on partial success — the caller writes whichever
 // keys are populated and the cross-host pull respects the same per-field
@@ -144,6 +203,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	if s3Client == nil {
 		return refs, fmt.Errorf("s3 not configured")
 	}
+	// A stop's snapshot upload has a deadline; the volume daemon yields most
+	// of the bucket's request budget to it meanwhile.
+	defer volUploadPressure()()
 	refs.S3Bucket = s3Client.Bucket()
 	generation, err := newResumeGeneration()
 	if err != nil {
@@ -201,7 +263,8 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	sidecarBuf := &bytes.Buffer{}
 	tw := tar.NewWriter(sidecarBuf)
 	var nIncluded int
-	for _, name := range sidecarFileNames {
+	for i, name := range append(append([]string(nil), sidecarFileNames...), optionalSidecarFileNames...) {
+		optional := i >= len(sidecarFileNames)
 		p := filepath.Join(jailDir, "stop-snap", name)
 		data, rerr := os.ReadFile(p)
 		if rerr != nil {
@@ -222,7 +285,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		if _, err := tw.Write(data); err != nil {
 			return refs, fmt.Errorf("sidecar tar write %s: %w", name, err)
 		}
-		nIncluded++
+		if !optional {
+			nIncluded++
+		}
 	}
 	if err := tw.Close(); err != nil {
 		return refs, fmt.Errorf("sidecar tar close: %w", err)
@@ -305,7 +370,15 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 //
 // Idempotent. Safe to retry. Concurrent calls on the same sandbox are
 // serialized inside casMat via singleflight on the id parameter.
-func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) (retErr error) {
+func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) error {
+	return downloadVMDirFromS3WithLifecycle(ctx, sandboxID, jailDir, refs, false, false, false)
+}
+
+func downloadVMDirFromS3Background(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) error {
+	return downloadVMDirFromS3WithLifecycle(ctx, sandboxID, jailDir, refs, false, false, true)
+}
+
+func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir string, refs SnapRefs, lifecycleHeld, allowReplacement, background bool) (retErr error) {
 	timing := newResumePhaseRecorder("stop_snapshot_fetch", sandboxID, "preflight")
 	timing.mode = "cas_tiered"
 	timing.setLogicalBytes("rootfs", refs.RootfsSizeBytes)
@@ -316,6 +389,50 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		timing.markFailurePhase("descriptor_preflight")
 		return err
 	}
+	if !refs.HasRootfs() && !refs.HasMemory() {
+		return fmt.Errorf("refs empty: no rootfs and no memory pointer")
+	}
+	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir jail: %w", err)
+	}
+	var observed localStopSnapshotObservation
+	if lifecycleHeld {
+		if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+			return fmt.Errorf("recover prior snapshot publication: %w", err)
+		}
+		if stopSnapshotMatchesRefs(jailDir, refs) {
+			warmOneSnapshot(filepath.Join(jailDir, "stop-snap"))
+			return nil
+		}
+		observed = observeLocalStopSnapshot(jailDir)
+	} else {
+		unlock := lockSnapLifecycle(sandboxID)
+		if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+			unlock()
+			return fmt.Errorf("recover prior snapshot publication: %w", err)
+		}
+		if stopSnapshotMatchesRefs(jailDir, refs) {
+			warmOneSnapshot(filepath.Join(jailDir, "stop-snap"))
+			unlock()
+			return nil
+		}
+		observed = observeLocalStopSnapshot(jailDir)
+		unlock()
+	}
+	if casMat == nil || s3Client == nil {
+		return fmt.Errorf("s3/cas not configured on this host")
+	}
+	// The lifecycle lock may be held by sandbox.start. Every other download
+	// releases its lifecycle observation before taking this gate and releases the
+	// gate before publication re-enters lifecycle, establishing lifecycle ->
+	// heavy as the only nested order and keeping local fast paths off the gate.
+	heavyOpsGate.acquire(background)
+	heavyHeld := true
+	defer func() {
+		if heavyHeld {
+			heavyOpsGate.release(background)
+		}
+	}()
 	timing.begin("descriptor_fetch")
 	descriptor, err := fetchAndValidateResumeDescriptor(ctx, sandboxID, refs)
 	if err != nil {
@@ -325,17 +442,12 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	rootfsManifestSHA := descriptor.Rootfs.ManifestSHA256
 	memoryManifestSHA := descriptor.Memory.ManifestSHA256
 	sidecarSHA := descriptor.Sidecar.SHA256
-
-	if casMat == nil || s3Client == nil {
-		return fmt.Errorf("s3/cas not configured on this host")
+	candidateDir, err := newSnapshotRestoreCandidate(jailDir, refs.Generation)
+	if err != nil {
+		return fmt.Errorf("create restore candidate: %w", err)
 	}
-	if !refs.HasRootfs() && !refs.HasMemory() {
-		return fmt.Errorf("refs empty: no rootfs and no memory pointer")
-	}
-	if err := os.MkdirAll(jailDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir jail: %w", err)
-	}
-	snapDir := filepath.Join(jailDir, "stop-snap")
+	defer removeRestoreCandidateUnlessJournaled(jailDir, candidateDir)
+	snapDir := filepath.Join(candidateDir, "stop-snap")
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir snap: %w", err)
 	}
@@ -396,7 +508,7 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 			phaseAt := time.Now()
 			err := casMat.MaterializeWith(ctx, cas.MaterializeRequest{
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
-				RootfsPath: filepath.Join(jailDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
+				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
 				ManifestSHA256: rootfsManifestSHA, Stats: &rootfsStats,
 			})
 			errs <- ferr{name: "rootfs", err: err, materializeMS: time.Since(phaseAt).Milliseconds()}
@@ -457,6 +569,40 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		return fmt.Errorf("%s materialize: %w", firstErr.name, firstErr.err)
 	}
 	timing.activePhase = ""
+	if err := validateStagedSnapshot(candidateDir, refs, rootfsManifestSHA, memoryManifestSHA, timing); err != nil {
+		timing.markFailurePhase("staged_validation")
+		return fmt.Errorf("staged snapshot validation: %w", err)
+	}
+	heavyOpsGate.release(background)
+	heavyHeld = false
+
+	if !lifecycleHeld {
+		unlock := lockSnapLifecycle(sandboxID)
+		defer unlock()
+	}
+	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+		timing.markFailurePhase("transaction_recovery")
+		return fmt.Errorf("recover prior snapshot publication: %w", err)
+	}
+	if snapshotSandboxRunning(sandboxID, jailDir) {
+		return errors.New("refusing to publish a restored snapshot while the sandbox is running")
+	}
+	if stopSnapshotMatchesRefs(jailDir, refs) {
+		return nil
+	}
+	if !allowReplacement && !sameLocalStopSnapshot(observed, observeLocalStopSnapshot(jailDir)) {
+		return errors.New("local stop snapshot changed while this generation downloaded; refusing stale publication")
+	}
+	if err := publishStagedSnapshot(jailDir, candidateDir, refs); err != nil {
+		rollbackErr := recoverSnapshotRestoreTransaction(sandboxID, jailDir)
+		if rollbackErr != nil {
+			return fmt.Errorf("publish restored snapshot: %v (rollback failed: %w)", err, rollbackErr)
+		}
+		return fmt.Errorf("publish restored snapshot: %w", err)
+	}
+	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
+		return fmt.Errorf("finalize restored snapshot publication: %w", err)
+	}
 
 	log.Printf("[host-agent] sandbox %s snap ← S3 elapsed=%dms rootfs=%dB mem=%dB",
 		sandboxID, time.Since(t0).Milliseconds(),
@@ -606,8 +752,11 @@ func untarBytesInto(body []byte, destDir string) error {
 	if err != nil {
 		return fmt.Errorf("abs dest: %w", err)
 	}
-	allowed := make(map[string]struct{}, len(sidecarFileNames))
+	allowed := make(map[string]struct{}, len(sidecarFileNames)+len(optionalSidecarFileNames))
 	for _, name := range sidecarFileNames {
+		allowed[name] = struct{}{}
+	}
+	for _, name := range optionalSidecarFileNames {
 		allowed[name] = struct{}{}
 	}
 	seen := make(map[string]struct{}, len(sidecarFileNames))
@@ -651,7 +800,22 @@ func untarBytesInto(body []byte, destDir string) error {
 			return fmt.Errorf("close %s: %w", out, err)
 		}
 	}
-	return nil
+	required := 0
+	for _, name := range sidecarFileNames {
+		if _, ok := seen[name]; ok {
+			required++
+		}
+	}
+	if required != len(sidecarFileNames) {
+		missing := make([]string, 0, len(sidecarFileNames)-required)
+		for _, name := range sidecarFileNames {
+			if _, ok := seen[name]; !ok {
+				missing = append(missing, name)
+			}
+		}
+		return fmt.Errorf("sidecar tar missing required entries: %s", strings.Join(missing, ", "))
+	}
+	return validateResumeSidecarDir(cleanDest)
 }
 
 // isUnder reports whether `child` is inside (or equal to) `parent`.
@@ -793,4 +957,20 @@ func postPrefaultRAMDiscarded(sandboxID string, ramMb int, budgetS, waitedS int,
 	return postJSON(path, map[string]any{
 		"ramMb": ramMb, "budgetS": budgetS, "waitedS": waitedS, "cause": cause,
 	}, nil)
+}
+
+// postGuestStateEvent rides the same endpoint deliberately.
+//
+// It is already in hostConfinement.ts ALLOWED, and a new host->CP route that is
+// not in that list 403s silently -- which is how a previous fix shipped dead.
+// The endpoint's contract is "this stop/start did something to the guest's
+// memory that the tenant will notice and nothing else records"; the CP maps
+// `cause` to the event kind. snapshot-state-quarantined
+// (stop_snapshot_sweep.go) uses the same endpoint through transportEventPath.
+func postGuestStateEvent(sandboxID, cause, detail string) error {
+	return postJSON(transportEventPath(sandboxID), map[string]any{"cause": cause, "detail": detail}, nil)
+}
+
+func transportEventPath(sandboxID string) string {
+	return fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/prefault-ram-discarded", hostID, sandboxID)
 }

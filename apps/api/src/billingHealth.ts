@@ -50,11 +50,50 @@ export async function readBillingHealth(
   try {
     const rows = (await ex.execute(sql`
       SELECT
-        (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(w.billed_through)))::int, 0)
+        -- GREATEST with billable_since: a sandbox that just left a parked state
+        -- is billed from that instant (billing.ts), so its frozen watermark is
+        -- not a backlog. Same for storage below.
+        (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(GREATEST(w.billed_through, COALESCE(s.billable_since, w.billed_through)))))::int, 0)
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
-            AND s.state IN ('running', 'stopping')) AS oldest_unsettled_compute_s,
+            AND s.state IN ('running', 'stopping')
+            -- A shape that meters nothing can never advance its compute
+            -- watermark, so it would sit at the head of this MIN for ever and
+            -- pin the gauge at the age of the oldest such row — an alert that
+            -- fires permanently on a fleet that is perfectly healthy. The
+            -- sampler skips these rows for the same reason (they consume a
+            -- batch slot and bill nothing), so the gauge must skip them too or
+            -- it contradicts the code it is watching.
+            AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)
+            -- Warm-pool VMs are platform inventory the sampler never bills
+            -- (billing.ts candidate query), so their watermark stays at
+            -- creation; counting them reports the pool's age, not a backlog.
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true') AS oldest_unsettled_compute_s,
+        -- THE HALF THE COMPUTE GAUGE CANNOT SEE.
+        --
+        -- oldest_unsettled_compute_s scopes to running/stopping, which is right
+        -- for compute: a stopped sandbox burns no vCPU. But with
+        -- flags.bill_storage on, a STOPPED sandbox's rootfs still accrues GB-hours
+        -- against storage_billed_through, and that watermark is invisible to
+        -- every gauge here. A sandbox stranded in 'stopped' — beyond the
+        -- sampler's scan budget, or skipped by a wedged cycle — accumulates
+        -- unbilled storage with nothing watching, which is exactly the failure
+        -- the compute gauge's own HELP text claims to cover.
+        --
+        -- Reported unconditionally rather than behind the flag: this module has
+        -- no config, the number is meaningful either way (with the flag off it
+        -- simply measures how long storage has not been billed, which is true),
+        -- and a gauge that silently disappears when a flag flips is worse than
+        -- one an operator has to interpret.
+        (SELECT COALESCE(EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
+                                                                 COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int, 0)
+           FROM sandbox_billing_watermark w
+           JOIN sandboxes s ON s.id = w.sandbox_id
+          WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
+            AND s.state IN ('running', 'stopping', 'stopped')
+            AND COALESCE(s.disk_gb, 0) > 0
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true') AS oldest_unsettled_storage_s,
         -- GREATEST(...,0): since PG14 reltuples is -1 on a relation that has never
         -- been analysed, and a gauge that reports -1 rows reads as a bug in the
         -- exporter rather than as "not yet known".

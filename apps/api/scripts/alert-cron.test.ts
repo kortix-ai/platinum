@@ -8,13 +8,19 @@ import {
 } from './alert-cron';
 
 const cfg: Config = {
-  stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
+  stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
+  billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
+  billingUnsettledWarnSec: 900,
+  dbConnLeakAt: 34, billingUnsettledCritSec: 3600,
+  spendGateStaleSec: 900,
+  usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
+  volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -36,8 +42,67 @@ describe('evaluate', () => {
   });
 
   test('queue backlog & disk are warnings', () => {
-    expect(evaluate({ ...zero, queueBacklog: 4 }, cfg)[0].severity).toBe('warning');
+    expect(evaluate({ ...zero, queueStalled: 1, queueBacklog: 4 }, cfg)[0].severity).toBe('warning');
     expect(evaluate({ ...zero, fullHosts: 1 }, cfg)[0].severity).toBe('warning');
+  });
+
+  // THE 2026-09-24 17:31 PAGE. Four hosts, every one heartbeating every 3-24 s,
+  // each holding exactly its 4-in-flight sandbox.archive cap, completing
+  // 5/13/10/15/16/17 archives per 5 min with ZERO failures — and the queue still
+  // deepened because the enqueue rate (30 per 5 min) outran a cap that exists on
+  // purpose. The old `queueBacklog > 0` paged on every bit of it.
+  //
+  // Measured against prod while writing this: the old predicate returned 19, the
+  // new one 0, and a control that pretends no host has claimed anything still
+  // returned 19 — so the wedge it was written for is still caught.
+  test('a THROTTLED queue does not page: depth alone is not a fault', () => {
+    // Deep, and every host is still claiming work.
+    expect(evaluate({ ...zero, queueBacklog: 19, queueStalled: 0 }, cfg)).toHaveLength(0);
+  });
+
+  test('a WEDGED queue still pages: up, but claiming nothing', () => {
+    const a = evaluate({ ...zero, queueBacklog: 19, queueStalled: 19 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('queue_backlog');
+    expect(a[0].count).toBe(19);          // the STALLED count is what pages
+    expect(a[0].message).toContain('19'); // and the total backlog rides along
+  });
+
+  // 2026-09-26: every host claimed its work (queueStalled 0) and finished none.
+  test('a host that claims heavy work but finishes none pages critical', () => {
+    const a = evaluate({ ...zero, heavyStalledHosts: 5 }, cfg);
+    expect(a.map((x) => [x.key, x.severity, x.count])).toEqual([['heavy_ops_wedged', 'critical', 5]]);
+  });
+
+  test('the count that pages is the stalled one, never the raw depth', () => {
+    // One orphaned command inside a large healthy backlog: page on the 1, and
+    // do not let the 500 inflate the severity signal an operator reads first.
+    const a = evaluate({ ...zero, queueBacklog: 500, queueStalled: 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].count).toBe(1);
+  });
+
+  // THE DRIFT, measured on prod 2026-09-24. alert-cron carried its own
+  // ramAllocRatio "mirroring" overcommit.ram_alloc_ratio. The API had been moved
+  // to 0.95; the mirror still said 0.8. Every host allocated between 302 and 358
+  // GiB therefore read as FULL here and placeable to scheduler.ts, so fleetSlots
+  // reported 0 and paged "add a host NOW" during an hour that created 51
+  // sandboxes and refused 3. Patched, the same instant read 12.
+  //
+  // A value test cannot catch this — 0.8 is a perfectly good number, it is just
+  // not the one placement uses. What must hold is that the query reads the SAME
+  // ROW scheduler.ts places against, so this guards the source rather than the
+  // arithmetic. Comments are stripped first so the rationale above cannot
+  // satisfy the assertion it exists to enforce.
+  test('fleetSlots reads the scheduler\'s own RAM ratio, not a local mirror', () => {
+    const src = readFileSync(new URL('./alert-cron.ts', import.meta.url), 'utf8')
+      .replace(/^\s*\/\/.*$/gm, '');
+    const q = src.slice(src.indexOf("['fleetSlots'"), src.indexOf("['hostErrorSpike'"));
+    expect(q).toContain('overcommit.ram_alloc_ratio');
+    expect(q).toContain('app_config');
+    // And it must still degrade to the cfg value when the row is absent, rather
+    // than multiplying by NULL and reporting 0 slots on every host.
+    expect(q).toContain('COALESCE');
   });
 
   test('failed_commands only fires at/above the threshold', () => {
@@ -46,7 +111,7 @@ describe('evaluate', () => {
   });
 
   test('multiple breaches all surface', () => {
-    const a = evaluate({ stuckProvisioning: 1, silentHosts: 2, queueBacklog: 3, failedCommands: 9, fullHosts: 1, hostErrorSpike: 0, cordonedOrDiskCrit: 0 }, cfg);
+    const a = evaluate({ stuckProvisioning: 1, silentHosts: 2, queueBacklog: 3, queueStalled: 3, failedCommands: 9, fullHosts: 1, hostErrorSpike: 0, cordonedOrDiskCrit: 0 }, cfg);
     expect(a.map(x => x.key).sort()).toEqual(
       ['failed_commands', 'host_disk', 'host_silent', 'queue_backlog', 'stuck_provisioning']);
   });
@@ -222,7 +287,7 @@ describe('evaluate', () => {
 
 describe('formatPayload', () => {
   test('worst severity wins and text lists messages', () => {
-    const alerts = evaluate({ ...zero, silentHosts: 1, queueBacklog: 2 }, cfg);
+    const alerts = evaluate({ ...zero, silentHosts: 1, queueBacklog: 2, queueStalled: 2 }, cfg);
     const p = formatPayload(alerts, 'cp-1', '2026-07-11T00:00:00Z');
     expect(p.severity).toBe('critical'); // silent host outranks the warning
     expect(p.host).toBe('cp-1');
@@ -232,7 +297,7 @@ describe('formatPayload', () => {
   });
 
   test('warning-only stays warning', () => {
-    const p = formatPayload(evaluate({ ...zero, queueBacklog: 3 }, cfg), 'cp', 'now');
+    const p = formatPayload(evaluate({ ...zero, queueBacklog: 3, queueStalled: 3 }, cfg), 'cp', 'now');
     expect(p.severity).toBe('warning');
   });
 });
@@ -247,7 +312,7 @@ type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
 // The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
 // gather()' below, so this cannot rot without a test going red.
 const CHECK_KEYS = [
-  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
+  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'queueStalled', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
   'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
@@ -260,6 +325,26 @@ const CHECK_KEYS = [
   // not cut over and cannot fire before one exists.
   'writerFenceHits',
   'fenceMissing',
+  // The uptime sampler's own scan budget: the cause (the fleet no longer fits
+  // in one cycle) and the consequence (watermarks ageing). Appended last, so
+  // the positional script above keeps binding every earlier check to the same
+  // metric it always did.
+  'billingSampleCeilingPct',
+  'billingUnsettledSec',
+  // The spend-limit evaluator's heartbeat: the only database-visible evidence
+  // that limits are being enforced at all.
+  'spendGateStaleSec',
+  // Shadow-usage retention. Both are one index probe on the partial
+  // (delivered_at) WHERE state = 'delivered' index and both return 0 on a fleet
+  // that has never captured anything.
+  'usageExportRetentionLagSec',
+  'usageExportUnprunedAgeSec',
+  'stuckStopping',
+  // Volumes v1: committed data not where it should be.
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
+  'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
+  'heavyStalledHosts',
+  'casGcStuckHosts',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -377,6 +462,75 @@ describe('gather', () => {
     const g = await gather(sql, cfg);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
+  });
+});
+
+describe('the retention alert measures the window the pruner actually enforces', () => {
+  // Two copies of the floor arithmetic is how a page starts describing a cutoff
+  // that nothing enforces: the alert would go quiet at one age and the pruner
+  // would delete at another, and the disagreement is invisible until someone
+  // reads both files. There is no import to share here -- src/config.ts opens a
+  // second connection pool at import time and this cron deliberately owns its
+  // own client -- so the agreement is asserted against the source instead.
+  const retention = readFileSync(join(import.meta.dir, '..', 'src', 'openmeter', 'retention.ts'), 'utf8');
+  const cron = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+
+  test('the deduplication margin is the same two days on both sides', () => {
+    expect(retention).toContain('const DEDUP_MARGIN_MS = 2 * 24 * 3600_000;');
+    expect(cron).toContain('2 * 86400');
+  });
+
+  test('both raise the configured window to the same two floors', () => {
+    const at = retention.indexOf('export function effectiveRetentionMs');
+    expect(at).toBeGreaterThan(0);
+    const body = retention.slice(at, retention.indexOf('export type PruneResult'));
+    expect(body).toContain('o.dedupWindowMs + DEDUP_MARGIN_MS');
+    expect(body).toContain('o.reconcileLookbackMs');
+    const check = cron.slice(cron.indexOf("['usageExportRetentionLagSec'"));
+    expect(check).toContain('usage_export_reconcile_lookback_hours');
+    expect(check).toContain('usageExportDedupHours');
+  });
+
+  test('the alert reads the deduplication window from the exporter\'s own variable', () => {
+    expect(cron).toContain("num('PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS', 768)");
+    const runtime = readFileSync(join(import.meta.dir, '..', 'src', 'openmeter', 'runtime.ts'), 'utf8');
+    expect(runtime).toContain('PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS || 768');
+  });
+});
+
+describe('shadow-usage retention has to page on the silent failures', () => {
+  // Both of these are failures of ABSENCE. A pruner that is losing ground logs
+  // a successful run every time, and a fleet with retention disabled has no
+  // pruner to log anything at all. Neither shows up in a counter of things that
+  // happened, which is why both are measured as the age of the oldest row.
+  const base: Metrics = { ...zero };
+
+  test('retention falling behind its own cutoff pages, and says which knobs move it', () => {
+    const a = evaluate({ ...base, usageExportRetentionLagSec: 9 * 3600 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['usage_export_retention_behind']);
+    expect(a[0].message).toContain('9h behind');
+    expect(a[0].message).toContain('usage_export_retention_run_budget_ms');
+    // It must not read as lost usage: nothing prunable is undelivered.
+    expect(a[0].message).toContain('never pruned');
+  });
+
+  test('lag inside the threshold is the schedule, not an incident', () => {
+    // Retention deletes rows that are weeks old. Minutes of lag is the pruner
+    // waiting for its next run, and a page for that is a page nobody reads.
+    expect(evaluate({ ...base, usageExportRetentionLagSec: 900 }, cfg)).toHaveLength(0);
+  });
+
+  test('capture on with no retention window at all pages separately', () => {
+    // Distinct from the lag alert on purpose: there is no cutoff to be behind,
+    // and the fix is different -- set a window rather than widen a budget.
+    const a = evaluate({ ...base, usageExportUnprunedAgeSec: 45 * 86400 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['usage_export_retention_off']);
+    expect(a[0].message).toContain('45 days old');
+    expect(a[0].message).toContain('append-only');
+  });
+
+  test('a young outbox with no retention window is not yet a finding', () => {
+    expect(evaluate({ ...base, usageExportUnprunedAgeSec: 3 * 86400 }, cfg)).toHaveLength(0);
   });
 });
 
@@ -856,6 +1010,19 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
     expect(leakAt(60).length).toBe(1);
   });
 
+  test('THE 2026-09-17 FALSE POSITIVE: the threshold follows PT_DB_POOL_MAX', () => {
+    // The request pool went 8 → 16 and a fixed 34 paged on the next swap: 35
+    // held, every one of them a healthy pool member. Same architecture, twice
+    // the pool, so twice the number.
+    const wide = { ...cfg, dbConnLeakAt: 4 * 16 + 2 };
+    const at = (n: number) => evaluate({ ...zero, ourDbConns: n }, wide, Number.MAX_SAFE_INTEGER)
+      .filter((a) => a.key === 'db_conn_leak');
+    expect(at(35).length).toBe(0);
+    expect(at(54).length).toBe(0);
+    expect(at(66).length).toBe(1);
+    expect(at(66)[0].message).toContain('normal is ~32, ~64 mid-deploy');
+  });
+
   test('it stays critical, and fires well before the server is exhausted at 100', () => {
     expect(leakAt(34)[0].severity).toBe('critical');
   });
@@ -884,6 +1051,29 @@ describe('failed builds', () => {
   test('no failed builds, no page', () => {
     expect(evaluate(m(), cfg).map(x => x.key)).not.toContain('build_failed');
   });
+});
+
+describe('volumes v1 alerts', () => {
+  // Each is committed data that is not where it should be, and each must page
+  // on its own with every other metric healthy.
+  const cases: Array<[Partial<Metrics>, string | null]> = [
+    [{ volUnflushedStale: 1 }, 'vol_unflushed'],
+    [{ volMergeFailed: 2 }, 'vol_merge_failed'],
+    [{ volMergeBacklogAgeSec: 31 * 60 }, 'vol_merge_backlog'],
+    [{ volMergeBacklogAgeSec: 29 * 60 }, null],
+    [{ volSweepStaleSec: 37 * 3600 }, 'vol_sweep_stale'],
+    [{ volSweepStaleSec: 25 * 3600 }, null],
+    [{ volCommitJsonLag: 3 }, 'vol_commit_json_lag'],
+    [{ volSweepAborted: 2 }, 'vol_sweep_aborted'],
+    [{ volMetaFlushLag: 1 }, 'vol_meta_flush_lag'],
+    [{ volFastAckPendingStale: 1 }, 'vol_fast_ack_pending_age'],
+    [{ volFastAckLost: 1 }, 'vol_fast_ack_lost'],
+  ];
+  for (const [delta, key] of cases) {
+    test(`${JSON.stringify(delta)} -> ${key ?? 'nothing'}`, () => {
+      expect(evaluate({ ...zero, ...delta } as Metrics, cfg).map((a) => a.key)).toEqual(key ? [key] : []);
+    });
+  }
 });
 
 // The literal `cfg` above must carry every key readConfig produces. When
@@ -1009,7 +1199,7 @@ describe('backup_stale', () => {
     // two queries are the same WHERE clause; assert they stay that way rather
     // than trusting a comment.
     const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
-    const pred = /state = 'running' AND deleted_at IS NULL\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
+    const pred = /state = 'running' AND deleted_at IS NULL\s+AND runtime IN \$\{sql\(\[\.\.\.BACKUP_ELIGIBLE_RUNTIMES\]\)\}\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
     const hits = src.match(pred) ?? [];
     if (hits.length !== 2) {
       throw new Error(`expected the staleBackups count and staleBackupDetail to share one predicate, found ${hits.length} copies — they have drifted`);
@@ -1025,4 +1215,22 @@ describe('backup_stale', () => {
     expect(Object.keys(readConfig({}))).not.toContain('backupStaleMin');
     expect(BACKUP_STALE_MIN).toBe(360);
   });
+});
+
+// ── stuck stopping, 2026-09-15 ────────────────────────────────────────────────
+
+test('a sandbox stuck in stopping pages, and the page says where to look', () => {
+  const a = evaluate({ ...zero, stuckStopping: 4 } as Metrics, cfg);
+  const hit = a.find((x) => x.key === 'stuck_stopping');
+  expect(hit).toBeDefined();
+  expect(hit!.severity).toBe('critical');
+  expect(hit!.count).toBe(4);
+  expect(hit!.message).toContain('409');
+  expect(hit!.message).toContain('journalctl -u platinum-host-agent');
+  // The command's own error text was the wrong lead on the day.
+  expect(hit!.message).toContain("Do NOT read 'host-agent crash?'");
+});
+
+test('no sandbox stuck in stopping is silent', () => {
+  expect(evaluate(zero, cfg).some((x) => x.key === 'stuck_stopping')).toBe(false);
 });

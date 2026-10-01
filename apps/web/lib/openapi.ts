@@ -20,7 +20,6 @@ const TAG_TITLES: Record<string, string> = {
   sandboxes: 'Sandboxes',
   files: 'Files',
   templates: 'Templates',
-  volumes: 'Volumes',
   webhooks: 'Webhooks',
   ops: 'Platform',
   regions: 'Platform',

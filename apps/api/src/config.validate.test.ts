@@ -137,12 +137,16 @@ describe('billing.custom_amount', () => {
 });
 
 describe('limits.org_overrides product grants', () => {
-  test('requires explicit booleans for Shared and Local Volume grants', () => {
-    ok(K.ORG_OVERRIDES, { org_a: { sharedVolumes: true, localVolumes: false } });
-    for (const badValue of ['true', 1, null, {}, []]) {
-      expect(bad(K.ORG_OVERRIDES, { org_a: { sharedVolumes: badValue } })).toContain('sharedVolumes');
-      expect(bad(K.ORG_OVERRIDES, { org_a: { localVolumes: badValue } })).toContain('localVolumes');
+  test('the apps grant is a boolean or a non-negative number', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { apps: true } });
+    ok(K.ORG_OVERRIDES, { org_a: { apps: 3 } });
+    for (const badValue of ['true', -1, null, {}, []]) {
+      expect(bad(K.ORG_OVERRIDES, { org_a: { apps: badValue } })).toContain('apps');
     }
+  });
+
+  test('fields a retired product left behind are still accepted as stored', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { sharedVolumes: true, localVolumeMaxCount: 3 } });
   });
 });
 
@@ -248,11 +252,6 @@ describe('newly bounded billing numbers', () => {
 });
 
 describe('the validation hook itself', () => {
-  test('mounted Shared Volume RW switch is boolean and default-off', () => {
-    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, false)).toBeNull();
-    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, true)).toBeNull();
-  });
-
   test('coarse type checks still run before the shape validator', () => {
     expect(check('flags.billing_enforced', 'true')).toContain('boolean');
     expect(check('github.app_id', 42)).toContain('string');
@@ -277,12 +276,28 @@ describe('the validation hook itself', () => {
       'billing.credit_packs',
       'billing.custom_amount',
       'billing.enforce_org_allowlist',
+      // Which SYSTEM is authoritative for metering and billing. A closed enum
+      // whose acceptable values depend on what the running build can support,
+      // so it is refused at write time with the reason rather than accepted and
+      // then quietly ignored -- a stored value the fleet is not obeying would
+      // show an operator "openmeter" over native billing.
+      'billing.metering_source',
       // The internal resume epoch is a timestamp and must remain parseable for
       // every writer that floors a post-resume interval at it.
       'billing.resume_at',
+      // Closed enum, and a money decision: it says what the spend-limit gate
+      // answers once a cached verdict has expired. A typo coerced at read time
+      // would silently pick a posture nobody chose, for every org with a hard
+      // limit, in the window where the evaluator is already failing.
+      'billing.spend_limit_stale_policy',
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
+      // The Volume storage rates. Money keys with an integer-microdollar
+      // validator, because a fractional rate rounds to zero and would silently
+      // bill storage free.
+      'billing.volume_gib_hour_micros',
+      'billing.volume_snapshot_gib_hour_micros',
       // Closed enum. An unrecognised value must be refused at write time rather
       // than coerced at read time: this key decides whether usage is metered at
       // all, and a typo that silently fell back to a default would either meter
@@ -307,7 +322,13 @@ describe('the validation hook itself', () => {
     // also what makes them safe to assert here (this file writes nothing).
     const src = readFileSync(join(import.meta.dir, 'config.ts'), 'utf8');
     const fn = src.slice(src.indexOf('export async function setConfig'));
-    expect(fn.indexOf('configValidationError')).toBeLessThan(fn.indexOf('db.insert'));
+    // Match the write by SHAPE, not by client name. This asserted `db.insert`
+    // and passed vacuously the moment the write moved to `dbGlobal.insert`:
+    // indexOf returned -1, and every index is "less than" a missing one, so the
+    // guard would have gone on reporting success with no write to guard.
+    const firstWrite = fn.search(/\b(?:db|dbGlobal)\.(?:insert|transaction)\(/);
+    expect(firstWrite).toBeGreaterThan(-1);
+    expect(fn.indexOf('configValidationError')).toBeLessThan(firstWrite);
     // loadConfig applies the same function, so a bad row already in the table is
     // ignored in favour of the code default instead of being served live.
     const load = src.slice(src.indexOf('export async function loadConfig'), src.indexOf('export function startConfigRefresh'));

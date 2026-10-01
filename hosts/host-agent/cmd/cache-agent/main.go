@@ -212,6 +212,9 @@ func run() error {
 				progress.EntriesEvicted, progress.Elapsed.Round(time.Millisecond), progress.Complete, progress.Error)
 		},
 	}, func(_ context.Context, sha string, encoded []byte) error {
+		if handled, err := regionalcache.VerifyVolFrame(sha, encoded, cas.VerifyEncodedChunk); handled {
+			return err
+		}
 		return cas.VerifyEncodedChunk(sha, encoded)
 	})
 	if err != nil {

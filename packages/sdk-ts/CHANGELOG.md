@@ -1,6 +1,47 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.7.0
+
+### Added
+- **Volumes.** `pt.volumes.open/create/get/list/delete/rename/temp/limits` return a
+  `Volume` whose `files.list/stat/read/readText/readBytes/write/upload/copy/move/remove`
+  work with no sandbox running, plus `history`, `tag`, `untag`, `tags`, `restore`, `fork`
+  and `mounts`. `files.upload()` sends only the 1 MiB blocks the server does not already
+  have, and `files.write()` switches to it above 64 MiB. Mount at create with
+  `volumes: { '/data': vol, '/ref': vol.subdir('/u/42').readOnly() }`, or live with
+  `sbx.volumes.attach/detach/list/get`; `sbx.volumes.get(path).commit()` / `.pull()`.
+  Typed errors: `VolumeNotFoundError`, `VolumeExistsError`, `VolumeBusyError`
+  (`holders`), `QuotaExceededError`, `ReadOnlyMountError`, `CommitFailedError`
+  (retried three times before it is thrown).
+
+### Removed
+- **`volumes.*`** and every type behind it (`Volume*`, `Juicefs*`, `SharedVolume*`),
+  `JuicefsManualRecoveryRequiredError`, the `volume_ids` / `volumes` create fields, and
+  the `volumePolicy` option on `fork()` / `clone()`. The volume API they wrapped is
+  gone; a new volumes surface replaces it in a later release.
+
+## 0.6.0
+
+### Added
+- **Atomic file replace** — `sbx.files.replaceFile(path, body)` writes a temporary file
+  in the same directory, fsyncs it, then renames it over the target, so a reader on any
+  host sees either the old file or the complete new one, never a partial write. It uses
+  its own route, so a control plane that predates it raises
+  `AtomicReplaceUnsupportedError` rather than silently doing an ordinary write; a sandbox
+  whose agent predates it answers `409 atomic_write_unsupported`.
+- **`volumes.getOrCreate(name, spec)`** returns the volume with that name, or creates it
+  and waits for the create to finish. A concurrent create that wins the race is returned
+  rather than raised.
+
+### Changed
+- **Volume mutations no longer need an idempotency key from the caller.** The client
+  generates one per call when none is supplied, and never retries a request itself. The
+  key a call used is on a failed request's error as `err.idempotencyKey`, and on a
+  durability barrier's receipt; pass it back to recover that same request. Supply your
+  own key only when a retry must survive a process restart. `volumes.sync.barrier()` no
+  longer throws without one.
+
+## 0.5.0
 
 ### Added
 - **Managed processes** — `sbx.process.*`, a process that outlives the call that started

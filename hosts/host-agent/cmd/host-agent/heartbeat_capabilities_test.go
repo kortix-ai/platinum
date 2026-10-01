@@ -54,7 +54,18 @@ import (
 
 // The fields the CP replaces-from-body on every beat. Adding a third such column
 // on the CP side means adding it here and to every sender.
-var beatCapabilityFields = []string{"casTrashV", "secretsV"}
+// hosts.metadata.runnerKinds is the third: the CP does not write 0, it DELETES
+// the key when the beat omits it (hosts.ts, `metadata - 'runnerKinds'`), and
+// hostRunnerKindGate then reads the host as microVM-only. Same class, same
+// blast radius — a cell-capable host stops being offered isolate work — and it
+// shipped past the first version of this guard because the list below only
+// named the two columns that had already burned us.
+//
+// The volume columns (hosts.vol_v, vol_config_fingerprint, vol_l1_bytes) are
+// the fourth: absent volV reads as 0, and a minimal beat took the host out of
+// volume placement and gateway duty until the next full beat. Every sender
+// adds them through volBeatFields.
+var beatCapabilityFields = []string{"casTrashV", "secretsV", "runnerKinds", "volBeatFields"}
 
 // heartbeatPost is how a beat is sent; both spellings appear in the tree
 // (fmt.Sprintf in the main loop, string concat elsewhere).
@@ -92,15 +103,6 @@ func TestEveryHeartbeatSenderCarriesTheCapabilityFields(t *testing.T) {
 					"left ~363 GiB unreclaimed.", filepath.Base(name), f)
 			}
 		}
-		if !strings.Contains(src, "addSharedVolumeCapability(body)") {
-			t.Errorf("%s posts to the heartbeat endpoint but does not add the replace-on-beat Shared Volume capability", filepath.Base(name))
-		}
-		if !strings.Contains(src, "addJuiceFSVolumeCapability(body)") {
-			t.Errorf("%s posts to the heartbeat endpoint but does not add the replace-on-beat JuiceFS capability — "+
-				"the CP writes juicefs_volume_v with absent⇒0, so this sender retracts it every time it runs. "+
-				"A healthy, mounted, correctly-fingerprinted host then reports juicefsVolumeV=0 and is silently "+
-				"excluded from JuiceFS scheduling with no log line explaining why.", filepath.Base(name))
-		}
 	}
 	// If the route ever gets renamed this test would silently pass over an empty
 	// set and defend nothing — the exact failure mode it exists to prevent.
@@ -121,8 +123,7 @@ func TestTheProbeThatCausedTheIncidentSendsBoth(t *testing.T) {
 	for _, want := range []string{
 		`"casTrashV": cas.TrashWireVersion`,
 		`"secretsV":  secretsCapability()`,
-		`addSharedVolumeCapability(body)`,
-		`addJuiceFSVolumeCapability(body)`,
+		`"runnerKinds": advertisedRunnerKinds()`,
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("snapshot_orphan_sweep.go no longer sends %s — its CP probe retracts the "+

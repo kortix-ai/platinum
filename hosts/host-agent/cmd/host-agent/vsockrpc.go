@@ -9,11 +9,10 @@ package main
 //
 //   POST /v1/vsock-rpc/<sbx>           single request, single framed reply
 //                                       (ping / exec / stat / list / mkdir / delete / write_file)
+//                                       streamed to the guest without ReadAll
 //   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
 //                                       (read_file: ack frame + raw bytes + EOF)
 //   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: aec-pty → bidi PTY pipe
-//   GET  /v1/share/<sbx>/<op>          per-sandbox virtio-fs share (skips vsock)
-//                                       list / stat / get / put / mkdir / delete
 //
 // The function lives in its own file so main.go doesn't have to host ~400
 // lines of HTTP routing + auth + hijack logic.
@@ -25,14 +24,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -43,6 +41,19 @@ import (
 // schema and docs/exec.md advertise. If this drops below that, execs in the gap
 // are accepted by the API and then killed here mid-flight.
 const execVsockDeadline = 305 * time.Second
+const maxWriteFileBytes = 128 * 1024 * 1024
+const maxWriteFileHeaderBytes = 64 * 1024
+
+// vsockRPCMaxRequestBytes bounds a single-reply request body. It was a bare
+// io.LimitReader(r.Body, 16 MiB), which does not refuse a larger body — it
+// TRUNCATES it. A write_file whose JSON header declares 24 MiB then reaches the
+// guest with 16 MiB of payload; the guest keeps reading for bytes that never
+// come, the CP aborts at its 120 s deadline (Caddy had already answered 504 at
+// 60 s), and the guest is left holding a truncated file. Prod 2026-09-16
+// 17:27Z, measured with a 24 MiB PUT: 97 s, HTTP 500, 16,777,141 bytes on disk.
+// The CP's MAX_REQUEST_BODY_BYTES is 128 MiB; this is that plus header room,
+// and a body over it is refused whole with 413 — never cut.
+const vsockRPCMaxRequestBytes = 128*1024*1024 + 64*1024
 
 // startVsockRPCProxy serves a tiny HTTPS endpoint that lets a remote control
 // plane forward framed-JSON RPCs to a sandbox's vsock socket. It exists so
@@ -165,18 +176,54 @@ func startVsockRPCProxy(addr string) {
 		if !ok {
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		// Per-request absolute read deadline, replacing the server-wide
+		// ReadTimeout (see the http.Server literal below for why: that field
+		// throttled every write_file upload to ~1 MiB/s on a 128 MiB body).
+		// execVsockDeadline matches the vsock backstop set on conn below, so
+		// a slow-but-progressing client body is never cut off ahead of the
+		// guest-side connection it is feeding.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(execVsockDeadline))
+		refuseTooLarge := func() {
+			http.Error(w, fmt.Sprintf("vsock-rpc: request body exceeds %d bytes — refused whole, never truncated", vsockRPCMaxRequestBytes),
+				http.StatusRequestEntityTooLarge)
+		}
+		frame, request, err := readWriteFileFrame(r.Body)
+		if errors.Is(err, errVsockRPCRequestTooLarge) {
+			refuseTooLarge()
+			return
+		}
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		// Non-file RPCs keep the buffered request/reply wire. Read the rest of
+		// the body to the cap + 1 before dialing so an oversized one is refused
+		// whole with 413 and never reaches the guest cut short.
+		var body []byte
+		if request == nil {
+			tail, err := io.ReadAll(io.LimitReader(r.Body, int64(vsockRPCMaxRequestBytes-len(frame))+1))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if len(frame)+len(tail) > vsockRPCMaxRequestBytes {
+				refuseTooLarge()
+				return
+			}
+			body = append(frame, tail...)
+		}
 
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
 			return
 		}
 		defer conn.Close()
+		go func() { <-r.Context().Done(); _ = conn.Close() }()
 		// Backstop only — the CP owns the per-request deadline (it aborts at
 		// the caller's timeout_ms + 2s). This just stops a wedged guest from
 		// pinning the connection forever.
@@ -196,6 +243,17 @@ func startVsockRPCProxy(addr string) {
 		// 300s since it was written, and the PTY path sets no deadline at all,
 		// so a long-lived connection is well within what this process handles.
 		conn.SetDeadline(time.Now().Add(execVsockDeadline))
+		if request != nil {
+			reply, err := relayWriteFileUploadFrame(conn, frame, *request, r.Body)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("vsock write_file upload: %v", err), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Pt-Sandbox", sandboxID)
+			_, _ = w.Write(reply)
+			return
+		}
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return
@@ -233,18 +291,31 @@ func startVsockRPCProxy(addr string) {
 		if !ok {
 			return
 		}
+		// Same per-request deadline as /v1/vsock-rpc/ above; this request's
+		// body is tiny (the JSON frame) but the response body it streams
+		// back can run long, so bound the read side explicitly rather than
+		// relying on the removed server-wide ReadTimeout.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(execVsockDeadline))
 		body, err := io.ReadAll(io.LimitReader(r.Body, 1*1024*1024)) // request side is tiny — just the JSON RPC frame
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
 			return
 		}
 		defer conn.Close()
+		// The client may disconnect before the guest produces its framed ack or
+		// file bytes. Closing the vsock unblocks io.Copy immediately instead of
+		// retaining it until the 300s file backstop.
+		go func() { <-r.Context().Done(); _ = conn.Close() }()
 		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
@@ -257,7 +328,10 @@ func startVsockRPCProxy(addr string) {
 		// Pipe vsock → HTTP body. io.CopyN with a LimitReader caps it at the
 		// max read size. The agent closes the socket after sending size bytes,
 		// which surfaces as io.EOF here — that's the normal happy-path end.
-		n, copyErr := io.Copy(w, io.LimitReader(conn, int64(maxReadFileBytes)+4))
+		// Include the 4-byte frame prefix and bounded acknowledgement in the
+		// transport cap. The previous +4 limit truncated a valid exact-256MiB
+		// file after its acknowledgement bytes had already consumed the budget.
+		n, copyErr := io.Copy(w, io.LimitReader(conn, int64(maxReadFileBytes)+4+maxWriteFileHeaderBytes))
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -294,6 +368,9 @@ func startVsockRPCProxy(addr string) {
 		}
 		defer clientConn.Close()
 
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
 		vsockConn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			_, _ = brw.Writer.WriteString("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -361,31 +438,23 @@ func startVsockRPCProxy(addr string) {
 		<-done
 	})
 
-	// /v1/share/<sbx>/<op>?path=...
-	//
-	// Direct file ops on the per-sandbox virtio-fs share — bypasses vsock
-	// entirely. The same dir is mounted in the guest at /mnt/pt-share, so
-	// a PUT here is instantly visible to a process inside the VM and a write
-	// from inside the VM is instantly visible to a GET here.
-	//
-	// ops:
-	//   GET    list?path=<rel>             → JSON {entries:[{name,size,is_dir,mode,mtime_ms}]}
-	//   GET    stat?path=<rel>             → JSON {size,is_dir,mode,mtime_ms}
-	//   GET    get?path=<rel>              → raw bytes
-	//   POST   put?path=<rel>              → body = raw bytes
-	//   POST   mkdir?path=<rel>            → {}
-	//   DELETE delete?path=<rel>           → {}
-	//
-	// path is always relative to the share root. Empty/"" = share root.
-	// We reject any path that, after Clean, escapes the share root (`..`).
-	mux.HandleFunc("/v1/share/", shareHandler(expectedHeader))
+	// Volume gateway (vol_gateway.go): file access to volumes with no
+	// sandbox, same bearer, plus a per-request signed grant.
+	mux.HandleFunc("/v1/vol-gw/", volGatewayHTTP(expectedHeader))
 
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       90 * time.Second,
+		// No server-wide ReadTimeout: it applied to the entire request body
+		// read as one absolute deadline, so a 128 MiB write_file upload had
+		// to sustain ~1 MiB/s average throughput or the request failed
+		// outright regardless of guest health. Each handler below sets its
+		// own per-request deadline via http.NewResponseController instead,
+		// sized to execVsockDeadline (305s) to match the vsock backstop
+		// already in place on the guest connection.
+		IdleTimeout: 90 * time.Second,
 	}
 	log.Printf("[vsock-rpc] proxy listening on %s (TLS, bearer-auth, cert=%s)", addr, certFile)
 	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
@@ -393,196 +462,92 @@ func startVsockRPCProxy(addr string) {
 	}
 }
 
-// shareHandler serves the per-sandbox virtio-fs share file ops
-// (/v1/share/<sbx>/<op>?path=). Extracted verbatim from startVsockRPCProxy so the
-// path-containment + per-op logic can be exercised directly via httptest without
-// standing up the full TLS vsock-rpc proxy. Behaviour is unchanged.
-func shareHandler(expectedHeader []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		// Parse /v1/share/<sbx>/<op>
-		tail := strings.TrimPrefix(r.URL.Path, "/v1/share/")
-		parts := strings.SplitN(tail, "/", 2)
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			http.Error(w, "bad path: expect /v1/share/<sbx>/<op>", http.StatusBadRequest)
-			return
-		}
-		sandboxID, op := parts[0], parts[1]
-		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
-			http.Error(w, "bad sandbox id", http.StatusBadRequest)
-			return
-		}
-		// Method whitelist by op
-		methodOK := map[string]string{
-			"list": "GET", "stat": "GET", "get": "GET",
-			"put": "POST", "mkdir": "POST", "delete": "DELETE",
-		}
-		want, known := methodOK[op]
-		if !known {
-			http.Error(w, "unknown op", http.StatusNotFound)
-			return
-		}
-		if r.Method != want {
-			w.Header().Set("Allow", want)
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		// Auth: same bearer as the other host-agent routes.
-		got := []byte(r.Header.Get("Authorization"))
-		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
-			http.Error(w, "bad token", http.StatusUnauthorized)
-			return
-		}
-		// Resolve share root for this sandbox. We don't require the VM to be
-		// running — share/ is on disk under the jailDir even when stopped, so
-		// out-of-band uploads to a paused sandbox just work.
-		shareRoot := filepath.Join(dataRoot, "vms", sandboxID, "share")
-		if _, err := os.Stat(shareRoot); err != nil {
-			if os.IsNotExist(err) {
-				// Lazily create — host-agent might not have spawned the VM
-				// (cold-bind to share before first start is a valid pattern).
-				if err := os.MkdirAll(shareRoot, 0o775); err != nil {
-					http.Error(w, "share root mkdir: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-			} else {
-				http.Error(w, "share root stat: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-		// Resolve and constrain the user-supplied path under shareRoot.
-		rel := r.URL.Query().Get("path")
-		clean := filepath.Clean("/" + rel) // forces leading slash + no ..
-		full := filepath.Join(shareRoot, clean)
-		if !strings.HasPrefix(full, shareRoot) { // belt-and-braces traversal check
-			http.Error(w, "path escapes share root", http.StatusBadRequest)
-			return
-		}
-		// String cleaning above stops `..`, but a hostile guest can plant a
-		// symlink inside its own share pointing at a host path (e.g. /etc/shadow);
-		// os.Open/Stat here would follow it and leak host files. Resolve the
-		// deepest existing component and require it to stay under the share root.
-		// Legit symlinks that resolve within the share are still allowed.
-		if realRoot, err := filepath.EvalSymlinks(shareRoot); err == nil {
-			probe := full
-			for {
-				if r, e := filepath.EvalSymlinks(probe); e == nil {
-					probe = r
-					break
-				}
-				parent := filepath.Dir(probe)
-				if parent == probe {
-					break
-				}
-				probe = parent
-			}
-			if probe != realRoot && !strings.HasPrefix(probe, realRoot+string(os.PathSeparator)) {
-				http.Error(w, "path escapes share root (symlink)", http.StatusBadRequest)
-				return
-			}
-		}
+type writeFileUploadHeader struct {
+	Op   string `json:"op"`
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
 
-		switch op {
-		case "list":
-			entries, err := os.ReadDir(full)
-			if err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
-				return
-			}
-			type ent struct {
-				Name    string `json:"name"`
-				Size    int64  `json:"size"`
-				IsDir   bool   `json:"is_dir"`
-				Mode    string `json:"mode"`
-				MtimeMs int64  `json:"mtime_ms"`
-			}
-			out := make([]ent, 0, len(entries))
-			for _, e := range entries {
-				fi, err := e.Info()
-				if err != nil {
-					continue
-				}
-				out = append(out, ent{
-					Name: e.Name(), Size: fi.Size(), IsDir: fi.IsDir(),
-					Mode: fi.Mode().String(), MtimeMs: fi.ModTime().UnixMilli(),
-				})
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"entries": out, "path": clean})
+// errVsockRPCRequestTooLarge marks a request whose frame header, or whose
+// write_file header plus declared payload, exceeds vsockRPCMaxRequestBytes. The
+// handler answers it with 413 before dialing the guest.
+var errVsockRPCRequestTooLarge = errors.New("vsock-rpc: request exceeds the proxy cap")
 
-		case "stat":
-			fi, err := os.Stat(full)
-			if err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"size": fi.Size(), "is_dir": fi.IsDir(),
-				"mode": fi.Mode().String(), "mtime_ms": fi.ModTime().UnixMilli(),
-			})
+// readWriteFileFrame consumes only the bounded framed request header. A
+// non-write frame is returned intact so /v1/vsock-rpc keeps its old behavior.
+func readWriteFileFrame(body io.Reader) ([]byte, *writeFileUploadHeader, error) {
+	var prefix [4]byte
+	if _, err := io.ReadFull(body, prefix[:]); err != nil {
+		return nil, nil, err
+	}
+	n := binary.BigEndian.Uint32(prefix[:])
+	if n == 0 {
+		return nil, nil, fmt.Errorf("invalid rpc header length %d", n)
+	}
+	if int64(n) > int64(vsockRPCMaxRequestBytes-4) {
+		return nil, nil, errVsockRPCRequestTooLarge
+	}
+	raw := make([]byte, n)
+	if _, err := io.ReadFull(body, raw); err != nil {
+		return nil, nil, err
+	}
+	frame := append(prefix[:], raw...)
+	var request writeFileUploadHeader
+	if err := json.Unmarshal(raw, &request); err != nil {
+		return frame, nil, nil
+	}
+	if request.Op != "write_file" {
+		return frame, nil, nil
+	}
+	if n > maxWriteFileHeaderBytes {
+		return nil, nil, fmt.Errorf("write_file header too large")
+	}
+	if request.Path == "" || request.Size < 0 {
+		return nil, nil, fmt.Errorf("invalid write_file request")
+	}
+	// The declared payload is the body the relay will copy; refuse it up front
+	// rather than stream part of it and leave the guest waiting on the tail.
+	if request.Size > maxWriteFileBytes || int64(len(frame))+request.Size > int64(vsockRPCMaxRequestBytes) {
+		return nil, nil, errVsockRPCRequestTooLarge
+	}
+	return frame, &request, nil
+}
 
-		case "get":
-			f, err := os.Open(full)
-			if err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
-				return
-			}
-			defer f.Close()
-			fi, _ := f.Stat()
-			if fi != nil && fi.IsDir() {
-				http.Error(w, "is a directory", http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/octet-stream")
-			if fi != nil {
-				w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-			}
-			_, _ = io.Copy(w, f)
+func relayWriteFileUploadFrame(conn net.Conn, frame []byte, request writeFileUploadHeader, body io.Reader) ([]byte, error) {
+	if err := writeAll(conn, frame); err != nil {
+		return nil, fmt.Errorf("write guest header: %w", err)
+	}
+	if copied, err := io.CopyN(conn, body, request.Size); err != nil {
+		return nil, fmt.Errorf("copy write_file payload (%d/%d): %w", copied, request.Size, err)
+	}
+	var replyPrefix [4]byte
+	if _, err := io.ReadFull(conn, replyPrefix[:]); err != nil {
+		return nil, fmt.Errorf("read guest acknowledgement length: %w", err)
+	}
+	replyLen := binary.BigEndian.Uint32(replyPrefix[:])
+	if replyLen > maxWriteFileHeaderBytes {
+		return nil, fmt.Errorf("oversized guest acknowledgement %d", replyLen)
+	}
+	reply := make([]byte, 4+int(replyLen))
+	copy(reply, replyPrefix[:])
+	if _, err := io.ReadFull(conn, reply[4:]); err != nil {
+		return nil, fmt.Errorf("read guest acknowledgement: %w", err)
+	}
+	return reply, nil
+}
 
-		case "put":
-			// Ensure parent exists.
-			if err := os.MkdirAll(filepath.Dir(full), 0o775); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o664)
-			if err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
-				return
-			}
-			defer f.Close()
-			n, err := io.Copy(f, r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"path": clean, "bytes": n})
-
-		case "mkdir":
-			if err := os.MkdirAll(full, 0o775); err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err))
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
-
-		case "delete":
-			// Allow files or empty dirs. Recursive deletes require ?recursive=1
-			// so a one-character typo doesn't nuke a whole agent run.
-			recursive := r.URL.Query().Get("recursive") == "1"
-			var derr error
-			if recursive {
-				derr = os.RemoveAll(full)
-			} else {
-				derr = os.Remove(full)
-			}
-			if derr != nil {
-				http.Error(w, derr.Error(), httpStatusForFsErr(derr))
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+func writeAll(writer io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := writer.Write(data)
+		if n > 0 {
+			data = data[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
 		}
 	}
+	return nil
 }

@@ -25,8 +25,8 @@
 //
 // That is not merely simpler, it is safer: no new trust primitive, no signing
 // key to rotate or leak, no way for a compromised CP to mint authority it was
-// not given. Both control planes read the same Postgres, so the target reaches
-// the same verdict on the same credential. If the credential was revoked
+// not given. Global identities are replicated into each regional database;
+// the target checks the credential against its own copy. If it was revoked
 // between hops, the target rejects it — which is the correct answer.
 //
 // SCOPE: HTTP only. WebSocket and streaming upgrades are NOT tunnelled here —
@@ -39,7 +39,7 @@ import type { Context } from 'hono';
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { sandboxes, hosts } from './db/schema';
-import { myDatacenters, publicRegionForDatacenter, apiOriginForRegion } from './regions';
+import { myDatacenters, publicRegionForDatacenter, apiOriginForRegion, resolveRegionToDatacenters, listRegions } from './regions';
 
 /** Marks a request as already proxied, so two CPs cannot bounce it forever. */
 export const PROXY_HEADER = 'x-pt-proxied';
@@ -53,30 +53,73 @@ const HOP_BY_HOP = new Set([
 export type ProxyDecision =
   | { kind: 'local' }
   | { kind: 'proxy'; origin: string; region: string }
-  | { kind: 'loop'; region: string };
+  | { kind: 'loop'; region: string }
+  | { kind: 'unavailable' }
+  | { kind: 'ambiguous' };
 
 /**
  * Where should this sandbox's request be served?
  *
- * Returns 'local' whenever we cannot prove otherwise — an unknown sandbox, a
- * host with no region, or a single-region fleet. Proxying on a guess would turn
- * a 404 into a confusing round trip, and the dial guard downstream is the thing
- * that actually enforces correctness.
+ * Local rows and single-region deployments stay local. With regional routing
+ * enabled, a missing local row is checked on peers using the caller's identity.
+ * Only an exact, authorized ownership response can select a remote mutation.
  */
-export async function decideProxy(sandboxId: string, alreadyProxied: boolean): Promise<ProxyDecision> {
-  const dcs = myDatacenters();
-  if (!dcs) return { kind: 'local' };            // single-region: never proxy
+// sandbox → the datacenter of the host that runs it, remembered briefly.
+//
+// This decision runs in FRONT of every /v1/sandboxes/:id/* request on a
+// multi-region control plane. Remember local index results briefly to avoid a
+// database round trip on every operation. A sandbox never changes region
+// (migration.ts refuses it). Peer authorization results are NOT cached here:
+//   - placed sandbox → its host's region, held PLACED_TTL_MS;
+//   - unplaced (pending, no host yet) → null, held UNPLACED_TTL_MS, because the
+//     next call is likely the one right after placement.
+// Bounded like every other in-process cache here.
+const PLACED_TTL_MS = 30_000;
+const UNPLACED_TTL_MS = 1_000;
+const REGION_CACHE_CAP = 10_000;
+const regionOf = new Map<string, { region: string | null; exists: boolean; expires: number }>();
 
+async function hostRegionOf(sandboxId: string): Promise<{ region: string | null; exists: boolean }> {
+  const hit = regionOf.get(sandboxId);
+  if (hit && hit.expires > Date.now()) return hit;
   const rows = await db.execute(sql`
-    SELECT h.region AS host_region
+    SELECT COALESCE(h.region, s.region) AS host_region
       FROM ${sandboxes} s
-      JOIN ${hosts} h ON h.id = s.host_id
+      LEFT JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.id = ${sandboxId}
      LIMIT 1
   `) as Array<{ host_region: string | null }>;
+  const region = rows[0]?.host_region ?? null;
+  const exists = rows.length > 0;
+  if (regionOf.size >= REGION_CACHE_CAP) {
+    const now = Date.now();
+    for (const [k, v] of regionOf) { if (v.expires < now) regionOf.delete(k); if (regionOf.size < REGION_CACHE_CAP / 2) break; }
+    if (regionOf.size >= REGION_CACHE_CAP) regionOf.clear();
+  }
+  regionOf.set(sandboxId, { region, exists, expires: Date.now() + (region ? PLACED_TTL_MS : UNPLACED_TTL_MS) });
+  return { region, exists };
+}
 
-  const hostRegion = rows[0]?.host_region ?? null;
-  if (!hostRegion) return { kind: 'local' };     // unplaced or unknown → serve here
+/** Test-only. */
+export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); }
+
+export async function decideProxy(sandboxId: string, alreadyProxied: boolean, request?: Request): Promise<ProxyDecision> {
+  const dcs = myDatacenters();
+  if (!dcs) return { kind: 'local' };            // single-region: never proxy
+
+  const { region: hostRegion, exists } = await hostRegionOf(sandboxId);
+  if (!exists && !alreadyProxied && request && process.env.PT_REGIONAL_API === '1') {
+    // Regional sandbox rows are NOT replicated. An absent local row is not
+    // proof of a fleet-wide 404. Discover via a bounded, caller-authenticated
+    // GET before forwarding the original mutation to exactly one owner.
+    const here = new URL(request.url).origin;
+    const seen = new Set([here]);
+    const peers = listRegions().filter(r => !r.datacenters.some(dc => dcs.includes(dc)))
+      .map(r => ({ region: r.key, origin: apiOriginForRegion(r.key) }))
+      .filter(p => { if (seen.has(p.origin)) return false; seen.add(p.origin); return true; });
+    return discoverSandboxProxy(sandboxId, request, peers);
+  }
+  if (!hostRegion) return { kind: 'local' };     // local unplaced or unknown at the final hop
   if (dcs.includes(hostRegion)) return { kind: 'local' };
 
   const pub = publicRegionForDatacenter(hostRegion);
@@ -89,6 +132,48 @@ export async function decideProxy(sandboxId: string, alreadyProxied: boolean): P
   if (alreadyProxied) return { kind: 'loop', region: pub };
 
   return { kind: 'proxy', origin: apiOriginForRegion(pub), region: pub };
+}
+
+/** Read-only ownership discovery; never fan out the caller's mutation or cache
+ * an authorization verdict across callers. Sandbox write scopes imply read.
+ * Each peer re-authenticates the original bearer/cookie and enforces ownership.
+ */
+export async function discoverSandboxProxy(
+  sandboxId: string, request: Request,
+  peers: Array<{ region: string; origin: string }>, timeoutMs = 3000,
+): Promise<ProxyDecision> {
+  if (request.headers.get(PROXY_HEADER) === '1') return { kind: 'local' };
+  const headers = new Headers({ [PROXY_HEADER]: '1', accept: 'application/json' });
+  for (const name of ['authorization', 'cookie']) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  if (!headers.has('authorization') && !headers.has('cookie')) return { kind: 'local' };
+  const replies = await Promise.all(peers.map(async peer => {
+    try {
+      const response = await fetch(new URL(`/v1/sandboxes/${encodeURIComponent(sandboxId)}`, peer.origin), {
+        method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
+      });
+      // No existence disclosure for another tenant or rejected credential.
+      if ([401, 403, 404].includes(response.status)) {
+        await response.body?.cancel();
+        return { kind: 'absent' as const };
+      }
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        return { kind: 'unavailable' as const };
+      }
+      const body = await response.json() as { id?: string; region?: string };
+      if (body.id !== sandboxId || body.region !== peer.region) return { kind: 'unavailable' as const };
+      return { kind: 'proxy' as const, ...peer };
+    } catch {
+      return { kind: 'unavailable' as const };
+    }
+  }));
+  const owners = replies.filter(r => r.kind === 'proxy');
+  if (owners.length > 1) return { kind: 'ambiguous' };
+  if (replies.some(r => r.kind === 'unavailable')) return { kind: 'unavailable' };
+  return owners[0] ?? { kind: 'local' };
 }
 
 /**
@@ -110,7 +195,49 @@ export function isProxyableRequest(req: Request): boolean {
  * body and — critically — the caller's own Authorization header, which the
  * target re-authenticates itself.
  */
-export async function forwardToRegion(c: Context, origin: string): Promise<Response> {
+/** Can THIS control plane place a sandbox in `region`?
+ *
+ *  True for a single-region deployment whatever is asked for: myDatacenters() is
+ *  null there and the scheduler places on every host it can see, which is the
+ *  behaviour every caller had before a second region existed.
+ */
+export function servedHere(region: string | null | undefined): boolean {
+  const mine = myDatacenters();
+  if (!mine) return true;                 // single-region: this CP serves everything
+  if (!region) return true;               // no region asked for: placement decides locally
+  const target = resolveRegionToDatacenters(region);
+  if (!target || !target.length) return true;   // unknown region: let the normal 400 explain it
+  return target.some((dc: string) => mine.includes(dc));
+}
+
+/** Forward an already-parsed create to the region that owns it.
+ *
+ *  A create cannot reuse forwardToRegion: by the time the region is known the
+ *  handler has read the body and resolved the template, and the raw stream is
+ *  spent. So the parsed body is re-encoded. The loop guard is the same header
+ *  the per-sandbox proxy uses, and the target authenticates the caller's own
+ *  credential exactly as it would a direct call.
+ */
+export async function forwardCreateToRegion(c: Context, origin: string, body: unknown): Promise<Response> {
+  const url = new URL(c.req.raw.url);
+  const headers = new Headers();
+  c.req.raw.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) headers.set(k, v); });
+  headers.set(PROXY_HEADER, '1');
+  headers.set('content-type', 'application/json');
+  headers.delete('content-length');       // the re-encoded body is a different length
+  const upstream = await fetch(`${origin}${url.pathname}${url.search}`, {
+    method: 'POST', headers, body: JSON.stringify(body), redirect: 'manual',
+    // Preserve wire bytes with their Content-Encoding. Bun otherwise decodes
+    // the body but retains the header, so the caller tries to decode it twice.
+    decompress: false,
+  });
+  const out = new Headers();
+  upstream.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) out.set(k, v); });
+  out.set('x-pt-served-by', origin);
+  return new Response(upstream.body, { status: upstream.status, headers: out });
+}
+
+export async function forwardToRegion(c: Context, origin: string, signal?: AbortSignal): Promise<Response> {
   const src = c.req.raw;
   const url = new URL(src.url);
   const target = `${origin}${url.pathname}${url.search}`;
@@ -122,9 +249,11 @@ export async function forwardToRegion(c: Context, origin: string): Promise<Respo
   const init: RequestInit = {
     method: src.method,
     headers,
+    signal,
     // GET/HEAD must not carry a body; everything else streams through.
     body: src.method === 'GET' || src.method === 'HEAD' ? undefined : src.body,
     redirect: 'manual',
+    decompress: false,
     // Required to stream a request body rather than buffering it.
     duplex: 'half',
   } as RequestInit & { duplex: 'half' };

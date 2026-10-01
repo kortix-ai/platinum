@@ -6,8 +6,10 @@
 // SQL + Tailwind <table> markup.
 
 import { Hono } from 'hono';
+import { writeHeapSnapshot, heapSnapshotDir } from '../memoryWatch';
+import { hostname } from 'node:os';
 import { db } from '../db/client';
-import { hostCommands, hosts, sandboxes, juicefsFilesystemBootstraps } from '../db/schema';
+import { hostCommands, hosts, sandboxes } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -20,11 +22,17 @@ import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
-import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, mergeJsonConfig, patchOrgOverride, cfgBool, cfgNumber, cfgJson, cfgString, juicefsDevelopmentEnvironment, sharedVolumeLimits, sharedVolumesGranted, localVolumesEnabled, localVolumesGranted, LOCAL_VOLUME_HARD_CEILINGS, LOCAL_VOLUME_TIER_DEFAULTS, K } from '../config';
-import { readyJuicefsConfigFingerprint, juicefsBootstrapConfigFingerprint, JUICEFS_VOLUME_WIRE_VERSION } from '../juicefsHostCapability';
-import { JuicefsHeartbeatMetrics } from './hosts';
-import { aggregateJuicefsDependencyProbe, freshJuicefsV2Metrics } from '../juicefsAdminHealth';
+import { isPublicRegion, listRegions, publicRegionForDatacenter } from '../regions';
+import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
+import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
+import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
+import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
+import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
+import { hostHealthGate, ramAllocRatio, cpuAllocRatio } from '../scheduler';
+import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K } from '../config';
+import { meteringSourceStatus } from '../openmeter/meteringSource';
+import { WIRED_METERS } from '../openmeter/contract';
+import { usageExportDiagnostics } from '../openmeter/runtime';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
@@ -36,6 +44,8 @@ import { invalidateOrgSuspension } from '../orgSuspension';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
+import { reapArchiveTarballs } from '../archiveTarballReap';
+import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
 
 // How long an admin analytics aggregate stays servable. These endpoints read
@@ -223,139 +233,40 @@ function zodMessage(e: any): string {
   return field ? `${field}: ${first.message}` : String(first.message);
 }
 
-// The only tier/organization fields this surface can change.  Keeping this
-// list centralized does two things: it prevents a new Local/object-FUSE field
-// from accidentally becoming writable through the JuiceFS panel, and gives
-// merge regression tests a stable boundary to pin.
-export const JUICEFS_LIMIT_FIELDS = [
-  'juicefsVolumeMaxCount', 'juicefsVolumeMaxSizeGiB', 'juicefsVolumeMaxTotalGiB',
-  'juicefsVolumeMaxInodes', 'juicefsVolumeMaxSnapshotsPerVolume',
-  'juicefsSnapshotMaxTotalGiB', 'juicefsSnapshotMaxTotalInodes', 'juicefsSnapshotRetentionDays',
-  'juicefsVolumeMaxMountedPerSandbox', 'juicefsVolumeMaxRwAttachments',
-  'juicefsVolumeCreatePerMinute', 'juicefsVolumeCreatePerHour',
-  'juicefsVolumeSnapshotPerTenMinutes', 'juicefsVolumeSnapshotPerDay',
-  // Canonical bare repositories live outside /orgs/<org>/volumes. Their
-  // capacity therefore has an explicit, independently-admitted policy.
-  'juicefsGitProjectMaxCount', 'juicefsGitProjectMaxSizeGiB',
-  'juicefsGitProjectMaxTotalGiB', 'juicefsGitProjectMaxInodes',
-] as const;
-
-type JuicefsLimitField = typeof JUICEFS_LIMIT_FIELDS[number];
-type JuicefsLimitPatch = Partial<Record<JuicefsLimitField, number>> & { juicefsVolumeAllowRwMount?: boolean };
-
-const juicefsLimitPatchShape: Record<string, z.ZodTypeAny> = Object.fromEntries(
-  JUICEFS_LIMIT_FIELDS.map((field) => [field, z.number().int().min(0).max(100_000_000).optional()]),
-);
-juicefsLimitPatchShape.juicefsVolumeAllowRwMount = z.boolean().optional();
-const JuicefsLimitPatchBody = z.object(juicefsLimitPatchShape).strict().refine(
-  (value) => Object.keys(value).length > 0,
-  'at least one JuiceFS limit is required',
-);
-
-/** Merge only JuiceFS tier fields, preserving every other product's keys. */
-export function mergeJuicefsTierConfig(
-  current: Record<string, unknown>, tier: string, patch: JuicefsLimitPatch,
-): Record<string, unknown> {
-  const existing = current[tier];
-  const previous = existing && typeof existing === 'object' && !Array.isArray(existing)
-    ? existing as Record<string, unknown>
-    : {};
-  const own: Record<string, unknown> = {};
-  for (const field of JUICEFS_LIMIT_FIELDS) if (patch[field] !== undefined) own[field] = patch[field];
-  if (patch.juicefsVolumeAllowRwMount !== undefined) own.juicefsVolumeAllowRwMount = patch.juicefsVolumeAllowRwMount;
-  return { ...current, [tier]: { ...previous, ...own } };
-}
-
-/** Merge/grant/reset only JuiceFS organization override fields. */
-export function mergeJuicefsOrgOverride(
-  current: Record<string, unknown>, orgId: string,
-  change: { grant?: boolean; patch?: JuicefsLimitPatch; reset?: boolean },
-): Record<string, unknown> {
-  const existing = current[orgId];
-  const next: Record<string, unknown> = existing && typeof existing === 'object' && !Array.isArray(existing)
-    ? { ...(existing as Record<string, unknown>) }
-    : {};
-  if (change.reset) {
-    for (const field of JUICEFS_LIMIT_FIELDS) delete next[field];
-    delete next.juicefsVolumeAllowRwMount;
-  }
-  if (change.patch) {
-    for (const field of JUICEFS_LIMIT_FIELDS) if (change.patch[field] !== undefined) next[field] = change.patch[field];
-    if (change.patch.juicefsVolumeAllowRwMount !== undefined) next.juicefsVolumeAllowRwMount = change.patch.juicefsVolumeAllowRwMount;
-  }
-  if (change.grant !== undefined) next.juicefsVolumes = change.grant;
-  // Do not leave an empty phantom org override after a reset. A disabled grant
-  // is intentionally material: it is an explicit revocation and remains.
-  const nextMap = { ...current };
-  if (Object.keys(next).length) nextMap[orgId] = next;
-  else delete nextMap[orgId];
-  return nextMap;
-}
-
-function publicJuicefsConfigMap(source: unknown): Record<string, unknown> {
-  const inMap = source && typeof source === 'object' && !Array.isArray(source) ? source as Record<string, unknown> : {};
-  const out: Record<string, unknown> = {};
-  for (const [id, raw] of Object.entries(inMap)) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    const row = raw as Record<string, unknown>;
-    const safe: Record<string, unknown> = {};
-    for (const field of JUICEFS_LIMIT_FIELDS) if (typeof row[field] === 'number') safe[field] = row[field];
-    if (typeof row.juicefsVolumeAllowRwMount === 'boolean') safe.juicefsVolumeAllowRwMount = row.juicefsVolumeAllowRwMount;
-    if (typeof row.juicefsVolumes === 'boolean') safe.juicefsVolumes = row.juicefsVolumes;
-    if (Object.keys(safe).length) out[id] = safe;
-  }
-  return out;
-}
-
-const JuicefsFlagsBody = z.object({
-  juicefsVolumesEnabled: z.boolean().optional(),
-  juicefsMultiRwEnabled: z.boolean().optional(),
-  juicefsSnapshotsEnabled: z.boolean().optional(),
-  juicefsGitWorkspacesEnabled: z.boolean().optional(),
-  juicefsBillingEvidenceEnabled: z.boolean().optional(),
-}).strict().refine((value) => Object.keys(value).length > 0, 'at least one flag is required');
-const JuicefsOrgBody = z.object({
-  grant: z.boolean().optional(),
-  limits: JuicefsLimitPatchBody.optional(),
-  resetLimits: z.boolean().optional(),
-}).strict().refine((value) => value.grant !== undefined || value.limits !== undefined || value.resetLimits === true, 'grant, limits, or resetLimits is required');
-
-// This is intentionally an Admin-only verification lookup, not a billing API.
-// It proves that one already-verified host operation produced one durable
-// observe-only sample/outbox entry without disclosing measured values, project
-// names, volume names, paths, storage coordinates, or a future delivery URL.
-const JuicefsEvidenceQuery = z.object({
-  kind: z.enum(['volume', 'git']),
-  org_id: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
-  source_operation_id: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/),
-}).strict();
-
-export function redactedJuicefsEvidence(
-  kind: 'volume' | 'git',
-  sampleCountValue: unknown,
-  outboxStateValue: unknown,
-): { kind: 'volume' | 'git'; present: boolean; sample_count: number; outbox_state: 'pending' | 'delivering' | 'delivered' | null; delivered: boolean } {
-  const count = Number(sampleCountValue);
-  // Source operation IDs are unique in each stream. Keep the response bounded
-  // while preserving a duplicate/corruption signal as count=2 rather than
-  // accidentally presenting it as one valid fixture receipt.
-  const sampleCount = Number.isSafeInteger(count) ? Math.max(0, Math.min(2, count)) : 0;
-  const outboxState = typeof outboxStateValue === 'string' && ['pending', 'delivering', 'delivered'].includes(outboxStateValue)
-    ? outboxStateValue as 'pending' | 'delivering' | 'delivered' : null;
-  return {
-    kind,
-    present: sampleCount === 1,
-    sample_count: sampleCount,
-    outbox_state: outboxState,
-    delivered: outboxState === 'delivered',
-  };
-}
-
 // Business-key charset for admin credit adjustments (POST /orgs/:id/credits) —
 // restricted so it stays greppable in the ledger. Shared between the body
 // field (validated by zod at the route) and the `Idempotency-Key` header
 // (which zod never sees, since headers aren't part of the parsed body).
+type RedundantCopyReaper = (o: { dryRun: boolean; limit?: number }) => Promise<{
+  gate: { ok: true } | { ok: false; reason: string };
+  candidates: number; deleted: number; bytes: number; skipped: number; unresolved: number; failed: number;
+}>;
+
+/** Shared body of the two redundant-copy reap routes: admin only, dryRun defaults TRUE, audited. */
+async function reapRoute(c: any, kind: 'archive_tarballs' | 'archived_backups', reap: RedundantCopyReaper) {
+  const auth = c.get('auth');
+  if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+  const Body = z.object({ dryRun: z.boolean().default(true), limit: z.number().int().positive().max(1000).optional() });
+  let body: z.infer<typeof Body>;
+  try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+  catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+  let res: Awaited<ReturnType<RedundantCopyReaper>>;
+  try { res = await reap(body); }
+  catch (e: any) { return c.json({ error: e?.message ?? 'reap failed' }, 503); }
+  await auditRaw({
+    orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+    action: `admin.${kind}_reaped`, resourceType: 'sandbox', resourceId: null,
+    actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+    metadata: { dry_run: body.dryRun, ...res },
+  }, { sync: true });
+  return c.json({ dry_run: body.dryRun, ...res, tib: +(res.bytes / 1024 ** 4).toFixed(3) });
+}
+
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
+
+// One heap walk at a time per colour: two concurrent walks double an
+// event-loop pause that is already the expensive part of this endpoint.
+let heapSnapshotInFlight = false;
 
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -363,328 +274,48 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
-  // Development-only JuiceFS operator projection. This endpoint intentionally
-  // has no metadata URL, database role/credentials, object storage coordinate,
-  // host filesystem root, cache directory or tenant file/path. The browser
-  // receives only admission state and bounded aggregate health.
-  .get('/juicefs.json', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) {
-      return c.json({ development_only: true, state: 'unavailable', reason: 'development_environment_required' });
+  // POST /internal/admin/heap-snapshot — take one NOW, on this colour.
+  //
+  // WHY THIS EXISTS. memoryWatch takes a snapshot on its own thresholds, and on
+  // 2026-09-23 those thresholds were wrong for the leak prod actually had: the
+  // gate reads external bytes, external sat at roughly half of RSS, and the
+  // process handed itself over ~62 times a day without ever writing one. The
+  // only way to get a snapshot off a live control plane was to change a
+  // constant and ship it through three lanes. That is too long a loop for a
+  // question an operator can ask in one request, so this endpoint is the loop.
+  //
+  // COST, stated because the caller is paying it: generateHeapSnapshot walks
+  // the whole heap and BLOCKS the event loop while it does. On a 3.5 GB process
+  // that is seconds, not milliseconds — every in-flight request on this colour
+  // waits. One at a time (the flag below), and never on a schedule: that is
+  // what the memoryWatch trigger is for.
+  //
+  // It lands in HEAP_SNAPSHOT_DIR under the same retention as the automatic
+  // ones, so this cannot fill the disk: writeHeapSnapshot prunes to
+  // HEAP_SNAPSHOT_KEEP. Analyse with `bun scripts/heap-holders.ts <path>`.
+  .post('/heap-snapshot', async (c) => {
+    if (heapSnapshotInFlight) {
+      return c.json({ error: 'a heap snapshot is already being written on this colour', code: 'conflict' }, 409);
     }
-    const [bootstrap] = await db.select({
-      state: juicefsFilesystemBootstraps.state,
-      filesystemName: juicefsFilesystemBootstraps.filesystemName,
-      filesystemUuid: juicefsFilesystemBootstraps.filesystemUuid,
-      bootstrapConfigFingerprint: juicefsFilesystemBootstraps.bootstrapConfigFingerprint,
-      storageIdentityHash: juicefsFilesystemBootstraps.storageIdentityHash,
-      bootstrapOwnerHostId: juicefsFilesystemBootstraps.bootstrapOwnerHostId,
-      leaseExpiresAt: juicefsFilesystemBootstraps.leaseExpiresAt,
-      updatedAt: juicefsFilesystemBootstraps.updatedAt,
-      completedAt: juicefsFilesystemBootstraps.completedAt,
-    }).from(juicefsFilesystemBootstraps)
-      .where(eq(juicefsFilesystemBootstraps.namespace, 'development')).limit(1);
-    const expectedFingerprint = await readyJuicefsConfigFingerprint();
-    const expectedBootstrapFingerprint = juicefsBootstrapConfigFingerprint();
-    const expectedStorageIdentityHash = bootstrap?.storageIdentityHash && /^[0-9a-f]{64}$/.test(bootstrap.storageIdentityHash)
-      ? bootstrap.storageIdentityHash : null;
-    const rawHosts: any = await db.execute(sql`
-      SELECT id, state, last_heartbeat, juicefs_volume_v, juicefs_config_fingerprint,
-             juicefs_bootstrap_v, juicefs_bootstrap_config_fingerprint,
-             juicefs_storage_identity_hash,
-             juicefs_git_v, juicefs_snapshot_v, metadata
-        FROM hosts
-       WHERE state <> 'gone'
-       ORDER BY id
-       LIMIT 200`);
-    const now = Date.now();
-    const projectMetric = (raw: any) => {
-      // Metadata is not an authority boundary.  Validate the whole strict v1
-      // payload again before projecting any field from an older/corrupt row;
-      // a partial counter set is unavailable, not a misleading row of zeroes.
-      const parsed = JuicefsHeartbeatMetrics.safeParse(raw);
-      if (!parsed.success) return null;
-      const metrics = parsed.data;
-      return {
-        wire_version: metrics.version,
-        mount_healthy: metrics.mountHealthy, cache_pressure: metrics.cachePressure, cache_free_bytes: metrics.cacheFreeBytes,
-        active_attachments: metrics.activeAttachments,
-        commands: metrics.commands, command_errors: metrics.commandErrors,
-        command_latency_micros: metrics.commandLatencyMicros,
-        metadata_ops: metrics.metadataOps, metadata_errors: metrics.metadataErrors,
-        metadata_latency_micros: metrics.metadataLatencyMicros, object_store_errors: metrics.objectStoreErrors,
-        quota_reconciliations: metrics.quotaReconciliations, quota_drift: metrics.quotaDrift,
-        attach_ops: metrics.attachOps, detach_ops: metrics.detachOps, snapshot_ops: metrics.snapshotOps,
-        git_ops: metrics.gitOps, recovery_failures: metrics.recoveryFailures,
-        active_clients: metrics.version === 2 ? metrics.activeClients : null,
-        cache_used_bytes: metrics.version === 2 ? metrics.cacheUsedBytes : null,
-        cache_configured_bytes: metrics.version === 2 ? metrics.cacheConfiguredBytes : null,
-        metadata_db_healthy: metrics.version === 2 ? metrics.metadataDbHealthy : null,
-        metadata_db_age_ms: metrics.version === 2 ? metrics.metadataDbAgeMillis : null,
-        object_store_healthy: metrics.version === 2 ? metrics.objectStoreHealthy : null,
-        object_store_age_ms: metrics.version === 2 ? metrics.objectStoreAgeMillis : null,
-        mount_recovery_attempts: metrics.version === 2 ? metrics.mountRecoveryAttempts : null,
-        mount_recovery_successes: metrics.version === 2 ? metrics.mountRecoverySuccesses : null,
-        attach_latency_micros: metrics.version === 2 ? metrics.attachLatencyMicros : null,
-        attach_failures: metrics.version === 2 ? metrics.attachFailures : null,
-        detach_latency_micros: metrics.version === 2 ? metrics.detachLatencyMicros : null,
-        detach_failures: metrics.version === 2 ? metrics.detachFailures : null,
-        snapshot_latency_micros: metrics.version === 2 ? metrics.snapshotLatencyMicros : null,
-        snapshot_failures: metrics.version === 2 ? metrics.snapshotFailures : null,
-        git_latency_micros: metrics.version === 2 ? metrics.gitLatencyMicros : null,
-        git_failures: metrics.version === 2 ? metrics.gitFailures : null,
-      };
-    };
-    const hostProjection = (rawHosts as any[]).map((host) => {
-      const heartbeatMs = host.last_heartbeat ? new Date(host.last_heartbeat).getTime() : NaN;
-      const heartbeatAgeS = Number.isFinite(heartbeatMs) ? Math.max(0, Math.floor((now - heartbeatMs) / 1000)) : null;
-      const sampleAt = typeof host.metadata?.juicefsMetricsAt === 'string' ? Date.parse(host.metadata.juicefsMetricsAt) : NaN;
-      const metricsAgeS = Number.isFinite(sampleAt) ? Math.max(0, Math.floor((now - sampleAt) / 1000)) : null;
-      const metrics = projectMetric(host.metadata?.juicefsMetrics);
-      const fresh = heartbeatAgeS !== null && heartbeatAgeS <= 60;
-      const sampleFresh = metricsAgeS !== null && metricsAgeS <= 60;
-      const storageIdentityHash = typeof host.juicefs_storage_identity_hash === 'string' && /^[0-9a-f]{64}$/.test(host.juicefs_storage_identity_hash)
-        ? host.juicefs_storage_identity_hash : null;
-      let compatibility = 'unavailable';
-      if (!expectedFingerprint) compatibility = 'unavailable';
-      else if (!fresh) compatibility = 'stale';
-      else if (host.juicefs_volume_v !== JUICEFS_VOLUME_WIRE_VERSION) compatibility = 'incompatible';
-      else if (host.juicefs_config_fingerprint !== expectedFingerprint) compatibility = 'mismatched';
-      // The full mount fingerprint already protects scheduling, but this
-      // separate audit projection must not call a host compatible until its
-      // heartbeat also proves the exact bootstrap storage namespace hash.
-      else if (!expectedStorageIdentityHash || !storageIdentityHash) compatibility = 'unavailable';
-      else if (storageIdentityHash !== expectedStorageIdentityHash) compatibility = 'storage_mismatched';
-      else if (!sampleFresh || !metrics) compatibility = 'unavailable';
-      else if (!metrics.mount_healthy || metrics.cache_pressure) compatibility = 'degraded';
-      else compatibility = 'compatible';
-      return {
-        id: host.id, state: host.state, heartbeat_age_s: heartbeatAgeS,
-        juicefs_bootstrap_v: host.juicefs_bootstrap_v ?? 0,
-        bootstrap_carrier: !expectedBootstrapFingerprint ? 'unavailable'
-          : !fresh ? 'stale'
-            : host.juicefs_bootstrap_v !== 1 ? 'incompatible'
-              : host.juicefs_bootstrap_config_fingerprint !== expectedBootstrapFingerprint ? 'mismatched'
-                : 'compatible',
-        juicefs_volume_v: host.juicefs_volume_v ?? 0,
-        juicefs_git_v: host.juicefs_git_v ?? 0, juicefs_snapshot_v: host.juicefs_snapshot_v ?? 0,
-        // Hash only. The host derives this from its root-only carrier; no
-        // storage endpoint, bucket, physical prefix, project ID, or secret is
-        // read by or returned from the control plane.
-        storage_identity_hash: storageIdentityHash,
-        compatibility, metrics_age_s: metricsAgeS, metrics,
-      };
-    });
-    // A heartbeat and its metrics are independent observations.  Do not let a
-    // stale V2 sample turn an old dependency result into either "healthy" or
-    // "degraded" in the admin rail.  A host that has not supplied a fresh
-    // probe is simply unavailable until its next bounded heartbeat.
-    const freshV2Metrics = freshJuicefsV2Metrics(hostProjection.map((host) => ({
-      heartbeatAgeS: host.heartbeat_age_s,
-      metricsAgeS: host.metrics_age_s,
-      metrics: host.metrics ? {
-        version: host.metrics.wire_version,
-        commands: host.metrics.commands, commandErrors: host.metrics.command_errors, commandLatencyMicros: host.metrics.command_latency_micros,
-        metadataOps: host.metrics.metadata_ops, metadataErrors: host.metrics.metadata_errors, metadataLatencyMicros: host.metrics.metadata_latency_micros,
-        objectStoreErrors: host.metrics.object_store_errors, quotaReconciliations: host.metrics.quota_reconciliations, quotaDrift: host.metrics.quota_drift,
-        attachOps: host.metrics.attach_ops, detachOps: host.metrics.detach_ops, snapshotOps: host.metrics.snapshot_ops, gitOps: host.metrics.git_ops,
-        recoveryFailures: host.metrics.recovery_failures, activeAttachments: host.metrics.active_attachments, cacheFreeBytes: host.metrics.cache_free_bytes,
-        cachePressure: host.metrics.cache_pressure, mountHealthy: host.metrics.mount_healthy,
-        ...(host.metrics.wire_version === 2 ? {
-          cacheUsedBytes: host.metrics.cache_used_bytes, cacheConfiguredBytes: host.metrics.cache_configured_bytes,
-          metadataDbHealthy: host.metrics.metadata_db_healthy, metadataDbAgeMillis: host.metrics.metadata_db_age_ms,
-          objectStoreHealthy: host.metrics.object_store_healthy, objectStoreAgeMillis: host.metrics.object_store_age_ms,
-          activeClients: host.metrics.active_clients, mountRecoveryAttempts: host.metrics.mount_recovery_attempts,
-          mountRecoverySuccesses: host.metrics.mount_recovery_successes, attachLatencyMicros: host.metrics.attach_latency_micros,
-          attachFailures: host.metrics.attach_failures, detachLatencyMicros: host.metrics.detach_latency_micros,
-          detachFailures: host.metrics.detach_failures, snapshotLatencyMicros: host.metrics.snapshot_latency_micros,
-          snapshotFailures: host.metrics.snapshot_failures, gitLatencyMicros: host.metrics.git_latency_micros, gitFailures: host.metrics.git_failures,
-        } : {}),
-      } as any : null,
-    })));
-    const aggregateProbe = (field: 'metadata_db_healthy' | 'object_store_healthy', age: 'metadata_db_age_ms' | 'object_store_age_ms') => {
-      return aggregateJuicefsDependencyProbe(freshV2Metrics,
-        field === 'metadata_db_healthy' ? 'metadataDbHealthy' : 'objectStoreHealthy',
-        age === 'metadata_db_age_ms' ? 'metadataDbAgeMillis' : 'objectStoreAgeMillis');
-    };
-    const summaryRows: any = await db.execute(sql`
-      SELECT
-        (SELECT count(*)::int FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS volume_count,
-        (SELECT count(*)::int FROM volume_attachments WHERE driver = 'juicefs' AND state IN ('pending', 'attached', 'detaching')) AS active_attachments,
-        (SELECT count(*)::int FROM volume_attachments WHERE driver = 'juicefs' AND state = 'attached' AND mode = 'rw') AS active_rw_attachments,
-        -- Do not call the emergency lock converged until every pre-existing
-        -- RW export has a positive quiesce/detach receipt. Stale/uncertain
-        -- hosts intentionally remain in this observable outstanding count.
-        (SELECT count(*)::int FROM volume_attachments WHERE driver = 'juicefs' AND mode = 'rw' AND detached_at IS NULL AND state IN ('attached', 'detaching')) AS emergency_rw_outstanding,
-        (SELECT count(*)::int FROM juicefs_volume_operations WHERE kind = 'quiesce' AND state IN ('pending', 'dispatched')) AS emergency_quiescing,
-        (SELECT count(*)::int FROM juicefs_volume_operations WHERE kind = 'quiesce' AND state = 'uncertain') AS emergency_quiesce_uncertain,
-        (SELECT COALESCE(sum(usage_bytes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS logical_bytes,
-        (SELECT COALESCE(sum(usage_inodes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS logical_inodes,
-        (SELECT COALESCE(sum(usage_drift_bytes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS usage_drift_bytes,
-        (SELECT COALESCE(sum(usage_drift_inodes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS usage_drift_inodes,
-        (SELECT COALESCE(sum(quota_drift_bytes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS quota_drift_bytes,
-        (SELECT COALESCE(sum(quota_drift_inodes), 0)::bigint FROM volumes WHERE driver = 'juicefs' AND deleted_at IS NULL) AS quota_drift_inodes,
-        (SELECT count(*)::int FROM volume_snapshots WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS ready_snapshots,
-        (SELECT COALESCE(sum(logical_bytes), 0)::bigint FROM volume_snapshots WHERE driver = 'juicefs' AND state = 'ready' AND deleted_at IS NULL) AS snapshot_logical_bytes,
-        (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain') AS uncertain_operations,
-        (SELECT count(*)::int FROM juicefs_volume_operations WHERE state = 'uncertain' AND manual_required_at IS NOT NULL) AS manual_required_operations,
-        (SELECT count(*)::int FROM juicefs_host_enrollments WHERE state = 'uncertain') AS uncertain_enrollments,
-        (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state <> 'deleted') AS git_workspaces,
-        (SELECT count(*)::int FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND state IN ('retained', 'deleting')) AS git_retained_workspaces,
-        (SELECT min(retention_until) FROM juicefs_git_workspaces WHERE deleted_at IS NULL AND retention_until IS NOT NULL) AS git_next_retention_until,
-        (SELECT count(*)::int FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_projects,
-        (SELECT COALESCE(sum(quota_bytes), 0)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_quota_bytes,
-        (SELECT COALESCE(sum(inode_quota), 0)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_inode_quota,
-        -- These remain NULL until a host returns the strict project quota/status
-        -- receipt. Project bare usage is never inferred from a volume sample.
-        (SELECT sum(logical_bytes)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted' AND logical_bytes IS NOT NULL) AS git_logical_bytes,
-        (SELECT sum(logical_inodes)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted' AND logical_inodes IS NOT NULL) AS git_logical_inodes,
-        (SELECT COALESCE(sum(usage_drift_bytes), 0)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_usage_drift_bytes,
-        (SELECT COALESCE(sum(usage_drift_inodes), 0)::bigint FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_usage_drift_inodes,
-        (SELECT max(usage_reconciled_at) FROM juicefs_git_projects WHERE deleted_at IS NULL AND state <> 'deleted') AS git_usage_reconciled_at,
-        (SELECT count(*)::int FROM juicefs_usage_evidence_samples) AS billing_evidence_samples,
-        (SELECT count(*)::int FROM juicefs_usage_evidence_outbox WHERE state = 'pending') AS billing_evidence_outbox_pending,
-        (SELECT count(*)::int FROM juicefs_usage_evidence_outbox WHERE state = 'delivering') AS billing_evidence_outbox_delivering,
-        (SELECT count(*)::int FROM juicefs_usage_evidence_outbox WHERE state = 'delivered') AS billing_evidence_outbox_delivered,
-        (SELECT max(observed_at) FROM juicefs_usage_evidence_samples) AS billing_evidence_last_observed_at,
-        (SELECT count(*)::int FROM juicefs_usage_evidence_watermarks WHERE cleanup_confirmed_at IS NOT NULL) AS billing_evidence_cleanup_confirmed,
-        -- Canonical bare repositories have their own observe-only stream. Do
-        -- not add these samples to a volume total: a project has no volume
-        -- owner and worktree bytes are already accounted by /live usage.
-        (SELECT count(*)::int FROM juicefs_git_usage_evidence_samples) AS git_billing_evidence_samples,
-        (SELECT count(*)::int FROM juicefs_git_usage_evidence_outbox WHERE state = 'pending') AS git_billing_evidence_outbox_pending,
-        (SELECT count(*)::int FROM juicefs_git_usage_evidence_outbox WHERE state = 'delivered') AS git_billing_evidence_outbox_delivered,
-        (SELECT max(observed_at) FROM juicefs_git_usage_evidence_samples) AS git_billing_evidence_last_observed_at,
-        (SELECT count(*)::int FROM juicefs_git_usage_evidence_watermarks WHERE cleanup_confirmed_at IS NOT NULL) AS git_billing_evidence_cleanup_confirmed`);
-    const summary = summaryRows?.[0] ?? {};
-    const uncertain: any = await db.execute(sql`
-      SELECT id, kind, state, volume_id, target_volume_id, attachment_id, snapshot_id,
-             host_id, attempt, manual_required_at, manual_resolution, created_at, updated_at
-        FROM juicefs_volume_operations
-       WHERE state = 'uncertain'
-       ORDER BY updated_at DESC
-       LIMIT 50`);
-    return c.json({
-      development_only: true,
-      flags: {
-        juicefs_volumes_enabled: cfgBool(K.JUICEFS_VOLUMES_ENABLED),
-        juicefs_multi_rw_enabled: cfgBool(K.JUICEFS_MULTI_RW_ENABLED),
-        juicefs_snapshots_enabled: cfgBool(K.JUICEFS_SNAPSHOTS_ENABLED),
-        juicefs_git_workspaces_enabled: cfgBool(K.JUICEFS_GIT_WORKSPACES_ENABLED),
-        // Observe-only: not wallet settlement, pricing, physical S3 usage, or
-        // sandbox-rootfs billing. The count below is safe aggregate health.
-        juicefs_billing_evidence_enabled: cfgBool(K.JUICEFS_BILLING_EVIDENCE_ENABLED),
-        emergency_write_lock: cfgBool(K.JUICEFS_EMERGENCY_WRITE_LOCK),
-      },
-      tiers: publicJuicefsConfigMap(cfgJson(K.TIERS)),
-      org_overrides: publicJuicefsConfigMap(cfgJson(K.ORG_OVERRIDES)),
-      bootstrap: bootstrap ? {
-        state: bootstrap.state, filesystem_name: bootstrap.filesystemName,
-        uuid_recorded: Boolean(bootstrap.filesystemUuid), owner_host_id: bootstrap.bootstrapOwnerHostId,
-        storage_identity_hash: bootstrap.storageIdentityHash ?? null,
-        lease_expires_at: bootstrap.leaseExpiresAt, updated_at: bootstrap.updatedAt, completed_at: bootstrap.completedAt,
-      } : { state: 'uninitialized', uuid_recorded: false },
-      // V1 hosts do not prove dependency probes. V2 reports only bounded
-      // host-global health/age—not a URL, database role, bucket or endpoint.
-      metadata_database: aggregateProbe('metadata_db_healthy', 'metadata_db_age_ms'),
-      object_storage: aggregateProbe('object_store_healthy', 'object_store_age_ms'),
-      expected_fingerprint_recorded: Boolean(expectedFingerprint),
-      hosts: hostProjection,
-      summary,
-      uncertain_operations: uncertain,
-    });
-  })
-
-  // Exact fixture proof for the Development acceptance verifier. The source
-  // operation is an opaque stable ID; this response never returns its raw
-  // payload/result, any logical-byte value, or an outbox delivery destination.
-  .get('/juicefs/evidence.json', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) {
-      return c.json({ development_only: true, state: 'unavailable', reason: 'development_environment_required' }, 404);
+    heapSnapshotInFlight = true;
+    const t0 = performance.now();
+    try {
+      const dir = heapSnapshotDir();
+      const path = await writeHeapSnapshot(dir);
+      const ms = Math.round(performance.now() - t0);
+      // Audited on BOTH outcomes, and deliberately not only the success: this
+      // call blocks the event loop of a serving control plane for seconds, so
+      // "who paused prod at 16:46, and did they get anything for it" has to be
+      // answerable afterwards. A failed walk costs the same pause as a good one.
+      await audit(c, 'cp.heap_snapshot', {
+        resourceType: 'process', resourceId: hostname(),
+        metadata: { dir, ms, written: path !== null },
+      });
+      if (!path) return c.json({ error: 'the runtime did not produce a heap snapshot', dir, ms }, 503);
+      return c.json({ path, ms, analyse: `bun scripts/heap-holders.ts ${path}` });
+    } finally {
+      heapSnapshotInFlight = false;
     }
-    const parsed = JuicefsEvidenceQuery.safeParse(c.req.query());
-    if (!parsed.success) return c.json({ error: zodMessage(parsed.error), code: 'bad_request' }, 400);
-    const input = parsed.data;
-    const rows: any = input.kind === 'volume'
-      ? await db.execute(sql`
-          SELECT count(s.id)::int AS sample_count, max(o.state) AS outbox_state
-            FROM juicefs_usage_evidence_samples s
-            LEFT JOIN juicefs_usage_evidence_outbox o ON o.sample_id = s.id
-           WHERE s.org_id = ${input.org_id} AND s.source_operation_id = ${input.source_operation_id}`)
-      : await db.execute(sql`
-          SELECT count(s.id)::int AS sample_count, max(o.state) AS outbox_state
-            FROM juicefs_git_usage_evidence_samples s
-            LEFT JOIN juicefs_git_usage_evidence_outbox o ON o.sample_id = s.id
-           WHERE s.org_id = ${input.org_id} AND s.source_operation_id = ${input.source_operation_id}`);
-    const row = rows?.[0] ?? {};
-    return c.json({
-      org_id: input.org_id,
-      source_operation_id: input.source_operation_id,
-      evidence: redactedJuicefsEvidence(input.kind, row.sample_count, row.outbox_state),
-    });
-  })
-
-  .put('/juicefs/flags', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
-    let body: z.infer<typeof JuicefsFlagsBody>;
-    try { body = JuicefsFlagsBody.parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
-    const auth = c.get('auth'); const actor = auth?.apiKeyId ?? auth?.role ?? 'admin';
-    const candidates: Array<[string, boolean | undefined]> = [
-      [K.JUICEFS_VOLUMES_ENABLED, body.juicefsVolumesEnabled],
-      [K.JUICEFS_MULTI_RW_ENABLED, body.juicefsMultiRwEnabled],
-      [K.JUICEFS_SNAPSHOTS_ENABLED, body.juicefsSnapshotsEnabled],
-      [K.JUICEFS_GIT_WORKSPACES_ENABLED, body.juicefsGitWorkspacesEnabled],
-      [K.JUICEFS_BILLING_EVIDENCE_ENABLED, body.juicefsBillingEvidenceEnabled],
-    ];
-    const writes: Array<[string, boolean]> = candidates.filter((pair): pair is [string, boolean] => typeof pair[1] === 'boolean');
-    try {
-      for (const [key, value] of writes) await setConfig(key, value, actor);
-      await audit(c, 'juicefs.admin_flags_updated', { resourceType: 'config', resourceId: 'juicefs', metadata: { keys: writes.map(([key]) => key) } });
-      return c.json({ ok: true });
-    } catch (e: any) { return c.json({ error: e?.message ?? 'unable to update flags' }, 400); }
-  })
-
-  .put('/juicefs/emergency-write-lock', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
-    let body: { enabled: boolean };
-    try { body = z.object({ enabled: z.boolean() }).strict().parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
-    const auth = c.get('auth');
-    try {
-      await setConfig(K.JUICEFS_EMERGENCY_WRITE_LOCK, body.enabled, auth?.apiKeyId ?? auth?.role ?? 'admin');
-      await audit(c, 'juicefs.admin_emergency_write_lock', { resourceType: 'config', resourceId: K.JUICEFS_EMERGENCY_WRITE_LOCK, metadata: { enabled: body.enabled } });
-      return c.json({ ok: true, enabled: body.enabled });
-    } catch (e: any) { return c.json({ error: e?.message ?? 'unable to update write lock' }, 400); }
-  })
-
-  .put('/juicefs/tiers/:tier', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
-    const tier = c.req.param('tier');
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(tier)) return c.json({ error: 'invalid tier' }, 400);
-    let patch: JuicefsLimitPatch;
-    try { patch = JuicefsLimitPatchBody.parse(await c.req.json()) as JuicefsLimitPatch; } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
-    const auth = c.get('auth');
-    try {
-      const { value } = await mergeJsonConfig(K.TIERS, auth?.apiKeyId ?? auth?.role ?? 'admin', (current) => mergeJuicefsTierConfig(current, tier, patch));
-      await audit(c, 'juicefs.admin_tier_limits_updated', { resourceType: 'config', resourceId: `juicefs-tier:${tier}`, metadata: { fields: Object.keys(patch) } });
-      return c.json({ ok: true, tier, limits: publicJuicefsConfigMap(value)[tier] ?? {} });
-    } catch (e: any) { return c.json({ error: e?.message ?? 'unable to update tier limits' }, 400); }
-  })
-
-  .put('/juicefs/orgs/:orgId', async (c) => {
-    if (!juicefsDevelopmentEnvironment()) return c.json({ error: 'JuiceFS administration is Development-only' }, 404);
-    const orgId = c.req.param('orgId');
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid organization id' }, 400);
-    let body: z.infer<typeof JuicefsOrgBody>;
-    try { body = JuicefsOrgBody.parse(await c.req.json()); } catch (e: any) { return c.json({ error: zodMessage(e) }, 400); }
-    const [org] = await db.select({ id: bauthOrganization.id }).from(bauthOrganization).where(eq(bauthOrganization.id, orgId)).limit(1);
-    if (!org) return c.json({ error: 'organization not found' }, 404);
-    const auth = c.get('auth');
-    try {
-      const { value } = await mergeJsonConfig(K.ORG_OVERRIDES, auth?.apiKeyId ?? auth?.role ?? 'admin', (current) =>
-        mergeJuicefsOrgOverride(current, orgId, { grant: body.grant, patch: body.limits as JuicefsLimitPatch | undefined, reset: body.resetLimits === true }),
-      );
-      await audit(c, 'juicefs.admin_org_override_updated', { resourceType: 'organization', resourceId: orgId, metadata: { grant: body.grant ?? null, reset_limits: body.resetLimits === true, fields: Object.keys(body.limits ?? {}) } });
-      return c.json({ ok: true, org_id: orgId, override: publicJuicefsConfigMap(value)[orgId] ?? {} });
-    } catch (e: any) { return c.json({ error: e?.message ?? 'unable to update organization override' }, 400); }
   })
 
   // Trigger a warm-capture for a capture='stateful' template (boot → wait for
@@ -1218,6 +849,48 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /internal/admin/billing/metering-source
+  //
+  // What the ONE SWITCH needs, in one read: which system is authoritative for
+  // metering and billing, which values the switch will accept, why it is locked
+  // when it is, and what the shadow export is actually doing underneath so the
+  // panel can say "observing" rather than implying "billing".
+  //
+  // Deliberately carries no endpoint and no token. The panel shows what is in
+  // charge, not how to reach anything.
+  .get('/billing/metering-source', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const status = meteringSourceStatus({
+      source: meteringSource(),
+      captureEnabled: cfgBool(K.USAGE_EXPORT_CAPTURE_ENABLED),
+      deliveryEnabled: cfgBool(K.USAGE_EXPORT_DELIVERY_ENABLED),
+      reconcileEnabled: cfgBool(K.USAGE_EXPORT_RECONCILE_ENABLED),
+      meters: WIRED_METERS,
+    });
+    // The diagnostics are this PROCESS's view. Said plainly rather than
+    // presented as a fleet number, because the sampler is per process by
+    // design and a reader who assumes otherwise would mis-read `shedding`.
+    const ux = usageExportDiagnostics();
+    return c.json({
+      ...status,
+      key: K.METERING_SOURCE,
+      export: {
+        process: `${process.env.HOSTNAME ?? 'cp'}:${process.pid}`,
+        samplerRunning: ux.samplerRunning,
+        exporterRunning: ux.exporterRunning,
+        endpointConfigured: ux.endpointConfigured,
+        pending: ux.pending,
+        pendingCapped: ux.pendingCapped,
+        oldestPendingSec: ux.oldestPendingSec,
+        quarantined: ux.quarantined,
+        shedding: ux.shedding,
+        delivered: ux.delivered,
+        reconcile: ux.reconcile,
+      },
+    });
+  })
+
   .get('/billing/blast-radius', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -1637,7 +1310,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // recommendation field is what the operator looks at first: 🟢 / 🟡 / 🔴 +
   // a short reason. Designed for a polled-every-5-s admin tab.
   .get('/capacity.json', async (c) => {
-    const [hostRows, statsRows, noCapRows, hourlyRows, poolRows] = await Promise.all([
+    const [hostRows, statsRows, noCapRows, hourlyRows, poolRows, peers] = await Promise.all([
       // Live hosts only — `lost` ones haven't heart-beated for >5 min and
       // shouldn't count toward capacity.
       // Health score: count of error-severity host_events in the last 5 min.
@@ -1648,7 +1321,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       db.execute(sql`
         SELECT h.id, h.region, h.zone, h.family, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
-               h.disk_total_gb, h.disk_allocated_gb,
+                h.disk_total_gb, h.disk_allocated_gb,
+                (h.state = 'ready' AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
+                  AND (${hostHealthGate()})) AS placement_healthy,
                (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
                -- Measured host memory pressure. NULL until the agent on that
                -- host rolls, and NULL must render as "n/a" rather than 0 — the
@@ -1674,12 +1349,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
       db.execute(sql`
-        SELECT created_at, org_id, resource_id, ip
+        SELECT created_at, org_id, resource_id, ip,
+               metadata->'excluded_hosts' AS excluded_hosts
           FROM audit_events
          WHERE action = 'sandbox.create.no_capacity'
            AND created_at > NOW() - INTERVAL '1 hour'
-         ORDER BY created_at DESC
-         LIMIT 50
+         ORDER BY created_at DESC, id DESC
+         LIMIT 51
       `),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
@@ -1699,13 +1375,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND deleted_at IS NULL
            AND state = 'running'
       `),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, pickRegionalCapacity) : Promise.resolve([]),
     ]);
 
     // Attach the PUBLIC region (eu-west) alongside the raw datacenter code
     // (fr-par / waw-3) so the admin shows "which region is this" at a glance —
     // the DC code alone wasn't obviously a region. family is the CPU-compat
     // group (e.g. intel-haswell-fr-par) now selected by the query above.
-    const hosts = (hostRows as any[]).map((h) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
+    const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
+    const std_cpu = parseInt(process.env.PT_STD_SANDBOX_CPU ?? '1');
+    const allowance = allocationHeadroom(hostRows as any[], ramAllocRatio(), cpuAllocRatio(), std_ram_mb, std_cpu);
+    const hosts = allowance.hosts.map((h: any) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
     const ram_total_mb       = hosts.reduce((a, h) => a + (h.ram_total_mb ?? 0), 0);
@@ -1743,40 +1424,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : null;
     const mem_used_pct_max = realMemVals.length ? Math.max(...realMemVals) : null;
 
-    // Headroom: how many more "standard" 256MB-1c sandboxes fit cluster-wide
-    // and per-host. Standard size is operator-tunable via env var.
-    const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
-    const std_cpu    = parseInt(process.env.PT_STD_SANDBOX_CPU   ?? '1');
-    const ramFree    = ram_total_mb - ram_allocated_mb;
-    const cpuFree    = cpu_total - cpu_allocated;
-    const headroom_std = Math.min(
-      std_ram_mb > 0 ? Math.floor(ramFree / std_ram_mb) : 0,
-      std_cpu    > 0 ? Math.floor(cpuFree / std_cpu)    : 0,
-    );
+    const headroom_std = allowance.headroom;
 
-    // Recommendation logic. Tunable thresholds, but a 50k-star repo isn't
-    // going to want this configured — defaults match what operators expect.
-    const noCapLastHour = (noCapRows as any[]).length;
-    const noCapLast5Min = (noCapRows as any[]).filter(r =>
-      Date.now() - new Date(r.created_at).getTime() < 5 * 60 * 1000).length;
-    const busiestRamPct = hosts.reduce((m, h) => Math.max(m,
-      h.ram_total_mb ? Math.round(100 * h.ram_allocated_mb / h.ram_total_mb) : 0), 0);
-    let action: 'ok' | 'consider' | 'buy_now' = 'ok';
-    let reason = 'cluster has room';
-    if (noCapLast5Min > 0 || ram_pct > 90 || (hosts_ready > 0 && hosts.every(h =>
-        h.ram_total_mb && (100 * h.ram_allocated_mb / h.ram_total_mb) > 85))) {
-      action = 'buy_now';
-      reason = noCapLast5Min > 0
-        ? `${noCapLast5Min} schedule rejection(s) in the last 5 min`
-        : `cluster RAM at ${ram_pct}% allocated, every host above 85%`;
-    } else if (ram_pct > 70 || busiestRamPct > 80 || noCapLastHour > 0) {
-      action = 'consider';
-      reason = noCapLastHour > 0
-        ? `${noCapLastHour} schedule rejection(s) in the last hour`
-        : `busiest host at ${busiestRamPct}%, cluster at ${ram_pct}% RAM`;
-    }
-
-    return c.json({
+    return c.json(mergeRegionalCapacity({
       now: new Date().toISOString(),
       // The agent build a host SHOULD be running: the source version this CP
       // serves from /install/source.tar.gz, stamped by deploy-bundle.sh.
@@ -1814,10 +1464,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         std_ram_mb, std_cpu,
       },
       hosts: camelizeAll(hosts),
-      recent_no_capacity: camelizeAll(noCapRows as any[]),
+      recent_no_capacity: camelizeAll((noCapRows as any[]).slice(0, 50)),
+      rejection_summary: rejectionSummary(noCapRows as any[]),
       hourly_created: (hourlyRows as any[]).map(r => ({ hour: r.hour, n: r.n })),
-      recommendation: { action, reason },
-    });
+      recommendation: allowance.recommendation,
+    }, peers, publicRegionForDatacenter(PT_REGION) ?? PT_HOME_REGION));
   })
 
   // Stuck / hung host-commands — anything `pending` or `in_progress` for too
@@ -1983,10 +1634,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Sandbox list excludes warm-pool VMs (they're not actionable from the panel).
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
   .get('/overview.json', async (c) => {
-    const [hostRows, sbxRows, statsRows, tplRows, cmdRows] = await Promise.all([
-      // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler).
-      // The dashboard should show the live cluster, not historical dev runs.
-      // Opt-in via ?include_lost=true if anyone really wants to audit the graveyard.
+    const [hostRows, sbxRows, statsRows, tplRows, cmdRows, peers] = await Promise.all([
+      // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler)
+      // that own nothing: the dashboard should show the live cluster, not
+      // historical dev runs. Opt-in via ?include_lost=true for the graveyard.
+      //
+      // A lost host that still OWNS sandboxes is not graveyard, it is an
+      // incident. On 2026-09-24 51.158.248.122 was lost from 15:41 to 20:01
+      // holding 104 sandboxes, and the fleet page listed four healthy hosts:
+      // the operator asked where the node was. So it stays listed, with its
+      // lost badge, until nothing is left on it.
       // Stable ordering: region, zone, then host id (immutable). Previously
       // ordered by last_heartbeat DESC which shuffled every refresh — each
       // host heartbeats at its own 5-s offset, so whichever ticked most
@@ -1995,7 +1652,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // in each row's hb_age field; row position now stays put.
       (c.req.query('include_lost') === 'true'
         ? db.execute(sql`SELECT * FROM hosts ORDER BY region, zone, id`)
-        : db.execute(sql`SELECT * FROM hosts WHERE state != 'lost' ORDER BY region, zone, id`)),
+        : db.execute(sql`SELECT * FROM hosts h
+                          WHERE h.state != 'lost'
+                             OR EXISTS (SELECT 1 FROM sandboxes s
+                                         WHERE s.host_id = h.id AND s.deleted_at IS NULL)
+                          ORDER BY region, zone, id`)),
       db.execute(sql`
         SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes
          WHERE deleted_at IS NULL
@@ -2014,11 +1675,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Excludes payload + result — tenant env and build logs, never rendered.
       // See HOST_COMMAND_COLS.
       db.execute(sql`SELECT ${sql.raw(HOST_COMMAND_LIST_COLS)} FROM host_commands ORDER BY created_at DESC LIMIT 50`),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, pickRegionalOverview) : Promise.resolve([]),
     ]);
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
-    return c.json({
-      hosts:     camelizeAll(hostRows as any[]),
+    return c.json(mergeRegionalOverview({
+      hosts:     camelizeAll(hostRows as any[]).map(h => ({
+        ...h,
+        publicRegion: publicRegionForDatacenter(h.region),
+        controlPlaneSourceVersion: process.env.PT_SOURCE_VERSION ?? '',
+        hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '').split(',').map(x => x.trim()).filter(Boolean),
+      })),
       sandboxes: camelizeAll(sbxRows as any[]),
       templates: camelizeAll(tplRows as any[]),
       commands:  camelizeAll(cmdRows as any[]),
@@ -2041,8 +1709,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
         .split(',').map((x) => x.trim()).filter(Boolean),
       now: new Date().toISOString(),
-    });
+    }, peers));
   })
+
+  // Operator catalogue includes quarantined regions. Customer availability is
+  // still decided by /v1/regions (ready capacity AND the organization's grant).
+  .get('/regions.json', (c) => c.json({ homeRegion: PT_HOME_REGION, regions: listRegions() }))
 
   // List orgs with their feature flags + active sandbox count. Lets the
   // operator see at a glance who has GPU access (or any future flag) and
@@ -2075,10 +1747,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                GROUP BY org_id
              ) s ON s.org_id = o.id
        WHERE o.id != 'org_pool_warm_internal'
-       ORDER BY active DESC NULLS LAST, o.created_at DESC
-       LIMIT 200
+        ORDER BY active DESC NULLS LAST, o.created_at DESC
+        LIMIT 200
     `);
-    return c.json(camelizeAll(rows as any[]));
+    return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id) })));
   })
 
   // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled
@@ -2486,60 +2158,127 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
 
-  // Effective org policy is resolved server-side by the same function used by
-  // create/snapshot/attach admission; the admin UI never reimplements policy.
-  .get('/shared-volume-limits.json', (c) => {
-    const orgId = c.req.query('org_id')?.trim();
-    if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
-    return c.json({ org_id: orgId, granted: sharedVolumesGranted(orgId), effective: sharedVolumeLimits(orgId) });
+  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?}
+  // Volumes v1 GC on demand: the retention pass (hourly on the region leader)
+  // then the block sweep (daily) for one org, or every org under the sweep
+  // lease. now_ms runs this pass at another clock (a rig proving the 48 h
+  // trash cycle); the sweep still keeps anything an active intent or the live
+  // set holds, so it can only reclaim what is unreachable.
+  .post('/vol/gc/run', async (c) => {
+    const body = z.object({
+      org_id: z.string().min(1).max(128).optional(), retention: z.boolean().default(true),
+      dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(),
+    }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs } = body.data;
+    const gc = await import('../vol/gc');
+    const retained = retention && !dryRun ? await gc.runRetention(nowMs ?? Date.now()) : null;
+    const sweeps = orgId ? [await gc.sweepOrg(orgId, { dryRun, now: nowMs })] : await gc.runBlockSweep({ dryRun });
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: orgId ?? null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.gc.run', resourceType: 'volume', resourceId: orgId ?? '*',
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: dryRun, retention, now_ms: nowMs ?? null, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ retention: retained, sweeps });
   })
 
-  // Effective Local Volume policy for one organization, plus what it is
-  // currently holding. `over_limit` is what lets the Admin panel warn instead
-  // of silently producing an org that can never allocate again: lowering a cap
-  // below current usage blocks NEW allocations and deletes nothing.
-  .get('/local-volume-limits.json', async (c) => {
-    const orgId = c.req.query('org_id')?.trim();
-    if (!orgId || !/^[A-Za-z0-9_-]+$/.test(orgId)) return c.json({ error: 'valid org_id is required' }, 400);
-    const { localVolumeUsage } = await import('../localVolumeQuota');
-    const usage = await localVolumeUsage(orgId);
-    return c.json({
-      org_id: orgId,
-      granted: localVolumesGranted(orgId),
-      effective: usage.limits,
-      hard_ceilings: LOCAL_VOLUME_HARD_CEILINGS,
-      usage: {
-        count: usage.count,
-        declared_gb: usage.declaredGb,
-        remaining_count: usage.remainingCount,
-        remaining_gb: usage.remainingGb,
-        over_limit: usage.overLimit,
-      },
-    });
+  // GET /internal/admin/vol/legacy: rows of the retired volume engines still
+  // live (by type, driver and state). Gate the prod roll on it: every one is
+  // either imported into a v1 volume and retired, or deliberately given up.
+  .get('/vol/legacy', async (c) => {
+    const { legacyVolumeInventory } = await import('../vol/service');
+    return c.json({ legacy: await legacyVolumeInventory() });
   })
 
-  // Per-host Local Volume capacity, so an operator can see WHY admission is
-  // refusing before a customer reports it. Deliberately admin-only: it exposes
-  // fleet disk topology that no tenant response ever includes.
-  .get('/local-volume-host-capacity.json', async (c) => {
-    const rows = await db.execute(sql`
-      SELECT h.id, h.state, h.data_disk_free_gb, h.data_disk_total_gb,
-             EXTRACT(EPOCH FROM (NOW() - h.data_disk_reported_at))::int AS telemetry_age_s,
-             COALESCE((SELECT SUM(size_gb)::int FROM volumes
-                        WHERE host_id = h.id AND type = 'local'
-                          AND deletion_completed_at IS NULL), 0) AS volume_gb,
-             COALESCE((SELECT SUM(size_gb)::int FROM volume_snapshots
-                        WHERE host_id = h.id AND type = 'local'
-                          AND deleted_at IS NULL), 0) AS snapshot_gb,
-             COALESCE((SELECT SUM(size_gb)::int FROM local_volume_quota_reservations
-                        WHERE host_id = h.id AND expires_at > NOW()
-                          AND volume_id IS NULL), 0) AS reserved_gb
-        FROM hosts h
-       WHERE h.state <> 'gone'
-       ORDER BY h.id
-       LIMIT 200
-    `) as Array<Record<string, unknown>>;
-    return c.json({ hosts: rows });
+  // POST /internal/admin/vol/legacy/:id/import {name, adopt?}: the v1 volume
+  // a legacy volume's data is copied into (import-legacy-juicefs-volume.sh
+  // calls it before copying). Created with the billing hand-off: the legacy
+  // row's billing ends at the instant the v1 volume's starts, and the audit
+  // event links the two. `adopt` takes over an existing v1 volume of that name.
+  .post('/vol/legacy/:id/import', async (c) => {
+    const { importLegacyVolume, serializeVolume } = await import('../vol/service');
+    const { VolConflict } = await import('../vol/commits');
+    const body = await c.req.json().catch(() => ({})) as { name?: unknown; adopt?: unknown };
+    if (typeof body.name !== 'string' || !body.name) return c.json({ error: 'name is required', code: 'bad_request' }, 400);
+    const auth = c.get('auth');
+    let r;
+    try {
+      r = await importLegacyVolume(c.req.param('id'), body.name, { adopt: body.adopt === true, author: { kind: 'system', id: null } });
+    } catch (e) {
+      if (e instanceof VolConflict) return c.json({ error: e.message, code: e.code, ...e.extra }, e.status as any);
+      throw e;
+    }
+    await auditRaw({
+      orgId: r.legacy.orgId, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.legacy.import', resourceType: 'volume', resourceId: r.volume.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { legacy_volume_id: r.legacy.id, legacy_driver: r.legacy.driver, v1_volume_id: r.volume.id, created: r.created,
+        billing_handoff_at: r.at.toISOString(), actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ volume: serializeVolume(r.volume), legacy_volume_id: r.legacy.id, created: r.created, billing_handoff_at: r.at.toISOString() }, r.created ? 201 : 200);
+  })
+
+  // POST /internal/admin/vol/legacy/:id/retire {v1_volume_id?}: mark one
+  // legacy row retired (after import-legacy-juicefs-volume.sh copied it into
+  // a v1 volume). It stays listed read-only as retired and bills nothing; any
+  // billing interval it still had ends at that instant. Idempotent.
+  .post('/vol/legacy/:id/retire', async (c) => {
+    const { retireLegacyVolume } = await import('../vol/service');
+    const body = await c.req.json().catch(() => ({})) as { v1_volume_id?: unknown };
+    const r = await retireLegacyVolume(c.req.param('id'));
+    if (!r) return c.json({ error: 'no live legacy volume with that id', code: 'volume_not_found' }, 404);
+    const { row, at } = r;
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: row.orgId, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.legacy.retire', resourceType: 'volume', resourceId: row.id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { driver: row.driver, type: row.type, name: row.name, billing_ended_at: at.toISOString(),
+        v1_volume_id: typeof body.v1_volume_id === 'string' ? body.v1_volume_id.slice(0, 64) : null, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ id: row.id, state: row.state, billing_ended_at: at.toISOString() });
+  })
+
+  // POST /internal/admin/vol/templates/:id/guest-caps/reset: forget what was
+  // observed about a template's guest (templates.guest_caps), so creates and
+  // attaches with volumes stop being refused 409 template_lacks_volume_support
+  // and the next boot of that template observes it again.
+  .post('/vol/templates/:id/guest-caps/reset', async (c) => {
+    const { resetGuestCaps } = await import('../vol/mounts');
+    const ok = await resetGuestCaps(c.req.param('id'));
+    if (!ok) return c.json({ error: 'template not found', code: 'not_found' }, 404);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'template.guest_caps.reset', resourceType: 'template', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ id: c.req.param('id'), guest_caps: null });
+  })
+
+  // POST /internal/admin/vol/merge-jobs/:id/retry: requeue a merge job the
+  // FIFO parked as failed (aec_vol_merge_failed). Its attempts start over and
+  // it keeps its place (seq): it merges ahead of the jobs still pending, onto
+  // the current head, so its files overwrite any newer versions of them. A job
+  // its mount has already committed again (superseded) is refused with 409.
+  .post('/vol/merge-jobs/:id/retry', async (c) => {
+    const { retryFailedMergeJob } = await import('../vol/commits');
+    const res = await retryFailedMergeJob(c.req.param('id'));
+    if (res === 'not_found') return c.json({ error: 'no failed merge job with that id', code: 'not_found' }, 404);
+    if (res === 'superseded') {
+      return c.json({ error: 'the writing mount already committed these changes again; retrying would re-apply stale data', code: 'conflict' }, 409);
+    }
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'volume.merge.retry', resourceType: 'volume', resourceId: c.req.param('id'),
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ id: c.req.param('id'), state: 'pending' });
   })
 
   // PUT /internal/admin/config/:key  {"value": <number|boolean|string>}
@@ -2584,6 +2323,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     catch { return c.json({ error: 'invalid JSON body' }, 400); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'body must be {set?: object, unset?: string[]}' }, 400);
+    }
+    // Validate new grants without tightening the historical config reader: a
+    // malformed grant must not invalidate unrelated organizations' overrides.
+    if (body.set && Object.hasOwn(body.set, 'regions') &&
+      (!Array.isArray(body.set.regions) || body.set.regions.some((r: unknown) => typeof r !== 'string' || !isPublicRegion(r)))) {
+      return c.json({ error: 'regions must be an array of configured public region keys' }, 400);
     }
     const auth = c.get('auth');
     try {
@@ -2699,6 +2444,52 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
       now: new Date().toISOString(),
     });
+  })
+
+  // POST /internal/admin/templates/:id/replicate?region=<public region> — copy a
+  // template's manifest + chunks into that region's bucket and record it in
+  // template_regions, so sandboxes can be placed there (templateResidency.ts).
+  // Runs IN this process against the two configured buckets (PT_S3_* and
+  // PT_S3_PEER_*), so call it on a control plane that has both; the 400 says
+  // which buckets this one can see. Synchronous: a template is a few GB and a
+  // few thousand chunks, and chunks already in the target are skipped, so a
+  // re-run after a failure resumes rather than restarts. GET the same path
+  // to read the row without copying.
+  .get('/templates/:id/replicate', async (c) => {
+    const id = c.req.param('id');
+    const rows = await db.execute(sql`
+      SELECT region, bucket, state, chunks_total, chunks_copied, bytes_copied, error, started_at, updated_at
+        FROM template_regions WHERE template_id = ${id} ORDER BY region
+    `);
+    return c.json({ template: id, regions: rows });
+  })
+  .post('/templates/:id/replicate', async (c) => {
+    const id = c.req.param('id');
+    const region = (c.req.query('region') ?? '').trim();
+    const { templates } = await import('../db/schema');
+    const { eq } = await import('drizzle-orm');
+    const { isPublicRegion, regionKeys, bucketForRegion } = await import('../regions');
+    const { replicateTemplate } = await import('../templateResidency');
+    if (!region || !isPublicRegion(region)) {
+      return c.json({ error: `region must be one of ${regionKeys().join(', ')}`, code: 'bad_request' }, 400);
+    }
+    if (!bucketForRegion(region)) {
+      return c.json({ error: `region '${region}' declares no bucket (RegionDef.bucket in placement.regions) — nothing to copy into`, code: 'region_has_no_bucket' }, 400);
+    }
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl)                  return c.json({ error: 'template not found' }, 404);
+    if (tpl.state !== 'ready') return c.json({ error: `template not ready (state=${tpl.state})` }, 409);
+    if (!tpl.manifestS3Key)    return c.json({ error: 'template is not chunked — POST .../chunkify first', code: 'template_not_chunked' }, 409);
+    try {
+      const r = await replicateTemplate({ id: tpl.id, manifestS3Key: tpl.manifestS3Key, manifestS3Bucket: tpl.manifestS3Bucket ?? null }, region);
+      await audit(c, 'template.replicated', { resourceType: 'template', resourceId: tpl.id,
+        metadata: { region, bucket: r.bucket, chunksCopied: r.chunksCopied, chunksSkipped: r.chunksSkipped, bytesCopied: r.bytesCopied, ms: r.ms } });
+      return c.json({ ok: true, ...r });
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      const status = /cannot copy|already lives|no bucket configured|has no home bucket/.test(msg) ? 400 : 500;
+      return c.json({ ok: false, error: msg, code: 'replicate_failed' }, status);
+    }
   })
 
   // POST /internal/admin/templates/:id/chunkify — migrate a legacy template
@@ -3104,6 +2895,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, { sync: true });
     return c.json({ dry_run: body.dryRun, retention_days: ORPHAN_RETENTION_DAYS, ...res });
   })
+
+  // POST /internal/admin/archive-tarballs/reap   body: { dryRun?: true, limit?: 100 }
+  // POST /internal/admin/archived-backups/reap    body: { dryRun?: true, limit?: 100 }
+  // The operator's handle on the two redundant-copy reapers (archiveTarballReap.ts),
+  // which the hourly storage-reclaim loop also runs. dryRun defaults TRUE; each
+  // reaper's own flag and fleet gate still apply, so with the flag off this
+  // answers the refusal rather than a plan.
+  .post('/archive-tarballs/reap', async (c) => reapRoute(c, 'archive_tarballs', reapArchiveTarballs))
+  .post('/archived-backups/reap', async (c) => reapRoute(c, 'archived_backups', reapArchivedBackups))
 
   // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
   // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup

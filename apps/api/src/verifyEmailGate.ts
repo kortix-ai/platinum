@@ -22,6 +22,7 @@
 
 import { rateCheck, rateLimitIp, noteRateDenial } from './rateLimit';
 import { isDashboardOrigin } from './dashboardOrigins';
+import { brakeShed, spreadRetryAfterSeconds } from './sheddingBrake';
 
 // Exact path. Compared with ===, never a prefix, so no other route can be
 // caught by this gate however the router later changes.
@@ -80,7 +81,11 @@ function denied(req: Request, retryAfterS: number, reason: string): Response {
   noteRateDenial(reason);
   const headers: Record<string, string> = {
     'content-type': 'application/json',
-    'retry-after': String(Math.max(1, retryAfterS)),
+    // Spread upward from what the bucket computed, never below it: a caller that
+    // honours this header is genuinely admitted when it returns, and a
+    // population of them does not come back in one wavefront. See
+    // spreadRetryAfterSeconds in sheddingBrake.ts.
+    'retry-after': String(spreadRetryAfterSeconds(retryAfterS)),
   };
   const origin = req.headers.get('origin') ?? '';
   if (origin && isDashboardOrigin(origin)) {
@@ -120,9 +125,13 @@ export async function verifyEmailSendGate(
   const email = await verifySendTargetEmail(req);
   if (email) {
     const d = rateCheck(`vemail:addr:${email}`, PER_EMAIL.ratePerS, PER_EMAIL.burst, now);
-    if (!d.ok) return denied(req, d.retryAfterS, 'verify_email_addr');
+    // Braked, like every other refusal decided from an in-memory bucket: this
+    // one answers without sending mail or touching the database, so unbraked it
+    // is the cheapest possible reply to a mail-bombing script. Nothing is held —
+    // the token has already been taken or refused.
+    if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, 'verify_email_addr'); }
   }
   const d = rateCheck(`vemail:ip:${rateLimitIp(req.headers)}`, PER_IP.ratePerS, PER_IP.burst, now);
-  if (!d.ok) return denied(req, d.retryAfterS, 'verify_email_ip');
+  if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, 'verify_email_ip'); }
   return null;
 }

@@ -5,7 +5,9 @@ import {
   Platinum, Sandbox, Template, ExecResult,
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  PlatinumTimeoutError, PlatinumConnectionError,
+  AtomicReplaceUnsupportedError,
+  MAX_EXEC_TIMEOUT_MS,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -29,8 +31,18 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
   return { dn: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch }), calls: m.calls };
 }
 
+test('setEnv preserves null removals and the server application timing', async () => {
+  const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_cold_boot', detail: 'after cold boot' };
+  const { dn, calls } = client(() => json(200, receipt));
+  expect(await new Sandbox(dn, 'sbx_1').setEnv({ KEEP: 'fixture', REMOVE: null })).toEqual(receipt);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].method).toBe('PATCH');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/env');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ env: { KEEP: 'fixture', REMOVE: null } });
+});
+
 describe('resource ids stay inside one URL segment', () => {
-  const invalid = ['.', '..', '../volumes/vol_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
+  const invalid = ['.', '..', '../templates/tpl_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
 
   for (const id of invalid) {
     test(`rejects ${JSON.stringify(id)} before fetch`, async () => {
@@ -46,10 +58,6 @@ describe('resource ids stay inside one URL segment', () => {
     const { dn, calls } = client(() => json(200, {}));
     await expect(dn.webhooks.retryDelivery('wh_1', '../sandboxes/sbx_victim'))
       .rejects.toMatchObject({ code: 'invalid_resource_id' });
-    await expect(dn.volumes.snapshots.delete('vol_1', '..'))
-      .rejects.toMatchObject({ code: 'invalid_resource_id' });
-    await expect(dn.volumes.git.projects.delete('../volumes/vol_victim'))
-      .rejects.toMatchObject({ code: 'invalid_resource_id' });
     await expect(dn.secrets.get('..'))
       .rejects.toMatchObject({ code: 'invalid_resource_id' });
     await expect(new Sandbox(dn, 'sbx_1').secrets.detach('..'))
@@ -62,8 +70,8 @@ describe('resource ids stay inside one URL segment', () => {
     expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_valid-1');
 
     // The expert escape hatch still accepts a complete caller-owned path.
-    await dn.request('GET', '/v1/volumes/by-name', undefined, { query: { name: 'x' } });
-    expect(calls[1].url.pathname).toBe('/v1/volumes/by-name');
+    await dn.request('GET', '/v1/templates/by-name', undefined, { query: { name: 'x' } });
+    expect(calls[1].url.pathname).toBe('/v1/templates/by-name');
   });
 });
 
@@ -108,154 +116,6 @@ describe('constructor', () => {
     } finally {
       if (prev === undefined) delete process.env.PT_API_URL; else process.env.PT_API_URL = prev;
     }
-  });
-});
-
-describe('Shared Volumes', () => {
-  test('serializes named create, explicit create-time attachment, and direct file APIs without dropping subpath/mode', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/vol_1/files/download') return new Response('dataset', { status: 200 });
-      return json(200, { id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available' });
-    });
-    await dn.volumes.create({ name: 'project-data', type: 'shared', size_gb: 20 });
-    await dn.volumes.resize('vol_1', 25);
-    await dn.sandboxes.create({ template: 'pt-base', volumes: [{ volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' }] });
-    await dn.volumes.attach('vol_1', 'sbx_1', { mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    await dn.volumes.files.mkdir('vol_1', 'datasets');
-    const response = await dn.volumes.files.download('vol_1', 'datasets/a.txt');
-    expect(await response.text()).toBe('dataset');
-
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'project-data', type: 'shared', size_gb: 20 });
-    expect(JSON.parse(String(calls[1].body))).toEqual({ size_gb: 25 });
-    expect(JSON.parse(String(calls[2].body)).volumes).toEqual([
-      { volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' },
-    ]);
-    expect(JSON.parse(String(calls[3].body))).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    // Local/object-FUSE requests preserve their established no-header
-    // behavior; the SDK must never fabricate a non-durable retry key.
-    expect(calls[0].headers?.get('idempotency-key')).toBeNull();
-    expect(calls[1].headers?.get('idempotency-key')).toBeNull();
-    expect(calls[3].headers?.get('idempotency-key')).toBeNull();
-    expect(calls[5].url.searchParams.get('path')).toBe('datasets/a.txt');
-  });
-
-  test('streaming download preserves typed errors instead of returning a failed Response', async () => {
-    const { dn } = client(() => json(404, { error: 'file not found', code: 'not_found' }));
-    await expect(dn.volumes.files.download('vol_1', 'gone')).rejects.toBeInstanceOf(NotFoundError);
-  });
-
-  test('adds the known length without buffering byte-like uploads and rejects unbounded streams', async () => {
-    const { dn, calls } = client(() => json(200, { path: 'datasets/a.bin', size_bytes: 3 }));
-    const body = new Uint8Array([1, 2, 3]);
-    await dn.volumes.files.upload('vol_1', 'datasets/a.bin', body);
-    expect(calls[0].headers?.get('content-length')).toBe('3');
-    expect(calls[0].body).toBe(body);
-
-    const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(body); controller.close(); } });
-    await expect(dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream))
-      .rejects.toMatchObject({ code: 'content_length_required' });
-    await dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream, { contentLength: 3 });
-    expect(calls[1].headers?.get('content-length')).toBe('3');
-    expect(calls[1].body).toBe(stream);
-  });
-
-  test('serializes explicit volume snapshot create, restore, list, and delete', async () => {
-    const { dn, calls } = client(() => json(200, { id: 'vsnap_1', volume_id: 'vol_1', state: 'ready' }));
-    await dn.volumes.snapshots.create('vol_1');
-    await dn.volumes.snapshots.list('vol_1');
-    await dn.volumes.snapshots.restore('vol_1', 'vsnap_1');
-    await dn.volumes.snapshots.delete('vol_1', 'vsnap_1');
-    expect(calls.map((call) => [call.method, call.url.pathname])).toEqual([
-      ['POST', '/v1/volumes/vol_1/snapshots'],
-      ['GET', '/v1/volumes/vol_1/snapshots'],
-      ['POST', '/v1/volumes/vol_1/snapshots/vsnap_1/restore'],
-      ['DELETE', '/v1/volumes/vol_1/snapshots/vsnap_1'],
-    ]);
-  });
-
-  test('surfaces asynchronous deletion and can request only in-progress tombstones', async () => {
-    const { dn, calls } = client((call) => call.method === 'DELETE'
-      ? json(202, { id: 'vol_1', state: 'deleting' })
-      : json(200, [{ id: 'vol_1', name: 'project', type: 'shared', state: 'deleting', deletion_started_at: '2026-08-24T00:00:00Z' }]));
-    await dn.volumes.list({ includeDeleting: true });
-    const deletion = await dn.volumes.delete('vol_1');
-    expect(calls[0].url.searchParams.get('include_deleting')).toBe('true');
-    expect(calls[0].url.searchParams.has('include_deleted')).toBe(false);
-    expect(deletion).toEqual({ id: 'vol_1', state: 'deleting' });
-  });
-
-  test('models JuiceFS create/reconcile/restore-fork operations with one stable caller recovery key', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volume-operations/op_1') {
-        return json(200, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'succeeded', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', completed_at: '2026-08-28T00:00:01Z', poll_after_ms: null });
-      }
-      if (call.url.pathname.endsWith('/usage/reconcile')) {
-        return json(202, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'dispatched', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', poll_after_ms: 1 });
-      }
-      if (call.url.pathname.endsWith('/restore')) {
-        return json(202, { operation: { id: 'op_restore', operation_id: 'op_restore', kind: 'restore', state: 'dispatched', created_at: '2026-08-28T00:00:00Z' }, target_volume_id: 'vol_fork', source_volume_id: 'vol_j', snapshot_id: 'vsnap_1' });
-      }
-      return json(202, { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_create' });
-    });
-    const created = await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 }, { idempotencyKey: 'recover-create-1' });
-    expect(created).toMatchObject({ driver: 'juicefs', inode_quota: 1000, operation_id: 'op_create' });
-    const reconcile = await dn.volumes.usage.reconcile('vol_j', { idempotencyKey: 'recover-usage-1' });
-    expect(reconcile.operation_id).toBe('op_1');
-    const finished = await dn.volumes.operations.wait('op_1', { timeoutMs: 100 });
-    expect(finished.state).toBe('succeeded');
-    const restored = await dn.volumes.snapshots.restore('vol_j', 'vsnap_1', { name: 'j-fork', idempotencyKey: 'recover-restore-1' });
-    expect(restored).toMatchObject({ target_volume_id: 'vol_fork', source_volume_id: 'vol_j' });
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
-    expect(calls[0].headers?.get('idempotency-key')).toBe('recover-create-1');
-    expect(calls[1].headers?.get('idempotency-key')).toBe('recover-usage-1');
-    expect(calls[3].headers?.get('idempotency-key')).toBe('recover-restore-1');
-  });
-
-  test('stops polling on a manual-required JuiceFS receipt without treating it as a completed mutation', async () => {
-    const { dn } = client(() => json(200, {
-      id: 'op_manual', operation_id: 'op_manual', kind: 'attach', state: 'uncertain',
-      manual_required: true, manual_resolution: 'attachment_transport', poll_after_ms: null,
-      created_at: '2026-08-28T00:00:00Z',
-    }));
-    await expect(dn.volumes.operations.wait('op_manual', { timeoutMs: 100 }))
-      .rejects.toMatchObject({ name: 'JuicefsManualRecoveryRequiredError', code: 'juicefs_manual_recovery_required', operation: { id: 'op_manual', manual_required: true } });
-  });
-
-  test('models the complete public JuiceFS Git workspace lifecycle without a path or remote', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/git-projects') return json(200, [{ id: 'proj_1', default_branch: 'main', quota_bytes: 1, inode_quota: 1, logical_bytes: 4, logical_inodes: 1, usage_reconciled_at: null, state: 'ready', created_at: 't', updated_at: 't' }]);
-      if (call.url.pathname === '/v1/git-projects/proj_1/usage/reconcile') return json(202, { project_id: 'proj_1', operation: { id: 'op_git_usage', kind: 'git_project_usage', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/workspaces') && call.method === 'GET') return json(200, [{ id: 'jfgw_1', state: 'ready' }]);
-      if (call.url.pathname.endsWith('/merges') && call.method === 'GET') return json(200, [{ id: 'jfgm_1', state: 'conflicted', conflict_code: 'git_conflict' }]);
-      if (call.url.pathname === '/v1/volumes/vol_j/git/workspaces') return json(202, { workspace_id: 'jfgw_1', operation: { id: 'op_git_create', kind: 'git_workspace_create', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname === '/v1/git-workspaces/jfgw_1' && call.method === 'GET') return json(200, { id: 'jfgw_1', project_id: 'proj_1', volume_id: 'vol_j', sandbox_id: 'sbx_1', attachment_id: 'vatt_1', branch: 'feature', base_commit: null, head_commit: null, head_tree: null, state: 'ready', generation: 1, retention_until: null, last_checkpoint_at: null, created_at: 't', updated_at: 't' });
-      if (call.url.pathname.endsWith('/status')) return json(503, { error: 'Git workspace read did not complete within the bounded host wait', code: 'git_read_unavailable' });
-      if (/\/v1\/git-workspaces\/jfgw_1\/(diff|log|branches)$/.test(call.url.pathname)) return json(200, { [call.url.pathname.split('/').at(-1)!]: 'safe-output' });
-      if (call.url.pathname.endsWith('/checkpoints') && call.method === 'GET') return json(200, [{ id: 'jfgcp_1', state: 'ready' }]);
-      if (call.url.pathname.endsWith('/checkpoints')) return json(202, { checkpoint_id: 'jfgcp_1', operation: { id: 'op_git_checkpoint', kind: 'git_checkpoint', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/restore')) return json(202, { checkpoint_id: 'jfgcp_1', operation: { id: 'op_git_restore', kind: 'git_restore', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname === '/v1/git-workspaces/jfgw_1' && call.method === 'DELETE') return json(202, { operation: { id: 'op_git_delete', kind: 'git_workspace_delete', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/merge')) return json(202, { merge_id: 'jfgm_1', operation: { id: 'op_git_merge', kind: 'git_merge', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      throw new Error(`unexpected ${call.method} ${call.url.pathname}`);
-    });
-    expect((await dn.volumes.git.projects.list())[0].logical_bytes).toBe(4);
-    const usage = await dn.volumes.git.projects.usage.reconcile('proj_1', { idempotencyKey: 'git-usage' });
-    expect(usage).toMatchObject({ project_id: 'proj_1', operation: { kind: 'git_project_usage' } });
-    expect((await dn.volumes.git.projects.workspaces('proj_1'))[0].id).toBe('jfgw_1');
-    expect((await dn.volumes.git.projects.merges('proj_1'))[0].conflict_code).toBe('git_conflict');
-    expect((await dn.volumes.git.workspaces.create('vol_j', { projectId: 'proj_1', sandboxId: 'sbx_1', branch: 'feature', mountPath: '/mnt/git' }, { idempotencyKey: 'git-create' })).workspace_id).toBe('jfgw_1');
-    await dn.volumes.git.workspaces.get('jfgw_1');
-    await expect(dn.volumes.git.workspaces.status('jfgw_1')).rejects.toMatchObject({ status: 503, code: 'git_read_unavailable' });
-    await dn.volumes.git.workspaces.diff('jfgw_1'); await dn.volumes.git.workspaces.log('jfgw_1'); await dn.volumes.git.workspaces.branches('jfgw_1');
-    await dn.volumes.git.workspaces.checkpoints.list('jfgw_1');
-    await dn.volumes.git.workspaces.checkpoints.create('jfgw_1', { message: 'checkpoint' }, { idempotencyKey: 'git-checkpoint' });
-    await dn.volumes.git.workspaces.restore('jfgw_1', 'jfgcp_1', { idempotencyKey: 'git-restore' });
-    await dn.volumes.git.workspaces.delete('jfgw_1', { retentionDays: 0, idempotencyKey: 'git-delete' });
-    await dn.volumes.git.projects.merge('proj_1', { sourceBranch: 'feature', targetBranch: 'main' }, { idempotencyKey: 'git-merge' });
-    expect(calls.filter((c) => c.method !== 'GET').map((c) => c.headers?.get('idempotency-key'))).toEqual(['git-usage', 'git-create', 'git-checkpoint', 'git-restore', 'git-delete', 'git-merge']);
-    expect(JSON.stringify(calls)).not.toContain('remote');
-    expect(JSON.stringify(calls)).not.toContain('gitdir');
-    expect(JSON.stringify(calls)).not.toContain('command_id');
   });
 });
 
@@ -390,6 +250,66 @@ describe('cancellation (external AbortSignal)', () => {
     setTimeout(() => ac.abort(), 5);
     await expect(p).rejects.toBeInstanceOf(PlatinumConnectionError);
     expect(hits).toBe(1);
+  });
+});
+
+// A hosted exec is cut by the edge long before the SDK's own ceiling: measured
+// against the hosted API, `sleep 30` returned in 30.2s while `sleep 110` died at
+// 90.2s with an HTML 504 — no JSON, no `code`. The SDK does NOT refuse an
+// over-budget `timeoutMs`: everything up to ~90s works today, and a generous
+// deadline on a command that finishes in seconds must keep working. It sends
+// what the caller asked for and reports what the API says actually applied.
+describe('an over-budget exec deadline is sent, not refused, and the clamp is readable', () => {
+  const over = MAX_EXEC_TIMEOUT_MS + 1;
+
+  test('the budget is the edge cut minus dispatch headroom', () => {
+    expect(MAX_EXEC_TIMEOUT_MS).toBe(85_000);
+    expect(MAX_EXEC_TIMEOUT_MS).toBeLessThan(90_000);   // measured cut
+  });
+
+  for (const [name, call] of [
+    ['exec',    (sbx: Sandbox) => sbx.exec(['sleep', '110'], { timeoutMs: over })],
+    ['sh',      (sbx: Sandbox) => sbx.sh('sleep 110', { timeoutMs: over })],
+  ] as const) {
+    test(`${name} sends the requested timeout and surfaces the clamp`, async () => {
+      const { dn, calls } = client(() => json(200, {
+        result: { exit_code: -1, error: 'timeout' },
+        timeout_ms: MAX_EXEC_TIMEOUT_MS, timeout_ms_clamped: true,
+      }));
+      const r = await call(new Sandbox(dn, 'sbx_1'));
+      expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(over);
+      expect(r.timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+      expect(r.timeout_ms_clamped).toBe(true);
+      // And it is a normal ExecResult, not a thrown ValidationError.
+      expect(r.exit_code).toBe(-1);
+      expect(r.error).toBe('timeout');
+    });
+  }
+
+  test('runCode reports the clamp too', async () => {
+    const { dn, calls } = client(() => json(200, {
+      stdout: '', exit_code: -1, lang: 'python',
+      timeout_ms: MAX_EXEC_TIMEOUT_MS, timeout_ms_clamped: true,
+    }));
+    const r = await new Sandbox(dn, 'sbx_1').runCode('time.sleep(110)', { timeoutMs: 300_000 });
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(300_000);
+    expect(r.timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(r.timeout_ms_clamped).toBe(true);
+  });
+
+  test('an in-budget call is unchanged: timeout sent verbatim, no clamp reported', async () => {
+    const { dn, calls } = client(() => json(200, { result: { stdout: 'ok', exit_code: 0 } }));
+    const r = await new Sandbox(dn, 'sbx_1').exec(['sleep', '60'], { timeoutMs: MAX_EXEC_TIMEOUT_MS });
+    expect(r.stdout).toBe('ok');
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(MAX_EXEC_TIMEOUT_MS);
+    expect(r.timeout_ms).toBeUndefined();
+    expect(r.timeout_ms_clamped).toBeUndefined();
+  });
+
+  test('the default is untouched', async () => {
+    const { dn, calls } = client(() => json(200, { result: { exit_code: 0 } }));
+    await new Sandbox(dn, 'sbx_1').exec('true');
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(30_000);
   });
 });
 
@@ -535,6 +455,66 @@ describe('files / networking params', () => {
     await sbx.files.read('/x');
     expect(calls[0].url.searchParams.has('offset')).toBe(false);
     expect(calls[0].url.searchParams.has('limit')).toBe(false);
+  });
+
+  test('an atomic write goes to its own route, and replaceFile is that write', async () => {
+    const { dn, calls } = client(() => json(200, { ok: true, size: 1, mode: '644' }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await sbx.files.write('/x', 'hi');
+    await sbx.files.write('/x', 'hi', { atomic: false });
+    await sbx.files.write('/x', 'hi', { atomic: true });
+    await sbx.files.replaceFile('/x', 'hi');
+    // A DIFFERENT path, not a query flag: an old control plane would ignore the
+    // flag and answer a plain in-place write with 200.
+    expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/files');
+    expect(calls[1].url.pathname).toBe('/v1/sandboxes/sbx_1/files');
+    expect(calls[2].url.pathname).toBe('/v1/sandboxes/sbx_1/files/atomic');
+    // And the old path never grows a new query key.
+    expect(calls[0].url.searchParams.has('atomic')).toBe(false);
+    expect(calls[2].url.searchParams.has('atomic')).toBe(false);
+    // replaceFile IS write(atomic:true) — same method, same URL, same body.
+    expect(calls[3].url.toString()).toBe(calls[2].url.toString());
+    expect(calls[3].method).toBe(calls[2].method);
+    expect(calls[3].body).toBe(calls[2].body);
+  });
+
+  test('an older control plane without the atomic route raises instead of succeeding', async () => {
+    // Exactly what a CP that predates atomic replace does: the /files route is
+    // there and answers 200, the /files/atomic route does not exist at all.
+    const { dn, calls } = client((c) => c.url.pathname.endsWith('/files/atomic')
+      ? json(404, { error: 'no such route', code: 'not_found' })
+      : json(200, { ok: true, size: 2, mode: '644' }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await expect(sbx.files.replaceFile('/x', 'hi')).rejects.toMatchObject({
+      name: 'AtomicReplaceUnsupportedError', status: 404, code: 'atomic_replace_unsupported',
+    });
+    await expect(sbx.files.write('/x', 'hi', { atomic: true })).rejects.toBeInstanceOf(AtomicReplaceUnsupportedError);
+    // The point of the whole design: nothing was written in place behind the
+    // caller's back, because the request could not be mistaken for a plain one.
+    expect(calls.every((c) => c.url.pathname.endsWith('/files/atomic'))).toBe(true);
+    // The plain write still works against that same old control plane.
+    await sbx.files.write('/x', 'hi');
+    expect(calls[2].url.pathname).toBe('/v1/sandboxes/sbx_1/files');
+  });
+
+  test('a missing sandbox stays a NotFoundError on the atomic route', async () => {
+    const { dn } = client(() => json(404, { error: 'sandbox not found', code: 'sandbox_not_found' }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const e = await sbx.files.replaceFile('/x', 'hi').catch((x) => x);
+    expect(e).toBeInstanceOf(NotFoundError);
+    expect(e).not.toBeInstanceOf(AtomicReplaceUnsupportedError);
+  });
+
+  test('a sandbox whose agent predates atomic replace surfaces the 409 code', async () => {
+    const { dn } = client(() => json(409, {
+      error: "this sandbox's in-VM agent predates atomic replace, so atomic=true is not available on it",
+      code: 'atomic_write_unsupported',
+      agent_error: 'unknown op: replace_file',
+    }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await expect(sbx.files.replaceFile('/x', 'hi')).rejects.toMatchObject({
+      name: 'ConflictError', status: 409, code: 'atomic_write_unsupported',
+    });
   });
 
   test('files.exists maps 404 → false and real errors rethrow', async () => {

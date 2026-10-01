@@ -11,11 +11,13 @@ afterAll(async () => { if (pg) { await cleanupOrg(pg, org); await pg.end(); } })
 
 async function child(batch: RequestBatch) {
   const meter = new URL('./requestMeter.ts', import.meta.url).href;
+  // The settlement ships its outbox rows through the main pool after commit; end it too or the child lingers.
+  const client = new URL('./db/client.ts', import.meta.url).href;
   const proc = Bun.spawn([process.execPath, '--eval', `
     const b = JSON.parse(await Bun.stdin.text());
     const m = await import(${JSON.stringify(meter)});
     try { console.log(JSON.stringify({ result: await m.settleRequestBucket(b) })); }
-    finally { await m.requestSettlementDb.close(); }
+    finally { await m.requestSettlementDb.close(); const c = await import(${JSON.stringify(client)}); await c.sql.end({ timeout: 2 }); }
   `], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env } });
   proc.stdin.write(JSON.stringify(batch)); proc.stdin.end();
   const out = await new Response(proc.stdout).text();

@@ -11,12 +11,19 @@ PGPW="${PT_PG_PW:-7a8101c9d53bb3611e4e1bb7a1c1a0a8cfe0a71c35a12498}"
 RUN="$(date +%s)$$"   # unique per-run nonce so test rows can't collide
 H="Authorization: Bearer $TOK"; J="Content-Type: application/json"
 
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
+
 set -uo pipefail
 PASS=0; FAIL=0; FAILS=""
 declare -a SBX_TO_DEL=()
 declare -a HTOK_TO_DEL=()
 declare -a HOST_TO_DEL=()
-declare -a VOL_TO_DEL=()
 declare -a WEBHOOK_TO_DEL=()
 
 ok()   { PASS=$((PASS+1)); printf "  \033[32m✓\033[0m %s\n" "$1"; }
@@ -39,7 +46,6 @@ clean_pretest() {
   # hosts so they're invisible to scheduler. Cleanup also removes any
   # sandboxes referencing those hosts (provisioning-stuck phantoms).
   psql_x "DELETE FROM sandboxes  WHERE id ~ '^sbx_E2E_' OR id ~ '^sbx_e2e_';
-          DELETE FROM volumes    WHERE id ~ '^vol_E2E_';
           DELETE FROM sandboxes  WHERE host_id ~ '^host_e2e_';
           DELETE FROM hosts      WHERE id ~ '^host_e2e_';
           DELETE FROM host_bootstrap_tokens WHERE label ~ '^(e2e-|burst-)';
@@ -68,7 +74,6 @@ drain_sbxes() {
 cleanup() {
   for s in "${SBX_TO_DEL[@]:-}"; do [ -n "$s" ] && curl -s -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null & done
   for t in "${HTOK_TO_DEL[@]:-}"; do [ -n "$t" ] && curl -s -X DELETE -H "$H" "$API/v1/admin/hosts/bootstrap-tokens/$t" >/dev/null & done
-  for v in "${VOL_TO_DEL[@]:-}"; do [ -n "$v" ] && curl -s -X DELETE -H "$H" "$API/v1/volumes/$v" >/dev/null & done
   for h in "${HOST_TO_DEL[@]:-}"; do [ -n "$h" ] && curl -s -X DELETE -H "$H" "$API/v1/admin/hosts/$h" >/dev/null & done
   for w in "${WEBHOOK_TO_DEL[@]:-}"; do [ -n "$w" ] && curl -s -X DELETE -H "$H" "$API/v1/webhooks/$w" >/dev/null & done
   wait
@@ -273,8 +278,7 @@ echo "$DEL2" | grep -q '"ok":true' && ok "C5 delete after clearing sandboxes →
 HOST_TO_DEL=("${HOST_TO_DEL[@]/host_e2e_${RUN}_A}")
 
 # C5b — REAL BUG that this run discovered: deleting a host that has historical
-# host_commands rows used to 500 (FK constraint). FIXED by ON DELETE CASCADE
-# + adding a volume check. Verify both:
+# host_commands rows used to 500 (FK constraint). FIXED by ON DELETE CASCADE:
 psql_x "INSERT INTO hosts(id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, agent_version)
         VALUES ('host_e2e_${RUN}_B', 'e2e', 'e2e', '203.0.113.50', 'draining', 4, 8192, 100, NOW() - INTERVAL '10 minutes', 'e2e');
         INSERT INTO host_commands(id, host_id, op, payload, status, created_at)
@@ -283,18 +287,6 @@ HOST_TO_DEL+=("host_e2e_${RUN}_B")
 DEL3=$(curl -s -X DELETE -H "$H" "$API/v1/admin/hosts/host_e2e_${RUN}_B")
 echo "$DEL3" | grep -q '"ok":true' && ok "C5b host with historical host_commands deletes cleanly (FK CASCADE works)" || nope "C5b host-cmd FK" "$DEL3"
 HOST_TO_DEL=("${HOST_TO_DEL[@]/host_e2e_${RUN}_B}")
-
-# C5c — host with a live volume should refuse (now that we check)
-psql_x "INSERT INTO hosts(id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, agent_version)
-        VALUES ('host_e2e_${RUN}_C', 'e2e', 'e2e', '203.0.113.51', 'draining', 4, 8192, 100, NOW() - INTERVAL '10 minutes', 'e2e');
-        INSERT INTO volumes(id, org_id, host_id, size_gb, state, mount_path, created_at)
-        VALUES ('vol_E2E_${RUN}', (SELECT id FROM orgs LIMIT 1), 'host_e2e_${RUN}_C', 1, 'available', '/mnt/data', NOW());" >/dev/null
-HOST_TO_DEL+=("host_e2e_${RUN}_C")
-VOL_TO_DEL+=("vol_E2E_${RUN}")
-DEL4=$(curl -s -X DELETE -H "$H" "$API/v1/admin/hosts/host_e2e_${RUN}_C")
-echo "$DEL4" | grep -q 'still has 1 volume' && ok "C5c host with live volume refuses (409 with volume_count)" || nope "C5c host-vol" "$DEL4"
-# clean up so trap can remove host afterward
-psql_x "UPDATE volumes SET deleted_at = NOW(), state = 'deleted' WHERE id = 'vol_E2E_${RUN}'" >/dev/null
 
 N4=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE -H "$H" "$API/v1/admin/hosts/host_does_not_exist_$RUN")
 [ "$N4" = "404" ] && ok "C6 delete missing host → 404" || nope "C6 missing" "got $N4"
@@ -307,27 +299,27 @@ echo "$SCW" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert "planned
 hr "D. SANDBOX TYPE — defaults, override, ops propagation"
 # ════════════════════════════════════════════════════════════════════
 
-SE=$(spawn '{"template":"pt-base","type":"ephemeral"}'); sleep 2
+SE=$(spawn '{"template":"'"$TPL"'","type":"ephemeral"}'); sleep 2
 JD=$(detail "$SE"); ASM=$(field "$JD" autoStopMinutes); AAD=$(field "$JD" autoArchiveDays); ADD=$(field "$JD" autoDeleteDays); TY=$(field "$JD" type)
 [ "$TY" = "ephemeral" ] && [ "$ASM" = "15" ] && [ "$AAD" = "7" ] && [ "$ADD" = "30" ] && ok "D1 ephemeral defaults 15/7/30" || nope "D1 default" "type=$TY stop=$ASM arch=$AAD del=$ADD"
 
-SP=$(spawn '{"template":"pt-base"}'); sleep 2
+SP=$(spawn '{"template":"'"$TPL"'"}'); sleep 2
 JD=$(detail "$SP"); ASM=$(field "$JD" autoStopMinutes); TY=$(field "$JD" type)
 [ "$TY" = "persistent" ] && [ "$ASM" = "0" ] && ok "D2 persistent (default) = 0/0/0" || nope "D2 default" "type=$TY stop=$ASM"
 
-SO=$(spawn '{"template":"pt-base","type":"ephemeral","auto_stop_minutes":42}'); sleep 2
+SO=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","auto_stop_minutes":42}'); sleep 2
 JD=$(detail "$SO"); ASM=$(field "$JD" autoStopMinutes); AAD=$(field "$JD" autoArchiveDays)
 [ "$ASM" = "42" ] && [ "$AAD" = "7" ] && ok "D3 explicit auto_stop=42 wins, archive=7 fills" || nope "D3 override" "stop=$ASM arch=$AAD"
 
 # D3b — explicit zero MUST not get overridden by ephemeral default
-SOZ=$(spawn '{"template":"pt-base","type":"ephemeral","auto_stop_minutes":0}'); sleep 2
+SOZ=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","auto_stop_minutes":0}'); sleep 2
 JD=$(detail "$SOZ"); ASM=$(field "$JD" autoStopMinutes)
 [ "$ASM" = "0" ] && ok "D3b explicit auto_stop=0 survives ephemeral defaults (no override)" || nope "D3b zero-override" "got $ASM (ephemeral defaults shouldn't clobber explicit 0 — bug if 15)"
 
-BAD=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "$H" -H "$J" "$API/v1/sandboxes" -d '{"template":"pt-base","type":"banana"}')
+BAD=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "$H" -H "$J" "$API/v1/sandboxes" -d '{"template":"'"$TPL"'","type":"banana"}')
 [ "$BAD" = "400" ] && ok "D4 invalid type → 400" || nope "D4 bad type" "got $BAD"
 
-S5=$(spawn '{"template":"pt-base","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
+S5=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
 curl -s -X POST -H "$H" "$API/v1/sandboxes/$S5/stop" >/dev/null
 for i in $(seq 1 12); do ST=$(state_of "$S5"); [ "$ST" = "stopped" ] && break; sleep 1; done
 T5a=$(detail "$S5" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("type"))')
@@ -339,7 +331,7 @@ T5b=$(detail "$S5" | python3 -c 'import sys,json;print(json.load(sys.stdin).get(
 # D6 — fork inheritance. We never explicitly copy type → checks that the
 # UPDATE in the create-on-clone path either preserves the parent or
 # defaults to persistent.
-SF=$(spawn '{"template":"pt-base","type":"ephemeral"}'); sleep 2
+SF=$(spawn '{"template":"'"$TPL"'","type":"ephemeral"}'); sleep 2
 FORK_R=$(curl -s -X POST -H "$H" "$API/v1/sandboxes/$SF/fork" -d '{}')
 FORK=$(echo "$FORK_R" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
 [ -n "$FORK" ] && SBX_TO_DEL+=("$FORK")
@@ -354,7 +346,7 @@ else
   nope "D6 fork-type" "got $TFORK"
 fi
 
-SR=$(spawn '{"template":"pt-base","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
+SR=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
 SN_R=$(curl -s -X POST -H "$H" "$API/v1/sandboxes/$SR/snapshot" -d '{}')
 SNID=$(echo "$SN_R" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
 sleep 1
@@ -379,7 +371,7 @@ psql_x "DELETE FROM sandboxes WHERE id='sbx_E2E_NOTYPE_${RUN}'" >/dev/null
 # ════════════════════════════════════════════════════════════════════
 hr "E. ACTIVITY TRACKING — every reset point + negatives"
 # ════════════════════════════════════════════════════════════════════
-SACT=$(spawn '{"template":"pt-base","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
+SACT=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
 backdate() { psql_x "UPDATE sandboxes SET last_activity_at = NOW() - INTERVAL '50 seconds' WHERE id='$SACT'" >/dev/null; }
 age()      { psql_q "SELECT extract(epoch from NOW() - last_activity_at)::int FROM sandboxes WHERE id='$SACT'"; }
 
@@ -408,7 +400,7 @@ A=$(age); [ "$A" -le 5 ] && ok "E11 /git/status bumps activity ($A s)" || nope "
 hr "F. RECONCILER — auto-stop fires for ephemeral, holds for persistent + pool"
 # ════════════════════════════════════════════════════════════════════
 
-SF1=$(spawn '{"template":"pt-base","type":"ephemeral","auto_stop_minutes":1}'); sleep 2
+SF1=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","auto_stop_minutes":1}'); sleep 2
 psql_x "UPDATE sandboxes SET last_activity_at = NOW() - INTERVAL '2 minutes', created_at = NOW() - INTERVAL '2 minutes' WHERE id='$SF1'" >/dev/null
 WIN=""
 for i in $(seq 1 12); do
@@ -416,7 +408,7 @@ for i in $(seq 1 12); do
 done
 [ -n "$WIN" ] && ok "F1 ephemeral autoStop=1m auto-stopped ($WIN)" || nope "F1 auto-stop" "didn't stop after 36s"
 
-SF2=$(spawn '{"template":"pt-base","type":"persistent"}'); sleep 2
+SF2=$(spawn '{"template":"'"$TPL"'","type":"persistent"}'); sleep 2
 psql_x "UPDATE sandboxes SET last_activity_at = NOW() - INTERVAL '99 minutes', created_at = NOW() - INTERVAL '99 minutes' WHERE id='$SF2'" >/dev/null
 sleep 25
 ST=$(state_of "$SF2"); [ "$ST" = "running" ] && ok "F2 persistent stays running w/ stale activity" || nope "F2 persistent-stays" "$ST"
@@ -436,7 +428,7 @@ LOG=$(ssh -o LogLevel=quiet "$SSH" "journalctl -u platinum-control-plane --since
 [ "$LOG" -ge 1 ] && ok "F4 reconciler logged auto-stop: $SF1" || nope "F4 log" "no log line"
 
 # F5 — auto-stop excludes archived/archiving rows (no point stopping what's offline)
-SAR=$(spawn '{"template":"pt-base","type":"persistent","auto_stop_minutes":1}'); sleep 2
+SAR=$(spawn '{"template":"'"$TPL"'","type":"persistent","auto_stop_minutes":1}'); sleep 2
 psql_x "UPDATE sandboxes SET state = 'archived', last_activity_at = NOW() - INTERVAL '2 minutes' WHERE id='$SAR'" >/dev/null
 sleep 15
 STA=$(psql_q "SELECT state FROM sandboxes WHERE id='$SAR'")
@@ -530,7 +522,7 @@ done
 
 # K7. Activity within the window keeps a REAL ephemeral sandbox alive.
 # Spawn ONE sandbox (autoStop=1m), bump activity every 15s for 75s.
-SK7=$(spawn '{"template":"pt-base","type":"ephemeral","auto_stop_minutes":1}'); sleep 2
+SK7=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","auto_stop_minutes":1}'); sleep 2
 KEEPS=0
 for i in 1 2 3 4 5; do
   curl -s -X POST -H "$H" -H "$J" "$API/v1/sandboxes/$SK7/exec" -d '{"cmd":"true"}' >/dev/null 2>&1
@@ -592,7 +584,7 @@ fi
 
 # K15. Negative-list expansion: snapshots LIST and billing usage must NOT
 # bump last_activity_at (they're metadata-only reads).
-SK15=$(spawn '{"template":"pt-base","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
+SK15=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
 backdate2() { psql_x "UPDATE sandboxes SET last_activity_at = NOW() - INTERVAL '50 seconds' WHERE id='$SK15'" >/dev/null; }
 age2()      { psql_q "SELECT extract(epoch from NOW() - last_activity_at)::int FROM sandboxes WHERE id='$SK15'"; }
 backdate2; curl -s -H "$H" "$API/v1/sandboxes/$SK15/snapshots" >/dev/null; A=$(age2)
@@ -629,10 +621,10 @@ psql_x "DELETE FROM sandboxes WHERE id ~ '^sbx_E2E_K[0-9]+_'" >/dev/null
 drain_sbxes
 
 # ════════════════════════════════════════════════════════════════════
-hr "G. CROSS-FEATURE — type × region × sig × hot-volume"
+hr "G. CROSS-FEATURE — type × region × sig"
 # ════════════════════════════════════════════════════════════════════
 
-SG=$(spawn '{"template":"pt-base","type":"ephemeral","region":"fr-par"}'); sleep 2
+SG=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","region":"fr-par"}'); sleep 2
 JD=$(detail "$SG")
 [ "$(field "$JD" type)" = "ephemeral" ] && [ "$(field "$JD" region)" = "fr-par" ] && ok "G1 ephemeral+region pin both" || nope "G1" "type=$(field "$JD" type) region=$(field "$JD" region)"
 
@@ -646,29 +638,12 @@ psql_x "UPDATE snapshots SET manifest_signature = REPLACE(manifest_signature, '\
 TMPR=$(curl -s -X POST -H "$H" -H "$J" "$API/v1/sandboxes/$SG/restore" -d "{\"snapshot_id\":\"$SNID\"}")
 echo "$TMPR" | grep -q "signature invalid\|signature mismatch" && ok "G3 tampered sig blocks restore (409)" || nope "G3 tamper" "$TMPR"
 
-VOL=$(curl -s -X POST -H "$H" -H "$J" "$API/v1/volumes" -d '{"size_gb":1}' | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
-[ -n "$VOL" ] && VOL_TO_DEL+=("$VOL")
-VOL_HOST=$(curl -s -H "$H" "$API/v1/volumes/$VOL" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("hostId"))')
-SBX_ON_VH=""
-for i in $(seq 1 20); do
-  S=$(spawn "{\"template\":\"pt-base\",\"type\":\"ephemeral\"}"); sleep 2
-  H_=$(detail "$S" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("hostId"))')
-  if [ "$H_" = "$VOL_HOST" ]; then SBX_ON_VH=$S; break; fi
-done
-if [ -n "$SBX_ON_VH" ]; then
-  ATT=$(curl -s -X POST -H "$H" -H "$J" "$API/v1/volumes/$VOL/attach" -d "{\"sandbox_id\":\"$SBX_ON_VH\",\"mount_path\":\"/mnt/g\"}")
-  echo "$ATT" | grep -q '/dev/vd' && ok "G4 hot-attach works on ephemeral sandbox" || nope "G4 hot-attach" "$ATT"
-  curl -s -X POST -H "$H" "$API/v1/volumes/$VOL/detach" >/dev/null
-else
-  nope "G4 hot-attach" "no sbx landed on VOL host"
-fi
-
 # ════════════════════════════════════════════════════════════════════
 hr "H. WEBHOOK regression — fires + retries"
 # ════════════════════════════════════════════════════════════════════
 WH=$(curl -s -X POST -H "$H" -H "$J" "$API/v1/webhooks" -d '{"url":"https://does-not-exist-e2e-xyz.invalid/h","events":["sandbox.created"]}' | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
 [ -n "$WH" ] && WEBHOOK_TO_DEL+=("$WH")
-SX=$(spawn '{"template":"pt-base","type":"ephemeral"}'); sleep 3
+SX=$(spawn '{"template":"'"$TPL"'","type":"ephemeral"}'); sleep 3
 DLV=$(curl -s -H "$H" "$API/v1/webhooks/$WH/deliveries")
 ATTEMPTS=$(echo "$DLV" | python3 -c 'import sys,json;print(len(json.load(sys.stdin).get("rows",[])))')
 [ "$ATTEMPTS" -ge 1 ] && ok "H1 webhook delivery row created" || nope "H1 webhook" "$DLV"
@@ -689,7 +664,7 @@ TMP=$(mktemp)
 TMP_SH=$(mktemp); chmod +x "$TMP_SH"
 cat > "$TMP_SH" <<EOF
 #!/usr/bin/env bash
-curl -s -X POST -H 'Authorization: Bearer $TOK' -H 'Content-Type: application/json' '$API/v1/sandboxes' -d '{"template":"pt-base","type":"ephemeral"}'
+curl -s -X POST -H 'Authorization: Bearer $TOK' -H 'Content-Type: application/json' '$API/v1/sandboxes' -d '{"template":"'"$TPL"'","type":"ephemeral"}'
 echo
 EOF
 seq 1 10 | xargs -P 10 -I{} "$TMP_SH" > "$TMP"

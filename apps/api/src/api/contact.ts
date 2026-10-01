@@ -10,6 +10,7 @@
 import { Hono } from 'hono';
 import { sendEmail } from '../email/client';
 import { rateAllow, clientIpFromHeaders } from '../rateLimit';
+import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 
 const MAX = { name: 200, company: 200, email: 320, provider: 100, message: 4000 } as const;
 
@@ -21,6 +22,12 @@ contactRoute.post('/', async (c) => {
   const ip = clientIpFromHeaders(c.req.raw.headers);
   // 3 burst, ~1 per 20s sustained — humans filling a form, not scripts.
   if (!rateAllow(`contact:${ip}`, 0.05, 3)) {
+    // Braked. Unauthenticated, in-memory, and answered without touching the
+    // database or the mailer, so it is the cheapest refusal on the public
+    // surface — exactly the shape that lets a flood set its own arrival rate.
+    // See sheddingBrake.ts.
+    await brakeShed('ratelimit');
+    c.header('Retry-After', String(spreadRetryAfterSeconds(20)));
     return c.json({ error: { code: 'rate_limited', message: 'Too many inquiries — try again shortly.' } }, 429);
   }
 

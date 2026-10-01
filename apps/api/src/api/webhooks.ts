@@ -12,11 +12,12 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
 import { webhooks } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { audit } from '../audit';
 import { orgScope } from './_helpers';
-import { assertDeliverableUrl, deliverToHook, WEBHOOK_EVENTS } from '../webhookEmitter';
+import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { encrypt } from '../secrets';
 import type { AuthCtx } from '../auth';
 
@@ -46,9 +47,10 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Store the HMAC secret ENCRYPTED at rest (AES-256-GCM, key outside the DB)
     // — a DB compromise alone no longer discloses webhook signing secrets. The
     // plaintext `secret` column is left null on new rows.
-    await db.insert(webhooks).values({
+    await dbGlobal.insert(webhooks).values({
       id, orgId: auth.orgId, url: body.url, secretEnc: encrypt(body.secret), events: body.events,
     });
+    invalidateWebhookSubs(auth.orgId);
     await audit(c, 'webhook.created', { resourceType: 'webhook', resourceId: id,
       metadata: { url: body.url, events: body.events } });
     return c.json({ id, url: body.url, events: body.events, secret_returned_once: body.secret }, 201);
@@ -76,11 +78,12 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const deleted = await db.delete(webhooks).where(and(
+    const deleted = await dbGlobal.delete(webhooks).where(and(
       eq(webhooks.id, id),
       orgScope(auth, webhooks),
-    )).returning({ id: webhooks.id });
+    )).returning({ id: webhooks.id, orgId: webhooks.orgId });
     if (!deleted.length) return c.json({ error: 'webhook not found' }, 404);
+    invalidateWebhookSubs(deleted[0].orgId);
     await audit(c, 'webhook.deleted', { resourceType: 'webhook', resourceId: c.req.param('id'),
       metadata: {} });
     return c.json({ ok: true });
@@ -106,11 +109,12 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.url !== undefined)     patch.url = body.url;
     if (body.events !== undefined)  patch.events = body.events;
     if (!Object.keys(patch).length) return c.json({ error: 'nothing to update' }, 400);
-    const [updated] = await db.update(webhooks).set(patch).where(and(
+    const [updated] = await dbGlobal.update(webhooks).set(patch).where(and(
       eq(webhooks.id, id),
       orgScope(auth, webhooks),
-    )).returning({ id: webhooks.id, url: webhooks.url, events: webhooks.events, enabled: webhooks.enabled });
+    )).returning({ id: webhooks.id, url: webhooks.url, events: webhooks.events, enabled: webhooks.enabled, orgId: webhooks.orgId });
     if (!updated) return c.json({ error: 'webhook not found' }, 404);
+    invalidateWebhookSubs(updated.orgId);
     await audit(c, 'webhook.updated', { resourceType: 'webhook', resourceId: c.req.param('id'),
       metadata: { fields: Object.keys(patch) } });
     return c.json(updated);
@@ -185,7 +189,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // not a single shot. Without this, retrying a dead_letter row (attempt=5)
     // computes nextAttempt=6 >= MAX and re-dead-letters after one POST, while
     // the attempt counter grows unbounded across repeated manual retries.
-    const r = await db.execute(sqlExpr`
+    const r = await dbGlobal.execute(sqlExpr`
       UPDATE webhook_deliveries
          SET status = 'failed', attempt = 0, next_retry_at = now(),
              error_message = COALESCE(error_message, '') || ' [manual retry]'

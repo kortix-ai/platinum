@@ -22,6 +22,8 @@ import os from 'node:os';
 import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
+import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
+import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 
 export type Severity = 'critical' | 'warning';
 
@@ -34,6 +36,7 @@ export interface Alert {
 
 export interface Config {
   stuckProvisioningMin: number;
+  stuckStoppingMin: number;
   hostSilentMin: number;
   queueBacklogMin: number;
   failedWindowMin: number;
@@ -50,6 +53,28 @@ export interface Config {
   fleetCheckEnabled: boolean;
   buildWindowMin: number;
   buildFailThreshold: number;
+  /** % of the sampler's per-cycle scan budget at which to warn / page. */
+  billingCeilingWarnPct: number;
+  billingCeilingCritPct: number;
+  /** Seconds of unsettled watermark age at which to warn / page. */
+  billingUnsettledWarnSec: number;
+  // Connections held by our processes at which db_conn_leak pages. Derived from
+  // the CP's pool size, because the number is an architecture fact, not a
+  // constant: 2026-09-17 PT_DB_POOL_MAX went 8 → 16 and a fixed 34 paged on the
+  // very next blue-green swap (35 held, all healthy). Healthy steady state is
+  // ~2×pool per colour, a swap doubles it, and one leaked colour on top of that
+  // is what a leak looks like — so 4×pool + 2 (8 → 34, the measured original).
+  dbConnLeakAt: number;
+  billingUnsettledCritSec: number;
+  /** Seconds since the spend-limit evaluator last swept, at which to page. */
+  spendGateStaleSec: number;
+  usageExportLagSec: number;
+  usageExportNoRetentionDays: number;
+  usageExportDedupHours: number;
+  /** Volumes v1: minutes a mount may stay unflushed, a merge job wait, and hours without a completed block sweep. */
+  volUnflushedMin: number;
+  volMergeBacklogMin: number;
+  volSweepStaleHours: number;
   webhookUrl: string;
 }
 
@@ -63,6 +88,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
   };
   return {
     stuckProvisioningMin: num('PT_ALERT_STUCK_PROVISIONING_MIN', 3),
+    stuckStoppingMin:     num('PT_ALERT_STUCK_STOPPING_MIN', 2),
     hostSilentMin:        num('PT_ALERT_HOST_SILENT_MIN', 3),
     queueBacklogMin:      num('PT_ALERT_QUEUE_BACKLOG_MIN', 2),
     failedWindowMin:      num('PT_ALERT_FAILED_WINDOW_MIN', 5),
@@ -84,8 +110,16 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // 1, on purpose. This counts requests a CUSTOMER was refused, so the first
     // one already matters — the 2026-07-27 incident produced exactly two.
     denialCountThreshold: num('PT_ALERT_DENIAL_COUNT', 1),
-    // Mirrors overcommit.ram_alloc_ratio. Kept as its own knob because the cron
-    // runs out-of-process from the API and must not import the config registry.
+    // FALLBACK ONLY. This used to be the value, "mirroring"
+    // overcommit.ram_alloc_ratio -- and mirrors drift. The API placed at 0.95
+    // while this said 0.8, so every host allocated between 302 and 358 GiB
+    // looked FULL to the alert and placeable to the scheduler. Measured on prod
+    // 2026-09-24: real headroom 6 slots, fleetSlots reported 0, and the page
+    // said "add a host NOW" while 51 sandboxes were created that same hour
+    // against 3 refusals. The fleetSlots query now reads the live value out of
+    // app_config in SQL -- no config-registry import, so the out-of-process
+    // constraint that justified the mirror still holds -- and this number is
+    // used only when that row is absent.
     ramAllocRatio: Number(env.PT_ALERT_RAM_ALLOC_RATIO ?? 0.8) || 0.8,
     // One typical sandbox (4096m is 472 of the last 521 creates). The SLOT the
     // fleet-capacity check counts in.
@@ -115,6 +149,45 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
     // 1, for the same reason as denials: a failed build is a customer blocked.
     buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
+    // 80% of the per-cycle scan budget is the point at which adding capacity is
+    // still a planning exercise; 100% means the cycle is already stopping early
+    // and settlement latency for part of the fleet is now a multiple of 60s.
+    // Neither is lost revenue by itself — the watermark advances only to what
+    // was billed — which is exactly why this is warn-then-page rather than an
+    // immediate critical.
+    billingCeilingWarnPct: num('PT_ALERT_BILLING_CEILING_WARN_PCT', 80),
+    billingCeilingCritPct: num('PT_ALERT_BILLING_CEILING_CRIT_PCT', 100),
+    // MAX_SAMPLE_SECS is 900: a watermark older than that is one a single cycle
+    // can no longer settle in full, so the backlog has started to compound.
+    // 3600 means it has been compounding for an hour and the drain rate (~15x
+    // wall-clock) is no longer keeping up — or nothing is sampling at all.
+    billingUnsettledWarnSec: num('PT_ALERT_BILLING_UNSETTLED_WARN_SEC', 900),
+    dbConnLeakAt: 4 * num('PT_DB_POOL_MAX', 8) + 2,
+    billingUnsettledCritSec: num('PT_ALERT_BILLING_UNSETTLED_CRIT_SEC', 3600),
+    // GATE_MAX_AGE_MS is 10 minutes: past it every cached verdict is discarded
+    // and the gate answers "not over limit" for everyone. 15 minutes is one
+    // evaluator cycle of slack beyond the point at which enforcement has
+    // actually stopped, so the page is a fact rather than a forecast.
+    spendGateStaleSec: num('PT_ALERT_SPEND_GATE_STALE_SEC', 900),
+    // Six hours of history behind the cutoff. Retention removes rows that are
+    // WEEKS old, so a few minutes of lag is the pruner waiting for its next
+    // run and means nothing; six hours cannot be explained by the schedule and
+    // means the pruner is losing ground. Deliberately not a row count: the row
+    // count that matters depends on the ingest rate, and seconds do not.
+    usageExportLagSec:    num('PT_ALERT_USAGE_EXPORT_LAG_SEC', 6 * 3600),
+    // Retention off, capture on, and the oldest row is a month old. The shipped
+    // default is retention OFF, so this is the state a fleet lands in by doing
+    // nothing at all -- which is exactly why it has to page rather than wait to
+    // be noticed on a disk graph.
+    usageExportNoRetentionDays: num('PT_ALERT_USAGE_EXPORT_NO_RETENTION_DAYS', 30),
+    // The SAME variable and default the exporter reads
+    // (openmeter/runtime.ts, DEDUP_WINDOW_MS). It is a floor on what retention
+    // may delete, so an alert measuring against a different window would
+    // describe a cutoff nothing enforces.
+    usageExportDedupHours: num('PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS', 768),
+    volUnflushedMin:      num('PT_ALERT_VOL_UNFLUSHED_MIN', 15),
+    volMergeBacklogMin:   num('PT_ALERT_VOL_MERGE_BACKLOG_MIN', 30),
+    volSweepStaleHours:   num('PT_ALERT_VOL_SWEEP_STALE_HOURS', 36),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -123,11 +196,15 @@ export function readConfig(env: Record<string, string | undefined> = process.env
 // pure and unit-testable without a database.
 export interface Metrics {
   stuckProvisioning: number;
+  /** sandboxes in 'stopping' whose first stop command of this stop is older than stuckStoppingMin */
+  stuckStopping: number;
   silentHosts: number;
   cpSamplerStaleSec: number;
   /** ready-host population, for the all-silent-at-once discrimination above */
   readyHosts: number;
   queueBacklog: number;
+  /** Backlog on hosts that have picked up NOTHING recently — a wedge, not a throttle. */
+  queueStalled: number;
   failedCommands: number;
   fullHosts: number;
   ourDbConns: number;
@@ -230,6 +307,84 @@ export interface Metrics {
    *  see an 'accumulators'-mode offender, which leaves nothing behind at all. */
   writerFenceHits: number;
   fenceMissing: number;
+  // ── THE SAMPLER'S OWN BUDGET (added 2026-09-12) ──────────────────────────
+  //
+  // The uptime sampler reads at most SAMPLE_CEILING candidates per cycle. Past
+  // that it stops, and until the cursor was made to rotate the excluded set was
+  // a FIXED id-ordered tail that was never sampled at all: measured clean-room,
+  // 250,000 uniformly billable sandboxes over 8 cycles produced 3,766,656
+  // billing events for id-rank <= 200,000 and exactly ZERO above it.
+  //
+  // The only signal that ever existed for this was a console.warn. Nothing in
+  // the database recorded it, so on a control plane whose logs nobody reads —
+  // or that has since restarted — the condition is invisible. These two checks
+  // are the database-side view: the first is the CAUSE (the fleet no longer fits
+  // in one cycle), the second is the CONSEQUENCE (watermarks ageing), and the
+  // second fires for a sampler that is merely dead as well.
+  /** Billable candidates as a percentage of one cycle's scan budget. */
+  billingSampleCeilingPct: number;
+  /** Age in seconds of the oldest unsettled BILLABLE watermark, either resource. */
+  billingUnsettledSec: number;
+  /**
+   * Seconds since the spend-limit evaluator last completed a full sweep, or 0
+   * when it has never run on this fleet (a deployment with no limits set, and
+   * not an incident).
+   *
+   * THE GATE IS IN-PROCESS AND FAILS OPEN. Verdicts are cached for ten minutes
+   * and then discarded, so an evaluator that stops running un-enforces every
+   * spend limit it was computing — silently, and from the DATABASE a fleet that
+   * has stopped enforcing looks exactly like one where nobody is over their
+   * limit. The per-org read grew 4 ms -> 436 ms as month-to-date rows went 1k ->
+   * 500k, so "the sweep no longer fits in the cycle" is a state this reaches by
+   * ordinary growth, late in the month, for the orgs furthest over their limits.
+   */
+  spendGateStaleSec: number;
+  // Added with shadow-usage retention. The outbox is append-only until
+  // something prunes it, and both ways it fails to be pruned are silent:
+  //
+  //   * retention ENABLED but not keeping up -- the pruner runs, logs a number,
+  //     and still falls further behind every hour. Nothing about a successful
+  //     run says whether it removed a day's history or a minute's.
+  //   * retention DISABLED, which is the shipped default -- there is no pruner
+  //     to fail. The table simply grows, and no counter counts a deletion that
+  //     was never attempted.
+  //
+  // This repository has the same failure on record for billing_events (34 MB a
+  // minute, indexes outgrowing the heap). Both are measured in SECONDS OF
+  // HISTORY rather than in rows, because the row count that matters depends on
+  // the ingest rate and the age of the oldest row does not.
+  /** Seconds of delivered history older than the retention window in force.
+   *  0 while retention keeps up, and 0 when retention is disabled -- that state
+   *  is the metric below, not this one. */
+  usageExportRetentionLagSec: number;
+  /** Age of the oldest delivered row when retention is OFF and capture is ON.
+   *  0 whenever a retention window exists, whether or not it is being met. */
+  usageExportUnprunedAgeSec: number;
+  // ── Volumes v1 (added with the volume red-team fixes) ──────────────────────
+  // Every one of these is committed customer data that is not where it should
+  // be, and none of them makes any other check move.
+  /** Mounts unflushed longer than volUnflushedMin: their data lives only on one host's disk. */
+  volUnflushedStale: number;
+  /** Merge jobs parked as failed: committed data that is not on its volume's head. */
+  volMergeFailed: number;
+  /** Seconds the oldest pending/running merge job has waited. */
+  volMergeBacklogAgeSec: number;
+  /** Seconds since the block sweep (billing + reclaim) last completed, 0 while no volume is old enough to need it. */
+  volSweepStaleSec: number;
+  /** Commits whose commit.json has not reached S3 after 10 minutes. */
+  volCommitJsonLag: number;
+  /** Orgs whose last block sweep aborted: nothing reclaimed or billed for them. */
+  volSweepAborted: number;
+  /** Commits whose inline metadata is still only in Postgres after 5 minutes (the CP flushes at 30 s). */
+  volMetaFlushLag: number;
+  /** Volumes with a fast-acked block not in S3 after 5 minutes: it lives only on its writer and the L2 node. */
+  volFastAckPendingStale: number;
+  /** Fast-acked commits lost in the last 24 h (both copies gone; the head was rewound). */
+  volFastAckLost: number;
+  /** UP hosts with 3+ heavy ops in flight >10 min that finished none in that time: a wedged gate. */
+  heavyStalledHosts: number;
+  /** Ready hosts whose cas.gc failed 3+ times in 12 h and succeeded none: the chunk GC is stuck, not blipping. */
+  casGcStuckHosts: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -438,6 +593,35 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
         LEFT JOIN hosts h ON h.id = c.host_id
         WHERE c.status = 'pending' AND c.created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})
           AND (h.id IS NULL OR h.last_heartbeat > now() - make_interval(mins => ${cfg.hostSilentMin}))`],
+    // DEPTH IS NOT A FAULT, and pretending it is cost us a 5:31 PM page on
+    // 2026-09-24 for a fleet that was working perfectly.
+    //
+    // sandbox.archive is capped at 4 in flight PER HOST on purpose — an archive
+    // is a multi-GB S3 upload and an uncapped wave saturates the host's uplink.
+    // So a bulk archive legitimately parks commands in 'pending': that day all
+    // four hosts sat at exactly 4 in flight, completed 5/13/10/15/16/17 archives
+    // per 5 min with ZERO failures, heartbeated every 3-24 s, and the queue still
+    // grew because Kortix enqueued faster (30/5 min) than the cap drains
+    // (~17/5 min). queueBacklog > 0 fired on all of it. Every field an operator
+    // checks said healthy; the only thing wrong was the threshold.
+    //
+    // The real fault is a host that is UP and picking up NOTHING. That is the
+    // wedge this alert was written for — and it is invisible in a depth count,
+    // because a throttled host and a wedged host both have deep queues. So ask
+    // the question that separates them: has this host claimed ANY command in the
+    // backlog window? A throttled host has (it is finishing 4 at a time); a
+    // wedged one has not.
+    //
+    // Orphans keep counting: a command whose host row is gone has nobody to pick
+    // it up, which is stalled by definition and never merely throttled.
+    ['queueStalled', sql`SELECT count(*)::int AS n FROM host_commands c
+        LEFT JOIN hosts h ON h.id = c.host_id
+        WHERE c.status = 'pending' AND c.created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})
+          AND (h.id IS NULL OR h.last_heartbeat > now() - make_interval(mins => ${cfg.hostSilentMin}))
+          AND (h.id IS NULL OR NOT EXISTS (
+                SELECT 1 FROM host_commands p
+                 WHERE p.host_id = c.host_id
+                   AND p.picked_at > now() - make_interval(mins => ${cfg.queueBacklogMin})))`],
     // Only NON-benign failures may page.
     //
     // isBenignCommandFailure() already classifies expected races (a backup whose
@@ -482,8 +666,20 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // refusals is THIS number walking to zero — on 2026-07-28 it did exactly
     // that and 71 customers were refused with no earlier page. Counts only
     // hosts placement would consider: ready, not cordoned, fresh heartbeat.
+    // The ratio comes from app_config, the SAME row scheduler.ts places against
+    // (config.ts RAM_ALLOC_RATIO -> 'overcommit.ram_alloc_ratio'), with the cfg
+    // value as a fallback when the row is absent. One number, one source: an
+    // operator who widens the reserve must not have to remember a second knob
+    // in a second process, because the cost of forgetting is a page that says
+    // "add a host NOW" about a fleet that is placing fine.
     ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(
-            GREATEST(ram_total_mb::float8 * ${cfg.ramAllocRatio}::float8 - ram_allocated_mb::float8, 0)
+            GREATEST(ram_total_mb::float8 * (
+              SELECT COALESCE(
+                (SELECT (value #>> '{}')::float8 FROM app_config
+                  WHERE key = 'overcommit.ram_alloc_ratio'
+                    AND jsonb_typeof(value) = 'number'),
+                ${cfg.ramAllocRatio}::float8)
+            ) - ram_allocated_mb::float8, 0)
             / ${cfg.ramTightFreeMb}::float8)), 0)::int AS n
         FROM hosts
         WHERE state = 'ready' AND ram_total_mb > 0
@@ -659,9 +855,12 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // COALESCE(last_backup_at, created_at): a sandbox that has NEVER been backed
     // up is the worst case, not an excluded one, and its created_at is the right
     // clock for how long it has been unprotected. Exclusions mirror
-    // claimDueBackups exactly — interval 0 is an explicit opt-out and pool boxes
-    // are disposable — so this can never page about a sandbox the platform was
-    // never going to back up.
+    // claimDueBackups exactly — interval 0 is an explicit opt-out, pool boxes
+    // are disposable, and a runtime without snapshot support (cell, wasm) is
+    // never claimed — so this can never page about a sandbox the platform was
+    // never going to back up. Dev 2026-09-17→30: three running cells paged
+    // hourly for 13 days as "never backed up" because the runtime clause was
+    // missing here.
     //
     // THE CLOCK STARTS AT THE LATER OF THE LAST COPY AND THE LAST START, and
     // that GREATEST is the whole correction. What is at risk is WORK DONE SINCE
@@ -699,6 +898,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // the exact moment the deficit is being remedied.
     ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE state = 'running' AND deleted_at IS NULL
+          AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
           AND backup_interval_min > 0
           AND (metadata->>'pool') IS DISTINCT FROM 'true'
           AND GREATEST(COALESCE(last_backup_at, created_at),
@@ -932,15 +1132,38 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // They must never disagree: a body that names 3 boxes under a headline of 2
     // is worse than no body, and drift between a count and its explanation is
     // its own bug class. The suite pins them together.
+    //
+    // AND WHY. Prod 2026-09-17: a sandbox on node-6 paged at 6.0h and 7.0h with
+    // only id/host/hours, while every backup of it had been refused by the
+    // frozen-capture integrity gate (guest ext4 damaged when the host disk hit
+    // 100%) — a condition no retry heals. The lateral appends the count of
+    // exhausted backup chains since the clock started and the last one's error.
+    // An aggregate lateral always yields exactly one row, so it cannot change
+    // the row set the shared predicate selects.
     ['staleBackupDetail', sql`SELECT COALESCE(string_agg(
             id || ' (' || COALESCE(host_id, 'host?') || ', '
               || round((EXTRACT(EPOCH FROM (now() - GREATEST(COALESCE(last_backup_at, created_at),
                                                              COALESCE(started_at, created_at)))) / 3600)::numeric, 1)
               || 'h running since ' || CASE WHEN last_backup_at IS NULL THEN 'CREATE, never backed up' ELSE 'last backup' END
+              || CASE WHEN f.n > 0
+                      THEN '; ' || f.n || ' failed chain(s) since, last: '
+                           || left(regexp_replace(COALESCE(f.last_err, '?'), '\\s+', ' ', 'g'), 220)
+                      ELSE '' END
               || ')', ', '
             ORDER BY GREATEST(COALESCE(last_backup_at, created_at), COALESCE(started_at, created_at))), '')::text AS n
         FROM sandboxes
+        LEFT JOIN LATERAL (
+              SELECT count(*)::int AS n,
+                     (array_agg(c.error_message ORDER BY c.finished_at DESC))[1] AS last_err
+                FROM host_commands c
+               WHERE c.sandbox_id = sandboxes.id
+                 AND c.op = 'sandbox.backup'
+                 AND c.status = 'failed'
+                 AND c.attempts >= c.max_attempts
+                 AND c.finished_at > GREATEST(COALESCE(sandboxes.last_backup_at, sandboxes.created_at),
+                                              COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true
        WHERE state = 'running' AND deleted_at IS NULL
+         AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
          AND backup_interval_min > 0
          AND (metadata->>'pool') IS DISTINCT FROM 'true'
          AND GREATEST(COALESCE(last_backup_at, created_at),
@@ -1064,10 +1287,206 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                                        AND NOT tgisinternal
                                        AND tgenabled = 'A')
                    THEN 1 ELSE 0 END)::int AS n`],
+    // THE SAMPLER'S SCAN BUDGET, as a percentage. The candidate predicate is the
+    // sampler's own (billingflags.bill_storage decides whether 'stopped' counts,
+    // read from app_config exactly as the sampler reads it), so this is what the
+    // next cycle will actually try to read — not an approximation of it.
+    //
+    // Zero-shape rows are excluded on both sides: the sampler skips them because
+    // they meter nothing, so counting them here would raise the alarm over rows
+    // that were never going to consume a slot.
+    ['billingSampleCeilingPct', sql`
+      WITH f AS (
+        SELECT COALESCE(btrim(btrim(COALESCE(value #>> '{}', ''), '"')), 'false') = 'true' AS bill_storage
+          FROM app_config WHERE key = 'flags.bill_storage'
+      ), c AS (
+        SELECT count(*)::bigint AS n
+          FROM sandboxes s
+          JOIN sandbox_billing_watermark w ON w.sandbox_id = s.id AND w.finalized_at IS NULL
+          LEFT JOIN f ON true
+         WHERE s.deleted_at IS NULL
+           AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+           AND (s.state IN ('running', 'stopping')
+                OR (COALESCE(f.bill_storage, false) AND s.state = 'stopped'))
+           -- Byte-for-byte the sampler's own billable-shape test, both arms:
+           -- compute needs a compute state AND a cpu/ram shape, storage needs
+           -- the flag AND a disk. OR-ing the three columns would count a stopped
+           -- box with vCPUs and no disk, which is billable for neither.
+           AND ((s.state IN ('running', 'stopping') AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0))
+                OR (COALESCE(f.bill_storage, false) AND COALESCE(s.disk_gb, 0) > 0))
+      )
+      SELECT (c.n * 100 / GREATEST(${SAMPLE_CEILING}::bigint, 1))::int AS n FROM c`],
+    // THE CONSEQUENCE, and the check that also covers a sampler which is simply
+    // not running. MAX(age) rather than MIN(watermark) so one number covers both
+    // resources; storage includes 'stopped', which the compute side must not.
+    ['billingUnsettledSec', sql`
+      WITH f AS (
+        SELECT COALESCE(btrim(btrim(COALESCE(value #>> '{}', ''), '"')), 'false') = 'true' AS bill_storage
+          FROM app_config WHERE key = 'flags.bill_storage'
+      )
+      SELECT COALESCE(GREATEST(
+        -- GREATEST with billable_since: settlement bills a sandbox that just
+        -- left a parked state from that instant, so its frozen watermark is not
+        -- a backlog and must not page.
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(w.billed_through, COALESCE(s.billable_since, w.billed_through)))))::int
+           FROM sandbox_billing_watermark w
+           JOIN sandboxes s ON s.id = w.sandbox_id
+          WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
+            AND s.state IN ('running', 'stopping')
+            -- Warm-pool VMs: the sampler's candidate query excludes them by this
+            -- exact predicate, so their watermark never moves and would page
+            -- with the pool VM's age on a fleet whose settlement is healthy.
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+            AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
+        (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
+                                                         COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int
+           FROM sandbox_billing_watermark w
+           JOIN sandboxes s ON s.id = w.sandbox_id, f
+          WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
+            AND s.state IN ('running', 'stopping', 'stopped')
+            AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+            AND COALESCE(s.disk_gb, 0) > 0)
+      ), 0)::int AS n`],
+    // The evaluator's own heartbeat. 0 when the key has never been written —
+    // a fleet with no spend limits configured never runs the sweep's notify
+    // half, and that is not an incident.
+    ['spendGateStaleSec', sql`
+      SELECT COALESCE((
+        SELECT EXTRACT(EPOCH FROM (now() - btrim(btrim(value #>> '{}'), '"')::timestamptz))::int
+          FROM app_config WHERE key = 'billing.spend_gate_evaluated_at'), 0)::int AS n`],
+    // ── shadow-usage retention ──────────────────────────────────────────────
+    //
+    // The retention WINDOW IN FORCE is not the configured one. It is the
+    // configured one raised to two floors: the aggregator's deduplication
+    // window plus a margin (a row that can still be resent must still exist),
+    // and the reconciliation lookback (a period still being re-checked still
+    // needs its rows). The floors are re-derived here rather than read from the
+    // control plane because this cron is the thing that still reports when the
+    // control plane is the component that is wedged. Over-estimating the window
+    // can only make this alert LATER, never spurious.
+    //
+    // Both checks cost one index probe: min(delivered_at) over the partial index
+    // (delivered_at) WHERE state = 'delivered'. That stays O(log n) on the
+    // hundreds of millions of rows this alert exists to prevent -- a check that
+    // gets more expensive as the backlog grows is a check that gets disabled on
+    // the day it matters.
+    ['usageExportRetentionLagSec', sql`
+      WITH w AS (
+        SELECT days, GREATEST(
+                 days * 86400,
+                 ${cfg.usageExportDedupHours} * 3600 + 2 * 86400,
+                 lookback_h * 3600)::bigint AS window_s
+          FROM (SELECT
+            COALESCE((SELECT btrim(value #>> '{}', '"')::numeric FROM app_config
+                       WHERE key = 'limits.usage_export_retention_days'), 0) AS days,
+            COALESCE((SELECT btrim(value #>> '{}', '"')::numeric FROM app_config
+                       WHERE key = 'limits.usage_export_reconcile_lookback_hours'), 6) AS lookback_h) c
+      )
+      SELECT (CASE WHEN w.days <= 0 THEN 0 ELSE GREATEST(0,
+                COALESCE(EXTRACT(EPOCH FROM (now() - (SELECT min(delivered_at)
+                  FROM billing_usage_outbox
+                 WHERE state = 'delivered' AND delivered_at IS NOT NULL)))::bigint, 0)
+                - w.window_s) END)::int AS n
+        FROM w`],
+    ['usageExportUnprunedAgeSec', sql`
+      SELECT (CASE WHEN c.capture <> 'true' OR c.days > 0 THEN 0 ELSE
+                COALESCE(EXTRACT(EPOCH FROM (now() - (SELECT min(delivered_at)
+                  FROM billing_usage_outbox
+                 WHERE state = 'delivered' AND delivered_at IS NOT NULL)))::bigint, 0)
+              END)::int AS n
+        FROM (SELECT
+          COALESCE((SELECT btrim(value #>> '{}', '"') FROM app_config
+                     WHERE key = 'flags.usage_export_capture_enabled'), 'false') AS capture,
+          COALESCE((SELECT btrim(value #>> '{}', '"')::numeric FROM app_config
+                     WHERE key = 'limits.usage_export_retention_days'), 0) AS days) c`],
+    // A stop the host never finished. 2026-09-15: four sandboxes sat in
+    // 'stopping' for 30+ minutes on node-4 — the host-agent's stop was queued
+    // behind the previous stop's S3 push, the CP's command timed out
+    // ("host-agent crash?"), and the only page was the tenant's. The state
+    // has no entry timestamp (stopped_at belongs to the PREVIOUS stop and a
+    // fresh stop leaves it NULL), so the age is the FIRST sandbox.stop
+    // command issued after the sandbox last came up — not the newest, which
+    // the reconciler re-enqueues every five minutes and would reset the clock.
+    ['stuckStopping', sql`SELECT count(*)::int AS n FROM sandboxes s
+        WHERE s.deleted_at IS NULL AND s.state = 'stopping'
+          AND (SELECT min(c.created_at) FROM host_commands c
+                WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop'
+                  AND c.created_at > COALESCE((SELECT max(c2.created_at) FROM host_commands c2
+                        WHERE c2.sandbox_id = s.id
+                          AND c2.op IN ('sandbox.create','sandbox.start','sandbox.resume','sandbox.unarchive',
+                                        'sandbox.restore','sandbox.restore_from_backup','sandbox.fetch_snap')),
+                        '-infinity'::timestamptz))
+              < now() - make_interval(mins => ${cfg.stuckStoppingMin})`],
+    // Volumes v1. Appended last so the positional suite keeps binding every
+    // earlier check to the metric it always did. Each degrades to a failed
+    // check (never a page) on a database without the volume tables.
+    ['volUnflushedStale', sql`SELECT count(*)::int AS n FROM volume_mounts
+        WHERE state = 'unflushed' AND unmounted_at IS NULL
+          AND updated_at < now() - make_interval(mins => ${cfg.volUnflushedMin})`],
+    // A parked job its mount has committed again (superseded_at) is no longer
+    // data at risk, and one on a deleted volume never will be.
+    ['volMergeFailed', sql`SELECT count(*)::int AS n FROM volume_merge_jobs j
+        WHERE j.state = 'failed' AND j.superseded_at IS NULL
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
+    // A deleted volume's jobs never merge and nobody waits on them.
+    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(j.created_at))::int, 0) AS n
+        FROM volume_merge_jobs j WHERE j.state IN ('pending', 'running')
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
+    ['volSweepStaleSec', sql`
+      SELECT (CASE WHEN NOT EXISTS (SELECT 1 FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL
+                                     AND created_at < now() - make_interval(hours => ${cfg.volSweepStaleHours}))
+                   THEN 0
+                   ELSE COALESCE(EXTRACT(EPOCH FROM now() - to_timestamp(
+                          (SELECT (value->>'lastSuccessAt')::bigint / 1000.0 FROM region_state WHERE key = 'vol.gc.block_sweep')))::bigint,
+                        ${cfg.volSweepStaleHours} * 3600 * 10)
+              END)::int AS n`],
+    ['volCommitJsonLag', sql`SELECT count(*)::int AS n FROM volume_commits
+        WHERE s3_written = false AND created_at < now() - interval '10 minutes'`],
+    ['volSweepAborted', sql`SELECT COALESCE((SELECT (value->>'abortedCount')::int FROM region_state
+        WHERE key = 'vol.gc.block_sweep'), 0) AS n`],
+    ['volMetaFlushLag', sql`SELECT count(*)::int AS n FROM volume_commits
+        WHERE meta_flushed = false AND created_at < now() - interval '5 minutes'`],
+    ['volFastAckPendingStale', sql`SELECT count(DISTINCT volume_id)::int AS n FROM volume_pending_blocks
+        WHERE lost_at IS NULL AND created_at < now() - interval '5 minutes'`],
+    ['volFastAckLost', sql`SELECT count(DISTINCT commit_id)::int AS n FROM volume_pending_blocks
+        WHERE lost_at > now() - interval '24 hours'`],
+    // CLAIMED, NOT FINISHING. queueStalled asks whether an UP host claims work;
+    // this asks whether it finishes any. 2026-09-26: sandbox.unarchive held one
+    // of heavyOpsGate's two slots while asking for the other (#1290), so two
+    // overlapping unarchives waited on each other for ever. Every agent kept
+    // heartbeating and kept CLAIMING — 305 unarchives and 59 creates went
+    // in_progress across all five hosts, queueStalled stayed 0, and nothing
+    // paged for 50 minutes. Three in flight means one is waiting on a two-wide
+    // gate; a host that finishes none of them in 10 minutes is wedged, not slow
+    // (after the fix the same hosts drained 100-deep queues in seconds apiece).
+    ['heavyStalledHosts', sql`SELECT count(*)::int AS n FROM (
+        SELECT c.host_id FROM host_commands c JOIN hosts h ON h.id = c.host_id
+         WHERE c.status = 'in_progress' AND c.picked_at < now() - interval '10 minutes'
+           AND c.op IN ('sandbox.create', 'sandbox.unarchive', 'sandbox.restore_from_backup', 'sandbox.fetch_snap', 'template.materialize')
+           AND h.last_heartbeat > now() - make_interval(mins => ${cfg.hostSilentMin})
+           AND NOT EXISTS (SELECT 1 FROM host_commands f
+                WHERE f.host_id = c.host_id AND f.finished_at > now() - interval '10 minutes'
+                  AND f.op IN ('sandbox.create', 'sandbox.unarchive', 'sandbox.restore_from_backup', 'sandbox.fetch_snap', 'template.materialize'))
+         GROUP BY c.host_id HAVING count(*) >= 3) w`],
+    // THE HOST CHUNK GC IS STUCK, not blipping. A cas.gc that aborts fail-closed
+    // on an S3 timeout is filed warn (isTransientCasGcAbort): nothing was deleted
+    // and the next run starts over. Prod 2026-09-27..30: once a night every host
+    // aborted twice around 00:15Z and succeeded half an hour later. What must
+    // still page is a host whose GC never gets through, because then nothing
+    // reclaims its cache and the disk walks to the pressure valve. cas.gc runs
+    // on every template delete, so a healthy host has successes in any 12 h
+    // that has failures; three failures and no success is not one stall.
+    ['casGcStuckHosts', sql`SELECT count(*)::int AS n FROM (
+        SELECT c.host_id FROM host_commands c JOIN hosts h ON h.id = c.host_id
+         WHERE c.op = 'cas.gc' AND h.state = 'ready'
+           AND c.finished_at > now() - interval '12 hours'
+         GROUP BY c.host_id
+        HAVING count(*) FILTER (WHERE c.status = 'failed') >= 3
+           AND count(*) FILTER (WHERE c.status = 'done') = 0) s`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1133,6 +1552,13 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
       message: `${m.stuckProvisioning} sandbox(es) stuck in provisioning >${cfg.stuckProvisioningMin}m (host-agent not completing spawns?)` });
+  if (m.stuckStopping > 0)
+    alerts.push({ key: 'stuck_stopping', severity: 'critical', count: m.stuckStopping,
+      message: `${m.stuckStopping} sandbox(es) stuck in stopping >${cfg.stuckStoppingMin}m — the host has not paused the VM, ` +
+        `or its 'stopped' completion was dropped. Every /start on them answers 409. On the host: ` +
+        `journalctl -u platinum-host-agent | grep <sbx> — a 'cmd … op=sandbox.stop' line with no 'paused' after it is a ` +
+        `stop blocked inside the agent (2026-09-15: behind the previous stop's S3 push); a 'paused+saved' line with the row ` +
+        `still 'stopping' is a completion the CP dropped. Do NOT read 'host-agent crash?' on the command as the cause.` });
   // EVERY ready host silent at once is not a fleet outage — it is us.
   //
   // 2026-08-07 21:15: all 3 hosts read as silent for exactly ONE tick and were
@@ -1160,9 +1586,24 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.cpSamplerStaleSec >= 180)
     alerts.push({ key: 'cp_sampler_stale', severity: 'critical', count: Math.round(m.cpSamplerStaleSec),
       message: `the control plane has not written a status sample for ${Math.round(m.cpSamplerStaleSec)}s — the CP process itself is wedged or dead, NOT the fleet. Hosts will look healthy because they are. Check the CP: pool saturation ([pool:req]/[pool:ctl] SATURATED), memory pressure ([mem] rss= on the CP journal), then systemctl status platinum-control-plane@*` });
-  if (m.queueBacklog > 0)
-    alerts.push({ key: 'queue_backlog', severity: 'warning', count: m.queueBacklog,
-      message: `${m.queueBacklog} command(s) pending >${cfg.queueBacklogMin}m unpicked (queue backing up)` });
+  // Fire on the WEDGE, not the depth. See the queueStalled query for the
+  // 2026-09-24 page this replaces. The depth still rides along in the message,
+  // because it is the first thing an operator wants once the alert is real.
+  if (m.queueStalled > 0)
+    alerts.push({ key: 'queue_backlog', severity: 'warning', count: m.queueStalled,
+      message: `${m.queueStalled} command(s) pending >${cfg.queueBacklogMin}m on host(s) that are UP but have claimed nothing in that window `
+        + `(total backlog ${m.queueBacklog}). This is a wedged or orphaned queue, not a throttle — a host draining a capped `
+        + `op (sandbox.archive is 4 in flight per host) keeps claiming work and does not appear here.` });
+  if (m.heavyStalledHosts > 0)
+    alerts.push({ key: 'heavy_ops_wedged', severity: 'critical', count: m.heavyStalledHosts,
+      message: `${m.heavyStalledHosts} host(s) are UP with 3+ creates/unarchives/restores in flight >10m and finished NONE of them in that `
+        + `window — the host-agent's heavy-ops gate is wedged, not slow (2026-09-26, #1290). SIGQUIT the agent for a goroutine dump before `
+        + `restarting it. SELECT host_id, op, count(*), min(picked_at) FROM host_commands WHERE status = 'in_progress' GROUP BY 1, 2` });
+  if (m.casGcStuckHosts > 0)
+    alerts.push({ key: 'cas_gc_stuck', severity: 'warning', count: m.casGcStuckHosts,
+      message: `${m.casGcStuckHosts} host(s) have failed cas.gc 3+ times in 12h with no success: the local chunk cache is not being `
+        + `reclaimed (fail-closed, so nothing was deleted). SELECT host_id, status, left(error_message, 160), finished_at FROM host_commands `
+        + `WHERE op = 'cas.gc' AND finished_at > now() - interval '12 hours' ORDER BY finished_at DESC` });
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
@@ -1192,9 +1633,9 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // healthy baseline ~84%. An alert that fires on the steady state is the noise
   // that trains people to ignore the channel — which is exactly what the stale
   // 16 became the moment the architecture moved beneath it.
-  if (m.ourDbConns >= 34)
+  if (m.ourDbConns >= cfg.dbConnLeakAt)
     alerts.push({ key: 'db_conn_leak', severity: 'critical', count: m.ourDbConns,
-      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~16, ~32 mid-deploy). `
+      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~${(cfg.dbConnLeakAt - 2) / 2}, ~${cfg.dbConnLeakAt - 2} mid-deploy). `
         + `A colour that leaked its pools exhausts the server, and exhaustion is silent: PgBouncer loses its `
         + `auth connection and serves the READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while `
         + `pg_is_in_recovery() still says primary and /health stays green. `
@@ -1288,7 +1729,8 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         // that SELECT filters state='running' AS IT IS NOW, so running it late
         // returns nothing and a TRUE page reads as a false one.
         + `Unprotected now: ${staleBackupDetail || 'detail unavailable'}.`
-        + ` They are still running — back them up or stop them; once one stops, the exposure ends but so does the evidence.` });
+        + ` They are still running — back them up or stop them; once one stops, the exposure ends but so does the evidence.`
+        + ` Where a reason is shown it is the host's last verdict on that sandbox: an integrity-gate refusal of a FROZEN capture is real guest filesystem damage no retry heals (stop and fsck, or delete, the sandbox); a headroom deferral means the host's data disk is at the floor.` });
   // ONE is the threshold, and it is not a judgement call: this counts sandboxes
   // whose data the platform destroyed while a restore would have worked. Six in
   // the twelve days the ledger has existed, none in the last 24 hours — this is
@@ -1344,6 +1786,67 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // watermark open, so the next compatible settlement bills the interval in full
   // — which is exactly why this must page: nothing else will ever notice, and the
   // offending process keeps metering into a void until somebody drains it.
+  if (m.usageExportRetentionLagSec > cfg.usageExportLagSec)
+    alerts.push({ key: 'usage_export_retention_behind', severity: 'warning',
+      count: Math.round(m.usageExportRetentionLagSec / 3600),
+      message: `shadow usage retention is ${Math.round(m.usageExportRetentionLagSec / 3600)}h behind its own cutoff — `
+        + `billing_usage_outbox is growing faster than the pruner removes it, and the pruner will keep reporting `
+        + `successful runs the whole way down. This is the billing_events growth incident in a second table. `
+        + `Check platinum_usage_export_retention_drained (0 = every run is stopping on its budget) and `
+        + `platinum_usage_export_retention_lag_s on the leader, then raise `
+        + `limits.usage_export_retention_run_budget_ms or lower limits.usage_export_retention_busy_interval_seconds. `
+        + `Nothing here is lost usage: pending, delivering and quarantined rows are never pruned` });
+  if (m.usageExportUnprunedAgeSec > cfg.usageExportNoRetentionDays * 86400)
+    alerts.push({ key: 'usage_export_retention_off', severity: 'warning',
+      count: Math.round(m.usageExportUnprunedAgeSec / 86400),
+      message: `shadow usage capture is ON with NO retention window, and the oldest delivered row is `
+        + `${Math.round(m.usageExportUnprunedAgeSec / 86400)} days old — billing_usage_outbox is append-only and `
+        + `nothing is removing it. limits.usage_export_retention_days is 0, which is the shipped default, so this `
+        + `state is reached by enabling capture and changing nothing else. Set a retention window` });
+  // ── Volumes v1 ───────────────────────────────────────────────────────────
+  if (m.volUnflushedStale > 0)
+    alerts.push({ key: 'vol_unflushed', severity: 'critical', count: m.volUnflushedStale,
+      message: `${m.volUnflushedStale} volume mount(s) unflushed for over ${cfg.volUnflushedMin}m: their final commit keeps failing and the `
+        + `uncommitted data exists only on that host's disk (lost if the host dies). Usually S3 credentials or the bucket policy on that host. `
+        + `SELECT m.id, m.host_id, m.volume_id, m.error, m.updated_at FROM volume_mounts m WHERE m.state = 'unflushed' AND m.unmounted_at IS NULL ORDER BY m.updated_at` });
+  if (m.volMergeFailed > 0)
+    alerts.push({ key: 'vol_merge_failed', severity: 'critical', count: m.volMergeFailed,
+      message: `${m.volMergeFailed} volume merge job(s) parked as failed: committed data that is not on its volume's head. `
+        + `The side commits are pinned, and a mount that is still live commits the same changes again on its own (which clears this). `
+        + `The rest are from mounts that are gone. Read the reason (SELECT id, volume_id, error FROM volume_merge_jobs WHERE state = 'failed' `
+        + `AND superseded_at IS NULL), fix it, then POST /internal/admin/vol/merge-jobs/<id>/retry (it merges onto the current head, so its `
+        + `files overwrite newer versions of the same paths)` });
+  if (m.volMergeBacklogAgeSec > cfg.volMergeBacklogMin * 60)
+    alerts.push({ key: 'vol_merge_backlog', severity: 'warning', count: Math.round(m.volMergeBacklogAgeSec / 60),
+      message: `a volume merge job has waited ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
+        + `A lost gateway host is reassigned within a minute, so this is a batch failing and backing off (volume_merge_jobs.error) or no healthy vol-capable host` });
+  if (m.volSweepStaleSec > cfg.volSweepStaleHours * 3600)
+    alerts.push({ key: 'vol_sweep_stale', severity: 'warning', count: Math.round(m.volSweepStaleSec / 3600),
+      message: `the volume block sweep has not completed for ${Math.round(m.volSweepStaleSec / 3600)}h: volume unique_bytes (the bill) is stale and `
+        + `deleted data is not reclaimed. Check the CP leader's '[vol-gc]' log lines and region_state 'vol.gc.block_sweep'` });
+  if (m.volCommitJsonLag > 0)
+    alerts.push({ key: 'vol_commit_json_lag', severity: 'warning', count: m.volCommitJsonLag,
+      message: `${m.volCommitJsonLag} volume commit(s) have no commit.json in S3 after 10 minutes: the bucket alone cannot rebuild those heads. `
+        + `The CP retries every minute; persistent lag means the CP cannot write to the volume bucket` });
+  if (m.volSweepAborted > 0)
+    alerts.push({ key: 'vol_sweep_aborted', severity: 'warning', count: m.volSweepAborted,
+      message: `the last volume block sweep aborted for ${m.volSweepAborted} org(s): their unique_bytes (the bill) was not refreshed and `
+        + `nothing of theirs was reclaimed. region_state 'vol.gc.block_sweep' -> abortedOrgs names them; the CP leader's '[vol-gc]' lines say why` });
+  if (m.volMetaFlushLag > 0)
+    alerts.push({ key: 'vol_meta_flush_lag', severity: 'warning', count: m.volMetaFlushLag,
+      message: `${m.volMetaFlushLag} volume commit(s) still hold their inline metadata only in Postgres after 5 minutes (the CP flushes it `
+        + `to S3 at 30 s): their commit.json waits, and past an hour the block sweep stops for that org. The CP leader's '[vol] metadata flush' `
+        + `lines say why; usually the CP cannot write to the volume bucket. SELECT id, volume_id, created_at FROM volume_commits WHERE meta_flushed = false` });
+  if (m.volFastAckPendingStale > 0)
+    alerts.push({ key: 'vol_fast_ack_pending_age', severity: 'warning', count: m.volFastAckPendingStale,
+      message: `${m.volFastAckPendingStale} volume(s) have fast-acked blocks that are not in S3 after 5 minutes: they exist only on the writing `
+        + `host's NVMe and the L2 node. A silent writer is covered by volume.flush_l2 on another host; this means S3 is failing or no vol_v>=2 host `
+        + `can run it. SELECT volume_id, host_id, l2_node, count(*), min(created_at) FROM volume_pending_blocks WHERE lost_at IS NULL GROUP BY 1, 2, 3` });
+  if (m.volFastAckLost > 0)
+    alerts.push({ key: 'vol_fast_ack_lost', severity: 'critical', count: m.volFastAckLost,
+      message: `${m.volFastAckLost} fast-acked volume commit(s) were LOST in the last 24h: the writing host and the L2 node both lost the blocks `
+        + `before they reached S3. Each volume's head was rewound to its last durable commit (a restore commit) and the writer's mounts were `
+        + `marked lost. SELECT DISTINCT volume_id, commit_id, host_id, l2_node, lost_at FROM volume_pending_blocks WHERE lost_at IS NOT NULL` });
   if (m.writerFenceHits > 0)
     alerts.push({ key: 'billing_writer_fenced', severity: 'critical', count: m.writerFenceHits,
       message: `${m.writerFenceHits} settlement(s) in the last 30m were REFUSED by the database billing fence`
@@ -1363,6 +1866,44 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + ` billing_writer_fenced will read zero for as long as this lasts, because a fence that does not exist refuses nothing.`
         + ` Restore it: bun run db:migrate (migrations 0082-0085), then verify:`
         + ` SELECT tgname, tgenabled FROM pg_trigger WHERE tgname = 'trg_billing_refuse_unstamped_settlement'; -- expect tgenabled = 'A'` });
+  // ── the uptime sampler's own budget ──────────────────────────────────────
+  //
+  // Two checks, one condition seen from both ends. The ceiling is the cause and
+  // arrives with lead time; the watermark age is the consequence and also fires
+  // for a sampler that is not running at all. Neither can be inferred from any
+  // other check here: every host stays healthy, every command succeeds, and the
+  // only symptom is that some customers are billed later than others — or, in
+  // the shape this replaces, not at all.
+  if (m.billingSampleCeilingPct >= cfg.billingCeilingCritPct)
+    alerts.push({ key: 'billing_sample_ceiling', severity: 'critical', count: m.billingSampleCeilingPct,
+      message: `billable sandboxes are at ${m.billingSampleCeilingPct}% of the uptime sampler's per-cycle scan budget (${SAMPLE_CEILING} candidates)`
+        + ` — every cycle now stops early and part of the fleet is settled on a LATER cycle, so settlement latency is a multiple of 60s and climbing with the fleet.`
+        + ` Nothing is lost (the watermark advances only to the instant billed), but the backlog compounds and MAX_SAMPLE_SECS bounds what one cycle can drain.`
+        + ` Confirm: platinum_billing_sample_batch_stops_total is increasing. Fix by shrinking the candidate set (finalize watermarks for dead sandboxes) or raising the sampler's budget deliberately.` });
+  else if (m.billingSampleCeilingPct >= cfg.billingCeilingWarnPct)
+    alerts.push({ key: 'billing_sample_ceiling', severity: 'warning', count: m.billingSampleCeilingPct,
+      message: `billable sandboxes are at ${m.billingSampleCeilingPct}% of the uptime sampler's per-cycle scan budget (${SAMPLE_CEILING} candidates)`
+        + ` — at 100% the cycle starts stopping early and settlement latency stops being 60s. This is the lead time; there is none after the cliff.` });
+  if (m.billingUnsettledSec >= cfg.billingUnsettledCritSec)
+    alerts.push({ key: 'billing_unsettled_age', severity: 'critical', count: m.billingUnsettledSec,
+      message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old`
+        + ` — usage is metered but not settled, and past billing.max_arrears_secs the excess is WRITTEN OFF rather than billed.`
+        + ` Either the sampler is not running (check the leader and platinum_billing_sample_cycles_total), or it is running and cannot keep up (check platinum_billing_sample_batch_stops_total).`
+        + ` Name the laggards: SELECT w.sandbox_id, s.state, w.billed_through FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id = w.sandbox_id WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL ORDER BY w.billed_through LIMIT 20;` });
+  else if (m.billingUnsettledSec >= cfg.billingUnsettledWarnSec)
+    alerts.push({ key: 'billing_unsettled_age', severity: 'warning', count: m.billingUnsettledSec,
+      message: `the oldest unsettled billing watermark is ${m.billingUnsettledSec}s old, past MAX_SAMPLE_SECS`
+        + ` — one cycle can no longer settle it in full, so the backlog has started to compound rather than clear.` });
+  // NOT a warning. Once the verdicts have expired the platform is not enforcing
+  // spend limits at all, and the customers it is not enforcing them on are by
+  // construction the ones spending the most. Nothing else here can see it: the
+  // gate, its cache and its fail-open all live inside a process.
+  if (m.spendGateStaleSec >= cfg.spendGateStaleSec)
+    alerts.push({ key: 'spend_gate_stale', severity: 'critical', count: m.spendGateStaleSec,
+      message: `the spend-limit evaluator last completed a sweep ${m.spendGateStaleSec}s ago (limit ${cfg.spendGateStaleSec}s)`
+        + ` — cached verdicts expire after 10 minutes and the gate then answers NOT-OVER-LIMIT for every org, so hard usage limits are no longer being enforced.`
+        + ` The per-org month-to-date read grows with the period, so this is reached by ordinary growth late in the month.`
+        + ` Check platinum_spend_gate_failopen_total on each control plane; billing.spend_limit_stale_policy=last_known keeps the last verdict instead of forgetting it.` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });

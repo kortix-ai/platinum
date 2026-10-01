@@ -14,6 +14,7 @@
 //   3. lets us change the policy in one diff if it shifts
 
 import { eq, sql as sqlExpr } from 'drizzle-orm';
+import { commandNotifiedSince, waitForCommandEvent, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
 import type { SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hostCommands } from '../db/schema';
@@ -28,9 +29,9 @@ import type { AuthCtx } from '../auth';
  * org-switcher actually changes the visible data.
  *
  * Usage:
- *   const [row] = await db.select().from(volumes).where(and(
- *     eq(volumes.id, id),
- *     orgScope(auth, volumes),
+ *   const [row] = await db.select().from(templates).where(and(
+ *     eq(templates.id, id),
+ *     orgScope(auth, templates),
  *   )).limit(1);
  */
 export function orgScope(auth: AuthCtx, table: { orgId: any }): SQL {
@@ -59,8 +60,8 @@ export function isCrossOrgActor(auth: AuthCtx): boolean {
  * Wait for a host_commands row to reach a terminal state ('done' or
  * 'failed'), or return null on timeout.
  *
- * Replaces the same 8-line poll loop that appeared 9 times across
- * sandboxes.ts and volumes.ts.
+ * Replaces the same 8-line poll loop that appeared several times across the
+ * route modules.
  *
  * Returns the command row (with status + result + errorMessage) when
  * it reaches terminal state, or null if the timeout elapses first.
@@ -107,10 +108,18 @@ export async function waitForCommand(
   handle: { select: typeof db.select } = db,
 ): Promise<typeof hostCommands.$inferSelect | null> {
   const deadline = Date.now() + timeoutMs;
+  // `pollMs` is now the FLOOR of the backstop, not the tick: the wait parks on
+  // the in-process completion event (sandboxEvents.ts) and re-reads once when
+  // it fires; the backstop re-read only runs if no event arrives. A missed
+  // event costs one backstop interval, never a lost completion.
+  const backstop = Math.max(pollMs, COMMAND_BACKSTOP_MS);
   while (Date.now() < deadline) {
+    const readAt = Date.now();
     const [cmd] = await handle.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
     if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
-    await Bun.sleep(pollMs);
+    // Completed while the read was in flight: look again now, not a backstop later.
+    if (commandNotifiedSince(cmdId, readAt)) continue;
+    await waitForCommandEvent(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
   }
   return null;
 }

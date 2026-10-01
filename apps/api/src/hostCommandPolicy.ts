@@ -28,11 +28,6 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.files.delete':         { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.files.mkdir':          { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.run-code':             { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'sandbox.share.get':            { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'sandbox.share.put':            { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'sandbox.share.list':           { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'sandbox.share.mkdir':          { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'sandbox.share.delete':         { visibilityTimeoutS: 60,  maxAttempts: 1 },
 
   // ── lifecycle (user is waiting, but slower) ─────────────────────
   // start/stop/pause/resume of an 8 GiB VM all run pauseAndSave or
@@ -74,88 +69,6 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.delete':               { visibilityTimeoutS: 120, maxAttempts: 2 }, // delete should keep trying
   'sandbox.fork':                 { visibilityTimeoutS: 180, maxAttempts: 1 },
 
-  // ── volumes (transient virtio-blk races are common) ─────────────
-  'volume.create':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
-  'volume.attach':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
-  'volume.detach':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
-  'volume.delete':                { visibilityTimeoutS: 60,  maxAttempts: 2 },
-  'volume.local_snapshot':        { visibilityTimeoutS: 1800, maxAttempts: 1 },
-  'volume.local_restore':         { visibilityTimeoutS: 1800, maxAttempts: 1 },
-  'volume.local_snapshot_delete': { visibilityTimeoutS: 120, maxAttempts: 2 },
-  // Shared attach/detach hot-plug a running guest through the same command
-  // queue. Do not let them fall back to the 30-minute background default:
-  // the route waits synchronously and must converge with the queue reaper.
-  // The HTTP attach/detach routes still return 202 after their short inline
-  // wait. These are HOST execution leases, not request deadlines. Attach can
-  // serially spend 30s preparing a subpath, 15s mounting rclone, 10s waiting
-  // for the guest, and 15s hot-plugging. Detach can spend 15s on guest umount,
-  // 30s fencing open files, 15s removing the CH device, and 30s draining VFS.
-  // Keep enough headroom that the reconciler never calls valid storage work
-  // failed while the host is still completing it. maxAttempts stays one:
-  // replay uses the stable attachment generation after definitive failure.
-  'volume.shared_attach':         { visibilityTimeoutS: 600, maxAttempts: 1 },
-  'volume.shared_detach':         { visibilityTimeoutS: 240, maxAttempts: 1 },
-  // JuiceFS commands are host-only and replay their stable operation id. A
-  // bounded timeout makes a lost response observable to reconciliation rather
-  // than treating a long mount/clone as a successful blind retry.
-  'volume.juicefs_create':        { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_bootstrap':     { visibilityTimeoutS: 600, maxAttempts: 1 },
-  // Join never formats. It only verifies the recorded Development identity,
-  // writes root-only bootstrap state, and starts the supervised host mount.
-  'volume.juicefs_join':          { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_resize':        { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_attach':        { visibilityTimeoutS: 600, maxAttempts: 1 },
-  'volume.juicefs_detach':        { visibilityTimeoutS: 300, maxAttempts: 1 },
-  // Emergency lock uses the existing bounded flush/detach boundary. It is
-  // deliberately not a best-effort RW→RO remount inside an active guest.
-  'volume.juicefs_quiesce':       { visibilityTimeoutS: 300, maxAttempts: 1 },
-  // Checkpoint writer fencing is a distinct fsfreeze/bind-RO/thaw protocol.
-  // A receipt loss is recovered through status, never by issuing a second
-  // destructive detach or an unpaired thaw.
-  'volume.juicefs_checkpoint_quiesce': { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_checkpoint_resume':  { visibilityTimeoutS: 300, maxAttempts: 1 },
-  // Root-client crash recovery is deliberately single-attempt at the queue
-  // layer. A post-effect loss is recovered by the same durable receipt/status
-  // operation, never a blind second `quota check --repair`.
-  'volume.juicefs_quota_repair':  { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_quota_repair_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
-  'volume.juicefs_root_recovery_conservative_init': { visibilityTimeoutS: 120, maxAttempts: 1 },
-  // The reporting host remains JuiceFS-v0 until the final incident ACK. This
-  // exact, lease-bound attach is the only desired export allowed in that gap.
-  'volume.juicefs_root_recovery_attach': { visibilityTimeoutS: 300, maxAttempts: 1 },
-  // Healthy peers quiesced by a root-loss epoch use the same immutable
-  // incident/lease fence, but they do not own the source host's v0 incident
-  // file and therefore must not be sent the source-only command above.
-  'volume.juicefs_recovery_attach': { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_root_recovery_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
-  'volume.juicefs_root_recovery_incident_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
-  'volume.juicefs_git_project_quota_repair': { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_git_project_quota_repair_ack': { visibilityTimeoutS: 120, maxAttempts: 1 },
-  'volume.juicefs_delete':        { visibilityTimeoutS: 900, maxAttempts: 1 },
-  'volume.juicefs_snapshot':      { visibilityTimeoutS: 900, maxAttempts: 1 },
-  'volume.juicefs_snapshot_delete': { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_restore':       { visibilityTimeoutS: 900, maxAttempts: 1 },
-  'volume.juicefs_usage':         { visibilityTimeoutS: 120, maxAttempts: 1 },
-  'volume.juicefs_status':        { visibilityTimeoutS: 60, maxAttempts: 1 },
-  // Independent normal-clone Git workspaces. Mutations have durable host
-  // receipts and CP reconciliation; read commands are bounded interactive
-  // inspections and deliberately do not retry as lifecycle mutations.
-  'volume.juicefs_git_workspace_create': { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_git_checkpoint':       { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_git_restore':          { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_git_workspace_delete': { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_git_merge':            { visibilityTimeoutS: 300, maxAttempts: 1 },
-  // Read-only canonical bare-repository quota/status verification. The host
-  // must not create a project or mutate its quota for this receipt.
-  'volume.juicefs_git_project_usage':    { visibilityTimeoutS: 120, maxAttempts: 1 },
-  // Confined canonical-bare purge. The host receipt is the only evidence that
-  // hidden project quota/reservation may be released from CP admission.
-  'volume.juicefs_git_project_delete':   { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'volume.juicefs_git_status':           { visibilityTimeoutS: 60, maxAttempts: 1 },
-  'volume.juicefs_git_diff':             { visibilityTimeoutS: 60, maxAttempts: 1 },
-  'volume.juicefs_git_log':              { visibilityTimeoutS: 60, maxAttempts: 1 },
-  'volume.juicefs_git_branches':         { visibilityTimeoutS: 60, maxAttempts: 1 },
-
   // ── background / heavy ops (user is NOT waiting) ────────────────
   // Snapshot + restore: typical 8 GiB kortix clocks 30-90 s, but under
   // burst-load with the warm pool refilling a template in parallel we've
@@ -168,6 +81,7 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.restore':              { visibilityTimeoutS: 900, maxAttempts: 1 },
   'sandbox.snapshot.delete':      { visibilityTimeoutS: 60,  maxAttempts: 2 },
   'sandbox.archive':              { visibilityTimeoutS: 1800, maxAttempts: 3 }, // S3 upload, flaky
+  'sandbox.push_snap':            { visibilityTimeoutS: 300,  maxAttempts: 2 }, // hands the push to the background path; answers fast
   'sandbox.unarchive':            { visibilityTimeoutS: 1800, maxAttempts: 3 },
   'sandbox.backup':               { visibilityTimeoutS: 1800, maxAttempts: 3 },
   'sandbox.restore-from-backup':  { visibilityTimeoutS: 1800, maxAttempts: 1 },
@@ -225,6 +139,25 @@ const POLICIES: Record<string, OpPolicy> = {
   // which makes retries free.
   'template.materialize':         { visibilityTimeoutS: 900,  maxAttempts: 2 },
   'cas.gc':                       { visibilityTimeoutS: 1800, maxAttempts: 1 },
+
+  // ── volumes v1 (contract section 5) ──────────────────────────────
+  // One attempt each: every op is idempotent on the host (mount on mount id +
+  // generation, commit on a host-minted commit id), and the CP is the one that
+  // decides whether to try again. mkempty is a pure function of its size and
+  // may run twice.
+  'volume.mount':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
+  'volume.unmount':               { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  'volume.commit':                { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  'volume.pull':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  // A drive-mode mount catching up with head (vol/driveSync.ts). The next
+  // head move or the minute reconcile sends another.
+  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
+  'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
+  'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
+  // Copies a silent writer's fast-acked blocks from L2 to S3; the reconciler
+  // sends another if this one never finishes.
+  'volume.flush_l2':              { visibilityTimeoutS: 600,  maxAttempts: 1 },
 };
 
 export function policyFor(op: string): OpPolicy {
@@ -467,12 +400,148 @@ export function stopVisibilityTimeoutS(ramMb: number | null | undefined): number
   return hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S;
 }
 
+/**
+ * The SAME deadline as stopVisibilityTimeoutS, as a SQL expression over a
+ * ram_mb column — for the one-statement stop claim (sandboxStopAdmission.ts),
+ * where the row's RAM is only known inside the statement that claims it.
+ * Kept next to the TypeScript so the two cannot drift unnoticed;
+ * sandboxStopAdmission.visibility.int.test.ts evaluates both over a sweep of
+ * sizes and requires them equal.
+ */
+export function stopVisibilityTimeoutSql(ramMb: SQL): SQL {
+  const n = (v: number) => sql.raw(String(v));
+  return sql`(CASE
+    WHEN (${ramMb}) IS NULL OR (${ramMb}) <= 0 THEN ${n(PREFAULT_HOST_CEILING_S + STOP_WORK_SLACK_S)}
+    ELSE LEAST(CEIL(${n(PREFAULT_HOST_FLOOR_S)} + ((${ramMb})::numeric * ${n(PREFAULT_HOST_S_PER_GIB)}) / 1024), ${n(PREFAULT_HOST_CEILING_S)})::int + ${n(STOP_WORK_SLACK_S)}
+  END)`;
+}
+
 /** Visibility timeout for sandbox.start on a sandbox with a `diskGb` rootfs: the
  *  op table's value for the resume itself, plus the staging clone this start may
  *  have to wait out (awaitSnapStaging, pause.go) when it races its own stop. */
 export function startVisibilityTimeoutS(diskGb: number | null | undefined): number {
   return POLICIES['sandbox.start'].visibilityTimeoutS + stageCloneBudgetS(diskGb);
 }
+
+// ── Backup deadline (sandbox.backup) ────────────────────────────────────────
+//
+// THIS IS ONE HALF OF A CROSS-LANGUAGE CONTRACT. The host sizes its own S3
+// upload deadline from the same model (UploadBudget, hosts/host-agent/internal/
+// s3/s3.go) and this MUST stay strictly above it, staging included. Nothing
+// enforces that across the language boundary but the numbers below and the test
+// that pins them, so the two sets of constants are written to mirror each other
+// line for line.
+//
+// WHAT GOES WRONG IF THEY DISAGREE, and it is not a slow backup. The reaper
+// (reconciler.ts §3.1) declares a command whose visibility timeout has passed a
+// dead host-agent. Raise the host's upload budget past this number and the CP
+// starts reaping backups that are still uploading: the row is marked failed
+// with attempts+1 and re-enqueued, the duplicate blocks on the per-sandbox
+// staging lock (backup_staging_lock.go) behind the original, and three such
+// reaps exhaust max_attempts and put a running customer sandbox into a
+// BACKUP_FAILURE_BACKOFF_MAX_MIN pause — while every one of its uploads was
+// succeeding. Prod has already bought this lesson once at the spawn deadline:
+// 31 consecutive restore_clone commands reaped at 180-203 s while the host was
+// finishing them at 112-512 s (see spawnVisibilityTimeoutS below).
+//
+// THE NUMBERS, measured 2026-09-15 over 11,549 successful prod backups in 14
+// days. The largest objects on the fleet are 19.6-19.8 GiB and upload at
+// 45-55 MiB/s; the slowest complete command took 892 s and p99 was 459 s. The
+// 10 MiB/s rate is therefore ~5x pessimism, chosen because the failure being
+// covered is a host-wide collapse rather than the steady state: during the
+// 2026-09-15 18:00-18:40 churn burst on host .124 (246 sandbox.create + 245
+// sandbox.stop in 35 minutes) even 2 GiB backups fell to 4.5-7.3 MiB/s.
+//
+// THE CAP IS LOAD-BEARING, and it is bounded by the backup interval rather than
+// by politeness. A backup occupies one of the host's archiveGate slots
+// (buildio.go) and one of BACKUP_INFLIGHT_PER_HOST for its whole life, so a
+// deadline longer than backup_interval_min lets one sandbox's stuck upload push
+// the host's other sandboxes past the staleBackups alert window
+// (PT_BACKUP_STALE_MULTIPLIER x interval). At the maximum this function returns
+// 3180 s (staging 600 + completion margin 180 + upload cap 2400), inside the
+// 3600 s default interval.
+export const BACKUP_UPLOAD_BYTES_PER_S = 10 * 1024 * 1024;
+export const BACKUP_UPLOAD_BUDGET_MIN_S = 600;
+export const BACKUP_UPLOAD_BUDGET_MAX_S = 2400;
+/** Clone + tar + zstd, which run BEFORE the upload and are inside the command
+ *  but outside the host's upload budget. Measured worst case is ~2.5 min
+ *  (cloneMs 13 s on a 20 GiB-output sandbox, the rest tar+zstd); 600 s is ~4x
+ *  that, and it is the term that keeps this strictly above the host's budget. */
+export const BACKUP_STAGING_HEADROOM_S = 600;
+/** Reserved AFTER the upload for the completion POST (4 attempts x 30 s plus
+ *  backoff, main.go) and the staging cleanup. The host stops its upload this far
+ *  short of the visibility timeout it was handed (offloadUploadDeadline,
+ *  hosts/host-agent/cmd/host-agent/offload_deadline.go), so the command reports
+ *  before the reaper can call it dead. Mirrors offloadCompletionMargin. */
+export const OFFLOAD_COMPLETION_MARGIN_S = 180;
+/** Slack over the raw ceiling, for the tar headers and zstd framing a stored
+ *  (incompressible) block still carries. Both are far below 1%. */
+const OFFLOAD_CEILING_SLACK = 1.01;
+
+/** The host's S3 upload budget for `bytes`, mirroring UploadBudget in
+ *  hosts/host-agent/internal/s3/s3.go. Exported for the test that pins the two
+ *  together; callers want backupVisibilityTimeoutS. */
+export function backupUploadBudgetS(bytes: number): number {
+  const estS = Math.ceil(bytes / BACKUP_UPLOAD_BYTES_PER_S);
+  return Math.min(BACKUP_UPLOAD_BUDGET_MAX_S, Math.max(BACKUP_UPLOAD_BUDGET_MIN_S, estS));
+}
+
+/** Visibility timeout for an op that ENDS IN AN S3 UPLOAD of a whole rootfs —
+ *  sandbox.backup and sandbox.archive, the only two callers of the host's
+ *  s3.Client.Upload — on a sandbox whose last such object weighed
+ *  `uploadSizeBytes` on a `diskGb` rootfs (plus `ramMb` of memory image, which
+ *  an archive of a stopped sandbox carries). Strictly greater than the host's
+ *  upload budget plus staging and the completion margin, and never below the
+ *  op table's flat value so this can only ever widen the window an upload had.
+ *
+ *  SIZED FROM THE LARGER OF THE LAST OBJECT AND THE ROOTFS CEILING. The host
+ *  sizes its upload budget from the object it is ABOUT to send, which does not
+ *  exist when this command is enqueued. The last object alone under-sizes a
+ *  sandbox that grew: a 9 GiB backup that grows to 20 GiB was handed 1800 s
+ *  here while the host allowed its upload alone 2048 s, so the reaper would call
+ *  a healthy upload dead. The tarball is a compressed copy of the rootfs, so
+ *  the rootfs size (with framing slack) bounds it; the measured size still wins
+ *  when it is larger (an archive also carries a memory image and any
+ *  quarantined candidates). Over-estimating costs crash-detection latency,
+ *  bounded by the cap below; under-estimating costs a re-clone and re-upload.
+ *
+ *  THE HOST ENFORCES THE OTHER HALF. Staging is not bounded by any size model,
+ *  so the host also refuses to let its upload run past this deadline less
+ *  OFFLOAD_COMPLETION_MARGIN_S, measured from when it received the command.
+ *  Together: the upload can never outlive this deadline, whatever staging took. */
+export function s3OffloadVisibilityTimeoutS(
+  uploadSizeBytes: number | null | undefined,
+  diskGb: number | null | undefined,
+  ramMb?: number | null | undefined,
+): number {
+  const measured = Number(uploadSizeBytes);
+  const disk = Number(diskGb);
+  const ram = Number(ramMb);
+  const ceiling = (Number.isFinite(disk) && disk > 0 ? disk * 1024 * 1024 * 1024 : 0)
+    + (Number.isFinite(ram) && ram > 0 ? ram * 1024 * 1024 : 0);
+  const bytes = Math.max(
+    Number.isFinite(measured) && measured > 0 ? measured : 0,
+    ceiling > 0 ? Math.ceil(ceiling * OFFLOAD_CEILING_SLACK) : 0,
+  );
+  if (bytes <= 0) return POLICIES['sandbox.backup'].visibilityTimeoutS;
+  return Math.max(
+    POLICIES['sandbox.backup'].visibilityTimeoutS,
+    BACKUP_STAGING_HEADROOM_S + OFFLOAD_COMPLETION_MARGIN_S + backupUploadBudgetS(bytes),
+  );
+}
+
+/** The ops whose host-side handler finishes with a whole-rootfs S3 upload, and
+ *  which therefore get the size-derived deadline instead of the flat table
+ *  value. Both reach s3.Client.Upload (main.go), so both are bounded by the
+ *  same UploadBudget and both are reaped by the same rule.
+ *
+ *  sandbox.archive is here for a reason that is easy to miss: it has its own
+ *  four enqueue sites and none of them were the one that failed, but it shares
+ *  the upload budget with backup. Raising that budget for backups alone would
+ *  have quietly narrowed archive's margin — a 15.4 GiB archive (the largest
+ *  measured over 30 days of prod) goes from a 900 s upload allowance under a
+ *  1800 s deadline to a 1577 s one, which staging can push past the reaper. */
+export const S3_OFFLOAD_OPS = new Set(['sandbox.backup', 'sandbox.archive']);
 
 // ── Spawn deadline (sandbox.create AND sandbox.restore_clone) ───────────────
 //
@@ -608,6 +677,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'sandbox.delete':               'no-tap',
   'sandbox.delete_dir':           'no-tap',
   'sandbox.archive':              'no-tap',
+  'sandbox.push_snap':            'no-tap',
   // Extracts the tarball only. The chained sandbox.start does the booting and
   // carries the policy.
   'sandbox.unarchive':            'no-tap',
@@ -629,11 +699,6 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'sandbox.files.list':           'no-tap',
   'sandbox.files.delete':         'no-tap',
   'sandbox.files.mkdir':          'no-tap',
-  'sandbox.share.get':            'no-tap',
-  'sandbox.share.put':            'no-tap',
-  'sandbox.share.list':           'no-tap',
-  'sandbox.share.mkdir':          'no-tap',
-  'sandbox.share.delete':         'no-tap',
   'sandbox.expose':               'no-tap',
   'sandbox.unexpose':             'no-tap',
   'sandbox.ssh-keys':             'no-tap',
@@ -652,53 +717,31 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'template.drop_snapshot':       'no-tap',
   'template.boot_test':           'no-tap',
   'cas.gc':                       'no-tap',
-  'volume.create':                'no-tap',
-  'volume.attach':                'no-tap',
-  'volume.detach':                'no-tap',
-  'volume.delete':                'no-tap',
-  'volume.local_snapshot':        'no-tap',
-  'volume.local_restore':         'no-tap',
-  'volume.local_snapshot_delete': 'no-tap',
-  'volume.shared_attach':         'no-tap',
-  'volume.shared_detach':         'no-tap',
-  'volume.juicefs_create':        'no-tap',
-  'volume.juicefs_bootstrap':     'no-tap',
-  'volume.juicefs_join':          'no-tap',
-  'volume.juicefs_resize':        'no-tap',
-  'volume.juicefs_attach':        'no-tap',
-  'volume.juicefs_detach':        'no-tap',
-  'volume.juicefs_quiesce':       'no-tap',
-  'volume.juicefs_checkpoint_quiesce': 'no-tap',
-  'volume.juicefs_checkpoint_resume':  'no-tap',
-  'volume.juicefs_quota_repair':  'no-tap',
-  'volume.juicefs_quota_repair_ack': 'no-tap',
-  'volume.juicefs_root_recovery_conservative_init': 'no-tap',
-  'volume.juicefs_root_recovery_attach': 'no-tap',
-  'volume.juicefs_recovery_attach': 'no-tap',
-  'volume.juicefs_root_recovery_ack': 'no-tap',
-  'volume.juicefs_root_recovery_incident_ack': 'no-tap',
-  'volume.juicefs_git_project_quota_repair': 'no-tap',
-  'volume.juicefs_git_project_quota_repair_ack': 'no-tap',
-  'volume.juicefs_delete':        'no-tap',
-  'volume.juicefs_snapshot':      'no-tap',
-  'volume.juicefs_snapshot_delete': 'no-tap',
-  'volume.juicefs_restore':       'no-tap',
-  'volume.juicefs_usage':         'no-tap',
-  'volume.juicefs_status':        'no-tap',
-  // Git commands operate only on the host-only JuiceFS export. They never
-  // create a guest network device, including interactive Git read commands.
-  'volume.juicefs_git_workspace_create': 'no-tap',
-  'volume.juicefs_git_checkpoint':       'no-tap',
-  'volume.juicefs_git_restore':          'no-tap',
-  'volume.juicefs_git_workspace_delete': 'no-tap',
-  'volume.juicefs_git_merge':            'no-tap',
-  'volume.juicefs_git_project_usage': 'no-tap',
-  'volume.juicefs_git_project_delete': 'no-tap',
-  'volume.juicefs_git_status':        'no-tap',
-  'volume.juicefs_git_diff':          'no-tap',
-  'volume.juicefs_git_log':           'no-tap',
-  'volume.juicefs_git_branches':      'no-tap',
+  // Volumes: device and data work against an existing TAP, or none at all.
+  'volume.mount':                 'no-tap',
+  'volume.unmount':               'no-tap',
+  'volume.commit':                'no-tap',
+  'volume.pull':                  'no-tap',
+  'volume.sync':                  'no-tap',
+  'volume.gateway.merge':         'no-tap',
+  'volume.gateway.subimage':      'no-tap',
+  'volume.gateway.mkempty':       'no-tap',
+  'volume.flush_l2':              'no-tap',
 };
+
+// ── volume mounts ─────────────────────────────────────────────────────────
+/** Ops that boot a guest and therefore carry `volMounts` (Volumes v1, see vol/mounts.ts).
+ *  sandbox.restore cold-boots the snapshot's rootfs, which holds no volume:
+ *  left out, the guest came back with empty directories at its mount paths
+ *  while every mount still read `mounted`. */
+export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+/** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
+export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.restore', 'sandbox.delete']);
+export const VOL_FLUSH_EXTRA_S = 120;
+// Loaded on first use: most enqueues never need it, and keeping the volume
+// modules out of this file's import graph keeps every importer's graph small.
+const volMountsForCommand = async (...a: Parameters<typeof import('./vol/mounts').volMountsForCommand>) =>
+  (await import('./vol/mounts')).volMountsForCommand(...a);
 
 /** True when `op` hands the sandbox a TAP with no nft chain on it. Unknown ops
  *  answer true — see the fail-closed note on OP_TAP_CLASS. */
@@ -707,7 +750,7 @@ export function isFreshTapOp(op: string): boolean {
 }
 
 import { ulid } from 'ulid';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands } from './db/schema';
 import { wakeHost } from './commandWake';
@@ -865,34 +908,41 @@ type RequireDestroyProof<O extends string> =
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
  */
-async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown> {
+async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<{ payload: unknown; volMounts?: boolean }> {
   const payload = args.payload;
-  if (!args.sandboxId) return payload;                                  // host-scoped op
-  if (!isFreshTapOp(args.op)) return payload;
-  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  if (!args.sandboxId) return { payload };                              // host-scoped op
+  if (!isFreshTapOp(args.op)) return { payload };
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return { payload };
+  // "Has volume mounts" rides on the same row read (an index probe), so a
+  // boot op learns whether to build volMounts without a query of its own.
   const rows = await dbOrTx.execute(sql`
     SELECT s.metadata,
            h.secret_policy_v AS "secretPolicyV",
            EXISTS (
              SELECT 1 FROM sandbox_secret_bindings b
               WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL
-           ) AS "hasLiveSecrets"
+           ) AS "hasLiveSecrets",
+           EXISTS (
+             SELECT 1 FROM volume_mounts m
+              WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL
+           ) AS "hasVolMounts"
       FROM sandboxes s
       LEFT JOIN hosts h ON h.id = ${args.hostId}
      WHERE s.id = ${args.sandboxId}
      LIMIT 1
   `);
   const target = (rows as any[])[0];
+  const volMounts = target?.hasVolMounts === true;
   if (target?.hasLiveSecrets && Number(target.secretPolicyV ?? 0) < SECRETS_WIRE_VERSION) {
     throw new Error(
       `refusing ${args.op} for ${args.sandboxId} on host ${args.hostId}: `
       + `live org-secret bindings require secret_policy_v >= ${SECRETS_WIRE_VERSION}`,
     );
   }
-  if ((payload as Record<string, unknown>).egress != null) return payload; // caller was explicit
+  if ((payload as Record<string, unknown>).egress != null) return { payload, volMounts }; // caller was explicit
   const meta = target?.metadata;
-  const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx);
-  return Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload;
+  const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx, { noLiveBindings: !target?.hasLiveSecrets });
+  return { payload: Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload, volMounts };
 }
 
 /**
@@ -921,14 +971,29 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
  * the unknown-size deadline, which is the most generous one — never a short one
  * that could reap a live host.
  */
-async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string): Promise<number> {
+async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string): Promise<{ s: number; row?: any }> {
   const forStart = STAGE_FENCED_OPS.has(op);
+  const forOffload = S3_OFFLOAD_OPS.has(op);
   try {
     const rows = await dbOrTx.execute(sql`
-      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb" FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
+      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
+             backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes",
+             EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id
+                       AND m.unmounted_at IS NULL AND NOT m.read_only) AS "volRw"
+        FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
     `);
     const row = (rows as any[])[0];
-    return forStart ? startVisibilityTimeoutS(row?.diskGb) : stopVisibilityTimeoutS(row?.ramMb);
+    if (forOffload) {
+      // Each op is sized by the object IT writes: a backup by the last backup
+      // tarball, an archive by the last archive. They compress differently and
+      // a sandbox can have one without the other.
+      // An archive of a stopped sandbox also carries its memory image, so its
+      // ceiling includes ram_mb; a live backup tars the rootfs alone.
+      const measured = op === 'sandbox.archive' ? row?.archivedSizeBytes : row?.backupSizeBytes;
+      return { s: s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb,
+        op === 'sandbox.archive' ? row?.ramMb : null) };
+    }
+    return forStart ? { s: startVisibilityTimeoutS(row?.diskGb), row } : { s: stopVisibilityTimeoutS(row?.ramMb), row };
   } catch (e: any) {
     // Say so. A degrade that is silent is a degrade nobody fixes: if this query
     // ever breaks outright (renamed column, permissions) every stop would quietly
@@ -936,8 +1001,31 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
     // a single symptom.
     console.warn(`[enqueue] ram_mb/disk_gb lookup failed for ${sandboxId}, using the unknown-size ${op} deadline: ${e?.message ?? e}`);
     // Unknown size → the ceiling-based deadline on whichever side we are on.
-    return forStart ? startVisibilityTimeoutS(null) : stopVisibilityTimeoutS(null);
+    if (forOffload) return { s: s3OffloadVisibilityTimeoutS(null, null) };
+    return { s: forStart ? startVisibilityTimeoutS(null) : stopVisibilityTimeoutS(null) };
   }
+}
+
+/**
+ * Splice the sandbox's shape (cpu, ramMb, vsockCid) into a sandbox.start payload.
+ *
+ * The host needs it when a jail has a kept rootfs but no stop-meta — a stop
+ * whose hypervisor wedged, taken by an agent from before the disk-only fix. The
+ * VM entry that held the shape is gone, so without it the start hard-fails on
+ * "read stop-meta" and the sandbox can only come back from a backup. Six call
+ * sites enqueue sandbox.start; done here so none can forget it.
+ *
+ * The row is the one sizeAwareVisibilityS already read for the start deadline,
+ * so this costs no query. No row (explicit deadline, or a failed read) sends the
+ * payload unchanged, which is the pre-fix behaviour. Caller values win.
+ */
+function withStartShape(payload: unknown, row: any): unknown {
+  if (!row || payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const shape: Record<string, number> = {};
+  if (Number(row.cpu) > 0) shape.cpu = Number(row.cpu);
+  if (Number(row.ramMb) > 0) shape.ramMb = Number(row.ramMb);
+  if (Number(row.vsockCid) > 0) shape.vsockCid = Number(row.vsockCid);
+  return { ...shape, ...(payload as Record<string, unknown>) };
 }
 
 export async function enqueueHostCommand<O extends string>(
@@ -948,12 +1036,37 @@ export async function enqueueHostCommand<O extends string>(
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
-  const payload = await withEgressReplay(dbOrTx, args);
+  const replay = await withEgressReplay(dbOrTx, args);
+  let payload = replay.payload;
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
+  let volRw: boolean | undefined;
   if (args.visibilityTimeoutS === undefined && args.sandboxId
-      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op))) {
-    visibilityTimeoutS = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
+      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op)
+          || S3_OFFLOAD_OPS.has(args.op))) {
+    const sized = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
+    visibilityTimeoutS = sized.s;
+    volRw = sized.row ? sized.row.volRw === true : undefined;
+    if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
+  }
+  // Volume mounts. Boot ops carry the sandbox's VolMounts (re-pointed at the
+  // head) and ops that run a final commit get time for it — here, for the same
+  // reason as the egress replay: sandbox.start alone has six call sites. Both
+  // answers come from reads this function already makes; a sandbox without
+  // mounts pays nothing. sandbox.delete is the one op with no such read, so it
+  // alone probes (delete is no hot path).
+  if (args.sandboxId && replay.volMounts && VOL_BOOT_OPS.has(args.op)
+      && payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      && (payload as Record<string, unknown>).volMounts === undefined) {
+    const vol = await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, true);
+    if (vol.volMounts) payload = { ...(payload as Record<string, unknown>), volMounts: vol.volMounts };
+    volRw ??= vol.hasRw;
+  }
+  if (args.sandboxId && args.visibilityTimeoutS === undefined && VOL_FLUSH_OPS.has(args.op)) {
+    if (volRw === undefined && args.op === 'sandbox.delete') {
+      volRw = (await volMountsForCommand(dbOrTx, args.sandboxId, args.hostId, args.op, false)).hasRw;
+    }
+    if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
   const command = {
     id,

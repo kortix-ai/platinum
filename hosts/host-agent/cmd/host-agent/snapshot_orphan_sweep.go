@@ -146,21 +146,21 @@ func snapshotOrphanSweep() {
 		// exactly this. Sent unconditionally, same as the real beat.
 		"casTrashV": cas.TrashWireVersion,
 		"secretsV":  secretsCapability(),
+		// Same contract, third field. The CP DELETES metadata.runnerKinds when
+		// the beat omits it — "a current agent sends this on every beat
+		// unconditionally, so absence means exactly one thing" — and this probe
+		// is a beat as far as that handler is concerned. Omitting it stripped
+		// the list on every sweep cycle, so hostRunnerKindGate fell back to
+		// microVM-only and a cell-capable host stopped being offered isolate
+		// work until the next 5 s beat put the list back.
+		"runnerKinds": advertisedRunnerKinds(),
 	}
-	sharedCapabilityReason := addSharedVolumeCapability(body)
-	// Same replace-on-beat contract as everything above: the CP writes
-	// juicefs_volume_v with absent⇒0, so omitting this here retracted the
-	// host's JuiceFS capability on every sweep cycle. Observed on a live host
-	// — a healthy, mounted, fully-fingerprinted host sat at juicefsVolumeV=0
-	// and was silently unschedulable for JuiceFS work, with no log line
-	// anywhere explaining why.
-	addJuiceFSVolumeCapability(body)
+	volBeatFields(body)
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		// Fail-closed: on ANY CP error we delete nothing this cycle.
 		log.Printf("[snapshot-orphan-sweep] CP probe failed (%d candidates, reaping none): %v", len(candidates), err)
 		return
 	}
-	noteAcceptedSharedVolumeCapability(body, sharedCapabilityReason)
 	// FAIL CLOSED against a CP that does not send reapSnapshots yet. Leaving an
 	// orphan snapshot dir costs disk; deleting a live one costs the customer
 	// their only copy. During a rollout the CP leads the hosts, but never assume

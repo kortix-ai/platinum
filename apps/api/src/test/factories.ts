@@ -153,6 +153,10 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // org DELETE raises 23503 and the fixture leaks into the dev DB, where the
   // next suite's auto-topup sweep happily treats it as a live candidate.
   await pg`DELETE FROM audit_events             WHERE org_id = ${orgId}`;
+  // Settlement rows the org's flushes/receipts left behind (billingSettlementShip):
+  // an unshipped row for a deleted org would fail every shipper pass forever.
+  await pg`DELETE FROM billing_settlement_outbox WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_settlement_claims WHERE org_id = ${orgId}`;
   await pg`DELETE FROM credit_ledger            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_events           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_notifications    WHERE org_id = ${orgId}`;

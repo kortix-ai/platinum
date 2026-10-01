@@ -6,7 +6,11 @@
 // assert-journal-applied.ts): prod's ledger watermark was 1786712919522 (0046),
 // #660's 0047 carries when 1786712920522, and #663's 0048 carries 1786712921522.
 import { test, expect } from 'bun:test';
-import { unapplied, type Entry, type LedgerRow } from './assert-journal-applied';
+import { unapplied, HISTORICAL_HASHES, type Entry, type LedgerRow } from './assert-journal-applied';
+import { createHash } from 'node:crypto';
+import { readMigrationFiles } from 'drizzle-orm/migrator';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const W46 = 1786712919522; // 0046_hard_delete_ledger — prod ledger max, read 2026-08-14
 const W47 = 1786712920522; // 0047_refuse_sandbox_truncate, PR #660
@@ -14,6 +18,15 @@ const W48 = 1786712921522; // 0048_heal_failed_start_voided_stop_snaps, PR #663
 
 const e = (tag: string, when: number): Entry => ({ tag, when, hash: `h_${tag}` });
 const applied = (...es: Entry[]): LedgerRow[] => es.map((x) => ({ hash: x.hash, created_at: x.when }));
+
+test('unmerged journal entries are strictly ordered after 0069 and not future-dated', () => {
+  const journal = JSON.parse(readFileSync(join(import.meta.dir, '../../drizzle/migrations/meta/_journal.json'), 'utf8'));
+  const entries = journal.entries as { idx: number; when: number }[];
+  const prior = entries.find((entry) => entry.idx === 69)!.when;
+  const unmerged = entries.filter((entry) => entry.idx >= 70);
+  expect(unmerged.every((entry, i) => entry.when > (i === 0 ? prior : unmerged[i - 1].when))).toBe(true);
+  expect(Math.max(...unmerged.map((entry) => entry.when))).toBeLessThanOrEqual(Date.now());
+});
 
 test('every entry in the ledger: nothing reported', () => {
   const es = [e('0046', W46), e('0047', W47), e('0048', W48)];
@@ -79,5 +92,75 @@ test('an empty ledger can never report a skip — why the gate must not run on o
   expect(unapplied([e('0047', W47), e('0048', W48)], [])).toEqual([
     { tag: '0047', when: W47, reason: 'unapplied', watermark: null },
     { tag: '0048', when: W48, reason: 'unapplied', watermark: null },
+  ]);
+});
+
+// --- Historical hashes: a comment-only edit to an applied migration ---------
+
+// 0004_sandbox_name.sql exactly as databases applied it, before the comment-only
+// edit in #68. Every byte is load-bearing: this is what the recorded hash is of.
+const SQL_0004_BEFORE_COMMENT_EDIT =
+  '-- Optional per-sandbox display name (Daytona-style "Name"). Nullable; the\n' +
+  '-- dashboard falls back to the id when absent.\n' +
+  'ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "name" text;--> statement-breakpoint\n' +
+  '-- One live name per org. Partial (deleted_at IS NULL) so a name frees up once\n' +
+  '-- its sandbox is destroyed; NULL names are unconstrained.\n' +
+  'CREATE UNIQUE INDEX IF NOT EXISTS "sandboxes_org_name_uniq" ON "sandboxes" USING btree ("org_id","name") ' +
+  'WHERE "sandboxes"."deleted_at" is null and "sandboxes"."name" is not null;\n';
+
+// drizzle-orm/migrator.js readMigrationFiles: sha256 over the whole file text.
+const drizzleHash = (text: string) => createHash('sha256').update(text).digest('hex');
+const migrationsFolder = join(import.meta.dir, '../../drizzle/migrations');
+const W04 = 1781463857956; // 0004_sandbox_name's journal "when"
+const WATERMARK = 1789921793038; // dev ledger max when the deploy refused 0004
+
+test('the recorded 0004 hash is the hash of the SQL databases actually applied', () => {
+  expect(HISTORICAL_HASHES['0004_sandbox_name']).toEqual([drizzleHash(SQL_0004_BEFORE_COMMENT_EDIT)]);
+});
+
+test('the hash method matches drizzle on the file as it is today', () => {
+  const journal = JSON.parse(readFileSync(join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+  const i = journal.entries.findIndex((x: { tag: string }) => x.tag === '0004_sandbox_name');
+  const current = readFileSync(join(migrationsFolder, '0004_sandbox_name.sql'), 'utf8');
+  expect(readMigrationFiles({ migrationsFolder })[i].hash).toBe(drizzleHash(current));
+});
+
+test('the old and current 0004 files execute the same statements', () => {
+  // The only thing that may differ between an alias and the file is comments.
+  const statements = (text: string) =>
+    text.split('\n').filter((l) => !l.startsWith('--')).join('\n');
+  const current = readFileSync(join(migrationsFolder, '0004_sandbox_name.sql'), 'utf8');
+  expect(statements(current)).toBe(statements(SQL_0004_BEFORE_COMMENT_EDIT));
+  expect(drizzleHash(current)).not.toBe(drizzleHash(SQL_0004_BEFORE_COMMENT_EDIT));
+});
+
+test('a ledger holding a recorded historical hash counts the entry as applied', () => {
+  const entry: Entry = { tag: '0004_sandbox_name', when: W04, hash: 'current-hash' };
+  const ledger: LedgerRow[] = [
+    { hash: HISTORICAL_HASHES['0004_sandbox_name'][0], created_at: W04 },
+    { hash: 'latest', created_at: WATERMARK },
+  ];
+  expect(unapplied([entry], ledger)).toEqual([]);
+});
+
+test('an unrelated hash in the ledger is still reported: the alias is not a blanket pass', () => {
+  const entry: Entry = { tag: '0004_sandbox_name', when: W04, hash: 'current-hash' };
+  const ledger: LedgerRow[] = [
+    { hash: 'something-else', created_at: W04 },
+    { hash: 'latest', created_at: WATERMARK },
+  ];
+  expect(unapplied([entry], ledger)).toEqual([
+    { tag: '0004_sandbox_name', when: W04, reason: 'below-watermark', watermark: WATERMARK },
+  ]);
+});
+
+test('a historical hash only vouches for its own tag', () => {
+  const other: Entry = { tag: '0005_other', when: W04 + 1, hash: 'h_0005' };
+  const ledger: LedgerRow[] = [
+    { hash: HISTORICAL_HASHES['0004_sandbox_name'][0], created_at: W04 },
+    { hash: 'latest', created_at: WATERMARK },
+  ];
+  expect(unapplied([other], ledger)).toEqual([
+    { tag: '0005_other', when: W04 + 1, reason: 'below-watermark', watermark: WATERMARK },
   ]);
 });

@@ -77,7 +77,7 @@ const stubDb = {
 };
 mock.module('./db/client', () => ({ db: stubDb }));
 
-const { enqueueHostCommand, OP_TAP_CLASS, isFreshTapOp, policyFor } = await import('./hostCommandPolicy');
+const { enqueueHostCommand, OP_TAP_CLASS, isFreshTapOp, policyFor, VOL_BOOT_OPS } = await import('./hostCommandPolicy');
 const { normalizeNetwork, toHostPayload, ALL_TRAFFIC } = await import('./api/network');
 
 const LOCKED = normalizeNetwork({ allowInternetAccess: false })!;
@@ -221,7 +221,16 @@ describe('no-TAP ops are left alone', () => {
   // reap a host that is legitimately inside the UFFD prefault wait (see
   // hostCommandPolicy.stopVisibility.test.ts). That read is not the egress replay
   // and must not become it — the payload assertion below still applies to them.
-  const READS_SANDBOX_ROW = new Set(['sandbox.stop', 'sandbox.pause']);
+  //
+  // sandbox.backup/archive read it for the mirror of that reason: both end in a
+  // whole-rootfs S3 upload whose budget is sized from the object, so their
+  // deadline has to be too or the reaper fires mid-upload (S3_OFFLOAD_OPS).
+  //
+  // sandbox.delete reads whether the sandbox has a read/write volume mount: its
+  // final commit runs inside the delete, which then needs more time.
+  const READS_SANDBOX_ROW = new Set([
+    'sandbox.stop', 'sandbox.pause', 'sandbox.backup', 'sandbox.archive', 'sandbox.delete',
+  ]);
   for (const op of ['sandbox.stop', 'sandbox.delete', 'sandbox.exec', 'sandbox.snapshot',
                     'sandbox.archive', 'sandbox.unarchive', 'sandbox.backup', 'sandbox.egress_policy']) {
     test(op, async () => {
@@ -492,3 +501,21 @@ function walk(dir: string): string[] {
   }
   return out;
 }
+
+// ── 3. volume mounts ride every boot of an existing guest ───────────────────
+// A fresh TAP means a fresh guest, and a fresh guest has no volume device
+// unless the command hands it one. sandbox.restore was missing from
+// VOL_BOOT_OPS: the restored guest came up with empty directories at its mount
+// paths, writes landed on the rootfs, and every mount still read `mounted`.
+describe('every guest-booting op carries volume mounts', () => {
+  // Ops that boot no existing sandbox's guest, each with the reason.
+  const NO_VOLUMES: Record<string, string> = {
+    'sandbox.restore_clone': 'warm fork off a template snapshot; no call site enqueues it',
+    'sandbox.restore-from-backup': 'dead spelling; the underscore form travels',
+    'sandbox.resume': 'no host handler; /resume enqueues sandbox.start',
+    'sandbox.fork': 'no host handler; /fork enqueues sandbox.clone',
+  };
+  for (const op of FRESH_TAP_OPS.filter((o) => !(o in NO_VOLUMES))) {
+    test(op, () => expect(VOL_BOOT_OPS.has(op), `${op} boots a guest but is not in VOL_BOOT_OPS`).toBe(true));
+  }
+});

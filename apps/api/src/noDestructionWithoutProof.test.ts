@@ -22,9 +22,11 @@ const HERE = import.meta.dir;
 const HOST_AGENT = join(HERE, '../../../hosts/host-agent/cmd/host-agent');
 
 /** Strip // line comments and /* *\/ blocks so guards match code, not prose. */
+// Block comments are stripped only where they start a line: a `/*` inside a
+// string (a route glob such as '/:id/*') is not a comment opener.
 function stripped(path: string): string {
   return readFileSync(path, 'utf8')
-    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|\n)[ \t]*\/\*[\s\S]*?\*\//g, '$1')
     .split('\n').map(l => l.replace(/(^|\s)\/\/.*$/, '$1')).join('\n');
 }
 const RECONCILER = stripped(join(HERE, 'reconciler.ts'));
@@ -65,6 +67,19 @@ describe('the stuck-starting predicate', () => {
     expect(revert, 'the reconciler must run the no-start-command revert').toBeGreaterThan(-1);
     expect(revert).toBeLessThan(failedReap);
     expect(revert).toBeLessThan(ping);
+  });
+
+  test('a start still in hand-off is skipped before the failed-cmd reap and the ping', () => {
+    // Mutant: drop the skip, or move it below the destructive branches. A fresh
+    // claim then gets pinged before its VM exists and is failed-start; the host
+    // reaps the VM it just booted as stale (17 prod starts, 2026-09-25).
+    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions');
+    const revert = fn.indexOf('await revertStaleStartWithoutCommand(row)');
+    const handOff = fn.indexOf('startInHandOff(row)');
+    expect(handOff, 'the reconciler must skip a start in hand-off').toBeGreaterThan(-1);
+    expect(handOff).toBeGreaterThan(revert);
+    expect(handOff).toBeLessThan(fn.indexOf("row.cmd_status !== 'done'"));
+    expect(handOff).toBeLessThan(fn.indexOf('pingInvm('));
   });
 
   test('the gate reverts to stopped — it does not mark failed-start or delete', () => {
@@ -202,8 +217,15 @@ describe('the host side', () => {
     expect(fn, 'reapStaleVM must not delete the customer disk').not.toContain('os.RemoveAll');
     expect(fn, 'the resource half stays: process, TAP, IP, GPUs').toContain('teardownTAP');
     // reapDisk is still the path that DOES delete, and it is CP-proof-carrying.
+    // The beat moves the jaildir out of vms/; the delete itself runs off the beat.
     expect(main).toContain('resp.ReapDisk');
-    expect(main.slice(main.indexOf('resp.ReapDisk'), main.indexOf('resp.ReapDisk') + 900)).toContain('os.RemoveAll');
+    const reap = main.slice(main.indexOf('resp.ReapDisk'), main.indexOf('resp.ReapDisk') + 900);
+    expect(reap).toContain('trashJailDir(');
+    expect(reap).not.toContain('os.RemoveAll(dir)');
+    const trash = stripped(join(HOST_AGENT, 'jail_trash.go'));
+    const sweep = trash.slice(trash.indexOf('func sweepJailTrash'));
+    expect(sweep).toContain('os.RemoveAll');
+    expect(sweep, 'only tombstones the reaper wrote are deleted').toContain('jailTombstoneRe');
   });
 
   test('the phantom reaper reads ids case-insensitively, like the stale set', () => {

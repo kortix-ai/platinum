@@ -7,6 +7,10 @@
 // kortix runtime ~0.9s.
 
 import { db } from "./db/client";
+import { dbGlobal } from "./db/global";
+import { residencyFor } from "./templateResidency";
+import { publicRegionForDatacenter } from "./regions";
+import { PT_REGION } from "./cpRegion";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -17,6 +21,7 @@ import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
 import { regionScope } from "./regionSql";
 import { wakeHost } from "./commandWake";
+import { SANDBOX_PINS_TEMPLATE } from "./templatePins";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -224,9 +229,26 @@ function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; def
   };
 }
 
+// Warm files are a cache, not the template catalogue. Keep new/recent templates
+// and anything still used by a sandbox; an idle template can cold-boot from S3.
+// Both the baker and the host's keep-list must use this predicate, or eviction
+// merely starts another bake on every host.
+const statefulWarmEligible = sql`(
+  COALESCE(${templates.lastUsedAt}, ${templates.createdAt}) >= NOW() - INTERVAL '7 days'
+  OR EXISTS (SELECT 1 FROM sandboxes
+              WHERE template_id = ${templates.id} AND ${SANDBOX_PINS_TEMPLATE})
+)`;
+
 export async function refreshStatefulTemplates(): Promise<void> {
   const rows = await db.select().from(templates)
-    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready')));
+    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), statefulWarmEligible));
+  const wanted = new Set(rows.map(t => `stateful-${t.id}`));
+  // An idle snapshot can be evicted while this process stays up. If its
+  // template becomes active again, rediscover/rebuild from host inventory.
+  for (const key of snapshotsBuiltPerHost.keys()) {
+    const name = key.slice(key.indexOf('|') + 1);
+    if (name.startsWith('stateful-') && !wanted.has(name)) snapshotsBuiltPerHost.delete(key);
+  }
   statefulResolved.clear();
   for (const t of rows) statefulResolved.set(t.name, statefulCfgFor(t as any));
 }
@@ -280,8 +302,8 @@ export function snapshotConfigForTemplate(name: string): SnapshotConfig | undefi
 }
 
 // desiredSnapshotNames — the authoritative set of snapshot-template dir names
-// the fleet wants ALIVE right now: every static/dynamic pool config PLUS every
-// capture='stateful' ready template's stateful-<id> snapshot. Used by the
+// the fleet wants ALIVE right now: every static/dynamic pool config PLUS each
+// active/recent stateful template's stateful-<id> snapshot. Used by the
 // heartbeat as the keep-list for the host-agent's snapshot-template evictor —
 // anything on a host NOT in this set (and stale) is orphaned dead weight
 // (retired warm-pool leftovers, deprecated stateful captures) and safe to reap.
@@ -297,7 +319,7 @@ export async function desiredSnapshotNames(): Promise<string[]> {
   for (const c of dynamicResolved.values()) names.add(c.snapshotName);
   const rows = await db.select({ id: templates.id })
     .from(templates)
-    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready')));
+    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), statefulWarmEligible));
   for (const r of rows) names.add(`stateful-${r.id}`);
   return [...names];
 }
@@ -350,7 +372,9 @@ export async function ensurePoolOrg(): Promise<void> {
   // never show them. The row needs to exist in bauth_organization (where the
   // sandboxes.org_id FK now points) for the INSERT to satisfy the constraint.
   // Slug is unused for this internal row but needs to be unique — derive from id.
-  await db.execute(sql`
+  // bauth_organization is a global table (db/ownership.ts): the row is written
+  // once, through dbGlobal, and reaches every regional copy by replication.
+  await dbGlobal.execute(sql`
     INSERT INTO bauth_organization (id, name, slug)
     VALUES (${BUILDER_ORG_ID}, ${'(warm-pool internal)'}, ${'warm-pool-internal'})
     ON CONFLICT (id) DO NOTHING`);
@@ -424,6 +448,8 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
 // — every host needs its own copy of the snapshot dir. The previous code
 // only built once (on whichever host the scheduler picked) and other hosts
 // were stuck 500'ing on restore_clone forever.
+const notResidentLogged = new Set<string>();
+
 async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string): Promise<boolean> {
   // Multiple templates can share a name across rebuilds. Without a state
   // filter the unindexed scan can return a `deprecated` row first → silent
@@ -433,6 +459,23 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     .orderBy(sql`created_at DESC`)
     .limit(1);
   if (!tpl) return false;
+  // Bake only what is RESIDENT in this region. The catalogue is global
+  // (db/ownership.ts), so a regional control plane sees every template ever
+  // built; its hosts can only materialise the ones whose chunks are in this
+  // region's bucket. On the first day of the us-east cluster the baker tried
+  // 28 home-region templates in ten minutes, every boot failed at
+  // materialise, and the boot-health guard cordoned the only host.
+  const myRegion = publicRegionForDatacenter(PT_REGION);
+  if (myRegion) {
+    const res = await residencyFor(tpl as any, myRegion);
+    if (!res.resident) {
+      if (!notResidentLogged.has(tpl.id)) {
+        notResidentLogged.add(tpl.id);
+        console.log(`[seed-baker] ${cfg.snapshotName}: template ${tpl.id} is not resident in ${myRegion} (${res.state}) — not baking here`);
+      }
+      return false;
+    }
+  }
   const placement = targetHostId
     ? await scheduleOnHost(targetHostId, { cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb })
     : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
@@ -465,7 +508,6 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         vsockCid: placement.vsockCid,
         kernelPath: tpl.kernelPath,
         rootfsPath: tpl.rootfsPath,
-        volumes: [],
         envVars: cfg.envVars ?? {},
         // Chunked-template materialization. Mirror of the field set in
         // /v1/sandboxes (sandboxes.ts) — without these the host-agent's
@@ -481,8 +523,6 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         // CH snapshot/restore can't replay the vhost-user virtio-fs handshake
         // across processes — a snapshot taken with --fs hangs on restore.
         // Builders boot without virtio-fs so restored clones come up clean.
-        // Trade-off: warm-claimed VMs don't have /mnt/pt-share. Cold-boot
-        // VMs still get it.
         skipVirtiofs: true,
       },
     }, tx);
@@ -621,7 +661,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     captureAborts.set(cfg.snapshotName, aborts);
     if (aborts >= 3 && cfg.snapshotName.startsWith('stateful-')) {
       const tplId = cfg.snapshotName.slice('stateful-'.length);
-      await db.update(templates)
+      await dbGlobal.update(templates)
         .set({ capture: 'none', buildLogs: `stateful capture unmet ${aborts}x (${what}) — serving COLD (no warm snapshot, NOT failed)` })
         .where(eq(templates.id, tplId))
         .catch((e: any) => console.warn(`[seed-baker] failed to drop capture for ${tplId}: ${e?.message ?? e}`));

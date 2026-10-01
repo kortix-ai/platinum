@@ -85,8 +85,6 @@ export const PROTECTED_RESOURCE_METADATA = {
     'sandboxes:write',
     'templates:read',
     'templates:write',
-    'volumes:read',
-    'volumes:write',
     'apps:read',
     'apps:write',
   ],
@@ -195,7 +193,6 @@ The same header authenticates the REST API at ${API_ORIGIN}/v1 and the Streamabl
 - \`*\` grants full account API access.
 - \`sandboxes:read\` and \`sandboxes:write\` control sandbox access.
 - \`templates:read\` and \`templates:write\` control template access.
-- \`volumes:read\` and \`volumes:write\` control volume access when enabled.
 - \`apps:read\` and \`apps:write\` control app access when enabled.
 
 Write scopes imply read access for the same resource. Use the smallest set that supports the agent's task.

@@ -28,6 +28,7 @@ package main
 // function: pauseAndSave itself needs a live cloud-hypervisor and cannot be.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -511,7 +512,7 @@ func fencedCaseBody(t *testing.T, caseLabel string) string {
 
 func TestRestoreIsFencedAgainstTheStagingClone(t *testing.T) {
 	seg := fencedCaseBody(t, `case "sandbox.restore":`)
-	fence := strings.Index(seg, "awaitSnapStaging(p.SandboxID)")
+	fence := strings.Index(seg, "lockSnapLifecycle(p.SandboxID)")
 	work := strings.Index(seg, "restoreVM(p.SandboxID")
 	if fence < 0 {
 		t.Fatal("sandbox.restore does not wait for an in-flight staging clone — restoreVM " +
@@ -527,8 +528,13 @@ func TestRestoreIsFencedAgainstTheStagingClone(t *testing.T) {
 
 func TestRestoreFromBackupIsFencedAgainstTheStagingClone(t *testing.T) {
 	seg := fencedCaseBody(t, `case "sandbox.restore_from_backup":`)
-	if !strings.Contains(seg, "awaitSnapStaging(p.SandboxID)") {
+	lifecycle := strings.Index(seg, "lockSnapLifecycle(p.SandboxID)")
+	heavy := strings.Index(seg, "acquireHeavyOp()")
+	if lifecycle < 0 {
 		t.Fatal("sandbox.restore_from_backup does not wait for an in-flight staging clone")
+	}
+	if heavy < 0 || lifecycle > heavy {
+		t.Fatal("sandbox.restore_from_backup acquires the transfer gate before lifecycle; a staged fetch can hold the gate waiting on lifecycle and deadlock both")
 	}
 }
 
@@ -540,8 +546,206 @@ func TestEveryDoorIntoAStoppedRootfsIsFenced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(raw), "awaitSnapStaging(p.SandboxID)"); n < 3 {
+	if n := strings.Count(string(raw), "lockSnapLifecycle(p.SandboxID)"); n < 3 {
 		t.Fatalf("only %d fenced door(s) in main.go, want at least 3 "+
 			"(resize_boot, restore, restore_from_backup); loadAndResume fences separately", n)
+	}
+}
+
+// ───────────────── a second stop supersedes the first stop's upload ──────────
+//
+// Prod 2026-09-15 18:04-18:35 UTC, node-4. S3 PUTs were timing out, so pushes
+// ran toward their 30-minute deadline. Four sandboxes were stopped, resumed by
+// their user, and stopped again; every second stop sat at mu.Lock() behind the
+// first stop's upload. cloud-hypervisor never received a pause; the CP timed the
+// command out with no message, re-enqueued it every five minutes, and the user's
+// /start answered 409 "state stopping" for half an hour. The image being pushed
+// was already a session out of date the moment the VM ran again.
+
+// TestASecondStopCancelsTheUploadItWouldHaveWaitedFor is the hand-off with no
+// filesystem in the way: a registered upload is holding the lock and releases it
+// only when cancelled. The stop must return with the lock in hand in the time
+// the uploader takes to unwind, not in the time S3 takes.
+func TestASecondStopCancelsTheUploadItWouldHaveWaitedFor(t *testing.T) {
+	id := "sbx_supersede_unit"
+	mu := getSnapUploadLock(id)
+	mu.Lock() // the first stop's uploader owns it
+	cancelled := make(chan struct{})
+	snapUploadCancels.Store(id, context.CancelFunc(func() {
+		close(cancelled)
+		go func() { // the uploader unwinding: deregister, then release — that order
+			time.Sleep(50 * time.Millisecond)
+			snapUploadCancels.Delete(id)
+			mu.Unlock()
+		}()
+	}))
+	t0 := time.Now()
+	if err := acquireSnapUploadLockForStop(id, mu); err != nil {
+		t.Fatalf("the second stop failed instead of superseding the upload: %v", err)
+	}
+	defer mu.Unlock()
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("the second stop took the lock without cancelling the upload that held it")
+	}
+	if d := time.Since(t0); d > 5*time.Second {
+		t.Fatalf("the second stop waited %s for a cancelled upload — it is still waiting on S3", d)
+	}
+	if _, ok := snapUploadCancels.Load(id); ok {
+		t.Fatal("the cancelled upload's registration survived — the NEXT stop would cancel a dead context and wait forever")
+	}
+}
+
+// TestAStopThatCannotGetTheLockFailsByNameInsteadOfVanishing is the contingency
+// for whatever holds the lock next time and does not answer a cancel: the stop
+// must come back as a named failure inside the bound, the sandbox must be
+// reported still running, and the lock must not be leaked by the timed-out
+// waiter — or that sandbox could never be stopped on this host again.
+func TestAStopThatCannotGetTheLockFailsByNameInsteadOfVanishing(t *testing.T) {
+	prevWait := stopLockWait
+	stopLockWait = 200 * time.Millisecond
+	defer func() { stopLockWait = prevWait }()
+
+	id := "sbx_supersede_stuck"
+	mu := getSnapUploadLock(id)
+	mu.Lock() // held by something that registered no cancel and will not yield
+	t0 := time.Now()
+	err := acquireSnapUploadLockForStop(id, mu)
+	if err == nil {
+		mu.Unlock()
+		t.Fatal("a stop acquired a lock nobody released")
+	}
+	if d := time.Since(t0); d > 2*time.Second {
+		t.Fatalf("the bounded wait took %s — it is not bounded", d)
+	}
+	if !strings.Contains(err.Error(), "still running") || !strings.Contains(err.Error(), "retry the stop") {
+		t.Fatalf("the failure must tell the operator the VM is still running and what to do; got: %v", err)
+	}
+	// The original holder finishes. The timed-out waiter's helper must then take
+	// and RELEASE the lock, not keep it.
+	mu.Unlock()
+	deadline := time.Now().Add(3 * time.Second)
+	for !mu.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("after the holder released, the lock stayed held — the timed-out waiter leaked it")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Unlock()
+}
+
+// TestASecondStopSupersedesARealInFlightUpload drives the production goroutine:
+// the S3 stub holds every request open, so the push is provably in flight, and
+// the second stop must still get the lock, the abandoned push must publish
+// nothing and clear the stale refs, and its registration must be gone.
+func TestASecondStopSupersedesARealInFlightUpload(t *testing.T) {
+	prev := dataRoot
+	dataRoot = t.TempDir()
+	defer func() { dataRoot = prev }()
+	stagingRunnableOrSkip(t, dataRoot)
+	hold := make(chan struct{})
+	s3RefusingHeld(t, hold)
+	t.Cleanup(func() { close(hold) }) // registered after the server's Close, so it runs first
+	rec := cpStub(t)
+
+	id := "sbx_async_upload_superseded"
+	jail := stagedJail(t, id)
+
+	mu := getSnapUploadLock(id)
+	mu.Lock()
+	if !startSnapUploadInBackground(id, jail, mu) {
+		mu.Unlock()
+		t.Fatal("startSnapUploadInBackground declined to run with s3Client configured")
+	}
+	// The push registers its cancel once the clone is on disk and the upload
+	// context exists. Until then there is nothing to cancel, only a clone to
+	// wait for, and the stop's bounded wait covers that.
+	regDeadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, ok := snapUploadCancels.Load(id); ok {
+			break
+		}
+		if time.Now().After(regDeadline) {
+			t.Fatal("the upload never registered a cancel — a later stop could not supersede it")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t0 := time.Now()
+	if err := acquireSnapUploadLockForStop(id, mu); err != nil {
+		t.Fatalf("the second stop failed: %v", err)
+	}
+	if d := time.Since(t0); d > 15*time.Second {
+		t.Fatalf("the second stop waited %s behind a cancelled push", d)
+	}
+	mu.Unlock()
+	if rec.refs.Load() != 0 {
+		t.Fatalf("the superseded push published %d snap-refs", rec.refs.Load())
+	}
+	if rec.cleared.Load() != 1 {
+		t.Fatalf("the superseded push posted %d snap-ref clears, want 1 — the CP would keep pointing at the previous image", rec.cleared.Load())
+	}
+	if _, ok := snapUploadCancels.Load(id); ok {
+		t.Fatal("the superseded push left its cancel registered")
+	}
+	if _, err := os.Stat(snapUploadStagingDir(id)); !os.IsNotExist(err) {
+		t.Fatalf("the staging clone survived a superseded push (err=%v)", err)
+	}
+}
+
+// ───────────────── the host-wide cap on concurrent pushes ────────────────────
+//
+// node-4, 2026-09-15 18:4x UTC: 109 pushes in flight against 64 PUT slots, and
+// every PUT deadline blown. The cap is a channel; these pin its two properties.
+
+func TestPushSlotsAreBoundedAndReleased(t *testing.T) {
+	prev := snapPushSlots
+	snapPushSlots = make(chan struct{}, 2)
+	defer func() { snapPushSlots = prev }()
+
+	ctx := context.Background()
+	r1, err := acquireSnapPushSlot(ctx, "sbx_cap_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := acquireSnapPushSlot(ctx, "sbx_cap_2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A third must queue, not proceed.
+	tctx, tcancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer tcancel()
+	if _, err := acquireSnapPushSlot(tctx, "sbx_cap_3"); err == nil {
+		t.Fatal("a third push got a slot with only two configured — the cap is not a cap")
+	}
+	r1()
+	if _, err := acquireSnapPushSlot(ctx, "sbx_cap_4"); err != nil {
+		t.Fatalf("a released slot was not reusable: %v", err)
+	}
+	r2()
+}
+
+func TestAQueuedPushLeavesTheQueueWhenSuperseded(t *testing.T) {
+	prev := snapPushSlots
+	snapPushSlots = make(chan struct{}, 1)
+	defer func() { snapPushSlots = prev }()
+
+	hold, err := acquireSnapPushSlot(context.Background(), "sbx_cap_holder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, e := acquireSnapPushSlot(ctx, "sbx_cap_queued"); done <- e }()
+	time.Sleep(50 * time.Millisecond)
+	cancel() // the newer stop
+	select {
+	case e := <-done:
+		if e == nil {
+			t.Fatal("the queued push proceeded after its stop was superseded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a cancelled push stayed in the queue — a superseding stop would wait on it")
 	}
 }

@@ -576,6 +576,39 @@ dbTest('a backlog on a DOWN host does not count — silentHosts owns that', asyn
   await pg!`DELETE FROM hosts WHERE id IN (${QH_UP}, ${QH_DOWN})`;
 });
 
+// 2026-09-26: two unarchives each held one of the heavy gate's two slots and
+// waited on the other. The host claimed everything and finished nothing.
+const HS = 'cmd_heavystall_';
+
+dbTest('an UP host that finishes none of its heavy work is wedged; one still finishing is not', async () => {
+  const cfg = readConfig({});
+  const host = await makeHost(pg!, { state: 'ready' });
+  await pg!`UPDATE hosts SET last_heartbeat = now() WHERE id = ${host}`;
+  const stalled = async () => (await gather(pg!, cfg)).metrics.heavyStalledHosts;
+  let n = 0;
+  const inFlight = async (count: number) => {
+    for (let i = 0; i < count; i++)
+      await makeHostCommand(pg!, { hostId: host }, { id: `${HS}${n++}`, op: 'sandbox.unarchive', status: 'in_progress' });
+    await pg!`UPDATE host_commands SET picked_at = now() - interval '20 minutes' WHERE id LIKE ${HS + '%'}`;
+  };
+  try {
+    const before = await stalled();
+    // Two long ops holding the two slots: slow, not wedged.
+    await inFlight(2);
+    expect(await stalled()).toBe(before);
+    // A third waits on the gate while nothing finishes: wedged.
+    await inFlight(1);
+    expect(await stalled()).toBe(before + 1);
+    // The same depth on a host that IS finishing heavy work is a queue draining.
+    await makeHostCommand(pg!, { hostId: host }, {
+      id: `${HS}done`, op: 'sandbox.create', status: 'done', finishedAt: new Date() });
+    expect(await stalled()).toBe(before);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE id LIKE ${HS + '%'}`;
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
+  }
+});
+
 // ── 2026-08-13: nothing watched whether backups were actually HAPPENING ──────
 //
 // Every check above watches the MACHINERY — hosts, queues, commands, builds.
@@ -789,6 +822,108 @@ dbTest('a NULL started_at falls back to created_at rather than excusing the sand
     await staleSbx(f, { ageMin: Math.round(4.81 * 24 * 60), set: 'started_at = NULL' });
     expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
   } finally {
+    await dropFixture(f);
+  }
+});
+
+// backup_stale must say WHY a sandbox is unprotected when the host already knows.
+//
+// Prod 2026-09-17: a node-6 guest whose ext4 lost writes when the host disk hit
+// 100% failed every sandbox.backup with the frozen-capture integrity refusal.
+// That refusal cannot self-heal (e2fsck repairs only the throwaway clone), so
+// every hourly chain failed identically and the page named only id/host/hours,
+// which reads as a scheduler bug.
+const FROZEN_REFUSAL =
+  'backup rootfs integrity gate (FROZEN capture — this is real): refusing to upload '
+  + '/var/platinum/data/backups/sbx_x.rootfs.ext4: e2fsck corrected structural damage: '
+  + "Entry 'u364' in /w2 (4561) has deleted/unused inode 25072.  Clear? yes";
+
+const HEADROOM_DEFERRAL =
+  'backup deferred (data disk headroom below floor): backup sbx_x: 12 GiB free, 3072 MiB needed, '
+  + 'floor 5% = 42 GiB of 840 GiB — not adding bytes under running guests: data disk headroom below floor';
+
+function hoursAgo(h: number, plusMs = 0): Date {
+  return new Date(Date.now() - h * 3600_000 + plusMs);
+}
+
+dbTest('backup_stale carries the host refusal for a sandbox whose backup chains keep failing', async () => {
+  const f = await backupFixture();
+  try {
+    const id = await staleSbx(f, { ageMin: 420 });
+    for (const h of [5, 4, 3, 2, 1]) {
+      await makeHostCommand(pg!, { hostId: f.hostId, sandboxId: id }, {
+        op: 'sandbox.backup', status: 'failed', attempts: 3, maxAttempts: 3,
+        createdAt: hoursAgo(h), finishedAt: hoursAgo(h, 35_000),
+        // multi-line host output is collapsed to one line in the page
+        errorMessage: FROZEN_REFUSAL.replace('Entry', '\n  Entry'),
+      });
+    }
+    const cfg = readConfig({});
+    const g = await gather(pg!, cfg);
+    expect(g.failed).toEqual([]);
+    expect(g.staleBackupDetail).toContain(`${id} (${f.hostId}, 7.0h running since last backup; 5 failed chain(s) since, last: `);
+    expect(g.staleBackupDetail).toContain('FROZEN capture');
+    expect(g.staleBackupDetail).toContain('e2fsck corrected structural damage');
+    expect(g.staleBackupDetail).not.toContain('\n');
+    const alert = evaluate(g.metrics, cfg, Number.MAX_SAFE_INTEGER, '', '', g.staleBackupDetail, '')
+      .find((a) => a.key === 'backup_stale');
+    expect(alert?.severity).toBe('critical');
+    expect(alert!.message).toMatch(/FROZEN capture|e2fsck corrected structural damage/);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE host_id = ${f.hostId}`;
+    await dropFixture(f);
+  }
+});
+
+dbTest('a stale sandbox with no failed backup chain keeps the old detail element', async () => {
+  const f = await backupFixture();
+  try {
+    const id = await staleSbx(f, { ageMin: 420 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.staleBackupDetail).toContain(`${id} (${f.hostId}, 7.0h running since last backup)`);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('the failure reason counts only exhausted chains since the backup clock started', async () => {
+  const f = await backupFixture();
+  try {
+    const id = await staleSbx(f, { ageMin: 420 });
+    // Exhausted, but finished BEFORE the last good backup: already healed.
+    await makeHostCommand(pg!, { hostId: f.hostId, sandboxId: id }, {
+      op: 'sandbox.backup', status: 'failed', attempts: 3, maxAttempts: 3,
+      createdAt: hoursAgo(8), finishedAt: hoursAgo(8, 35_000), errorMessage: FROZEN_REFUSAL,
+    });
+    // After it, but a chain still retrying — not a verdict yet.
+    await makeHostCommand(pg!, { hostId: f.hostId, sandboxId: id }, {
+      op: 'sandbox.backup', status: 'failed', attempts: 1, maxAttempts: 3,
+      createdAt: hoursAgo(1), finishedAt: hoursAgo(1, 35_000), errorMessage: FROZEN_REFUSAL,
+    });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.staleBackupDetail).toContain(`${id} (${f.hostId}, 7.0h running since last backup)`);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE host_id = ${f.hostId}`;
+    await dropFixture(f);
+  }
+});
+
+dbTest('a headroom deferral surfaces as the reason the same way', async () => {
+  const f = await backupFixture();
+  try {
+    const id = await staleSbx(f, { ageMin: 420 });
+    await makeHostCommand(pg!, { hostId: f.hostId, sandboxId: id }, {
+      op: 'sandbox.backup', status: 'failed', attempts: 3, maxAttempts: 3,
+      createdAt: hoursAgo(1), finishedAt: hoursAgo(1, 2_000), errorMessage: HEADROOM_DEFERRAL,
+    });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.staleBackupDetail).toContain(
+      `${id} (${f.hostId}, 7.0h running since last backup; 1 failed chain(s) since, last: backup deferred (data disk headroom below floor): `);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE host_id = ${f.hostId}`;
     await dropFixture(f);
   }
 });

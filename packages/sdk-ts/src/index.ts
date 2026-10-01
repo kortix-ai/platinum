@@ -43,349 +43,15 @@ export interface PlatinumOptions {
 
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
-export type VolumeType = 'local' | 'shared';
-/** Never infer JuiceFS from type=shared: object_fuse and juicefs are distinct products. */
-export type VolumeDriver = 'local' | 'object_fuse' | 'juicefs';
-export type VolumeMode = 'rw' | 'ro';
 
-export type JuicefsOperationState = 'pending' | 'dispatched' | 'running' | 'succeeded' | 'failed' | 'uncertain' | 'cancelled';
-export type JuicefsOperationKind =
-  | 'bootstrap'
-  | 'create'
-  | 'resize'
-  | 'usage'
-  | 'checkpoint'
-  | 'snapshot_delete'
-  | 'restore'
-  | 'delete'
-  | 'attach'
-  | 'detach'
-  | 'git_workspace_create'
-  | 'git_checkpoint'
-  | 'git_restore'
-  | 'git_workspace_delete'
-  | 'git_merge'
-  | 'git_project_usage'
-  | 'git_project_delete';
-
-/** Pass a caller-owned key again only when recovering the same logical mutation.
- * Persist it before transport I/O: the SDK never generates retry identities. */
-export interface VolumeIdempotencyOptions { idempotencyKey?: string; }
-
-export interface JuicefsVolumeOperation {
-  id: string;
-  operation_id: string;
-  kind: JuicefsOperationKind;
-  state: JuicefsOperationState;
-  volume_id?: string | null;
-  target_volume_id?: string | null;
-  attachment_id?: string | null;
-  snapshot_id?: string | null;
-  error?: string | null;
-  /** True only when recovery cannot prove a completion. The CP fence remains active. */
-  manual_required?: boolean;
-  manual_resolution?: 'bootstrap_identity' | 'attachment_transport' | 'namespace_mutation' | 'git_workspace' | 'usage_evidence' | null;
-  created_at?: string;
-  completed_at?: string | null;
-  poll_after_ms?: number | null;
-}
-
-export interface JuicefsVolumeCreateResponse {
-  id: string;
-  name: string;
-  type: 'shared';
-  driver: 'juicefs';
-  size_gb: number;
-  inode_quota: number;
-  state: 'pending';
-  operation_id: string;
-}
-
-export interface JuicefsCheckpointResponse {
-  id: string;
-  volume_id: string;
-  driver: 'juicefs';
-  /** Stable public operation receipt for both first admission and replay. */
-  operation: JuicefsVolumeOperation;
-}
-
-export interface JuicefsRestoreForkResponse {
-  operation: JuicefsVolumeOperation;
-  target_volume_id: string;
-  source_volume_id: string;
-  snapshot_id: string;
-}
-
-/** Host paths, gitdirs, remotes, and credentials are never part of this API. */
-export interface JuicefsGitProject {
-  id: string;
-  default_branch: string;
-  default_commit?: string | null;
-  quota_bytes: number;
-  inode_quota: number;
-  logical_bytes: number | null;
-  logical_inodes: number | null;
-  usage_reconciled_at: string | null;
-  state: 'creating' | 'ready' | 'conflicted' | 'failed' | 'deleting' | 'deleted' | string;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface JuicefsGitWorkspace {
-  id: string;
-  project_id: string;
-  volume_id: string;
-  sandbox_id: string;
-  attachment_id: string;
-  branch: string;
-  base_commit: string | null;
-  head_commit: string | null;
-  head_tree: string | null;
-  state: 'creating' | 'ready' | 'checkpointing' | 'restoring' | 'deleting' | 'retained' | 'conflicted' | 'failed' | 'deleted' | string;
-  generation: number;
-  retention_until: string | null;
-  last_checkpoint_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface JuicefsGitCheckpoint {
-  id: string;
-  branch: string;
-  commit: string | null;
-  tree: string | null;
-  message: string;
-  state: 'creating' | 'ready' | 'failed' | 'deleted' | string;
-  created_at: string;
-  completed_at: string | null;
-  restored_at: string | null;
-}
-
-export interface JuicefsGitMerge {
-  id: string;
-  source_branch: string;
-  target_branch: string;
-  commit: string | null;
-  tree: string | null;
-  state: 'creating' | 'ready' | 'conflicted' | 'failed' | string;
-  conflict_code: string | null;
-  created_at: string;
-  completed_at: string | null;
-}
-
-/** Git lifecycle receipts intentionally use the same durable operation id
- * polling endpoint as volume lifecycle operations. */
-export interface JuicefsGitOperationReceipt {
-  id: string;
-  state: JuicefsOperationState;
-  kind: Extract<JuicefsOperationKind, `git_${string}`>;
-  result?: Record<string, unknown> | null;
-  error?: string | null;
-  /** True means the host exhausted bounded same-op recovery. The operation
-   * remains fenced and an operator must resolve it; this is never success. */
-  manual_required?: boolean;
-  manual_resolution?: 'bootstrap_identity' | 'attachment_transport' | 'namespace_mutation' | 'git_workspace' | 'usage_evidence' | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface JuicefsGitWorkspaceCreateResponse { workspace_id: string; operation: JuicefsGitOperationReceipt; }
-export interface JuicefsGitCheckpointCreateResponse { checkpoint_id: string; operation: JuicefsGitOperationReceipt; }
-export interface JuicefsGitRestoreResponse { checkpoint_id: string; operation: JuicefsGitOperationReceipt; }
-export interface JuicefsGitWorkspaceDeleteResponse { operation: JuicefsGitOperationReceipt; }
-export interface JuicefsGitProjectDeleteResponse { project_id: string; operation: JuicefsGitOperationReceipt; }
-export interface JuicefsGitMergeResponse { merge_id: string; operation: JuicefsGitOperationReceipt; }
-/** A bounded Git read returns content on 200. If the host has not completed
- * within the bound, the API raises retryable HTTP 503; there is no 202 command
- * receipt or public polling token for reads. */
-export interface JuicefsGitReadContent { status?: string; diff?: string; log?: string; branches?: string; }
-/** Stable usage-admission receipt. Fetch the project after the durable
- * operation settles; fresh and replayed requests intentionally share exactly
- * this shape. */
-export interface JuicefsGitProjectUsageResponse { project_id: string; operation: JuicefsGitOperationReceipt; }
-
-/** A concrete mount requested at sandbox creation. `volume_ids` remains the
- * legacy Local Volume shorthand; use this descriptor for Shared Volumes and
- * any attachment whose mount path differs from the volume default. */
-export interface VolumeAttachmentSpec {
-  volume_id: string;
-  mount_path: string;
-  subpath?: string;
-  mode?: VolumeMode;
-}
-
-export interface VolumeCreateSpec {
-  /** User-visible, organization-unique name. Renaming never moves data. */
-  /** Required for Shared Volumes; optional legacy Local callers receive a deterministic name. */
-  name?: string;
-  type?: VolumeType;
-  /** Local is the only Local driver; Shared must choose object_fuse or juicefs explicitly for new integrations. */
-  driver?: VolumeDriver;
-  size_gb?: number;
-  /** Required for driver='juicefs'. This is the logical inode hard quota. */
-  inode_quota?: number;
-  /** Local Volume default mount path; Shared Volumes set it per attachment. */
-  mount_path?: string;
-  /** Local Volume host selection / optional running-sandbox auto-attach. */
-  sandbox_id?: string;
-  host_id?: string;
-}
-
-export interface VolumeAttachment {
-  id: string;
-  volume_id: string;
-  sandbox_id: string;
-  host_id?: string | null;
-  mount_path: string;
-  subpath: string;
-  mode: VolumeMode;
-  driver?: VolumeDriver | null;
-  state: 'pending' | 'attached' | 'detaching' | 'detached' | 'failed' | string;
-  error?: string | null;
-  attached_at?: string | null;
-  detached_at?: string | null;
-  created_at?: string;
-  updated_at?: string;
-}
-
-export interface Volume {
-  id: string;
-  name: string;
-  type: VolumeType;
-  driver: VolumeDriver;
-  size_gb: number;
-  state: string;
-  host_id?: string | null;
-  mount_path?: string | null;
-  attachment_count?: number;
-  attachments?: VolumeAttachment[];
-  usage_bytes?: number;
-  inode_quota?: number | null;
-  usage_inodes?: number;
-  usage_drift_bytes?: number;
-  usage_drift_inodes?: number;
-  usage_reconciled_at?: string | null;
-  generation?: number;
-  write_locked?: boolean;
-  object_count?: number;
-  usage_updated_at?: string | null;
-  created_at?: string;
-  deleted_at?: string | null;
-  deletion_started_at?: string | null;
-  deletion_completed_at?: string | null;
-  deletion_error?: string | null;
-  [key: string]: unknown;
-}
-
-export interface VolumeDeleteResponse {
-  id: string;
-  state: 'deleting' | 'deleted';
-}
-
-export interface VolumeRenameResponse { id: string; name: string; type: VolumeType; }
-export interface LocalVolumeAttachResponse {
-  id: string; attachment_id: string; sandbox_id: string; mount_path: string;
-  device_path?: string; state?: 'attaching' | 'attached';
-}
-export interface LocalVolumeDetachResponse {
-  id: string; attachment_id?: string; state: 'detaching' | 'available';
-}
-export type VolumeAttachResponse = VolumeAttachment | LocalVolumeAttachResponse;
-export type VolumeDetachResponse = VolumeAttachment | LocalVolumeDetachResponse;
-
-export interface VolumeSnapshot {
-  id: string;
-  volume_id: string;
-  type?: VolumeType;
-  driver?: VolumeDriver;
-  state: 'creating' | 'ready' | 'failed' | 'deleted' | 'restored' | string;
-  manifest_key?: string | null;
-  object_count?: number;
-  size_bytes?: number;
-  logical_bytes?: number;
-  inode_count?: number;
-  error?: string | null;
-  source_generation?: number | null;
-  restore_volume_id?: string | null;
-  retention_until?: string | null;
-  created_at?: string;
-  completed_at?: string | null;
-}
-
-/**
- * Options for a direct Shared Volume upload. The control plane deliberately
- * requires a byte length so it can admit an upload against the volume quota
- * before it starts consuming the request body. Byte-like values infer this
- * automatically. A `ReadableStream` must provide it explicitly because web
- * streams intentionally have no length metadata.
- */
-export interface SharedVolumeUploadOptions {
-  contentType?: string;
-  /** Required for ReadableStream bodies; inferred for strings, bytes, blobs, and ArrayBuffers. */
-  contentLength?: number;
-  signal?: AbortSignal;
+/** Options for the low-level {@link Platinum.request}. */
+export interface RequestOptions {
   timeoutMs?: number;
-}
-
-function sharedVolumeContentLength(
-  body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>,
-  supplied?: number,
-): number {
-  const inferred = typeof body === 'string'
-    ? new TextEncoder().encode(body).byteLength
-    : body instanceof Uint8Array
-      ? body.byteLength
-      : body instanceof ArrayBuffer
-        ? body.byteLength
-        : body instanceof Blob
-          ? body.size
-          : undefined;
-  const length = supplied ?? inferred;
-  if (length === undefined) {
-    throw new ValidationError(0, undefined,
-      'Shared Volume ReadableStream uploads require opts.contentLength; the server admits writes before streaming them.',
-      'content_length_required');
-  }
-  if (!Number.isSafeInteger(length) || length < 0) {
-    throw new ValidationError(0, undefined,
-      'Shared Volume upload contentLength must be a non-negative safe integer.',
-      'invalid_content_length');
-  }
-  if (inferred !== undefined && supplied !== undefined && supplied !== inferred) {
-    throw new ValidationError(0, undefined,
-      `Shared Volume upload contentLength (${supplied}) does not match the ${inferred}-byte body.`,
-      'content_length_mismatch');
-  }
-  return length;
-}
-
-function volumeIdempotencyHeaders(opts?: VolumeIdempotencyOptions): Record<string, string> {
-  // Public methods cannot persist an intent before transport I/O. Never mint
-  // a process-local fallback: the API rejects a missing key for JuiceFS/Git,
-  // while local/object-FUSE callers retain their existing no-header behavior.
-  // A caller that needs JuiceFS/Git semantics must provide and retain one key.
-  if (opts?.idempotencyKey === undefined) return {};
-  const key = opts.idempotencyKey.trim();
-  if (!key) throw new ValidationError(0, undefined, 'idempotencyKey must not be empty', 'idempotency_key_invalid');
-  return { 'idempotency-key': key };
-}
-
-function isTerminalJuicefsOperation(op: JuicefsVolumeOperation): boolean {
-  return op.state === 'succeeded' || op.state === 'failed' || op.state === 'cancelled';
-}
-
-function isManualRecoveryJuicefsOperation(op: JuicefsVolumeOperation): boolean {
-  return op.state === 'uncertain' && op.manual_required === true;
-}
-
-export interface SharedVolumeFileEntry {
-  path: string;
-  name?: string;
-  type?: 'file' | 'directory';
-  size_bytes?: number;
-  etag?: string | null;
-  last_modified?: string | null;
-  [key: string]: unknown;
+  rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData;
+  rawResponse?: boolean;
+  query?: Record<string, string | number | boolean | undefined>;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 /** Inline declarative image spec — alternative to `template`. Mirror of
@@ -431,12 +97,6 @@ export interface SandboxSpec {
   env?:               Record<string, string>;
   /** Alias of `env` for E2B compatibility. Both are merged. */
   envVars?:           Record<string, string>;
-  /** Pre-existing volume IDs to attach at create-time. */
-  volume_ids?:        string[];
-  /** Explicit Local/Shared Volume attachments. This supports distinct mount
-   * paths, Shared Volume subpaths, and read-only mode. May be mixed with the
-   * legacy `volume_ids` shorthand. */
-  volumes?:           VolumeAttachmentSpec[];
   /** OpenSSH public keys, one per line — written to /root/.ssh/authorized_keys. */
   ssh_keys?:          string[];
   /** Default language for `runCode` calls. */
@@ -445,6 +105,12 @@ export interface SandboxSpec {
   auto_stop_minutes?:  number;
   auto_archive_days?:  number;
   auto_delete_days?:   number;
+  /** Whether an inbound request to an exposed port wakes the sandbox while it
+   *  is stopped or archived. Default true. false = only `start()`/`resume()`
+   *  bring it back — for callers that track the sandbox's state themselves. */
+  auto_resume?:        boolean;
+  /** Automatic recovery-backup interval in minutes. 0 disables; omitted = 60. */
+  backup_interval_min?: number;
   /** Parent sandbox. Omit for a top-level sandbox; set it and this sandbox is
    *  a child of that one, listable via `sandboxes.children(parentId)`. The
    *  parent must be live and in the same organization. */
@@ -474,6 +140,13 @@ export interface SandboxSpec {
    *  Nothing lands in the guest: no env var, no file, no placeholder. Read
    *  back what is attached with `sbx.secrets.list()`. */
   secrets?:           SecretAttach[];
+  /** Volumes to mount before first boot, keyed by guest mount path (max 8):
+   *
+   *      volumes: { '/data': vol, '/home': vol.subdir(`/users/${uid}`), '/ref': 'shared-ref' }
+   *
+   *  A value is a `Volume`, a `vol.subdir(p).readOnly()` spec, or a volume
+   *  name or id. The response's sandbox carries the mounts as `volume_mounts`. */
+  volumes?:           Record<string, VolumeMountInput>;
 }
 
 /** `0.0.0.0/0` — every destination. Prefer the selector form
@@ -880,18 +553,6 @@ export function serializeSecretAttach(entry: SecretAttach): unknown {
 const serializeAttachList = (list: readonly SecretAttach[] | undefined): unknown[] | undefined =>
   (list === undefined ? undefined : list.map(serializeSecretAttach));
 
-/** Rebuild a volume attachment rather than spreading caller input so the wire
- * shape cannot silently carry a misspelled security-relevant field. */
-export function serializeVolumeAttachment(entry: VolumeAttachmentSpec): Record<string, unknown> {
-  const out: Record<string, unknown> = {
-    volume_id: entry.volume_id,
-    mount_path: entry.mount_path,
-  };
-  if (entry.subpath !== undefined) out.subpath = entry.subpath;
-  if (entry.mode !== undefined) out.mode = entry.mode;
-  return out;
-}
-
 function toAttachedSecret(raw: unknown): AttachedSecret {
   const r = (raw ?? {}) as Record<string, unknown>;
   const alias = str(r.alias) || str(r.env_name);
@@ -958,6 +619,14 @@ function toSecretPage(raw: unknown): SecretPage {
   };
 }
 
+/** PATCH /v1/sandboxes/:id body. Fields left out are unchanged. */
+export interface SandboxUpdate {
+  /** Display label; null or '' clears it. */
+  name?: string | null;
+  /** Whether an inbound request to an exposed port wakes the sandbox while stopped. */
+  auto_resume?: boolean;
+}
+
 export interface SandboxState {
   id: string;
   /** Display label, or null when none was set (fall back to `id`). */
@@ -970,6 +639,11 @@ export interface SandboxState {
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
   type?: SandboxType;
   region: string | null;
+  /** The API origin that owns this sandbox (its region's control plane), e.g.
+   *  `https://us-east.api.platinum.dev`. Handles returned by `create()` and
+   *  `connect()` pin themselves to it so a per-sandbox call never crosses regions.
+   *  Absent or equal to the client's URL on a single-region deployment. */
+  api_url?: string;
   /** Execution backend — one of GET /v1/runtimes. Every sandbox created before runtimes existed is 'microvm'. */
   runtime?: string;
   /** A cell's Worker folder under the org prefix; null/absent = the org root. */
@@ -985,6 +659,9 @@ export interface SandboxState {
   autoStopMinutes?: number;
   autoArchiveDays?: number;
   autoDeleteDays?:  number;
+  /** Whether an inbound request to an exposed port wakes it while stopped. */
+  autoResume?: boolean;
+  backupIntervalMin?: number;
   lastActivityAt?:  string | null;
   createdAt: string;
   startedAt: string | null;
@@ -1009,6 +686,12 @@ export class ExecResult {
     public readonly duration_ms?: number,
     /** runCode only — the language that actually ran (after server-side fallback). */
     public readonly lang?: string,
+    /** The deadline the API actually applied, in ms. Only sent when it differs
+     *  from the one asked for; see `MAX_EXEC_TIMEOUT_MS`. */
+    public readonly timeout_ms?: number,
+    /** True when `timeout_ms` above is a clamped-down version of what this call
+     *  asked for. Absent (undefined) whenever the request was honoured as sent. */
+    public readonly timeout_ms_clamped?: boolean,
   ) {}
 
   /** Throw if exit_code != 0 (analogous to subprocess.check_output). */
@@ -1110,20 +793,34 @@ export interface RegionInfo {
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
 import {
-  PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
-  errorFromResponse,
+  PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError,
+  AtomicReplaceUnsupportedError, NotFoundError, ConflictError, errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  PlatinumTimeoutError, PlatinumConnectionError,
+  AtomicReplaceUnsupportedError,
+  VolumeNotFoundError, VolumeExistsError, VolumeBusyError, QuotaExceededError,
+  ReadOnlyMountError, CommitFailedError,
 } from './errors.js';
+export type { VolumeHolder } from './errors.js';
 
 // Managed processes (`sbx.process.*`) — a process that outlives the call that
 // started it, with offset-addressed output that survives a dropped connection.
 // The value import is one-way: process.ts imports Platinum as a TYPE only, so
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
+import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
+export {
+  Volume, Volumes, VolumeListing, VolumeMountSpec, VolumeUploader, SandboxVolume, SandboxVolumes,
+  VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES,
+} from './volumes.js';
+export type {
+  VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
+  VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult,
+  VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
+} from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {
   ManagedProcess, ProcessLogs, ProcessStreamEvent, ProcessSignal, ProcessSignalName,
@@ -1157,12 +854,41 @@ export class Platinum {
     this.timeoutMs = opts.timeoutMs ?? 60_000;
   }
 
+  /**
+   * This client, addressed at another API origin. Same token, same fetch, same
+   * timeouts; only `apiUrl` differs. Sandbox handles use it to pin themselves to
+   * the control plane that owns the sandbox (`api_url` on the sandbox object), so
+   * exec, files, processes and the terminal never take the cross-region hop.
+   * Returns `this` unchanged for a missing or identical origin, which is every
+   * single-region deployment — no behaviour change there.
+   */
+  forOrigin(origin?: string | null): Platinum {
+    const o = (origin ?? '').trim().replace(/\/+$/, '');
+    if (!o || o === this.apiUrl) return this;
+    const pinned: Platinum = Object.create(this);
+    Object.defineProperty(pinned, 'apiUrl', { value: o, enumerable: true });
+    return pinned;
+  }
+
   // ──────────── low-level request ────────────
   async request<T = unknown>(
     method: string, path: string,
     body?: unknown,
-    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array> | FormData; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; signal?: AbortSignal },
+    opts?: RequestOptions,
   ): Promise<T> {
+    try {
+      return await this.send<T>(method, path, body, opts);
+    } catch (e: unknown) {
+      // A failed call whose outcome may be unknown (lost response, timeout,
+      // 5xx) is recovered by resending the SAME key. Keep it on the error so a
+      // key the SDK minted is never lost with the response.
+      const key = opts?.headers?.['idempotency-key'];
+      if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
+      throw e;
+    }
+  }
+
+  private async send<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined): Promise<T> {
     const q = opts?.query
       ? '?' + Object.entries(opts.query)
           .filter(([, v]) => v !== undefined && v !== '')
@@ -1183,8 +909,7 @@ export class Platinum {
     }
     const url = this.apiUrl + path + q;
     // Node's fetch requires `duplex: 'half'` for a ReadableStream request body.
-    // Browsers ignore the extension; both still receive the explicit byte count
-    // the volume API requires before accepting a streamed upload.
+    // Browsers ignore the extension.
     const requestInit = (signal?: AbortSignal) => ({
       method,
       headers,
@@ -1336,7 +1061,7 @@ export class Platinum {
       // the network config is: the object form has exactly three keys and a
       // typo'd fourth silently attaching nothing is worse than a 400.
       if (spec.secrets) body.secrets = serializeAttachList(spec.secrets);
-      if (spec.volumes) body.volumes = spec.volumes.map(serializeVolumeAttachment);
+      if (spec.volumes) body.volumes = serializeVolumeMounts(spec.volumes);
       const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
       const query = wait
         ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
@@ -1347,11 +1072,14 @@ export class Platinum {
       const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
       const created = await this.request<{
         id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
+        api_url?: string;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
         'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal },
       );
-      return new Sandbox(this, created.id, {
+      // The handle talks to the control plane that OWNS the sandbox (its region);
+      // the client object itself keeps talking to the global endpoint.
+      return new Sandbox(this.forOrigin(created.api_url), created.id, {
         state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
         exposed: created.exposed,
       });
@@ -1361,7 +1089,7 @@ export class Platinum {
      *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
     connect: async (id: string): Promise<Sandbox> => {
       const s = await this.sandboxes.get(id);
-      return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
+      return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
     },
     list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
@@ -1383,6 +1111,11 @@ export class Platinum {
      *  Throws ConflictError(409) if another active sandbox already uses the name. */
     rename: async (id: string, name: string | null): Promise<SandboxState> =>
       this.request('PATCH', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`, { name }),
+    /** PATCH /v1/sandboxes/:id — change mutable fields by id. Fields left out
+     *  are unchanged. `auto_resume: false` stops inbound requests from waking
+     *  the sandbox while it is stopped; only start()/resume() bring it back. */
+    update: async (id: string, patch: SandboxUpdate): Promise<SandboxState> =>
+      this.request('PATCH', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`, patch),
     /** Iterate ALL sandboxes (auto-pagination over list()):
      *    for await (const s of dn.sandboxes.iterate({ state: 'running' })) ...
      */
@@ -1400,6 +1133,10 @@ export class Platinum {
       offset += page.rows.length;
     }
   }
+
+  /** Volumes: named, versioned filesystems you mount into sandboxes or reach
+   *  directly with `vol.files.*`. See `Volume`. */
+  readonly volumes = new Volumes(this);
 
   readonly templates = {
     list: async (): Promise<Array<{ id: string; name: string; version: string; state: string; defaultCpu?: number; defaultRamMb?: number; defaultDiskGb?: number; region?: string | null }>> =>
@@ -1440,218 +1177,6 @@ export class Platinum {
      *  dead-lettered delivery now, with a fresh attempt budget. */
     retryDelivery: async (id: string, deliveryId: string): Promise<Record<string, unknown>> =>
       this.request('POST', `/v1/webhooks/${resourceIdSegment(id, 'webhook id')}/deliveries/${resourceIdSegment(deliveryId, 'delivery id')}/retry`, {}),
-  };
-
-  /** Named persistent volumes. Local Volumes are host-local virtio-blk disks;
-   * object_fuse and JuiceFS are distinct Shared drivers. JuiceFS lifecycle
-   * mutations are durable asynchronous operations. Callers persist and supply
-   * their idempotency key before I/O; this SDK never mints a retry identity. */
-  readonly volumes = {
-    create: async (spec: VolumeCreateSpec, opts?: VolumeIdempotencyOptions): Promise<Volume | JuicefsVolumeCreateResponse | JuicefsVolumeOperation> =>
-      this.request('POST', '/v1/volumes', spec, { headers: volumeIdempotencyHeaders(opts) }),
-    list: async (opts?: { includeDeleted?: boolean; includeDeleting?: boolean }): Promise<Volume[]> =>
-      this.request('GET', '/v1/volumes', undefined, { query: {
-        include_deleted: opts?.includeDeleted ? 'true' : undefined,
-        include_deleting: opts?.includeDeleting ? 'true' : undefined,
-      } }),
-    get: async (id: string): Promise<Volume> =>
-      this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`),
-    /** Case-insensitive exact lookup; unlike list(), this is not capped at 200 rows. */
-    getByName: async (name: string): Promise<Volume> =>
-      this.request('GET', '/v1/volumes/by-name', undefined, { query: { name } }),
-    /** Rename without moving the Local backing file or Shared object prefix. */
-    rename: async (id: string, name: string): Promise<VolumeRenameResponse> =>
-      this.request('PATCH', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`, { name }),
-    /** Change a Shared Volume's admitted logical cap. Physical bytes are never
-     * deleted by resize; a JuiceFS cap below current usage blocks growth while
-     * preserving reads and deletes. */
-    resize: async (id: string, sizeGiB: number, opts?: VolumeIdempotencyOptions): Promise<{ id: string; size_gb: number } | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/resize`, { size_gb: sizeGiB }, { headers: volumeIdempotencyHeaders(opts) }),
-    delete: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeDeleteResponse | JuicefsVolumeOperation> =>
-      this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
-    /** All simultaneous Shared Volume attachments. Local Volumes return at most one. */
-    attachments: async (id: string): Promise<VolumeAttachment[]> =>
-      this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/attachments`),
-    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string; subpath?: string; mode?: VolumeMode; idempotencyKey?: string }): Promise<VolumeAttachResponse | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/attach`, {
-        sandbox_id: sandboxId,
-        ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
-        ...(opts?.subpath !== undefined ? { subpath: opts.subpath } : {}),
-        ...(opts?.mode !== undefined ? { mode: opts.mode } : {}),
-      }, { headers: volumeIdempotencyHeaders(opts) }),
-    /** Local Volume detach needs no selector. For a multi-attach Shared
-     * Volume, pass the exact sandbox + mountPath attachment selector. */
-    detach: async (id: string, opts?: { sandboxId?: string; mountPath?: string; idempotencyKey?: string }): Promise<VolumeDetachResponse | JuicefsVolumeOperation> =>
-      this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/detach`, {
-        ...(opts?.sandboxId !== undefined ? { sandbox_id: opts.sandboxId } : {}),
-        ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
-      }, { headers: volumeIdempotencyHeaders(opts) }),
-    /** Explicit snapshots are separate from sandbox snapshots. JuiceFS freezes
-     * mounted RW guests behind a lease-bound host RO barrier, clones, then
-     * proves every thaw before this durable operation completes. */
-    snapshots: {
-      create: async (id: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsCheckpointResponse> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots`, {}, { headers: volumeIdempotencyHeaders(opts) }),
-      list: async (id: string): Promise<VolumeSnapshot[]> =>
-        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots`),
-      /** JuiceFS restore is always fork-only: it returns a new target volume id
-       * and never overwrites the source. */
-      restore: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions & { name?: string }): Promise<VolumeSnapshot | JuicefsRestoreForkResponse> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}/restore`, opts?.name ? { name: opts.name } : {}, { headers: volumeIdempotencyHeaders(opts) }),
-      delete: async (id: string, snapshotId: string, opts?: VolumeIdempotencyOptions): Promise<VolumeSnapshot | JuicefsVolumeOperation> =>
-        this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/snapshots/${resourceIdSegment(snapshotId, 'volume snapshot id')}`, undefined, { headers: volumeIdempotencyHeaders(opts) }),
-    },
-    /** Read-only usage reconciliation for a JuiceFS logical-byte/inode view. */
-    usage: {
-      reconcile: async (id: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsVolumeOperation> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
-    },
-    operations: {
-      get: async (id: string, opts?: { waitMs?: number }): Promise<JuicefsVolumeOperation> => {
-        const waitMs = opts?.waitMs;
-        if (waitMs !== undefined && (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 5_000)) {
-          throw new ValidationError(0, undefined, 'waitMs must be an integer from 0 through 5000', 'invalid_wait_ms');
-        }
-        return this.request('GET', `/v1/volume-operations/${resourceIdSegment(id, 'volume operation id')}`, undefined, { query: { wait_ms: waitMs } });
-      },
-      /** Poll until a terminal durable operation state or the caller’s bounded
-       * local deadline. A wait timeout never submits a second mutation. */
-      wait: async (id: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<JuicefsVolumeOperation> => {
-        const timeoutMs = opts?.timeoutMs ?? 60_000;
-        if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) {
-          throw new ValidationError(0, undefined, 'timeoutMs must be an integer from 1 through 3600000', 'invalid_wait_timeout');
-        }
-        const deadline = Date.now() + timeoutMs;
-        let operation: JuicefsVolumeOperation | undefined;
-        while (Date.now() < deadline) {
-          if (opts?.signal?.aborted) throw new PlatinumConnectionError(undefined, `GET /v1/volume-operations/${id} aborted by caller`);
-          const remaining = deadline - Date.now();
-          operation = await this.request<JuicefsVolumeOperation>('GET', `/v1/volume-operations/${resourceIdSegment(id, 'volume operation id')}`, undefined, {
-            query: { wait_ms: Math.min(5_000, Math.max(0, remaining)) },
-            // The server long-poll is at most `remaining`, but the transport
-            // deadline must be too: a stalled socket must not turn a 1 s wait
-            // into this client's normal 60 s request timeout.
-            timeoutMs: Math.max(1, Math.min(this.timeoutMs, remaining)), signal: opts?.signal,
-          });
-          if (isManualRecoveryJuicefsOperation(operation)) throw new JuicefsManualRecoveryRequiredError(operation);
-          if (isTerminalJuicefsOperation(operation)) return operation;
-          const delay = Math.min(Math.max(operation.poll_after_ms ?? 500, 25), Math.max(25, deadline - Date.now()));
-          await new Promise<void>((resolve) => setTimeout(resolve, delay));
-        }
-        throw new PlatinumTimeoutError(undefined, `GET /v1/volume-operations/${id} did not reach a terminal state within ${timeoutMs}ms`);
-      },
-    },
-    /** Development-gated Git workspaces over a JuiceFS volume. The SDK never
-     * exposes a repository path, remote, credential, or host implementation
-     * detail: guests write ordinary files and host-side checkpoint/merge is
-     * requested through these durable public operations. */
-    git: {
-      projects: {
-        list: async (): Promise<JuicefsGitProject[]> =>
-          this.request('GET', '/v1/git-projects'),
-        workspaces: async (projectId: string): Promise<JuicefsGitWorkspace[]> =>
-          this.request('GET', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/workspaces`),
-        merges: async (projectId: string): Promise<JuicefsGitMerge[]> =>
-          this.request('GET', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/merges`),
-        usage: {
-          /** Reconcile the hidden canonical bare repository's separate hard
-           * quota. This is observe-only and returns a durable operation. */
-          reconcile: async (projectId: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitProjectUsageResponse> =>
-            this.request('POST', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/usage/reconcile`, {}, { headers: volumeIdempotencyHeaders(opts) }),
-        },
-        /** Purge a project only after all retained/active workspaces have
-         * been deleted. The host proves bare-repository absence and quota
-         * release before the durable project tombstone is published. */
-        delete: async (projectId: string, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitProjectDeleteResponse> =>
-          this.request('DELETE', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}`, {}, { headers: volumeIdempotencyHeaders(opts) }),
-        merge: async (projectId: string, spec: { sourceBranch: string; targetBranch: string; expectedTarget?: string | null; message?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitMergeResponse> =>
-          this.request('POST', `/v1/git-projects/${resourceIdSegment(projectId, 'git project id')}/merge`, {
-            source_branch: spec.sourceBranch,
-            target_branch: spec.targetBranch,
-            ...(spec.expectedTarget !== undefined ? { expected_target: spec.expectedTarget } : {}),
-            ...(spec.message !== undefined ? { message: spec.message } : {}),
-          }, { headers: volumeIdempotencyHeaders(opts) }),
-      },
-      workspaces: {
-        create: async (volumeId: string, spec: { projectId: string; sandboxId: string; branch?: string; baseCommit?: string | null; mountPath?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitWorkspaceCreateResponse> =>
-          this.request('POST', `/v1/volumes/${resourceIdSegment(volumeId, 'volume id')}/git/workspaces`, {
-            project_id: spec.projectId,
-            sandbox_id: spec.sandboxId,
-            ...(spec.branch !== undefined ? { branch: spec.branch } : {}),
-            ...(spec.baseCommit !== undefined ? { base_commit: spec.baseCommit } : {}),
-            ...(spec.mountPath !== undefined ? { mount_path: spec.mountPath } : {}),
-          }, { headers: volumeIdempotencyHeaders(opts) }),
-        get: async (workspaceId: string): Promise<JuicefsGitWorkspace> =>
-          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}`),
-        status: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
-          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/status`),
-        diff: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
-          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/diff`),
-        log: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
-          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/log`),
-        branches: async (workspaceId: string): Promise<JuicefsGitReadContent> =>
-          this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/branches`),
-        checkpoints: {
-          list: async (workspaceId: string): Promise<JuicefsGitCheckpoint[]> =>
-            this.request('GET', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/checkpoints`),
-          create: async (workspaceId: string, spec?: { expectedHead?: string | null; message?: string }, opts?: VolumeIdempotencyOptions): Promise<JuicefsGitCheckpointCreateResponse> =>
-            this.request('POST', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/checkpoints`, {
-              ...(spec?.expectedHead !== undefined ? { expected_head: spec.expectedHead } : {}),
-              ...(spec?.message !== undefined ? { message: spec.message } : {}),
-            }, { headers: volumeIdempotencyHeaders(opts) }),
-        },
-        restore: async (workspaceId: string, checkpointId: string, opts?: VolumeIdempotencyOptions & { expectedHead?: string | null }): Promise<JuicefsGitRestoreResponse> =>
-          this.request('POST', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}/restore`, {
-            checkpoint_id: checkpointId,
-            ...(opts?.expectedHead !== undefined ? { expected_head: opts.expectedHead } : {}),
-          }, { headers: volumeIdempotencyHeaders(opts) }),
-        delete: async (workspaceId: string, opts?: VolumeIdempotencyOptions & { retentionDays?: number }): Promise<JuicefsGitWorkspaceDeleteResponse> =>
-          this.request('DELETE', `/v1/git-workspaces/${resourceIdSegment(workspaceId, 'git workspace id')}`, opts?.retentionDays === undefined ? {} : { retention_days: opts.retentionDays }, { headers: volumeIdempotencyHeaders(opts) }),
-      },
-    },
-    files: {
-      /** Stream bytes directly through the control plane; it does not buffer
-       * the file in SDK memory. The byte length is inferred for byte-like
-       * bodies; pass `contentLength` for a ReadableStream. */
-      upload: async (id: string, path: string, body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions): Promise<{ path: string; size_bytes: number }> =>
-        this.request('PUT', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, {
-          rawBody: body,
-          query: { path },
-          headers: {
-            'content-length': String(sharedVolumeContentLength(body, opts?.contentLength)),
-            ...(opts?.contentType ? { 'content-type': opts.contentType } : {}),
-          },
-          signal: opts?.signal,
-          timeoutMs: opts?.timeoutMs ?? 300_000,
-        }),
-      /** Returns the raw streaming Response. Consume `response.body`; this is
-       * intentionally not a convenience `bytes()` call. */
-      download: async (id: string, path: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Response> =>
-        this.request<Response>('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/download`, undefined, {
-          query: { path }, rawResponse: true, signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 300_000,
-        }),
-      stat: async (id: string, path: string): Promise<{ path: string; size_bytes: number; etag?: string | null; content_type?: string | null; last_modified: string }> =>
-        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/stat`, undefined, { query: { path } }),
-      list: async (id: string, opts?: { path?: string; cursor?: string; limit?: number }): Promise<{ path: string; entries: SharedVolumeFileEntry[]; next_cursor: string | null }> =>
-        this.request('GET', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, undefined, { query: { path: opts?.path, cursor: opts?.cursor, limit: opts?.limit } }),
-      mkdir: async (id: string, path: string): Promise<{ path: string; type: 'directory' }> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/mkdir`, { path }),
-      delete: async (id: string, path: string, opts?: { recursive?: boolean }): Promise<{ path: string; deleted: number; recursive: boolean }> =>
-        this.request('DELETE', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files`, { path, ...(opts?.recursive ? { recursive: true } : {}) }),
-      copy: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/copy`, { source_path: sourcePath, destination_path: destinationPath }),
-      /** Object-store move is copy+delete; it is explicitly non-atomic. */
-      move: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
-        this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
-      presign: async (id: string, spec: { path: string; operation?: 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'download'; url: string; expires_in: number }> => {
-        if (spec.operation && spec.operation !== 'download') throw new Error('Shared Volume upload presigns are disabled; use files.upload()');
-        return this.request('POST', `/v1/volumes/${resourceIdSegment(id, 'volume id')}/files/presign`, {
-          path: spec.path, operation: 'download',
-          ...(spec.expiresIn !== undefined ? { expires_in: spec.expiresIn } : {}),
-          ...(spec.contentType !== undefined ? { content_type: spec.contentType } : {}),
-        });
-      },
-    },
   };
 
   /**
@@ -1811,6 +1336,28 @@ export interface SandboxInit {
   exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
 }
 
+/**
+ * The longest an `exec` / `sh` / `runCode` call can actually run.
+ *
+ * This is the EDGE's budget, not a product choice. The hosted API sits behind a
+ * reverse proxy whose `response_header_timeout` is 90 s, itself under the CDN's
+ * ~100 s origin ceiling. A request the origin has not answered by then has its
+ * response replaced with an HTML error page, so a typed client gets markup and
+ * no `code`. Measured against the hosted API: a 30 s command returned in 30.2 s,
+ * a 110 s command died at 90.2 s with an HTML 504.
+ *
+ * A larger `timeoutMs` is not refused — the API accepts it and clamps the
+ * command's deadline to this, then reports the clamp on the result
+ * (`timeout_ms` / `timeout_ms_clamped`). Nothing that runs inside the budget
+ * changes. Past it you get a normal timed-out `ExecResult` instead of an edge
+ * error page.
+ *
+ * Work that genuinely needs longer belongs on `sbx.process.*` — a managed
+ * process is started in one short request, outlives it, and is polled for
+ * output.
+ */
+export const MAX_EXEC_TIMEOUT_MS = 85_000;
+
 export class Sandbox {
   public readonly id: string;
   /** True if the create() returned a warm-pool VM (claim, not spawn). */
@@ -1838,6 +1385,14 @@ export class Sandbox {
    *  would capture undefined for both. */
   readonly process: SandboxProcesses;
 
+  /** Volumes mounted on this sandbox:
+   *
+   *      await sbx.volumes.attach('/data', vol);
+   *      const r = await sbx.volumes.get('/data').commit();   // durable on return
+   *      await sbx.volumes.get('/data').pull();               // take others' commits
+   */
+  readonly volumes: SandboxVolumes;
+
   constructor(public readonly client: Platinum, id: string, init: SandboxInit = {}) {
     this.id = resourceIdSegment(id, 'sandbox id');
     this.warm = !!init.warm;
@@ -1845,6 +1400,7 @@ export class Sandbox {
     this.hostId = init.hostId ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
     this.process = new SandboxProcesses(client, this.id);
+    this.volumes = new SandboxVolumes(client, this.id);
   }
 
   /** Convenience: URL of an exposed port — whether from the inline `expose:` at
@@ -1891,9 +1447,8 @@ export class Sandbox {
 
   async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
-  /** Fork requires an explicit volume policy when the source has attachments. */
-  async fork(opts?: { volumePolicy?: 'omit' | 'reattach' | 'clone' }): Promise<ForkResult> {
-    return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, opts?.volumePolicy ? { volume_policy: opts.volumePolicy } : {});
+  async fork(): Promise<ForkResult> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {});
   }
   /** Take a DISK snapshot. Optional scrub flags wipe secrets before the disk
    *  image is taken (useful when the snapshot will be shared).
@@ -1918,6 +1473,27 @@ export class Sandbox {
     const s = await this.client.request<SandboxState>('PATCH', `/v1/sandboxes/${this.id}`, { name });
     this.name = s.name ?? null;
     return s;
+  }
+  /** Merge environment variables into this sandbox. A null value REMOVES that
+   *  key; keys you do not mention are left untouched.
+   *
+   *  APPLIES ON THE NEXT COLD BOOT, not immediately: a running guest keeps the
+   *  environment it was exec'd with, exactly like `docker run -e`. Call this,
+   *  then stop and start the sandbox, for the new value to take effect.
+   *
+   *  Use it to rotate a credential the sandbox holds. Without it a sandbox's
+   *  environment was fixed at create for its whole life, so a rotated token
+   *  could never reach the guest: every cold boot re-seeded /etc/pt-env from
+   *  the create-time values and the guest came back on the old secret.
+   *
+   *  Values are never echoed back — the response carries key names only. */
+  async setEnv(env: Record<string, string | null>): Promise<{ id: string; env_var_keys: string[]; applies: string; detail: string }> {
+    return this.client.request('PATCH', `/v1/sandboxes/${this.id}/env`, { env });
+  }
+  /** Whether an inbound request to an exposed port may wake this sandbox while
+   *  it is stopped or archived. Off = only start()/resume() bring it back. */
+  async setAutoResume(enabled: boolean): Promise<SandboxState> {
+    return this.client.request<SandboxState>('PATCH', `/v1/sandboxes/${this.id}`, { auto_resume: enabled });
   }
   async backup():   Promise<{ id: string; backup_state: string }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/backup`, {});
@@ -1957,9 +1533,9 @@ export class Sandbox {
 
   /** POST /:id/clone — boot a NEW sandbox from one of this sandbox's
    *  snapshots (latest when snapshotId is omitted). The source keeps running. */
-  async clone(opts?: { snapshotId?: string; volumePolicy?: 'omit' | 'reattach' | 'clone' }): Promise<CloneResult> {
+  async clone(opts?: { snapshotId?: string }): Promise<CloneResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/clone`,
-      { ...(opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {}), ...(opts?.volumePolicy ? { volume_policy: opts.volumePolicy } : {}) });
+      opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {});
   }
 
   /** GET /:id/snapshots — snapshots taken of this sandbox (newest first). */
@@ -1990,7 +1566,10 @@ export class Sandbox {
    *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
   async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
-    const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string }>(
+    // Sent as asked. A `timeoutMs` above MAX_EXEC_TIMEOUT_MS is clamped by the
+    // API, which says so on the response — refusing it here would break callers
+    // whose commands finish well inside the budget anyway.
+    const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
       'POST', `/v1/sandboxes/${this.id}/exec`,
       { cmd, timeout_ms: timeoutMs },
       // Client deadline sits comfortably above the server's own guest timeout
@@ -2000,7 +1579,8 @@ export class Sandbox {
     );
     if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
     const rr = r.result ?? {};
-    return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error);
+    return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error,
+      undefined, undefined, r.timeout_ms, r.timeout_ms_clamped);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
   async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
@@ -2010,13 +1590,16 @@ export class Sandbox {
    *  the sandbox's create-time `language` applies (server default: python). */
   async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
+    // Sent as asked; see exec() above for why an over-budget value is not
+    // refused here.
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
-    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string }>(
+    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
       'POST', `/v1/sandboxes/${this.id}/run-code`,
       { code, lang: opts?.lang, timeout_ms: timeoutMs },
       { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
     );
-    return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang);
+    return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang,
+      r.timeout_ms, r.timeout_ms_clamped);
   }
 
   // ── networking ──
@@ -2184,9 +1767,49 @@ export class Sandbox {
       const eof = eofHdr != null ? eofHdr === 'true' : opts.offset + data.byteLength >= totalBytes;
       return { data, totalBytes, eof };
     },
-    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
-      await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+    /** PUT /:id/files — write `body` to `path`.
+     *
+     *  `atomic: true` goes to a DIFFERENT endpoint (`PUT /:id/files/atomic`),
+     *  where the guest streams the bytes into a sibling temp file, fsyncs it and
+     *  renames it over the destination. A concurrent reader then sees the whole
+     *  old file or the whole new one, never the zero-length window a plain write
+     *  opens, and two writers to one path cannot tear each other's bytes.
+     *
+     *  The separate endpoint IS the guarantee, not an implementation detail: a
+     *  query flag would be ignored by a control plane that predates it, which
+     *  would then do the in-place write and answer 200 — and nothing the caller
+     *  checked afterwards could undo it. A missing route is a 404, surfaced here
+     *  as `AtomicReplaceUnsupportedError`. A control plane that HAS the route
+     *  but a sandbox whose in-VM agent predates the guest verb throws
+     *  `ConflictError` with code `atomic_write_unsupported` — rebuild that
+     *  template.
+     *
+     *  It is not the default because it swaps the inode: a symlink at `path`
+     *  becomes a regular file, hard links keep the old bytes, and the old
+     *  file's ownership and mode are not inherited. */
+    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
+      const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
+      try {
+        await this.client.request('PUT', route, undefined,
+          { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+      } catch (e) {
+        // The route itself is missing → an older control plane. A genuinely
+        // missing sandbox is also a 404, but it carries `sandbox_not_found` and
+        // keeps its NotFoundError. Neither may read as a successful write.
+        if (opts?.atomic && e instanceof PlatinumError && e.status === 404 && e.code !== 'sandbox_not_found') {
+          throw new AtomicReplaceUnsupportedError(e.status, e.body,
+            `PUT ${route} → 404: this control plane has no atomic-replace endpoint — `
+            + 'upgrade it, or call files.write() without `atomic` and accept an in-place write');
+        }
+        throw e;
+      }
+    },
+    /** `write(path, body, { atomic: true })`, named for what it guarantees.
+     *
+     *  Not to be confused with `replace(path, find, replace)` below, which is an
+     *  in-place `sed -E` find/replace across many files. */
+    replaceFile: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
+      await this.files.write(path, body, { ...opts, atomic: true });
     },
     delete: async (path: string, opts?: { recurse?: boolean }): Promise<void> => {
       await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined,
@@ -2250,41 +1873,6 @@ export class Sandbox {
       await this.client.request('POST', `/v1/sandboxes/${this.id}/files/mkdir`, undefined, { query: { path } });
     },
   };
-
-  // ── share (virtio-fs) — DISABLED 2026-07-15 ────────────────────────────────
-  // Removed from the SDK surface (`sbx.share` no longer exists): nothing uses
-  // /mnt/pt-share (clients use exec + the files API), it caused repeated
-  // boot/resume incidents, so the platform no longer attaches it and the API
-  // doesn't register the /share/* routes. Implementation kept below (commented)
-  // so re-enabling is a straight revert.
-  /*
-  readonly share = {
-    info:  async (): Promise<ShareInfo> => this.client.request('GET', `/v1/sandboxes/${this.id}/share/info`),
-    list:  async (path = ''): Promise<ShareListResult> =>
-      this.client.request('GET', `/v1/sandboxes/${this.id}/share/list`, undefined, { query: { path } }),
-    stat:  async (path: string): Promise<ShareStatResult> =>
-      this.client.request('GET', `/v1/sandboxes/${this.id}/share/stat`, undefined, { query: { path } }),
-    get:   async (path: string, opts?: { timeoutMs?: number }): Promise<Uint8Array> => {
-      const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/share/get`, undefined,
-        { query: { path }, rawResponse: true, timeoutMs: opts?.timeoutMs ?? 5 * 60_000 });
-      if (!res.ok) {
-        const text = await res.text();
-        throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/share/get?path=${path}`, res.status, safeParse(text) ?? text);
-      }
-      return new Uint8Array(await res.arrayBuffer());
-    },
-    put:   async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number }): Promise<SharePutResult> =>
-      this.client.request<SharePutResult>('POST', `/v1/sandboxes/${this.id}/share/put`, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs ?? 5 * 60_000 }),
-    mkdir: async (path: string): Promise<void> => {
-      await this.client.request('POST', `/v1/sandboxes/${this.id}/share/mkdir`, undefined, { query: { path } });
-    },
-    delete: async (path: string, opts?: { recursive?: boolean }): Promise<void> => {
-      await this.client.request('DELETE', `/v1/sandboxes/${this.id}/share/delete`, undefined,
-        { query: { path, recursive: opts?.recursive ? '1' : undefined } });
-    },
-  };
-  */
 
   /** SSE reader behind files.watch(). */
   private async *_watchFiles(path: string, opts?: { intervalMs?: number; maxSeconds?: number; signal?: AbortSignal }): AsyncGenerator<WatchEvent, void, unknown> {

@@ -25,6 +25,14 @@
 
 set -uo pipefail
 API="${PT_API_URL:-https://api.platinum.dev}"
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 ADMIN="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 TS=$(date +%s)
 RUN_ID="${TS}-$(openssl rand -hex 3)"
@@ -203,7 +211,7 @@ AFTER_REVOKE=$(api_status GET /v1/me '' '' "Authorization: Bearer $KEY_TOK")
 
 hr "§G · sandboxes via session vs key"
 SPAWN=$(api POST /v1/sandboxes \
-  '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}' "$JAR_A")
+  '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}' "$JAR_A")
 SBX_A=$(echo "$SPAWN" | jget '["id"]')
 case "$SBX_A" in sbx_*) ok "G.1 spawn via session cookie" "$SBX_A" ;;
                     *) bad "G.1 spawn via session cookie" "got: $SPAWN" ;;
