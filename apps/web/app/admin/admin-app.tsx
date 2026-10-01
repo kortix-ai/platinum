@@ -4141,22 +4141,11 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 // right now". Field names are the backend's to choose, so read tolerantly and
 // render '—' rather than NaN when a key is missing. A 403 (non-admin) or an
 // older control plane must never block the dialog — it degrades to "unavailable".
-const KEY_BILLING_ENFORCED = 'flags.billing_enforced';
-const KEY_AUTO_TOPUP = 'flags.auto_topup';
-const KEY_BILLING_WRITE_MODE = 'billing.write_mode';
-const BILLING_WRITE_MODES = {
-  disabled: 'Stop usage metering. Time while disabled is not billed on resume.',
-  events: 'Record usage in per-minute billing events.',
-  dual: 'Write both billing events and accumulators for reconciliation.',
-  // The conditions are named rather than summarised as "cutover checks": this
-  // used to say a completed cutover was the requirement, which was true and
-  // useless -- the transition was then refused for a 24h wait the operator had
-  // no way to see coming. The wait is gone; these four are what the server
-  // actually evaluates, and it returns the failing ones verbatim.
-  accumulators: 'Use accumulators without per-minute uptime events. Requires a completed compact-read '
-    + 'cutover whose boundary has passed, the database writer fence installed and armed and proven to '
-    + 'refuse an unstamped settlement, no fenced settlement in the last 30 minutes, and recent '
-    + 'segment-writing settlements on every arm that has work.',
+const KEY_BILLING_MODE = 'billing.mode';
+const BILLING_MODES = {
+  off: 'Nothing is metered. Time spent off is never billed later.',
+  shadow: 'Everything is metered (compute, disk, volumes, snapshots, requests). No balance is touched.',
+  live: 'Balances are debited, requests 402 at $0, sandboxes stop after 60 min negative. Auto top-up and promo codes are on.',
 };
 const fetchBlastRadius = async (token) => {
   try { return await apiJSON('/internal/admin/billing/blast-radius', token); }
@@ -4196,7 +4185,7 @@ const brRunning = (o) => brNum(o, ['running_sandboxes', 'runningSandboxes', 'run
 const usdStr = (n, d = 2) => (n == null ? '—' : (n < 0 ? '−$' : '$') + Math.abs(Number(n)).toFixed(d));
 const numStr = (n) => (n == null ? '—' : Number(n).toLocaleString());
 // Confirm dialogs quote the value being written. A json key (limits.tiers,
-// billing.credit_packs) serialises to hundreds of characters on one line, which
+// placement.regions) serialises to hundreds of characters on one line, which
 // would blow out the dialog — quote it, but bounded.
 const shortJson = (v) => {
   const s = JSON.stringify(v);
@@ -4212,10 +4201,9 @@ const shortJson = (v) => {
 // overridden; reset (DELETE) reverts to the code default.
 //
 // Editors: boolean → toggle, json → validated textarea, string → text input,
-// everything else → number. Before the json/string editors existed, every
-// json/string key was UNEDITABLE from here — including
-// billing.enforce_org_allowlist, the one mechanism for a staged enforcement
-// rollout, which made a pilot a psql-only operation.
+// everything else → number. Billing is three keys here (billing.mode,
+// billing.trial_credit_usd, flags.tier_auto_upgrade); prices and every billing
+// rail are code constants, and the rows billing.mode owns are not listed.
 const ConfigView = ({ token }) => {
   // 15s refresh (NOT 0 — useInterval does setInterval(fn, ms), and 0 floods the
   // API). Edits-in-progress are kept in `edits`, so a refresh never clobbers a
@@ -4233,70 +4221,46 @@ const ConfigView = ({ token }) => {
   // Mutations go through apiFetch (relative path + cookie auth) — the web-next
   // helper. There is no base-URL const in this panel, so a raw fetch that
   // prefixes one would throw at click time. Enforced by admin-ui-guards.test.ts.
-  const cfgVal = (k) => cfg.find((c) => c.key === k)?.value;
 
   const put = async (item, value) => {
-    // Anything that moves real money gets a confirm; the two enforcement master
-    // switches also get type-to-confirm. The old gate fired ONLY for
-    // category === 'pricing', so flags.billing_enforced (category 'flags') was
-    // one unconfirmed click away from enforcing real money fleet-wide.
+    // Every billing knob gets a confirm; billing.mode also gets type-to-confirm,
+    // and going live shows the blast radius first.
     const key = item.key;
-    const modeChange = key === KEY_BILLING_WRITE_MODE;
-    if (modeChange && !Object.hasOwn(BILLING_WRITE_MODES, value)) return;
-    const hardGate = key === KEY_BILLING_ENFORCED || key === KEY_AUTO_TOPUP;
-    const moneyish = item.category === 'pricing' || item.category === 'billing'
-      || /^flags\.(bill|auto_topup)/.test(key) || hardGate || modeChange;
-    if (moneyish) {
-      const on = value === true;
+    const modeChange = key === KEY_BILLING_MODE;
+    if (modeChange && !Object.hasOwn(BILLING_MODES, value)) return;
+    if (item.category === 'billing') {
       let title = 'Change billing config?';
       let body = `Set ${key} = ${shortJson(value)}`;
       let tone = 'warn';
-      if (modeChange) {
-        title = 'Change metering mode?';
-        body = `Change ${item.value} → ${value}.\n\n${BILLING_WRITE_MODES[value]}\n\nApplies fleet-wide. Server cutover checks still apply.`;
-      } else if (item.category === 'pricing') {
-        title = 'Change pricing config?';
-        body = `Set ${key} = ${shortJson(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`;
-      } else if (key === KEY_BILLING_ENFORCED) {
-        title = on ? 'Enforce billing fleet-wide?' : 'Stop enforcing billing?';
-        tone = on ? 'danger' : 'warn';
-        const cfgGrace = Number(cfgVal('billing.negative_grace_minutes'));
-        const allow = cfgVal('billing.enforce_org_allowlist');
-        if (on) {
-          const br = await fetchBlastRadius(token);
-          const graceMin = brGraceMin(br) ?? (Number.isFinite(cfgGrace) ? cfgGrace : null);
-          const scoped = br?.enforcement?.allowlist_scoped ?? (Array.isArray(allow) && allow.length > 0);
-          const scopeSize = brNum(br?.enforcement, ['allowlist_size']) ?? (Array.isArray(allow) ? allow.length : null);
-          const pastGrace = brNegRows(br).filter((o) => o?.past_grace === true).length;
-          const radius = br?._err
-            ? `Blast radius unavailable (${br._err}). Proceed only if you already know the impact.`
-            : 'Blast radius right now:\n'
-              + `  · ${numStr(brOrgsBlocked(br))} org(s) blocked immediately (balance at or below $0)\n`
-              + `  · ${numStr(brRunningSbx(br))} running sandbox(es) inside those orgs\n`
-              + `  · ${numStr(brNegOrgs(br))} org(s) already negative${pastGrace ? `, ${pastGrace} of them past the grace window` : ''}\n`
-              + `  · ${numStr(brNoAccount(br))} of the blocked orgs have no credit account at all`;
-          body = 'Balances start being debited and spend-increasing requests start being refused for every org in scope.\n\n'
-            + radius
-            + `\n\nRunning sandboxes are STOPPED after the grace window (${graceMin == null ? 'billing.negative_grace_minutes' : graceMin + ' minutes'}), never deleted.\n`
-            + (scoped
-              ? `Scoped by billing.enforce_org_allowlist to ${numStr(scopeSize)} org(s).`
-              : 'billing.enforce_org_allowlist is empty, so this applies to ALL orgs. Admins and internal orgs stay exempt.');
-        } else {
-          body = 'Balances stop being debited and no request is refused for a low balance. Metering keeps running.\n\n'
-            + 'Already-stopped sandboxes are not restarted.';
-        }
-      } else if (key === KEY_AUTO_TOPUP) {
-        title = on ? 'Enable off-session auto top-up?' : 'Disable auto top-up?';
-        tone = on ? 'danger' : 'warn';
-        body = on
-          ? 'Every org with auto top-up configured, a saved card and a balance under its threshold starts being CHARGED automatically.\n\n'
-            + 'Orgs opted in while the feature was inert, so announce this before enabling.'
-          : 'No card is charged automatically any more. Stored auto top-up settings are kept but never acted on.';
+      if (modeChange && value === 'live') {
+        title = 'Take billing live?';
+        tone = 'danger';
+        const br = await fetchBlastRadius(token);
+        const graceMin = brGraceMin(br);
+        const pastGrace = brNegRows(br).filter((o) => o?.past_grace === true).length;
+        const radius = br?._err
+          ? `Blast radius unavailable (${br._err}). Proceed only if you already know the impact.`
+          : 'Blast radius right now:\n'
+            + `  · ${numStr(brOrgsBlocked(br))} org(s) blocked immediately (balance at or below $0)\n`
+            + `  · ${numStr(brRunningSbx(br))} running sandbox(es) inside those orgs\n`
+            + `  · ${numStr(brNegOrgs(br))} org(s) already negative${pastGrace ? `, ${pastGrace} of them past the grace window` : ''}\n`
+            + `  · ${numStr(brNoAccount(br))} of the blocked orgs have no credit account at all\n`
+            + `  · ${numStr(brPick(br, ['topups_paused']))} auto top-up(s) would charge at once, so they are paused until the customer re-enables\n`
+            + `  · ${numStr(brPick(br, ['promotions_open']))} promo campaign(s) become redeemable`;
+        body = 'Balances start being debited and spend-increasing requests are refused at $0, for every org except admins and internal orgs.\n\n'
+          + radius
+          + `\n\nRunning sandboxes are STOPPED after ${graceMin == null ? 'the grace window' : graceMin + ' minutes'} negative, never deleted.`;
+      } else if (modeChange && value === 'off') {
+        title = 'Stop metering?';
+        body = `${item.value} → off.\n\n${BILLING_MODES.off}${item.value === 'live' ? '\n\nEnforcement stops too: nothing is debited and no request is refused for a low balance.' : ''}`;
+      } else if (modeChange) {
+        title = item.value === 'live' ? 'Stop enforcing billing?' : 'Start metering?';
+        body = `${item.value} → shadow.\n\n${BILLING_MODES.shadow}${item.value === 'live' ? '\n\nAlready-stopped sandboxes are not restarted. Auto top-up and promo codes switch off.' : ''}`;
       }
       const ok = await uiConfirm({
         title, subtitle: key, body, tone,
-        confirmLabel: hardGate ? (on ? 'Enable' : 'Disable') : 'Apply',
-        requireType: modeChange ? value : hardGate ? (on ? 'enable' : 'disable') : undefined,
+        confirmLabel: 'Apply',
+        requireType: modeChange ? value : undefined,
       });
       if (!ok) return;
     }
@@ -4307,14 +4271,15 @@ const ConfigView = ({ token }) => {
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-      setMsg({ ok: true, text: item.key + ' → ' + JSON.stringify(value) });
+      setMsg({ ok: true, text: item.key + ' → ' + JSON.stringify(value)
+        + (j.topups_suspended ? ` · paused ${j.topups_suspended} auto top-up(s) that would have charged at once` : '') });
       setEdits(e => { const n = { ...e }; delete n[item.key]; return n; });
       reload?.();
     } catch (e) { setMsg({ ok: false, text: item.key + ': ' + e.message }); }
     finally { setBusy(null); }
   };
   const reset = async (item) => {
-    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?` + (item.key === KEY_BILLING_WRITE_MODE ? `\n\nChange ${item.value} → ${item.default}. ${BILLING_WRITE_MODES[item.default] || ''} Applies fleet-wide. Server cutover checks still apply.` : ''), confirmLabel: 'Revert', tone: 'warn', requireType: item.key === KEY_BILLING_WRITE_MODE ? String(item.default) : undefined }))) return;
+    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
@@ -4401,20 +4366,19 @@ const ConfigView = ({ token }) => {
                     <div class="text-zinc-600 text-[11px]">${item.description}</div>
                   </td>
                   <td class="px-3 py-2">
-                    ${item.key === KEY_BILLING_WRITE_MODE
+                    ${item.key === KEY_BILLING_MODE
                       ? html`<div class="flex flex-col gap-2" style=${{ minWidth: '16rem' }}>
                           <div class="flex items-center gap-2">
-                            <${PlatinumSelect} aria-label="Billing write mode" className="input font-mono" style=${{ width: '16rem' }}
+                            <${PlatinumSelect} aria-label="Billing mode" className="input font-mono" style=${{ width: '10rem' }}
                               value=${cur ?? ''} disabled=${busy === item.key}
                               onChange=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}>
-                              ${!Object.hasOwn(BILLING_WRITE_MODES, cur) && html`<option value=${cur ?? ''} disabled>${cur || 'Unknown mode'}</option>`}
-                              ${Object.keys(BILLING_WRITE_MODES).map(mode => html`<option key=${mode} value=${mode}>${mode}</option>`)}
+                              ${Object.keys(BILLING_MODES).map(mode => html`<option key=${mode} value=${mode}>${mode}</option>`)}
                             <//>
-                            <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
-                              disabled=${!changed || cur === item.value || !Object.hasOwn(BILLING_WRITE_MODES, cur) || busy === item.key}
-                              onClick=${() => put(item, String(cur))}>save</button>
+                            ${changed && cur !== item.value && html`<button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                              disabled=${!Object.hasOwn(BILLING_MODES, cur) || busy === item.key}
+                              onClick=${() => put(item, String(cur))}>set</button>`}
                           </div>
-                          <div class="text-[11px] text-zinc-500">${BILLING_WRITE_MODES[cur] || 'Select a supported metering mode.'}</div>
+                          <div class="text-[11px] text-zinc-500">${BILLING_MODES[cur] || ''}</div>
                         </div>`
                       : item.type === 'boolean'
                       ? html`<button
@@ -4472,7 +4436,7 @@ const ConfigView = ({ token }) => {
           </tbody></table>
           </div>
         </div>`)}
-      <div class="text-[10px] text-zinc-600 px-1">changes apply fleet-wide within ~20s · every write is server-validated + audited · pricing is not retroactive</div>
+      <div class="text-[10px] text-zinc-600 px-1">changes apply fleet-wide within ~20s · every write is server-validated + audited · prices and billing rails are set in code</div>
     </div>`;
 };
 
@@ -5615,9 +5579,8 @@ const StuckBadge = ({ token }) => {
 // divider at the foot of the sidebar (Settings).
 // ── FINANCE · pricing vs competitor + profitability ───────────────────────
 // Read-only model: revenue (billing_events) vs infra cost (hosts burn), plus a
-// "target" column modeling price at a factor (default 0.67) of the competitor reference. The factor
-// input edits the MODEL only; live billing rates are untouched (change those in
-// settings if you ever decide to actually apply the modeled factor).
+// "target" column modeling price at a fixed factor of the competitor reference.
+// Prices, the reference and the factor are all set in code (config.ts BILLING_POLICY).
 const ProfitabilityView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
   // 24h default and no 30d option: this view runs four aggregations over the raw
@@ -5627,8 +5590,6 @@ const ProfitabilityView = ({ token }) => {
   // this panel must not have. Longer windows belong on a rollup, not here.
   const [hours, setHours] = useState(24);
   const { data, err, loading, reload } = useFetch('/internal/admin/profitability.json?hours=' + hours, token, 0);
-  const [factor, setFactor] = useState('');
-  const [saving, setSaving] = useState(false);
   const [hostPrice, setHostPrice] = useState({});
   const [savingHost, setSavingHost] = useState(null);
   const usd = (n, d = 2) => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -5652,13 +5613,6 @@ const ProfitabilityView = ({ token }) => {
   // figure on this page is denominated in the served window.
   const servedHours = data?.window_hours ?? hours;
   const winLabel = servedHours === 24 ? '24h' : servedHours % 24 === 0 ? `${servedHours / 24}d` : `${servedHours}h`;
-  const saveFactor = async () => {
-    const n = parseFloat(factor);
-    if (!(n > 0)) return;
-    setSaving(true);
-    try { await apiFetch('/internal/admin/config/' + encodeURIComponent('pricing.platinum_target_factor'), token, { method: 'PUT', body: JSON.stringify({ value: n }) }); setFactor(''); reload(); }
-    catch (e) { /* circuit breaker surfaces it */ } finally { setSaving(false); }
-  };
   const saveHost = async (id) => {
     const v = parseFloat(hostPrice[id]);
     if (!(v >= 0)) return;
@@ -5792,11 +5746,7 @@ const ProfitabilityView = ({ token }) => {
       <div class="frame p-4 sm:p-5">
         <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">pricing · competitor vs platinum <span class="text-zinc-600">($/hr)</span></div>
-          <div class="flex items-center gap-2 text-[12px]">
-            <span class="text-zinc-600">target × competitor</span>
-            <input class="w-16 bg-zinc-950 border border-zinc-700 px-2 py-1 text-[12px] tabular-nums text-center" placeholder=${p.factor.toFixed(3)} value=${factor} onInput=${(e) => setFactor(e.target.value)} />
-            <button class="px-2.5 py-1 bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-40" disabled=${saving || !factor} onClick=${saveFactor}>set</button>
-          </div>
+          <div class="text-[12px] text-zinc-600 tabular-nums">target = ${p.factor.toFixed(2)} × competitor</div>
         </div>
         ${ladder('vCPU', 'hr', p.usd_per_hour.competitor.cpu, p.usd_per_hour.current.cpu, p.usd_per_hour.target.cpu, p.pct_of_competitor.cpu)}
         ${ladder('RAM', 'GiB·hr', p.usd_per_hour.competitor.ram, p.usd_per_hour.current.ram, p.usd_per_hour.target.ram, p.pct_of_competitor.ram)}
@@ -5813,7 +5763,7 @@ const ProfitabilityView = ({ token }) => {
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">infra cost · per host</div>
           <div class="text-[10px] text-zinc-600">set real $/hr — feeds the P&L above</div>
         </div>
-        <div class="text-[11px] text-zinc-600 mb-4">unpriced hosts use the <span class="text-zinc-400">$${num(cost.fallback_host_usd_per_hour, 2)}/hr</span> fallback (settings · pricing.infra_cost_per_host_hour_usd)</div>
+        <div class="text-[11px] text-zinc-600 mb-4">unpriced hosts use the <span class="text-zinc-400">$${num(cost.fallback_host_usd_per_hour, 2)}/hr</span> fallback (set in code)</div>
         <div class="divide-y divide-zinc-900">
           ${(data.hosts || []).map((h) => html`
             <div key=${h.id} class="flex flex-wrap items-center gap-x-4 gap-y-2 py-3">
@@ -6288,7 +6238,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
                 ${s.label}
               </button>`)}
           </div>
-          ${current === 'runtime'        && html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`}
+          ${current === 'runtime'        && html`<${Card} title="runtime config · billing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`}
         </div>`;
       }
       default:          return html`<div class="p-6 text-zinc-500 text-xs">unknown section: ${tab}</div>`;
