@@ -210,7 +210,7 @@ func volDropTransient(ops []volimg.EntryOp) []volimg.EntryOp {
 	return out
 }
 
-// volAdoptOps gives a file a drive-mode sync copied in from head that head
+// volAdoptOps gives a file (or symlink) a drive-mode sync copied in from head that head
 // version's vid, while it is still exactly as the sync left it (same size,
 // same mtime to the millisecond, and the same inode when the sync knew it).
 // It returns every adopted path the ops
@@ -235,7 +235,7 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		}
 		settled = append(settled, path)
 		e := op.Entry
-		if op.Del || e == nil || e.Type != volimg.TypeFile || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs ||
+		if op.Del || e == nil || (e.Type != volimg.TypeFile && e.Type != volimg.TypeSymlink) || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs ||
 			(a.Ino != 0 && e.Ino != a.Ino) {
 			continue
 		}

@@ -408,9 +408,20 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		applied++
 	}
 	var staged []volStageItem
+	var links []string
+	linkTo := map[string]*volimg.Entry{}
+	gone := volGoneDirs(writes, locals)
 	for _, ch := range writes {
 		e := ch.M
 		local := locals[ch.Path]
+		if gone[ch.Path] {
+			// Removed here since the commit, and head changed only the
+			// directory itself (a merge moves a directory's times): the
+			// removal stays for the next commit. Made again, an rm -rf
+			// failed with ENOTEMPTY and the tree came back.
+			kept++
+			continue
+		}
 		if d, ok := done[ch.Path]; ok && e.Type == volimg.TypeFile && d.vid == e.Vid && local.raw != "" && local.raw == d.raw {
 			continue // already head's version, untouched since
 		}
@@ -450,6 +461,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 			if err := g.symlink(ctx, ch.Path, e.Target); err != nil {
 				return nil, err
 			}
+			links = append(links, ch.Path)
+			linkTo[ch.Path] = e
 		case volimg.TypeFile:
 			x, err := img()
 			if err != nil {
@@ -466,6 +479,20 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 			continue // devices, fifos and sockets are not synced
 		}
 		applied++
+	}
+	// Links are adopted like files: unadopted, the copy read as this
+	// mount's own new link, and once another mount repointed it the merge
+	// kept the stale copy, at the path or as a conflict copy.
+	if len(links) > 0 {
+		ls, err := g.statAll(ctx, links)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range links {
+			if l, e := ls[p], linkTo[p]; l.isLink && l.target == e.Target {
+				adopt = append(adopt, vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs, Ino: l.ino})
+			}
+		}
 	}
 	// Staged files, a chunk at a time, each recorded as head's copies before
 	// its renames: whatever cuts the sync short after that (the budget, a
@@ -885,4 +912,29 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 		return "", fmt.Errorf("guest write %s: %s", p, r.Error)
 	}
 	return tmp, g.chown(ctx, tmp, e)
+}
+
+// volGoneDirs are the directories a sync must not make again: the guest had
+// each at its commit (B) and removed it since, and head changed only the
+// directory's own entry. One that something this sync writes lives under is
+// needed after all.
+func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]bool {
+	gone := map[string]bool{}
+	for _, ch := range writes {
+		if ch.M != nil && ch.M.Type == volimg.TypeDir && ch.B != nil && ch.B.Type == volimg.TypeDir && !locals[ch.Path].exists {
+			gone[ch.Path] = true
+		}
+	}
+	if len(gone) == 0 {
+		return gone
+	}
+	for _, ch := range writes {
+		if gone[ch.Path] {
+			continue
+		}
+		for d := volimg.ParentOf(ch.Path); d != ""; d = volimg.ParentOf(d) {
+			delete(gone, d)
+		}
+	}
+	return gone
 }
