@@ -5,7 +5,7 @@
 import { defineCommand } from 'citty';
 import { fail } from '../util';
 
-const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'volume', 'app', 'key', 'secret', 'webhook', 'api', 'completion'];
+const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'shell', 'vol', 'template', 'app', 'key', 'secret', 'webhook', 'api', 'completion'];
 
 // Second-level completions. `pt secret` is enumerated because its subcommands
 // are how a credential is managed WITHOUT it ever touching a shell history —
@@ -14,6 +14,8 @@ const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'v
 // with commands/secret.ts `subCommands`.
 const SUB: Record<string, string[]> = {
   secret: ['create', 'list', 'ls', 'get', 'update', 'rotate', 'rm', 'delete', 'bind', 'unbind'],
+  vol: ['create', 'list', 'info', 'mounts', 'delete', 'rename', 'limits', 'ls', 'cat', 'cp', 'mv', 'rm',
+    'log', 'tag', 'restore', 'fork', 'commit', 'pull', 'status'],
 };
 
 export const completionCommand = defineCommand({

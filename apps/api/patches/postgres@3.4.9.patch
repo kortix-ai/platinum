@@ -1,5 +1,5 @@
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..ff50e289d95c6c53a8f4733b9cd587cd66a3897a 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..9bcc213089c96922f6f4822705401404c0aa89fa 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -252,6 +252,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -24,3 +24,19 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..ff50e289d95c6c53a8f4733b9cd587cd
      const x = socket.write(chunk, fn)
      nextWriteTimer !== null && clearImmediate(nextWriteTimer)
      chunk = nextWriteTimer = null
+@@ -286,7 +301,15 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+       Object.assign(options, ssl)
+ 
+     socket.removeAllListeners()
++    const plain = socket
+     socket = tls.connect(options)
++    // Bun also hands every byte the TLS layer reads to the plain socket's own
++    // readable buffer, and nothing reads the plain socket once it is upgraded:
++    // a copy of all server traffic, held for the connection's life. Prod
++    // 2026-09-26: 2.09 GB over 23 pool connections in 26 minutes, a control-plane
++    // handover every half hour. Draining it discards that copy; the TLS socket
++    // still receives every byte. Harmless where the runtime does not duplicate.
++    plain.on('data', noop)
+     socket.on('secureConnect', connected)
+     socket.on('error', error)
+     socket.on('close', closed)

@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# Install Cloud Hypervisor + ch-remote + virtiofsd on the host. The PRIMARY binary
+# Install Cloud Hypervisor + ch-remote on the host. The PRIMARY binary
 # is the Platinum CH FORK built by build-patched-ch.sh (kortix-ai/cloud-hypervisor
 # @ v52.0-uffd-resnap-fix). The upstream download below is only a fallback if that
 # build can't run — and it MUST be v52.0, not v51.1: v51.1 has a vsock-boot
 # regression (guest registers PF_VSOCK but the CP→guest handshake times out → every
-# first spawn dies "guest not ready"). virtiofsd is the user-space daemon that backs
-# CH's --fs virtio-fs device; the guest mounts it at /mnt/pt-share.
+# first spawn dies "guest not ready").
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 # Fallback-download version ONLY. The patched fork (build-patched-ch.sh) is primary.
 CH_VERSION="${CH_VERSION:-v52.0}"
-VIRTIOFSD_VERSION="${VIRTIOFSD_VERSION:-v1.13.0}"
 ARCH=$(uname -m)
 INSTALL_DIR=/usr/local/bin
 
@@ -71,28 +69,8 @@ fi
 log "Granting CAP_NET_ADMIN to cloud-hypervisor for TAP creation"
 setcap cap_net_admin+ep ${INSTALL_DIR}/cloud-hypervisor
 
-log "Installing virtiofsd via apt"
-# Used to download from gitlab.com/virtio-fs/virtiofsd/releases but that
-# URL pattern broke (404) at some point. virtiofsd is now packaged in
-# Ubuntu 24.04+ (path: /usr/libexec/virtiofsd) so let apt handle it —
-# distro-managed binary survives security updates without us re-running
-# the installer. host-agent self-test checks both /usr/libexec and
-# /usr/lib for the binary so the new path works without any other change.
-DEBIAN_FRONTEND=noninteractive apt-get install -y -q virtiofsd
-# Symlink into /usr/local/bin so older code paths that exec'd
-# /usr/local/bin/virtiofsd directly keep working. Resolve to the REAL apt binary
-# (-type f under /usr/libexec|/usr/lib), NOT `command -v` — host-install already
-# made /usr/local/bin/virtiofsd a symlink, so command -v returns THAT and we'd
-# `ln -sf x x` → self-referential loop ("Too many levels of symbolic links").
-VFSD_REAL=$(find /usr/libexec /usr/lib -maxdepth 2 -name virtiofsd -type f 2>/dev/null | head -1)
-[ -n "$VFSD_REAL" ] || VFSD_REAL=$(command -v virtiofsd)
-[ -n "$VFSD_REAL" ] && [ "$VFSD_REAL" != "${INSTALL_DIR}/virtiofsd" ] \
-  || { echo "[!] could not resolve the real virtiofsd binary"; exit 2; }
-ln -sf "$VFSD_REAL" "${INSTALL_DIR}/virtiofsd"
-
 log "Verifying"
 ${INSTALL_DIR}/cloud-hypervisor --version
 ${INSTALL_DIR}/ch-remote --version
-"$VFSD_REAL" --version
 
-ok "Cloud Hypervisor ${CH_VERSION} + virtiofsd ${VIRTIOFSD_VERSION} installed"
+ok "Cloud Hypervisor ${CH_VERSION} installed"

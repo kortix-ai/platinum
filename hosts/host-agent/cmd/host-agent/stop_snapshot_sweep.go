@@ -98,7 +98,7 @@ const snapshotStateQuarantinedCause = "snapshot-state-quarantined"
 // reportSnapshotStateQuarantined tells the control plane that a jail's snapshot
 // state now sits in a quarantine directory, which nothing else there accounts
 // for or evicts. It rides the transport event endpoint (see
-// postJuiceFSTransportEvent). The request is built here, reading cpURL, hostID
+// postGuestStateEvent). The request is built here, reading cpURL, hostID
 // and the key on the caller's goroutine, and only sent on its own: every caller
 // holds the snapshot lifecycle lock or runs the boot sweep before polling, and
 // neither may wait on the control plane. Best-effort; a failure is logged.

@@ -212,7 +212,7 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
      SELECT '${host}-' || g, '${host}', '${tpl}', ${diskGb}, '${state}', NULL
        FROM generate_series(1, ${n}) g`;
   try {
-    await pg.unsafe(`CREATE TABLE "${H}" (id text primary key, metadata jsonb)`);
+    await pg.unsafe(`CREATE TABLE "${H}" (id text primary key, metadata jsonb, vol_l1_max_bytes bigint, vol_overlay_bytes bigint)`);
     await pg.unsafe(`CREATE TABLE "${T}" (id text primary key, total_size_bytes bigint)`);
     await pg.unsafe(`CREATE TABLE "${S}" (id text, host_id text, template_id text,
                      disk_gb int, state text, deleted_at timestamptz)`);
@@ -223,7 +223,15 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
     await pg.unsafe(`INSERT INTO "${H}" (id, metadata) VALUES
       ('empty', '${withDisk}'), ('thin_fleet', '${withDisk}'), ('fat_fleet', '${withDisk}'),
       ('legacy', '${withDisk}'), ('big_disk', '${withDisk}'), ('stopped_only', '${withDisk}'),
-      ('no_metric', '{}')`);
+      ('no_metric', '{}'), ('vol_cache', '${withDisk}'), ('vol_overlay', '${withDisk}')`);
+    // The volume daemon's disk is committed too. vol_cache: the thin fleet's
+    // 2000 GiB plus an L1 cache entitled to 3800 GiB = 5800 > 5740 -> REFUSE.
+    // vol_overlay: the same fleet plus 3000 GiB of overlays S3 has not taken
+    // yet and a 500 GiB cache = 5500 <= 5740 -> PASS.
+    await pg.unsafe(`UPDATE "${H}" SET vol_l1_max_bytes = ${3800 * GIB} WHERE id = 'vol_cache'`);
+    await pg.unsafe(`UPDATE "${H}" SET vol_l1_max_bytes = ${500 * GIB}, vol_overlay_bytes = ${3000 * GIB} WHERE id = 'vol_overlay'`);
+    await pg.unsafe(boxes('vol_cache', 200, 'thin', 10));
+    await pg.unsafe(boxes('vol_overlay', 200, 'thin', 10));
 
     // thin_fleet: 200 × GREATEST(8, 10) GiB = 2000 GiB  <= 5740 -> PASS.
     //   The OLD count(*) form charged 201 × 40 = 8040 GiB and REFUSED this host.
@@ -250,7 +258,7 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
     // 'empty' also proves SUM-over-zero-rows projects 0, not NULL: a NULL would
     // COALESCE the whole predicate to true and fail open on EVERY host.
     expect(got.map((x: any) => x.id).sort())
-      .toEqual(['empty', 'no_metric', 'stopped_only', 'thin_fleet']);
+      .toEqual(['empty', 'no_metric', 'stopped_only', 'thin_fleet', 'vol_overlay']);
   } finally {
     for (const t of [S, T, H]) await pg.unsafe(`DROP TABLE IF EXISTS "${t}"`).catch(() => {});
     await pg.end();

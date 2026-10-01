@@ -52,7 +52,7 @@ func TestSnapshotLiveRoundTrip(t *testing.T) {
 	defer stopVMKeepDisk(sandboxID)
 
 	started := time.Now().UTC()
-	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, cid, nil, nil); err != nil {
+	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, cid, nil); err != nil {
 		t.Fatalf("production startVM: %v", err)
 	}
 	if !waitForGuestReady(sandboxID, guestReadyTimeout()) {

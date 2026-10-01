@@ -15,11 +15,11 @@ import (
 	"time"
 )
 
-// handlerTestCP captures completions like captureJuiceFSCompletions, but safe
+// handlerTestCP captures completions like captureCompletions, but safe
 // for a handler running on another goroutine.
 func handlerTestCP(t *testing.T) func() []map[string]any {
 	t.Helper()
-	server, completions := captureJuiceFSCompletions(t)
+	server, completions := captureCompletions(t)
 	var mu sync.Mutex
 	oldURL, oldHost := cpURL, hostID
 	cpURL, hostID = server.URL, "host_snapshot_handlers"

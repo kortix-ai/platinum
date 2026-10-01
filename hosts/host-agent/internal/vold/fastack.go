@@ -1,0 +1,540 @@
+//go:build linux
+
+package vold
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Fast ack (policy.fastAck): a commit is acknowledged once each new block
+// sits durably on this host's L1 and on the regional L2, and the S3 PUTs
+// follow behind. Until a block's PUT lands, those two copies are the only
+// ones, so:
+//   - the L1 file is fsynced and pinned (eviction and disk-pressure reclaim
+//     skip it), and the L2 node is asked to pin its copy too;
+//   - before the control plane hears of the commit, one fsynced marker
+//     (s3pending/c.<commitId>) lists the commit's pending blocks, so a
+//     daemon restart or handoff picks the PUTs up again;
+//   - the commit tells the control plane which blocks are pending (and on
+//     which node), and the host reports them flushed as they land, so a
+//     host that dies before then has its blocks copied from the L2 to S3 by
+//     another host (volume.flush_l2).
+
+// fastAckPinFor is how long the L2 node keeps a fast-acked block from
+// eviction when nobody unpins it.
+const fastAckPinFor = time.Hour
+
+// fastAckSet collects the blocks one commit fast-acked.
+// Each block records the node it was written to: on a multi-node L2 the
+// blocks of one commit land on different nodes.
+type fastAckSet struct {
+	mu    sync.Mutex
+	shas  []string
+	nodes []string
+}
+
+func (f *fastAckSet) add(sha, node string) {
+	f.mu.Lock()
+	f.shas = append(f.shas, sha)
+	f.nodes = append(f.nodes, node)
+	f.mu.Unlock()
+}
+
+// list returns the blocks, the node of each, and the most common node.
+func (f *fastAckSet) list() ([]string, []string, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	count, top := map[string]int{}, ""
+	for _, n := range f.nodes {
+		if count[n]++; count[n] > count[top] {
+			top = n
+		}
+	}
+	return append([]string(nil), f.shas...), append([]string(nil), f.nodes...), top
+}
+
+type fastAckPut struct {
+	org    string
+	sha    string
+	commit string    // "" for a marker of the per-block format
+	at     time.Time // when it was queued (the test delay counts from here)
+}
+
+// fastAckS3Delay holds each fast-acked block's S3 PUT back this long after
+// it was queued. Tests only (PT_VOL_FAST_ACK_S3_DELAY_MS): it widens the
+// window in which L1 and L2 are the only copies.
+var fastAckS3Delay = func() time.Duration {
+	v, err := strconv.Atoi(os.Getenv("PT_VOL_FAST_ACK_S3_DELAY_MS"))
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return time.Duration(v) * time.Millisecond
+}()
+
+// faCommit is one commit's blocks still waiting for S3.
+type faCommit struct {
+	org  string
+	left map[string]int
+}
+
+// fastAckMarker is the s3pending/c.<commitId> file.
+type fastAckMarker struct {
+	Org  string   `json:"org"`
+	Shas []string `json:"shas"`
+}
+
+func (d *Daemon) pendingPath(org, sha string) string {
+	return filepath.Join(d.cfg.DataDir, "s3pending", org+"."+sha)
+}
+
+func (d *Daemon) markerPath(commitID string) string {
+	return filepath.Join(d.cfg.DataDir, "s3pending", "c."+commitID)
+}
+
+// fastAckBlock stores one block durably on L1 and on the L2 at the same
+// time. ok=false leaves nothing pinned: the caller PUTs to S3 instead.
+func (d *Daemon) fastAckBlock(ctx context.Context, org, sha string, raw []byte) (string, bool) {
+	d.l1.Pin(org, sha)
+	var l1err error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		l1err = d.l1.InsertDurable(org, sha, raw)
+	}()
+	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	node, l2err := d.l2.putPinned(lctx, org, sha, raw, time.Now().Add(fastAckPinFor))
+	cancel()
+	wg.Wait()
+	if l1err != nil || l2err != nil {
+		d.l1.Unpin(org, sha)
+		if l2err == nil {
+			go d.l2.unpin(org, sha)
+		}
+		return "", false
+	}
+	return node, true
+}
+
+// recordFastAck makes a commit's fast-acked blocks durable as pending. The
+// caller queues their S3 PUTs (trackFastAck) once the control plane has
+// answered the commit: a PUT that landed (a block already in S3 answers at
+// once) and was reported flushed before the commit recorded its pending rows
+// would leave those rows behind for good.
+func (d *Daemon) recordFastAck(commitID, org string, shas []string) error {
+	b, err := json.Marshal(fastAckMarker{Org: org, Shas: shas})
+	if err != nil {
+		return err
+	}
+	return writeFileSynced(d.markerPath(commitID), b)
+}
+
+func (d *Daemon) trackFastAck(commitID, org string, shas []string) {
+	c := &faCommit{org: org, left: map[string]int{}}
+	for _, s := range shas {
+		c.left[s]++
+	}
+	d.faMu.Lock()
+	if d.fa == nil {
+		d.fa = map[string]*faCommit{}
+	}
+	if old := d.fa[commitID]; old != nil {
+		// A retried commit recorded the same blocks again: their pins add up,
+		// and so do the PUTs that release them.
+		for s, n := range c.left {
+			old.left[s] += n
+		}
+	} else {
+		d.fa[commitID] = c
+	}
+	d.faMu.Unlock()
+	go func() {
+		for _, s := range shas {
+			select {
+			case d.s3Queue <- fastAckPut{org: org, sha: s, commit: commitID, at: time.Now()}:
+			case <-d.ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// putPendingNow stores fast-acked blocks in S3 before the commit goes on,
+// when their marker could not be written. The pins go either way: a retry of
+// the commit pins them again.
+func (d *Daemon) putPendingNow(ctx context.Context, org string, shas []string) error {
+	defer func() {
+		for _, s := range shas {
+			d.l1.Unpin(org, s)
+			go d.l2.unpin(org, s)
+		}
+	}()
+	var wg sync.WaitGroup
+	errc := make(chan error, len(shas))
+	sem := make(chan struct{}, max(d.cfg.Parallelism, 1))
+	for _, s := range shas {
+		wg.Add(1)
+		go func(s string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if err := d.putFromL1(ctx, org, s); err != nil {
+				errc <- err
+			}
+		}(s)
+	}
+	wg.Wait()
+	close(errc)
+	return <-errc
+}
+
+// putFromL1 PUTs one block to S3 from its L1 copy (else the L2), checking
+// that the bytes still hash to sha.
+func (d *Daemon) putFromL1(ctx context.Context, org, sha string) error {
+	buf := make([]byte, BlockSize)
+	if _, err := d.l1.ReadAt(ctx, org, sha, buf, 0, func(c context.Context) ([]byte, error) {
+		return d.l2.get(c, org, sha)
+	}); err != nil {
+		return fmt.Errorf("block %s: %w", sha, err)
+	}
+	if got := sum(buf).String(); got != sha {
+		return fmt.Errorf("block %s: the local copy hashes to %s", sha, got)
+	}
+	var err error
+	if fs, ok := d.cfg.Store.(freshPutter); ok {
+		_, _, err = fs.PutFresh(ctx, org, buf)
+	} else {
+		_, _, err = d.cfg.Store.Put(ctx, org, buf)
+	}
+	return err
+}
+
+// fastAckLoop finishes the S3 PUTs of fast-acked blocks.
+func (d *Daemon) fastAckLoop() {
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case p := <-d.s3Queue:
+			if wait := time.Until(p.at.Add(fastAckS3Delay)); fastAckS3Delay > 0 && wait > 0 {
+				select {
+				case <-d.ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
+			for attempt := 0; ; attempt++ {
+				ctx, cancel := context.WithTimeout(d.lane(d.ctx, "fastack"), time.Minute)
+				err := d.putFromL1(ctx, p.org, p.sha)
+				cancel()
+				if err == nil {
+					d.fastDone(p)
+					break
+				}
+				if d.ctx.Err() != nil {
+					return
+				}
+				if attempt == 5 || attempt%60 == 59 {
+					log.Printf("[vold] fast-ack S3 put %s/%s: %v (still retrying)", p.org, p.sha, err)
+				}
+				if attempt == 30 && !d.l1.Has(p.org, p.sha) {
+					// A head commit references this block and no copy of it
+					// is left that this host can reach. The marker stays (a
+					// later restart tries again), and an operator must know.
+					d.alert("vold.fast_ack_block_lost", fmt.Errorf("a fast-acked volume block is on neither L1 nor L2 and never reached S3: %w", err),
+						map[string]string{"org": p.org, "sha": p.sha, "commitId": p.commit})
+				}
+				select {
+				case <-d.ctx.Done():
+					return
+				case <-time.After(min(time.Duration(attempt+1)*time.Second, 30*time.Second)):
+				}
+			}
+		}
+	}
+}
+
+// fastDone records one fast-acked block's S3 copy.
+func (d *Daemon) fastDone(p fastAckPut) {
+	d.l1.Unpin(p.org, p.sha)
+	go d.l2.unpin(p.org, p.sha)
+	d.noteFlushed(p.commit, p.sha)
+	if p.commit == "" {
+		_ = os.Remove(d.pendingPath(p.org, p.sha))
+		return
+	}
+	d.faMu.Lock()
+	c := d.fa[p.commit]
+	done := false
+	if c != nil {
+		if c.left[p.sha]--; c.left[p.sha] <= 0 {
+			delete(c.left, p.sha)
+		}
+		if len(c.left) == 0 {
+			delete(d.fa, p.commit)
+			done = true
+		}
+	}
+	d.faMu.Unlock()
+	if done {
+		_ = os.Remove(d.markerPath(p.commit))
+	}
+}
+
+// pendingPins lists every block a previous daemon left pending, for L1 to
+// pin before its first eviction.
+func pendingPins(dataDir string) [][2]string {
+	var pins [][2]string
+	ents, _ := os.ReadDir(filepath.Join(dataDir, "s3pending"))
+	for _, e := range ents {
+		name := e.Name()
+		if id, ok := strings.CutPrefix(name, "c."); ok {
+			if validID(id) != nil {
+				continue
+			}
+			var mk fastAckMarker
+			b, err := os.ReadFile(filepath.Join(dataDir, "s3pending", name))
+			if err != nil || json.Unmarshal(b, &mk) != nil {
+				continue
+			}
+			for _, s := range mk.Shas {
+				if validSha(s) == nil {
+					pins = append(pins, [2]string{mk.Org, s})
+				}
+			}
+			continue
+		}
+		if org, sha, ok := strings.Cut(name, "."); ok && validSha(sha) == nil {
+			pins = append(pins, [2]string{org, sha})
+		}
+	}
+	return pins
+}
+
+// requeueFastAck resumes the S3 PUTs a previous daemon left pending.
+func (d *Daemon) requeueFastAck() {
+	ents, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "s3pending"))
+	for _, e := range ents {
+		name := e.Name()
+		if id, ok := strings.CutPrefix(name, "c."); ok {
+			if validID(id) != nil {
+				continue
+			}
+			var mk fastAckMarker
+			b, err := os.ReadFile(filepath.Join(d.cfg.DataDir, "s3pending", name))
+			if err != nil || json.Unmarshal(b, &mk) != nil {
+				// Written with an fsync before the ack: a torn one was never
+				// acknowledged, so its blocks are not referenced.
+				log.Printf("[vold] fast-ack marker %s unreadable (%v); dropped", name, err)
+				_ = os.Remove(filepath.Join(d.cfg.DataDir, "s3pending", name))
+				continue
+			}
+			var shas []string
+			for _, s := range mk.Shas {
+				if validSha(s) == nil {
+					shas = append(shas, s)
+				}
+			}
+			if len(shas) == 0 {
+				_ = os.Remove(filepath.Join(d.cfg.DataDir, "s3pending", name))
+				continue
+			}
+			d.trackFastAck(id, mk.Org, shas)
+			continue
+		}
+		org, sha, ok := strings.Cut(name, ".")
+		if !ok || validSha(sha) != nil {
+			continue
+		}
+		select {
+		case d.s3Queue <- fastAckPut{org: org, sha: sha, at: time.Now()}:
+		case <-d.ctx.Done():
+			return
+		}
+	}
+}
+
+// ---- blocks-flushed reports ----
+
+const (
+	flushedBatch = 1000
+	flushedMax   = 200_000
+)
+
+type flushedBlock struct {
+	commit string
+	sha    string
+}
+
+func (d *Daemon) noteFlushed(commit, sha string) {
+	if _, ok := d.cfg.CP.(BlocksCP); !ok {
+		return
+	}
+	d.flushedMu.Lock()
+	if len(d.flushed) >= flushedMax {
+		// The control plane is unreachable for long: it copies what it never
+		// heard about from the L2 itself (volume.flush_l2).
+		d.flushed = d.flushed[len(d.flushed)/2:]
+	}
+	d.flushed = append(d.flushed, flushedBlock{commit: commit, sha: sha})
+	d.flushedMu.Unlock()
+}
+
+// flushedLoop reports fast-acked blocks that reached S3, in batches of one
+// commit's blocks.
+func (d *Daemon) flushedLoop() {
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-t.C:
+		}
+		bc, ok := d.cfg.CP.(BlocksCP)
+		if !ok {
+			continue
+		}
+		for {
+			d.flushedMu.Lock()
+			if len(d.flushed) == 0 {
+				d.flushedMu.Unlock()
+				break
+			}
+			commit := d.flushed[0].commit
+			var shas []string
+			var rest []flushedBlock
+			for _, f := range d.flushed {
+				if f.commit == commit && len(shas) < flushedBatch {
+					shas = append(shas, f.sha)
+				} else {
+					rest = append(rest, f)
+				}
+			}
+			d.flushedMu.Unlock()
+			ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+			err := bc.BlocksFlushed(ctx, commit, shas)
+			cancel()
+			if err != nil && httpStatus(err) != 404 && httpStatus(err) != 400 {
+				log.Printf("[vold] report %d flushed blocks of %s: %v (retrying)", len(shas), commit, err)
+				break
+			}
+			d.flushedMu.Lock()
+			// Reports noted meanwhile stay, after the ones not sent.
+			if n := len(shas) + len(rest); len(d.flushed) >= n {
+				d.flushed = append(rest, d.flushed[n:]...)
+			} else {
+				d.flushed = rest
+			}
+			d.flushedMu.Unlock()
+		}
+	}
+}
+
+// ---- volume.flush_l2 ----
+
+// FlushL2Result is the volume.flush_l2 command result. Failed blocks (the
+// L2 or S3 erred) are neither: they stay pending, and the control plane
+// sends them again.
+type FlushL2Result struct {
+	Flushed []string `json:"flushed"`
+	Missing []string `json:"missing"`
+	Failed  []string `json:"failed"`
+}
+
+// FlushL2 copies blocks another host fast-acked (and died before storing in
+// S3) from the L2 to S3: each is read back verified (the frame must name
+// this org and decode to the sha) from node, where the writer put it, or any
+// node of the ring, then stored and reported flushed. A block is Missing
+// only when node answered a definite 404 and S3 answered that it does not
+// have it: the control plane rewinds the volume on a missing block, so
+// anything short of that proof (a node down or not in this host's ring, a
+// failed HEAD) is Failed and sent again.
+func (d *Daemon) FlushL2(ctx context.Context, org, node string, shas []string) (FlushL2Result, error) {
+	res := FlushL2Result{Flushed: []string{}, Missing: []string{}, Failed: []string{}}
+	if d.cfg.Store == nil {
+		return res, ErrStoreDisabled
+	}
+	if d.l2.c == nil {
+		return res, &CodedError{Code: "unavailable", Msg: "no regional cache on this host", Retryable: true}
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+	var firstErr error
+	fail := func(s string, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		res.Failed = append(res.Failed, s)
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, s := range shas {
+		if validSha(s) != nil {
+			continue
+		}
+		wg.Add(1)
+		go func(s string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			raw, err := d.l2.getAt(ctx, org, s, node)
+			if err == nil && sum(raw).String() != s {
+				err = fmt.Errorf("l2 copy of %s hashes to %s", s, sum(raw).String())
+			}
+			if err != nil {
+				// The writer may have stored it and died before it said so:
+				// a block already in S3 is flushed, never missing.
+				ok, herr := d.cfg.Store.Has(ctx, org, s)
+				switch {
+				case herr == nil && ok:
+					mu.Lock()
+					res.Flushed = append(res.Flushed, s)
+					mu.Unlock()
+				case herr == nil && errors.Is(err, os.ErrNotExist):
+					mu.Lock()
+					res.Missing = append(res.Missing, s)
+					mu.Unlock()
+				case herr != nil:
+					fail(s, herr)
+				default:
+					fail(s, err)
+				}
+				return
+			}
+			if fs, ok := d.cfg.Store.(freshPutter); ok {
+				_, _, err = fs.PutFresh(ctx, org, raw)
+			} else {
+				_, _, err = d.cfg.Store.Put(ctx, org, raw)
+			}
+			if err != nil {
+				fail(s, err)
+				return
+			}
+			mu.Lock()
+			res.Flushed = append(res.Flushed, s)
+			mu.Unlock()
+		}(s)
+	}
+	wg.Wait()
+	// The control plane takes the result as the report: these rows belong
+	// to the host that wrote them, not to this one.
+	for _, s := range res.Flushed {
+		go d.l2.unpin(org, s)
+	}
+	if firstErr != nil {
+		log.Printf("[vold] flush_l2 for %s: %d flushed, %d missing, %d failed (first: %v)", org, len(res.Flushed), len(res.Missing), len(res.Failed), firstErr)
+	}
+	return res, nil
+}

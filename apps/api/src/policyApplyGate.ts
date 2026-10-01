@@ -5,7 +5,7 @@
 // are the only two callers in the tree that hold a TRANSACTION open across a
 // host round trip: they take pg_advisory_xact_lock, enqueue a command, and then
 // wait up to 15s inside the transaction for the host to run it. Every other long
-// wait (volumes 30s, snapshot/fork 180s) polls on the pool and releases between
+// wait (snapshot/fork 180s) polls on the pool and releases between
 // polls.
 //
 // Two things follow, and the second is fatal:

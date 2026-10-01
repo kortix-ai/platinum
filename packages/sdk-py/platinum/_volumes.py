@@ -1,0 +1,1198 @@
+"""Volumes — named, versioned filesystems that outlive any sandbox.
+
+A mount is a private working copy: nobody sees your writes until you commit,
+and you see nobody's commits until you pull. Commits merge per file, last
+writer wins, and every commit is a version you can tag, restore or fork::
+
+    vol = pt.volumes.open("data")                       # get or create
+    vol.files.write("/config.json", b"{}")
+    sbx = pt.sandboxes.create(template="base", volumes={
+        "/data": vol,
+        "/ref": other.subdir("/users/42").read_only(),
+    })
+    sbx.volumes.get("/data").commit()                   # durable in S3 on return
+
+File calls need no sandbox: they are served by the volume's gateway host.
+Both the sync and the async (``platinum.aio``) surfaces live here so the wire
+shapes and the upload planner are defined once.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import re
+import stat as _stat
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from urllib.parse import quote
+
+from . import (
+    CommitFailedError,
+    PlatinumError,
+    ValidationError,
+    _resource_id_segment,
+)
+
+#: Volume block size and upload chunk size: 1 MiB.
+VOLUME_BLOCK_SIZE = 1_048_576
+#: Largest single ``files.write`` body; anything bigger goes through upload.
+VOLUME_MAX_PUT_BYTES = 64 * 1_048_576
+_PLAN_MAX_FILES = 10_000
+_PLAN_MAX_BLOCKS = 1_000_000
+_BLOCK_PUT_CONCURRENCY = 16
+_COMMIT_RETRIES = 3
+_TEMP_HEARTBEAT_S = 30.0
+_LONG_CALL_S = 180.0
+
+_VOLUME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+_VOLUME_ID = re.compile(r"^vol_[0-9A-HJKMNP-TV-Z]{26}$")
+_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_Data = Union[bytes, bytearray, memoryview, str]
+
+
+# ───────────────────────── helpers ─────────────────────────
+
+
+def _bad(message: str, field: str) -> ValidationError:
+    return ValidationError(0, {"field": field}, message, "bad_request")
+
+
+def _volume_segment(name_or_id: str) -> str:
+    v = str(name_or_id or "")
+    if not _VOLUME_ID.match(v) and not _VOLUME_NAME.match(v):
+        raise _bad(f"invalid volume name or id {v!r}: names are 1-63 of [A-Za-z0-9._-], "
+                   "starting with a letter or digit", "volume")
+    return quote(v, safe="")
+
+
+def _ref_segment(ref: str, label: str = "ref") -> str:
+    r = str(ref or "")
+    if not _REF.match(r):
+        raise _bad(f"invalid {label} {r!r}", label)
+    return quote(r, safe="")
+
+
+def _abs_path(p: str, label: str = "path") -> str:
+    s = str(p or "")
+    if not s.startswith("/") or "\0" in s:
+        raise _bad(f"{label} must be an absolute path, got {s!r}", label)
+    return s
+
+
+#: The ``{mount}`` segment of an attach, which carries ``mount_path`` in the body instead.
+_ATTACH_SEGMENT = "_"
+
+
+def _mount_segment(path_or_id: str) -> str:
+    """A mount's address in a sandbox route: its ``vm_…`` id, or its mount path
+    (percent-encoded, which scoped API keys are refused; prefer the id)."""
+    s = str(path_or_id or "")
+    if s.startswith("vm_"):
+        return _resource_id_segment(s, "mount id")
+    return quote(_abs_path(s, "mount path"), safe="")
+
+
+def _octal(mode: Optional[int]) -> Optional[str]:
+    return None if mode is None else "0" + format(mode & 0o7777, "o")
+
+
+def _flag(v: bool) -> Optional[str]:
+    return "true" if v else None
+
+
+def _range_header(offset: Optional[int], length: Optional[int]) -> Optional[Dict[str, str]]:
+    if offset is None and length is None:
+        return None
+    o = offset or 0
+    if o < 0 or (length is not None and length < 1):
+        raise _bad("range needs offset >= 0 and a positive length", "range")
+    end = str(o + length - 1) if length is not None else ""
+    return {"range": f"bytes={o}-{end}"}
+
+
+def _join(d: str, name: str) -> str:
+    return f"/{name}" if d == "/" else f"{d.rstrip('/')}/{name}"
+
+
+def _files_query(path: str, recursive: bool, at: Optional[str], limit: Optional[int],
+                 cursor: Optional[str]) -> Dict[str, Any]:
+    return {"path": _abs_path(path), "recursive": _flag(recursive), "at": at, "limit": limit, "cursor": cursor}
+
+
+# ───────────────────────── mount specs ─────────────────────────
+
+
+@dataclass(frozen=True)
+class VolumeMountSpec:
+    """How to mount a volume: which one, which subdirectory, read-only or not.
+    Immutable — :meth:`subdir` and :meth:`read_only` return new specs."""
+
+    volume: str
+    subdir_path: str = ""
+    is_read_only: bool = False
+
+    def subdir(self, path: str) -> "VolumeMountSpec":
+        """Mount only this subdirectory (created on mount if missing)."""
+        return VolumeMountSpec(self.volume, _abs_path(path, "subdir"), self.is_read_only)
+
+    def read_only(self) -> "VolumeMountSpec":
+        """Mount read-only. Writes fail with EROFS; ``pull()`` still works."""
+        return VolumeMountSpec(self.volume, self.subdir_path, True)
+
+    def to_json(self) -> Dict[str, Any]:
+        return {"volume": self.volume, "read_only": self.is_read_only, "subdir": self.subdir_path}
+
+
+def _to_mount_spec(v: Any) -> VolumeMountSpec:
+    if isinstance(v, VolumeMountSpec):
+        return v
+    if isinstance(v, _VolumeBase):
+        return VolumeMountSpec(v.id)
+    if isinstance(v, str):
+        _volume_segment(v)
+        return VolumeMountSpec(v)
+    raise _bad("a volume mount is a Volume, a vol.subdir()/read_only() spec, or a volume name", "volumes")
+
+
+def _attach_body(path: str, volume: Any) -> Dict[str, Any]:
+    body = _to_mount_spec(volume).to_json()
+    body["mount_path"] = _abs_path(path, "mount path")
+    return body
+
+
+def serialize_volume_mounts(volumes: Any) -> Any:
+    """The ``volumes`` field of a sandbox create: ``{"/data": {volume, read_only,
+    subdir}}``. A legacy list is passed through untouched."""
+    if isinstance(volumes, list):
+        return volumes
+    return {_abs_path(p, "mount path"): _to_mount_spec(v).to_json() for p, v in volumes.items()}
+
+
+# ───────────────────────── upload planning (shared) ─────────────────────────
+
+
+@dataclass
+class _Planned:
+    path: str
+    size: int
+    mode: int
+    mtime: int
+    local: Optional[str] = None
+    data: Optional[bytes] = None
+    # Found by a tree walk, which never follows a symlink: opened with
+    # O_NOFOLLOW so one swapped in after the walk is refused, not read.
+    nofollow: bool = False
+
+
+class VolumeUploader:
+    """Collects what one ``files.upload()`` sends. Local files are read only
+    when hashed and when the server asks for a block it does not have."""
+
+    def __init__(self) -> None:
+        self._files: List[_Planned] = []
+        self._dirs: List[str] = []
+
+    def file(self, src: Union[str, "os.PathLike[str]", bytes, bytearray, memoryview], dst: str, *,
+             mode: Optional[int] = None, mtime: Optional[int] = None) -> "VolumeUploader":
+        """Upload one file to ``dst``. ``src`` is a local path, or the bytes themselves."""
+        path = _abs_path(dst, "dst")
+        now = int(time.time() * 1000)
+        if isinstance(src, (bytes, bytearray, memoryview)):
+            data = bytes(src)
+            self._files.append(_Planned(path, len(data), 0o644 if mode is None else mode,
+                                        now if mtime is None else mtime, data=data))
+            return self
+        local = os.fspath(src)
+        st = os.stat(local)
+        if not _stat.S_ISREG(st.st_mode):
+            raise _bad(f"{local} is not a regular file", "src")
+        self._files.append(_Planned(path, st.st_size, (st.st_mode & 0o7777) if mode is None else mode,
+                                    int(st.st_mtime * 1000) if mtime is None else mtime, local=local))
+        return self
+
+    def dir(self, local_dir: Union[str, "os.PathLike[str]"], dst: str) -> "VolumeUploader":
+        """Upload a local directory tree to ``dst``. Empty directories are kept;
+        symlinks and special files are skipped."""
+        root = _abs_path(dst, "dst")
+
+        def walk(local: str, remote: str) -> None:
+            with os.scandir(local) as it:
+                ents = sorted(it, key=lambda e: e.name)
+            if not ents:
+                self._dirs.append(remote)
+            for e in ents:
+                rp = _join(remote, e.name)
+                if e.is_dir(follow_symlinks=False):
+                    walk(e.path, rp)
+                elif e.is_file(follow_symlinks=False):
+                    st = e.stat(follow_symlinks=False)
+                    self._files.append(_Planned(rp, st.st_size, st.st_mode & 0o7777,
+                                                int(st.st_mtime * 1000), local=e.path, nofollow=True))
+
+        walk(os.fspath(local_dir), root)
+        return self
+
+    def mkdir(self, dst: str) -> "VolumeUploader":
+        """Create an empty directory (and its parents) at ``dst``."""
+        self._dirs.append(_abs_path(dst, "dst"))
+        return self
+
+
+def _open_local(f: _Planned) -> BinaryIO:
+    assert f.local is not None
+    if not f.nofollow:
+        return open(f.local, "rb")
+    fd = os.open(f.local, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    return os.fdopen(fd, "rb")
+
+
+def _read_slice(f: _Planned, offset: int, length: int) -> bytes:
+    if f.data is not None:
+        return f.data[offset:offset + length]
+    assert f.local is not None
+    with _open_local(f) as fh:
+        fh.seek(offset)
+        b: bytes = fh.read(length)
+    if len(b) != length:
+        raise PlatinumError(0, {"path": f.local}, f"{f.local} changed size during upload", "bad_request")
+    return b
+
+
+def _hash_blocks(f: _Planned) -> List[str]:
+    """sha256 of every 1 MiB chunk, streaming (a 5 GiB file never sits in memory)."""
+    out: List[str] = []
+    if f.data is not None:
+        for off in range(0, f.size, VOLUME_BLOCK_SIZE):
+            out.append(hashlib.sha256(f.data[off:off + VOLUME_BLOCK_SIZE]).hexdigest())
+        return out
+    assert f.local is not None
+    with _open_local(f) as fh:
+        for off in range(0, f.size, VOLUME_BLOCK_SIZE):
+            want = min(VOLUME_BLOCK_SIZE, f.size - off)
+            b = fh.read(want)
+            if len(b) != want:
+                raise PlatinumError(0, {"path": f.local}, f"{f.local} changed size during upload", "bad_request")
+            out.append(hashlib.sha256(b).hexdigest())
+    return out
+
+
+def _batches(files: List[_Planned]) -> List[List[_Planned]]:
+    seen = set()
+    for f in files:
+        if f.path in seen:
+            raise _bad(f"{f.path} appears twice in one upload", "dst")
+        seen.add(f.path)
+    out: List[List[_Planned]] = []
+    cur: List[_Planned] = []
+    blocks = 0
+    for f in files:
+        n = -(-f.size // VOLUME_BLOCK_SIZE)
+        if cur and (len(cur) >= _PLAN_MAX_FILES or blocks + n > _PLAN_MAX_BLOCKS):
+            out.append(cur)
+            cur, blocks = [], 0
+        cur.append(f)
+        blocks += n
+    if cur or not out:
+        out.append(cur)
+    return out
+
+
+_Where = Dict[str, Tuple[_Planned, int, int]]
+
+
+def _plan_body(batch: List[_Planned], hashes: List[List[str]], dirs: List[str],
+               overwrite: bool) -> Tuple[Dict[str, Any], _Where]:
+    where: _Where = {}
+    files = []
+    for f, shas in zip(batch, hashes):
+        for i, sha in enumerate(shas):
+            if sha not in where:
+                off = i * VOLUME_BLOCK_SIZE
+                where[sha] = (f, off, min(VOLUME_BLOCK_SIZE, f.size - off))
+        files.append({"path": f.path, "size": f.size, "mode": f.mode, "mtime": f.mtime, "blocks": shas})
+    return {"overwrite": overwrite, "files": files, "dirs": dirs}, where
+
+
+def _missing_from(e: PlatinumError) -> List[str]:
+    if isinstance(e, ValidationError) and isinstance(e.body, dict):
+        m = e.body.get("missing")
+        if isinstance(m, list):
+            return [str(x) for x in m]
+    return []
+
+
+def _upload_result(commits: List[Dict[str, Any]], files: int, blocks: int, nbytes: int) -> Dict[str, Any]:
+    out = dict(commits[-1])
+    out.update({"files": files, "uploaded_blocks": blocks, "uploaded_bytes": nbytes, "commits": commits})
+    return out
+
+
+def _commit_backoff(e: CommitFailedError, attempt: int) -> float:
+    hinted = float(e.retry_after_seconds) if e.retry_after_seconds is not None else 0.0
+    return max(hinted, 0.5 * float(2 ** attempt))
+
+
+class VolumePage:
+    """One page of ``volumes.list()``."""
+
+    def __init__(self, volumes: List[Any], next_cursor: Optional[str]):
+        self.volumes = volumes
+        self.next_cursor = next_cursor
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self.volumes)
+
+    def __len__(self) -> int:
+        return len(self.volumes)
+
+
+class _VolumeBase:
+    """State shared by the sync and async volume handles."""
+
+    def __init__(self, client: Any, data: Dict[str, Any]):
+        self._c = client
+        self._data = data
+
+    @property
+    def id(self) -> str:
+        return str(self._data["id"])
+
+    @property
+    def name(self) -> str:
+        return str(self._data.get("name", ""))
+
+    @property
+    def temporary(self) -> bool:
+        return bool(self._data.get("temporary"))
+
+    @property
+    def head_commit_id(self) -> Optional[str]:
+        return self._data.get("head_commit_id")
+
+    @property
+    def size_limit_bytes(self) -> Optional[int]:
+        return self._data.get("size_limit_bytes")
+
+    @property
+    def logical_bytes(self) -> Optional[int]:
+        return self._data.get("logical_bytes")
+
+    @property
+    def sync_mode(self) -> str:
+        """``"drive"`` (syncs on its own, keeps both versions on a conflict) or ``"git"`` (commit and pull)."""
+        return self._data.get("sync_mode") or "git"
+
+    @property
+    def file_count(self) -> Optional[int]:
+        return self._data.get("file_count")
+
+    @property
+    def live_mounts(self) -> Optional[int]:
+        return self._data.get("live_mounts")
+
+    @property
+    def data(self) -> Dict[str, Any]:
+        """The last wire object this handle saw."""
+        return dict(self._data)
+
+    @property
+    def _base(self) -> str:
+        return f"/v1/volumes/{_volume_segment(self.id)}"
+
+    def subdir(self, path: str) -> VolumeMountSpec:
+        """Mount only this subdirectory."""
+        return VolumeMountSpec(self.id).subdir(path)
+
+    def read_only(self) -> VolumeMountSpec:
+        """Mount read-only."""
+        return VolumeMountSpec(self.id).read_only()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(id={self.id!r}, name={self.name!r})"
+
+
+# ───────────────────────── sync ─────────────────────────
+
+
+class Volume(_VolumeBase):
+    """A volume handle. Calls address it by id, so a rename never breaks it."""
+
+    def __init__(self, client: Any, data: Dict[str, Any]):
+        super().__init__(client, data)
+        self.files = _VolumeFiles(self)
+        self._hb_stop: Optional[threading.Event] = None
+
+    def refresh(self) -> "Volume":
+        self._data = self._c.request("GET", self._base)
+        return self
+
+    def rename(self, new_name: str) -> "Volume":
+        _volume_segment(new_name)
+        self._data = self._c.request("PATCH", self._base, json={"name": new_name})
+        return self
+
+    def delete(self, *, missing_ok: bool = False) -> None:
+        """Delete the volume. Raises :class:`VolumeBusyError` while it is mounted."""
+        self._stop_heartbeat()
+        self._c.request("DELETE", self._base, query={"missing_ok": _flag(missing_ok)})
+
+    def history(self, *, limit: Optional[int] = None, before: Optional[str] = None,
+                include_side: bool = False) -> Dict[str, Any]:
+        """Commits, newest first: ``{"commits": [...], "next_cursor": ...}``."""
+        return dict(self._c.request("GET", f"{self._base}/commits",
+                                    query={"limit": limit, "before": before, "include_side": _flag(include_side)}))
+
+    def get_commit(self, ref: str) -> Dict[str, Any]:
+        """One commit by id, tag, or ``head``, with its overwritten list."""
+        return dict(self._c.request("GET", f"{self._base}/commits/{_ref_segment(ref)}"))
+
+    def tag(self, name: str, commit: Optional[str] = None) -> Dict[str, Any]:
+        """Point ``name`` at ``commit`` (default head). Moves an existing tag."""
+        return dict(self._c.request("PUT", f"{self._base}/tags/{_ref_segment(name, 'tag')}",
+                                    json={"commit": commit} if commit else {}))
+
+    def untag(self, name: str) -> None:
+        self._c.request("DELETE", f"{self._base}/tags/{_ref_segment(name, 'tag')}")
+
+    def tags(self) -> List[Dict[str, Any]]:
+        return list(self._c.request("GET", f"{self._base}/tags").get("tags") or [])
+
+    def restore(self, ref: str) -> Dict[str, Any]:
+        """Make ``ref`` the head again, as a new ``restore`` commit. The replaced
+        head stays in history."""
+        c = self._c.request("POST", f"{self._base}/restore", json={"to": ref})
+        self._data["head_commit_id"] = c.get("id", self.head_commit_id)
+        return dict(c)
+
+    def fork(self, name: str, *, at: Optional[str] = None) -> "Volume":
+        """A new volume starting at ``at`` (default head). Zero bytes are copied."""
+        _volume_segment(name)
+        body: Dict[str, Any] = {"name": name}
+        if at:
+            body["at"] = at
+        return Volume(self._c, self._c.request("POST", f"{self._base}/fork", json=body))
+
+    def mounts(self) -> List[Dict[str, Any]]:
+        """Live mounts of this volume across every sandbox."""
+        return list(self._c.request("GET", f"{self._base}/mounts").get("mounts") or [])
+
+    # ── temporary volumes ──
+    def _start_heartbeat(self) -> None:
+        stop = threading.Event()
+        self._hb_stop = stop
+        route = f"{self._base}/heartbeat"
+
+        def beat() -> None:
+            while not stop.wait(_TEMP_HEARTBEAT_S):
+                try:
+                    self._c.request("POST", route)
+                except Exception:
+                    pass
+
+        threading.Thread(target=beat, name=f"pt-volume-heartbeat-{self.id}", daemon=True).start()
+
+    def _stop_heartbeat(self) -> None:
+        if self._hb_stop is not None:
+            self._hb_stop.set()
+            self._hb_stop = None
+
+    def close(self) -> None:
+        """Stop heartbeating and delete a temporary volume. Also run by ``with``."""
+        self._stop_heartbeat()
+        if self.temporary:
+            self.delete(missing_ok=True)
+
+    def __enter__(self) -> "Volume":
+        return self
+
+    def __exit__(self, *a: object) -> None:
+        self.close()
+
+
+class _VolumeUpload(VolumeUploader):
+    """``with vol.files.upload(overwrite=True) as up:`` — sends on a clean exit;
+    the answer is on ``up.result``."""
+
+    def __init__(self, files: "_VolumeFiles", overwrite: bool, concurrency: int):
+        super().__init__()
+        self._vf = files
+        self._overwrite = overwrite
+        self._concurrency = concurrency
+        self.result: Optional[Dict[str, Any]] = None
+
+    def __enter__(self) -> "_VolumeUpload":
+        return self
+
+    def __exit__(self, exc_type: Any, *a: object) -> None:
+        if exc_type is None:
+            self.result = self._vf._run_upload(self, self._overwrite, self._concurrency)
+
+
+class _VolumeFiles:
+    """``vol.files`` — file calls that need no sandbox."""
+
+    def __init__(self, vol: Volume):
+        self._v = vol
+        self._c = vol._c
+
+    def list(self, path: str = "/", *, recursive: bool = False, at: Optional[str] = None,
+             limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Entries under ``path`` (all pages): ``[{path, type, size, mtime}]``."""
+        out: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        while True:
+            r = self._c.request("GET", f"{self._v._base}/files", query=_files_query(path, recursive, at, limit, cursor))
+            out.extend(r.get("entries") or [])
+            cursor = r.get("next_cursor")
+            if limit is not None and len(out) >= limit:
+                return out[:limit]
+            if not cursor:
+                return out
+
+    def stat(self, path: str, *, at: Optional[str] = None) -> Dict[str, Any]:
+        return dict(self._c.request("GET", f"{self._v._base}/files/stat", query={"path": _abs_path(path), "at": at}))
+
+    def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
+             length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
+        """A file's bytes, or the window ``[offset, offset+length)``. Symlinks
+        are never followed (``not_a_file``)."""
+        return bytes(self._c.request("GET", f"{self._v._base}/files/content",
+                                     query={"path": _abs_path(path), "at": at},
+                                     headers=_range_header(offset, length), raw=True, timeout=timeout))
+
+    def read_text(self, path: str, *, at: Optional[str] = None, encoding: str = "utf-8") -> str:
+        return self.read(path, at=at).decode(encoding)
+
+    def write(self, path: str, data: _Data, *, overwrite: bool = True, mode: Optional[int] = None,
+              timeout: Optional[float] = None) -> Dict[str, Any]:
+        """Write one file as one commit. Bodies over 64 MiB switch to the upload
+        protocol on their own, which also skips blocks the volume already has."""
+        _abs_path(path)
+        body = data.encode() if isinstance(data, str) else bytes(data)
+        if len(body) > VOLUME_MAX_PUT_BYTES:
+            up = VolumeUploader().file(body, path, mode=mode)
+            r = self._run_upload(up, overwrite, _BLOCK_PUT_CONCURRENCY)
+            r.update({"path": path, "size": len(body)})
+            return r
+        return dict(self._c.request(
+            "PUT", f"{self._v._base}/files/content",
+            query={"path": path, "overwrite": "true" if overwrite else "false", "mode": _octal(mode)},
+            content=body, headers={"content-type": "application/octet-stream"},
+            timeout=timeout if timeout is not None else _LONG_CALL_S))
+
+    def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
+               concurrency: int = _BLOCK_PUT_CONCURRENCY) -> Any:
+        """Upload many files, one commit per 10,000, sending only the 1 MiB
+        blocks the org does not already hold::
+
+            with vol.files.upload(overwrite=True) as up:
+                up.dir("./dataset", "/dataset")
+                up.file("./model.bin", "/models/model.bin")
+            print(up.result["uploaded_bytes"])
+
+        or ``vol.files.upload(lambda up: up.dir("./d", "/d"))``, which returns
+        the result. Without ``overwrite`` an existing path fails the batch with
+        ``path_exists``."""
+        if fill is None:
+            return _VolumeUpload(self, overwrite, concurrency)
+        up = VolumeUploader()
+        fill(up)
+        return self._run_upload(up, overwrite, concurrency)
+
+    def _run_upload(self, up: VolumeUploader, overwrite: bool, concurrency: int) -> Dict[str, Any]:
+        base = self._v._base
+        commits: List[Dict[str, Any]] = []
+        counts = [0, 0]
+        lock = threading.Lock()
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            for i, batch in enumerate(_batches(up._files)):
+                hashes = list(pool.map(_hash_blocks, batch))
+                body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite)
+                plan = self._c.request("POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S)
+                uid = _resource_id_segment(plan["upload_id"], "upload id")
+
+                def put(sha: str) -> None:
+                    if sha not in where:
+                        raise PlatinumError(0, {"sha": sha}, f"server asked for block {sha} that is not in this upload",
+                                            "bad_request")
+                    f, off, n = where[sha]
+                    self._c.request("PUT", f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}",
+                                    content=_read_slice(f, off, n), headers={"content-type": "application/octet-stream"})
+                    with lock:
+                        counts[0] += 1
+                        counts[1] += n
+
+                list(pool.map(put, sorted(set(plan.get("missing") or []))))
+                attempt = 0
+                while True:
+                    try:
+                        commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit"))
+                        break
+                    except PlatinumError as e:
+                        missing = _missing_from(e)
+                        if not missing or attempt >= 2:
+                            raise
+                        attempt += 1
+                        list(pool.map(put, sorted(set(missing))))
+        if commits and commits[-1].get("head_commit_id"):
+            self._v._data["head_commit_id"] = commits[-1]["head_commit_id"]
+        return _upload_result(commits, len(up._files), counts[0], counts[1])
+
+    def _commit_upload(self, route: str) -> Dict[str, Any]:
+        return dict(_sync_commit_retry(lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S)))
+
+    def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
+        """Copy within this volume. Whole 1 MiB blocks are shared, not copied."""
+        return dict(self._c.request("POST", f"{self._v._base}/files/copy", json={
+            "src": _abs_path(src, "src"), "dst": _abs_path(dst, "dst"), "recursive": recursive, "overwrite": overwrite}))
+
+    def move(self, src: str, dst: str, *, overwrite: bool = False) -> Dict[str, Any]:
+        return dict(self._c.request("POST", f"{self._v._base}/files/move", json={
+            "src": _abs_path(src, "src"), "dst": _abs_path(dst, "dst"), "overwrite": overwrite}))
+
+    def remove(self, path: str, *, recursive: bool = False) -> Dict[str, Any]:
+        return dict(self._c.request("DELETE", f"{self._v._base}/files",
+                                    query={"path": _abs_path(path), "recursive": _flag(recursive)}))
+
+
+def _sync_commit_retry(fn: Callable[[], Any]) -> Any:
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except CommitFailedError as e:
+            if not e.retryable or attempt >= _COMMIT_RETRIES:
+                raise
+            time.sleep(_commit_backoff(e, attempt))
+            attempt += 1
+
+
+class VolumeListing:
+    """``pt.volumes.list()`` — iterate every volume, or take one ``page()``."""
+
+    def __init__(self, fetch: Callable[[Optional[str]], VolumePage], before: Optional[str]):
+        self._fetch = fetch
+        self._before = before
+
+    def page(self) -> VolumePage:
+        return self._fetch(self._before)
+
+    def __iter__(self) -> Iterator[Volume]:
+        before = self._before
+        while True:
+            p = self._fetch(before)
+            yield from p.volumes
+            if not p.next_cursor or not p.volumes:
+                return
+            before = p.next_cursor
+
+
+
+def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
+    if sync_mode is None:
+        return {}
+    if sync_mode not in ("drive", "git"):
+        raise ValueError('sync_mode must be "drive" or "git"')
+    return {"sync_mode": sync_mode}
+
+class _Volumes:
+    def __init__(self, client: Any):
+        self._c = client
+
+    def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
+        """The volume called ``name``, created if it does not exist. ``sync_mode`` applies only when it is created (default ``"drive"``)."""
+        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
+
+    def create(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
+        """Create a volume (``sync_mode`` ``"drive"`` by default, or ``"git"``). Raises :class:`VolumeExistsError` when the name is taken."""
+        _volume_segment(name)
+        return Volume(self._c, self._c.request("POST", "/v1/volumes", json={"name": name, **_sync_body(sync_mode)}))
+
+    def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
+        """Switch a volume between ``"drive"`` and ``"git"``."""
+        return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
+
+    def get(self, name_or_id: str) -> Volume:
+        return Volume(self._c, self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))
+
+    def list(self, *, limit: Optional[int] = None, before: Optional[str] = None,
+             include_temporary: bool = False) -> VolumeListing:
+        def fetch(cursor: Optional[str]) -> VolumePage:
+            r = self._c.request("GET", "/v1/volumes", query={
+                "limit": limit, "before": cursor, "include_temporary": _flag(include_temporary)})
+            return VolumePage([Volume(self._c, d) for d in r.get("volumes") or []], r.get("next_cursor"))
+        return VolumeListing(fetch, before)
+
+    def delete(self, name_or_id: str, *, missing_ok: bool = False) -> None:
+        self._c.request("DELETE", f"/v1/volumes/{_volume_segment(name_or_id)}",
+                        query={"missing_ok": _flag(missing_ok)})
+
+    def rename(self, old_name: str, new_name: str) -> Volume:
+        _volume_segment(new_name)
+        return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(old_name)}",
+                                               json={"name": new_name}))
+
+    def temp(self) -> Volume:
+        """A temporary volume, deleted on ``close()`` / leaving ``with`` (and by
+        the server 10 minutes after the last heartbeat)::
+
+            with pt.volumes.temp() as vol:
+                ...
+        """
+        v = Volume(self._c, self._c.request("POST", "/v1/volumes", json={"temporary": True}))
+        v._start_heartbeat()
+        return v
+
+    def limits(self) -> Dict[str, Any]:
+        """This org's volume limits and current usage."""
+        return dict(self._c.request("GET", "/v1/volumes/limits"))
+
+
+class SandboxVolume:
+    """One mount on one sandbox, addressed by mount path (or ``vm_…`` id).
+    Creating the handle makes no request."""
+
+    def __init__(self, client: Any, sandbox_id: str, mount: str):
+        _mount_segment(mount)
+        self._c = client
+        self.sandbox_id = sandbox_id
+        self.mount = mount
+
+    @property
+    def _base(self) -> str:
+        return (f"/v1/sandboxes/{_resource_id_segment(self.sandbox_id, 'sandbox id')}"
+                f"/volumes/{_mount_segment(self.mount)}")
+
+    def info(self) -> Dict[str, Any]:
+        """The mount's state, generation, dirty bytes and last commit."""
+        return dict(self._c.request("GET", self._base))
+
+    def commit(self, *, wait: bool = True) -> Dict[str, Any]:
+        """Commit now and wait until durable in S3 (and merged, when another
+        writer got there first). ``commit_failed`` is retried a few times first.
+        A read-only mount raises :class:`ReadOnlyMountError`."""
+        return dict(_sync_commit_retry(lambda: self._c.request(
+            "POST", f"{self._base}/commit", json={"wait": wait}, timeout=_LONG_CALL_S)))
+
+    def pull(self) -> Dict[str, Any]:
+        """Commit pending changes, then switch the mount to the latest head.
+        Raises :class:`VolumeBusyError` (with ``holders``) while a process holds
+        a file open on it."""
+        return dict(_sync_commit_retry(lambda: self._c.request(
+            "POST", f"{self._base}/pull", json={}, timeout=_LONG_CALL_S)))
+
+    def detach(self, *, commit: bool = True) -> Dict[str, Any]:
+        """Unmount, committing first unless ``commit=False``."""
+        return dict(self._c.request("DELETE", self._base, query={"commit": "true" if commit else "false"},
+                                    timeout=_LONG_CALL_S))
+
+
+class _SandboxVolumes:
+    """``sbx.volumes`` — mount, unmount and commit volumes on a running sandbox."""
+
+    def __init__(self, sbx: Any):
+        self._c = sbx._c
+        self._id = sbx.id
+
+    def attach(self, path: str, volume: Any) -> Dict[str, Any]:
+        """Mount a volume at ``path``. Waits up to 30 s; a slower mount comes
+        back with ``state: "pending"``. The path travels in the body (the URL
+        segment is a placeholder), since scoped keys are refused ``%`` in a path."""
+        return dict(self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
+            json=_attach_body(path, volume), timeout=60.0))
+
+    def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
+        return self.get(path).detach(commit=commit)
+
+    def list(self) -> List[Dict[str, Any]]:
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes")
+        return list(r.get("mounts") or [])
+
+    def get(self, path: str) -> SandboxVolume:
+        """A handle for the mount at ``path`` (no request is made)."""
+        return SandboxVolume(self._c, self._id, path)
+
+
+# ───────────────────────── async ─────────────────────────
+
+
+async def _async_commit_retry(fn: Callable[[], Any]) -> Any:
+    attempt = 0
+    while True:
+        try:
+            return await fn()
+        except CommitFailedError as e:
+            if not e.retryable or attempt >= _COMMIT_RETRIES:
+                raise
+            await asyncio.sleep(_commit_backoff(e, attempt))
+            attempt += 1
+
+
+class AsyncVolume(_VolumeBase):
+    """Async twin of :class:`Volume`."""
+
+    def __init__(self, client: Any, data: Dict[str, Any]):
+        super().__init__(client, data)
+        self.files = _AsyncVolumeFiles(self)
+        self._hb: Optional["asyncio.Task[None]"] = None
+
+    async def refresh(self) -> "AsyncVolume":
+        self._data = await self._c.request("GET", self._base)
+        return self
+
+    async def rename(self, new_name: str) -> "AsyncVolume":
+        _volume_segment(new_name)
+        self._data = await self._c.request("PATCH", self._base, json={"name": new_name})
+        return self
+
+    async def delete(self, *, missing_ok: bool = False) -> None:
+        self._stop_heartbeat()
+        await self._c.request("DELETE", self._base, query={"missing_ok": _flag(missing_ok)})
+
+    async def history(self, *, limit: Optional[int] = None, before: Optional[str] = None,
+                      include_side: bool = False) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._base}/commits",
+                                          query={"limit": limit, "before": before,
+                                                 "include_side": _flag(include_side)}))
+
+    async def get_commit(self, ref: str) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._base}/commits/{_ref_segment(ref)}"))
+
+    async def tag(self, name: str, commit: Optional[str] = None) -> Dict[str, Any]:
+        return dict(await self._c.request("PUT", f"{self._base}/tags/{_ref_segment(name, 'tag')}",
+                                          json={"commit": commit} if commit else {}))
+
+    async def untag(self, name: str) -> None:
+        await self._c.request("DELETE", f"{self._base}/tags/{_ref_segment(name, 'tag')}")
+
+    async def tags(self) -> List[Dict[str, Any]]:
+        return list((await self._c.request("GET", f"{self._base}/tags")).get("tags") or [])
+
+    async def restore(self, ref: str) -> Dict[str, Any]:
+        c = await self._c.request("POST", f"{self._base}/restore", json={"to": ref})
+        self._data["head_commit_id"] = c.get("id", self.head_commit_id)
+        return dict(c)
+
+    async def fork(self, name: str, *, at: Optional[str] = None) -> "AsyncVolume":
+        _volume_segment(name)
+        body: Dict[str, Any] = {"name": name}
+        if at:
+            body["at"] = at
+        return AsyncVolume(self._c, await self._c.request("POST", f"{self._base}/fork", json=body))
+
+    async def mounts(self) -> List[Dict[str, Any]]:
+        return list((await self._c.request("GET", f"{self._base}/mounts")).get("mounts") or [])
+
+    def _start_heartbeat(self) -> None:
+        route = f"{self._base}/heartbeat"
+
+        async def beat() -> None:
+            while True:
+                await asyncio.sleep(_TEMP_HEARTBEAT_S)
+                try:
+                    await self._c.request("POST", route)
+                except Exception:
+                    pass
+
+        self._hb = asyncio.get_running_loop().create_task(beat())
+
+    def _stop_heartbeat(self) -> None:
+        if self._hb is not None:
+            self._hb.cancel()
+            self._hb = None
+
+    async def aclose(self) -> None:
+        """Stop heartbeating and delete a temporary volume. Also run by ``async with``."""
+        self._stop_heartbeat()
+        if self.temporary:
+            await self.delete(missing_ok=True)
+
+    async def __aenter__(self) -> "AsyncVolume":
+        return self
+
+    async def __aexit__(self, *a: object) -> None:
+        await self.aclose()
+
+
+class _AsyncVolumeUpload(VolumeUploader):
+    """``async with vol.files.upload() as up:`` or ``await vol.files.upload(fill)``."""
+
+    def __init__(self, files: "_AsyncVolumeFiles", fill: Optional[Callable[[VolumeUploader], Any]],
+                 overwrite: bool, concurrency: int):
+        super().__init__()
+        self._vf = files
+        self._fill = fill
+        self._overwrite = overwrite
+        self._concurrency = concurrency
+        self.result: Optional[Dict[str, Any]] = None
+
+    async def _go(self) -> Dict[str, Any]:
+        if self._fill is not None:
+            r = self._fill(self)
+            if asyncio.iscoroutine(r):
+                await r
+        self.result = await self._vf._run_upload(self, self._overwrite, self._concurrency)
+        return self.result
+
+    def __await__(self) -> Any:
+        return self._go().__await__()
+
+    async def __aenter__(self) -> "_AsyncVolumeUpload":
+        return self
+
+    async def __aexit__(self, exc_type: Any, *a: object) -> None:
+        if exc_type is None:
+            self.result = await self._vf._run_upload(self, self._overwrite, self._concurrency)
+
+
+class _AsyncVolumeFiles:
+    """Async twin of ``vol.files``."""
+
+    def __init__(self, vol: AsyncVolume):
+        self._v = vol
+        self._c = vol._c
+
+    async def list(self, path: str = "/", *, recursive: bool = False, at: Optional[str] = None,
+                   limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        while True:
+            r = await self._c.request("GET", f"{self._v._base}/files",
+                                      query=_files_query(path, recursive, at, limit, cursor))
+            out.extend(r.get("entries") or [])
+            cursor = r.get("next_cursor")
+            if limit is not None and len(out) >= limit:
+                return out[:limit]
+            if not cursor:
+                return out
+
+    async def stat(self, path: str, *, at: Optional[str] = None) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._v._base}/files/stat",
+                                          query={"path": _abs_path(path), "at": at}))
+
+    async def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
+                   length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
+        return bytes(await self._c.request("GET", f"{self._v._base}/files/content",
+                                           query={"path": _abs_path(path), "at": at},
+                                           headers=_range_header(offset, length), raw=True, timeout=timeout))
+
+    async def read_text(self, path: str, *, at: Optional[str] = None, encoding: str = "utf-8") -> str:
+        return (await self.read(path, at=at)).decode(encoding)
+
+    async def write(self, path: str, data: _Data, *, overwrite: bool = True, mode: Optional[int] = None,
+                    timeout: Optional[float] = None) -> Dict[str, Any]:
+        _abs_path(path)
+        body = data.encode() if isinstance(data, str) else bytes(data)
+        if len(body) > VOLUME_MAX_PUT_BYTES:
+            up = VolumeUploader().file(body, path, mode=mode)
+            r = await self._run_upload(up, overwrite, _BLOCK_PUT_CONCURRENCY)
+            r.update({"path": path, "size": len(body)})
+            return r
+        return dict(await self._c.request(
+            "PUT", f"{self._v._base}/files/content",
+            query={"path": path, "overwrite": "true" if overwrite else "false", "mode": _octal(mode)},
+            content=body, headers={"content-type": "application/octet-stream"},
+            timeout=timeout if timeout is not None else _LONG_CALL_S))
+
+    def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
+               concurrency: int = _BLOCK_PUT_CONCURRENCY) -> _AsyncVolumeUpload:
+        """``await vol.files.upload(lambda up: up.dir("./d", "/d"))``, or::
+
+            async with vol.files.upload(overwrite=True) as up:
+                up.file("./a.bin", "/a.bin")
+            print(up.result)
+        """
+        return _AsyncVolumeUpload(self, fill, overwrite, concurrency)
+
+    async def _run_upload(self, up: VolumeUploader, overwrite: bool, concurrency: int) -> Dict[str, Any]:
+        base = self._v._base
+        commits: List[Dict[str, Any]] = []
+        counts = [0, 0]
+        sem = asyncio.Semaphore(max(1, concurrency))
+        for i, batch in enumerate(_batches(up._files)):
+            hashes = await asyncio.gather(*(asyncio.to_thread(_hash_blocks, f) for f in batch))
+            body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite)
+            plan = await self._c.request("POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S)
+            uid = _resource_id_segment(plan["upload_id"], "upload id")
+
+            async def put(sha: str, where: _Where = where, uid: str = uid) -> None:
+                if sha not in where:
+                    raise PlatinumError(0, {"sha": sha}, f"server asked for block {sha} that is not in this upload",
+                                        "bad_request")
+                f, off, n = where[sha]
+                async with sem:
+                    chunk = await asyncio.to_thread(_read_slice, f, off, n)
+                    await self._c.request("PUT", f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}",
+                                          content=chunk, headers={"content-type": "application/octet-stream"})
+                counts[0] += 1
+                counts[1] += n
+
+            await asyncio.gather(*(put(s) for s in sorted(set(plan.get("missing") or []))))
+            attempt = 0
+            route = f"{base}/files/upload/{uid}/commit"
+            while True:
+                try:
+                    commits.append(await _async_commit_retry(
+                        lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S)))
+                    break
+                except PlatinumError as e:
+                    missing = _missing_from(e)
+                    if not missing or attempt >= 2:
+                        raise
+                    attempt += 1
+                    await asyncio.gather(*(put(s) for s in sorted(set(missing))))
+        if commits and commits[-1].get("head_commit_id"):
+            self._v._data["head_commit_id"] = commits[-1]["head_commit_id"]
+        return _upload_result(commits, len(up._files), counts[0], counts[1])
+
+    async def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", f"{self._v._base}/files/copy", json={
+            "src": _abs_path(src, "src"), "dst": _abs_path(dst, "dst"), "recursive": recursive, "overwrite": overwrite}))
+
+    async def move(self, src: str, dst: str, *, overwrite: bool = False) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", f"{self._v._base}/files/move", json={
+            "src": _abs_path(src, "src"), "dst": _abs_path(dst, "dst"), "overwrite": overwrite}))
+
+    async def remove(self, path: str, *, recursive: bool = False) -> Dict[str, Any]:
+        return dict(await self._c.request("DELETE", f"{self._v._base}/files",
+                                          query={"path": _abs_path(path), "recursive": _flag(recursive)}))
+
+
+class AsyncVolumeListing:
+    """``await dn.volumes.list()`` is the first page; ``async for v in
+    dn.volumes.list()`` walks every volume."""
+
+    def __init__(self, fetch: Callable[[Optional[str]], Any], before: Optional[str]):
+        self._fetch = fetch
+        self._before = before
+
+    async def page(self) -> VolumePage:
+        p: VolumePage = await self._fetch(self._before)
+        return p
+
+    def __await__(self) -> Any:
+        return self.page().__await__()
+
+    async def __aiter__(self) -> Any:
+        before = self._before
+        while True:
+            p = await self._fetch(before)
+            for v in p.volumes:
+                yield v
+            if not p.next_cursor or not p.volumes:
+                return
+            before = p.next_cursor
+
+
+class _AsyncTempVolume:
+    """``async with dn.volumes.temp() as vol:`` or ``vol = await dn.volumes.temp()``."""
+
+    def __init__(self, owner: "_AsyncVolumes"):
+        self._owner = owner
+        self._vol: Optional[AsyncVolume] = None
+
+    async def _create(self) -> AsyncVolume:
+        c = self._owner._c
+        v = AsyncVolume(c, await c.request("POST", "/v1/volumes", json={"temporary": True}))
+        v._start_heartbeat()
+        self._vol = v
+        return v
+
+    def __await__(self) -> Any:
+        return self._create().__await__()
+
+    async def __aenter__(self) -> AsyncVolume:
+        return await self._create()
+
+    async def __aexit__(self, *a: object) -> None:
+        if self._vol is not None:
+            await self._vol.aclose()
+
+
+class _AsyncVolumes:
+    def __init__(self, client: Any):
+        self._c = client
+
+    async def open(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
+
+    async def create(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+        _volume_segment(name)
+        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json={"name": name, **_sync_body(sync_mode)}))
+
+    async def set_sync_mode(self, name_or_id: str, sync_mode: str) -> AsyncVolume:
+        return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
+
+    async def get(self, name_or_id: str) -> AsyncVolume:
+        return AsyncVolume(self._c, await self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))
+
+    def list(self, *, limit: Optional[int] = None, before: Optional[str] = None,
+             include_temporary: bool = False) -> AsyncVolumeListing:
+        async def fetch(cursor: Optional[str]) -> VolumePage:
+            r = await self._c.request("GET", "/v1/volumes", query={
+                "limit": limit, "before": cursor, "include_temporary": _flag(include_temporary)})
+            return VolumePage([AsyncVolume(self._c, d) for d in r.get("volumes") or []], r.get("next_cursor"))
+        return AsyncVolumeListing(fetch, before)
+
+    async def delete(self, name_or_id: str, *, missing_ok: bool = False) -> None:
+        await self._c.request("DELETE", f"/v1/volumes/{_volume_segment(name_or_id)}",
+                              query={"missing_ok": _flag(missing_ok)})
+
+    async def rename(self, old_name: str, new_name: str) -> AsyncVolume:
+        _volume_segment(new_name)
+        return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(old_name)}",
+                                                          json={"name": new_name}))
+
+    def temp(self) -> _AsyncTempVolume:
+        return _AsyncTempVolume(self)
+
+    async def limits(self) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", "/v1/volumes/limits"))
+
+
+class AsyncSandboxVolume(SandboxVolume):
+    """Async twin of :class:`SandboxVolume`."""
+
+    async def info(self) -> Dict[str, Any]:  # type: ignore[override]
+        return dict(await self._c.request("GET", self._base))
+
+    async def commit(self, *, wait: bool = True) -> Dict[str, Any]:  # type: ignore[override]
+        return dict(await _async_commit_retry(lambda: self._c.request(
+            "POST", f"{self._base}/commit", json={"wait": wait}, timeout=_LONG_CALL_S)))
+
+    async def pull(self) -> Dict[str, Any]:  # type: ignore[override]
+        return dict(await _async_commit_retry(lambda: self._c.request(
+            "POST", f"{self._base}/pull", json={}, timeout=_LONG_CALL_S)))
+
+    async def detach(self, *, commit: bool = True) -> Dict[str, Any]:  # type: ignore[override]
+        return dict(await self._c.request("DELETE", self._base, query={"commit": "true" if commit else "false"},
+                                          timeout=_LONG_CALL_S))
+
+
+class _AsyncSandboxVolumes:
+    def __init__(self, sbx: Any):
+        self._c = sbx._c
+        self._id = sbx.id
+
+    async def attach(self, path: str, volume: Any) -> Dict[str, Any]:
+        return dict(await self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
+            json=_attach_body(path, volume), timeout=60.0))
+
+    async def detach(self, path: str, *, commit: bool = True) -> Dict[str, Any]:
+        return await self.get(path).detach(commit=commit)
+
+    async def list(self) -> List[Dict[str, Any]]:
+        r = await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes")
+        return list(r.get("mounts") or [])
+
+    def get(self, path: str) -> AsyncSandboxVolume:
+        """A handle for the mount at ``path`` (no request is made)."""
+        return AsyncSandboxVolume(self._c, self._id, path)

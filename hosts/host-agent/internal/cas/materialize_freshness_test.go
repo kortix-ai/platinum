@@ -61,6 +61,12 @@ type fakeS3 struct {
 	// which is the only place a test can inject "the sweep moved this object
 	// between the writer's HEAD and its refresh" — the race itself.
 	beforeCopy func(srcKey string)
+	// beforeGet runs before a GET is served, for the one thing a test cannot
+	// arrange from outside: an endpoint that ANSWERS but too slowly, so the
+	// caller's own deadline fires rather than the server returning a status.
+	// That is the only shape minio-go's internal 5xx retry cannot rescue.
+	beforeGet func(key string, n int)
+
 	// copyStatus, when non-zero, is returned for every server-side copy instead
 	// of performing it: the endpoint is answering, just not usefully. A refresh
 	// failing this way must be nothing more than a missed refresh.
@@ -245,8 +251,13 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && r.Method == http.MethodGet {
 		f.gets++
 	}
+	gets := f.gets
+	hook := f.beforeGet
 	mtime := f.mtimeLocked(key)
 	f.mu.Unlock()
+	if r.Method == http.MethodGet && hook != nil {
+		hook(key, gets)
+	}
 	if r.Method == http.MethodGet && strings.Contains(key, "/"+ChunkKeyPrefix+"/") {
 		n := atomic.AddInt64(&f.chunkInflight, 1)
 		for {

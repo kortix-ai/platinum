@@ -69,25 +69,6 @@ These are **deliberately absent**, and should stay absent:
 updated egress policy the sandbox's requests to that hostname fail closed until it is
 re-applied. The tool leads with that warning rather than reporting a clean success.
 
-### JuiceFS Shared Volumes
-
-When the organization enables the separate JuiceFS feature, volume lifecycle
-tools expose durable operation read/wait tools plus usage reconciliation. Restore is fork-only. Direct volume
-file tools explicitly require `driver: object_fuse` and refuse JuiceFS, so they
-cannot convert POSIX paths into object calls. When the independently gated
-Git-v1 capability is present, `volume_git_*` tools mirror only its public
-project/workspace operations and project usage reconciliation. A bounded Git
-read that does not finish returns retryable 503; MCP never returns a command
-receipt, repository path, remote, gitdir, or credential. See the
-[JuiceFS client parity guide](../../docs/juicefs-client-parity.md).
-
-Volume mutation tools take an optional `idempotency_key` UUID. When it is
-omitted, one is generated for that tool call and returned as `idempotency_key`
-in the result; a failed mutation request returns the key it sent the same way.
-Resend that exact key after a timeout, reconnect, or lost tool response to
-recover the same operation instead of starting a second one. Supply your own
-key when a retry must stay safe across an MCP server restart.
-
 Under `--confine-sandbox`, `secret_delete` is not registered (it revokes bindings org-wide)
 and `secret_get` shows only the confined sandbox's bindings.
 

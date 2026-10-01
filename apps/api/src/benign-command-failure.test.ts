@@ -35,7 +35,21 @@ describe('benign command failures', () => {
     expect(isDeferredDeleteFailure('sandbox.backup', deferred)).toBe(false);
   });
 
+  test('a volume refusal the user was told about is benign (prod 2026-09-25)', () => {
+    expect(isBenignCommandFailure('volume.pull',
+      'volume_busy: there are open files preventing the operation')).toBe(true);
+    expect(isBenignCommandFailure('volume.unmount', 'volume_busy: there are open files preventing the operation')).toBe(true);
+    expect(isBenignCommandFailure('volume.commit', 'read_only_mount: mount is read-only')).toBe(true);
+    expect(isBenignCommandFailure('volume.mount', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
+  });
+
   // ── everything below MUST still page ──────────────────────────────────────
+
+  test('a volume commit or pull that actually failed still pages', () => {
+    expect(isBenignCommandFailure('volume.commit', 'commit_failed: upload blocks: s3 503')).toBe(false);
+    expect(isBenignCommandFailure('volume.pull', 'commit_failed: head moved and merge failed')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.create', 'volume_busy: there are open files preventing the operation')).toBe(false);
+  });
 
   test('a real backup failure is NOT silenced', () => {
     expect(isBenignCommandFailure('sandbox.backup',

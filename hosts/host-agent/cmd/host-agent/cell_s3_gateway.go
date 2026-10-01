@@ -9,16 +9,11 @@ package main
 // request is SigV4-SIGNED — the secret IS the signing key, so there is nothing
 // to substitute after the fact. A signed request can only be RE-SIGNED.
 //
-// Which is already how this codebase solves the same problem for shared volumes
-// (shared_volume_write_gateway.go): the gateway holds the provider credential,
-// the client gets a locally-minted identity, and the client can therefore
-// neither learn nor use the provider endpoint directly.
-//
-// WHAT IS DIFFERENT HERE, and it is the whole reason this is a separate file:
-// the shared-volume gateway serves rclone, which runs on the HOST and reaches it
-// over loopback. A cell runner is in a GUEST, so this listener must be on the
-// bridge address — which every guest on the host can reach. Loopback cannot be
-// the boundary, so the IDENTITY is:
+// So the gateway holds the provider credential, the client gets a
+// locally-minted identity, and the client can therefore neither learn nor use
+// the provider endpoint directly. A cell runner is in a GUEST, so this listener
+// must be on the bridge address — which every guest on the host can reach.
+// Loopback cannot be the boundary, so the IDENTITY is:
 //
 //	per-sandbox access key + secret, minted at spawn, never shared;
 //	the key id resolves to a sandbox, which resolves to an ORG;

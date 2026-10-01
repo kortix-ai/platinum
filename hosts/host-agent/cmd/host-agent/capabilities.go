@@ -42,7 +42,6 @@ package main
 //                         shadowed /dev isn't safely auto-repairable mid-flight.
 //   data root writable  — rootfs reflinks + per-VM jail dirs land here.
 //   cloud-hypervisor    — the VMM binary; a broken install fails every spawn.
-//   virtiofsd           — per-sandbox /mnt/pt-share; CH's --fs hot-plug needs it.
 //   invm-agent          — the in-VM init; absent → guest never reaches vsock.
 //   guest vmlinux       — every spawn boots this exact kernel image.
 //
@@ -93,8 +92,6 @@ const (
 //	/dev/zero    1:5   — zero source; used for sparse fills / mmap-zero.
 //	/dev/random  1:8   — blocking entropy.
 //	/dev/urandom 1:9   — non-blocking entropy; guest + host RNG.
-//	/dev/fuse    10:229 — virtiofsd's FUSE channel; healed only if the device
-//	                      driver is present (see note below).
 //
 // QUARANTINE POLICY — critical vs. non-critical, reasoned per node:
 //
@@ -111,13 +108,6 @@ const (
 //	                 but keep the host schedulable: null/zero/urandom being briefly
 //	                 wrong is a warn-worthy anomaly, not a reason to fail every
 //	                 user session on the box. The next 30s cycle re-attempts.
-//
-// /dev/fuse is intentionally heal-if-present-only: unlike the misc-major (10)
-// nodes, fuse needs its module loaded to be meaningful; we modprobe it and, if
-// the node is still missing, we leave it (virtiofsd's own start would surface a
-// real FUSE outage). It is non-critical here for the same reason: not every
-// spawn mounts pt-share, and the dedicated virtiofsd presence check already
-// covers the binary.
 var coreCharNodes = []struct {
 	path         string
 	major, minor uint32
@@ -222,20 +212,13 @@ func verifyRuntimeCapabilities() error {
 		return fmt.Errorf("cloud-hypervisor not runnable: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// 5. virtiofsd present (Ubuntu 24.04 default path, then legacy path).
-	if _, e1 := os.Stat("/usr/libexec/virtiofsd"); e1 != nil {
-		if _, e2 := os.Stat("/usr/lib/virtiofsd"); e2 != nil {
-			return fmt.Errorf("virtiofsd missing: not at /usr/libexec/virtiofsd or /usr/lib/virtiofsd (sandbox /mnt/pt-share won't mount)")
-		}
-	}
-
-	// 6. invm-agent present — the in-VM init; absent → guest never reaches vsock.
+	// 5. invm-agent present — the in-VM init; absent → guest never reaches vsock.
 	invm := filepath.Join(dataRoot, "builds", "invm-agent")
 	if _, err := os.Stat(invm); err != nil {
 		return fmt.Errorf("invm-agent missing at %s: %w (the in-VM init is needed to bring up the guest)", invm, err)
 	}
 
-	// 7. Guest kernel image present + plausibly sized — every spawn boots it.
+	// 6. Guest kernel image present + plausibly sized — every spawn boots it.
 	kernelPath := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
 	if fi, err := os.Stat(kernelPath); err != nil || fi.Size() < 1024*1024 {
 		return fmt.Errorf("guest kernel %s missing or implausibly small: run `bash /opt/platinum/infra/scripts/get-vmlinux.sh %s`", kernelPath, kernelPath)
@@ -582,7 +565,7 @@ func capabilityWatcher(ctx context.Context) {
 // this function must never lose is the one the type system can enforce here.
 //
 // Everything boot-critical about the microVM path is already proven by
-// verifyRuntimeCapabilities above (kvm, TAP, cloud-hypervisor, virtiofsd,
+// verifyRuntimeCapabilities above (kvm, TAP, cloud-hypervisor,
 // invm-agent, guest kernel), and that guard self-quarantines the host when any
 // of it is lost — so a second "am I really a microVM host" judgement here would
 // be a worse copy of one that already exists.

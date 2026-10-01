@@ -26,10 +26,9 @@ export class PlatinumError extends Error {
     this.name = 'PlatinumError';
   }
 
-  /** The Idempotency-Key the failed request carried (volume lifecycle calls
-   *  always send one, minted by the SDK when you pass none). When the outcome
-   *  is unknown (a lost response, timeout or 5xx), resend the call with
-   *  `{ idempotencyKey: err.idempotencyKey }` to recover the same operation. */
+  /** The Idempotency-Key the failed request carried, when it sent one. When
+   *  the outcome is unknown (a lost response, timeout or 5xx), resend the call
+   *  with the same key to recover the same operation. */
   idempotencyKey?: string;
 }
 
@@ -103,17 +102,6 @@ export class PlatinumTimeoutError extends PlatinumError {
   }
 }
 
-/** A host has exhausted bounded same-operation recovery without proving a
- * completion or absence. The control-plane operation remains fenced; callers
- * must surface the attached safe operation record to an operator, not retry a
- * new mutation or assume rollback. */
-export class JuicefsManualRecoveryRequiredError extends PlatinumError {
-  constructor(public readonly operation: unknown) {
-    super(0, operation, 'JuiceFS operation requires manual recovery; its lifecycle fence remains active', 'juicefs_manual_recovery_required');
-    this.name = 'JuicefsManualRecoveryRequiredError';
-  }
-}
-
 /** The CONTROL PLANE cannot do an atomic replace: it has no
  *  `PUT /v1/sandboxes/{id}/files/atomic` route, so it answered the route itself
  *  with a 404.
@@ -147,6 +135,81 @@ export class PlatinumConnectionError extends PlatinumError {
   }
 }
 
+// ── Volumes: the closed error set, keyed on `code` ──
+//
+// Each one extends the status class it arrives as, so existing
+// `instanceof ConflictError` / `NotFoundError` checks keep matching.
+
+/** One process pinning a volume mount: an open fd, cwd, root, mmap or exe. */
+export interface VolumeHolder { pid: number; comm: string; kind: 'fd' | 'cwd' | 'root' | 'mmap' | 'exe' | string; path: string; }
+
+function bodyField<T>(body: unknown, key: string): T | undefined {
+  return body && typeof body === 'object' ? (body as Record<string, unknown>)[key] as T | undefined : undefined;
+}
+
+/** 404 `volume_not_found`. */
+export class VolumeNotFoundError extends NotFoundError {
+  constructor(status: number, body: unknown, message: string, code = 'volume_not_found') {
+    super(status, body, message, code);
+    this.name = 'VolumeNotFoundError';
+  }
+}
+
+/** 409 `volume_exists` — the name is taken (names are unique per org, case-insensitively). */
+export class VolumeExistsError extends ConflictError {
+  readonly volumeName?: string;
+  constructor(status: number, body: unknown, message: string, code = 'volume_exists') {
+    super(status, body, message, code);
+    this.name = 'VolumeExistsError';
+    this.volumeName = bodyField<string>(body, 'name');
+  }
+}
+
+/** 409 `volume_busy`. A pull or detach found processes holding the mount
+ *  (`holders`), or a volume delete found live mounts (`mounts`). */
+export class VolumeBusyError extends ConflictError {
+  readonly holders: VolumeHolder[];
+  readonly mounts: unknown[];
+  constructor(status: number, body: unknown, message: string, code = 'volume_busy') {
+    super(status, body, message, code);
+    this.name = 'VolumeBusyError';
+    this.holders = bodyField<VolumeHolder[]>(body, 'holders') ?? [];
+    this.mounts = bodyField<unknown[]>(body, 'mounts') ?? [];
+  }
+}
+
+/** 403 `quota_exceeded`. `limit` says which one: `volumes`, `bytes`, `stored_bytes` (history, tags and pending uploads), `tags` or `mounts`. */
+export class QuotaExceededError extends ForbiddenError {
+  readonly limit?: string;
+  readonly max?: number;
+  constructor(status: number, body: unknown, message: string, code = 'quota_exceeded') {
+    super(status, body, message, code);
+    this.name = 'QuotaExceededError';
+    this.limit = bodyField<string>(body, 'limit');
+    this.max = bodyField<number>(body, 'max');
+  }
+}
+
+/** 409 `read_only_mount` — commit on a mount attached read-only. */
+export class ReadOnlyMountError extends ConflictError {
+  constructor(status: number, body: unknown, message: string, code = 'read_only_mount') {
+    super(status, body, message, code);
+    this.name = 'ReadOnlyMountError';
+  }
+}
+
+/** 503 `commit_failed`. Always retryable; the SDK already retried a few times
+ *  before surfacing it. */
+export class CommitFailedError extends ServerError {
+  readonly retryable: boolean;
+  constructor(status: number, body: unknown, message: string, code = 'commit_failed',
+              public readonly retryAfterSeconds?: number) {
+    super(status, body, message, code);
+    this.name = 'CommitFailedError';
+    this.retryable = bodyField<boolean>(body, 'retryable') ?? true;
+  }
+}
+
 /** Build the right error subclass for an HTTP status. Folds the API's `code`
  *  and human `error` message into the Error message so logs are actionable
  *  without unpacking `.body`. */
@@ -163,6 +226,14 @@ export function errorFromResponse(
   const message = `${method} ${path} → ${status}`
     + (code ? ` [${code}]` : '')
     + (detail ? `: ${detail}` : '');
+  switch (code) {
+    case 'volume_not_found': return new VolumeNotFoundError(status, body, message, code);
+    case 'volume_exists':    return new VolumeExistsError(status, body, message, code);
+    case 'volume_busy':      return new VolumeBusyError(status, body, message, code);
+    case 'quota_exceeded':   return new QuotaExceededError(status, body, message, code);
+    case 'read_only_mount':  return new ReadOnlyMountError(status, body, message, code);
+    case 'commit_failed':    return new CommitFailedError(status, body, message, code, retryAfterSeconds);
+  }
   if (status === 400 || status === 422) return new ValidationError(status, body, message, code);
   if (status === 401) return new AuthenticationError(status, body, message, code);
   if (status === 403) return new ForbiddenError(status, body, message, code);

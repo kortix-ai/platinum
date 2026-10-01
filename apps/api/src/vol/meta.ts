@@ -1,0 +1,247 @@
+// Commit metadata sent inline with a commit (the fast commit path).
+//
+// A host that can (vol_v >= VOL_V_INLINE_META) sends the small objects of a
+// commit (image.json, index.bin, map segments, index and ino pages) in the
+// commit request itself instead of uploading them to S3 first. The CP rehashes
+// every body, stores it in volume_commit_meta inside the commit's CAS
+// transaction, and marks the commit meta_flushed=false. The same bytes then
+// reach S3 twice over: the host flushes them right after the ack and reports
+// POST /vol/commits/:id/meta-flushed, and the CP flushes whatever is still in
+// Postgres 30 s after the commit. Only then is commit.json written and the
+// bodies deleted. Until then every reader falls back to Postgres on an S3 miss
+// (GET /vol/meta/:kind/:sha for hosts, loadMetaBody here for GC), so the S3
+// byte formats never change and, once flushed, S3 alone rebuilds everything.
+
+import { createHash } from 'node:crypto';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { volumeCommitMeta, volumeCommits } from '../db/schema';
+import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
+import { volS3, commitDir, objKey, getObject, putObject, statObject, withS3Retry, type VolS3 } from './s3';
+import { captureMessage } from '../observability';
+
+/** The host vol capability version that sends inline metadata, pending blocks and serves volume.flush_l2. */
+export const VOL_V_INLINE_META = 2;
+/**
+ * Most metadata bytes one commit may carry inline (decoded). A map segment is
+ * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or
+ * three of them (the journal and the data), so this leaves room for those
+ * plus image.json and the index pages.
+ */
+export const META_INLINE_MAX_BYTES = 1024 * 1024;
+/** Most metadata objects one commit may carry inline. */
+export const META_INLINE_MAX_ENTRIES = 64;
+/** The CP flushes what the host has not reported flushed after this long. */
+export const META_FLUSH_AFTER_MS = 30_000;
+/** Unflushed metadata older than this stops the block sweep (fail closed). */
+export const META_UNFLUSHED_SWEEP_BLOCK_MS = 3_600_000;
+
+export type MetaKind = 'image' | 'index' | 'maps' | 'idx';
+export const META_KINDS: readonly MetaKind[] = ['image', 'index', 'maps', 'idx'];
+export type MetaEntry = { kind: MetaKind; sha: string; body: Uint8Array };
+
+export class MetaRejected extends Error {}
+
+const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+const magicOf = (b: Uint8Array) => (b.length >= 4 ? new TextDecoder().decode(b.subarray(0, 4)) : '');
+
+/**
+ * Decode and verify inline metadata. Every body is rehashed: its sha must be
+ * the one named, image.json must hash to the commit's imageSha and index.bin
+ * to its indexSha, and each must parse as what its kind says. A host never
+ * gets the CP to hold (or later write to S3) bytes under a name they do not
+ * hash to. Duplicates collapse. Throws MetaRejected on anything else.
+ */
+export function verifyInlineMeta(raw: Array<{ kind: string; sha: string; body: string }>, commit: { imageSha: string; indexSha: string }): MetaEntry[] {
+  if (raw.length > META_INLINE_MAX_ENTRIES) throw new MetaRejected(`inline metadata has ${raw.length} objects; at most ${META_INLINE_MAX_ENTRIES}`);
+  const out: MetaEntry[] = [];
+  const seen = new Set<string>();
+  let total = 0;
+  for (const e of raw) {
+    if (!META_KINDS.includes(e.kind as MetaKind)) throw new MetaRejected(`inline metadata kind ${e.kind} is not one of ${META_KINDS.join(', ')}`);
+    const kind = e.kind as MetaKind;
+    const body = new Uint8Array(Buffer.from(e.body, 'base64'));
+    total += body.length;
+    if (total > META_INLINE_MAX_BYTES) throw new MetaRejected(`inline metadata exceeds ${META_INLINE_MAX_BYTES} bytes`);
+    const got = sha256(body);
+    if (got !== e.sha) throw new MetaRejected(`inline ${kind} ${e.sha} hashes to ${got}`);
+    if (kind === 'image' && e.sha !== commit.imageSha) throw new MetaRejected(`inline image.json ${e.sha} is not the commit's imageSha ${commit.imageSha}`);
+    if (kind === 'index' && e.sha !== commit.indexSha) throw new MetaRejected(`inline index.bin ${e.sha} is not the commit's indexSha ${commit.indexSha}`);
+    try {
+      if (kind === 'image') parseImageJson(body);
+      else if (kind === 'index') parseIndexRoot(body);
+      else if (kind === 'maps') parseMapSegment(body);
+      else if (magicOf(body) !== 'PTVP' && magicOf(body) !== 'PTVN') throw new Error('not an index or ino page');
+    } catch (err: any) {
+      throw new MetaRejected(`inline ${kind} ${e.sha} does not parse: ${err?.message ?? err}`);
+    }
+    const key = `${kind}/${e.sha}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ kind, sha: e.sha, body });
+  }
+  return out;
+}
+
+/** Where one metadata object lives in S3: the commit dir for image/index, the org namespace otherwise. */
+export function metaKey(s3: VolS3, c: { orgId: string; volumeId: string; commitId: string }, kind: MetaKind, sha: string): string {
+  if (kind === 'image') return `${commitDir(s3.cfg, c.orgId, c.volumeId, c.commitId)}image.json`;
+  if (kind === 'index') return `${commitDir(s3.cfg, c.orgId, c.volumeId, c.commitId)}index.bin`;
+  return objKey(s3.cfg, c.orgId, kind, sha);
+}
+
+/** Insert inline metadata rows; the caller's transaction also inserts the commit. */
+export async function insertCommitMeta(tx: any, c: { commitId: string; volumeId: string; orgId: string }, entries: MetaEntry[]): Promise<void> {
+  if (!entries.length) return;
+  await tx.insert(volumeCommitMeta).values(entries.map((e) => ({
+    commitId: c.commitId, volumeId: c.volumeId, orgId: c.orgId, kind: e.kind, sha: e.sha, body: e.body,
+  }))).onConflictDoNothing();
+}
+
+/**
+ * A metadata body from Postgres by content: any row of the org with that kind
+ * and sha (the bytes are verified, so any row is the right one). image and
+ * index are scoped to the commit when given, since their S3 home is a commit
+ * dir. Null when none is held (flushed, or never inline).
+ */
+export async function loadMetaBody(orgId: string, kind: MetaKind, sha: string, commitId?: string | null): Promise<Uint8Array | null> {
+  const where = [eq(volumeCommitMeta.orgId, orgId), eq(volumeCommitMeta.kind, kind), eq(volumeCommitMeta.sha, sha)];
+  if (commitId && (kind === 'image' || kind === 'index')) where.push(eq(volumeCommitMeta.commitId, commitId));
+  const [row] = await db.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta).where(and(...where)).limit(1);
+  return row ? new Uint8Array(row.body) : null;
+}
+
+/**
+ * S3 first, then Postgres, then S3 once more: a flush that lands between the
+ * first two reads (PUT to S3, then delete the row) would otherwise look like
+ * a missing object.
+ */
+export async function readWithMetaFallback(s3: VolS3, key: string, orgId: string, kind: MetaKind, sha: string, commitId?: string | null): Promise<Uint8Array | null> {
+  return await getObject(s3, key)
+    ?? await loadMetaBody(orgId, kind, sha, commitId)
+    ?? await getObject(s3, key);
+}
+
+// ── flushing ──────────────────────────────────────────────────────────────
+
+type CommitMetaRef = { id: string; volumeId: string; orgId: string };
+
+/**
+ * Write a commit's held metadata to S3, then mark it flushed and drop the
+ * bodies, in that order. Idempotent: a commit already flushed is a no-op,
+ * and the same bytes written twice (the host's flush and this one) are the
+ * same object. Returns true once the commit is flushed.
+ */
+export async function flushCommitMeta(c: CommitMetaRef): Promise<boolean> {
+  const s3 = volS3();
+  if (!s3) return false;
+  const rows = await db.select().from(volumeCommitMeta).where(eq(volumeCommitMeta.commitId, c.id));
+  const ref = { orgId: c.orgId, volumeId: c.volumeId, commitId: c.id };
+  // Objects first, image.json and index.bin last: a reader that finds the
+  // commit's root in S3 finds everything it names there too.
+  const order = (k: string) => (k === 'image' || k === 'index' ? 1 : 0);
+  for (const pass of [0, 1]) {
+    await Promise.all(rows.filter((r) => order(r.kind) === pass).map((r) =>
+      withS3Retry(() => putObject(s3, metaKey(s3, ref, r.kind as MetaKind, r.sha), new Uint8Array(r.body)))));
+  }
+  return markMetaFlushed(c);
+}
+
+/**
+ * Mark a commit's metadata flushed and delete its bodies, then write the
+ * commit.json that was waiting for it. The caller has put (or verified)
+ * every object in S3.
+ */
+async function markMetaFlushed(c: CommitMetaRef): Promise<boolean> {
+  const flipped = await db.transaction(async (tx: any) => {
+    const r = await tx.update(volumeCommits).set({ metaFlushed: true })
+      .where(and(eq(volumeCommits.id, c.id), eq(volumeCommits.metaFlushed, false))).returning({ id: volumeCommits.id });
+    await tx.delete(volumeCommitMeta).where(eq(volumeCommitMeta.commitId, c.id));
+    return r.length > 0;
+  });
+  if (flipped) {
+    const { commitById, writeCommitJson } = await import('./commits');
+    const row = await commitById(c.id);
+    if (row && !row.s3Written) void writeCommitJson(row);
+  }
+  return true;
+}
+
+/**
+ * The host says it put a commit's inline metadata in S3. Trust is not needed:
+ * every held object is stat'ed in S3 first, and only when all are there is
+ * the commit marked flushed. A missing one answers false and the CP's own
+ * flush (flushPendingMeta) takes over.
+ */
+export async function hostReportedMetaFlushed(c: CommitMetaRef): Promise<boolean> {
+  const s3 = volS3();
+  if (!s3) return false;
+  const rows = await db.select({ kind: volumeCommitMeta.kind, sha: volumeCommitMeta.sha }).from(volumeCommitMeta)
+    .where(eq(volumeCommitMeta.commitId, c.id));
+  const ref = { orgId: c.orgId, volumeId: c.volumeId, commitId: c.id };
+  const present = await Promise.all(rows.map((r) => statObject(s3, metaKey(s3, ref, r.kind as MetaKind, r.sha)).then((st) => !!st)));
+  if (present.some((p) => !p)) return false;
+  return markMetaFlushed(c);
+}
+
+/**
+ * The CP's backstop: flush every commit whose metadata is still only in
+ * Postgres META_FLUSH_AFTER_MS after it was committed (the host crashed, or
+ * its flush failed). Eight commits at a time; a failure is left for the next
+ * tick and counted.
+ */
+export async function flushPendingMeta(limit = 500): Promise<{ flushed: number; failed: number }> {
+  const rows = await db.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId, orgId: volumeCommits.orgId })
+    .from(volumeCommits)
+    .where(and(eq(volumeCommits.metaFlushed, false), sql`${volumeCommits.createdAt} < now() - make_interval(secs => ${META_FLUSH_AFTER_MS / 1000})`))
+    .orderBy(asc(volumeCommits.createdAt)).limit(limit);
+  const out = { flushed: 0, failed: 0 };
+  let next = 0;
+  const worker = async () => {
+    while (next < rows.length) {
+      const c = rows[next++]!;
+      try { if (await flushCommitMeta(c)) out.flushed++; }
+      catch (e: any) {
+        out.failed++;
+        console.warn(`[vol] metadata flush ${c.id}: ${e?.message ?? e} (retried next tick)`);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, rows.length) }, worker));
+  if (out.failed) captureMessage('volume metadata flush failed', 'warning', { alertKey: 'vol_meta_flush_lag', failed: out.failed });
+  return out;
+}
+
+/** Flush now if needed: before the CP byte-copies a commit's image.json and index.bin (fork, restore). */
+export async function ensureMetaFlushed(c: CommitMetaRef & { metaFlushed?: boolean | null }): Promise<void> {
+  if (c.metaFlushed !== false) {
+    const [row] = await db.select({ f: volumeCommits.metaFlushed }).from(volumeCommits).where(eq(volumeCommits.id, c.id)).limit(1);
+    if (!row || row.f) return;
+  }
+  await flushCommitMeta(c);
+}
+
+/**
+ * Flush every commit of a volume whose metadata is still only in Postgres,
+ * oldest first. Before a host that cannot read the fallback (vol_v below
+ * VOL_V_INLINE_META, mid-rollout) is handed the volume: a later commit's
+ * image may name segments and pages an earlier unflushed commit holds.
+ */
+export async function flushVolumeMeta(volumeId: string): Promise<void> {
+  const rows = await db.select({ id: volumeCommits.id, volumeId: volumeCommits.volumeId, orgId: volumeCommits.orgId })
+    .from(volumeCommits).where(and(eq(volumeCommits.volumeId, volumeId), eq(volumeCommits.metaFlushed, false)))
+    .orderBy(asc(volumeCommits.createdAt));
+  for (const c of rows) await flushCommitMeta(c);
+}
+
+/** Shas of map segments and index pages still held in Postgres for an org (the sweep's live set). */
+export async function heldMetaShas(orgId: string): Promise<{ shas: Set<string>; maps: Uint8Array[] }> {
+  const rows = await db.select({ kind: volumeCommitMeta.kind, sha: volumeCommitMeta.sha }).from(volumeCommitMeta)
+    .where(and(eq(volumeCommitMeta.orgId, orgId), inArray(volumeCommitMeta.kind, ['maps', 'idx'])));
+  const shas = new Set(rows.map((r) => r.sha));
+  const mapRows = rows.some((r) => r.kind === 'maps')
+    ? await db.select({ body: volumeCommitMeta.body }).from(volumeCommitMeta)
+      .where(and(eq(volumeCommitMeta.orgId, orgId), eq(volumeCommitMeta.kind, 'maps')))
+    : [];
+  return { shas, maps: mapRows.map((r) => new Uint8Array(r.body)) };
+}

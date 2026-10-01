@@ -279,8 +279,7 @@ func stopSnapshotMatchesRefs(jailDir string, refs SnapRefs) bool {
 }
 
 // localStopSnapshotValid reports whether the jail holds a complete resumable
-// local pair, and whether that pair is a disk-only stop (including a memory
-// snapshot deliberately downgraded by markStopSnapDiskOnly).
+// local pair, and whether that pair is a disk-only stop.
 func localStopSnapshotValid(jailDir string) (valid, diskOnly bool) {
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	rootfs, err := os.Lstat(filepath.Join(jailDir, "rootfs.ext4"))

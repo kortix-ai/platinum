@@ -1,0 +1,201 @@
+//go:build linux
+
+package vold
+
+import (
+	"bytes"
+	"context"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+// memStore is an in-memory BlockStore.
+type memStore struct {
+	mu sync.Mutex
+	m  map[string][]byte
+}
+
+func (s *memStore) Get(_ context.Context, org, sha string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.m[org+"/"+sha]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (s *memStore) Put(_ context.Context, org string, raw []byte) (string, bool, error) {
+	h := sum(raw).String()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.m[org+"/"+h]; ok {
+		return h, false, nil
+	}
+	s.m[org+"/"+h] = append([]byte(nil), raw...)
+	return h, true, nil
+}
+
+func (s *memStore) Has(_ context.Context, org, sha string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[org+"/"+sha]
+	return ok, nil
+}
+
+func newTestMount(t *testing.T, size int64) *Mount {
+	t.Helper()
+	dir := t.TempDir()
+	l1, err := NewL1(filepath.Join(dir, "l1"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{cfg: Config{Store: &memStore{m: map[string][]byte{}}, Parallelism: 4, DataDir: dir}, l1: l1,
+		mounts: map[string]*Mount{}, raSem: make(chan struct{}, 8), l2: newL2Tier(context.Background(), nil), s3Queue: make(chan fastAckPut, 8)}
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	t.Cleanup(d.cancel)
+	mdir := filepath.Join(dir, "m")
+	if err := os.MkdirAll(mdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := d.newMount(mdir)
+	m.st = mountState{MountID: "vm_test", OrgID: "org", Generation: 1, NextEpoch: 2, DevID: -1, Epochs: []epochRec{{E: 1, State: epActive}}}
+	e, err := openEpoch(mdir, 1, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ls.Store(&layerSet{active: e, base: EmptyImage(size)})
+	return m
+}
+
+// commitOldest composes and stores the oldest frozen epoch, then merges it
+// into the base: the data half of commitEpoch, without the control plane.
+func commitOldest(t *testing.T, m *Mount) {
+	t.Helper()
+	e := m.oldestFrozen()
+	if e == nil {
+		return
+	}
+	base := m.ls.Load().base
+	next := base.Clone()
+	buf := make([]byte, BlockSize)
+	for _, blk := range e.bm.dirtyBlocks() {
+		sha, _, err := m.commitBlock(context.Background(), e, base, blk, buf, false)
+		if err != nil {
+			t.Fatalf("commit block %d: %v", blk, err)
+		}
+		next.Blocks[blk] = sha
+	}
+	m.mergeDown(e, next)
+}
+
+// TestLayeredWritesMatchModel drives the overlay stack (partial units, whole
+// units, discards, epoch switches, commits merged into the base) against a
+// flat byte model. Any divergence is data a commit would publish wrongly.
+func TestLayeredWritesMatchModel(t *testing.T) {
+	const size = 8 * BlockSize
+	type op struct {
+		kind string // write | zero | switch | commit
+		off  int64
+		n    int64
+	}
+	fixed := []struct {
+		name string
+		ops  []op
+	}{
+		{"partial unit then commit", []op{{"write", 512, 512}, {"switch", 0, 0}, {"commit", 0, 0}}},
+		{"straddles units and blocks", []op{{"write", BlockSize - 1536, 8192}, {"switch", 0, 0}, {"commit", 0, 0}, {"write", BlockSize - 512, 1024}}},
+		{"write over frozen epoch", []op{{"write", 0, 3 * UnitSize}, {"switch", 0, 0}, {"write", 1024, 512}, {"switch", 0, 0}, {"commit", 0, 0}, {"commit", 0, 0}}},
+		{"discard then partial write", []op{{"write", 0, BlockSize}, {"switch", 0, 0}, {"commit", 0, 0}, {"zero", 0, 2 * UnitSize}, {"write", 512, 512}}},
+		{"partial discard", []op{{"write", 4096, 16384}, {"zero", 5000, 9000}, {"switch", 0, 0}, {"commit", 0, 0}}},
+		{"whole block zero becomes a hole", []op{{"write", BlockSize, BlockSize}, {"switch", 0, 0}, {"commit", 0, 0}, {"zero", BlockSize, BlockSize}, {"switch", 0, 0}, {"commit", 0, 0}}},
+	}
+	rng := rand.New(rand.NewSource(7))
+	var random []op
+	kinds := []string{"write", "write", "write", "zero", "switch", "commit"}
+	for i := 0; i < 400; i++ {
+		k := kinds[rng.Intn(len(kinds))]
+		off := int64(rng.Intn(size/512)) * 512
+		n := int64(rng.Intn(64)+1) * 512
+		if rng.Intn(4) == 0 {
+			n = int64(rng.Intn(3)+1) * BlockSize / 2
+		}
+		if off+n > size {
+			n = size - off
+		}
+		random = append(random, op{k, off, n})
+	}
+	fixed = append(fixed, struct {
+		name string
+		ops  []op
+	}{"random", append(random, op{"switch", 0, 0}, op{"commit", 0, 0}, op{"commit", 0, 0})})
+
+	for _, tc := range fixed {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newTestMount(t, size)
+			model := make([]byte, size)
+			ctx := context.Background()
+			fill := byte(1)
+			for i, o := range tc.ops {
+				switch o.kind {
+				case "write":
+					p := bytes.Repeat([]byte{fill}, int(o.n))
+					for j := range p {
+						p[j] ^= byte(j * 31)
+					}
+					fill++
+					if err := m.writeAt(ctx, p, o.off); err != nil {
+						t.Fatalf("op %d write: %v", i, err)
+					}
+					copy(model[o.off:], p)
+				case "zero":
+					if err := m.zeroRange(ctx, o.off, o.n); err != nil {
+						t.Fatalf("op %d zero: %v", i, err)
+					}
+					clear(model[o.off : o.off+o.n])
+				case "switch":
+					if _, err := m.switchEpoch(false); err != nil {
+						t.Fatalf("op %d switch: %v", i, err)
+					}
+				case "commit":
+					commitOldest(t, m)
+				}
+				// A sector-aligned probe around the op, then the whole image.
+				lo := max(0, o.off-UnitSize) &^ 511
+				hi := min(int64(size), o.off+o.n+UnitSize)
+				got := make([]byte, hi-lo)
+				if err := m.readAt(ctx, got, lo); err != nil {
+					t.Fatalf("op %d read: %v", i, err)
+				}
+				if !bytes.Equal(got, model[lo:hi]) {
+					t.Fatalf("op %d (%s %d+%d): read diverges from model", i, o.kind, o.off, o.n)
+				}
+			}
+			got := make([]byte, size)
+			if err := m.readAt(ctx, got, 0); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, model) {
+				t.Fatal("final image diverges from model")
+			}
+			// Everything committed: the base alone must equal the model.
+			for len(m.ls.Load().frozen) > 0 {
+				commitOldest(t, m)
+			}
+			if _, err := m.switchEpoch(false); err != nil {
+				t.Fatal(err)
+			}
+			commitOldest(t, m)
+			base := &layerSet{base: m.ls.Load().base}
+			if err := base.readAt(ctx, m, got, 0, true); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, model) {
+				t.Fatal("committed base diverges from model")
+			}
+		})
+	}
+}

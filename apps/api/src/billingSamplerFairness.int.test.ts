@@ -27,6 +27,7 @@ let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
 const SBX: string[] = [];
 let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
+let cursorSnapshot: Array<{ value: unknown; updated_by: string; updated_at: string }> = [];
 /** Watermarks this suite closed out so the rotation arithmetic is about ITS
  *  fleet, restored in afterAll. */
 let quiesced: string[] = [];
@@ -83,7 +84,9 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
-                              FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
+                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
+  cursorSnapshot = await pg`SELECT value, updated_by, updated_at::text AS updated_at
+                              FROM region_state WHERE key = ${CURSOR_KEY}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
   await pg`DELETE FROM region_state WHERE key = ${CURSOR_KEY}`;
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSamplerFairness.int');
@@ -117,6 +120,11 @@ afterAll(async () => {
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
   }
   await loadConfig();
+  await pg`DELETE FROM region_state WHERE key = ${CURSOR_KEY}`;
+  for (const row of cursorSnapshot) {
+    await pg`INSERT INTO region_state (key, value, updated_by, updated_at)
+             VALUES (${CURSOR_KEY}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
+  }
   await pg.end();
 });
 
@@ -180,4 +188,17 @@ dbTest('a shape that can meter nothing is not a candidate', async () => {
   await sampleUptime(undefined, undefined, { batch: 1, maxBatches: 1 });
 
   expect((await billedIds()).has(real)).toBe(true);
+});
+
+dbTest('a scoped settlement ignores and preserves a fleet cursor beyond its fixtures', async () => {
+  const id = await seed();
+  await pg!`INSERT INTO region_state (key, value, updated_by, updated_at)
+           VALUES (${CURSOR_KEY}, '"zzzz_after_all_sandboxes"'::jsonb, 'fairness-fixture', now())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+
+  await sampleUptime(undefined, { orgId: ORG });
+
+  expect((await billedIds()).has(id)).toBe(true);
+  const [cursor] = await pg!`SELECT value #>> '{}' AS value FROM region_state WHERE key = ${CURSOR_KEY}`;
+  expect(cursor.value).toBe('zzzz_after_all_sandboxes');
 });

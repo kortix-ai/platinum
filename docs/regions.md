@@ -8,7 +8,7 @@ A region is the location where a sandbox runs. Each region pools one or more dat
 
 ## List regions
 
-The response includes only regions with free capacity for a new sandbox.
+The response includes regions enabled for your organization with ready capacity. EU remains enabled by default. US requires an organization grant.
 
 ```ts
 const regions = await client.regions.list();
@@ -40,8 +40,6 @@ The region is fixed at create. You cannot move a sandbox to another region.
 
 If the region has no capacity for the requested shape, create fails. Retry with another region or a smaller shape.
 
-A [volume](volumes.md) pins placement. An attached volume ties the sandbox to the host that holds the volume. This overrides the `region` you pass.
-
 Pass `region` on [sandbox create](sandboxes.md).
 
 ```ts
@@ -66,8 +64,18 @@ curl -s -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 | You pass | Placement |
 |---|---|
 | A known region | Any datacenter in that region with capacity |
-| Nothing | The template's region if set, else any region |
+| Nothing | The template's region if set, else the serving region |
 
 The sandbox object carries the assigned `region`. Read it with [sandbox get](sandboxes.md).
+
+## One client across regions
+
+Use the same dashboard, API entry point, and credentials for both regions. Select US when you create a sandbox or build a template.
+
+Organizations enabled for multiple regions receive a combined sandbox list. The dashboard names regions that fail to respond. EU-only lists stay local.
+
+SDK sandbox handles use the returned `api_url` automatically. Raw WebSocket clients must connect to that origin. Templates must be available in the selected region.
+
+For build-context uploads, pass the same `region` to `/v1/templates/from-build/presign` and `/v1/templates/from-build`.
 
 Full endpoint schemas: [API reference](/docs/api).

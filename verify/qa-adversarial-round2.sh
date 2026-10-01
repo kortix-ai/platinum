@@ -1,7 +1,7 @@
 #!/bin/bash
 # qa-adversarial-round2.sh — second QA pass on the deeper attack surfaces
 # we didn't cover in round 1: egress firewall, quota/429, WebSocket preview
-# URL, reconciler kill-9 recovery, volume lifecycle, pause-during-exec.
+# URL, reconciler kill-9 recovery, pause-during-exec.
 #
 # Same conventions as qa-adversarial.sh: PASS/FAIL/BUG/SKIP tally.
 
@@ -15,11 +15,9 @@ H2_ID=host_01KRH0E7EYE0D87VM5GG79556K
 
 PASS=0; FAIL=0; BUG=0; SKIP=0
 DEL_FILE=$(mktemp)
-VOL_FILE=$(mktemp)
 trap '
   while read -r s; do [ -n "$s" ] && curl -fsS -X DELETE -H "$H" "$API/v1/sandboxes/$s" -o /dev/null & done < "$DEL_FILE"; wait
-  while read -r v; do [ -n "$v" ] && curl -fsS -X DELETE -H "$H" "$API/v1/volumes/$v" -o /dev/null & done < "$VOL_FILE"; wait
-  rm -f "$DEL_FILE" "$VOL_FILE"
+  rm -f "$DEL_FILE"
 ' EXIT
 
 pass() { printf "  PASS  %-55s %s\n" "$1" "${2:-}"; PASS=$((PASS+1)); }
@@ -258,92 +256,6 @@ if [ -n "$SBX_J" ]; then
   fi
 else
   skip "J.* kill-9" "couldn't land any spawn on h2 in 8 tries"
-fi
-
-# ────────────────────────────────────────────────────────────────────
-# §K · Volume lifecycle
-# ────────────────────────────────────────────────────────────────────
-sec "§K · volume lifecycle (attach / data integrity / detach)"
-
-# K.0 create volume
-VR=$(api_post "/v1/volumes" '{"name":"qa-vol-'$$'","size_gb":1,"region":"fr-par"}')
-VID=$(echo "$VR" | jq -r '.id // empty')
-if [ -z "$VID" ]; then
-  skip "K.* volume tests" "create failed: $VR"
-else
-  pass "K.0 create volume" "$VID"
-  echo "$VID" >> "$VOL_FILE"
-
-  # Wait for available
-  for _ in $(seq 1 30); do
-    S=$(api_get "/v1/volumes/$VID" | jq -r '.state // "?"')
-    [ "$S" = "available" ] && break
-    sleep 1
-  done
-
-  if [ "$S" != "available" ]; then
-    skip "K.1+ volume not available" "state=$S"
-  else
-    # K.1 spawn sandbox A with volume attached
-    SBX_K1=$(api_post /v1/sandboxes "{\"snapshot\":\"pt-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}" | jq -r '.id // empty')
-    if [ -n "$SBX_K1" ]; then
-      echo "$SBX_K1" >> "$DEL_FILE"
-      if wait_running "$SBX_K1" >/dev/null; then
-        pass "K.1 spawn sbx with volume attached" "$SBX_K1"
-
-        # K.2 write a unique marker to the mounted volume
-        MARK="qa-vol-marker-$$-$(date +%s)"
-        R=$(exec_in "$SBX_K1" "[\"sh\",\"-c\",\"mountpoint /mnt/data 2>&1; echo $MARK > /mnt/data/marker.txt; sync; cat /mnt/data/marker.txt\"]" 6000)
-        if echo "$R" | grep -q "$MARK"; then
-          pass "K.2 mount + write + read back marker" "$MARK"
-        else
-          bug "K.2 volume write/read" "$(echo $R | head -c 200)"
-        fi
-
-        # K.3 try to attach the same volume to another sandbox while still in use
-        SBX_K2_TRY=$(api_post /v1/sandboxes "{\"snapshot\":\"pt-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}")
-        ID2=$(echo "$SBX_K2_TRY" | jq -r '.id // empty')
-        ERR2=$(echo "$SBX_K2_TRY" | jq -r '.error // empty')
-        if [ -z "$ID2" ] && [ -n "$ERR2" ]; then
-          pass "K.3 double-attach rejected" "$ERR2"
-        else
-          bug "K.3 SAME volume attached to 2 sandboxes" "ids=$SBX_K1, $ID2"
-          [ -n "$ID2" ] && echo "$ID2" >> "$DEL_FILE"
-        fi
-
-        # K.4 delete K.1, then attach to K.2 and read back the marker
-        api_del "/v1/sandboxes/$SBX_K1" >/dev/null
-        sleep 5
-        # Wait for volume to become available again
-        for _ in $(seq 1 30); do
-          S=$(api_get "/v1/volumes/$VID" | jq -r '.state // "?"')
-          [ "$S" = "available" ] && break
-          sleep 1
-        done
-        if [ "$S" = "available" ]; then
-          SBX_K2=$(api_post /v1/sandboxes "{\"snapshot\":\"pt-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}" | jq -r '.id // empty')
-          if [ -n "$SBX_K2" ]; then
-            echo "$SBX_K2" >> "$DEL_FILE"
-            wait_running "$SBX_K2" >/dev/null
-            R=$(exec_in "$SBX_K2" '["cat","/mnt/data/marker.txt"]' 5000)
-            if echo "$R" | grep -q "$MARK"; then
-              pass "K.4 detach+reattach: data persisted" "$MARK"
-            else
-              bug "K.4 volume data lost on re-attach" "$(echo $R | head -c 150)"
-            fi
-          else
-            fail "K.4 second sandbox spawn" "no id"
-          fi
-        else
-          fail "K.4 volume didn't return to available" "state=$S"
-        fi
-      else
-        fail "K.1 sbx didn't reach running" ""
-      fi
-    else
-      fail "K.1 spawn with volume" "no id"
-    fi
-  fi
 fi
 
 # ────────────────────────────────────────────────────────────────────

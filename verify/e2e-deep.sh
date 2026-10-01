@@ -5,11 +5,11 @@
 #   - state-machine violations (stop a stopped sandbox; delete twice)
 #   - capacity leaks (spawn+delete N times; host.cpu_allocated should return)
 #   - cross-org isolation (admin vs session-scoped)
-#   - file/share boundary conditions (path traversal, big files, binary)
+#   - file boundary conditions (path traversal, big files, binary)
 #   - concurrent-op races (5 parallel /delete on same sbx → one wins)
 #   - network cleanup (TAP and IP recycled on delete)
 #   - input validation (cpu=0, oversize metadata)
-#   - cleanup invariants (no orphan host_commands, no orphan volumes)
+#   - cleanup invariants (no orphan host_commands)
 #
 # We side-check via SSH to prod (CP box + a sandbox host) for the things
 # the API alone can't tell us.
@@ -71,11 +71,9 @@ skip() { SKIPPED=$((SKIPPED+1)); printf "  \033[33m~\033[0m %-60s  %s\n" "$1" "$
 hr()   { printf "\n\033[1m── %s ──\033[0m\n" "$1"; }
 
 declare -a SBX_TO_DEL=()
-declare -a VOL_TO_DEL=()
 cleanup() {
   hr "cleanup"
   for s in "${SBX_TO_DEL[@]:-}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s" || true; done
-  for v in "${VOL_TO_DEL[@]:-}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v"   >/dev/null 2>&1 && echo "  rm vol $v" || true; done
 }
 trap cleanup EXIT
 
@@ -482,9 +480,9 @@ else
 fi
 
 # ════════════════════════════════════════════════════════════════════
-# F. FILES + SHARE BOUNDARY (5) — uses fixture SBX
+# F. FILES BOUNDARY — uses fixture SBX
 # ════════════════════════════════════════════════════════════════════
-hr "F. files + share boundary"
+hr "F. files boundary"
 wait_for_state "$SBX" running 60 || echo "  ↳ fixture sbx not running"
 
 # 23. PUT 10 MB binary, GET back, bytewise equal
@@ -502,39 +500,6 @@ else
 fi
 rm -f /tmp/big-$RUN.bin /tmp/back-$RUN.bin
 
-# ASK THE ENDPOINT, NOT A FLAG. These three exercise the virtio-fs per-sandbox
-# share, whose routes are commented out in apps/api/src/api/sandboxes.ts
-# ("DISABLED 2026-07-15 ... NOT registered"). This used to be gated on
-# flags.shared_volumes_enabled, which is a DIFFERENT feature — JuiceFS shared
-# volumes — and when that flag was turned on fleet-wide these three started
-# running against a feature that does not exist and reported the region broken.
-# A capability check asks the deployment what it actually serves, and starts
-# passing by itself the day someone uncomments the routes.
-SHARE_PROBE=$(curl -sS -o /dev/null -w '%{http_code}' -H "$H" "$API/v1/sandboxes/$SBX/share/info" 2>/dev/null || echo 000)
-if [ "$SHARE_PROBE" = "404" ] || [ "$SHARE_PROBE" = "000" ]; then
-  SHARES_ON=0; SHARE_WHY="virtio-fs share routes are not registered in this build (share/info -> $SHARE_PROBE)"
-else
-  SHARES_ON=1
-fi
-
-# 24. share PUT 10 MB to virtio-fs, GET back, bytewise equal
-if [ "${SHARES_ON:-0}" = "0" ]; then
-  skip "24. share PUT/GET ${SIZE_MB}MB roundtrip" "$SHARE_WHY"
-else
-dd if=/dev/urandom of=/tmp/share-$RUN.bin bs=1M count=$SIZE_MB 2>/dev/null
-orig_hash=$(shasum -a 256 /tmp/share-$RUN.bin | awk '{print $1}')
-http_code -X POST -H "$H" --data-binary @/tmp/share-$RUN.bin "$API/v1/sandboxes/$SBX/share/put?path=big-$RUN.bin" > /tmp/scode.tmp
-scode=$(cat /tmp/scode.tmp); rm /tmp/scode.tmp
-curl -sS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=big-$RUN.bin" -o /tmp/share-back-$RUN.bin
-back_hash=$(shasum -a 256 /tmp/share-back-$RUN.bin 2>/dev/null | awk '{print $1}')
-if [ "$scode" = "200" ] && [ "$orig_hash" = "$back_hash" ]; then
-  ok "24. share PUT/GET ${SIZE_MB}MB roundtrip" "sha256 match"
-else
-  nope "24. share PUT/GET ${SIZE_MB}MB roundtrip" "s=$scode orig=${orig_hash:0:12} back=${back_hash:0:12}"
-fi
-rm -f /tmp/share-$RUN.bin /tmp/share-back-$RUN.bin
-fi
-
 # 25. NUL in files path → 400 (real injection vector unlike `..` which just
 #     resolves to a guest absolute path; the guest IS the security boundary).
 code=$(http_code -H "$H" "$API/v1/sandboxes/$SBX/files?path=/tmp/x%00y")
@@ -542,15 +507,6 @@ if [ "$code" = "400" ] || [ "$code" = "404" ]; then
   ok "25. NUL in files path rejected" "code=$code"
 else
   nope "25. NUL in files path rejected" "got $code"
-fi
-
-# 26. share path traversal: `..` escapes share root (HIGHER stakes — share
-#     root is host-mirrored). Either 400 or 404-after-sanitisation is OK.
-code=$(http_code -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=../etc/passwd")
-if [ "$code" = "400" ] || [ "$code" = "404" ]; then
-  ok "26. share '..' traversal rejected/sanitised" "code=$code"
-else
-  nope "26. share '..' traversal" "got $code (escaped share root?)"
 fi
 
 # 27. read non-existent file → 404
@@ -612,11 +568,6 @@ hr "H. database integrity"
 if ghosts=$(db_count "SELECT count(*) FROM host_commands c WHERE c.sandbox_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = c.sandbox_id)"); then
   [ "$ghosts" = "0" ] && ok "30. no ghost host_commands" "count=0" || nope "30. no ghost host_commands" "$ghosts ghosts (reconciler should sweep)"
 else skip "30. no ghost host_commands" "$DB_WHY"; fi
-
-# 31. no volumes stuck in 'pending' older than 10 min
-if stuck_vols=$(db_count "SELECT count(*) FROM volumes WHERE state='pending' AND created_at < now() - interval '10 minutes'"); then
-  [ "$stuck_vols" = "0" ] && ok "31. no orphan pending volumes" "count=0" || nope "31. no orphan pending volumes" "$stuck_vols stuck"
-else skip "31. no orphan pending volumes" "$DB_WHY"; fi
 
 # 32. no in_progress host_commands older than 2 * max(visibility_timeout_s)
 if stuck_cmd=$(db_count "SELECT count(*) FROM host_commands WHERE status='in_progress' AND COALESCE(picked_at, created_at) < now() - interval '1 hour'"); then
@@ -722,7 +673,7 @@ done
 # Failure to actually re-enter running state used to slip past — both
 # cap_allocated and sum collapsed to 0 (sandbox stopped + dropped from
 # active) and the test reported "consistent". Gate the invariant on a
-# real running state so downstream exec/fork/share probes don't cascade
+# real running state so downstream exec/fork probes don't cascade
 # on a left-stopped fixture.
 if ! wait_for_state "$SBX" running 90; then
   nope "36. stop+start: capacity accounting" "sandbox failed to re-enter running after start"
@@ -868,40 +819,6 @@ if [ "$total" -ge 5 ] && [ "$distinct" -eq "$total" ]; then
   ok "42. warm-pool claim race — 5 distinct sandboxes" "n=$total distinct=$distinct"
 else
   nope "42. warm-pool claim race" "n=$total distinct=$distinct (DOUBLE-CLAIM BUG)"
-fi
-
-# 43. share — host PUT immediately visible inside guest via exec
-if [ "${SHARES_ON:-0}" = "0" ]; then
-  skip "43. share host->guest visibility (virtio-fs)" "$SHARE_WHY"
-else
-SH_KEY="visible-from-guest-$RUN"
-http_code -X POST -H "$H" --data-binary "$SH_KEY" "$API/v1/sandboxes/$SBX/share/put?path=visibility-test.txt" >/dev/null
-sleep 1
-guest_read=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d '{"cmd":["cat","/mnt/pt-share/visibility-test.txt"],"timeout_ms":5000}' \
-  "$API/v1/sandboxes/$SBX/exec")
-if printf '%s' "$guest_read" | grep -q "$SH_KEY"; then
-  ok "43. share host→guest visibility (virtio-fs)" "guest reads what host wrote"
-else
-  nope "43. share host→guest visibility" "guest=$(echo $guest_read | head -c100)"
-fi
-fi
-
-# 44. share — guest writes via exec, host reads via /share/get
-if [ "${SHARES_ON:-0}" = "0" ]; then
-  skip "44. share guest->host visibility (virtio-fs)" "$SHARE_WHY"
-else
-GUEST_KEY="written-by-guest-$RUN"
-curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"cmd\":[\"sh\",\"-c\",\"echo -n '$GUEST_KEY' > /mnt/pt-share/from-guest.txt\"],\"timeout_ms\":5000}" \
-  "$API/v1/sandboxes/$SBX/exec" >/dev/null
-sleep 1
-host_read=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=from-guest.txt")
-if [ "$host_read" = "$GUEST_KEY" ]; then
-  ok "44. share guest→host visibility (virtio-fs)" "host reads what guest wrote"
-else
-  nope "44. share guest→host visibility" "host=$host_read"
-fi
 fi
 
 # 45. metadata round-trip with special chars (emoji, quotes, slashes)

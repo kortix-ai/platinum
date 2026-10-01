@@ -531,6 +531,21 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
 });
 
 describe('cross-host resume: concurrency', () => {
+  for (const state of ['starting', 'unarchiving', 'migrating']) {
+    dbTest(`a resume observing an existing ${state} claim returns the typed conflict`, async () => {
+      const src = await readyHost(uniqFamily());
+      const id = await stoppedSbx(src);
+      await pg!`UPDATE sandboxes SET state = ${state} WHERE id = ${id}`;
+      const before = await hostAlloc(src);
+      const response = await resume(id);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: 'in_progress', state });
+      expect((await sbxRow(id)).state).toBe(state);
+      expect(await hostAlloc(src)).toEqual(before);
+      expect(await cmdOps(src)).toEqual([]);
+    });
+  }
+
   dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {
     // The claim at the top of /resume is the serializer. One caller owns the
     // fail-closed decision; the other gets 409, and neither books the invalid

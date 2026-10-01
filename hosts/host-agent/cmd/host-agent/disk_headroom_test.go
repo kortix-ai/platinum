@@ -180,8 +180,25 @@ func TestWarmerThrottlesOnHeadroom(t *testing.T) {
 	}
 	closure := src[i:]
 	closure = closure[:strings.Index(closure, "}, casMat)")]
-	if !strings.Contains(closure, "dataDiskBelowHeadroom()") {
-		t.Fatal("cas-warmer throttle does not stop prefetch at the headroom floor")
+	if !strings.Contains(closure, "warmerDisk.throttle()") {
+		t.Fatal("cas-warmer throttle does not stop optional prefetch before reclaim")
+	}
+}
+
+func TestWarmerDiskGatePressureAndRecovery(t *testing.T) {
+	g := &warmerDiskGate{}
+	for _, step := range []struct {
+		used          int
+		known, paused bool
+	}{
+		{79, true, false}, {80, true, true}, {79, true, true},
+		{76, true, true}, {0, false, true}, {75, true, false},
+		{0, false, true}, {76, true, false}, {95, true, true},
+		{65, true, false},
+	} {
+		if got := g.update(step.used, step.known); got != step.paused {
+			t.Fatalf("used=%d known=%t: paused=%t want %t", step.used, step.known, got, step.paused)
+		}
 	}
 }
 

@@ -155,7 +155,7 @@ assert_endpoint GET "/health" "20" \
 # Tests prove core flows. Suite was renamed e2e-30 / e2e-deep / wave-*
 # from the original full-e2e + snap-restore split; check the new names.
 [ -f "$ROOT/verify/e2e-30.sh" ] && [ -f "$ROOT/verify/e2e-deep.sh" ] && [ -f "$ROOT/verify/qa-adversarial.sh" ] \
-  && pass "Verify scripts present (e2e-30 + e2e-deep + qa-adversarial + p1-wave* + p3-virtiofs)" \
+  && pass "Verify scripts present (e2e-30 + e2e-deep + qa-adversarial + p1-wave*)" \
   || fail "Verify scripts"
 
 # ═══════════════════════════════════════════════════════════════════

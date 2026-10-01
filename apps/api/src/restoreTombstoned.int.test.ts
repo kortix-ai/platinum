@@ -61,25 +61,15 @@ process.env.PT_S3_ENDPOINT   = S3_ENDPOINT;
 process.env.PT_S3_BUCKET     = 'pt-test';
 process.env.PT_S3_ACCESS_KEY = 'k';
 process.env.PT_S3_SECRET_KEY = 's';
-process.env.PT_VOLUME_S3_ENDPOINT = S3_ENDPOINT;
-process.env.PT_VOLUME_S3_REGION = 'test-region';
-process.env.PT_VOLUME_S3_BUCKET = 'pt-shared-test';
-process.env.PT_VOLUME_S3_PREFIX = 'shared-volumes-test';
-process.env.PT_VOLUME_S3_ACCESS_KEY = 'volume-k';
-process.env.PT_VOLUME_S3_SECRET_KEY = 'volume-s';
 
 const { sandboxesRoute } = await import('./api/sandboxes');
-const { K, cfgJson, loadConfig, resetConfig, setConfig } = await import('./config');
-const { configuredSharedVolumeFingerprint } = await import('./sharedVolumeHostCapability');
 
 let pg: ReturnType<typeof postgres> | null = null;
 const P = process.pid;
 const PREFIX = `sbx_tombstone_${P}_`;
-const VOLUME_PREFIX = `vol_tombstone_${P}_`;
 const HOST_DEAD = `host_tombstone_${P}_dead`;
 const HOST_LIVE = `host_tombstone_${P}_live`;
 let ORG_A = '', ORG_B = '', TPL = '';
-const originalConfig = new Map<string, { present: boolean; value: unknown }>();
 
 // The caller. Role 'org' — NOT 'admin': orgScope() resolves to `true` for the
 // bare ADMIN_TOKEN super-admin, which would make every cross-tenant assertion
@@ -143,8 +133,6 @@ beforeAll(async () => {
               SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
                   cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
                   proxy_reachable = true, last_heartbeat = now(),
-                  shared_volume_v = 1,
-                  shared_volume_config_fingerprint = ${configuredSharedVolumeFingerprint()},
                   metadata = jsonb_build_object(
                     'cpu_used_pct', 1.0::float,
                     'diskUsage', jsonb_build_object(
@@ -154,19 +142,6 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET state = 'lost' WHERE id <> ${HOST_LIVE} AND state NOT IN ('lost','gone')`;
   ORG_A = await makeOrg(pg, { id: `org_tombstone_${P}_a` });
   ORG_B = await makeOrg(pg, { id: `org_tombstone_${P}_b` });
-  // This file exercises a real Shared Volume restore path. The gated
-  // dispatcher intentionally refuses orgs without an explicit grant, so make
-  // the test org eligible and restore the shared local DB config in afterAll.
-  await loadConfig();
-  for (const key of [K.VOLUMES_ENABLED, K.SHARED_VOLUMES_ENABLED, K.ORG_OVERRIDES]) {
-    const rows = await pg`SELECT value FROM app_config WHERE key = ${key}` as any[];
-    originalConfig.set(key, rows.length ? { present: true, value: rows[0].value } : { present: false, value: null });
-  }
-  await setConfig(K.VOLUMES_ENABLED, true, 'restoreTombstoned.int.test');
-  await setConfig(K.SHARED_VOLUMES_ENABLED, true, 'restoreTombstoned.int.test');
-  const overrides = { ...(cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {}) };
-  overrides[ORG_A] = { ...(overrides[ORG_A] || {}), volumes: true, sharedVolumes: true };
-  await setConfig(K.ORG_OVERRIDES, overrides, 'restoreTombstoned.int.test');
   await makeCreditAccount(pg, ORG_A, 10_000_000);
   await makeCreditAccount(pg, ORG_B, 10_000_000);
   TPL = await makeTemplate(pg, { id: `tpl_tombstone_${P}` });
@@ -179,14 +154,9 @@ afterAll(async () => {
   await pg`DELETE FROM sandbox_deletions WHERE sandbox_id LIKE ${PREFIX + '%'}`;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id LIKE ${PREFIX + '%'}`;
   await pg`DELETE FROM sandboxes WHERE id LIKE ${PREFIX + '%'}`;
-  await pg`DELETE FROM volumes WHERE id LIKE ${VOLUME_PREFIX + '%'}`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await pg`DELETE FROM hosts WHERE id IN (${HOST_DEAD}, ${HOST_LIVE})`;
   for (const o of [ORG_A, ORG_B]) if (o) await cleanupOrg(pg, o).catch((e) => console.warn('[cleanup]', e?.message));
-  for (const [key, original] of originalConfig) {
-    if (original.present) await setConfig(key, original.value, 'restoreTombstoned.int.test.restore');
-    else await resetConfig(key, 'restoreTombstoned.int.test.restore');
-  }
   await pg.end();
 });
 
@@ -198,7 +168,6 @@ beforeEach(async () => {
     await pg`DELETE FROM sandbox_deletions WHERE sandbox_id LIKE ${PREFIX + '%'}`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id LIKE ${PREFIX + '%'}`;
     await pg`DELETE FROM sandboxes WHERE id LIKE ${PREFIX + '%'}`;
-    await pg`DELETE FROM volumes WHERE id LIKE ${VOLUME_PREFIX + '%'}`;
   }
 });
 
@@ -224,50 +193,6 @@ dbTest('THE 4.87 GB: a system-destroyed sandbox with a completed backup restores
   const [cmd] = await pg!`SELECT payload FROM host_commands
                            WHERE sandbox_id = ${id} AND op = 'sandbox.restore_from_backup'`;
   expect((cmd as any).payload.s3Key).toBe(`prod/backups/${id}.tar.zst`);
-});
-
-dbTest('restore pre-admits the stable Shared attachment identity before the host runs', async () => {
-  const id = await seed('shared_manifest');
-  const volumeId = `${VOLUME_PREFIX}shared_manifest`;
-  const oldAttachmentId = `vatt_tombstone_${P}_old`;
-  // Public read-write mounts remain hard-disabled until mounted writes pass
-  // through quota-aware accounting. Restore must still preserve and pre-admit
-  // the stable attachment identity for the supported read-only path.
-  const manifest = [{ volumeId, type: 'shared', mountPath: '/mnt/project', subpath: 'alice', mode: 'ro' }];
-  await pg!`
-    INSERT INTO volumes (id, org_id, name, type, size_gb, backing_type, state, storage_config_fingerprint)
-    VALUES (${volumeId}, ${ORG_A}, ${`restore-shared-${P}`}, 'shared', 10, 'shared_s3', 'available', ${configuredSharedVolumeFingerprint()})
-  `;
-  await pg!`UPDATE sandboxes
-              SET backup_volume_attachment_manifest = ${pg!.json(manifest as any)}
-            WHERE id = ${id}`;
-  await pg!`
-    INSERT INTO volume_attachments
-      (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, state, attached_at)
-    VALUES
-      (${oldAttachmentId}, ${volumeId}, ${id}, ${HOST_DEAD}, '/mnt/project', 'alice', 'ro', 'attached', NOW())
-  `;
-
-  const res = await restore(id);
-  expect(res.status).toBe(200);
-  const attachments = await pg!`
-    SELECT id, host_id, state, detached_at
-      FROM volume_attachments
-     WHERE volume_id = ${volumeId}
-     ORDER BY created_at
-  ` as any[];
-  expect(attachments).toHaveLength(1);
-  expect(attachments[0].id).toBe(oldAttachmentId);
-  expect(attachments[0].host_id).toBe(HOST_LIVE);
-  expect(attachments[0].state).toBe('pending');
-  expect(attachments[0].detached_at).toBeNull();
-  const [cmd] = await pg!`
-    SELECT payload
-      FROM host_commands
-     WHERE sandbox_id = ${id} AND op = 'sandbox.restore_from_backup'
-  ` as any[];
-  expect(cmd.payload.volumeAttachmentsPreAdmitted).toBe(true);
-  expect(cmd.payload.supersededAttachmentIds).toEqual([oldAttachmentId]);
 });
 
 dbTest('the recovered sandbox is BILLABLE again — its watermark is re-opened', async () => {

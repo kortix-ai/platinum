@@ -49,10 +49,15 @@ on:
       # is a change to the deploy. (It wasn't here at first, and the fix for a
       # deploy-breaking bug in it shipped to main without redeploying.)
       - 'infra/env.sh'
+      - 'infra/scripts/select-cp-targets.py'
       - 'infra/systemd/platinum-control-plane@.service'
       - '.github/workflows/deploy-cp.yml'
   workflow_dispatch:
     inputs:
+      cp_alias:
+        description: 'Optional single alias already in this environment CP_HOSTS; blank rolls all configured CPs'
+        required: false
+        type: string
       allow_sweep_interrupt:
         description: 'Production only: knowingly interrupt an active CAS sweep so an urgent deploy can proceed'
         required: false
@@ -79,6 +84,10 @@ jobs:
 
       - name: Select target environment
         id: target
+        env:
+          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_ALIAS: ${{ inputs.cp_alias }}
+          CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
         run: |
           case "${{ github.ref_name }}" in
             main)    env=development; profile=dev ;;
@@ -86,8 +95,8 @@ jobs:
             prod)    env=production;  profile=prod ;;
             *) echo "::error::unsupported deployment branch ${{ github.ref_name }}"; exit 1 ;;
           esac
-          hosts="${{ vars.CP_HOSTS }}"
-          known="${{ vars.CP_KNOWN_HOSTS }}"
+          hosts=$(python3 infra/scripts/select-cp-targets.py)
+          known="$CP_KNOWN_HOSTS"
           [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || {
             echo "::error::CP_HOSTS is empty in the selected GitHub Environment"; exit 1;
           }
@@ -118,6 +127,19 @@ jobs:
             printf 'Host %s\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/cp_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "$alias" "$addr" "$usr" >> ~/.ssh/config
           done
           chmod 600 ~/.ssh/config
+
+      - name: Verify SSH access before deployment
+        run: |
+          set -euo pipefail
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"
+            if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$alias" true; then
+              echo "::error::$alias does not accept the deployment identity"
+              deploy_public_key=$(ssh-keygen -y -f ~/.ssh/cp_deploy)
+              echo "::notice title=CI deploy public key::$deploy_public_key platinum-ci-deploy"
+              exit 1
+            fi
+          done
 
       # infra/env.sh (called by deploy-bundle.sh) needs a JS runtime for
       # dotenvx. Only exercised when a DOTENV_PRIVATE_KEY_* secret is set.

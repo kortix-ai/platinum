@@ -19,7 +19,7 @@ export const GLOBAL_ARGS = {
 } as const;
 
 const STABLE_RESOURCE_ID = /^[A-Za-z0-9_-]+$/;
-const PORCELAIN_RESOURCE_ARGS = ['id', 'snapshot', 'delivery', 'project', 'workspace', 'sandbox'] as const;
+const PORCELAIN_RESOURCE_ARGS = ['id', 'snapshot', 'delivery', 'sandbox'] as const;
 
 /** Validate an opaque API resource id before it is interpolated into a route. */
 export function resourceIdSegment(value: unknown, label = 'resource id'): string {
@@ -51,7 +51,7 @@ export function fail(e: unknown): never {
   } else if (e instanceof ApiError) {
     // A feature-gated namespace 404s wholesale when the feature is off — turn
     // that into a clear message instead of a bare "no such route".
-    const gated = e.status === 404 && /no such route/i.test(e.message) && /^\/v1\/(volumes|apps)\b/.exec(e.path || '');
+    const gated = e.status === 404 && /no such route/i.test(e.message) && /^\/v1\/(apps)\b/.exec(e.path || '');
     if (gated) {
       process.stderr.write(paint.red('✗ ') + `the ${gated[1]} feature isn't enabled for this organization\n`);
       process.stderr.write('  ' + paint.dim('→ enable it in the dashboard (it can be gated per-org), then retry — the CLI reflects it live') + '\n');

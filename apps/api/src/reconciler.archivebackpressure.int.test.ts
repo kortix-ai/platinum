@@ -1,7 +1,7 @@
 // The auto-archive sweep must be BOUNDED per host.
 //
 // It wasn't: it flipped every eligible row to 'archiving' in a single tick and
-// enqueued an archive for each. The host runs 2 at a time (archiveGate, the
+// enqueued an archive for each. The host ran 2 at a time (archiveGate, the
 // 2026-07-21 archive-storm fix), so 254 enqueued at once — reproduced on prod
 // 2026-07-27 — means the tail waits ~2.5 h, blows sandbox.archive's 1800 s
 // visibility timeout, gets re-enqueued by the stuck-command reaper, and burns
@@ -16,7 +16,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { enforceAutoArchive } from './reconciler';
 
-const CAP = 4;  // twice the host-side archiveGate
+const CAP = 4;  // the sweep's per-host bound (reconciler.ts); archiveGate is 4 wide
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';

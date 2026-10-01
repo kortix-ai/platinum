@@ -154,8 +154,8 @@ export function startBillingSampler(): void {
       if (metering) {
         try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
         try { await flushRequestUsage(); } catch (e: any) { console.warn(`[billing] request flush err: ${e.message}`); }
-        // Volumes meter on provisioned capacity and keep their own interval
-        // ledger, so this neither reads nor writes usage_events.
+        // Volumes keep their own interval ledger (behind flags.bill_volumes), so
+        // this neither reads nor writes usage_events.
         try { await sampleVolumeBilling(); } catch (e: any) { console.warn(`[billing] volume-metering err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }

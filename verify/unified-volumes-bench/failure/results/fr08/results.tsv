@@ -1,1 +1,0 @@
-8	PASS	attach enqueued during a 30 s agent outage (state 'pending' while down) converged to 'attached' on exactly 1 attachment row once the agent returned; the guest can write to the mount and no other sandbox on the host changed state

@@ -84,7 +84,6 @@ export const cellBackend: SandboxBackend = {
         rootfsPath: spec.rootfsPath ?? undefined,
         templateId: spec.templateId ?? undefined,
         envVars: spec.env ?? {},
-        volumes: spec.volumes ?? [],
         runtime: RUNTIME,
         orgId: ref.orgId,
         worker: ref.worker ?? undefined,

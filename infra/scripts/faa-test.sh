@@ -6,7 +6,7 @@
 # regressions in:
 #   - cold-boot spawn (rootfs.ext4 → running)
 #   - same-host /stop + /resume cycle (CH snapshot restore)
-#   - rapid /stop+/resume cycles (no socket / TAP / virtiofsd leaks)
+#   - rapid /stop+/resume cycles (no socket / TAP leaks)
 #   - concurrent spawn (N parallel; no scheduler / cgroup / CAS races)
 #   - functional post-resume — /exec works after a restore round-trip
 #
@@ -76,7 +76,7 @@ cleanup() {
   done
   wait 2>/dev/null
   # DELETE returns 200 with state=stopping; the host-agent then asynchronously
-  # tears down CH + virtiofsd + tap + IP slot and reports `deleted` back to
+  # tears down CH + tap + IP slot and reports `deleted` back to
   # the CP, which decrements host.cpu_allocated/ram_allocated. A subsequent
   # spawn in the same region can race that release. Poll each sandbox until
   # the API returns 404 (or state=deleted), cap at 20 s per cleanup batch.

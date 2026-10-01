@@ -93,8 +93,20 @@ export function notifySandbox(sandboxId: string, committed?: SandboxEventPayload
   stamp(sandboxId);
   notify(`sbx:${sandboxId}`, committed);
 }
-/** A host command reached a terminal status. Called after the write COMMITS. */
-export function notifyCommand(commandId: string): void { notify(`cmd:${commandId}`); }
+/**
+ * A host command reached a terminal status. Called after the write COMMITS.
+ * Stamped like a sandbox (see NOTIFY CLOCK): a completion that lands between a
+ * waiter's read and its wait would otherwise cost it a whole backstop interval.
+ */
+export function notifyCommand(commandId: string): void {
+  stamp(`cmd:${commandId}`);
+  notify(`cmd:${commandId}`);
+}
+/** True when notifyCommand(commandId) ran at or after `sinceMs`. */
+export function commandNotifiedSince(commandId: string, sinceMs: number): boolean {
+  const t = lastNotifyAt.get(`cmd:${commandId}`);
+  return t !== undefined && t >= sinceMs;
+}
 
 /** Block until the sandbox is notified or `timeoutMs` passes; then RE-READ the row. */
 export async function waitForSandboxEvent(sandboxId: string, timeoutMs: number): Promise<boolean> { return (await waitFor(`sbx:${sandboxId}`, timeoutMs)).woken; }

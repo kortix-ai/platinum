@@ -184,7 +184,11 @@ func TestGetVerifiedReturnsDecodedBytesWithoutASecondFetch(t *testing.T) {
 	}
 }
 
-func TestSlowSuccessFeedsCircuitHealth(t *testing.T) {
+// A slow hit is a hit. Counting it against the endpoint opened the circuit
+// after three slow hits in a burst and sent the rest of a materialization to
+// S3: one prod host logged 210 L2 hits, 0 misses, then 1,404 skipped reads of
+// one template.
+func TestSlowSuccessDoesNotOpenTheCircuit(t *testing.T) {
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -196,14 +200,13 @@ func TestSlowSuccessFeedsCircuitHealth(t *testing.T) {
 		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
 		SlowThreshold: time.Millisecond, OpenAfter: 1, OpenFor: time.Minute,
 	})
-	if _, err := c.Get(context.Background(), testSHA); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Get(context.Background(), testSHA); err == nil {
-		t.Fatal("open circuit returned success")
+	for i := 0; i < 3; i++ {
+		if _, err := c.Get(context.Background(), testSHA); err != nil {
+			t.Fatalf("read %d: %v (a slow hit opened the circuit)", i, err)
+		}
 	}
 	m := c.Snapshot()
-	if calls.Load() != 1 || m.Hits != 1 || m.SlowResponses != 1 || m.CircuitSkips != 1 {
+	if calls.Load() != 3 || m.Hits != 3 || m.SlowResponses != 3 || m.CircuitSkips != 0 {
 		t.Fatalf("calls=%d metrics=%+v", calls.Load(), m)
 	}
 }
@@ -324,8 +327,7 @@ func TestBackgroundFillCannotResetForegroundReadFailures(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			getCalls.Add(1)
-			time.Sleep(10 * time.Millisecond)
-			_, _ = io.WriteString(w, "ok")
+			w.WriteHeader(http.StatusInternalServerError)
 		case http.MethodPut:
 			putDone <- struct{}{}
 			w.WriteHeader(http.StatusCreated)
@@ -334,11 +336,11 @@ func TestBackgroundFillCannotResetForegroundReadFailures(t *testing.T) {
 	defer srv.Close()
 	c := newTestClient(t, Config{
 		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
-		SlowThreshold: time.Millisecond, OpenAfter: 2, OpenFor: time.Minute,
+		OpenAfter: 2, OpenFor: time.Minute,
 		MaxBlobBytes: 64, FillQueue: 1, FillQueueBytes: 64, FillWorkers: 1,
 	})
-	if _, err := c.Get(context.Background(), testSHA); err != nil {
-		t.Fatal(err)
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("a failing read succeeded")
 	}
 	if err := c.Put(context.Background(), testSHA, []byte("fill")); err != nil {
 		t.Fatal(err)
@@ -348,14 +350,10 @@ func TestBackgroundFillCannotResetForegroundReadFailures(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("background fill did not complete")
 	}
-	if _, err := c.Get(context.Background(), testSHA); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Get(context.Background(), testSHA); err == nil {
-		t.Fatal("two slow foreground reads did not open the circuit")
-	}
+	_, _ = c.Get(context.Background(), testSHA)
+	_, _ = c.Get(context.Background(), testSHA)
 	if getCalls.Load() != 2 {
-		t.Fatalf("GET calls=%d, want two before open circuit", getCalls.Load())
+		t.Fatalf("GET calls=%d, want two before open circuit: the fill between them reset the read failures", getCalls.Load())
 	}
 }
 

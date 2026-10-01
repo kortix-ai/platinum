@@ -27,7 +27,9 @@
 import { sql } from 'drizzle-orm';
 
 /**
- * A sandbox is RESTORABLE when a completed backup object is recorded for it.
+ * A sandbox is RESTORABLE when a completed backup object is recorded for it, OR
+ * when it holds a complete stop-snapshot in the CAS (snap_refs) that unarchive
+ * and resume can rebuild it from. Either is a copy a restore can reach.
  *
  * Both halves matter: backup_s3_key is written when a backup is ENQUEUED, but
  * only backup_state='completed' means the object finished uploading, and
@@ -47,7 +49,52 @@ export function restorable(alias?: string) {
     throw new Error(`restorable(): bad alias ${JSON.stringify(alias)}`);
   }
   const p = sql.raw(alias ? `${alias}.` : '');
-  return sql`(${p}backup_s3_key IS NOT NULL AND ${p}backup_state = 'completed')`;
+  return sql`(
+       (${p}backup_s3_key IS NOT NULL AND ${p}backup_state = 'completed')
+    OR ${snapRefsRestorableFrag(p)})`;
+}
+
+/**
+ * The second thing a restore can use: a complete stop-snapshot in the CAS.
+ *
+ * WHY THIS HAD TO BE ADDED. Until now RESTORABLE meant "a completed backup" and
+ * RECOVERABLE meant "that, or an archive tarball" — and nothing in either knew
+ * about snap_refs. That was true when the only way back was a tarball. It is no
+ * longer: sandbox.unarchive rebuilds the jail from these refs over the CAS, and
+ * sandbox.archive now skips writing a tarball when they are present.
+ *
+ * Leaving it out would have been a data-loss bug with a number on it. Of the
+ * 29,747 archived sandboxes the tarball reaper can act on, 18,091 also hold a
+ * completed backup and stay protected — but 11,656 of them, 23.03 TiB, do not.
+ * Null their archive_s3_key without this clause and they stop being RECOVERABLE,
+ * which is exactly what every destroying path filters on. A reclaim would have
+ * quietly handed those rows to the next sweep.
+ *
+ * DELIBERATELY OVER-INCLUSIVE. These are the cheap necessary conditions of
+ * hasCompleteImmutableResumeRefs (migration.ts), not the whole predicate — the
+ * generation regex and the per-key generation-path containment are not expressed
+ * here. For a PROTECTION guard that is the safe direction: a row this admits and
+ * the exact predicate would reject is merely kept, not destroyed. Anything that
+ * DESTROYS on the strength of refs — the tarball reaper — must use the exact
+ * TypeScript predicate, and does.
+ */
+export function snapRefsRestorable(alias?: string) {
+  if (alias !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) {
+    throw new Error(`snapRefsRestorable(): bad alias ${JSON.stringify(alias)}`);
+  }
+  return snapRefsRestorableFrag(sql.raw(alias ? `${alias}.` : ''));
+}
+
+function snapRefsRestorableFrag(p: ReturnType<typeof sql.raw>) {
+  return sql`(
+       ${p}snap_refs_descriptor_key IS NOT NULL
+   AND ${p}snap_refs_descriptor_key LIKE '%/resume-v2.json'
+   AND ${p}snap_refs_generation IS NOT NULL
+   AND ${p}snap_refs_bucket IS NOT NULL
+   AND ${p}snap_refs_rootfs_key IS NOT NULL
+   AND ${p}snap_refs_mem_key IS NOT NULL
+   AND ${p}snap_refs_sidecar_key IS NOT NULL
+   AND ${p}snap_refs_sidecar_size > 0)`;
 }
 
 /** Unaliased form, for statements with a single table in scope. */
@@ -98,11 +145,6 @@ type Site = { readonly file: string; readonly sites: number; readonly safety: Sa
  * DestroyReason below), so an enqueue site cannot exist without an entry here.
  */
 export const DESTROY_SITES = {
-  'juicefs-unmaterialized-create-cancel': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'Retires only the original failed JuiceFS volume generation after exact host cancellation '
-       + 'and directory, quota, and transport absence proof. Does not delete sandbox rows or artifacts.',
-  },
   // ── SAFE: the 08-01 predicate, applied ────────────────────────────────────
   'sweep-failed-start': {
     file: 'sweepFailed.ts', sites: 1, safety: 'restorable-checked',
@@ -146,53 +188,19 @@ export const DESTROY_SITES = {
     file: 'auth/index.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'writes org_tombstones.deleted_at; touches no sandbox row.',
   },
-  'volume-delete': {
-    file: 'api/volumes.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'DELETE /v1/volumes/:id soft-deletes a volume row.',
-  },
-  'shared-volume-delete-request': {
-    file: 'api/volumes.ts', sites: 2, safety: 'not-a-sandbox',
-    why: 'DELETE /v1/volumes/:id atomically tombstones an unattached shared-volume row; the bounded object reaper removes its isolated S3 prefix later.',
-  },
-  'shared-volume-snapshot-generation-delete': {
-    file: 'api/volumes.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'DELETE /v1/volumes/:id/snapshots/:snapshotId tombstones an immutable Shared Volume generation only after its run-fenced object deletion completes.',
-  },
-  'local-volume-snapshot-generation-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'The Local Volume snapshot command reconciler tombstones only the named offline snapshot generation after its exact host command succeeds.',
-  },
-  'shared-volume-parent-reap-snapshots': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'The Shared Volume reaper tombstones child snapshot rows only after the user-tombstoned parent volume namespace has been confirmed empty in object storage.',
-  },
-  'local-volume-lease-release': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: "The SQL reads an already-terminal sandbox state but writes only the Local Volume row, releasing its exclusive lease after the sandbox is deleted.",
-  },
-  'juicefs-git-workspace-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'A verified host receipt tombstones an isolated JuiceFS Git workspace row; it never changes a sandbox row.',
-  },
-  'juicefs-git-project-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'A verified host receipt tombstones an isolated JuiceFS Git project row only after its canonical bare repository and quota are proven absent.',
-  },
-  'juicefs-snapshot-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'A verified host receipt tombstones a JuiceFS snapshot generation row; it is not a sandbox lifecycle write.',
-  },
-  'juicefs-volume-delete': {
-    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'A verified host receipt tombstones a JuiceFS volume row only after its canonical namespace absence proof; it is not a sandbox lifecycle write.',
-  },
-  'juicefs-volume-delete-manual-resolution': {
-    file: 'juicefsParkedResolution.ts', sites: 1, safety: 'not-a-sandbox',
-    why: 'Tombstones a JuiceFS volume row when a super-admin states the namespace is gone on a delete whose bounded retries were spent and whose outcome the control plane could not prove. It never changes a sandbox row, it is fenced on the exact volume generation the original delete was dispatched against plus state=deleting, and the assertion is audited synchronously with the operator. The alternative it replaces is hand-written SQL on the rig database, which is what an operator actually did for three volumes on 2026-09-19.',
-  },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
+  },
+  'volume-delete': {
+    file: 'vol/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/volumes/:v soft-deletes a volumes row the owner named, and refuses while any mount pins it. '
+       + 'Its commits stay readable for 48 h before the block sweep may reclaim anything.',
+  },
+  'volume-temp-reap': {
+    file: 'vol/gc.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'soft-deletes a TEMPORARY volume (created as throwaway by its owner) 10 minutes after its last '
+       + 'heartbeat, and only when no mount holds it. A volumes row, never a sandbox.',
   },
   'secret-delete': {
     file: 'api/secrets.ts', sites: 2, safety: 'not-a-sandbox',

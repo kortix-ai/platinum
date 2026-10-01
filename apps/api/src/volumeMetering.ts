@@ -4,9 +4,12 @@
  * preserve historical prices and disabled time. Only daily receipts grow with
  * retention; a closed interval is reclaimed once it is fully settled.
  *
- * A Volume bills on PROVISIONED CAPACITY, never on bytes written: that is the
- * number the customer chose and the capacity ceiling enforces, and it is always
- * available, so no observation can go stale and no time is ever forgiven.
+ * A v1 volume (driver 'vold') bills its UNIQUE STORED BYTES: the compressed
+ * size of the distinct objects its retained commits reach, which only the daily
+ * block sweep writes (vol/gc.ts), so commits never fragment an interval. Rows
+ * of the retired engines bill nothing (migration 0112 ended their intervals).
+ * The interval trigger (volume_billing_record) makes that choice; this module
+ * only settles intervals into daily receipts and debits.
  */
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -98,9 +101,10 @@ async function enrollExisting(limit: number): Promise<void> {
     if (!epochs[0] || !enabled(epochs[0].settings)) return;
     const invalid = volumeBillingSettingsError(epochs[0].settings);
     if (invalid) throw new Error(`Invalid volume billing settings: ${invalid}`);
+    // Only v1 volumes bill. The retired engines' rows (and their snapshots)
+    // are unreachable through the API and bill nothing (migration 0112).
     const sources: [string, string][] = [
-      ['volumes', "r.state NOT IN ('pending','deleted','failed') AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL"],
-      ['volume_snapshots', "r.state='ready' AND r.deleted_at IS NULL"],
+      ['volumes', "r.driver = 'vold' AND r.state NOT IN ('pending','deleted','failed') AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL"],
     ];
     for (const [source, filter] of sources) {
       const rows = await tx.execute(sql`

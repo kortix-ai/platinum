@@ -1,0 +1,204 @@
+// The volume gateway: file access without a sandbox. Every vol_v>=1 host-agent
+// serves it on the existing vsock-rpc HTTPS listener (:18048) under
+// /v1/vol-gw/. The CP picks one gateway host per volume (volumes.gateway_host_id)
+// and moves it when that host stops being healthy; all actor state lives in PG
+// and S3, so a move loses nothing.
+//
+// Each request carries the vsock proxy bearer (the listener's own auth) and an
+// Ed25519 grant scoped to one host, org, volume and read/write, valid 60 s.
+
+import { sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { signPurposeGrant } from '../cacheGrant';
+import { vsockProxyTLSOpts, VSOCK_PROXY_TOKEN_EXPORT, VSOCK_PROXY_PORT_EXPORT } from '../invmAgent';
+import { myDatacenters } from '../regions';
+import type { CommitRef } from './format';
+
+export const VOL_GRANT_PURPOSE = 'platinum.vol.gateway.v1';
+const GRANT_TTL_S = 60;
+
+/** A gateway answered with an error envelope, or could not be reached. Carries the code to pass through. */
+export class GatewayError extends Error {
+  constructor(public status: number, public code: string, message: string, public extra: Record<string, unknown> = {}) {
+    super(message);
+    this.name = 'GatewayError';
+  }
+}
+
+export type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null };
+type GatewayHost = { id: string; url: string };
+
+/** Healthy vol-capable hosts: ready, beating within 60 s, not cordoned, and reachable from this CP on :18048 (a host that beats but cannot be dialled would take every file call down with it). */
+const HEALTHY = sql`h.state = 'ready' AND h.vol_v >= 1 AND h.last_heartbeat > now() - interval '60 seconds'
+  AND COALESCE(h.metadata->>'cordoned', '') <> 'true' AND h.vol_config_fingerprint IS NOT NULL
+  AND COALESCE(h.proxy_reachable, true)`;
+
+/**
+ * A random healthy gateway candidate. With a fingerprint, only hosts on that
+ * object store; without one (a brand-new volume), any host this CP serves.
+ */
+export async function pickGatewayHost(fingerprint: string | null, exclude: string | string[] | null = null, ex: any = db): Promise<{ id: string; fingerprint: string; region: string | null } | null> {
+  const dcs = myDatacenters();
+  const skip = (Array.isArray(exclude) ? exclude : exclude ? [exclude] : []).filter(Boolean);
+  const rows = await ex.execute(sql`
+    SELECT h.id, h.vol_config_fingerprint AS fp, h.region FROM hosts h
+     WHERE ${HEALTHY}
+       AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`}
+       AND ${skip.length ? sql`h.id <> ALL(ARRAY[${sql.join(skip.map((x) => sql`${x}`), sql`, `)}]::text[])` : sql`true`}
+       AND ${dcs ? sql`h.region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
+     ORDER BY random() LIMIT 1
+  `) as any[];
+  const r = rows[0];
+  return r ? { id: r.id, fingerprint: r.fp, region: r.region ?? null } : null;
+}
+
+const hostUrlCache = new Map<string, { url: string; healthy: boolean; until: number }>();
+
+async function hostState(hostId: string, fingerprint: string | null): Promise<{ url: string; healthy: boolean } | null> {
+  const now = Date.now();
+  const hit = hostUrlCache.get(hostId);
+  if (hit && hit.until > now) return hit;
+  const rows = await db.execute(sql`
+    SELECT COALESCE(NULLIF(h.internal_ip, ''), h.public_ip) AS ip,
+           (${HEALTHY} AND ${fingerprint ? sql`h.vol_config_fingerprint = ${fingerprint}` : sql`true`}) AS healthy
+      FROM hosts h WHERE h.id = ${hostId}
+  `) as any[];
+  if (!rows[0]?.ip) return null;
+  const v = { url: `https://${rows[0].ip}:${VSOCK_PROXY_PORT_EXPORT}`, healthy: rows[0].healthy === true, until: now + 5000 };
+  hostUrlCache.set(hostId, v);
+  return v;
+}
+
+/**
+ * The gateway host for a volume, reassigning it when the current one is gone
+ * or unhealthy. The reassign is a compare-and-set on the old value, so two
+ * concurrent callers converge on one host.
+ */
+export async function ensureGateway(vol: GatewayVolume): Promise<GatewayHost> {
+  if (vol.gatewayHostId) {
+    const st = await hostState(vol.gatewayHostId, vol.storageConfigFingerprint);
+    if (st?.healthy) return { id: vol.gatewayHostId, url: st.url };
+  }
+  const pick = await pickGatewayHost(vol.storageConfigFingerprint, vol.gatewayHostId);
+  if (!pick) throw new GatewayError(503, 'unavailable', 'no volume gateway host is available; retry shortly');
+  const rows = await db.execute(sql`
+    UPDATE volumes SET gateway_host_id = ${pick.id}
+     WHERE id = ${vol.id} AND gateway_host_id IS NOT DISTINCT FROM ${vol.gatewayHostId}
+    RETURNING gateway_host_id
+  `) as any[];
+  const chosen = rows[0]?.gateway_host_id
+    ?? ((await db.execute(sql`SELECT gateway_host_id FROM volumes WHERE id = ${vol.id}`)) as any[])[0]?.gateway_host_id;
+  vol.gatewayHostId = chosen ?? pick.id;
+  const st = await hostState(vol.gatewayHostId!, vol.storageConfigFingerprint);
+  if (!st) throw new GatewayError(503, 'unavailable', 'volume gateway host has no address');
+  return { id: vol.gatewayHostId!, url: st.url };
+}
+
+export function volGrant(hostId: string, orgId: string, volumeId: string, write: boolean): string {
+  const iat = Math.floor(Date.now() / 1000);
+  const token = signPurposeGrant(VOL_GRANT_PURPOSE, {
+    v: 1, host_id: hostId, org_id: orgId, volume_id: volumeId,
+    ops: write ? ['read', 'write'] : ['read'], iat, exp: iat + GRANT_TTL_S,
+  });
+  if (!token) throw new GatewayError(503, 'unavailable', 'volume gateway grants are not configured on this control plane');
+  return token;
+}
+
+export const refQuery = (ref: CommitRef, prefix = ''): Record<string, string> => prefix
+  ? { [prefix]: ref.commitId, [`${prefix}Image`]: ref.imageSha, [`${prefix}Index`]: ref.indexSha, [`${prefix}Size`]: String(ref.sizeBytes) }
+  : { commit: ref.commitId, image: ref.imageSha, index: ref.indexSha, size: String(ref.sizeBytes) };
+
+type CallOpts = {
+  query?: Record<string, string | undefined>;
+  json?: unknown;
+  body?: ReadableStream<Uint8Array> | Uint8Array | null;
+  headers?: Record<string, string>;
+  write?: boolean;
+  timeoutMs?: number;
+  /** Return the raw Response on success instead of parsing JSON (reads). */
+  raw?: boolean;
+  /**
+   * Send to this host rather than the volume's gateway: an upload plan lives
+   * on the host that accepted it. Refused (503) when that host is unhealthy.
+   */
+  hostId?: string;
+};
+
+async function targetHost(vol: GatewayVolume, hostId: string | undefined): Promise<GatewayHost> {
+  if (!hostId || hostId === vol.gatewayHostId) return ensureGateway(vol);
+  const st = await hostState(hostId, vol.storageConfigFingerprint);
+  if (!st?.healthy) throw new GatewayError(503, 'unavailable', 'the gateway host holding this upload is not available; start the upload again');
+  return { id: hostId, url: st.url };
+}
+
+const CONNECT_RETRY_MS = 10_000;
+
+/** The connection was refused or never opened: the request did not reach the gateway. */
+function isConnectRefused(e: any): boolean {
+  const code = String(e?.code ?? '');
+  return code === 'ConnectionRefused' || code === 'ECONNREFUSED' || /Unable to connect|ConnectionRefused|ECONNREFUSED/i.test(String(e?.message ?? ''));
+}
+
+/** One gateway request. Non-2xx answers become a GatewayError carrying the gateway's code. */
+export async function gatewayCall(vol: GatewayVolume, method: string, path: string, opts: CallOpts = {}): Promise<any> {
+  const gw = await targetHost(vol, opts.hostId);
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) qs.set(k, v);
+  const url = `${gw.url}/v1/vol-gw/${path}${qs.size ? `?${qs}` : ''}`;
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${VSOCK_PROXY_TOKEN_EXPORT}`,
+    'x-pt-vol-grant': volGrant(gw.id, vol.orgId, vol.id, opts.write === true),
+    ...(opts.headers ?? {}),
+  };
+  let body: any = undefined;
+  if (opts.json !== undefined) { body = JSON.stringify(opts.json); headers['content-type'] = 'application/json'; }
+  else if (opts.body) { body = opts.body; headers['content-type'] ??= 'application/octet-stream'; }
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 120_000);
+  let res: Response;
+  // A gateway whose agent is restarting refuses the connection for a second
+  // or two. Nothing reached it, so the call is sent again (for up to
+  // CONNECT_RETRY_MS) unless its body is a stream that cannot be replayed.
+  const replayable = !(body instanceof ReadableStream);
+  const started = Date.now();
+  for (;;) {
+    try {
+      res = await fetch(url, {
+        method, headers, body, signal: ctl.signal,
+        // @ts-ignore Bun-specific TLS options, same as every vsock-proxy dial
+        tls: await vsockProxyTLSOpts(),
+        // A streamed request body needs half-duplex.
+        ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
+      } as any);
+      break;
+    } catch (e: any) {
+      if (replayable && e?.name !== 'AbortError' && isConnectRefused(e) && Date.now() - started < CONNECT_RETRY_MS) {
+        await Bun.sleep(250);
+        continue;
+      }
+      clearTimeout(timer);
+      throw new GatewayError(503, 'unavailable', `volume gateway unreachable: ${e?.name === 'AbortError' ? 'timed out' : e?.message ?? e}`);
+    }
+  }
+  if (!opts.raw) clearTimeout(timer);
+  if (!res.ok) {
+    clearTimeout(timer);
+    const text = await res.text().catch(() => '');
+    let parsed: any = null;
+    try { parsed = JSON.parse(text); } catch { /* not JSON */ }
+    if (parsed && typeof parsed === 'object' && typeof parsed.code === 'string') {
+      const { code, error, ...extra } = parsed;
+      throw new GatewayError(res.status, code, String(error ?? code), extra);
+    }
+    // A gateway that predates a path (404 with no envelope) or a proxy failure.
+    throw new GatewayError(res.status >= 500 ? 503 : res.status, res.status >= 500 ? 'unavailable' : 'bad_request',
+      `volume gateway ${res.status}: ${text.slice(0, 200)}`);
+  }
+  if (opts.raw) {
+    // The body is the caller's now; its lifetime is bounded by the stream, not the timer.
+    clearTimeout(timer);
+    return res;
+  }
+  if (res.status === 204) return null;
+  return res.json();
+}

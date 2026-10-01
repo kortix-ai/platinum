@@ -22,7 +22,7 @@ import { test, expect, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const FILES = ['api/sandboxes.ts', 'reconciler.ts', 'seedBaker.ts', 'hostCommandPolicy.ts'];
+const FILES = ['api/sandboxes.ts', 'reconciler.ts', 'seedBaker.ts', 'hostCommandPolicy.ts', 'sandboxArchiveAdmission.ts'];
 
 /** Byte offsets of every `enqueueHostCommand(...)` call that passes a transaction. */
 function transactionalEnqueues(src: string): number[] {

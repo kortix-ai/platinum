@@ -1,0 +1,620 @@
+//go:build linux
+
+package vold
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The daemon runs in its own process so a host-agent restart never stalls a
+// device: host-agent drives it over a unix socket with this small JSON API.
+
+// MountInfo is a mount as the RPC reports it.
+type MountInfo struct {
+	MountStats
+	VolumeID  string    `json:"volumeId"`
+	OrgID     string    `json:"orgId"`
+	MountPath string    `json:"mountPath"`
+	SubPath   string    `json:"subPath"`
+	BaseRef   CommitRef `json:"baseRef"`
+	Mounted   CommitRef `json:"mountedCommit"`
+	Policy    Policy    `json:"policy"`
+	Orphan    bool      `json:"orphan,omitempty"`
+	// PendingJobIDs are the merge jobs of side commits not yet seen on head.
+	PendingJobIDs []string `json:"pendingJobIds,omitempty"`
+}
+
+// Info describes a mount for the RPC.
+func (m *Mount) Info() MountInfo {
+	s := m.Stats()
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	mi := MountInfo{MountStats: s, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID, MountPath: m.st.MountPath,
+		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan}
+	for _, j := range m.st.PendingJobs {
+		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
+	}
+	return mi
+}
+
+// ServerHooks lets the process that embeds the server react to control calls.
+type ServerHooks struct {
+	Version   string
+	Configure func(raw json.RawMessage) error
+	Handoff   func() // called after the handoff reply is written
+}
+
+// Server serves the daemon's RPC.
+type Server struct {
+	d     *Daemon
+	hooks ServerHooks
+
+	mu     sync.Mutex
+	thaws  map[string]func(bool)
+	timers map[string]*time.Timer
+}
+
+// NewServer wraps a daemon.
+func NewServer(d *Daemon, hooks ServerHooks) *Server {
+	return &Server{d: d, hooks: hooks, thaws: map[string]func(bool){}, timers: map[string]*time.Timer{}}
+}
+
+type rpcError struct {
+	Error     string   `json:"error"`
+	Code      string   `json:"code,omitempty"`
+	Retryable bool     `json:"retryable,omitempty"`
+	Holders   []Holder `json:"holders,omitempty"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, err error) {
+	var ce *CodedError
+	status := http.StatusInternalServerError
+	body := rpcError{Error: err.Error()}
+	switch {
+	case errors.As(err, &ce):
+		body.Code, body.Retryable, body.Holders = ce.Code, ce.Retryable, ce.Holders
+		status = http.StatusConflict
+	case errors.Is(err, ErrNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, ErrClosed):
+		status = http.StatusGone
+	}
+	if body.Code == "" && status == http.StatusInternalServerError {
+		body.Code, body.Retryable = "commit_failed", true
+	}
+	writeJSON(w, status, body)
+}
+
+// Serve listens on the unix socket at path until ctx ends.
+func (s *Server) Serve(ctx context.Context, path string) error {
+	_ = os.Remove(path)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	_ = os.Chmod(path, 0o600)
+	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	go func() { <-ctx.Done(); _ = srv.Close() }()
+	err = srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func decode(r *http.Request, v any) error {
+	if r.Body == nil {
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil
+	}
+	return json.Unmarshal(b, v)
+}
+
+type genReq struct {
+	Gen     int        `json:"gen,omitempty"`
+	Opts    CommitOpts `json:"opts,omitempty"`
+	Discard bool       `json:"discard,omitempty"`
+	Orphan  bool       `json:"orphan,omitempty"`
+	// NoGuest ends a pause freeze without calling the guest: its VM is down.
+	NoGuest bool `json:"noGuest,omitempty"`
+	// Adopt (POST mounts/<id>/adopt): files a drive-mode sync copied in.
+	Adopt []AdoptEntry `json:"adopt,omitempty"`
+	// HoldMs (POST mounts/<id>/hold): hold commits this long, 0 releases.
+	HoldMs int64 `json:"holdMs,omitempty"`
+}
+
+func (s *Server) mount(id string, gen int) (*Mount, error) {
+	var m *Mount
+	var ok bool
+	if gen > 0 {
+		m, ok = s.d.GetGen(id, gen)
+	} else {
+		m, ok = s.d.Get(id)
+	}
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return m, nil
+}
+
+// ServeHTTP implements the RPC.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p := strings.TrimPrefix(r.URL.Path, "/v1/")
+	switch {
+	case p == "version":
+		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID})
+	case p == "config" && r.Method == http.MethodPost:
+		var raw json.RawMessage
+		if err := decode(r, &raw); err != nil {
+			writeErr(w, err)
+			return
+		}
+		if s.hooks.Configure != nil {
+			if err := s.hooks.Configure(raw); err != nil {
+				writeErr(w, err)
+				return
+			}
+		}
+		writeJSON(w, 200, map[string]any{})
+	case p == "handoff" && r.Method == http.MethodPost:
+		writeJSON(w, 200, map[string]any{})
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if s.hooks.Handoff != nil {
+			go s.hooks.Handoff()
+		}
+	case p == "stats":
+		var ms []MountInfo
+		var overlay int64
+		for _, m := range s.d.All() {
+			mi := m.Info()
+			overlay += mi.DirtyBytes
+			ms = append(ms, mi)
+		}
+		writeJSON(w, 200, map[string]any{"l1Bytes": s.d.l1.Bytes(), "l1MaxBytes": s.d.l1.Max(), "l1PinnedBytes": s.d.l1.PinnedBytes(),
+			"overlayBytes": overlay, "mounts": ms})
+	case p == "s3share" && r.Method == http.MethodPost:
+		// The host-agent lowers the daemon's share of the host's S3 request
+		// budget while deadline-bound snapshot and archive uploads run.
+		var req struct {
+			Fraction float64 `json:"fraction"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		s.d.SetS3Share(req.Fraction)
+		writeJSON(w, 200, map[string]any{})
+	case p == "l1/evict" && r.Method == http.MethodPost:
+		var req struct {
+			Target int64 `json:"target"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"freed": s.d.l1.EvictTo(max(req.Target, 0))})
+	case p == "block" && r.Method == http.MethodGet:
+		// The gateway's fallback for a block not in S3 yet.
+		b, err := s.d.BlockFor(r.Context(), r.URL.Query().Get("org"), r.URL.Query().Get("sha"))
+		if err != nil {
+			writeJSON(w, 404, rpcError{Error: err.Error(), Code: "not_found"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(b)
+	case p == "l2/flush" && r.Method == http.MethodPost:
+		// volume.flush_l2: blocks another host fast-acked and never stored.
+		var req struct {
+			OrgID  string   `json:"orgId"`
+			L2Node string   `json:"l2Node"`
+			Blocks []string `json:"blocks"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := s.d.FlushL2(r.Context(), req.OrgID, req.L2Node, req.Blocks)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	case p == "open" && r.Method == http.MethodPost:
+		var spec MountSpec
+		if err := decode(r, &spec); err != nil {
+			writeErr(w, err)
+			return
+		}
+		m, err := s.d.Open(r.Context(), spec)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, m.Info())
+	case p == "mounts":
+		sbx := r.URL.Query().Get("sandbox")
+		var out []MountInfo
+		for _, m := range s.d.All() {
+			if sbx == "" || m.SandboxID() == sbx {
+				out = append(out, m.Info())
+			}
+		}
+		writeJSON(w, 200, out)
+	case strings.HasPrefix(p, "mounts/"):
+		s.serveMount(w, r, strings.TrimPrefix(p, "mounts/"))
+	default:
+		writeJSON(w, 404, rpcError{Error: "no such route"})
+	}
+}
+
+func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string) {
+	id, action, _ := strings.Cut(rest, "/")
+	var req genReq
+	if r.Method == http.MethodPost {
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+	} else if g := r.URL.Query().Get("gen"); g != "" {
+		req.Gen, _ = strconv.Atoi(g)
+	}
+	m, err := s.mount(id, req.Gen)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	switch action {
+	case "":
+		writeJSON(w, 200, m.Info())
+	case "commit":
+		res, err := m.Commit(r.Context(), nil, req.Opts)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	case "freeze":
+		thaw, frozen, err := m.FreezeForPause(r.Context(), s.d.guest())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		if !frozen {
+			writeJSON(w, 200, map[string]any{"frozen": false})
+			return
+		}
+		k := m.key()
+		s.mu.Lock()
+		if old := s.thaws[k]; old != nil {
+			old(true)
+		}
+		s.thaws[k] = thaw
+		// Never hold a freeze past the guest's own watchdog.
+		s.timers[k] = time.AfterFunc(PauseFreezeHold+5*time.Second, func() { s.thaw(k, true) })
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"frozen": true})
+	case "thaw":
+		s.thaw(m.key(), !req.NoGuest)
+		writeJSON(w, 200, map[string]any{})
+	case "adopt":
+		m.Adopt(req.Adopt)
+		writeJSON(w, 200, map[string]any{})
+	case "hold":
+		m.Hold(time.Duration(req.HoldMs) * time.Millisecond)
+		writeJSON(w, 200, map[string]any{})
+	case "flush":
+		res, err := m.AwaitFlushed(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	case "close":
+		s.thaw(m.key(), !req.NoGuest)
+		if req.Orphan {
+			m.Orphan()
+		}
+		err := m.Close(r.Context(), CloseOpts{Discard: req.Discard})
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"flushed": m.isClean()})
+	default:
+		writeJSON(w, 404, rpcError{Error: "no such route"})
+	}
+}
+
+func (s *Server) thaw(k string, thawGuest bool) {
+	s.mu.Lock()
+	f := s.thaws[k]
+	delete(s.thaws, k)
+	if t := s.timers[k]; t != nil {
+		t.Stop()
+		delete(s.timers, k)
+	}
+	s.mu.Unlock()
+	if f != nil {
+		f(thawGuest)
+	}
+}
+
+// Client talks to the daemon's socket.
+type Client struct {
+	path string
+	hc   *http.Client
+}
+
+// NewClient returns a client for the socket at path.
+func NewClient(path string) *Client {
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", path)
+		},
+		MaxIdleConns: 16, IdleConnTimeout: 30 * time.Second,
+	}
+	return &Client{path: path, hc: &http.Client{Transport: tr}}
+}
+
+// daemonRestartWait bounds how long a call waits out a daemon that is being
+// restarted (killed, crashed, or handing off to a new build).
+const daemonRestartWait = 15 * time.Second
+
+func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	var raw []byte
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		raw = b
+	}
+	// A call that could not even connect never reached the daemon, so it is
+	// safe to send again once the supervisor has a daemon back: a sandbox
+	// create or a commit then sees latency instead of failing. The liveness
+	// probes (version, stats) answer at once: that failure is their signal.
+	probe := path == "version" || path == "stats"
+	start := time.Now()
+	var resp *http.Response
+	for {
+		var rd io.Reader
+		if raw != nil {
+			rd = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, "http://vold/v1/"+path, rd)
+		if err != nil {
+			return err
+		}
+		if raw != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err = c.hc.Do(req)
+		if err == nil {
+			break
+		}
+		if probe || !isDialFailure(err) || ctx.Err() != nil || time.Since(start) > daemonRestartWait {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		var e rpcError
+		_ = json.Unmarshal(b, &e)
+		switch {
+		case resp.StatusCode == http.StatusNotFound:
+			return fmt.Errorf("%w: %s", ErrNotFound, e.Error)
+		case resp.StatusCode == http.StatusGone:
+			return fmt.Errorf("%w: %s", ErrClosed, e.Error)
+		case e.Code != "":
+			return &CodedError{Code: e.Code, Msg: e.Error, Retryable: e.Retryable, Holders: e.Holders}
+		}
+		return fmt.Errorf("vold %s: status %d: %s", path, resp.StatusCode, b)
+	}
+	if out != nil {
+		return json.Unmarshal(b, out)
+	}
+	return nil
+}
+
+// Version reports the running daemon's build and pid.
+func (c *Client) Version(ctx context.Context) (version string, pid int, err error) {
+	var v struct {
+		Version string `json:"version"`
+		Pid     int    `json:"pid"`
+	}
+	err = c.do(ctx, http.MethodGet, "version", nil, &v)
+	return v.Version, v.Pid, err
+}
+
+// Configure passes host-agent state (credentials, L2 topology) to the daemon.
+func (c *Client) Configure(ctx context.Context, v any) error {
+	return c.do(ctx, http.MethodPost, "config", v, nil)
+}
+
+// Handoff asks the daemon to exit, leaving its devices to be recovered.
+func (c *Client) Handoff(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "handoff", nil, nil)
+}
+
+// Open opens a mount.
+func (c *Client) Open(ctx context.Context, spec MountSpec) (MountInfo, error) {
+	var mi MountInfo
+	err := c.do(ctx, http.MethodPost, "open", spec, &mi)
+	return mi, err
+}
+
+// Mounts lists mounts, optionally for one sandbox.
+func (c *Client) Mounts(ctx context.Context, sandboxID string) ([]MountInfo, error) {
+	var out []MountInfo
+	err := c.do(ctx, http.MethodGet, "mounts?sandbox="+sandboxID, nil, &out)
+	return out, err
+}
+
+// Mount returns one mount (gen 0: the newest generation).
+func (c *Client) Mount(ctx context.Context, id string, gen int) (MountInfo, error) {
+	var mi MountInfo
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("mounts/%s?gen=%d", id, gen), nil, &mi)
+	return mi, err
+}
+
+// Commit runs a commit.
+func (c *Client) Commit(ctx context.Context, id string, gen int, o CommitOpts) (CommitResult, error) {
+	var res CommitResult
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/commit", genReq{Gen: gen, Opts: o}, &res)
+	return res, err
+}
+
+// Freeze freezes the guest filesystem and switches the epoch for a pause.
+// frozen=false: the guest could not freeze and no epoch was taken (see
+// Mount.FreezeForPause).
+func (c *Client) Freeze(ctx context.Context, id string, gen int) (frozen bool, err error) {
+	out := struct {
+		Frozen *bool `json:"frozen"`
+	}{}
+	if err := c.do(ctx, http.MethodPost, "mounts/"+id+"/freeze", genReq{Gen: gen}, &out); err != nil {
+		return false, err
+	}
+	return out.Frozen == nil || *out.Frozen, nil
+}
+
+// Hold keeps the mount's commits from starting for d (0 releases).
+func (c *Client) Hold(ctx context.Context, id string, gen int, d time.Duration) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/hold", genReq{Gen: gen, HoldMs: d.Milliseconds()}, nil)
+}
+
+// Adopt records files a drive-mode sync copied into the guest from head.
+func (c *Client) Adopt(ctx context.Context, id string, gen int, entries []AdoptEntry) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/adopt", genReq{Gen: gen, Adopt: entries}, nil)
+}
+
+// Thaw ends a pause freeze.
+func (c *Client) Thaw(ctx context.Context, id string, gen int) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen}, nil)
+}
+
+// Flush commits every frozen epoch.
+func (c *Client) Flush(ctx context.Context, id string, gen int) (CommitResult, error) {
+	var res CommitResult
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/flush", genReq{Gen: gen}, &res)
+	return res, err
+}
+
+// Close stops a mount's device. It reports whether nothing was left unflushed.
+func (c *Client) Close(ctx context.Context, id string, gen int, discard, orphan bool) (bool, error) {
+	return c.close(ctx, genReq{Gen: gen, Discard: discard, Orphan: orphan}, id)
+}
+
+// CloseStopped is Close for a mount whose VM is already down: a pause freeze
+// still held is released without calling the guest.
+func (c *Client) CloseStopped(ctx context.Context, id string, gen int, orphan bool) (bool, error) {
+	return c.close(ctx, genReq{Gen: gen, Orphan: orphan, NoGuest: true}, id)
+}
+
+func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error) {
+	var out struct {
+		Flushed bool `json:"flushed"`
+	}
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/close", req, &out)
+	return out.Flushed, err
+}
+
+// Stats is the daemon's overview.
+type Stats struct {
+	L1Bytes       int64       `json:"l1Bytes"`
+	L1MaxBytes    int64       `json:"l1MaxBytes"`
+	L1PinnedBytes int64       `json:"l1PinnedBytes"`
+	OverlayBytes  int64       `json:"overlayBytes"`
+	Mounts        []MountInfo `json:"mounts"`
+}
+
+// Stats reports the L1 size and every mount.
+func (c *Client) Stats(ctx context.Context) (Stats, error) {
+	var s Stats
+	err := c.do(ctx, http.MethodGet, "stats", nil, &s)
+	return s, err
+}
+
+// SetS3Share sets the fraction (0 to 1] of its S3 request budget the daemon
+// may use; 1 restores it.
+func (c *Client) SetS3Share(ctx context.Context, fraction float64) error {
+	return c.do(ctx, http.MethodPost, "s3share", map[string]any{"fraction": fraction}, nil)
+}
+
+// Block reads a block the daemon holds in L1 or can read from the L2 (the
+// caller verifies it).
+func (c *Client) Block(ctx context.Context, org, sha string) ([]byte, error) {
+	q := url.Values{"org": {org}, "sha": {sha}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://vold/v1/block?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("vold block %s: status %d", sha, resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, BlockSize+1))
+}
+
+// FlushL2 copies fast-acked blocks from the L2 to S3 (volume.flush_l2).
+func (c *Client) FlushL2(ctx context.Context, orgID, l2Node string, blocks []string) (FlushL2Result, error) {
+	var out FlushL2Result
+	err := c.do(ctx, http.MethodPost, "l2/flush", map[string]any{"orgId": orgID, "l2Node": l2Node, "blocks": blocks}, &out)
+	return out, err
+}
+
+// EvictL1 shrinks the block cache to target bytes.
+func (c *Client) EvictL1(ctx context.Context, target int64) (int64, error) {
+	var out struct {
+		Freed int64 `json:"freed"`
+	}
+	err := c.do(ctx, http.MethodPost, "l1/evict", map[string]any{"target": target}, &out)
+	return out.Freed, err
+}
+
+// isDialFailure reports whether err is a failure to connect to the daemon's
+// socket (absent, or nobody listening), as opposed to one mid-request.
+func isDialFailure(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}

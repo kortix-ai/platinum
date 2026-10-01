@@ -1,0 +1,255 @@
+//go:build linux
+
+package vold
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"time"
+)
+
+// epoch is one overlay generation: a sparse file the size of the image plus
+// its unit bitmap. Writes go only to the active epoch; frozen epochs wait for
+// their commit and are then merged into the base map and deleted.
+type epoch struct {
+	id       int
+	ovl      *os.File
+	bm       *epochBitmap
+	commitID string
+	crash    bool          // switched without a guest freeze: publish after journal replay
+	replay   *Scratch      // the journal replay of a crash epoch, once done
+	pause    time.Duration // how long the guest was frozen for it
+	sync     time.Duration // the guest sync before the freeze
+}
+
+func epochPaths(dir string, id int) (ovl, bm string) {
+	return filepath.Join(dir, fmt.Sprintf("epoch-%d.ovl", id)), filepath.Join(dir, fmt.Sprintf("epoch-%d.bitmap", id))
+}
+
+func openEpoch(dir string, id int, size int64) (*epoch, error) {
+	op, bp := epochPaths(dir, id)
+	f, err := os.OpenFile(op, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != size {
+		if err := f.Truncate(size); err != nil {
+			f.Close()
+			return nil, err
+		}
+	}
+	bm, err := openBitmap(bp, size/BlockSize)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &epoch{id: id, ovl: f, bm: bm}, nil
+}
+
+func (e *epoch) close() {
+	e.bm.close()
+	e.ovl.Close()
+	e.replay.Close()
+}
+
+func replayPath(dir string, id int) string {
+	return filepath.Join(dir, fmt.Sprintf("epoch-%d.replay", id))
+}
+
+// remove deletes the epoch's files, but only while the paths still name
+// these files: a deferred removal must never hit a later mount's epoch that
+// reused the directory and the number.
+func (e *epoch) remove(dir string) {
+	op, bp := epochPaths(dir, e.id)
+	for _, pf := range []struct {
+		path string
+		f    *os.File
+	}{{op, e.ovl}, {bp, e.bm.f}} {
+		if a, err := pf.f.Stat(); err == nil {
+			if b, err := os.Stat(pf.path); err == nil && os.SameFile(a, b) {
+				_ = os.Remove(pf.path)
+			}
+		}
+	}
+	if e.replay != nil {
+		e.replay.Remove()
+	}
+	e.close()
+}
+
+// layerSet is an immutable snapshot of a mount's read stack. Readers pin one
+// with acquire; publishing a new set never blocks them, and files only close
+// once every set that referenced them has drained.
+type layerSet struct {
+	active *epoch   // nil for a read-only mount
+	frozen []*epoch // newest first
+	base   *ImageMap
+	refs   atomic.Int64
+}
+
+// source of one unit in a layer set.
+type unitSrc struct {
+	ep   *epoch // nil: base
+	zero bool
+}
+
+func (ls *layerSet) unitSource(u int64, skipActive bool) unitSrc {
+	if ls.active != nil && !skipActive {
+		switch ls.active.bm.state(u) {
+		case unitWritten:
+			return unitSrc{ep: ls.active}
+		case unitZero:
+			return unitSrc{zero: true}
+		}
+	}
+	for _, e := range ls.frozen {
+		if e.replay.Has(u) {
+			return unitSrc{ep: e}
+		}
+		switch e.bm.state(u) {
+		case unitWritten:
+			return unitSrc{ep: e}
+		case unitZero:
+			return unitSrc{zero: true}
+		}
+	}
+	return unitSrc{}
+}
+
+// blockReader fetches base blocks: L1, then L2 when enabled, then S3.
+type blockReader interface {
+	readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error
+}
+
+// readAt reads p at off through the layer stack.
+func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off int64, skipActive bool) error {
+	if !inImage(off, int64(len(p)), ls.base.SizeBytes) {
+		return errOutside
+	}
+	for len(p) > 0 {
+		u := off / UnitSize
+		src := ls.unitSource(u, skipActive)
+		// Extend the run while the next units come from the same source (and,
+		// for the base, stay inside the same 1 MiB block).
+		end := (u + 1) * UnitSize
+		limit := off + int64(len(p))
+		blkEnd := (off/BlockSize + 1) * BlockSize
+		for end < limit {
+			if src.ep == nil && !src.zero && end >= blkEnd {
+				break
+			}
+			if ls.unitSource(end/UnitSize, skipActive) != src {
+				break
+			}
+			end += UnitSize
+		}
+		if end > limit {
+			end = limit
+		}
+		n := end - off
+		seg := p[:n]
+		switch {
+		case src.zero:
+			clear(seg)
+		case src.ep != nil:
+			if err := src.ep.readUnits(seg, off); err != nil {
+				return err
+			}
+		default:
+			blk := off / BlockSize
+			if blk >= int64(len(ls.base.Blocks)) {
+				clear(seg)
+				break
+			}
+			sha := ls.base.Blocks[blk]
+			if sha.IsZero() {
+				clear(seg)
+			} else if err := br.readBase(ctx, sha, blk, seg, off%BlockSize); err != nil {
+				return err
+			}
+		}
+		p = p[n:]
+		off += n
+	}
+	return nil
+}
+
+// readUnits reads epoch data, honouring journal-replay overrides.
+func (e *epoch) readUnits(p []byte, off int64) error {
+	if e.replay == nil {
+		_, err := e.ovl.ReadAt(p, off)
+		return err
+	}
+	for len(p) > 0 {
+		u := off / UnitSize
+		in := off % UnitSize
+		n := min(int64(len(p)), UnitSize-in)
+		if e.replay.Has(u) {
+			if err := e.replay.readUnit(u, in, p[:n]); err != nil {
+				return err
+			}
+		} else if _, err := e.ovl.ReadAt(p[:n], off); err != nil {
+			return err
+		}
+		p = p[n:]
+		off += n
+	}
+	return nil
+}
+
+// acquire pins the current layer set.
+func (m *Mount) acquire() *layerSet {
+	for {
+		ls := m.ls.Load()
+		ls.refs.Add(1)
+		if m.ls.Load() == ls {
+			return ls
+		}
+		ls.refs.Add(-1)
+	}
+}
+
+func (m *Mount) release(ls *layerSet) { ls.refs.Add(-1) }
+
+// publish installs a new layer set and remembers the old one until drained.
+// Callers hold m.lsMu.
+func (m *Mount) publish(ls *layerSet) {
+	old := m.ls.Swap(ls)
+	if old != nil {
+		m.retired = append(m.retired, old)
+	}
+}
+
+// drainRetired waits for every retired set to be unpinned, then runs done.
+// Runs in the background so a slow cold read never holds up a commit.
+func (m *Mount) drainRetired(done func()) {
+	m.lsMu.Lock()
+	sets := m.retired
+	m.retired = nil
+	m.lsMu.Unlock()
+	go func() {
+		deadline := time.Now().Add(10 * time.Minute)
+		for _, s := range sets {
+			for s.refs.Load() > 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		done()
+	}()
+}
+
+// view is an ImageView over a pinned layer set.
+type view struct {
+	ls   *layerSet
+	br   blockReader
+	skip bool
+}
+
+func (v view) ReadAt(ctx context.Context, p []byte, off int64) error {
+	return v.ls.readAt(ctx, v.br, p, off, v.skip)
+}
+
+func (v view) Size() int64 { return v.ls.base.SizeBytes }

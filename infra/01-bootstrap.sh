@@ -368,7 +368,7 @@ cat <<EOF
 
       sudo bash infra/02-verify.sh        # confirms SMT off, lockdown, /dev/kvm
       sudo bash infra/03-network.sh       # bridge + nft NAT + systemd unit
-      sudo bash infra/ch/install.sh       # cloud-hypervisor + virtiofsd
+      sudo bash infra/ch/install.sh       # cloud-hypervisor
 
    Then write /etc/platinum/control-plane.env (template in
    infra/systemd/platinum-control-plane.service) using:

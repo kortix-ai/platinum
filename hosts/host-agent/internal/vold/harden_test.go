@@ -1,0 +1,497 @@
+//go:build linux
+
+package vold
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
+)
+
+// pt-volfs parses guest-written ext4 and asks for whatever offsets it finds
+// there. Every range outside the image is an error, never an index past the
+// dirty bitmap (which took the whole daemon, and every mount on the host,
+// down).
+func TestReadsOutsideTheImageFail(t *testing.T) {
+	const size = 4 * BlockSize
+	m := newTestMount(t, size)
+	ctx := context.Background()
+	v := view{ls: m.ls.Load(), br: m}
+	for _, c := range []struct {
+		off int64
+		n   int
+		ok  bool
+	}{
+		{0, UnitSize, true},
+		{size - UnitSize, UnitSize, true},
+		{size, 0, true},
+		{size, 1, false},
+		{size - 1, 2, false},
+		{0xFFFFFFF0 * 4096, 4096, false},
+		{-4096, 4096, false},
+		{1<<63 - 1, 4096, false},
+	} {
+		err := v.ReadAt(ctx, make([]byte, c.n), c.off)
+		if (err == nil) != c.ok {
+			t.Errorf("read %d+%d: err=%v, want ok=%v", c.off, c.n, err, c.ok)
+		}
+		if err != nil && !errors.Is(err, syscall.EIO) {
+			t.Errorf("read %d+%d: %v is not EIO", c.off, c.n, err)
+		}
+	}
+	sc, err := NewScratch(v, filepath.Join(t.TempDir(), "replay"), UnitSize*4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Remove()
+	if err := sc.WriteAt(ctx, make([]byte, 8), size-4); !errors.Is(err, syscall.EIO) {
+		t.Errorf("scratch write past the end: %v", err)
+	}
+	if err := sc.ReadAt(ctx, make([]byte, 8), -8); !errors.Is(err, syscall.EIO) {
+		t.Errorf("scratch read before the start: %v", err)
+	}
+}
+
+// A guest picks its journal size; a replay that rewrites more than the cap
+// fails the commit instead of growing without bound, and what it rewrote so
+// far lives in a file, not on the heap.
+func TestScratchIsCapped(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	ctx := context.Background()
+	sc, err := NewScratch(view{ls: m.ls.Load(), br: m}, filepath.Join(t.TempDir(), "replay"), 3*UnitSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Remove()
+	unit := make([]byte, UnitSize)
+	for u := int64(0); u < 3; u++ {
+		unit[0] = byte(u + 1)
+		if err := sc.WriteAt(ctx, unit, u*UnitSize); err != nil {
+			t.Fatalf("unit %d: %v", u, err)
+		}
+	}
+	if err := sc.WriteAt(ctx, unit, 1*UnitSize); err != nil { // a rewrite costs nothing
+		t.Fatal(err)
+	}
+	if err := sc.WriteAt(ctx, unit[:10], 10*UnitSize+5); !errors.Is(err, ErrReplayTooLarge) {
+		t.Fatalf("over the cap: %v", err)
+	}
+	got := make([]byte, 1)
+	if err := sc.ReadAt(ctx, got, 2*UnitSize); err != nil || got[0] != 3 {
+		t.Fatalf("read back: %v %v", got, err)
+	}
+}
+
+// A request that trips a bug fails with EIO; the daemon keeps serving.
+func TestHandleRecovers(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.ls.Store(nil) // any dereference in the request path now panics
+	r := &ublk.Request{Ctx: context.Background(), Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}
+	if got := m.handle(r); got != -int32(syscall.EIO) {
+		t.Fatalf("handle = %d, want -EIO", got)
+	}
+}
+
+type fakeGuest struct {
+	caps      []string
+	freezeErr error
+	freezes   int
+}
+
+func (g *fakeGuest) Caps(context.Context, string) ([]string, error) { return g.caps, nil }
+func (g *fakeGuest) Freeze(context.Context, string, string, time.Duration) error {
+	g.freezes++
+	return g.freezeErr
+}
+func (g *fakeGuest) Thaw(context.Context, string, string) error { return nil }
+func (g *fakeGuest) Mount(context.Context, string, GuestMountReq) (string, error) {
+	return "", nil
+}
+func (g *fakeGuest) Unmount(context.Context, string, string, string) ([]Holder, error) {
+	return nil, nil
+}
+func (g *fakeGuest) Busy(context.Context, string, string) ([]Holder, error) { return nil, nil }
+
+// A running guest is never given a crash-consistent epoch: committing one
+// replays its journal into the base the guest keeps running on. A guest that
+// cannot freeze fails the commit (it retries) and leaves the epoch alone; a
+// pause that cannot freeze says so, so the stop is not resumed from memory.
+func TestNoCrashEpochUnderARunningGuest(t *testing.T) {
+	cases := []struct {
+		name       string
+		guest      *fakeGuest
+		opts       CommitOpts
+		closed     bool
+		wantSwitch bool
+		wantCrash  bool
+		wantErr    bool
+	}{
+		{"freeze fails", &fakeGuest{caps: []string{GuestCap}, freezeErr: errors.New("EBUSY")}, CommitOpts{Reason: "api"}, false, false, false, true},
+		{"no vol1 cap", &fakeGuest{}, CommitOpts{Reason: "api"}, false, false, false, true},
+		{"freezes", &fakeGuest{caps: []string{GuestCap}}, CommitOpts{Reason: "api"}, false, true, false, false},
+		{"vm down", &fakeGuest{}, CommitOpts{Reason: "final", NoFreeze: true}, false, true, true, false},
+		{"closed mount", &fakeGuest{}, CommitOpts{Reason: "background"}, true, true, true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := newTestMount(t, 4*BlockSize)
+			m.d.cfg.Guest = c.guest
+			m.closed.Store(c.closed)
+			if err := m.writeAt(context.Background(), make([]byte, 3*UnitSize), 7*UnitSize); err != nil {
+				t.Fatal(err)
+			}
+			e, _, err := m.freezeSwitch(context.Background(), c.opts)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("err = %v, want error %v", err, c.wantErr)
+			}
+			if (e != nil) != c.wantSwitch {
+				t.Fatalf("epoch switched = %v, want %v", e != nil, c.wantSwitch)
+			}
+			if e != nil && e.crash != c.wantCrash {
+				t.Fatalf("crash = %v, want %v", e.crash, c.wantCrash)
+			}
+		})
+	}
+	for _, g := range []*fakeGuest{{caps: []string{GuestCap}, freezeErr: errors.New("EBUSY")}, {}} {
+		m := newTestMount(t, 4*BlockSize)
+		if err := m.writeAt(context.Background(), make([]byte, UnitSize), 0); err != nil {
+			t.Fatal(err)
+		}
+		thaw, frozen, err := m.FreezeForPause(context.Background(), g)
+		thaw(true)
+		if err != nil || frozen || len(m.ls.Load().frozen) != 0 {
+			t.Fatalf("pause with guest %+v: frozen=%v err=%v epochs=%d", g, frozen, err, len(m.ls.Load().frozen))
+		}
+	}
+}
+
+// A closed mount's overlays wait only for S3; a host reboot must keep them
+// (a planned kernel update during an S3 incident lost stops' final commits).
+// A mount whose VM was running when the host went down is still dropped.
+func TestRebootKeepsClosedMounts(t *testing.T) {
+	for _, closed := range []bool{true, false} {
+		m := newTestMount(t, 4*BlockSize)
+		m.st.BootID = "before"
+		if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.writeAt(context.Background(), []byte("final commit"), 3*UnitSize); err != nil {
+			t.Fatal(err)
+		}
+		if closed {
+			m.st.Closed = true
+			if err := m.makeDurable(); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := m.saveState(); err != nil {
+			t.Fatal(err)
+		}
+		m.closeFiles()
+		d := m.d
+		d.bootID = "after"
+		got, err := d.recoverOne(m.dir)
+		if err != nil {
+			t.Fatalf("closed=%v: %v", closed, err)
+		}
+		_, statErr := os.Stat(filepath.Join(m.dir, "state.json"))
+		if closed {
+			if got == nil || statErr != nil {
+				t.Fatalf("a closed, synced mount was dropped (%v)", statErr)
+			}
+			b, _ := os.ReadFile(filepath.Join(m.dir, "state.json"))
+			var st mountState
+			_ = json.Unmarshal(b, &st)
+			if st.BootID != "after" || !st.Closed {
+				t.Fatalf("state after reboot: %+v", st)
+			}
+			buf := make([]byte, 12)
+			if err := got.readAt(context.Background(), buf, 3*UnitSize); err != nil || string(buf) != "final commit" {
+				t.Fatalf("overlay after reboot: %q %v", buf, err)
+			}
+			got.stopLoop()
+			got.closeFiles()
+		} else if got != nil || statErr == nil {
+			t.Fatal("a running VM's mount survived the host restart")
+		}
+	}
+}
+
+// Fast-acked blocks whose S3 PUT is still pending are the only durable copy
+// besides the L2: eviction and disk-pressure reclaim must skip them.
+func TestL1KeepsPinnedBlocks(t *testing.T) {
+	l, err := newL1(t.TempDir(), 0, [][2]string{{"org", sum([]byte{1}).String()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for l.scanned.Load() == false {
+		time.Sleep(time.Millisecond)
+	}
+	blocks := map[string][]byte{}
+	for i := byte(1); i <= 4; i++ {
+		raw := make([]byte, BlockSize)
+		raw[0] = i
+		sha := sum([]byte{i}).String() // any name will do for the cache
+		blocks[sha] = raw
+		if err := l.Insert("org", sha, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pinned := sum([]byte{1}).String()
+	l.Pin("org", sum([]byte{2}).String())
+	l.EvictTo(0)
+	for sha := range blocks {
+		want := sha == pinned || sha == sum([]byte{2}).String()
+		if got := l.Has("org", sha); got != want {
+			t.Errorf("block %s present=%v, want %v", sha[:8], got, want)
+		}
+	}
+	l.Unpin("org", sum([]byte{2}).String())
+	l.EvictTo(0)
+	if l.Has("org", sum([]byte{2}).String()) || !l.Has("org", pinned) {
+		t.Fatal("unpin did not release, or a pin taken at startup was dropped")
+	}
+}
+
+// A generation that is reopened for a new VM gets written into again: its
+// overlays stop being durable as of the close. Synced must go with the
+// reopen, or a reboot before the next close finishes makeDurable adopts
+// torn overlays as a durable closed mount.
+func TestReopenClearsSynced(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.BootID = "before"
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.writeAt(context.Background(), []byte("first stop"), 3*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	m.st.Closed = true
+	if err := m.makeDurable(); err != nil {
+		t.Fatal(err)
+	}
+	m.stMu.Lock()
+	err := m.reopenLocked(MountSpec{SandboxID: "sbx", JailDir: t.TempDir()})
+	m.stMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := readState(t, m.dir); st.Synced || st.Closed {
+		t.Fatalf("state after reopen: closed=%v synced=%v", st.Closed, st.Synced)
+	}
+	// The next stop records the close before makeDurable runs (or fails).
+	m.stMu.Lock()
+	m.markClosedLocked()
+	m.stMu.Unlock()
+	if st := readState(t, m.dir); !st.Closed || st.Synced {
+		t.Fatalf("state after close: closed=%v synced=%v", st.Closed, st.Synced)
+	}
+	m.closeFiles()
+	m.d.bootID = "after"
+	if got, err := m.d.recoverOne(m.dir); err != nil || got != nil {
+		t.Fatalf("a reboot adopted overlays never made durable after the reopen: %v %v", got, err)
+	}
+}
+
+// A clean closed mount whose side commits are still queued is not settled:
+// it must survive a reboot to keep following them to head.
+func TestCleanClosedMountWithPendingJobsIsDurable(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.PendingJobs = []pendingJob{{JobID: "vj_1", CommitID: "vc_1", BaseID: "vc_0"}}
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(context.Background(), CloseOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if st := readState(t, m.dir); !st.Closed || !st.Synced || len(st.PendingJobs) != 1 {
+		t.Fatalf("state after close: %+v", st)
+	}
+}
+
+// Reopening an unflushed generation that is gone never builds a fresh
+// device from the ref it first opened at (older than its own writes).
+func TestReopenOfAGoneGenerationIsRefused(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	spec := MountSpec{VolMount: VolMount{MountID: "vm_gone", Generation: 3, Reopen: true,
+		Commit: CommitRef{CommitID: "vc_stale"}}, SandboxID: "sbx", JailDir: t.TempDir()}
+	if _, err := m.d.Open(context.Background(), spec); !errors.Is(err, ErrGenerationGone) {
+		t.Fatalf("open = %v, want generation_gone", err)
+	}
+	// A fallback that is not a later generation of the same mount is not
+	// taken either.
+	spec.Fallback = &VolMount{MountID: "vm_other", Generation: 4}
+	if _, err := m.d.Open(context.Background(), spec); !errors.Is(err, ErrGenerationGone) {
+		t.Fatalf("open with a foreign fallback = %v", err)
+	}
+}
+
+func readState(t *testing.T, dir string) mountState {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st mountState
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// lostCP records the mount reports a daemon sends.
+type lostCP struct {
+	CPClient
+	mu  sync.Mutex
+	got []string
+}
+
+func (c *lostCP) ReportMount(_ context.Context, id string, r MountReport) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.got = append(c.got, fmt.Sprintf("%s g%d %s", id, r.Generation, r.State))
+	return nil
+}
+
+// A host reset can leave state.json empty (it is renamed into place without
+// an fsync). Recovery used to skip such a mount silently, so the control
+// plane kept it "mounted" forever; it must be reported lost and cleared.
+func TestTornStateIsReportedLost(t *testing.T) {
+	cp := &lostCP{}
+	d := &Daemon{cfg: Config{DataDir: t.TempDir(), CP: cp}, mounts: map[string]*Mount{}, bootID: "after"}
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	t.Cleanup(d.cancel)
+	dir := d.mountDir("vm_01M39H878YXPZ3Y5Y6TPR7R8JE", 3)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := d.recoverOne(dir); m != nil || err != nil {
+		t.Fatalf("recoverOne = %v, %v; want the mount dropped", m, err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("the torn mount's directory is still there: %v", err)
+	}
+	for i := 0; i < 100; i++ {
+		cp.mu.Lock()
+		n := len(cp.got)
+		cp.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if len(cp.got) != 1 || cp.got[0] != "vm_01M39H878YXPZ3Y5Y6TPR7R8JE g3 lost" {
+		t.Fatalf("reports = %v, want one lost report for g3", cp.got)
+	}
+}
+
+// A closed generation's drain can finish while a start reopens it. The old
+// Mount's "unmounted" report would then land after the new one's "mounted"
+// and park a live mount (every commit refused until the next start). Once
+// reopened, the old Mount reports nothing.
+func TestReopenedMountReportsNothing(t *testing.T) {
+	cp := &lostCP{}
+	m := newTestMount(t, 4*BlockSize)
+	m.d.cfg.CP = cp
+	m.closed.Store(true)
+	m.st.Closed = true
+	m.report(context.Background())
+	m.reopened.Store(true)
+	m.report(context.Background())
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if len(cp.got) != 1 || cp.got[0] != "vm_test g1 unmounted" {
+		t.Fatalf("reports = %v, want only the one before the reopen", cp.got)
+	}
+}
+
+// damagedObjects serves a side commit whose stored index.bin was truncated
+// and records what gets written.
+type damagedObjects struct {
+	ObjectStore
+	image, index []byte
+	puts         []string
+}
+
+func (o *damagedObjects) GetRefFile(_ context.Context, _, _ string, _ CommitRef, name string) ([]byte, error) {
+	if name == "image.json" {
+		return o.image, nil
+	}
+	return o.index[:12], nil
+}
+
+func (o *damagedObjects) PutCommitFile(_ context.Context, _, _, commitID, name string, _ []byte) error {
+	o.puts = append(o.puts, commitID+"/"+name)
+	return nil
+}
+
+// A merge job parks because its side commit's stored index is damaged. The
+// resubmission used to copy that damage into a new commit (which then
+// superseded the parked job, so no repair plus admin retry could land it).
+// It must refuse instead, and write nothing.
+func TestResubmitRefusesADamagedCopy(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	img, idx := []byte(`{"v":1}`), []byte("PTVI index bytes of the side commit")
+	objs := &damagedObjects{image: img, index: idx}
+	m.d.cfg.Objects = objs
+	m.d.cfg.CP = &lostCP{}
+	m.st.OrgID, m.st.VolumeID = "org", "vol_x"
+	m.st.BaseRef = CommitRef{CommitID: "vc_side", ImageSha: sum(img).String(), IndexSha: sum(idx).String(), SizeBytes: 4 * BlockSize}
+	_, err := m.resubmit(context.Background(), pendingJob{JobID: "vj_x", CommitID: "vc_side", BaseID: "vc_base"}, "merge_job_failed")
+	if err == nil || !strings.Contains(err.Error(), "damaged copy") {
+		t.Fatalf("resubmit err = %v, want a refusal", err)
+	}
+	if len(objs.puts) != 0 {
+		t.Fatalf("wrote %v; nothing of a damaged side commit may be copied", objs.puts)
+	}
+}
+
+// A demand read that joins a readahead's fetch of the same block must not
+// inherit the readahead's failure: readahead reads S3 only, and a fast-acked
+// block is on the L2 before it is in S3.
+func TestL1JoinerRefetchesAfterSharedFailure(t *testing.T) {
+	l1, err := NewL1(t.TempDir(), 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := bytes.Repeat([]byte{7}, BlockSize)
+	sha := sum(raw).String()
+	started, release := make(chan struct{}), make(chan struct{})
+	narrow := func(context.Context) ([]byte, error) {
+		close(started)
+		<-release
+		return nil, fs.ErrNotExist
+	}
+	go func() { _, _ = l1.Ensure(context.Background(), "org", sha, narrow) }()
+	<-started
+	done := make(chan error, 1)
+	go func() {
+		p := make([]byte, 4096)
+		_, err := l1.ReadAt(context.Background(), "org", sha, p, 0, func(context.Context) ([]byte, error) { return raw, nil })
+		if err == nil && !bytes.Equal(p, raw[:4096]) {
+			err = errors.New("wrong bytes")
+		}
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // the reader is waiting on the readahead's flight
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("demand read after a failed shared readahead: %v", err)
+	}
+}

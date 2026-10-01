@@ -4,16 +4,14 @@ BOOTSTRAP_TOKEN="$1"
 API_URL="${2:-https://api.platinum.dev}"
 log() { printf '\033[36m▶\033[0m %s\n' "$*"; }
 
-log "1/7 apt deps (go, virtiofsd, nft, qemu-utils, build deps)"
+log "1/7 apt deps (go, nft, qemu-utils, build deps)"
 apt-get update -qq
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 virtiofsd nftables qemu-utils \
+  golang-1.22 nftables qemu-utils \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
-ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
 go version
-virtiofsd --version | head -1
 
 log "2/7 Cloud Hypervisor v51.1 from upstream"
 CH_VERSION="v51.1"
@@ -85,7 +83,7 @@ chmod 0600 /etc/platinum/host.env
 
 # cgroup CPU-protection slices BEFORE the host-agent unit — its initLaunchMode()
 # probes pt-vms.slice/pt-builds.slice at startup and falls back to NO protection
-# (the #73 virtiofsd-starvation boot bug) if they aren't loaded. Install +
+# (the #73 build-starvation boot bug) if they aren't loaded. Install +
 # daemon-reload so they're loaded before the agent's first probe. Idempotent.
 install -m 0644 infra/systemd/pt-vms.slice infra/systemd/pt-builds.slice /etc/systemd/system/
 systemctl daemon-reload

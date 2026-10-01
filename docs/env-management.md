@@ -116,16 +116,6 @@ Adding a *new* key: set it in the profile, add it to `.env.example` with a
 one-line description, and use it in code. `env:set` on a key that isn't in
 `.env.example` is fine but leaves the surface undocumented.
 
-Mounted-RW Shared Volumes additionally require `PT_GATEWAY_OBJECT_HASH_KEY` on
-the control plane. It is an independent, stable HMAC key used to blind object
-targets in the accounting ledger; it is not an S3 credential and must not be
-reused for auth, CAS, or `PT_VOLUME_S3_*`. A missing key keeps write-gateway v1
-fail-closed. Rotate by moving the old value into the JSON array in
-`PT_GATEWAY_OBJECT_HASH_PREVIOUS_KEYS` while installing the new active key,
-closing every old capability, then removing the previous key only after no
-operation or recovery row references its version. Never replace it in place
-while a mounted writer or ambiguous reservation exists.
-
 ## How prod gets it
 
 `infra/deploy-bundle.sh` renders the profile onto the box before the blue-green
@@ -153,22 +143,6 @@ Each GitHub Environment holds one `DOTENV_PRIVATE_KEY` secret.
 `deploy-cp.yml` maps `main → dev`, `staging → staging`, and `prod → prod`.
 The workflow never guesses an environment from a host alias.
 
-The same encrypted lane profile is also the source of truth for the six
-`PT_VOLUME_S3_*` values used by host agents, but ordinary binary rolls preserve
-that optional state. A watched `deploy-hosts.yml` dispatch with
-`shared_volume_mode=configure` decrypts only those six values into a temporary
-0600 carrier, sends it over the authenticated SSH channel, and atomically
-merges only those keys into `/etc/platinum/host.env` before the gated agent
-restart. Values are never printed, unrelated per-host settings are preserved,
-and a partial configuration aborts the rollout. Explicit
-`shared_volume_mode=disable` requires the control-plane feature flag to be off,
-refuses removal under a live attachment, and retracts only those six keys.
-
-Fresh hosts receive the same complete six-key set through the authenticated
-bootstrap installer. Both paths leave
-`PT_SHARED_VOLUME_WRITE_GATEWAY_ADVERTISE_V1=0`; storage readiness never enables
-RW admission. A watched, explicit canary rollout remains required for that.
-
 ## Per-node values (a second region)
 
 One lane profile renders onto **every** node in `CP_HOSTS`, so it can only hold
@@ -182,22 +156,41 @@ the profile:
 /etc/platinum/cp-<color>.env   per colour (PT_HEALTH_PORT)
 ```
 
-`node.env` is optional. An EU node has none and nothing changes. `env.sh` never
+`node.env` is optional. A node without overrides needs no file. `env.sh` never
 reads or writes it, so `render`, `diff` and the no-silent-removal guard are
 unaffected. Keys that belong there, and only these:
 
 | Key | US control plane | Why per node |
 | --- | --- | --- |
 | `PT_REGION` | `us-east` | which hosts this CP owns, which lease it holds |
+| `PT_REGIONAL_API` | `1` | resolve configured regional API origins; enable on each participating CP after its peers are verified |
+| `PT_HOME_REGION` | `eu-west` | global workers remain in the home region |
+| `DATABASE_URL` | US regional application role | hosts, sandboxes and regional state live in the US database |
+| `PT_DATABASE_URL_GLOBAL` | home database writer role | global writes use the authoritative home database |
+| `PT_EDGE_DATABASE_URL` | US regional application role | a newly installed US edge must read the same regional sandbox index |
+| `PT_DB_POOL_MIN`, `PT_DB_POOL_MAX`, `PT_DB_POOL_GLOBAL_MAX` | regional connection budget | sized for that database and CP count |
 | `PT_S3_ENDPOINT` `PT_S3_REGION` `PT_S3_BUCKET` `PT_S3_ACCESS_KEY` `PT_S3_SECRET_KEY` | the US object store | templates and snapshots must not cross the Atlantic |
+| `PT_S3_PREFIX`, `PT_S3_PEER_*` | regional namespace and home object store | regional objects and explicit template replication |
 | `PT_PUBLIC_API_URL` | `https://us-east.api.platinum.dev` | the origin hosts in this region are told to poll |
-| `PT_CP_PEER_ORIGINS` | `eu-west=https://eu-west.api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent (same value on every node) |
+| `PT_CP_PEER_ORIGINS` | `eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent |
+| `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
+| `EDGE_HINT_SECRET` | matching CP/host regional hint secret | authenticate regional edge route hints |
+| `PT_SIG_RETIRED_KEYS` | prior public verification keys | preserve old snapshot verification when adopting the canonical signing identity |
 | `PT_SENTRY_ENV` | `production-us-east` | tells the two regions' errors apart |
 
-Everything else — `DATABASE_URL`, `ADMIN_TOKEN`, the auth and secrets keys,
-`EDGE_HMAC_SECRET`, `PT_SBX_DOMAIN` — is shared on purpose: both regions read
-the same database and must reach the same verdicts, and `PT_CP_PEER_TOKEN`
-falls back to the shared `ADMIN_TOKEN` for exactly that reason.
+`ADMIN_TOKEN`, auth/signing and stored-secret keys, `EDGE_HMAC_SECRET` and
+`PT_SBX_DOMAIN` must agree with the intended global identity and edge contract.
+The regions have separate databases: global identity/catalogue tables are
+replicated read-only into US, while regional tables are local. See
+[multi-region-db.md](multi-region-db.md). `PT_CP_PEER_TOKEN` falls back to
+`ADMIN_TOKEN`; mismatched deployment tokens break authenticated peer calls.
+
+The US schema-owner credential belongs only in root-owned, mode-0600
+`/etc/platinum/migrate.env` as `PT_MIGRATE_DATABASE_URL`. That file is not loaded
+by the serving process. Deploy resolves it before runtime credentials and
+checks the target against the active database. Keep the app role distinct from
+the owner and reconcile regional grants/publication membership after schema
+changes. A running replication worker alone is not proof of applied progress.
 
 Write it once, by hand, before the first deploy to that node:
 
@@ -206,13 +199,16 @@ umask 077
 mkdir -p /etc/platinum
 cat > /etc/platinum/node.env <<'EOF'
 PT_REGION=us-east
+PT_HOME_REGION=eu-west
+DATABASE_URL=...
+PT_DATABASE_URL_GLOBAL=...
 PT_PUBLIC_API_URL=https://us-east.api.platinum.dev
 PT_S3_ENDPOINT=...
 PT_S3_REGION=...
 PT_S3_BUCKET=...
 PT_S3_ACCESS_KEY=...
 PT_S3_SECRET_KEY=...
-PT_CP_PEER_ORIGINS=eu-west=https://eu-west.api.platinum.dev,us-east=https://us-east.api.platinum.dev
+PT_CP_PEER_ORIGINS=eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev
 PT_SENTRY_ENV=production-us-east
 EOF
 ```
@@ -222,6 +218,12 @@ recognises (`pt-cp-us=root@<ip>` for prod) and its host key to
 `CP_KNOWN_HOSTS`; the normal deploy rolls it with the same bundle and the same
 migrations as the EU node. The SHA gate proves the build on every node; the
 region a node serves is visible as its `region:<x>` row in `leader_lease`.
+
+Before enrolling a formerly hand-managed node, preserve every required regional
+override in `node.env` and verify the merged lane+node result. Otherwise the
+first canonical render can silently replace its region, database or bucket with
+home-region values. Keep a root-only backup and validate the active process's
+region, database, storage and authenticated regional API after the swap.
 
 ## Check a box for drift
 
@@ -265,8 +267,7 @@ genuinely exposed, rotate the **values** too.
 
 - **Other per-host settings.** Enrollment identity, control-plane URL, region,
   zone, and machine-specific values still come from the bootstrap-token install
-  flow. Only the six Shared Volume object-storage values are refreshed from the
-  encrypted lane profile during later canonical host rollouts.
+  flow.
 - **The web app.** `apps/web` has no secrets. Vercel sets public API and site
   origins per branch. Add a separate encrypted profile if the web app gains secrets.
 

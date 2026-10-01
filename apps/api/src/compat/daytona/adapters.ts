@@ -7,15 +7,8 @@
 import { ALL_TRAFFIC, isSecretBootstrapPolicy, storedPolicy } from '../../api/network';
 import type { NeutralCreateSpec, NeutralSandbox, NeutralState } from '../core/types';
 
-/** The create spec plus fields the neutral spec does not carry yet.
- *
- *  `volumeIds` is the native create body's `volume_ids`. Mapping it is this
- *  file's half of the job; forwarding it needs `volumeIds?: string[]` on
- *  NeutralCreateSpec and one line in core/sandboxService.createSandbox
- *  (`if (spec.volumeIds?.length) body.volume_ids = spec.volumeIds`), both of
- *  which live outside this file. Until those land the ids are mapped but not
- *  sent. */
-export type DaytonaCreateSpec = NeutralCreateSpec & { volumeIds?: string[] };
+/** The create spec as this surface builds it. */
+export type DaytonaCreateSpec = NeutralCreateSpec;
 
 /** What the response mapper reads: a neutral sandbox plus row columns the
  *  neutral DTO does not carry yet (see `gpus`). Optional, so a plain
@@ -67,39 +60,6 @@ export function toNetworkPolicy(body: any): { allow_out?: string[]; deny_out: st
   return { allow_out: allowOut, deny_out: [ALL_TRAFFIC] };
 }
 
-// Daytona's object form is an explicit attachment, not a hint. Preserve
-// mountPath, subpath, and mode so an isolated/RO Shared Volume mount can never
-// degrade into a whole-volume RW mount. Bare strings remain the historical
-// Local Volume shorthand and are deliberately kept separate.
-function toVolumeIds(v: unknown): string[] {
-  if (!Array.isArray(v)) return [];
-  return v
-    .filter((e): e is string => typeof e === 'string')
-    .filter((id): id is string => typeof id === 'string' && id.length > 0);
-}
-
-function toVolumeAttachments(v: unknown): DaytonaCreateSpec['volumeAttachments'] {
-  if (!Array.isArray(v)) return undefined;
-  const out: NonNullable<DaytonaCreateSpec['volumeAttachments']> = [];
-  for (const raw of v) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    const e = raw as Record<string, unknown>;
-    const volumeId = e.volumeId ?? e.volume_id ?? e.id;
-    const mountPath = e.mountPath ?? e.mount_path;
-    const subpath = e.subpath ?? e.sub_path ?? e.subPath;
-    const mode = e.mode;
-    // Router validation explains malformed descriptors before we make an
-    // internal create call. Do not turn them into legacy ids here.
-    if (typeof volumeId !== 'string' || typeof mountPath !== 'string') continue;
-    out.push({
-      volumeId, mountPath,
-      ...(typeof subpath === 'string' ? { subpath } : {}),
-      ...(mode === 'rw' || mode === 'ro' ? { mode } : {}),
-    });
-  }
-  return out.length ? out : undefined;
-}
-
 // Daytona create params (CreateSandboxFromSnapshot|FromImage) → neutral spec.
 //   snapshot → our template name; image → inline image spec (passed through).
 //   memory is GiB → ram_mb ×1024; disk is GiB. auto* intervals are MINUTES on
@@ -125,10 +85,6 @@ export function toNeutralCreate(body: any): DaytonaCreateSpec {
   }
   const network = toNetworkPolicy(body);
   if (network) spec.network = network;
-  const volumeIds = toVolumeIds(body?.volumes);
-  if (volumeIds.length) spec.volumeIds = volumeIds;
-  const volumeAttachments = toVolumeAttachments(body?.volumes);
-  if (volumeAttachments?.length) spec.volumeAttachments = volumeAttachments;
   return spec;
 }
 
