@@ -394,7 +394,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const newId = newCommitId();
     const cmd = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.merge',
-      payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs },
+      payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs, allowUnchanged: true },
     }, tx);
     // Attempts are charged on failure, and only to the job at fault
     // (onMergeCommandFailed), never to every job that rode along.
@@ -437,6 +437,8 @@ export type MergeCompleteBody = {
   imageSha: string; indexSha: string; sizeBytes: number; logicalBytes: number; fileCount: number;
   jobs: Array<{ jobId: string; overwritten?: Array<{ path: string; reason: string }>; skipped?: Array<{ path: string; reason: string }> }>;
   stats?: Record<string, unknown>;
+  /** No job changed head: the refs are head's and no commit was written. */
+  unchanged?: boolean;
 };
 
 /**
@@ -464,6 +466,9 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       if (prior.volumeId !== volumeId || !prior.onHead) throw new VolConflict(409, 'conflict', 'merged commit id already used');
       return { headCommitId: vol.headCommitId!, seq: Number(prior.seq), moved: false };
     }
+    if (body.unchanged && jobs.every((j: any) => j.state === 'done' && j.commandId === body.commandId)) {
+      return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: false, unchanged: true }; // a rerun
+    }
     if (jobs.some((j: any) => j.commandId !== body.commandId || j.state !== 'running')) {
       throw new VolConflict(409, 'conflict', 'merge jobs are not running under this command');
     }
@@ -474,6 +479,26 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: true };
     }
     const now = new Date();
+    if (body.unchanged) {
+      // Nothing to fold in: the jobs are done on the head as it is, and head
+      // stays, so no drive mount is sent a sync (each would commit and merge
+      // again) for a change that is not there.
+      const [h] = await tx.select({ imageSha: volumeCommits.imageSha, indexSha: volumeCommits.indexSha }).from(volumeCommits)
+        .where(eq(volumeCommits.id, vol.headCommitId!)).limit(1);
+      if (!h || h.imageSha !== body.imageSha || h.indexSha !== body.indexSha) {
+        throw new VolConflict(400, 'bad_request', 'an unchanged merge must report the head it merged onto');
+      }
+      for (const j of body.jobs) {
+        const job = jobs.find((x: any) => x.id === j.jobId)!;
+        const overwritten = [...(j.overwritten ?? []), ...(j.skipped ?? [])];
+        await tx.update(volumeMergeJobs).set({ state: 'done', resultCommitId: vol.headCommitId, finishedAt: now, error: null })
+          .where(eq(volumeMergeJobs.id, j.jobId));
+        await tx.update(volumeCommits).set({
+          overwritten: overwritten.slice(0, OVERWRITTEN_CAP), overwrittenCount: overwritten.length, s3Written: false,
+        }).where(eq(volumeCommits.id, job.sideCommitId));
+      }
+      return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: false, unchanged: true };
+    }
     const seq = Number(vol.commitSeq) + 1;
     const ordered = [...jobs].sort((a: any, b: any) => Number(a.seq) - Number(b.seq));
     [written] = await tx.insert(volumeCommits).values({
@@ -499,7 +524,7 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(volumeId));
-  void scheduleDriveSync(volumeId);
+  if (!('unchanged' in res && res.unchanged)) void scheduleDriveSync(volumeId);
   void dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
   if (res.moved) {
     throw new VolConflict(409, 'conflict', 'the head moved while the merge ran; the jobs were requeued', { head_commit_id: res.headCommitId });

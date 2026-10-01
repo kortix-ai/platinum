@@ -118,7 +118,7 @@ const torture: Scenario = {
     if (!gitOk) ctx.log('   no git in the guests (set GV_TT_GIT to a linux git binary): repos skipped');
     const rw = ms.filter((m) => m.kind === 'rw');
     const writers = ms.filter((m) => m.kind !== 'ro');
-    ctx.log(`   ${N} sandboxes: ${ms.map((m) => `${m.me}@${m.s.host}`).join(' ')}; ${SECS} s`);
+    ctx.log(`   volume ${v.id}; ${N} sandboxes: ${ms.map((m) => `${m.me}@${m.s.host}`).join(' ')}; ${SECS} s`);
 
     // ---- workloads
     const [w0, w1, w2, w3] = rw;
@@ -252,10 +252,17 @@ import sqlite3; c=sqlite3.connect('${m.root}/db/${db}'); print(c.execute('PRAGMA
     }
 
     // ---- latency
-    const lat: number[] = [];
-    for (const m of ms) for (const l of (await m.s.out('cat /tmp/tt-lat.jsonl 2>/dev/null')).split('\n').filter(Boolean)) lat.push(JSON.parse(l).ms);
-    for (const x of lat) ctx.metric('sync_latency_ms', x);
-    ctx.log(`   sync latency (write -> visible elsewhere): n=${lat.length} p50 ${quant(lat, 50)} ms p95 ${quant(lat, 95)} ms max ${quant(lat, 100)} ms`);
+    const lat: Record<string, number[]> = { fsync: [], plain: [] };
+    for (const m of ms) {
+      for (const l of (await m.s.out('cat /tmp/tt-lat.jsonl 2>/dev/null')).split('\n').filter(Boolean)) {
+        const r = JSON.parse(l);
+        lat[r.name.endsWith('-f') ? 'fsync' : 'plain'].push(r.ms);
+      }
+    }
+    for (const [k, a] of Object.entries(lat)) {
+      for (const x of a) ctx.metric(`sync_latency_${k}_ms`, x);
+      ctx.log(`   sync latency, ${k} write -> visible elsewhere: n=${a.length} p50 ${quant(a, 50)} ms p95 ${quant(a, 95)} ms max ${quant(a, 100)} ms`);
+    }
 
     // ---- deliberate conflicts
     const cw = rw.slice(0, 4);
