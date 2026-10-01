@@ -11,7 +11,9 @@
 // and sync latency is measured.
 //
 //   GV_TT_SANDBOXES (8, >= 6)  GV_TT_SECS (240)  GV_TT_CONVERGE_MS (240000)
-//   GV_TT_CHAOS=stop,pause,detach   API-only faults during the run
+//   GV_TT_CHAOS=stop,pause,detach   API faults during the run; agent (SIGKILL the host agent on
+//                                   every host), s3 (drop S3 egress on h1 for 30 s) and cp
+//                                   (restart the rig CP on midday, GV_TT_CP_SSH) run over ssh
 //   GV_TT_KEEP=1                    keep the sandboxes and volume for a look
 //   GV_TT_BIG=0                     no 20k-file tree and no large file (steady-state latency)
 //   GV_TT_GIT=<linux git binary>    shipped through the volume when the template has no git
@@ -19,6 +21,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Skip, q, type Ctx, type Sandbox, type Scenario } from '../lib/harness';
+import { hostctl } from '../lib/hostctl';
 
 const TDIR = join(import.meta.dir, '..', 'torture');
 const SCRIPTS = ['churn.py', 'manifest.py', 'lat.py', 'sql.py', 'git.sh'];
@@ -162,6 +165,24 @@ for d in range(200):
         ctx.log(`   chaos: stop ${victim.me} for 30 s`);
         await ctx.api.lifecycle(victim.s.id, 'stop'); await Bun.sleep(30_000); await ctx.api.lifecycle(victim.s.id, 'start');
         await ctx.waitState(victim.s.id, 'running', 180_000);
+      }
+      if (CHAOS.includes('agent')) {
+        for (const h of ctx.rig.hosts) {
+          ctx.log(`   chaos: SIGKILL the host agent on ${h.alias}`);
+          await hostctl.killAgent(h.alias);
+        }
+      }
+      if (CHAOS.includes('s3')) {
+        ctx.log(`   chaos: S3 egress dropped on ${ctx.rig.hosts[0].alias} for 30 s`);
+        await hostctl.blockS3(ctx.rig.hosts[0].alias, 30_000);
+      }
+      if (CHAOS.includes('cp')) {
+        const target = process.env.GV_TT_CP_SSH ?? 'ubuntu@100.110.106.21';
+        ctx.log(`   chaos: restart the control plane (${target})`);
+        const r = Bun.spawnSync(['ssh', '-o', 'BatchMode=yes', target, 'sudo systemctl restart pt-rig-cp; for i in $(seq 1 60); do curl -sf localhost:3092/health >/dev/null && exit 0; sleep 1; done; exit 1']);
+        if (r.exitCode !== 0) ctx.log(`   chaos: control plane restart: exit ${r.exitCode}`);
+        // This side's path to it (a tunnel) may need a moment too.
+        await ctx.until('the control plane answers again', async () => (await fetch(`${ctx.rig.cp}/health`).catch(() => null))?.ok, 120_000, 1000);
       }
       if (CHAOS.includes('detach')) {
         const ro = ms.find((m) => m.kind === 'ro')!;

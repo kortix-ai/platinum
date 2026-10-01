@@ -698,6 +698,52 @@ func (m *Mount) Adopt(entries []AdoptEntry) {
 	for _, e := range entries {
 		m.adopt[e.Path] = e
 	}
+	m.saveAdoptLocked()
+}
+
+// adoptFile holds a mount generation's adoption records on disk: a host
+// agent killed between a sync's copies and the commit that indexes them
+// would otherwise come back without them, and that commit would carry every
+// copy as the mount's own change (bringing back what other mounts removed).
+const adoptFile = "adopt.json"
+
+// saveAdoptLocked writes the records (callers hold adoptMu).
+func (m *Mount) saveAdoptLocked() {
+	if m.dir == "" {
+		return
+	}
+	p := filepath.Join(m.dir, adoptFile)
+	if len(m.adopt) == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	out := make([]AdoptEntry, 0, len(m.adopt))
+	for _, e := range m.adopt {
+		out = append(out, e)
+	}
+	b, err := json.Marshal(out)
+	if err == nil {
+		err = writeFile(p, b)
+	}
+	if err != nil {
+		log.Printf("[vold] %s: save adoption records: %v", m.key(), err)
+	}
+}
+
+// loadAdopt reads the records an earlier host agent left for this generation.
+func (m *Mount) loadAdopt() []AdoptEntry {
+	if m.dir == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(m.dir, adoptFile))
+	if err != nil {
+		return nil
+	}
+	var out []AdoptEntry
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
 }
 
 func (m *Mount) adoptSnapshot() []AdoptEntry {
@@ -727,6 +773,7 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 			delete(m.adopt, p)
 		}
 	}
+	m.saveAdoptLocked()
 }
 
 // adoptStash keeps the adoption records a mount generation still held when
@@ -765,6 +812,8 @@ func (m *Mount) stashAdopt() {
 func (m *Mount) takeAdoptStash() {
 	if v, ok := adoptStash.LoadAndDelete(m.adoptStashKey()); ok && time.Since(v.(adoptStashed).at) <= adoptStashFor {
 		m.Adopt(v.(adoptStashed).entries)
+	} else if e := m.loadAdopt(); len(e) > 0 {
+		m.Adopt(e)
 	}
 }
 
