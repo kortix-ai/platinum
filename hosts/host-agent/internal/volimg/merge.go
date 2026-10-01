@@ -428,9 +428,9 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		}
 		moved := *cur
 		moved.Path = cp
-		h.remove(p)
-		h.put(&moved)
-		plan.Actions = append(plan.Actions, Action{Kind: ActMove, Path: p, Dst: cp, Entry: &moved})
+		if err := moveAside(ctx, h, plan, p, &moved); err != nil {
+			return err
+		}
 		plan.over(cp, ReasonConflictCopy)
 		return nil
 	}
@@ -695,8 +695,7 @@ func (h *HeadView) countCopies(ctx context.Context, dir, stem, ext string) (int,
 func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, sidecars []string, limited bool) (cp string, ok bool, err error) {
 	dir := ParentOf(p)
 	stem, ext := conflictBase(BaseOf(p))
-	ms := int64(vid[0])<<40 | int64(vid[1])<<32 | int64(vid[2])<<24 | int64(vid[3])<<16 | int64(vid[4])<<8 | int64(vid[5])
-	tag := time.UnixMilli(ms).UTC().Format("2006-01-02 1504")
+	tag := conflictTag(vid)
 	for n := 1; ; n++ {
 		label := "conflict " + tag
 		switch {
@@ -714,6 +713,10 @@ func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, 
 			st = st[:max(len(st)-over, 0)]
 		}
 		cp = Join(dir, st+suffix)
+		if cp == p {
+			// p is itself a copy carrying this name: its copy needs another.
+			continue
+		}
 		e, found, err := h.Lookup(ctx, cp)
 		if err != nil {
 			return "", false, err
@@ -746,6 +749,30 @@ func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, 
 			return cp, true, nil
 		}
 	}
+}
+
+// conflictTag is the time a version's copy is dated by: its commit's, from
+// the vid, so a rerun names the copy the same.
+func conflictTag(vid [16]byte) string {
+	ms := int64(vid[0])<<40 | int64(vid[1])<<32 | int64(vid[2])<<24 | int64(vid[3])<<16 | int64(vid[4])<<8 | int64(vid[5])
+	return time.UnixMilli(ms).UTC().Format("2006-01-02 1504")
+}
+
+// moveAside moves head's non-dir at src to moved.Path. When that path
+// already holds this version (conflictCopyPath found it kept there), src is
+// only removed: a rename onto an existing name fails, and the batch with it.
+func moveAside(ctx context.Context, h *HeadView, plan *Plan, src string, moved *Entry) error {
+	if _, exists, err := h.Lookup(ctx, moved.Path); err != nil {
+		return err
+	} else if exists {
+		h.remove(src)
+		plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: src})
+		return nil
+	}
+	h.remove(src)
+	h.put(moved)
+	plan.Actions = append(plan.Actions, Action{Kind: ActMove, Path: src, Dst: moved.Path, Entry: moved})
+	return nil
 }
 
 func maxLen(ss []string) (n int) {
@@ -997,9 +1024,9 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 			}
 			moved := *hs[i]
 			moved.Path = cp + strings.TrimPrefix(rel[i], k)
-			h.remove(abs[i])
-			h.put(&moved)
-			plan.Actions = append(plan.Actions, Action{Kind: ActMove, Path: abs[i], Dst: moved.Path, Entry: &moved})
+			if err := moveAside(ctx, h, plan, abs[i], &moved); err != nil {
+				return nil, err
+			}
 			hs[i] = nil
 		}
 		plan.over(cp, ReasonConflictCopy)
