@@ -202,8 +202,19 @@ func transientErr(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
 	}
+	// An error from the image itself (pt-volfs: a name taken, a checksum)
+	// is the job's, however it is wrapped. A bare errno satisfies net.Error,
+	// so without this every one of them read as an outage: never charged,
+	// the job at fault held the volume's FIFO forever.
+	var ve *volimg.VolfsError
+	if errors.As(err, &ve) {
+		return false
+	}
 	var ne net.Error
 	if errors.As(err, &ne) {
+		if errno, ok := ne.(syscall.Errno); ok {
+			return networkErrno(errno)
+		}
 		return true
 	}
 	var me minio.ErrorResponse
@@ -213,6 +224,16 @@ func transientErr(err error) bool {
 			return true
 		}
 		return me.StatusCode >= 500 || me.StatusCode == 429
+	}
+	return false
+}
+
+// networkErrno reports an errno that means the network or a peer went away.
+func networkErrno(e syscall.Errno) bool {
+	switch e {
+	case syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.ETIMEDOUT,
+		syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ENETDOWN, syscall.EPIPE:
+		return true
 	}
 	return false
 }
