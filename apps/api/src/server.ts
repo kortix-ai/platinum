@@ -82,7 +82,7 @@ import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startStorageReclaimLoop } from './storageReclaim';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady } from './config';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
@@ -3070,10 +3070,12 @@ startRequestMeter();
 // of the integration that must run everywhere, and it issues one bounded index
 // probe per interval.
 startBacklogSampler(db);
-// Refuse to boot with flags.billing_enforced=true while the gate + trial-credit
-// path aren't wired — flipping that flag today would silently allow unbounded
-// negative balances and 402 every new signup. See src/billingGuard.ts.
+// Boot log of the enforcement posture + the ledger dedup-key check. See
+// src/billingGuard.ts.
 if (import.meta.main) { guardBillingEnforcement(); void assertLedgerDedupIndex(); }
+// Bring the rows billing.mode projects (volume prices, storage/volume metering)
+// to this build's policy. Writes nothing when they already match.
+if (import.meta.main) void syncBillingPolicyRows();
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
 // Split across two lease scopes (see leader.ts):
@@ -3103,6 +3105,10 @@ globalLeader.runAsLeader(() => {
 // loop has to keep its own leadership check so a lost lease stops the scans
 // rather than leaving two processes asking the same question.
 startBoundarySentinel(() => globalLeader.isLeader());
+// Metering that resumed into 'dual' (segment writers not seen recently) moves
+// on to 'accumulators' as soon as the readiness gate accepts it. Leader-only;
+// a no-op without a read of the database unless the mode is 'dual'.
+setInterval(() => { if (globalLeader.isLeader()) void promoteMeteringIfReady(); }, 5 * 60_000).unref();
 // The storage-reclaim loop: the only caller of the archive-tarball and
 // archived-backup reapers (archiveTarballReap.ts, storageReclaim.ts). Region-scoped like the
 // reconciler, with its own leadership check per pass for the same reason as
