@@ -254,6 +254,18 @@ type PlanOpts struct {
 	// connection that only read it checkpointed its WAL or rolled back its
 	// hot journal. nil: never.
 	SameSQLite func(ctx context.Context, b, m SQLiteEntries) (bool, error)
+	// SameBytes (drive mode) reports whether two regular files of the same
+	// size hold the same bytes. Each is head's (as the batch has it now) or,
+	// with Side, this job's. A version equal to the one kept at the path, or
+	// to a copy already kept, gets no conflict copy of its own. nil: never.
+	SameBytes func(ctx context.Context, a, b FileRef) (bool, error)
+}
+
+// FileRef is a file version for PlanOpts.SameBytes: head's, or with Side,
+// the job's own.
+type FileRef struct {
+	E    *Entry
+	Side bool
 }
 
 // SQLiteEntries is one side's version of a SQLite database: the database,
@@ -588,11 +600,35 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 					// Drive mode, last write wins: the newer version keeps
 					// the path and the older one is kept beside it, once
 					// and within MaxConflictCopies.
-					if writeTime(&me, vidNs(o.BaseVid)) >= writeTime(cur, 0) {
+					newer := writeTime(&me, vidNs(o.BaseVid)) >= writeTime(cur, 0)
+					// The same bytes are no conflict: the newer write keeps
+					// the path (its mode and times), and nothing is copied.
+					if same, err := sameBytes(ctx, o, FileRef{E: cur}, FileRef{E: &me, Side: true}); err != nil {
+						return nil, err
+					} else if same {
+						if newer {
+							break
+						}
+						continue
+					}
+					if newer {
+						if kept, err := keptAsCopy(ctx, h, o, p, FileRef{E: cur}); err != nil {
+							return nil, err
+						} else if kept {
+							// Head's version is a copy already: no second one.
+							h.remove(p)
+							plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
+							break
+						}
 						if err := keepAside(p, cur, true); err != nil {
 							return nil, err
 						}
 						break
+					}
+					if kept, err := keptAsCopy(ctx, h, o, p, FileRef{E: &me, Side: true}); err != nil {
+						return nil, err
+					} else if kept {
+						continue // this version is a copy already
 					}
 					cp, ok, err := conflictCopyPath(ctx, h, p, me.Vid, nil, true)
 					if err != nil {
@@ -749,6 +785,46 @@ func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, 
 			return cp, true, nil
 		}
 	}
+}
+
+// sameBytes reports whether two file versions hold the same bytes, when
+// opts can tell: regular files of one size.
+func sameBytes(ctx context.Context, o PlanOpts, a, b FileRef) (bool, error) {
+	if o.SameBytes == nil || a.E.Type != TypeFile || b.E.Type != TypeFile || a.E.Size != b.E.Size {
+		return false, nil
+	}
+	return o.SameBytes(ctx, a, b)
+}
+
+// keptAsCopy reports whether one of p's conflict copies holds v's bytes.
+func keptAsCopy(ctx context.Context, h *HeadView, o PlanOpts, p string, v FileRef) (bool, error) {
+	if o.SameBytes == nil || v.E.Type != TypeFile {
+		return false, nil
+	}
+	dir := ParentOf(p)
+	stem, ext := conflictBase(BaseOf(p))
+	if h.baseHidden(dir) {
+		return false, nil
+	}
+	prefix := stem + " (conflict "
+	kids, err := h.base.Children(ctx, dir, Join(dir, prefix), 64)
+	if err != nil {
+		return false, err
+	}
+	for i := range kids {
+		k := &kids[i]
+		name := BaseOf(k.Path)
+		if !strings.HasPrefix(name, prefix) {
+			break
+		}
+		if k.Path == p || k.Type != TypeFile || !strings.HasSuffix(name, ")"+ext) {
+			continue
+		}
+		if same, err := sameBytes(ctx, o, FileRef{E: k}, v); err != nil || same {
+			return same, err
+		}
+	}
+	return false, nil
 }
 
 // conflictTag is the time a version's copy is dated by: its commit's, from

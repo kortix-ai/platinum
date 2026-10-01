@@ -761,3 +761,50 @@ func TestDriveKeepAsideNeverMovesOntoAnExistingName(t *testing.T) {
 		})
 	}
 }
+
+// Drive mode: a version with the bytes of the one kept at the path, or of a
+// copy already kept, gets no conflict copy (a race of writers saving the
+// same content made copies identical to the file beside them).
+func TestDriveSameBytesMakeNoConflictCopy(t *testing.T) {
+	content := map[string]string{"H": "one", "S": "one", "Q": "two", "T": "two", "U": "three"}
+	same := func(_ context.Context, a, b FileRef) (bool, error) {
+		return content[strings.TrimRight(string(a.E.Vid[:]), "\x00")] == content[strings.TrimRight(string(b.E.Vid[:]), "\x00")], nil
+	}
+	cp := "x (conflict " + conflictTag(vidOf("Q")) + ").md"
+	for _, tc := range []struct {
+		name string
+		H    spec
+		M    string
+		want map[string]int // versions in the final tree
+		at   string         // the version at x.md
+	}{
+		{"newer, same bytes as head's", spec{"x.md": "f:H@10"}, "f:S@20", map[string]int{"S": 1}, "S"},
+		{"older, same bytes as head's", spec{"x.md": "f:H@30"}, "f:S@20", map[string]int{"H": 1}, "H"},
+		{"older, same bytes as a copy", spec{"x.md": "f:U@30", cp: "f:Q@1"}, "f:T@20", map[string]int{"U": 1, "Q": 1}, "U"},
+		{"newer, head's already a copy", spec{"x.md": "f:T@10", cp: "f:Q@1"}, "f:U@20", map[string]int{"U": 1, "Q": 1}, "U"},
+		{"different bytes still conflict", spec{"x.md": "f:Q@10"}, "f:U@20", map[string]int{"U": 1, "Q": 1}, "U"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := NewMemStore()
+			h := NewHeadView(buildIndex(t, st, tc.H))
+			b := buildIndex(t, st, spec{"x.md": "f:0"})
+			m := buildIndex(t, st, spec{"x.md": tc.M})
+			changes, err := Diff(ctx, b, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf(tc.M[2:3]), KeepBoth: true, SameBytes: same}); err != nil {
+				t.Fatal(err)
+			}
+			tree := flatten(t, h)
+			got := map[string]int{}
+			for _, v := range tree {
+				got[strings.TrimPrefix(v, "f:")]++
+			}
+			if !reflect.DeepEqual(got, tc.want) || tree["x.md"] != "f:"+tc.at {
+				t.Fatalf("tree %v, want versions %v with %s at x.md", tree, tc.want, tc.at)
+			}
+		})
+	}
+}

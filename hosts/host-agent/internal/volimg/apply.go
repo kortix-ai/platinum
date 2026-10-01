@@ -1,6 +1,7 @@
 package volimg
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -298,4 +299,34 @@ func PutEntry(fs *Volfs, path string, e *Entry) (*Entry, error) {
 		out, err = fs.SetAttr(path, a, true, e.Xattrs)
 	}
 	return out, err
+}
+
+// SameFileBytes reports whether two files hold the same bytes: a whole
+// image block both store is compared by its sha, the rest byte by byte.
+func SameFileBytes(a, b *ImageFile) (bool, error) {
+	if a.Size() != b.Size() {
+		return false, nil
+	}
+	ba, bb := make([]byte, BlockSize), make([]byte, BlockSize)
+	for off := int64(0); off < a.Size(); off += BlockSize {
+		if sa, ok := a.Share(off); ok {
+			if sb, ok := b.Share(off); ok {
+				if sa != sb {
+					return false, nil
+				}
+				continue
+			}
+		}
+		n := min(BlockSize, a.Size()-off)
+		if _, err := a.ReadAt(ba[:n], off); err != nil {
+			return false, err
+		}
+		if _, err := b.ReadAt(bb[:n], off); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(ba[:n], bb[:n]) {
+			return false, nil
+		}
+	}
+	return true, nil
 }

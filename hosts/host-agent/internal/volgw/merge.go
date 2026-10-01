@@ -457,9 +457,39 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		}
 		return sqliteSame(gc.img, side, ge, me)
 	}
+	sameBytes := func(ctx context.Context, a, b volimg.FileRef) (bool, error) {
+		if int64(a.E.Size) > maxSameBytesCompare {
+			return false, nil
+		}
+		// Head's version is read where the batch has it now: an earlier job
+		// of the batch may have written it, in the session's own image.
+		file := func(r volimg.FileRef) (*volimg.ImageFile, error) {
+			if r.Side {
+				return &volimg.ImageFile{Img: side, BlockSHA: sideMap.BlockSHA, Entry: r.E}, nil
+			}
+			e, err := s.fs.Stat(r.E.Path)
+			if err != nil || e.Type != volimg.TypeFile || e.Size != r.E.Size {
+				return nil, err
+			}
+			return &volimg.ImageFile{Img: s.img, Entry: e}, nil
+		}
+		fa, err := file(a)
+		if err != nil || fa == nil {
+			return false, nil
+		}
+		fb, err := file(b)
+		if err != nil || fb == nil {
+			return false, nil
+		}
+		return volimg.SameFileBytes(fa, fb)
+	}
+	var sameBytesOpt func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error)
+	if job.KeepBoth {
+		sameBytesOpt = sameBytes
+	}
 	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, volimg.PlanOpts{
 		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),
-		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, Given: givenTree})
+		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameBytes: sameBytesOpt, Given: givenTree})
 	if err != nil {
 		return nil, err
 	}
@@ -553,6 +583,10 @@ func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, su
 // maxSQLiteCompare bounds the bytes one SQLite comparison reads. A bigger
 // database a mount changed is taken as written (last write wins decides it).
 const maxSQLiteCompare = 256 << 20
+
+// maxSameBytesCompare caps the file a merge reads twice to tell two
+// versions apart: a bigger one is kept as a conflict copy unread.
+const maxSameBytesCompare = 64 << 20
 
 // sqliteSame compares a job's version of a SQLite database with its base's
 // (volimg.SQLiteSame), reading B from base and M from the side image.
