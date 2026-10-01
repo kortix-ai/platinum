@@ -440,6 +440,13 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           if (h?.fp) await recordEmptyImage(h.fp, Number(p.sizeGiB), r.imageSha, r.indexSha, cmd.hostId);
         }
         return;
+      case 'volume.gateway.mkrootfs':
+        if (body.status === 'done' && r.imageSha && r.indexSha && p.key) {
+          const [h] = await db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, cmd.hostId)).limit(1);
+          const { recordRootSeed } = await import('./rootVolume');
+          if (h?.fp) await recordRootSeed(h.fp, String(p.key), r, cmd.hostId);
+        }
+        return;
       default:
         if (p.volumeId) notifyVol(headKey(p.volumeId));
     }

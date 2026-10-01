@@ -545,6 +545,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const sbx = await loadSandbox(c);
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'not_found', 'mount not found');
+    if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
     const commit = !m.readOnly && boolQ(c.req.query('commit'), true);
     if (m.state === 'unflushed') {
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, status: 'error', metadata: { mount_id: m.id, unflushed: true } });
@@ -594,6 +595,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const sbx = await loadSandbox(c);
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'not_found', 'mount not found');
+    if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
     if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;

@@ -173,6 +173,10 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     await waitForDepartingWriters(vol, settleBy - Date.now());
     vol = (await resolveVolume(orgId, s.volume)) ?? vol;
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
+    const [rootUse] = await db.execute(sql`
+      SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
+    `) as any[];
+    if (rootUse) throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     if (s.subdir) {
       const { ensureDir } = await import('./files');
       vol = await ensureDir(vol, s.subdir);
@@ -310,6 +314,8 @@ export type VolMount = {
    */
   reopen?: boolean;
   fallback?: VolMount;
+  /** The sandbox boots from this volume (vol/rootVolume.ts). */
+  root?: boolean;
 };
 
 export function s3PrefixFor(orgId: string): string {
@@ -362,6 +368,7 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0):
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
     s3Prefix: s3PrefixFor(row.orgId), policy: mountPolicy(row.orgId, hostVolV),
+    ...(row.mountPath === '/' ? { root: true } : {}),
   };
 }
 

@@ -435,6 +435,9 @@ const CreateBody = z.object({
   // without the storage it asked for.
   volume_ids: z.array(z.unknown()).max(32).default([]),
   volumes: z.union([z.array(z.unknown()).max(32), z.record(z.unknown())]).optional(),
+  // Boot from a volume instead of a copy of the template: true makes one from
+  // the template, {"volume": name} boots an existing one (vol/rootVolume.ts).
+  root_volume: z.union([z.boolean(), z.object({ volume: z.union([z.string().min(1), z.literal(true)]) })]).optional(),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
   // (never make that transition). Omitted fields fall back to the defaults in the
@@ -2730,6 +2733,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw e;
       }
     }
+    if (raw.root_volume) {
+      if (!volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
+      if (mountSpecs.some((m) => m.mountPath === '/')) return err(c, 400, 'bad_request', 'root_volume and a volume mounted at / cannot be combined');
+      try {
+        const { parseRootVolumeOpt, prepareRootMount } = await import('../vol/rootVolume');
+        const opt = parseRootVolumeOpt(raw.root_volume)!;
+        const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId } : { kind: 'user' as const, id: auth.userId ?? null };
+        preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
+        // Placement goes where the volume's blocks are warm, like any mount.
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
+      } catch (e: any) {
+        if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
+        throw e;
+      }
+    }
 
     type SpawnOutcome =
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
@@ -3214,6 +3232,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
       if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts);
+      if (preparedMounts.length) await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts);
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
       // The EFFECTIVE policy, not the tenant's: the transform rules and domains
@@ -5365,6 +5384,54 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
+
+    // A sandbox whose root disk is a volume keeps nothing on its last host:
+    // its start is a cold boot of the volume's head, placed like a create.
+    const rootVol = await import('../vol/rootVolume');
+    if (await rootVol.sandboxRootMount(id)) {
+      const giveBack = async (status: 409 | 503, body: Record<string, unknown>) => {
+        await db.update(sandboxes).set({ state: sbx.state === 'failed-start' ? 'failed-start' : 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json(body, status);
+      };
+      const [tplRow] = sbx.templateId ? await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1) : [];
+      if (!tplRow) return giveBack(409, { error: 'the sandbox template is gone; its kernel cannot be resolved', code: 'conflict' });
+      // ?host= pins the placement, ?move=1 avoids the last host (a cold boot elsewhere).
+      const pin = c.req.query('host') || null;
+      const move = c.req.query('move') === '1';
+      const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
+        runtime: sbx.runtime, capacityReconcileExcludeSandboxId: id };
+      const placement = pin
+        ? await scheduleOnHost(pin, shape)
+        : await schedule({ ...shape, region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            excludeHostIds: move && sbx.hostId ? [sbx.hostId] : null, preferHostId: move ? null : sbx.hostId });
+      if (!placement) return giveBack(503, { error: 'no capacity to start this sandbox right now', code: 'capacity', state: 'stopped' });
+      try {
+        await db.transaction(async (tx: any) => {
+          await rootVol.repointRootMount(tx, id, placement.hostId);
+          await tx.update(sandboxes).set({
+            state: 'provisioning', prevHostId: sbx.hostId, hostId: placement.hostId, vsockCid: placement.vsockCid,
+            internalIp: null, errorMessage: null, lifecycleClaimedAt: new Date(),
+          }).where(eq(sandboxes.id, id));
+          await enqueueHostCommand({
+            hostId: placement.hostId, sandboxId: id, op: 'sandbox.create',
+            payload: { sandboxId: id, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+              vsockCid: placement.vsockCid, kernelPath: tplRow.kernelPath, rootfsPath: tplRow.rootfsPath, templateId: tplRow.id,
+              envVars: sbx.envVars ?? {}, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
+          }, tx);
+        });
+      } catch (e: any) {
+        await releaseCapacity(placement.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+        if (e instanceof VolConflict) return giveBack(e.status as 409 | 503, { error: e.message, code: e.code, ...(e.extra ?? {}) });
+        console.warn(`[start] ${id}: root-volume start: ${e?.message ?? e}`);
+        return giveBack(503, { error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' });
+      }
+      invalidateSbx(id);
+      wakeHost(placement.hostId);
+      await audit(auth, 'sandbox.start', id, c);
+      const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: waitSince });
+      return c.json({ id, state: finalState, host_id: placement.hostId });
+    }
 
     // If the sandbox's bytes live in S3 and no live LOCAL snapshot is trustworthy,
     // queue an unarchive first; chain start after.

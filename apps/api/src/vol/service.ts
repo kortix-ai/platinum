@@ -165,7 +165,7 @@ function requireS3(): VolS3 {
 }
 
 /** Byte-copy a commit's image.json and index.bin into a new commit dir, in parallel. */
-async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
+export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
   await Promise.all([
     copyObject(s3, `${srcDir}image.json`, `${dstDir}image.json`),
     copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`),
@@ -173,7 +173,7 @@ async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promi
 }
 
 /** The volume-count limit, under the per-org advisory lock (contract section 12). */
-async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
+export async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
   const max = volLimits(orgId).volMaxCount;
   const [{ n }] = await tx.execute(sql`
