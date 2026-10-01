@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the Platinum CAS chunk GC nightly at 04:00 UTC
+
+[Timer]
+# The hour the in-process scheduler used (PT_CAS_GC_HOUR_UTC default 4), with
+# the jitter it applied. Persistent=false: a missed night is simply the next
+# night — the sweep resumes from its cursor.
+OnCalendar=*-*-* 04:00:00 UTC
+RandomizedDelaySec=15min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

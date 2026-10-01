@@ -1,0 +1,15 @@
+[Unit]
+Description=Expire abandoned Development CI guests after six hours
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=nobody
+EnvironmentFile=/etc/platinum/ci-expire.env
+ExecStart=/usr/bin/python3 /opt/platinum-ci/expire.py
+TimeoutStartSec=180
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

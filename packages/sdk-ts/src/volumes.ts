@@ -24,6 +24,8 @@ import { resourceIdSegment } from './resource-id.js';
 // ───────────────────────── wire types ─────────────────────────
 
 /** GET /v1/volumes/{v} — the wire shape behind a {@link Volume}. */
+export type SyncMode = 'drive' | 'git';
+
 export interface VolumeData {
   id: string;
   name: string;
@@ -36,6 +38,8 @@ export interface VolumeData {
   file_count: number;
   region: string | null;
   forked_from: { volume_id: string; commit_id: string } | null;
+  /** `drive`: syncs on its own and keeps both versions on a conflict. `git`: commit and pull. */
+  sync_mode: SyncMode;
   created_at: string;
   updated_at: string;
   last_commit_at: string | null;
@@ -487,6 +491,7 @@ export class Volume {
   get sizeLimitBytes(): number { return this._data.size_limit_bytes; }
   get logicalBytes(): number { return this._data.logical_bytes; }
   get fileCount(): number { return this._data.file_count; }
+  get syncMode(): SyncMode { return this._data.sync_mode ?? 'git'; }
   get region(): string | null { return this._data.region; }
   get forkedFrom(): VolumeData['forked_from'] { return this._data.forked_from; }
   get createdAt(): string { return this._data.created_at; }
@@ -814,15 +819,20 @@ export class Volumes {
 
   private wrap(d: VolumeData): Volume { return new Volume(this.client, d); }
 
-  /** The volume called `name`, created if it does not exist. */
-  async open(name: string): Promise<Volume> {
-    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, {}));
+  /** The volume called `name`, created if it does not exist. `syncMode` applies only when it is created (default `drive`). */
+  async open(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
+    return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, opts?.syncMode ? { sync_mode: opts.syncMode } : {}));
   }
 
-  /** Create a volume. Throws `VolumeExistsError` when the name is taken. */
-  async create(name: string): Promise<Volume> {
+  /** Create a volume (`syncMode` defaults to `drive`). Throws `VolumeExistsError` when the name is taken. */
+  async create(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
     volumeSegment(name);
-    return this.wrap(await this.client.request('POST', '/v1/volumes', { name }));
+    return this.wrap(await this.client.request('POST', '/v1/volumes', { name, ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}) }));
+  }
+
+  /** Switch a volume between `drive` and `git`. */
+  async setSyncMode(nameOrId: string, syncMode: SyncMode): Promise<Volume> {
+    return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { sync_mode: syncMode }));
   }
 
   async get(nameOrId: string): Promise<Volume> {

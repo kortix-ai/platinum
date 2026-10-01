@@ -24,6 +24,7 @@ name: DB Migrations
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
     paths:
       - 'apps/api/drizzle/**'
       - 'apps/api/migrations/**'
@@ -44,12 +45,16 @@ on:
       - '.github/workflows/db-migrations.yml'
 
 concurrency:
-  group: db-migrations-${{ github.ref }}
+  group: db-migrations-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
   cancel-in-progress: true
 
 jobs:
   # Static, no-DB checks on the migration FILES themselves.
   lint:
+    if: &pr_checks >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
+       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -95,7 +100,10 @@ jobs:
   # history the checksum-tracked migrator has already applied in prod. New files
   # are fine; touching an existing *.sql is not. PR-only (needs a base to diff).
   immutability:
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
+      github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -117,6 +125,7 @@ jobs:
           echo "immutability: clean"
 
   shadow-db:
+    if: *pr_checks
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -193,6 +202,7 @@ jobs:
           done
 
   drift:
+    if: *pr_checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

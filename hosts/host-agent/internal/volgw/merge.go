@@ -34,6 +34,9 @@ type MergeJob struct {
 	// the same sub_path mount (already re-rooted) or a full-volume commit.
 	BaseSide *bool           `json:"baseSide,omitempty"`
 	Author   json.RawMessage `json:"author,omitempty"`
+	// KeepBoth is the volume's drive mode: a file this job and a newer
+	// commit both changed is kept twice instead of overwritten.
+	KeepBoth bool `json:"keepBoth,omitempty"`
 }
 
 // MergeReq is the volume.gateway.merge payload.
@@ -337,7 +340,8 @@ func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.Hea
 func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (*JobResult, error) {
 	st := g.cfg.Store
 	b, m, sideMap := in.b, in.m, in.sideMap
-	plan, err := volimg.PlanJob(ctx, view, b, m, in.changes, sub)
+	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub,
+		volimg.PlanOpts{SideVid: volimg.VidOf(job.Side.CommitID), KeepBoth: job.KeepBoth})
 	if err != nil {
 		return nil, err
 	}
@@ -355,6 +359,15 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			s.removed[a.Path] = true
 			s.touch(a.Path, s.vid())
 			s.keepParent(a.Path)
+		case volimg.ActMove:
+			if err := s.fs.Rename(a.Path, a.Dst); err != nil {
+				return nil, fmt.Errorf("move %s: %w", a.Path, err)
+			}
+			s.removed[a.Path] = true
+			s.touch(a.Path, s.vid())
+			s.touch(a.Dst, a.Entry.Vid)
+			s.keepParent(a.Path)
+			s.keepParent(a.Dst)
 		case volimg.ActPut:
 			if err := s.putFromSide(a.Path, a.Entry, side, blockSHA); err != nil {
 				return nil, fmt.Errorf("put %s: %w", a.Path, err)

@@ -406,6 +406,9 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 
 // UploadBlock stores one chunk after hashing it: a client never names a key.
 func (g *Gateway) UploadBlock(ctx context.Context, org, vol, id, shaHex string, body io.Reader) error {
+	// Its own lane: a wide upload queues behind itself, not in front of every
+	// other volume's commits and reads on this gateway.
+	ctx = volimg.WithLane(ctx, "u/"+id)
 	st, err := g.uploads.get(id, org, vol)
 	if err != nil {
 		return err

@@ -149,6 +149,9 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.unmount':               { visibilityTimeoutS: 300,  maxAttempts: 1 },
   'volume.commit':                { visibilityTimeoutS: 300,  maxAttempts: 1 },
   'volume.pull':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  // A drive-mode mount catching up with head (vol/driveSync.ts). The next
+  // head move or the minute reconcile sends another.
+  'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
@@ -719,6 +722,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.unmount':               'no-tap',
   'volume.commit':                'no-tap',
   'volume.pull':                  'no-tap',
+  'volume.sync':                  'no-tap',
   'volume.gateway.merge':         'no-tap',
   'volume.gateway.subimage':      'no-tap',
   'volume.gateway.mkempty':       'no-tap',
@@ -726,10 +730,13 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
 };
 
 // ── volume mounts ─────────────────────────────────────────────────────────
-/** Ops that boot a guest and therefore carry `volMounts` (Volumes v1, see vol/mounts.ts). */
-export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
+/** Ops that boot a guest and therefore carry `volMounts` (Volumes v1, see vol/mounts.ts).
+ *  sandbox.restore cold-boots the snapshot's rootfs, which holds no volume:
+ *  left out, the guest came back with empty directories at its mount paths
+ *  while every mount still read `mounted`. */
+export const VOL_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'sandbox.clone']);
 /** Ops whose host-side run includes a final volume commit: more visibility when a read/write mount exists. */
-export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.delete']);
+export const VOL_FLUSH_OPS = new Set(['sandbox.stop', 'sandbox.pause', 'sandbox.start', 'sandbox.restore', 'sandbox.delete']);
 export const VOL_FLUSH_EXTRA_S = 120;
 // Loaded on first use: most enqueues never need it, and keeping the volume
 // modules out of this file's import graph keeps every importer's graph small.

@@ -107,6 +107,11 @@ const MIRRORS: Array<{
     host: 'isDataDiskHeadroomDeferral',
     incident: '2026-09-16/17 — node-6 filled to 100% under running guests; a backup deferred for headroom must not page from either side',
   },
+  {
+    cp: 'isTransientCasGcAbort',
+    host: 'isTransientCasGcAbort',
+    incident: '2026-09-27..30 — every host\'s cas.gc aborted fail-closed on a nightly S3 stall and paged; the next run succeeded',
+  },
 ];
 
 /** Every predicate the CP actually uses to downgrade a failure below 'error'. */
