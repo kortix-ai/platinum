@@ -237,6 +237,18 @@ func volStartup(ctx context.Context) {
 	// directory while the mount read as mounted. vol_mount is a no-op where
 	// the volume is mounted already.
 	go func() {
+		// First the copies a killed sync had not reported to vold: the
+		// mount's next commit must not carry them as its own changes.
+		if c := volClient(); c != nil {
+			for _, m := range remount {
+				if !m.ReadOnly {
+					volLoadSyncState(m.MountID)
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					volReadopt(ctx, c, m.MountID, m.Generation)
+					cancel()
+				}
+			}
+		}
 		for _, m := range remount {
 			if m.Device.Serial == "" {
 				continue
@@ -247,7 +259,6 @@ func volStartup(ctx context.Context) {
 			} else if !m.ReadOnly {
 				// Temp files a sync the old process ran had staged: removed now,
 				// not at the next sync, which may be long in coming.
-				volLoadSyncState(m.MountID)
 				volGuestFS{sandboxID: m.SandboxID, root: m.MountPath}.dropStaged(ctx, m.MountID)
 			}
 			cancel()
