@@ -158,8 +158,13 @@ for d in range(200):
       await Bun.sleep(half / 2);
       if (CHAOS.includes('pause')) {
         ctx.log(`   chaos: pause ${victim.me} for 20 s`);
-        await ctx.api.lifecycle(victim.s.id, 'pause'); await Bun.sleep(20_000); await ctx.api.lifecycle(victim.s.id, 'resume');
+        await ctx.api.lifecycle(victim.s.id, 'pause'); await Bun.sleep(20_000);
+        // A busy rig can refuse the resume for a while (503).
+        await ctx.until('the paused sandbox resumes', async () => {
+          try { await ctx.api.lifecycle(victim.s.id, 'resume'); return true; } catch (e) { if (String(e).includes('503')) return false; throw e; }
+        }, 180_000, 5000);
         await ctx.waitState(victim.s.id, 'running', 120_000);
+        await Bun.sleep(10_000); // a stop one second after a resume discards the RAM image (cold boot)
       }
       if (CHAOS.includes('stop')) {
         ctx.log(`   chaos: stop ${victim.me} for 30 s`);
@@ -213,7 +218,7 @@ for d in range(200):
     const unfinished = async () => {
       const left = await Promise.all(writers.map(async (m) => {
         if (lost.has(m.me) || (await exists(m, '/tmp/tt.done'))) return '';
-        if (m === victim && CHAOS.length && (await m.s.sh('pgrep -f churn.py', { allowFail: true })).exit_code !== 0) {
+        if (m === victim && CHAOS.length && (await m.s.sh("pgrep -f 'python3 /opt/tt/[c]hurn.py'", { allowFail: true })).exit_code !== 0) {
           lost.add(m.me);
           ctx.log(`   ${m.me} lost its processes to the chaos (cold boot): left out of the model audit`);
           return '';
