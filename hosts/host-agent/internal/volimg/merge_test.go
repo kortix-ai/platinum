@@ -472,6 +472,18 @@ func TestDriveMergeRules(t *testing.T) {
 			want: spec{"d": "d:G", "d/new": "f:S"},
 		},
 		{
+			name: "a directory the sync made (adopted: head's vid) does not bring back one head removed",
+			H:    spec{},
+			jobs: []djob{{B: spec{}, M: spec{"d": "d:H", "d/e": "d:H"}, Side: "S", Given: spec{}}},
+			want: spec{},
+		},
+		{
+			name: "a directory the mount made itself lands, empty",
+			H:    spec{},
+			jobs: []djob{{B: spec{}, M: spec{"mine": "d:S"}, Side: "S"}},
+			want: spec{"mine": "d:S"},
+		},
+		{
 			name: "the sync's copy of a link does not undo head's newer link",
 			H:    spec{"ln": "l:H@90:new"},
 			jobs: []djob{{B: spec{}, M: spec{"ln": "l:S@80:old"}, Side: "S", Given: spec{"ln": "l:G:old"}}},
