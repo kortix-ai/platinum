@@ -760,6 +760,7 @@ func (m *Mount) takeAdoptStash() {
 	if v, ok := adoptStash.LoadAndDelete(m.adoptStashKey()); ok && time.Since(v.(adoptStashed).at) <= adoptStashFor {
 		m.Adopt(v.(adoptStashed).entries)
 	} else if e := m.loadAdopt(); len(e) > 0 {
+		log.Printf("[vold] %s: %d adoption records from an earlier process", m.key(), len(e))
 		m.Adopt(e)
 	}
 }
