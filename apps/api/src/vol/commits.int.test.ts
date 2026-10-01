@@ -263,3 +263,32 @@ dbTest('a deleted volume opens no upload intent', async () => {
   const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_commit_intents WHERE volume_id = ${v.id}`;
   expect(n).toBe(0);
 });
+
+dbTest('a merge batch that changes nothing finishes its jobs and leaves head where it is', async () => {
+  const { dispatchMerge, completeMerge } = await import('./commits');
+  const v = await volume();
+  const side = newCommitId();
+  await commit(v.id, { id: side, baseId: v.head, mountId: newMountId() });
+  const job = newMergeJobId();
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path) VALUES (${job}, ${v.id}, ${side}, '')`;
+  const cmd = await dispatchMerge(v.id);
+  const [row] = await pg`SELECT payload FROM host_commands WHERE id = ${cmd}`;
+  expect((row!.payload as any).allowUnchanged).toBe(true);
+  const body = {
+    commandId: cmd!, headCommitId: v.head, commitId: (row!.payload as any).newCommitId, imageSha: sha(v.head.slice(-1)), indexSha: sha('e'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: [{ jobId: job, skipped: [{ path: '/d', reason: 'conflict_copy_limit' }] }], unchanged: true,
+  };
+  // A report that is not the head it merged onto is refused.
+  await expect(completeMerge(hostId, { ...body, indexSha: sha('f') })).rejects.toMatchObject({ code: 'bad_request' });
+  expect(await completeMerge(hostId, body)).toEqual({ headCommitId: v.head, seq: 1 });
+  const [vol] = await pg`SELECT head_commit_id, commit_seq FROM volumes WHERE id = ${v.id}`;
+  expect([vol!.head_commit_id, Number(vol!.commit_seq)]).toEqual([v.head, 1]);
+  const [j] = await pg`SELECT state, result_commit_id FROM volume_merge_jobs WHERE id = ${job}`;
+  expect([j!.state, j!.result_commit_id]).toEqual(['done', v.head]);
+  const [n] = await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${v.id} AND on_head`;
+  expect(n!.n).toBe(1);
+  const [sc] = await pg`SELECT overwritten_count FROM volume_commits WHERE id = ${side}`;
+  expect(Number(sc!.overwritten_count)).toBe(1);
+  // The gateway's retry of the same hand-off is answered the same way.
+  expect(await completeMerge(hostId, body)).toEqual({ headCommitId: v.head, seq: 1 });
+});

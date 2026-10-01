@@ -48,7 +48,19 @@ export class Http {
     let body: BodyInit | undefined = r.raw;
     if (r.body !== undefined) { body = JSON.stringify(r.body); headers['content-type'] = 'application/json'; }
     // timeout:false turns off Bun's own 5 min fetch cap; the signal is the limit.
-    return fetch(url, { method, headers, body, signal: AbortSignal.timeout(r.timeoutMs ?? 120_000), timeout: false } as RequestInit);
+    const once = () => fetch(url, { method, headers, body, signal: AbortSignal.timeout(r.timeoutMs ?? 120_000), timeout: false } as RequestInit);
+    // The rig is reached through a tunnel that a loaded laptop can drop for a
+    // moment. A read is retried; a write only when it never got out.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await once();
+      } catch (e) {
+        const msg = String(e);
+        const notSent = /Unable to connect|ECONNREFUSED|ConnectionRefused/i.test(msg);
+        if (attempt >= 6 || !(notSent || (method === 'GET' && /socket connection was closed|ECONNRESET/i.test(msg)))) throw e;
+        await Bun.sleep(2000 * attempt);
+      }
+    }
   }
 
   async json<T = any>(method: string, path: string, r: Req = {}): Promise<T> {

@@ -1107,38 +1107,49 @@ const templateDirFromRootfsPath = sql`split_part(split_part(rootfs_path, '/templ
 // that day. The agent shows no failed heartbeat and no restart — whatever
 // produced that one list, one list must never be enough.
 //
-// So the CP remembers when each sandbox was last LISTED by its host, and when a
-// host first started sending ownedSandboxes to this process. A candidate is a
-// phantom only when it has been absent for PHANTOM_ABSENCE_MS of heartbeats, or
-// has never been listed at all while the host has been reporting for that long
-// (a VM whose process died before the CP ever saw it is still caught, one grace
-// window later than before). In-memory on purpose: a CP restart forgets, and the
-// first minute after boot reaps nothing — a fail-safe direction for a pass whose
-// false positives kill live VMs.
+// So the CP remembers when each sandbox was last LISTED by its host. A candidate
+// is a phantom only when it has been absent for PHANTOM_ABSENCE_MS of
+// heartbeats. A sandbox the host has NEVER listed gets the same window, counted
+// from the first heartbeat that left it out: prod 2026-09-23 (node-5, node-4),
+// three freshly created, guest-ready VMs were reaped by ONE heartbeat that
+// arrived ~70 s after their create without them, because a never-listed id was
+// timed against when the host first started reporting to this process. The
+// next beat would have listed each of them; the reap made every later /start
+// fail on "read stop-meta". A VM whose process died before the CP ever saw it
+// is still caught, one window after it was first missed. In-memory on purpose:
+// a CP restart forgets, and the first minute after boot reaps nothing — a
+// fail-safe direction for a pass whose false positives kill live VMs.
 export const PHANTOM_ABSENCE_MS = 60_000;
 const ownedLastListedAt = new Map<string, number>();
-const hostOwnedReportsSince = new Map<string, number>();
+const firstMissedAt = new Map<string, number>();
 export function phantomsAfterSustainedAbsence(
-  candidates: readonly string[], hostId: string, owned: readonly string[], now: number,
+  candidates: readonly string[], _hostId: string, owned: readonly string[], now: number,
 ): string[] {
-  for (const id of owned) ownedLastListedAt.set(id, now);
-  if (!hostOwnedReportsSince.has(hostId)) hostOwnedReportsSince.set(hostId, now);
-  const reportingSince = hostOwnedReportsSince.get(hostId)!;
+  for (const id of owned) {
+    ownedLastListedAt.set(id, now);
+    firstMissedAt.delete(id);
+  }
   const out: string[] = [];
   for (const id of candidates) {
     const last = ownedLastListedAt.get(id);
-    const absentFor = last === undefined ? now - reportingSince : now - last;
-    if (absentFor >= PHANTOM_ABSENCE_MS) out.push(id);
+    let since = last;
+    if (since === undefined) {
+      since = firstMissedAt.get(id);
+      if (since === undefined) firstMissedAt.set(id, since = now);
+    }
+    if (now - since >= PHANTOM_ABSENCE_MS) out.push(id);
   }
-  // Bound the map: a fleet of ~30k sandboxes churning all day would otherwise
-  // grow it without limit. Entries older than an hour are irrelevant to a 60 s
-  // window and safe to drop; a dropped id falls back to the per-host clock.
-  if (ownedLastListedAt.size > 100_000) {
-    for (const [id, t] of ownedLastListedAt) if (now - t > 3_600_000) ownedLastListedAt.delete(id);
+  // Bound the maps: a fleet of ~30k sandboxes churning all day would otherwise
+  // grow them without limit. Entries older than an hour are irrelevant to a 60 s
+  // window and safe to drop; a dropped id starts a fresh window.
+  for (const m of [ownedLastListedAt, firstMissedAt]) {
+    if (m.size > 100_000) {
+      for (const [id, t] of m) if (now - t > 3_600_000) m.delete(id);
+    }
   }
   return out;
 }
-export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(); hostOwnedReportsSince.clear(); }
+export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(); firstMissedAt.clear(); }
 
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 

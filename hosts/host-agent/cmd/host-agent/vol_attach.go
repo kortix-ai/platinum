@@ -590,6 +590,9 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if c == nil {
 		return nil, errVolUnavailable
 	}
+	// A drive sync writing into this mount stops at its next chunk: after
+	// the guest unmount its writes would land in the bare mount point.
+	defer volMountOp(p.MountID)()
 	mi, err := c.Mount(ctx, p.MountID, 0)
 	if errors.Is(err, vold.ErrNotFound) {
 		return map[string]any{"finalCommit": nil}, nil // already gone: idempotent
@@ -715,6 +718,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	lk, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	lk.(*sync.Mutex).Lock()
 	defer lk.(*sync.Mutex).Unlock()
+	defer volMountOp(mountID)() // never under a drive sync (vol_sync.go)
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volume.pull %s%s", sandboxID, mountID, steps) }()
 	c := volClient()
@@ -788,6 +792,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	}
 	steps.mark("unmount")
 	if !mi.ReadOnly {
+		volReadopt(ctx, c, mountID, mi.Generation) // a drive sync's copies a stop cut short
 		res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "pull", WaitMerge: true, Unmounted: true})
 		if err != nil {
 			remount()

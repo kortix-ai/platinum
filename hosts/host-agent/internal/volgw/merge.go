@@ -51,6 +51,9 @@ type MergeReq struct {
 	Head        volimg.CommitRef `json:"head"`
 	NewCommitID string           `json:"newCommitId"`
 	Jobs        []MergeJob       `json:"jobs"`
+	// AllowUnchanged: the CP takes a batch that changes nothing as
+	// Unchanged (head stays), so the gateway writes no commit for it.
+	AllowUnchanged bool `json:"allowUnchanged,omitempty"`
 }
 
 // JobResult is one job's report.
@@ -60,6 +63,8 @@ type JobResult struct {
 	Skipped          []volimg.Report `json:"skipped"`
 	OverwrittenCount int             `json:"overwrittenCount"`
 	SkippedCount     int             `json:"skippedCount"`
+	// actions is how many steps the job's plan took on head.
+	actions int
 }
 
 // MergeComplete is the /vol/merges/complete body and the command result.
@@ -75,6 +80,10 @@ type MergeComplete struct {
 	FileCount    int64          `json:"fileCount"`
 	Jobs         []JobResult    `json:"jobs"`
 	Stats        map[string]any `json:"stats"`
+	// Unchanged: no job changed head (a drive mount's side commit that held
+	// only what its sync gave it). The refs are head's, no commit was
+	// written, and head stays where it is.
+	Unchanged bool `json:"unchanged,omitempty"`
 }
 
 // MergeCompleteResp is the CP's answer.
@@ -129,6 +138,19 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 			return nil, jobFailed(job.JobID, err)
 		}
 		out.Jobs = append(out.Jobs, *res)
+	}
+	if r.AllowUnchanged && noActions(out.Jobs) {
+		// Moving head for nothing would send every other drive mount a sync,
+		// each of which commits and merges again.
+		out.Unchanged = true
+		out.ImageSha, out.IndexSha, out.SizeBytes = r.Head.ImageSha, r.Head.IndexSha, r.Head.SizeBytes
+		out.Stats = map[string]any{"jobs": len(r.Jobs), "duration_ms": time.Since(start).Milliseconds(), "unchanged": true}
+		if g.cfg.CP != nil {
+			if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {
+				return nil, batchFailed(fmt.Errorf("volgw: merge complete: %w", err))
+			}
+		}
+		return out, nil
 	}
 	co, err := s.finish(volimg.CommitDir(r.OrgID, r.VolumeID, r.NewCommitID), true)
 	if err != nil {
@@ -524,7 +546,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			s.keepParent(a.Path)
 		}
 	}
-	return &JobResult{JobID: job.JobID, Overwritten: nonNil(plan.Overwritten), Skipped: nonNil(plan.Skipped),
+	return &JobResult{JobID: job.JobID, actions: len(plan.Actions), Overwritten: nonNil(plan.Overwritten), Skipped: nonNil(plan.Skipped),
 		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount}, nil
 }
 
@@ -752,4 +774,14 @@ func (s *session) putFromSide(p string, e *volimg.Entry, side *volimg.Layered, b
 		}
 	}
 	return nil
+}
+
+// noActions reports whether no job of a batch changed head.
+func noActions(jobs []JobResult) bool {
+	for _, j := range jobs {
+		if j.actions > 0 {
+			return false
+		}
+	}
+	return true
 }

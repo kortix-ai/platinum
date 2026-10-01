@@ -294,6 +294,11 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 			m.d.alert("vold.commit_panic", err, map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
 		}
 	}()
+	if o.cadenceCommit() && m.held(time.Now()) {
+		// The cadence decided before a hold began: it runs after the hold.
+		base := m.BaseRef()
+		return CommitResult{Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base}, nil
+	}
 	res, err = m.drainFrozen(ctx)
 	if err != nil {
 		return res, err
@@ -1264,6 +1269,7 @@ func (m *Mount) report(ctx context.Context) {
 // ---- cadence ----
 
 func (m *Mount) startLoop() {
+	m.takeAdoptStash()
 	m.stopCh = make(chan struct{})
 	m.stopOnce = &sync.Once{}
 	m.loopDone = make(chan struct{})
@@ -1669,6 +1675,7 @@ func (d *Daemon) retire(m *Mount) {
 }
 
 func (d *Daemon) retireOnce(m *Mount) {
+	m.stashAdopt()
 	d.mu.Lock()
 	if d.mounts[m.key()] == m {
 		delete(d.mounts, m.key())

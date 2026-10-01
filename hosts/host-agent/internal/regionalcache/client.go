@@ -30,9 +30,18 @@ const (
 	defaultSlowThreshold  = 100 * time.Millisecond
 	defaultFillTimeout    = 2 * time.Second
 	defaultMaxBlobBytes   = 2 << 20
-	defaultFillQueue      = 256
-	defaultFillQueueBytes = int64(64 << 20)
-	defaultFillWorkers    = 2
+	// Refills after an S3 read are queued, not written inline, so a restore
+	// never waits on the cache. The queue has to hold a burst: one memory
+	// restore of a snapshot the cache has lost pulls ~2,000 chunks from S3 in
+	// a few seconds, and at 64 MiB with 2 workers prod dropped 29-64% of those
+	// refills, so the next host to resume the same snapshot read S3 again.
+	defaultFillQueue      = 1024
+	defaultFillQueueBytes = int64(256 << 20)
+	// Workers default to the per-node write bound times the number of nodes
+	// (see NewClient), so the queue drains as fast as the nodes may be written
+	// and scales with the ring instead of a fleet-sized constant. A worker
+	// past a node's bound only waits for a slot inside its fill budget.
+	maxDefaultFillWorkers = 64
 	// A read asks the chunk's owner, then its runner-up. Rendezvous hashing
 	// moves a chunk only when the ring changes, and every single change leaves
 	// the chunk's previous owner in second place: a node that joins takes keys
@@ -523,9 +532,6 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.FillQueueBytes < cfg.MaxBlobBytes {
 		return nil, fmt.Errorf("regional cache fill byte budget must fit one maximum-sized object")
 	}
-	if cfg.FillWorkers <= 0 {
-		cfg.FillWorkers = defaultFillWorkers
-	}
 	if cfg.MaxReadNodes <= 0 {
 		cfg.MaxReadNodes = defaultMaxReadNodes
 	}
@@ -610,6 +616,9 @@ func NewClient(cfg Config) (*Client, error) {
 		cancel:         cancel,
 		fills:          make(chan fillRequest, cfg.FillQueue),
 		fillPending:    make(map[string]struct{}),
+	}
+	if cfg.FillWorkers <= 0 {
+		cfg.FillWorkers = min(cfg.MaxConcurrentProducerWritesPerEndpoint*len(states), maxDefaultFillWorkers)
 	}
 	for i := 0; i < cfg.FillWorkers; i++ {
 		c.wg.Add(1)

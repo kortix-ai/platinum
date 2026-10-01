@@ -177,6 +177,12 @@ type volSQLiteSrc struct {
 	stage func(ctx context.Context, p string, e *volimg.Entry, mtimeNs int64, body func(io.Writer) error) (string, error)
 	// drop removes staged files a set will not use.
 	drop func(ctx context.Context, tmps []string) error
+	// record, when set, records the copies with vold before the sets run
+	// (their stat is the staged file's: a rename keeps it), and settled
+	// hears of the staged files the sets renamed or removed. Without it
+	// the copies are returned for the caller to record after.
+	record  func(ctx context.Context, entries []vold.AdoptEntry) error
+	settled func(tmps []string)
 }
 
 // volSQLiteSet is one database's guarded set: no member may be held open,
@@ -416,9 +422,30 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 			sets = append(sets, set)
 		}
 	}
+	recorded := false
+	if src.record != nil {
+		entries, err := g.stagedAdoptions(ctx, sets)
+		if err == nil && len(entries) > 0 {
+			err = src.record(ctx, entries)
+		}
+		if err != nil {
+			for _, s := range sets {
+				_ = src.drop(ctx, s.tmps())
+			}
+			return applied, kept, adopt, err
+		}
+		recorded = true
+	}
 	res, err := g.guardedSets(ctx, sets)
 	if err != nil {
 		return applied, kept, adopt, err
+	}
+	if src.settled != nil {
+		var tmps []string
+		for _, s := range sets {
+			tmps = append(tmps, s.tmps()...)
+		}
+		src.settled(tmps)
 	}
 	for i, set := range sets {
 		all := true
@@ -434,7 +461,10 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 			if a.rm || a.vid == ([16]byte{}) {
 				continue
 			}
-			adopt = append(adopt, vold.AdoptEntry{Path: a.path, Vid: volimg.VidString(a.vid), Size: r.size, MtimeMs: r.mtimeMs})
+			if !recorded {
+				_, _, ino, _ := volParseStatLine(r.raw)
+				adopt = append(adopt, vold.AdoptEntry{Path: a.path, Vid: volimg.VidString(a.vid), Size: r.size, MtimeMs: r.mtimeMs, Ino: ino})
+			}
 			if a.path == set.key && r.raw != "" {
 				done[set.key] = volSyncedFile{vid: a.vid, raw: r.raw, fam: set.fam}
 			}
@@ -446,6 +476,42 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		}
 	}
 	return applied, kept, adopt, nil
+}
+
+// stagedAdoptions stats the staged copies of head's files the sets will
+// rename into place, as the adoption records of those copies.
+func (g volGuestFS) stagedAdoptions(ctx context.Context, sets []*volSQLiteSet) ([]vold.AdoptEntry, error) {
+	var abs []string
+	byAbs := map[string]volSQLiteAct{}
+	for _, s := range sets {
+		for _, a := range s.acts {
+			if !a.rm && a.vid != ([16]byte{}) {
+				abs = append(abs, g.abs(a.tmp))
+				byAbs[g.abs(a.tmp)] = a
+			}
+		}
+	}
+	if len(abs) == 0 {
+		return nil, nil
+	}
+	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: append([]string{"sh", "-c", `stat -c '%s|%i|%F|%y|%n' -- "$@" 2>/dev/null; exit 0`, "sh"}, abs...), TimeoutMs: 30_000}, nil, 35*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var out []vold.AdoptEntry
+	for _, line := range strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n") {
+		f := strings.SplitN(line, "|", 5)
+		a, ok := byAbs[f[len(f)-1]]
+		if len(f) != 5 || !ok {
+			continue // not staged after all: its set stops before it
+		}
+		size, mtimeMs, ino, ok := volParseStatLine(strings.Join(f[:4], "|"))
+		if !ok {
+			continue
+		}
+		out = append(out, vold.AdoptEntry{Path: a.path, Vid: volimg.VidString(a.vid), Size: size, MtimeMs: mtimeMs, Ino: ino})
+	}
+	return out, nil
 }
 
 // volSQLiteScript runs guarded sets. Each is "<nheld> <nguards> <nacts>",

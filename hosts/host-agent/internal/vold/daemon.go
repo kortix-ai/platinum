@@ -251,6 +251,7 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 		}
 		// A closed-but-unflushed generation is reopened with its overlays.
 		m.reopened.Store(true)
+		m.stashAdopt()
 		delete(d.mounts, key)
 		d.mu.Unlock()
 		m.stopLoop()
