@@ -408,8 +408,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		applied++
 	}
 	var staged []volStageItem
-	var links []string
-	linkTo := map[string]*volimg.Entry{}
+	var copied []string
+	copiedAs := map[string]*volimg.Entry{}
 	gone := volGoneDirs(writes, locals)
 	for _, ch := range writes {
 		e := ch.M
@@ -457,12 +457,14 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 			if err := g.mkdir(ctx, ch.Path, e); err != nil {
 				return nil, err
 			}
+			copied = append(copied, ch.Path) // adopted below, with the links
+			copiedAs[ch.Path] = e
 		case volimg.TypeSymlink:
 			if err := g.symlink(ctx, ch.Path, e.Target); err != nil {
 				return nil, err
 			}
-			links = append(links, ch.Path)
-			linkTo[ch.Path] = e
+			copied = append(copied, ch.Path)
+			copiedAs[ch.Path] = e
 		case volimg.TypeFile:
 			x, err := img()
 			if err != nil {
@@ -480,17 +482,23 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		}
 		applied++
 	}
-	// Links are adopted like files: unadopted, the copy read as this
-	// mount's own new link, and once another mount repointed it the merge
-	// kept the stale copy, at the path or as a conflict copy.
-	if len(links) > 0 {
-		ls, err := g.statAll(ctx, links)
+	// Links and directories are adopted like files: unadopted, a copy read
+	// as this mount's own change, so a link another mount had since
+	// repointed lost to the stale copy, and a directory another mount had
+	// since removed came back. A directory is matched by its inode only:
+	// the files the sync goes on to write into it move its times.
+	if len(copied) > 0 {
+		ls, err := g.statAll(ctx, copied)
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range links {
-			if l, e := ls[p], linkTo[p]; l.isLink && l.target == e.Target {
+		for _, p := range copied {
+			l, e := ls[p], copiedAs[p]
+			switch {
+			case e.Type == volimg.TypeSymlink && l.isLink && l.target == e.Target:
 				adopt = append(adopt, vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs, Ino: l.ino})
+			case e.Type == volimg.TypeDir && l.isDir && l.ino != 0:
+				adopt = append(adopt, vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Ino: l.ino, Dir: true})
 			}
 		}
 	}
@@ -585,10 +593,9 @@ func (l volLocal) matches(e *volimg.Entry) bool {
 		return false
 	}
 	if l.isLink || (l.raw != "" && e.Type == volimg.TypeSymlink) {
-		// A link is its target. The sync writes head's links without
-		// adopting them, so the inode and mtime are this guest's own and
-		// never head's: compared, every copied link read as the user's
-		// newer work and went aside as a conflict.
+		// A link is its target. The inode and mtime of a link the sync
+		// wrote are this guest's own, never head's: compared, every copied
+		// link read as the user's newer work and went aside as a conflict.
 		return l.isLink && e.Type == volimg.TypeSymlink && l.target == e.Target
 	}
 	if l.isDir {

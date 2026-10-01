@@ -69,3 +69,22 @@ func TestVolAdoptOpsTakesSymlinks(t *testing.T) {
 		})
 	}
 }
+
+// A directory the sync made takes head's vid at the next commit while it is
+// the same inode, whatever the files written into it did to its times.
+func TestVolAdoptOpsTakesDirectoriesByInode(t *testing.T) {
+	head := "01J0000000000000000000000A"
+	for _, c := range []struct {
+		name  string
+		ino   uint64
+		adopt bool
+	}{{"the directory the sync made", 7, true}, {"removed and made again since", 8, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			e := &volimg.Entry{Path: "d", Type: volimg.TypeDir, MtimeNs: 99_000_000, Ino: c.ino}
+			volAdoptOps([]volimg.EntryOp{{Path: "d", Entry: e}}, []vold.AdoptEntry{{Path: "d", Vid: head, Ino: 7, Dir: true}})
+			if got := volimg.VidString(e.Vid) == head; got != c.adopt {
+				t.Fatalf("adopted = %v, want %v", got, c.adopt)
+			}
+		})
+	}
+}

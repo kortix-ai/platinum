@@ -381,6 +381,8 @@ type AdoptEntry struct {
 	// so size and mtime alone could also describe a file the guest wrote
 	// over it and dated back (a restore, rsync -t).
 	Ino uint64 `json:"ino,omitempty"`
+	// Dir: a directory the sync made, matched by Ino alone.
+	Dir bool `json:"dir,omitempty"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold
