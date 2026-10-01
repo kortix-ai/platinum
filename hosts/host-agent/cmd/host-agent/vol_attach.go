@@ -749,6 +749,9 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	lk.(*sync.Mutex).Lock()
 	defer lk.(*sync.Mutex).Unlock()
 	defer volMountOp(mountID)() // never under a drive sync (vol_sync.go)
+	pg := volPullGate(mountID)  // never across a stop's snapshot (volQuiesceForPause)
+	pg.Lock()
+	defer pg.Unlock()
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volume.pull %s%s", sandboxID, mountID, steps) }()
 	c := volClient()
@@ -927,6 +930,8 @@ type volPauseState struct {
 	sandboxID string
 	mounts    []vold.MountInfo
 	frozen    []vold.MountInfo
+	// gates are the stopped mounts' pull gates, held through the snapshot.
+	gates []func()
 	// notFrozen are read/write mounts whose guest could not be frozen: no
 	// commit holds what the memory image expects of them.
 	notFrozen map[string]bool
@@ -968,6 +973,17 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 			s.notFrozen[m.MountID] = true
 			continue
 		}
+		// No pull may be under way across the snapshot: one cut between its
+		// guest unmount and remount left a memory image with the volume
+		// unmounted, and every resume of it ran on with the guest writing
+		// into an empty directory while the mount read as mounted.
+		release, ok := volPullGateWithin(m.MountID, volStopGateWait)
+		if !ok {
+			log.Printf("[host-agent] %s: volume %s is mid-pull at stop; its memory image will not be resumed", sandboxID, m.MountID)
+			s.notFrozen[m.MountID] = true
+			continue
+		}
+		s.gates = append(s.gates, release)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		frozen, err := c.Freeze(ctx, m.MountID, m.Generation)
 		cancel()
@@ -979,6 +995,21 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 		s.frozen = append(s.frozen, m)
 	}
 	return s
+}
+
+// volStopGateWait bounds how long a stop waits for a mount's pull.
+var volStopGateWait = 20 * time.Second
+
+// release lets pulls of the stopped mounts run again, once the
+// snapshot is taken or the stop abandoned.
+func (s *volPauseState) release() {
+	if s == nil {
+		return
+	}
+	for _, r := range s.gates {
+		r()
+	}
+	s.gates = nil
 }
 
 // thaw undoes the freeze when the stop is abandoned and the guest runs on.

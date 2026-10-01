@@ -89,6 +89,29 @@ func volMountOp(mountID string) func() {
 	return gt.mu.Unlock
 }
 
+// volPullGates mark a pull between its guest unmount and remount, per mount:
+// a stop must never snapshot that window (vol_attach.go).
+var volPullGates sync.Map // mountID -> *sync.Mutex
+
+func volPullGate(mountID string) *sync.Mutex {
+	v, _ := volPullGates.LoadOrStore(mountID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// volPullGateWithin takes mountID's pull gate, giving up after d (ok false).
+func volPullGateWithin(mountID string, d time.Duration) (release func(), ok bool) {
+	mu := volPullGate(mountID)
+	for end := time.Now().Add(d); ; {
+		if mu.TryLock() {
+			return mu.Unlock, true
+		}
+		if time.Now().After(end) {
+			return nil, false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // volMountOpWanted reports someone waiting for mountID's gate: a sync stops
 // between chunks and lets it go first.
 func volMountOpWanted(mountID string) bool {

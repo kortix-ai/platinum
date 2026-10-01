@@ -1217,6 +1217,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// held through the pause and snapshot, so the memory image and the final
 	// commit are the same point in time.
 	volPause := volQuiesceForPause(sandboxID)
+	defer volPause.release()
 	// I/O QUIESCE GATE (2026-09-17, sbx_01M2KN2… on prod ams-3; the full account
 	// is in stop_quiesce.go). Freeze the guest's root filesystem so the pause
 	// finds its block queue empty: a request in flight at snapshot time is a
