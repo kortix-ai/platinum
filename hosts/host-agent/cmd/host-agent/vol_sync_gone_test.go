@@ -92,6 +92,35 @@ func TestVolAdoptOpsTakesDirectoriesByInode(t *testing.T) {
 	}
 }
 
+// A directory or link recorded before the sync made it (the host agent may
+// die before the record with its inode) takes head's vid by type alone, so
+// the mount's next commit never carries it as the mount's own.
+func TestVolAdoptOpsTakesCopiesRecordedAhead(t *testing.T) {
+	head := "01J0000000000000000000000A"
+	pending := []vold.AdoptEntry{
+		{Path: "d", Vid: head, Dir: true, Pending: true},
+		{Path: "ln", Vid: head, Size: 3, Pending: true},
+		{Path: "f", Vid: head, Dir: true, Pending: true},
+	}
+	for _, c := range []struct {
+		name  string
+		entry *volimg.Entry
+		adopt bool
+	}{
+		{"a directory", &volimg.Entry{Path: "d", Type: volimg.TypeDir, Ino: 7}, true},
+		{"the link it recorded", &volimg.Entry{Path: "ln", Type: volimg.TypeSymlink, Target: "a/b", Size: 3, Ino: 9}, true},
+		{"a link repointed since", &volimg.Entry{Path: "ln", Type: volimg.TypeSymlink, Target: "a/bc", Size: 4, Ino: 9}, false},
+		{"a file where it recorded a directory", &volimg.Entry{Path: "f", Type: volimg.TypeFile, Size: 1, Ino: 5}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			volAdoptOps([]volimg.EntryOp{{Path: c.entry.Path, Entry: c.entry}}, pending)
+			if got := volimg.VidString(c.entry.Vid) == head; got != c.adopt {
+				t.Fatalf("adopted = %v, want %v", got, c.adopt)
+			}
+		})
+	}
+}
+
 // A directory's metadata step never makes the directory: one the guest
 // removed under the sync stays removed.
 func TestVolDirMetaLeavesAMissingDirectoryAlone(t *testing.T) {

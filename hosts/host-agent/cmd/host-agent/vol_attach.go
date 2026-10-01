@@ -298,6 +298,9 @@ func volAfterBoot(ctx context.Context, sandboxID string) *volBootRefused {
 		}
 		_, err := volGuest{}.Mount(ctx, sandboxID, volGuestMountReq(d.Mount.MountPath, d.Mount.ReadOnly, d.Mount.View, d.Device))
 		steps.mark("guestMount")
+		if err == nil && d.Mount.ReadOnly && d.Mount.View {
+			go volViewEnsureWALAfterMount(sandboxID, d.Mount.MountID)
+		}
 		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
 			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
 		if err != nil {
@@ -558,6 +561,9 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 		_ = volRemoveDisk(apiSock, d.CHID)
 		rollback()
 		return nil, err
+	}
+	if p.Mount.ReadOnly && p.Mount.View {
+		go volViewEnsureWALAfterMount(p.SandboxID, p.Mount.MountID)
 	}
 	volReport(p.SandboxID, p.Mount.MountID, vold.MountReport{State: "mounted", Generation: p.Mount.Generation,
 		MountedCommitID: p.Mount.Commit.CommitID, BaseCommitID: p.Mount.BaseCommitID, DeviceID: d.CHID, Serial: d.Serial})
@@ -881,6 +887,9 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		return nil, err
 	}
 	steps.mark("guestMount")
+	if mi.ReadOnly && nmi.View {
+		go volViewEnsureWALAfterMount(sandboxID, mountID)
+	}
 	// The old generation is committed and unmounted: nothing in it is kept.
 	// Closing it and reporting the new one touch different things, so they
 	// run side by side.

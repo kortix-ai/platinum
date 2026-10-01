@@ -390,6 +390,10 @@ type AdoptEntry struct {
 	Ino uint64 `json:"ino,omitempty"`
 	// Dir: a directory the sync made, matched by Ino alone.
 	Dir bool `json:"dir,omitempty"`
+	// Pending: recorded before the sync made the directory or link, so a
+	// host agent killed in between leaves the copy recorded. It matches by
+	// type (and a link's size) until the record with the inode replaces it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold

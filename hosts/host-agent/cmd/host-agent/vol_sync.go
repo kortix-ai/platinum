@@ -486,15 +486,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 				}
 				break
 			}
-			if err := g.mkdir(ctx, ch.Path, e); err != nil {
-				return nil, err
-			}
-			copied = append(copied, ch.Path) // adopted below, with the links
+			copied = append(copied, ch.Path) // made below, then adopted with the links
 			copiedAs[ch.Path] = e
 		case volimg.TypeSymlink:
-			if err := g.symlink(ctx, ch.Path, e.Target); err != nil {
-				return nil, err
-			}
 			copied = append(copied, ch.Path)
 			copiedAs[ch.Path] = e
 		case volimg.TypeFile:
@@ -519,7 +513,35 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	// repointed lost to the stale copy, and a directory another mount had
 	// since removed came back. A directory is matched by its inode only:
 	// the files the sync goes on to write into it move its times.
+	//
+	// They are recorded before they are made: a host agent killed between a
+	// mkdir and its record left a copy that read as this mount's own new
+	// directory, and the next commit brought back what another mount (or
+	// this guest, since) had removed. A record made ahead matches by type
+	// (and a link's size) until the inode replaces it.
 	if len(copied) > 0 {
+		pending := make([]vold.AdoptEntry, 0, len(copied))
+		for _, p := range copied {
+			e := copiedAs[p]
+			pe := vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Pending: true, Dir: e.Type == volimg.TypeDir}
+			if e.Type == volimg.TypeSymlink {
+				pe.Size = int64(len(e.Target))
+			}
+			pending = append(pending, pe)
+		}
+		if err := c.Adopt(ctx, mountID, mi.Generation, pending); err != nil {
+			return nil, fmt.Errorf("sync: adopt: %w", err)
+		}
+		for _, p := range copied {
+			e := copiedAs[p]
+			if e.Type == volimg.TypeDir {
+				if err := g.mkdir(ctx, p, e); err != nil {
+					return nil, err
+				}
+			} else if err := g.symlink(ctx, p, e.Target); err != nil {
+				return nil, err
+			}
+		}
 		ls, err := g.statAll(ctx, copied)
 		if err != nil {
 			return nil, err
@@ -689,6 +711,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	out := map[string]any{"mountedCommitId": shown.CommitID, "applied": 0, "conflicts": 0}
 	if len(mi.Toward) == 0 && (h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha) {
 		report() // clears an error an earlier attempt left
+		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 		return out, nil
 	}
 
@@ -885,6 +908,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	}
 	shown = h
 	report()
+	volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
 	return out, nil
 }
