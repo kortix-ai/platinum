@@ -75,6 +75,17 @@ async function loadVolume(c: any) {
   return vol;
 }
 
+/** "<iso time>~<commit id>" (GET /:v/conflicts), null for none, undefined when malformed. */
+export function parseConflictCursor(raw: string | undefined): { at: string; id: string } | null | undefined {
+  if (!raw) return null;
+  const i = raw.lastIndexOf('~');
+  const at = raw.slice(0, i), id = raw.slice(i + 1);
+  // Microseconds, as the cursor carries them: a Date would cut them to ms
+  // and the page's last commit would come back on the next one.
+  if (i <= 0 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$/.test(at) || !COMMIT_ID_RE.test(id)) return undefined;
+  return { at, id };
+}
+
 const clampInt = (raw: string | undefined, dflt: number, min: number, max: number) => {
   const n = raw === undefined ? dflt : Number(raw);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : dflt;
@@ -288,6 +299,34 @@ export const volumesRoute = new Hono<Env>()
     return c.json(await history(vol, {
       limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null, includeSide: boolQ(c.req.query('include_side')),
     }));
+  }))
+
+  // The conflict copies merges made, oldest first, from a cursor: a client
+  // follows them without listing the volume.
+  .get('/:v/conflicts', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const limit = clampInt(c.req.query('limit'), 100, 1, 500);
+    const cur = parseConflictCursor(c.req.query('after'));
+    if (cur === undefined) return err(c, 400, 'bad_request', 'after must be a cursor this endpoint returned');
+    const rows = await db.execute(sql`
+      SELECT id, sandbox_id, mount_id, overwritten,
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at
+      FROM volume_commits
+      WHERE volume_id = ${vol.id} AND overwritten_count > 0
+        AND overwritten @> '[{"reason":"conflict_copy"}]'::jsonb
+        ${cur ? sql`AND (created_at, id) > (${cur.at}::timestamptz, ${cur.id})` : sql``}
+      ORDER BY created_at, id LIMIT ${limit}`) as unknown as Array<{ id: string; sandbox_id: string | null; mount_id: string | null; at: string; overwritten: Array<{ path: string; reason: string }> }>;
+    const conflicts: Array<{ path: string; commit_id: string; sandbox_id: string | null; mount_id: string | null; created_at: string }> = [];
+    for (const r of rows) {
+      for (const o of r.overwritten ?? []) {
+        if (o?.reason === 'conflict_copy' && typeof o.path === 'string') {
+          conflicts.push({ path: o.path, commit_id: r.id, sandbox_id: r.sandbox_id, mount_id: r.mount_id, created_at: r.at });
+        }
+      }
+    }
+    const last = rows[rows.length - 1];
+    const next = last ? `${last.at}~${last.id}` : (c.req.query('after') || null);
+    return c.json({ conflicts, next_cursor: next, more: rows.length === limit });
   }))
 
   .get('/:v/commits/:ref', wrap(async (c) => {
