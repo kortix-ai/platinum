@@ -225,6 +225,26 @@ func volGatewayCommand(ctx context.Context, c hostCommand) (res any, msg string,
 			break
 		}
 		res, err = gw.MkEmpty(ctx, req.SizeGiB)
+	case "volume.gateway.mkrootfs":
+		var req struct {
+			volgw.MkRootfsReq
+			TemplateID       string `json:"templateId"`
+			ManifestS3Key    string `json:"manifestS3Key"`
+			ManifestS3Bucket string `json:"manifestS3Bucket"`
+			TotalSizeBytes   int64  `json:"totalSizeBytes"`
+		}
+		if err = json.Unmarshal(c.Payload, &req); err != nil {
+			err = fmt.Errorf("volume.gateway.mkrootfs: invalid payload: %w", err)
+			break
+		}
+		// A chunked template this host has not materialized yet.
+		if _, serr := os.Stat(req.Source); serr != nil && req.ManifestS3Key != "" && casMat != nil {
+			if err = casMat.MaterializeFrom(ctx, req.ManifestS3Bucket, req.TemplateID, req.ManifestS3Key, req.Source, req.TotalSizeBytes); err != nil {
+				err = fmt.Errorf("volume.gateway.mkrootfs: materialize template: %w", err)
+				break
+			}
+		}
+		res, err = gw.MkRootfs(ctx, req.MkRootfsReq)
 	default:
 		return nil, "unknown op: " + c.Op, true
 	}

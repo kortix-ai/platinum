@@ -107,6 +107,10 @@ type VolMount struct {
 	// head), or fails with generation_gone when there is none.
 	Reopen   bool      `json:"reopen,omitempty"`
 	Fallback *VolMount `json:"fallback,omitempty"`
+	// Root marks the sandbox's root disk: host-agent boots the guest from
+	// this device (vda) instead of a template copy, and the guest never
+	// mounts it through the volume verbs (the kernel mounts it as /).
+	Root bool `json:"root,omitempty"`
 }
 
 // MountSpec is what Daemon.Open needs: the mount plus where its sandbox lives.
