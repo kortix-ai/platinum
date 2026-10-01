@@ -564,6 +564,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	out := map[string]any{"mountedCommitId": shown.CommitID, "applied": 0, "conflicts": 0}
 	if len(mi.Toward) == 0 && (h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha) {
 		report() // clears an error an earlier attempt left
+		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 		return out, nil
 	}
 
@@ -760,6 +761,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	}
 	shown = h
 	report()
+	volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
 	return out, nil
 }
