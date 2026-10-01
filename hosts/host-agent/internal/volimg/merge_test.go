@@ -706,3 +706,58 @@ func TestIndexRewriteAndDiff(t *testing.T) {
 		t.Fatalf("deleted row still indexed: %v", rows)
 	}
 }
+
+// Drive mode: head's version moves aside to a free name, never onto itself
+// or onto a copy that already exists. A conflict on a copy whose own name is
+// the first free one ("x (conflict T 2)") planned a rename onto itself, and a
+// version already kept as a copy planned a rename onto that copy: both failed
+// in pt-volfs (the name exists) and wedged every later merge of the volume.
+func TestDriveKeepAsideNeverMovesOntoAnExistingName(t *testing.T) {
+	tag := conflictTag(vidOf("H"))
+	copy1, copy2 := "x (conflict "+tag+").md", "x (conflict "+tag+" 2).md"
+	for _, tc := range []struct {
+		name  string
+		H     spec
+		write string // the path the job writes
+		want  map[string]int
+	}{
+		{"a copy taking the name its own copy would get",
+			spec{copy1: "f:Q@5", copy2: "f:H@10"}, copy2, map[string]int{"S": 1, "H": 1, "Q": 1}},
+		{"head's version is already kept as a copy",
+			spec{"x.md": "f:H@10", copy1: "f:H@10"}, "x.md", map[string]int{"S": 1, "H": 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st := NewMemStore()
+			h := NewHeadView(buildIndex(t, st, tc.H))
+			b := buildIndex(t, st, spec{tc.write: "f:0"})
+			m := buildIndex(t, st, spec{tc.write: "f:S@20"})
+			changes, err := Diff(ctx, b, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range plan.Actions {
+				if a.Kind != ActMove {
+					continue
+				}
+				if _, taken := tc.H[a.Dst]; taken || a.Dst == a.Path {
+					t.Fatalf("plan moves %q onto existing %q", a.Path, a.Dst)
+				}
+			}
+			got := map[string]int{}
+			for p, v := range flatten(t, h) {
+				got[strings.TrimPrefix(v, "f:")]++
+				if v == "f:S" && p != tc.write {
+					t.Fatalf("the newer write is at %q, want %q", p, tc.write)
+				}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("versions kept %v, want %v (tree %v)", got, tc.want, flatten(t, h))
+			}
+		})
+	}
+}
