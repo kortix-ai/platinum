@@ -134,3 +134,16 @@ dbTest('a plan that ended takes no more blocks and no commit; a committed one an
   const r = await commitUpload(await volRecord(v.id), author as any, done.uploadId);
   expect([r.commit_id, r.outcome, r.head_commit_id]).toEqual([done.commitId, 'fast', done.commitId]);
 });
+
+dbTest('a commit renews its plan\'s lease past the gateway\'s commit timeout, and never shortens it', async () => {
+  const { renewUploadCommitLease } = await import('./files');
+  const v = await volume();
+  const p = await plan(v.id, v.head, 100);
+  await renewUploadCommitLease(p.id);
+  const [r] = await pg`SELECT lease_expires_at > now() + interval '10 minutes' AS longer FROM volume_commit_intents WHERE id = ${p.id}`;
+  expect(r!.longer).toBe(true);
+  await pg`UPDATE volume_commit_intents SET lease_expires_at = now() + interval '1 day' WHERE id = ${p.id}`;
+  await renewUploadCommitLease(p.id);
+  const [r2] = await pg`SELECT lease_expires_at > now() + interval '23 hours' AS kept FROM volume_commit_intents WHERE id = ${p.id}`;
+  expect(r2!.kept).toBe(true);
+});
