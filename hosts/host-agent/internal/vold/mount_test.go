@@ -256,3 +256,25 @@ func TestHoldCountsFromAfterTheCommitInFlight(t *testing.T) {
 		t.Fatal("a released hold came back once the commit in flight ended")
 	}
 }
+
+// Adoption records outlive the host agent: a generation reopened by a new
+// process finds the copies its sync made, so its next commit does not carry
+// them as the mount's own changes.
+func TestAdoptionRecordsSurviveARestart(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.Adopt([]AdoptEntry{{Path: "a/b.txt", Vid: "01J0000000000000000000000A", Size: 3, MtimeMs: 7, Ino: 12}, {Path: "a", Vid: "01J0000000000000000000000A", Ino: 11, Dir: true}})
+	// What a new process has: no records in memory, none stashed.
+	m.adoptMu.Lock()
+	m.adopt = nil
+	m.adoptMu.Unlock()
+	adoptStash.Delete(m.adoptStashKey())
+	m.takeAdoptStash()
+	if got := len(m.adoptSnapshot()); got != 2 {
+		t.Fatalf("records after a restart = %d, want 2", got)
+	}
+	snap := m.adoptSnapshot()
+	m.adoptSettled(snap, []string{"a/b.txt", "a"})
+	if _, err := os.Stat(filepath.Join(m.dir, adoptFile)); !os.IsNotExist(err) {
+		t.Fatalf("settled records left on disk: %v", err)
+	}
+}
