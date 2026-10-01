@@ -327,7 +327,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   const parked: Array<{ jobId: string; error: string }> = [];
   const commandId = await db.transaction(async (tx: Tx) => {
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('update');
-    if (!vol || !vol.headCommitId) return null;
+    if (!vol || !vol.headCommitId || vol.deletedAt) return null; // a deleted volume's jobs end in the reaper
     const running = await tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
       .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1);
     if (running.length) return null;

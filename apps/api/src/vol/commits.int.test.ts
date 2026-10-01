@@ -96,6 +96,32 @@ dbTest('a mount that commits again supersedes its parked job, and the retry refu
   expect(st!.state).toBe('failed');
 });
 
+dbTest('a deleted volume dispatches no merge, and its pending and parked jobs end superseded', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const { runReapers } = await import('./gc');
+  const gone = await volume(), live = await volume();
+  const [s1, s2, s3] = [newCommitId(), newCommitId(), newCommitId()];
+  await commit(gone.id, { id: s1, baseId: gone.head });
+  await commit(gone.id, { id: s2, baseId: gone.head });
+  await commit(live.id, { id: s3, baseId: live.head });
+  const [pend, parked, other] = [newMergeJobId(), newMergeJobId(), newMergeJobId()];
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, error, finished_at, not_before)
+           VALUES (${pend}, ${gone.id}, ${s1}, 'pending', 0, NULL, NULL, now() + interval '1 hour'),
+                  (${parked}, ${gone.id}, ${s2}, 'failed', 5, 'pt-volfs rename: file exists', now(), NULL),
+                  (${other}, ${live.id}, ${s3}, 'pending', 0, NULL, NULL, now() + interval '1 hour')`;
+  await pg`UPDATE volumes SET deleted_at = now(), state = 'deleted' WHERE id = ${gone.id}`;
+  expect(await dispatchMerge(gone.id)).toBeNull();
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM host_commands WHERE payload->>'volumeId' = ${gone.id}`;
+  expect(n).toBe(0);
+  await runReapers();
+  const rows = await pg`SELECT id, state, superseded_at, error FROM volume_merge_jobs WHERE id IN (${pend}, ${parked}, ${other})`;
+  const by = new Map(rows.map((r: any) => [r.id, r]));
+  expect([by.get(pend).state, by.get(pend).superseded_at !== null]).toEqual(['failed', true]);
+  expect(by.get(pend).error).toContain('deleted');
+  expect([by.get(parked).state, by.get(parked).superseded_at !== null, by.get(parked).error]).toEqual(['failed', true, 'pt-volfs rename: file exists']);
+  expect([by.get(other).state, by.get(other).superseded_at]).toEqual(['pending', null]);
+});
+
 dbTest('an unflushed mount reopens at the base it last made durable, never the commit it opened at', async () => {
   const { unflushedReopenRef } = await import('./mounts');
   const { commitById } = await import('./commits');
