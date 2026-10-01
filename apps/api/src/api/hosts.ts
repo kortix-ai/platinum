@@ -3515,7 +3515,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // volume.* commands update their rows. After the commit, never blocking it.
     // A boot op's result may carry the guest's caps (template volume support).
     if (origCmd?.op.startsWith('volume.') || (appliedStateRow && body.sandboxStateUpdate) || Array.isArray((body.result as any)?.guestCaps)
-        || (body.result as any)?.code === 'template_lacks_volume_support') {
+        || (body.result as any)?.code === 'template_lacks_volume_support' || (body.result as any)?.volumeMountFailed === true) {
       void onVolCommandComplete(origCmd, body,
         appliedStateRow && body.sandboxStateUpdate ? { sandboxId: body.sandboxStateUpdate.sandboxId, state: appliedStateRow.state } : null);
     }

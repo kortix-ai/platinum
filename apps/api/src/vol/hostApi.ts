@@ -355,11 +355,11 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
     const evidence = cmd && caps ? capsEvidenceTemplate(cmd) : null;
     if (evidence && 'sandboxId' in evidence) await recordSandboxGuestCaps(evidence.sandboxId, caps);
     else if (evidence) await recordGuestCaps(evidence.templateId, caps);
-    // A create the host refused because its guest cannot mount volumes: the
-    // sandbox never runs, so its mounts end here instead of parking and
-    // pinning the volumes against delete.
-    if (cmd?.op === 'sandbox.create' && cmd.sandboxId && body.status === 'failed' && r.code === TEMPLATE_LACKS_VOL) {
-      const ended = await db.update(volumeMounts).set({ state: 'failed', error: TEMPLATE_LACKS_VOL, unmountedAt: new Date(), updatedAt: new Date() })
+    // A create the host refused because its guest cannot mount volumes, or
+    // could not mount one of them: the sandbox never runs, so its mounts end
+    // here instead of parking and pinning the volumes against delete.
+    if (cmd?.op === 'sandbox.create' && cmd.sandboxId && body.status === 'failed' && (r.code === TEMPLATE_LACKS_VOL || r.volumeMountFailed === true)) {
+      const ended = await db.update(volumeMounts).set({ state: 'failed', error: r.code === TEMPLATE_LACKS_VOL ? TEMPLATE_LACKS_VOL : String(r.code ?? 'volume_mount_failed'), unmountedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(volumeMounts.sandboxId, cmd.sandboxId), isNull(volumeMounts.unmountedAt))).returning({ id: volumeMounts.id });
       for (const m of ended) notifyVol(mountKey(m.id));
     }
