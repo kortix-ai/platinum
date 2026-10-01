@@ -494,8 +494,11 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 
 	for _, w := range writes {
 		p := pre(w.Path)
-		if o.SideVid != ([16]byte{}) && w.M.Type != TypeDir && w.M.Vid != o.SideVid {
-			continue // a copy of someone else's version, not this job's change
+		if o.SideVid != ([16]byte{}) && (w.M.Type != TypeDir || o.KeepBoth) && w.M.Vid != o.SideVid {
+			// A copy of someone else's version, not this job's change. In
+			// drive mode that includes a directory: the sync adopts the ones
+			// it makes, and every directory the mount changed carries SideVid.
+			continue
 		}
 		if o.KeepBoth && (w.M.Type == TypeDir || w.M.Type == TypeSymlink) {
 			// Drive mode: a directory whose times alone moved (its children
