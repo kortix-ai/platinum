@@ -235,8 +235,16 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		}
 		settled = append(settled, path)
 		e := op.Entry
-		if op.Del || e == nil || (e.Type != volimg.TypeFile && e.Type != volimg.TypeSymlink) || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs ||
-			(a.Ino != 0 && e.Ino != a.Ino) {
+		switch {
+		case op.Del || e == nil:
+			continue
+		case a.Dir:
+			// A directory's times move with its children: the inode decides.
+			if e.Type != volimg.TypeDir || a.Ino == 0 || e.Ino != a.Ino {
+				continue
+			}
+		case (e.Type != volimg.TypeFile && e.Type != volimg.TypeSymlink) || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs ||
+			(a.Ino != 0 && e.Ino != a.Ino):
 			continue
 		}
 		vid, err := volimg.ParseULID(a.Vid)
