@@ -40,7 +40,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { finalizeInterval } from './billingFinalize';
 import { MAX_SAMPLE_SECS } from './billingMeter';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -115,6 +115,7 @@ beforeAll(async () => {
   snapshot = await pg`SELECT key, value, updated_by FROM app_config
                        WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
   // dual: rows AND segments, so both representations of the same settlement are
@@ -122,9 +123,9 @@ beforeAll(async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'flushClampStamp.int');
   await setConfig(K.BILL_STORAGE, true, 'flushClampStamp.int');
   await setConfig(K.BILLING_ENFORCED, false, 'flushClampStamp.int');
-  await setConfig(K.CPU_PRICE, 9, 'flushClampStamp.int');
-  await setConfig(K.RAM_PRICE, 3, 'flushClampStamp.int');
-  await setConfig(K.STORAGE_PRICE, 72, 'flushClampStamp.int');
+  __setPolicyForTest(K.CPU_PRICE, 9);
+  __setPolicyForTest(K.RAM_PRICE, 3);
+  __setPolicyForTest(K.STORAGE_PRICE, 72);
   await loadConfig();
 });
 

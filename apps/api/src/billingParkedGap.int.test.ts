@@ -18,7 +18,7 @@ import { finalizeInterval, type Spec } from './billingFinalize';
 import { segmentInvariants } from './billingReconcile';
 import { readBillingHealth, resetBillingHealthCache } from './billingHealth';
 import { db } from './db/client';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 
 const ACTOR = 'billingParkedGap.int';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -34,15 +34,16 @@ beforeAll(async () => {
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   // dual: rows (quantities) AND segments (the accumulators representation) are
   // both written, so one run proves both; enforcement off so no money moves.
   await setConfig(K.BILLING_WRITE_MODE, 'dual', ACTOR);
   await setConfig(K.BILLING_ENFORCED, false, ACTOR);
   await setConfig(K.BILL_STORAGE, true, ACTOR);
-  await setConfig(K.CPU_PRICE, 9, ACTOR);
-  await setConfig(K.RAM_PRICE, 3, ACTOR);
-  await setConfig(K.STORAGE_PRICE, 72, ACTOR);
-  await setConfig('billing.max_arrears_secs' as any, 86_400, ACTOR);
+  __setPolicyForTest(K.CPU_PRICE, 9);
+  __setPolicyForTest(K.RAM_PRICE, 3);
+  __setPolicyForTest(K.STORAGE_PRICE, 72);
+  __setPolicyForTest(K.MAX_ARREARS_SECS, 86_400);
   await loadConfig();
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
@@ -59,6 +60,7 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await cleanupOrg(pg, ORG);
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
+  __resetPolicyForTest();
   for (const row of configSnapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;

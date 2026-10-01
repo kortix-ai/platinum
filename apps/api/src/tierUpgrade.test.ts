@@ -3,6 +3,10 @@
 // (free < t1 < t2 < t3 < t4) plus deliberately adversarial custom ladders, and
 // readLadder's defensive parsing of a malformed billing.tier_ladder value.
 //
+// billing.tier_ladder is a code constant (config.ts BILLING_POLICY), not a row:
+// a ladder a case needs goes in through __setPolicyForTest, and a stored row is
+// ignored.
+//
 // readLadder() reads billing.tier_ladder through cfgJson(), which is backed by
 // config.ts's in-memory cache — there is no seam to hand it a raw value
 // directly. To exercise its malformed-input tolerance without a real Postgres,
@@ -14,7 +18,7 @@
 //
 // Run: `bun test src/tierUpgrade.test.ts`
 
-import { test, expect, describe, mock, beforeAll, afterAll } from 'bun:test';
+import { test, expect, describe, mock, beforeAll, afterAll, afterEach } from 'bun:test';
 import type { Rung, Signals } from './tierUpgrade';
 
 // Mutable seed of app_config rows that loadConfig() will read. No Postgres.
@@ -25,7 +29,7 @@ mock.module('./db/client', () => {
 });
 
 const { pickTier, readLadder, limitsForTier, getTierStatus } = await import('./tierUpgrade');
-const { loadConfig, K } = await import('./config');
+const { loadConfig, K, __setPolicyForTest, __resetPolicyForTest } = await import('./config');
 
 // Reseed the config cache from cfgRows for the current case.
 async function seed(rows: Array<{ key: string; value: unknown }>) {
@@ -38,7 +42,7 @@ beforeAll(async () => { await seed([]); });
 // the whole unit suite in ONE process, and limits.tiers/limits.org_overrides/
 // flags.tier_auto_upgrade are read by config.ts's other resolvers too (see
 // orgSpecLimits.caps.test.ts's identical note).
-afterAll(async () => { await seed([]); });
+afterAll(async () => { __resetPolicyForTest(); await seed([]); });
 
 // ── signals helper ──────────────────────────────────────────────────────────
 
@@ -162,6 +166,8 @@ describe('pickTier: custom ladders', () => {
 // ── readLadder: defensive parsing of billing.tier_ladder ────────────────────
 
 describe('readLadder', () => {
+  afterEach(() => { __resetPolicyForTest(); });
+
   test('cache empty (no config row) → the REGISTRY default: 5 rungs, strictly sorted by rank', async () => {
     await seed([]);
     const ladder = readLadder();
@@ -169,39 +175,30 @@ describe('readLadder', () => {
     for (let i = 1; i < ladder.length; i++) expect(ladder[i].rank).toBeGreaterThan(ladder[i - 1].rank);
   });
 
-  // NOTE: config.ts now ships a dedicated REGISTRY validator for this key
-  // (validateTierLadder), run by loadConfig() on every load — not just on
-  // write. It fails CLOSED on the whole array (any one malformed rung rejects
-  // the lot; the row is ignored and the code default is used), so a malformed
-  // value never reaches the cache at all. readLadder()'s own per-rung
-  // defensive parsing below is therefore a second line of defense — belt and
-  // suspenders behind config.ts's own fail-safe — rather than the only guard,
-  // as it was before validateTierLadder existed. These tests assert what
-  // readLadder() actually sees today: either a validator-approved array, or
-  // the untouched default.
+  // NOTE: the ladder is a code constant now, so no app_config row can reach
+  // readLadder() at all: loadConfig() ignores a stored billing.tier_ladder,
+  // malformed or not, and the ladder in force (the shipped one, or a test
+  // override) stands. The malformed cases below therefore seed ROWS on purpose;
+  // they prove a bad row changes nothing. Valid ladders go in via the seam.
 
-  test('a non-array JSON value (an operator typo: {} instead of []) is rejected by validateTierLadder at config-load — readLadder() falls back to the default ladder', async () => {
+  test('a non-array JSON row (an operator typo: {} instead of []) is ignored — readLadder() returns the default ladder', async () => {
     await seed([{ key: K.TIER_LADDER, value: {} }]);
     expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
   });
 
   test('an explicit empty array → [] (a trivially valid ladder — zero rungs, zero violations)', async () => {
-    await seed([{ key: K.TIER_LADDER, value: [] }]);
+    __setPolicyForTest(K.TIER_LADDER, []);
     expect(readLadder()).toEqual([]);
   });
 
   test('a rung that legitimately omits `requires` is defensively filled with all-false/zero/cumulative defaults', async () => {
-    // validateTierLadder only inspects `requires` when the key is PRESENT, so a
-    // rung that omits it entirely (or omits individual fields inside it) is a
-    // validator-approved shape — this is the coercion readLadder() still
-    // performs on every real load.
-    await seed([{
-      key: K.TIER_LADDER,
-      value: [
-        { tier: 'free', rank: 0 },                                    // requires omitted entirely
-        { tier: 'paid', rank: 1, requires: { cashPaidCents: 1000 } },  // window omitted → defaults cumulative
-      ],
-    }]);
+    // A rung that omits `requires` entirely (or omits individual fields inside
+    // it) is a valid shape — this is the coercion readLadder() still performs
+    // on every read.
+    __setPolicyForTest(K.TIER_LADDER, [
+      { tier: 'free', rank: 0 },                                    // requires omitted entirely
+      { tier: 'paid', rank: 1, requires: { cashPaidCents: 1000 } },  // window omitted → defaults cumulative
+    ]);
     const ladder = readLadder();
     expect(ladder.map((r) => r.tier)).toEqual(['free', 'paid']);
     expect(ladder[0].requires).toEqual({ emailVerified: false, savedCard: false, cashPaidCents: 0, window: 'cumulative' });
@@ -214,10 +211,9 @@ describe('readLadder', () => {
   ];
 
   test('one malformed rung invalidates the WHOLE array (fail-closed) — never a partial/garbage ladder', async () => {
-    // WHOLESALE REJECTION is the property. validateTierLadder rejects the array
-    // rather than dropping just the bad rung, so 'good' is lost too — a ladder
-    // assembled from the rungs that happened to parse is not a ladder anybody
-    // wrote.
+    // WHOLESALE REJECTION is the property. The row is ignored rather than
+    // dropping just the bad rung, so 'good' is lost too — a ladder assembled
+    // from the rungs that happened to parse is not a ladder anybody wrote.
     //
     // From a cache with no previously loaded ladder there is nothing to keep, so
     // the code default stands.
@@ -238,7 +234,7 @@ describe('readLadder', () => {
     // readLadder() by either route, and the ladder is always one somebody wrote
     // in full.
     await seed([]);
-    await seed([{ key: K.TIER_LADDER, value: [{ tier: 'free', rank: 0 }, { tier: 'paid', rank: 1 }] }]);
+    __setPolicyForTest(K.TIER_LADDER, [{ tier: 'free', rank: 0 }, { tier: 'paid', rank: 1 }]);
     expect(readLadder().map((r) => r.tier)).toEqual(['free', 'paid']);
 
     await seed([{ key: K.TIER_LADDER, value: TAINTED }]);
@@ -248,11 +244,9 @@ describe('readLadder', () => {
     expect(after).not.toContain('good');
   });
 
-  test('a value that makes the validator itself throw is rejected, never propagates, never a partial/garbage ladder', async () => {
+  test('a row that throws when read is ignored, never propagates, never a partial/garbage ladder', async () => {
     // A hostile shape that throws when read (well past what real jsonb could
-    // round-trip). configValidationError's own try/catch around the validator
-    // call catches this — proving the fail-safe holds even when the validator
-    // itself misbehaves, not just when it returns a normal rejection.
+    // round-trip). loadConfig never inspects the row, so it cannot throw there.
     // Cleared first: with nothing previously loaded there is nothing to keep, so
     // the code default is what stands. (The "already in force" half of this
     // policy has its own case above.)
