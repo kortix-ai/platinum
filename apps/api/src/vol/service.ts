@@ -74,7 +74,7 @@ export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
   };
 }
 
-const SKIP_REASONS = new Set(['delete_lost_to_newer_remote', 'dir_kept_unseen_children']);
+const SKIP_REASONS = new Set(['delete_lost_to_newer_remote', 'dir_kept_unseen_children', 'conflict_copy_limit']);
 /** Split a stored overwritten list back into the API's overwritten and skipped lists. */
 export function splitOverwritten(list: Array<{ path: string; reason: string }> | null | undefined) {
   const overwritten: Array<{ path: string; reason: string }> = [];
