@@ -222,6 +222,29 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		m = *res.Ref
 	}
 	steps.mark("commit")
+	// From here no commit starts until the sync ends: one would capture a
+	// write's temp file, and one landing before the diff would make M older
+	// than this mount's newest commit, so head's copy of a file the guest
+	// changed and then removed would read as newer than the removal and be
+	// written back. The hold waits out a commit in flight; M is then the
+	// base that commit (or any before it) left.
+	if err := c.Hold(ctx, mountID, mi.Generation, vold.MaxHold); err != nil {
+		return nil, fmt.Errorf("sync: hold commits: %w", err)
+	}
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = c.Hold(rctx, mountID, mi.Generation, 0)
+	}()
+	// A big sync outlives one hold (vold caps it at MaxHold).
+	defer volKeepHeld(ctx, c, mountID, mi.Generation)()
+	if now, err := c.Mount(ctx, mountID, 0); err != nil {
+		return nil, err
+	} else if now.Generation != mi.Generation || now.Closed {
+		return nil, fmt.Errorf("mount %s changed under the sync", mountID)
+	} else if now.BaseRef.CommitID != "" && now.BaseRef.CommitID != m.CommitID {
+		m = now.BaseRef
+	}
 	// Head must contain M: a commit of this mount still waiting to merge
 	// (a background commit, or one before it) would make the mount's newest
 	// files read as deleted by head. Wait for them; the next head move or
@@ -271,18 +294,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return hImg, nil
 	}
 
-	// 3/4. Apply: deletes deepest first, then writes shallowest first. No
-	// commit starts meanwhile: one would capture a write's temp file.
-	if err := c.Hold(ctx, mountID, mi.Generation, vold.MaxHold); err != nil {
-		return nil, fmt.Errorf("sync: hold commits: %w", err)
-	}
-	defer func() {
-		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = c.Hold(rctx, mountID, mi.Generation, 0)
-	}()
-	// A big sync outlives one hold (vold caps it at MaxHold).
-	defer volKeepHeld(ctx, c, mountID, mi.Generation)()
+	// 3/4. Apply: deletes deepest first, then writes shallowest first.
 
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
 	// SQLite databases are applied whole, one guarded set each
