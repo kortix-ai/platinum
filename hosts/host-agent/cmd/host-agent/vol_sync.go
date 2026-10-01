@@ -287,7 +287,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		_ = c.HoldAs(rctx, mountID, mi.Generation, holder, 0)
 	}()
 	// A big sync outlives one hold (vold caps it at MaxHold).
-	defer volKeepHeld(ctx, c, mountID, mi.Generation)()
+	defer volKeepHeld(ctx, c, mountID, mi.Generation, holder)()
 
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
 	// SQLite databases are applied whole, one guarded set each

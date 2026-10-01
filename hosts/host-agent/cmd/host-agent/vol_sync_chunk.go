@@ -33,13 +33,19 @@ const (
 	volSyncChunkBytes = 256 << 20
 )
 
-// volKeepHeld renews a mount's commit hold (vold caps one at MaxHold) until
-// the returned stop, which returns once no renewal can follow it.
-func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int) (stop func()) {
+// volKeepHeldEvery is how often volKeepHeld renews.
+var volKeepHeldEvery = vold.MaxHold / 3
+
+// volKeepHeld renews holder's commit hold on a mount (vold caps one at
+// MaxHold) until the returned stop, which returns once no renewal can follow
+// it. It renews that holder's hold: renewed as another holder, the hold
+// outlived the sync that released its own by up to MaxHold, and the mount
+// committed nothing meanwhile.
+func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int, holder string) (stop func()) {
 	quit, exited := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(exited)
-		t := time.NewTicker(vold.MaxHold / 3)
+		t := time.NewTicker(volKeepHeldEvery)
 		defer t.Stop()
 		for {
 			select {
@@ -48,7 +54,7 @@ func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int) (
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if err := c.Hold(ctx, mountID, gen, vold.MaxHold); err != nil {
+				if err := c.HoldAs(ctx, mountID, gen, holder, vold.MaxHold); err != nil {
 					log.Printf("[host-agent] sync %s: renew commit hold: %v", mountID, err)
 				}
 			}
