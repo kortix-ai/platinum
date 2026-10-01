@@ -434,9 +434,10 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
 
 const UPLOAD_COMMIT_TIMEOUT_MS = 600_000;
 
-async function renewUploadCommitLease(intentId: string): Promise<void> {
-  const until = new Date(Date.now() + UPLOAD_COMMIT_TIMEOUT_MS + 60_000);
-  await db.update(volumeCommitIntents).set({ leaseExpiresAt: sql`GREATEST(${volumeCommitIntents.leaseExpiresAt}, ${until})` })
+export async function renewUploadCommitLease(intentId: string): Promise<void> {
+  // A bound Date is not serialisable inside raw sql; an ISO string cast is.
+  const until = new Date(Date.now() + UPLOAD_COMMIT_TIMEOUT_MS + 60_000).toISOString();
+  await db.update(volumeCommitIntents).set({ leaseExpiresAt: sql`GREATEST(${volumeCommitIntents.leaseExpiresAt}, ${until}::timestamptz)` })
     .where(and(eq(volumeCommitIntents.id, intentId), eq(volumeCommitIntents.state, 'active')));
 }
 
