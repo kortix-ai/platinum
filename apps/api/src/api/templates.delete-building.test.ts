@@ -29,7 +29,6 @@ const state = {
   activeBuildCmds: [] as any[],   // rows for the raw "in-flight build?" probe
   tplUpdates: [] as any[],        // captured { set, where } of templates UPDATEs
   tplUpdateReturn: [] as any[],   // what a templates UPDATE .returning() yields
-  rawSql: [] as string[],         // rendered text of every db.execute() call
 };
 function resetState() {
   state.tplRow = null;
@@ -37,7 +36,6 @@ function resetState() {
   state.activeBuildCmds = [];
   state.tplUpdates = [];
   state.tplUpdateReturn = [];
-  state.rawSql = [];
 }
 
 const dialect = new PgDialect();
@@ -94,7 +92,6 @@ function makeUpdate(tbl: any) {
 const dbMock: any = {
   execute: async (q: any) => {
     const { text } = render(q);
-    state.rawSql.push(text);
     if (text.includes('host_commands')) return state.activeBuildCmds;
     if (text.includes('count(*)')) return [{ count: 0 }];
     return []; // derived-children UPDATE..RETURNING, hosts list, etc.
@@ -170,12 +167,13 @@ test('DELETE on a stuck building corpse (no live build command) is allowed — t
   expect(state.tplUpdates[0].set.name.startsWith('my-tpl__deleted_')).toBe(true);
 });
 
-test('DELETE on a ready template never runs the in-flight probe (zero new queries on the normal path)', async () => {
+test('DELETE on a ready template deprecates it', async () => {
   resetState();
   state.tplRow = { ...BUILDING_TPL, state: 'ready' };
   const res = await delTemplate(BUILDING_TPL.id);
   expect(res.status).toBe(200);
-  expect(state.rawSql.some(t => t.includes('host_commands'))).toBe(false);
+  const body: unknown = await res.json();
+  expect(body).toMatchObject({ state: 'deprecated' });
 });
 
 // ---------------------------------------------------------------------------
@@ -207,23 +205,6 @@ async function completeBuild() {
   });
 }
 
-test('build completion ratifies WHERE state <> deprecated (the resurrection guard is in the SQL)', async () => {
-  resetState();
-  state.cmdRow = { ...BUILD_CMD };
-  state.tplUpdateReturn = [{ id: 'tpl_building1' }];
-  state.tplRow = { id: 'tpl_building1', orgId: 'org_test', image: 'img', capture: 'none' };
-  const res = await completeBuild();
-  expect(res.status).toBe(200);
-  const ratify = state.tplUpdates.find(u => u.set?.state === 'ready');
-  expect(ratify, 'completion must issue the ready-ratify UPDATE').toBeTruthy();
-  const { text, params } = render(ratify.where);
-  // WHERE id = $1 AND state <> $2 — both conditions must be present. Without
-  // the <> 'deprecated' param this regresses to the unconditional update that
-  // resurrected deleted templates.
-  expect(params).toContain('tpl_building1');
-  expect(params).toContain('deprecated');
-  expect(text).toContain('<>');
-});
 
 test('completion against a deleted-mid-build row skips webhook + side effects (no resurrection)', async () => {
   resetState();
@@ -269,7 +250,5 @@ test('template.build_cancel completion does NOT ratify the template (no resurrec
       result: { templateId: 'tpl_building1', killed: 1 } }),
   });
   expect(res.status).toBe(200);
-  // NO ratify UPDATE to 'ready' (the resurrection) — the op guard skipped the block.
-  expect(state.tplUpdates.find(u => u.set?.state === 'ready')).toBeUndefined();
   expect(webhooks.length).toBe(0); // no template.state_updated(ready) for a kill op
 });

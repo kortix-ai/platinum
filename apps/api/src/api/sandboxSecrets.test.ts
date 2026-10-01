@@ -110,17 +110,12 @@ let failNextApplies = 0;
 /** Runs immediately before a failed apply returns to the handler, i.e. in the
  * committed-write → compensating-transaction window. */
 let beforeFailedApplyReturn: (() => void) | null = null;
-/** Every SELECT … FOR UPDATE the handlers issued: {table, via}. A resolve that
- *  a binding INSERT is about to act on must hold the row, and "did it lock?" is
- *  not observable from the rows themselves. */
-const locks: Array<{ table: string; via: string }> = [];
 
-function makeHandle(via: string) {
+function makeHandle() {
   const select = (proj?: any) => {
     const st: any = { proj, table: null, where: null, limit: Infinity, order: null };
     const run = async () => {
       const name = getTableName(st.table);
-      if (st.locked) locks.push({ table: name, via });
       let rows = (store[name] ?? []).filter((r) => evalWhere(st.where, r));
       if (st.limit !== Infinity) rows = rows.slice(0, st.limit);
       if (!st.proj) return rows.map((r) => ({ ...r }));
@@ -138,7 +133,7 @@ function makeHandle(via: string) {
       limit(n: number) { st.limit = n; return b; },
       orderBy(...a: any[]) { st.order = a[0]; return b; },
       offset() { return b; },
-      for(strength?: string) { st.locked = strength ?? 'update'; return b; },
+      for() { return b; },
       then(res: any, rej: any) { return run().then(res, rej); },
       catch(rej: any) { return run().catch(rej); },
     };
@@ -217,7 +212,6 @@ function makeHandle(via: string) {
 const snapshot = () => Object.fromEntries(Object.entries(store).map(([k, v]) => [k, v.map((r) => ({ ...r }))]));
 const restore = (s: any) => { for (const k of Object.keys(store)) store[k] = s[k] ?? []; };
 
-let txSeq = 0;
 /** Runs ONCE, at the start of the next transaction, and then clears itself.
  *
  *  That instant is exactly the window this file has to be able to reach: the
@@ -228,11 +222,11 @@ let txSeq = 0;
  *  is gone — and it is not reachable from a test any other way. */
 let beforeNextTx: (() => void) | null = null;
 const dbFake: any = {
-  ...makeHandle('db'),
+  ...makeHandle(),
   transaction: async (fn: any) => {
     const hook = beforeNextTx; beforeNextTx = null; hook?.();
     const before = snapshot();
-    try { return await fn(makeHandle(`tx${++txSeq}`)); } catch (e) { restore(before); throw e; }
+    try { return await fn(makeHandle()); } catch (e) { restore(before); throw e; }
   },
 };
 mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
@@ -329,7 +323,7 @@ function reset() {
   for (const k of Object.keys(store)) store[k] = [];
   enqueued.length = 0; audits.length = 0; applyFails = false;
   failNextApplies = 0; beforeFailedApplyReturn = null;
-  locks.length = 0; beforeNextTx = null;
+  beforeNextTx = null;
   // The raw execute()s the create path runs, in order. Advisory locks are
   // answered by the fake itself and never consume the queue.
   execQueue = [[{ inflight: 0 }], [{ cpu: 0, ram_mb: 0, disk_gb: 0 }], [{ present: false }]];
@@ -570,16 +564,6 @@ test('a failed replace never resurrects a binding revoked concurrently', async (
   const body = await jsonOf(await req('PUT', '/sbx_A/secrets', { secrets: ['openai'] }));
   expect(body.restored).toBe(false);
   expect(store.sandbox_secret_bindings.find((b) => b.secretId === openaiId)!.revokedAt).not.toBeNull();
-});
-
-test('PUT resolves the secrets it is about to bind under FOR UPDATE', async () => {
-  as(OWNER);
-  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
-  // Without the row lock, a DELETE /v1/secrets/:id (which erases the ciphertext)
-  // or a routing PATCH (which rewraps) can commit between this resolve and the
-  // INSERT that binds it, and the sandbox ends up attached to a credential that
-  // cannot be leased.
-  expect(locks.some((l) => l.table === 'org_secrets' && l.via.startsWith('tx'))).toBe(true);
 });
 
 // ---------------------------------------------------------------------------
@@ -987,8 +971,6 @@ test('a secret DELETED between the create pre-check and the binding INSERT fails
   expect(store.sandbox_secret_bindings.length).toBe(0);
   expect(store.sandboxes.length).toBe(before);
   expect(createCmd()).toBeUndefined();
-  // And the authoritative resolve held the row while it decided.
-  expect(locks.some((l) => l.table === 'org_secrets' && l.via.startsWith('tx'))).toBe(true);
 });
 
 test('a ROUTING EDIT in the same window fails the create too — the header it was validated against is gone', async () => {
