@@ -459,6 +459,15 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		}
 		switch e.Type {
 		case volimg.TypeDir:
+			if local.exists && local.isDir {
+				// There when the sync looked: only its mode and owner can
+				// change. A mkdir would make it again if the guest removed it
+				// since (an rm -rf or a rename running under the sync).
+				if err := g.dirMeta(ctx, ch.Path, e); err != nil {
+					return nil, err
+				}
+				break
+			}
 			if err := g.mkdir(ctx, ch.Path, e); err != nil {
 				return nil, err
 			}
@@ -1237,12 +1246,20 @@ func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error 
 // umask (022: it is the guest's init) narrowed it: a group- or
 // other-writable mode, or setuid, setgid and sticky. A chown clears setuid
 // and setgid, so the mode goes after it.
-func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error {
+// dirMeta gives an existing directory head's mode and owner, and leaves a
+// path that is no longer a directory alone.
+func (g volGuestFS) dirMeta(ctx context.Context, p string, e *volimg.Entry) error {
 	mode := e.Mode & 0o7777
 	own := e.UID != 0 || e.GID != 0
-	if !own && mode&0o7022 == 0 {
+	if !own && (mode == 0 || mode&0o7022 == 0) {
 		return nil
 	}
+	script := `[ -d "$3" ] && [ ! -L "$3" ] || exit 0; ` + volMetaScript(own, mode)
+	return g.exec(ctx, "sh", "-c", script, "sh", fmt.Sprintf("%d:%d", e.UID, e.GID), fmt.Sprintf("%o", mode), g.abs(p))
+}
+
+// volMetaScript sets "$3"'s owner ("$1") and mode ("$2").
+func volMetaScript(own bool, mode uint32) string {
 	script := `chmod -- "$2" "$3"`
 	if mode == 0 {
 		script = "true" // no mode recorded: keep the agent's
@@ -1250,7 +1267,16 @@ func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error 
 	if own {
 		script = `chown -h -- "$1" "$3" && ` + script
 	}
-	return g.exec(ctx, "sh", "-c", script, "sh", fmt.Sprintf("%d:%d", e.UID, e.GID), fmt.Sprintf("%o", mode), g.abs(p))
+	return script
+}
+
+func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error {
+	mode := e.Mode & 0o7777
+	own := e.UID != 0 || e.GID != 0
+	if !own && mode&0o7022 == 0 {
+		return nil
+	}
+	return g.exec(ctx, "sh", "-c", volMetaScript(own, mode), "sh", fmt.Sprintf("%d:%d", e.UID, e.GID), fmt.Sprintf("%o", mode), g.abs(p))
 }
 
 func (g volGuestFS) symlink(ctx context.Context, p, target string) error {

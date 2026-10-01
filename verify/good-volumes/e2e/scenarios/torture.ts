@@ -13,6 +13,7 @@
 //   GV_TT_SANDBOXES (8, >= 6)  GV_TT_SECS (240)  GV_TT_CONVERGE_MS (240000)
 //   GV_TT_CHAOS=stop,pause,detach   API-only faults during the run
 //   GV_TT_KEEP=1                    keep the sandboxes and volume for a look
+//   GV_TT_BIG=0                     no 20k-file tree and no large file (steady-state latency)
 //   GV_TT_GIT=<linux git binary>    shipped through the volume when the template has no git
 //                                   (the guests have no network); without git the repos are skipped
 import { existsSync, readFileSync } from 'node:fs';
@@ -26,6 +27,7 @@ const SECS = Number(process.env.GV_TT_SECS ?? 240);
 const CONVERGE_MS = Number(process.env.GV_TT_CONVERGE_MS ?? 240_000);
 const CHAOS = (process.env.GV_TT_CHAOS ?? '').split(',').filter(Boolean);
 const KEEP = !!process.env.GV_TT_KEEP;
+const BIG = process.env.GV_TT_BIG !== '0';
 const SUB = '/sub-area';
 
 type Kind = 'rw' | 'ro' | 'sub';
@@ -138,13 +140,13 @@ const torture: Scenario = {
       bg(ctx, m, `sh -c 'until [ -e ${m.root}/db/rb.db ]; do sleep 1; done; exec python3 /opt/tt/sql.py read ${m.root}/db/rb.db ${SECS - 20}${i === 1 ? ' hold' : ''}'`),
     ]));
     // A 20k-file tree and a large file, then changed in place.
-    await big.s.sh(`python3 -c "
+    if (BIG) await big.s.sh(`python3 -c "
 import os
 for d in range(200):
     p='/d/big/${big.me}/d%03d'%d; os.makedirs(p,exist_ok=True)
     for f in range(100): open(p+'/f%03d.txt'%f,'w').write('%d-%d\\n'%(d,f)*3)
 "`, { timeoutMs: 300_000 });
-    await w1.s.sh('mkdir -p /d/large && head -c 268435456 /dev/urandom > /d/large/blob.bin && sync', { timeoutMs: 300_000 });
+    if (BIG) await w1.s.sh('mkdir -p /d/large && head -c 268435456 /dev/urandom > /d/large/blob.bin && sync', { timeoutMs: 300_000 });
 
     // ---- chaos during the run
     const victim = rw[rw.length - 2];
@@ -173,10 +175,12 @@ for d in range(200):
       }
     })();
     await Bun.sleep(half);
-    await big.s.sh(`mv /d/big/${big.me} /d/big/${big.me}-moved && find /d/big/${big.me}-moved -name 'f00*' -delete`, { timeoutMs: 300_000 });
-    await w1.s.sh('dd if=/dev/urandom of=/d/large/blob.bin bs=1M seek=100 count=3 conv=notrunc 2>/dev/null && sync');
+    if (BIG) {
+      await big.s.sh(`mv /d/big/${big.me} /d/big/${big.me}-moved && find /d/big/${big.me}-moved -name 'f00*' -delete`, { timeoutMs: 300_000 });
+      await w1.s.sh('dd if=/dev/urandom of=/d/large/blob.bin bs=1M seek=100 count=3 conv=notrunc 2>/dev/null && sync');
+    }
     await chaos;
-    const largeSha = await w1.s.out('sha256sum /d/large/blob.bin | cut -c1-64');
+    const largeSha = BIG ? await w1.s.out('sha256sum /d/large/blob.bin | cut -c1-64') : '';
 
     const unfinished = async () => {
       const left = await Promise.all(writers.map(async (m) => (await exists(m, '/tmp/tt.done')) ? '' : m.me));
@@ -222,9 +226,14 @@ for d in range(200):
     ctx.log(`   hot files: ${hotShas.length} versions kept, ${any.conflicts.length} conflict copies`);
 
     // large file, big tree
-    for (const m of rw) ctx.eq(await m.s.out(`sha256sum ${m.root}/large/blob.bin | cut -c1-64`), largeSha, `${m.me} has the large file`);
-    const bigN = Number(await w0.s.out(`find /d/big -type f | wc -l`));
-    must(() => ctx.eq(bigN, 18_000, 'the moved tree has every file it kept'));
+    if (BIG) {
+      for (const m of rw) {
+        const got = await m.s.out(`sha256sum ${m.root}/large/blob.bin | cut -c1-64`);
+        must(() => ctx.eq(got, largeSha, `${m.me} has the large file`));
+      }
+      const bigN = Number(await w0.s.out(`find /d/big -type f | wc -l`));
+      must(() => ctx.eq(bigN, 18_000, 'the moved tree has every file it kept'));
+    }
 
     // SQLite: every RW mount opens both databases, integrity ok, all committed rows
     for (const [db, owner] of [['wal.db', w0], ['rb.db', w1]] as const) {

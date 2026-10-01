@@ -1,6 +1,9 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -86,5 +89,30 @@ func TestVolAdoptOpsTakesDirectoriesByInode(t *testing.T) {
 				t.Fatalf("adopted = %v, want %v", got, c.adopt)
 			}
 		})
+	}
+}
+
+// A directory's metadata step never makes the directory: one the guest
+// removed under the sync stays removed.
+func TestVolDirMetaLeavesAMissingDirectoryAlone(t *testing.T) {
+	root := t.TempDir()
+	run := func(p string) {
+		script := `[ -d "$3" ] && [ ! -L "$3" ] || exit 0; ` + volMetaScript(false, 0o775)
+		if out, err := exec.Command("sh", "-c", script, "sh", "0:0", "775", p).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", p, err, out)
+		}
+	}
+	gone := filepath.Join(root, "gone")
+	run(gone)
+	if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+		t.Fatalf("a removed directory was made again: %v", err)
+	}
+	here := filepath.Join(root, "here")
+	if err := os.Mkdir(here, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(here)
+	if st, _ := os.Stat(here); st.Mode().Perm() != 0o775 {
+		t.Fatalf("mode = %o, want 775", st.Mode().Perm())
 	}
 }
