@@ -127,3 +127,12 @@ func TestVolAfterBootRefusesABootWhoseMountFails(t *testing.T) {
 		}
 	})
 }
+
+// The startup remount never asks the guest to mount its root filesystem.
+func TestVolGuestDataMountExcludesTheRoot(t *testing.T) {
+	for p, want := range map[string]bool{"/": false, "//": false, "": false, "d": false, "/d": true, "/home/u/data": true} {
+		if got := volGuestDataMount(p); got != want {
+			t.Errorf("volGuestDataMount(%q) = %v, want %v", p, got, want)
+		}
+	}
+}

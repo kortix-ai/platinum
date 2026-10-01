@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -206,6 +207,13 @@ func volHelperServe(sandboxID string, req volHelperReq) volHelperResp {
 	return volHelperResp{Error: "unknown op " + req.Op, Code: "bad_request"}
 }
 
+// volGuestDataMount: a mount the guest's agent mounts at a path of its own
+// (vol_mount), as opposed to the guest's root filesystem, which the guest
+// boots from and never mounts again.
+func volGuestDataMount(mountPath string) bool {
+	return strings.HasPrefix(mountPath, "/") && strings.Trim(mountPath, "/") != ""
+}
+
 // volStartup runs before command polling: it brings up the daemon (which
 // recovers every device) and the helper sockets of running VMs with mounts.
 func volStartup(ctx context.Context) {
@@ -250,7 +258,7 @@ func volStartup(ctx context.Context) {
 			}
 		}
 		for _, m := range remount {
-			if m.Device.Serial == "" {
+			if m.Device.Serial == "" || !volGuestDataMount(m.MountPath) {
 				continue
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
