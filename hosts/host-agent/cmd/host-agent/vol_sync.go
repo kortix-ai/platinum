@@ -443,6 +443,12 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 			expect := "MISSING"
 			if local.exists {
 				expect = local.raw
+			} else if ch.B != nil {
+				// Removed here since the commit while head changed it: the
+				// newer change wins (as the merge would decide). Logged, as
+				// it brings back a file the guest removed.
+				log.Printf("[host-agent] %s: sync %s: %s was removed here; head changed it since (%s, was %s): writing it back",
+					sandboxID, mountID, ch.Path, volimg.VidString(e.Vid), volimg.VidString(ch.B.Vid))
 			}
 			staged = append(staged, volStageItem{path: ch.Path, e: e, expect: expect})
 			continue
