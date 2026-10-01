@@ -906,6 +906,13 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 			log.Printf("[host-agent] %s: remount %s after an abandoned pull: %v", sandboxID, mountID, err)
 		}
 	}
+	if mi.ReadOnly {
+		nmi, next, err := volSwapReadOnly(ctx, sandboxID, apiSock, mi, h, view, remount, steps)
+		if err != nil {
+			return nil, err
+		}
+		return volPullDone(ctx, sandboxID, mountID, mi, nmi, next, h, out, steps), nil
+	}
 	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
 		if len(holders) > 0 {
 			return nil, volBusy(holders)
@@ -974,6 +981,60 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		return nil, err
 	}
 	steps.mark("guestMount")
+	return volPullDone(ctx, sandboxID, mountID, mi, nmi, next, h, out, steps), nil
+}
+
+// volSwapReadOnly is a pull's device change for a read-only mount shown in
+// place (its guest agent predates views, or the view could not be set up):
+// the only catch-up such a mount has. A read-only mount commits nothing, so
+// the new disk is opened and attached before the old one comes off. A reader
+// of the mount path then finds it gone only between the guest's unmount and
+// mount, two calls in a row, not for the whole device change (which also
+// waits for the guest to probe the new disk): a SQLite reader opening its
+// database in that gap gets "unable to open database file".
+func volSwapReadOnly(ctx context.Context, sandboxID, apiSock string, mi vold.MountInfo, h *vold.CommitRef, view bool, remount func(), steps *volSteps) (vold.MountInfo, vold.VolMount, error) {
+	c, g := volClient(), volGuest{}
+	next := vold.VolMount{MountID: mi.MountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
+		ReadOnly: true, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
+		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.View || view}
+	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
+	if err != nil {
+		return nmi, next, err
+	}
+	steps.mark("open")
+	dropNext := func() { _, _ = c.Close(context.Background(), mi.MountID, next.Generation, true, false) }
+	if err := volAddDisk(sandboxID, apiSock, nmi.Device); err != nil {
+		dropNext()
+		return nmi, next, err
+	}
+	steps.mark("addDisk")
+	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
+		dropNext()
+		if len(holders) > 0 {
+			return nmi, next, volBusy(holders)
+		}
+		return nmi, next, err
+	}
+	steps.mark("unmount")
+	if _, err := g.Mount(ctx, sandboxID, volGuestMountReq(mi.MountPath, true, nmi.View, nmi.Device)); err != nil {
+		remount()
+		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
+		dropNext()
+		return nmi, next, err
+	}
+	steps.mark("guestMount")
+	if err := volRemoveDisk(apiSock, mi.Device.CHID); err != nil {
+		log.Printf("[host-agent] %s: remove %s's old disk after pull: %v", sandboxID, mi.MountID, err)
+	}
+	steps.mark("removeDisk")
+	return nmi, next, nil
+}
+
+// volPullDone finishes a pull whose new device is mounted in the guest:
+// the old generation closes and the new one is reported.
+func volPullDone(ctx context.Context, sandboxID, mountID string, mi, nmi vold.MountInfo, next vold.VolMount, h *vold.CommitRef, out map[string]any, steps *volSteps) map[string]any {
+	c := volClient()
 	if mi.ReadOnly && nmi.View {
 		go volViewEnsureWALAfterMount(sandboxID, mountID)
 	}
@@ -995,7 +1056,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	out["generation"] = next.Generation
 	out["deviceId"] = nmi.Device.CHID
 	out["serial"] = nmi.Device.Serial
-	return out, nil
+	return out
 }
 
 // ---- stop, pause, resume, delete ----
