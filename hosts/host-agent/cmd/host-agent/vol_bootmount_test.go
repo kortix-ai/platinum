@@ -136,3 +136,23 @@ func TestVolGuestDataMountExcludesTheRoot(t *testing.T) {
 		}
 	}
 }
+
+// After a memory resume a drive mount is never pulled: a pull unmounts it in
+// the guest until its commit merges, and the guest's writes meanwhile land in
+// the bare directory on its root disk. Its catch-up is the CP's volume.sync.
+func TestVolPullAfterRestoreLeavesDriveMountsInPlace(t *testing.T) {
+	var pulled []string
+	old := volPullAfterResumeFn
+	volPullAfterResumeFn = func(_ context.Context, _, mountID string, _ *vold.CommitRef) (map[string]any, error) {
+		pulled = append(pulled, mountID)
+		return map[string]any{}, nil
+	}
+	t.Cleanup(func() { volPullAfterResumeFn = old })
+	volPullAfterRestore("sbx_r", []volMeta{
+		{Mount: vold.VolMount{MountID: "vm_drive", Drive: true}},
+		{Mount: vold.VolMount{MountID: "vm_git"}},
+	})
+	if len(pulled) != 1 || pulled[0] != "vm_git" {
+		t.Fatalf("pulled %v, want only the git-mode mount", pulled)
+	}
+}

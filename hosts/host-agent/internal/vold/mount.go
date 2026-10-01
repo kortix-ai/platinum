@@ -80,6 +80,8 @@ type mountState struct {
 	// drive-mode catch-up writes head's files through it. MountedCommit is
 	// then the commit whose files the view shows.
 	LocalWrites bool `json:"localWrites,omitempty"`
+	// Drive: a read/write mount of a drive-mode volume (VolMount.Drive).
+	Drive bool `json:"drive,omitempty"`
 	// Toward are the commits a view's catch-up began writing and did not
 	// finish (it failed part way, or the host-agent stopped under it): the
 	// view shows MountedCommit's files except where one of these changed

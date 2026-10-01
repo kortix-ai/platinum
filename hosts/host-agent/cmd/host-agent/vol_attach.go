@@ -962,7 +962,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	// The next generation is lazy: opening it costs the image map, not data.
 	next := vold.VolMount{MountID: mountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
 		ReadOnly: mi.ReadOnly, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
-		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.ReadOnly && (mi.View || view)}
+		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.ReadOnly && (mi.View || view), Drive: mi.Drive}
 	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
 	if err != nil {
 		remount()
@@ -1265,7 +1265,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		}
 		vm := vold.VolMount{MountID: m.MountID, VolumeID: m.VolumeID, OrgID: m.OrgID, MountPath: m.MountPath,
 			ReadOnly: m.ReadOnly, SubPath: m.SubPath, Generation: m.Generation, Commit: ref, BaseCommitID: ref.CommitID,
-			Policy: m.Policy, View: m.View}
+			Policy: m.Policy, View: m.View, Drive: m.Drive}
 		// A mount the pause could not freeze took writes up to the CH pause
 		// that no commit holds: the memory image cannot be paired with any
 		// commit of it, here or anywhere (resume cold-boots).
@@ -1540,16 +1540,27 @@ func volAfterRestore(sandboxID, snapDir string) {
 	go volPullAfterRestore(sandboxID, metas)
 }
 
+// volPullAfterResumeFn is the pull of a resumed mount (replaced in tests).
+var volPullAfterResumeFn = volPull
+
 func volPullAfterRestore(sandboxID string, metas []volMeta) {
 	for _, m := range metas {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		var out map[string]any
 		var err error
+		if m.Mount.Drive && !m.ReadOnly {
+			// A drive mount catches up through the control plane's
+			// volume.sync, in place. A pull would unmount it in the guest
+			// until its commit merged, and the guest's writes meanwhile
+			// would land in the bare directory on its root disk.
+			cancel()
+			continue
+		}
 		if m.View {
 			// A view catches up in place, open files and all.
 			out, err = volSync(ctx, sandboxID, m.Mount.MountID)
 		} else {
-			out, err = volPull(ctx, sandboxID, m.Mount.MountID, nil)
+			out, err = volPullAfterResumeFn(ctx, sandboxID, m.Mount.MountID, nil)
 		}
 		cancel()
 		if err != nil {

@@ -323,6 +323,12 @@ export type VolMount = {
   view?: boolean;
   /** The sandbox boots from this volume (vol/rootVolume.ts). */
   root?: boolean;
+  /**
+   * A read/write mount of a drive-mode volume: the control plane catches it
+   * up with head (volume.sync, file by file), so the host never swaps its
+   * disk to do that on its own (after a memory resume).
+   */
+  drive?: boolean;
 };
 
 export function s3PrefixFor(orgId: string): string {
@@ -397,12 +403,13 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
     s3Prefix: s3PrefixFor(row.orgId), policy: mountPolicy(row.orgId, hostVolV, row.mountPath === '/'),
     ...(row.readOnly && syncMode === 'drive' ? { view: true } : {}),
     ...(row.mountPath === '/' ? { root: true } : {}),
+    ...(!row.readOnly && syncMode === 'drive' ? { drive: true } : {}),
   };
 }
 
 /** Each volume's sync mode, for the payloads of these mount rows. */
 async function syncModesOf(rows: MountRow[], ex: Tx): Promise<Map<string, string>> {
-  const ids = [...new Set(rows.filter((r) => r.readOnly).map((r) => r.volumeId))];
+  const ids = [...new Set(rows.map((r) => r.volumeId))];
   if (!ids.length) return new Map();
   const vs = await ex.select({ id: volumes.id, syncMode: volumes.syncMode }).from(volumes).where(inArray(volumes.id, ids));
   return new Map(vs.map((v: { id: string; syncMode: string }) => [v.id, v.syncMode]));
@@ -788,5 +795,8 @@ export async function reportMount(hostId: string, mountId: string, r: {
   await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));
   notifyVol(mountKey(mountId));
   if (state !== 'mounted') notifyVol(headKey(row.m.volumeId));
+  // A drive mount that comes up behind head (a memory resume shows the
+  // commit it stopped at) catches up now, not at the next head move.
+  else void import('./driveSync').then((d) => d.scheduleMountSync(mountId));
   return true;
 }
