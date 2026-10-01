@@ -820,6 +820,7 @@ export type {
   VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
   VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
+  VolumeUploadOptions, VolumeUploadInfo,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {

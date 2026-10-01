@@ -8,13 +8,18 @@ import { perfScenarios } from './scenarios/perf';
 import { realWorldScenarios } from './scenarios/realworld';
 import { redteamScenarios } from './scenarios/redteam';
 import { rebuildScenarios } from './scenarios/rebuild';
+import { uploadScenarios } from './scenarios/uploads';
 import { runScenarios } from './lib/harness';
+import { driveRoScenarios } from './scenarios/drive-ro';
 
 const all = [...apiScenarios, ...contractScenarios, ...driveScenarios, ...drive2Scenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios]
   .sort((a, b) => (a.id < b.id ? -1 : 1));
+all.push(...driveRoScenarios);
+all.sort((a, b) => (a.id < b.id ? -1 : 1));
 
 const args = process.argv.slice(2);
 const opt = (name: string) => { const i = args.indexOf(name); return i >= 0 ? (args[i + 1] ?? '').split(',').filter(Boolean) : undefined; };
+all.push(...uploadScenarios);
 
 if (args.includes('--list')) {
   for (const s of all) console.log(`${s.id.padEnd(26)} [${s.tags.join(',')}]${s.minHosts ? ` hosts>=${s.minHosts}` : ''}  ${s.title}`);

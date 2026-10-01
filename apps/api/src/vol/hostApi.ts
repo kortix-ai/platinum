@@ -68,6 +68,7 @@ const MergeBody = z.object({
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   jobs: z.array(z.object({ jobId: z.string().min(1).max(64), overwritten: z.array(Report).max(1000).default([]), skipped: z.array(Report).max(1000).default([]) })).min(1).max(64),
   stats: z.record(z.unknown()).default({}),
+  unchanged: z.boolean().default(false),
 });
 
 type Authority = { kind: 'mount'; mount: typeof volumeMounts.$inferSelect; sandboxDeleted: boolean } | { kind: 'gateway' };
@@ -395,7 +396,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
             deviceId: r.deviceId ?? undefined, serial: r.serial ?? undefined,
             // What the device now serves: the head as of the request, or the
             // mount's own commit when the pull committed and landed fast.
-            baseCommitId: r.mountedCommitId ?? p.head?.commitId ?? undefined, updatedAt: now,
+            baseCommitId: r.mountedCommitId ?? p.head?.commitId ?? undefined, error: null, updatedAt: now,
           }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else {
           await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })

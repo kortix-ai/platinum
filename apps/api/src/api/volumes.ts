@@ -29,9 +29,10 @@ import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport } from '../vol/mounts';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, commitUpload, listFiles, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
+import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
   mountScopeAllowed, volMountPayload,
@@ -440,7 +441,7 @@ export const volumesRoute = new Hono<Env>()
       const v = upstream.headers.get(h);
       if (v) headers.set(h, v);
     }
-    return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
+    return contentResponse(upstream, headers);
   }))
 
   .put('/:v/files/content', wrap(async (c) => {
@@ -476,6 +477,15 @@ export const volumesRoute = new Hono<Env>()
     const plan = normalizePlan(await jsonObjectBody(c.req, { allowEmpty: false }));
     const r = await planUpload(vol, plan);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
+    return c.json(r);
+  }))
+
+  .get('/:v/files/upload', wrap(async (c) => c.json(await listUploads(await loadVolume(c)))))
+
+  .delete('/:v/files/upload/:uploadId', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const r = await cancelUpload(vol, c.req.param('uploadId'));
+    await audit(c, 'volume.upload.cancel', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, staged_bytes: r.staged_bytes } });
     return c.json(r);
   }))
 
@@ -648,7 +658,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
         mountedCommitId: prepared!.commit.commitId, state: 'pending',
       }).returning();
-      const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx)) }, tx);
+      const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
       return { row, cmd };
