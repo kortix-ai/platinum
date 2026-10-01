@@ -125,7 +125,10 @@ func decode(r *http.Request, v any) error {
 	if r.Body == nil {
 		return nil
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
+	if err == nil && len(b) > maxRequestBytes {
+		return fmt.Errorf("vold: request body over %d bytes", maxRequestBytes)
+	}
 	if err != nil {
 		return err
 	}
@@ -134,6 +137,9 @@ func decode(r *http.Request, v any) error {
 	}
 	return json.Unmarshal(b, v)
 }
+
+// maxRequestBytes bounds a request body.
+const maxRequestBytes = 8 << 20
 
 type genReq struct {
 	Gen     int        `json:"gen,omitempty"`
@@ -519,10 +525,28 @@ func (c *Client) Hold(ctx context.Context, id string, gen int, d time.Duration) 
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/hold", genReq{Gen: gen, HoldMs: d.Milliseconds()}, nil)
 }
 
-// Adopt records files a drive-mode sync copied into the guest from head.
+// Adopt records files a drive-mode sync copied into the guest from head. A
+// big tree's records go in batches: one request carrying thousands of them
+// passed the daemon's body limit, arrived cut short, and failed every sync
+// of that tree.
 func (c *Client) Adopt(ctx context.Context, id string, gen int, entries []AdoptEntry) error {
-	return c.do(ctx, http.MethodPost, "mounts/"+id+"/adopt", genReq{Gen: gen, Adopt: entries}, nil)
+	for len(entries) > 0 {
+		n, size := 0, 0
+		for n < len(entries) && (n == 0 || size+len(entries[n].Path) < adoptBatchBytes) {
+			size += len(entries[n].Path) + 160
+			n++
+		}
+		if err := c.do(ctx, http.MethodPost, "mounts/"+id+"/adopt", genReq{Gen: gen, Adopt: entries[:n]}, nil); err != nil {
+			return err
+		}
+		entries = entries[n:]
+	}
+	return nil
 }
+
+// adoptBatchBytes bounds one adopt request (the daemon reads up to
+// maxRequestBytes).
+const adoptBatchBytes = 256 << 10
 
 // Thaw ends a pause freeze.
 func (c *Client) Thaw(ctx context.Context, id string, gen int) error {
