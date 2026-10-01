@@ -141,6 +141,8 @@ test('admin surfaces measured host memory against the LIVE refuse threshold', ()
   // The threshold comes from the server (cluster.mem_refuse_pct), not a literal.
   expect(webNext.includes('memRefusePct=${cc.mem_refuse_pct}'),
     'the refuse threshold must be plumbed from capacity.json, not hardcoded').toBe(true);
-  expect(/realMem >= memRefusePct/.test(webNext),
-    'the "refused" state must compare against the live threshold').toBe(true);
+  expect(webNext.includes('const memGate = h.memRefusePct ?? memRefusePct'),
+    'the host-specific regional threshold must take precedence over the cluster fallback').toBe(true);
+  expect(/realMem >= memGate/.test(webNext),
+    'the "refused" state must compare against the resolved live regional threshold').toBe(true);
 });

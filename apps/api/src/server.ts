@@ -81,6 +81,7 @@ import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { startStorageReclaimLoop } from './storageReclaim';
 import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K } from './config';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -1897,8 +1898,14 @@ app.use('/v1/sandboxes/:id/*', async (c, next) => {
   const id = c.req.param('id');
   if (!id || !id.startsWith('sbx_')) return next();
   if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
-  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1');
+  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1', c.req.raw);
   if (d.kind === 'local') return next();
+  if (d.kind === 'unavailable' || d.kind === 'ambiguous') {
+    return c.json({
+      error: d.kind === 'unavailable' ? 'sandbox region could not be reached' : 'sandbox has ambiguous regional ownership',
+      code: d.kind === 'unavailable' ? 'region_unavailable' : 'cross_region_ambiguous',
+    }, d.kind === 'unavailable' ? 503 : 502);
+  }
   if (d.kind === 'loop') {
     // Second hop and we still do not own it — a stale region map or a mis-tagged
     // host. Bouncing it back would loop two control planes until one fell over.
@@ -3096,6 +3103,11 @@ globalLeader.runAsLeader(() => {
 // loop has to keep its own leadership check so a lost lease stops the scans
 // rather than leaving two processes asking the same question.
 startBoundarySentinel(() => globalLeader.isLeader());
+// The storage-reclaim loop: the only caller of the archive-tarball and
+// archived-backup reapers (archiveTarballReap.ts, storageReclaim.ts). Region-scoped like the
+// reconciler, with its own leadership check per pass for the same reason as
+// startBoundarySentinel. Each reaper's flag still gates it.
+startStorageReclaimLoop(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();

@@ -22,6 +22,9 @@ import { audit } from '../audit';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
+import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
+import { inlineTemplateName } from '../inlineTemplateName';
+import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -154,7 +157,12 @@ export async function pickHealthyBuildHost(
 async function pickBuildHost(
   auth: AuthCtx,
   args: { name: string; version: string; image: string; sizeMb: number; region?: string },
+  c?: import('hono').Context, body?: unknown,
 ): Promise<{ id: string; region: string | null } | Response> {
+  if (c) {
+    const regional = await regionalCreate(c, body, args.region, true);
+    if (regional) return regional;
+  }
   if (auth.role !== 'admin') {
     const capMb = orgTemplateSizeCapMb(auth.orgId);
     if (args.sizeMb > capMb) {
@@ -407,7 +415,8 @@ export async function resolveImageSpecToTemplate(
   opts?: { waitTimeoutMs?: number },
 ): Promise<{ templateId: string; built: boolean; hash: string }> {
   const hash = hashImageSpec(spec);
-  const name = `inline-${hash}`;
+  const region = normalizeToPublicRegion(spec.region) ?? publicRegionForDatacenter(PT_REGION);
+  const name = inlineTemplateName(hash, region, PT_HOME_REGION);
   // Inline sandbox-image builds (POST /v1/sandboxes with body.image) are always
   // org-scoped — an implementation detail of that org's sandbox, never a global.
   const orgScope = auth.orgId;
@@ -809,7 +818,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.image, sizeMb: body.size_mb, region: body.region,
-    });
+    }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -926,7 +935,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.base_image, sizeMb: body.size_mb, region: body.region,
-    });
+    }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -981,6 +990,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // PUT (no gateway in the path, no size cap), then calls /from-build with the
   // returned key. Same pattern large-artifact builders use.
   .post('/from-build/presign', async (c) => {
+    // Both phases use the same region so the build reads its own object store.
+    // An empty body retains the original home-region presign contract.
+    const text = await c.req.text();
+    const body = z.object({ region: z.string().min(1).max(64).optional() }).parse(text ? JSON.parse(text) : {});
+    const regional = await regionalCreate(c, body, body.region, true);
+    if (regional) return regional;
     const bucket = process.env.PT_S3_BUCKET, endpoint = process.env.PT_S3_ENDPOINT;
     const access = process.env.PT_S3_ACCESS_KEY, secret = process.env.PT_S3_SECRET_KEY;
     if (!bucket || !endpoint || !access || !secret) {
@@ -1035,7 +1050,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
     // a no-op for 0 (the host enforces maxSizeMb against the computed size).
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region });
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1108,7 +1123,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       region:          z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region });
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1195,7 +1210,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'source template has no CAS manifest (not chunked) — patch requires a chunked template', code: 'source_not_chunked' }, 409);
     }
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `patch:${body.name}`, sizeMb: 0, region: src.region ?? undefined });
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `patch:${body.name}`, sizeMb: 0, region: src.region ?? undefined }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1399,6 +1414,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
+    const regional = await regionalTemplateMutation(c, tpl.region);
+    if (regional) return regional;
     // Idempotent: only a still-building template can be cancelled. A ready/failed/
     // deprecated row is already terminal — report the current state, don't error.
     if (tpl.state !== 'building') {
@@ -1467,6 +1484,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
+    const regional = await regionalTemplateMutation(c, tpl.region);
+    if (regional) return regional;
     // Refuse while a build is actually in flight. Deprecating a building row
     // frees its name, and the rootfs dir is derived from the name — a same-name
     // rebuild would race the still-running build writing the SAME

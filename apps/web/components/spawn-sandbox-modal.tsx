@@ -166,6 +166,7 @@ export function SpawnSandboxModal({
 
   const [name, setName] = useState('');
   const [tpl,  setTpl]  = useState<string>(initialTpl);
+  const [region, setRegion] = useState(''); // empty keeps the existing template/default placement
   const [runtime, setRuntime] = useState<string>('microvm');
   // A cell's Worker: its folder under the org prefix (workers/<name>). Only meaningful for runtime 'cell'.
   const [worker, setWorker] = useState<string>('');
@@ -242,6 +243,7 @@ export function SpawnSandboxModal({
   useEffect(() => {
     if (!open) {
       setErr(''); setName(''); setSecretSel([]); setOpenEgress(true); setMounts([]);
+      setRegion('');
     }
   }, [open]);
 
@@ -339,11 +341,13 @@ export function SpawnSandboxModal({
     catch { setErr('metadata: invalid JSON'); return; }
 
     if (mountPlan.error) { setErr(mountPlan.error); return; }
+    if (region && !regions.some(r => r.region === region)) { setErr('Selected region is no longer available. Choose another region.'); return; }
 
     setBusy(true);
     try {
       const body = {
         template: tpl,
+        ...(region ? { region } : {}),
         // Omitted for the default so a request from this modal is byte-identical
         // to one from before runtimes existed; the API defaults to microvm.
         ...(runtime && runtime !== 'microvm' ? { runtime } : {}),
@@ -592,9 +596,15 @@ export function SpawnSandboxModal({
           'Credentials stay on their routes. Their data doesn’t.'),
       ),
 
-      // Region is intentionally omitted — the template is already bound to a
-      // region, and the scheduler places the sandbox there; a second picker just
-      // duplicated it.
+      (regions.length > 1 || !!region) && h('label', { className: 'flex flex-col gap-1.5' },
+        h('span', { className: labelCls }, 'Region'),
+        h(PlatinumSelect, {
+          value: region, onChange: (e: { target: { value: string } }) => setRegion(e.target.value), className: fieldCls,
+          'aria-label': 'Sandbox region',
+        }, h('option', { value: '' }, 'Template default'),
+        ...regions.map(r => h('option', { key: r.region, value: r.region }, r.label || r.region))),
+        h('span', { className: hintCls }, 'The template must be available in the selected region.'),
+      ),
 
       // ── Volumes (only when the org has the feature and at least one volume) ──
       volumesEnabled && volumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },

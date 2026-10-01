@@ -28,7 +28,8 @@ beforeAll(async () => {
   __setVolCopyImpl(async () => {});
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${'b'.repeat(64)} WHERE id = ${hostId}`;
+  const { volStorageFingerprint, volS3 } = await import('./s3');
+  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${volStorageFingerprint(volS3()!.cfg)} WHERE id = ${hostId}`;
   // Every gateway candidate's object store has the empty image a create copies.
   const { volLimits } = await import('../config');
   const size = volLimits(orgId).volMaxGiB;
@@ -39,10 +40,14 @@ beforeAll(async () => {
     emptyKeys.push(key);
     await pg`INSERT INTO region_state (key, value, updated_by) VALUES (${key}, ${pg.json({ imageSha: 'c'.repeat(64), indexSha: 'd'.repeat(64) })}, 'test')`;
   }
-  // Billing on from a moment after every existing epoch; the hand-off
-  // happens an hour into it.
+  // Billing on after every existing epoch; keep this hand-off fixture within
+  // one UTC usage day. Daily receipts independently floor fractional micros,
+  // so anchoring at wall-clock now made an exactly-one-hour assertion change
+  // by one micro when CI happened to straddle midnight (e.g. 22:03 UTC + 2h).
+  // Day-boundary splitting is covered by volumeMetering.test.ts.
   const [last] = await pg`SELECT COALESCE(max(effective_at), now()) AS at FROM volume_billing_config_epochs`;
-  T0 = Math.ceil((new Date(last!.at).getTime() + 60_000) / 1000) * 1000;
+  const day = 24 * HOUR;
+  T0 = (Math.floor(new Date(last!.at).getTime() / day) + 1) * day;
   const [e] = await pg`INSERT INTO volume_billing_config_epochs (effective_at, settings)
     VALUES (${new Date(T0 - 1000)}, ${pg.json({ 'flags.bill_volumes': true, 'billing.volume_gib_hour_micros': RATE })}) RETURNING id::text`;
   epochId = e!.id;

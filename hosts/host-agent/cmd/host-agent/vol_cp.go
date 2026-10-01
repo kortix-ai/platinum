@@ -89,10 +89,23 @@ func (volCP) ReportMount(ctx context.Context, mountID string, r vold.MountReport
 
 // AwaitHead long-polls for the head, optionally until a merge job finishes.
 func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration) (vold.HeadResp, error) {
+	return volCP{}.awaitHead(ctx, mountID, afterJob, wait, false)
+}
+
+// AwaitSettledHead is head once every merge of the mount's own commits has
+// landed on it (Unsettled when the wait ran out first).
+func (volCP) AwaitSettledHead(ctx context.Context, mountID string, wait time.Duration) (vold.HeadResp, error) {
+	return volCP{}.awaitHead(ctx, mountID, "", wait, true)
+}
+
+func (volCP) awaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration, settled bool) (vold.HeadResp, error) {
 	var out vold.HeadResp
 	q := url.Values{}
 	if afterJob != "" {
 		q.Set("afterJob", afterJob)
+	}
+	if settled {
+		q.Set("settled", "1")
 	}
 	q.Set("waitMs", fmt.Sprint(wait.Milliseconds()))
 	p := volPath("mounts/%s/head", url.PathEscape(mountID)) + "?" + q.Encode()

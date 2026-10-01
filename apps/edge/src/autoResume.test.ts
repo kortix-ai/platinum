@@ -113,3 +113,16 @@ test('a sandbox deleted while its wake is in flight ends the wake on the first p
   expect(h.logs.some((l) => l.includes('did not reach running'))).toBe(false);
   expect(h.woke).toEqual([]);                                         // nothing to drop from a cache: it never ran
 });
+
+test('an owner who turned auto_resume off is never woken — no /resume POST, no poll', async () => {
+  const h = harness({ resume: 200, poll: [{ running: true }] });
+  const r = await h.ar.wakeIfNeeded('a', { ...stopped, autoResume: false });
+  expect(r?.state).toBe('stopped');
+  expect(h.calls).toEqual([]);
+});
+
+test('the post-wake poll carries the owner\'s auto_resume setting through', async () => {
+  const h = harness({ resume: 200, poll: [{ running: true }] });
+  const r = await h.ar.wakeIfNeeded('a', stopped);
+  expect(r?.autoResume).toBe(true);
+});

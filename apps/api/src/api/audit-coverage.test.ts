@@ -102,6 +102,8 @@ const EXEMPT: Record<string, string> = {
  *  are audited — listing them here records WHERE, so the next reader does not
  *  re-investigate and does not "fix" them by adding a second audit call. */
 const AUDITED_VIA_HELPER: Record<string, string> = {
+  'admin.ts:POST:/archive-tarballs/reap': 'reapRoute() audits admin.archive_tarballs_reaped (sync) for dry and live runs',
+  'admin.ts:POST:/archived-backups/reap': 'reapRoute() audits admin.archived_backups_reaped (sync) for dry and live runs',
   'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
   'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',

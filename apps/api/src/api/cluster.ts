@@ -21,6 +21,7 @@ import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import type { AuthCtx } from '../auth';
 import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
+import { adminHostRegion } from '../adminHostRegion';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -120,6 +121,7 @@ async function awaitExactHostRollWorkflowRun(token: string, target: string, gith
 }
 
 export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .use('/hosts/*', adminHostRegion)
 
   // Fleet spend roll-up. Per-host cumulative cost ($) since the host was
   // registered, plus a fleet total. Sampled every 60s by billing.sampleHostSpend

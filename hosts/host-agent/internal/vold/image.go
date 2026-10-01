@@ -108,6 +108,13 @@ func DecodeEnvelope(blob []byte) ([]byte, error) {
 // DecodeVerify decodes a stored object and checks it hashes to want.
 func DecodeVerify(want string, blob []byte) ([]byte, error) {
 	raw, err := DecodeEnvelope(blob)
+	if err != nil || sum(raw).String() != want {
+		// A raw block that starts with the envelope magic, stored bare before
+		// writers wrapped such blocks, is still those bytes.
+		if sum(blob).String() == want {
+			return blob, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

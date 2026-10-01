@@ -39,6 +39,7 @@ import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
+import { previewRevocationDenial } from './previewRevocation';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -173,7 +174,8 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, s.metadata AS metadata,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
-             s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
+             s.deleted_at AS deleted_at, s.auto_resume AS auto_resume,
+             a.port AS app_port, a.org_id AS app_org_id
         FROM apps a
         JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
         LEFT JOIN hosts h ON h.id = s.host_id
@@ -210,6 +212,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
     exposedPorts: [Number(r.app_port)],
     exposures: { [String(r.app_port)]: { public: true, has_token: false } },
     deleted: !!r.deleted_at,
+    autoResume: r.auto_resume !== false,
   } : null;
   cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS });
   return row;
@@ -232,6 +235,9 @@ type RouteRow = {
   internalOrg: boolean;
   exposedPorts: number[]; exposures: Record<string, { public: boolean; has_token: boolean }>;
   deleted: boolean;
+  // May the host edge wake this sandbox for an inbound request when it is
+  // stopped? Forwarded in the route hint; the CP's /resume enforces it too.
+  autoResume: boolean;
 };
 const routeCache = new Map<string, { row: RouteRow | null; until: number }>();
 export const ROUTE_CACHE_TTL_MS = 1000;
@@ -331,7 +337,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, s.metadata AS metadata,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
-             s.deleted_at AS deleted_at
+             s.deleted_at AS deleted_at, s.auto_resume AS auto_resume
         FROM sandboxes s
         LEFT JOIN hosts h ON h.id = s.host_id
         LEFT JOIN bauth_organization o ON o.id = s.org_id
@@ -351,6 +357,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
     exposedPorts: r.exposed_ports ?? [],
     exposures: r.metadata?.exposures ?? {},
     deleted: !!r.deleted_at,
+    autoResume: r.auto_resume !== false,
   } : null;
   cacheRoute(shortId, { row, until: now + ROUTE_CACHE_TTL_MS });
   return row;
@@ -404,6 +411,7 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
   const j = {
     id: row.sbxId, internalIp: row.internalIp, ports: row.exposedPorts,
     orgId: row.orgId, state: row.state, deleted: row.deleted, exposures: row.exposures,
+    autoResume: row.autoResume,
   };
   const payload = btoa(JSON.stringify(j));
   const k = await hintKey();
@@ -507,6 +515,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   }
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
+
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  if (denial) return { kind: 'response', response: denial };
 
   // WS upgrade is activity — same contract as the HTTP path bump above.
   touchActivity(route.sbxId);
@@ -712,6 +723,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   }
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  if (denial) return denial;
   // The route lookups above hit Postgres before we dial. A client that gave
   // up during that window has an ALREADY-aborted signal, and addEventListener
   // never fires for one of those, so bail here rather than opening a fresh

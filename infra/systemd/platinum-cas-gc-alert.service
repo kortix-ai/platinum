@@ -1,0 +1,10 @@
+[Unit]
+Description=Platinum CAS chunk GC failure alert
+# Triggered by platinum-cas-gc.service's OnFailure= when a sweep run enters the
+# failed state. Same helper and env files as platinum-alert-cron-alert.service.
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/platinum/alert.env
+EnvironmentFile=-/etc/platinum/host.env
+ExecStart=/bin/sh /opt/platinum/infra/scripts/onfailure-alert.sh platinum-cas-gc
