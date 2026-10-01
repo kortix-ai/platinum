@@ -10,7 +10,7 @@ const VOL = { id: 'vol_01J0000000000000000000000A', name: 'data', temporary: fal
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 /** A volume holding `files`; a 404 per unknown commit, tag, mount or volume, as the API answers. */
-function api(files: Record<string, Uint8Array>) {
+function api(files: Record<string, Uint8Array>, precise = false) {
   const calls: string[] = [];
   const fetch = (async (url: any, init?: any) => {
     const u = new URL(String(url));
@@ -18,8 +18,11 @@ function api(files: Record<string, Uint8Array>) {
     const p = u.pathname;
     calls.push(`${method} ${p}`);
     if (p === '/v1/volumes/gone') return json(404, { code: 'volume_not_found', error: 'volume not found' });
-    if (p.endsWith('/restore') || p.endsWith('/fork')) return json(404, { code: 'not_found', error: 'commit not found' });
-    if (u.searchParams.get('at') === 'nope') return json(404, { code: 'not_found', error: 'commit nope not found' });
+    if (p.endsWith('/restore') || p.endsWith('/fork') || u.searchParams.get('at') === 'nope') {
+      // The API names the missing commit by code; older ones only in the message.
+      return precise ? json(404, { code: 'commit_not_found', error: 'volume data has no commit or tag "nope"', ref: 'nope' })
+        : json(404, { code: 'not_found', error: 'commit nope not found' });
+    }
     if (p === '/v1/sandboxes/sbx_1/volumes') return json(200, { mounts: [{ id: 'vm_1', mount_path: '/data' }] });
     if (p.endsWith('/files/stat')) {
       const f = files[u.searchParams.get('path')!];
@@ -42,8 +45,8 @@ function api(files: Record<string, Uint8Array>) {
 }
 
 describe('volume tools', () => {
-  it('an unknown commit or mount is named as such, never as a missing sandbox', async () => {
-    const { client, close } = await connectServer(api({}).pt, { permissions: ALL_PERMISSIONS });
+  it.each([false, true])('an unknown commit or mount is named as such, never as a missing sandbox (code %p)', async (precise) => {
+    const { client, close } = await connectServer(api({}, precise).pt, { permissions: ALL_PERMISSIONS });
     for (const [tool, args] of [
       ['volume_restore', { volume: 'data', ref: 'nope' }],
       ['volume_fork', { volume: 'data', name: 'f', at: 'nope' }],

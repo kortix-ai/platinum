@@ -142,6 +142,12 @@ function volumeErrorMessage(e: unknown): string | null {
     case 'commit_failed':
       return `Commit failed after automatic retries; it is safe to call again in a few seconds — the changes `
         + `stay on the mount. ${e.message}`;
+    case 'commit_not_found':
+      return `Commit or tag not found in this volume. A ref is a commit id (vc_…), a tag, or head: list them with volume_history. ${e.message}`;
+    case 'tag_not_found':
+      return `Tag not found in this volume. List versions with volume_history. ${e.message}`;
+    case 'mount_not_found':
+      return `No volume is mounted at that path in this sandbox (the sandbox exists). Check the mount path you gave at sandbox_create. ${e.message}`;
     case 'path_not_found':
       if (/\/v1\/volumes\//.test(e.message)) return `Path not found in the volume — check it with volume_ls. ${e.message}`;
       return null;
