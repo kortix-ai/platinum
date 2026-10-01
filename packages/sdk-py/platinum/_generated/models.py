@@ -313,6 +313,7 @@ class VolumeMount(BaseModel):
     last_commit_at: str | None = None
     dirty_bytes: int | None = None
     unflushed: bool | None = None
+    error: str | None = Field(None, description='Why the mount could not last catch up, commit or pull; null when the last attempt worked.')
     created_at: str | None = None
 
 

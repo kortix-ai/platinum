@@ -29,7 +29,7 @@ import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport } from '../vol/mounts';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, commitUpload, listFiles, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
@@ -365,6 +365,15 @@ export const volumesRoute = new Hono<Env>()
     return c.json(r);
   }))
 
+  .get('/:v/files/upload', wrap(async (c) => c.json(await listUploads(await loadVolume(c)))))
+
+  .delete('/:v/files/upload/:uploadId', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const r = await cancelUpload(vol, c.req.param('uploadId'));
+    await audit(c, 'volume.upload.cancel', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, staged_bytes: r.staged_bytes } });
+    return c.json(r);
+  }))
+
   .put('/:v/files/upload/:uploadId/blocks/:sha', wrap(async (c) => {
     const vol = await loadVolume(c);
     const sha = c.req.param('sha');
@@ -529,7 +538,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
         mountedCommitId: prepared!.commit.commitId, state: 'pending',
       }).returning();
-      const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx)) }, tx);
+      const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
       return { row, cmd };

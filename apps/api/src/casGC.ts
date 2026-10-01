@@ -1668,6 +1668,29 @@ async function runCasChunkGcInner(
     return { ...base, reason: `live-manifest query failed (abort): ${e?.message ?? e}`, ms: Date.now() - t0 };
   }
   if (manifests.length === 0) {
+    // Zero live manifests has two completely different meanings, and until now
+    // both raised the same alarm.
+    //
+    //   the live-set query is broken   → every chunk in the store would
+    //                                    classify as an orphan. Catastrophic,
+    //                                    and exactly what this guard is for.
+    //   the environment is empty       → nothing has ever built a chunked
+    //                                    template here. Zero is the TRUTH, and
+    //                                    there is nothing to reclaim.
+    //
+    // The store tells them apart: no manifests AND no chunks is the second one.
+    // A fresh dev or staging namespace sits there permanently, so alerting on it
+    // produced a daily page about a system with nothing in it — noise that
+    // teaches people to ignore this alert, which is the one alert that must not
+    // be ignored.
+    //
+    // The refusal to sweep is UNCHANGED in both cases. Only the reporting
+    // differs. If the LIST fails we cannot tell the two apart, so we keep the
+    // loud reason — not knowing is not a reason to relax.
+    const emptyChunkStore = await chunkStoreIsEmpty(cfg);
+    if (emptyChunkStore === true) {
+      return { ...base, reason: EMPTY_NAMESPACE_REASON, ms: Date.now() - t0 };
+    }
     return { ...base, reason: 'live set empty (0 manifests) — refusing to sweep', ms: Date.now() - t0 };
   }
 
@@ -2269,10 +2292,37 @@ export function startCasChunkGc(): void {
   reschedule();
 }
 
-// Losing to the lease is the ONE abort that is working as designed: another CP
-// holds the sweep and is running it right now. Everything else means this fleet
-// is not reclaiming, and wants a human.
-const BENIGN_ABORT = /another cas sweep is already running/;
+/**
+ * A namespace with no manifests AND no chunks. Nothing to reclaim, nothing
+ * wrong — a control plane that has never built a chunked template. Exported so
+ * the abort reporter and its test agree on one string rather than two regexes.
+ */
+export const EMPTY_NAMESPACE_REASON =
+  'nothing to sweep: no live manifests and no chunks in the store (empty namespace)';
+
+/**
+ * True when the configured chunk store holds no objects, false when it holds
+ * some, null when we could not tell (the LIST failed).
+ *
+ * Null is deliberately not false: a namespace we cannot read is not a namespace
+ * we can call empty, and the caller keeps the loud reason on null.
+ */
+async function chunkStoreIsEmpty(cfg: S3Cfg): Promise<boolean | null> {
+  const chunkPrefix = cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/';
+  try {
+    const page: any = await makeClient(cfg).list({ prefix: chunkPrefix, maxKeys: 1 });
+    return (page?.contents ?? []).length === 0;
+  } catch {
+    return null;
+  }
+}
+
+// Aborts that are the system working, not a capability to page someone about.
+// Losing the lease means another CP holds the sweep and is running it right
+// now; an empty namespace means there is nothing to run it on.
+const BENIGN_ABORT = new RegExp(
+  `another cas sweep is already running|${EMPTY_NAMESPACE_REASON.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+);
 
 /**
  * One scheduled sweep, reported exactly as the in-process tick reports it.

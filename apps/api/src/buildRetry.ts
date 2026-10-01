@@ -380,6 +380,15 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op.startsWith('volume.')
     && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running)\b/.test(msg)) return true;
 
+  // The same refusal at create time: a sandbox created WITH a volume on such a
+  // template fails its create, and that one refusal was filed twice as paging
+  // errors (cmd_failed and failed_start, prod 2026-09-25 07:28). The caller
+  // sees the failed-start with the fix in it, the CP records the template's
+  // caps and answers the next create 409 up front, and the host agent already
+  // treats it as tenant input (isTemplateVolumeRefusal). Create is the only
+  // boot op that returns it; a later boot of an existing sandbox keeps running.
+  if (op === 'sandbox.create' && /^template_lacks_volume_support\b/.test(msg)) return true;
+
   // Only the background-copy ops: a user never waits on these.
   // EGRESS POLICY loses the same race as backup, for the same reason.
   //

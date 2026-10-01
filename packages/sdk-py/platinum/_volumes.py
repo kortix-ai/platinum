@@ -22,30 +22,50 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import random
 import re
 import stat as _stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, AsyncIterator, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import quote
 
 from . import (
     CommitFailedError,
+    NotFoundError,
+    PlatinumConnectionError,
     PlatinumError,
+    PlatinumTimeoutError,
+    RateLimitError,
     ValidationError,
+    _error_from_response,
     _resource_id_segment,
 )
 
 #: Volume block size and upload chunk size: 1 MiB.
 VOLUME_BLOCK_SIZE = 1_048_576
-#: Largest single ``files.write`` body; anything bigger goes through upload.
-VOLUME_MAX_PUT_BYTES = 64 * 1_048_576
+#: Largest body ``files.write`` sends as one request; anything bigger goes
+#: through the upload protocol (1 MiB blocks, each retried on its own). One
+#: request has to finish inside the edge's ~100 s origin timeout, which 8 MiB
+#: does down to ~100 KB/s. The server itself accepts up to 64 MiB.
+VOLUME_MAX_PUT_BYTES = 8 * 1_048_576
 _PLAN_MAX_FILES = 10_000
 _PLAN_MAX_BLOCKS = 1_000_000
 _BLOCK_PUT_CONCURRENCY = 16
 _COMMIT_RETRIES = 3
+#: Attempts per block (and per refused plan or commit call) before an upload gives up.
+_UPLOAD_RETRIES = 8
+_RETRY_WAIT_CAP_S = 30.0
+#: How long a plan waits, in all, for one of the org's upload slots to free up.
+_PLAN_WAIT_BUDGET_S = 600.0
+#: Blocks in flight before the link's speed is known.
+_SLOW_START_BLOCKS = 4
+#: Aim for each block to take about this long, so a slow link runs fewer at once.
+_TARGET_BLOCK_S = 20.0
+_BLOCK_TIMEOUT_MIN_S = 60.0
+_BLOCK_TIMEOUT_MAX_S = 300.0
 _TEMP_HEARTBEAT_S = 30.0
 _LONG_CALL_S = 180.0
 
@@ -54,6 +74,16 @@ _VOLUME_ID = re.compile(r"^vol_[0-9A-HJKMNP-TV-Z]{26}$")
 _REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 _Data = Union[bytes, bytearray, memoryview, str]
+_Buf = Union[bytes, memoryview]
+
+
+def _as_buf(src: Union[bytes, bytearray, memoryview]) -> _Buf:
+    """The caller's bytes without a copy: a 1 GiB bytearray must not become
+    2 GiB. Blocks are sliced and copied 1 MiB at a time when sent."""
+    if isinstance(src, bytes):
+        return src
+    mv = memoryview(src)
+    return mv if mv.format == "B" and mv.ndim == 1 else mv.cast("B")
 
 
 # ───────────────────────── helpers ─────────────────────────
@@ -184,7 +214,7 @@ class _Planned:
     mode: int
     mtime: int
     local: Optional[str] = None
-    data: Optional[bytes] = None
+    data: Optional[_Buf] = None
     # Found by a tree walk, which never follows a symlink: opened with
     # O_NOFOLLOW so one swapped in after the walk is refused, not read.
     nofollow: bool = False
@@ -204,7 +234,7 @@ class VolumeUploader:
         path = _abs_path(dst, "dst")
         now = int(time.time() * 1000)
         if isinstance(src, (bytes, bytearray, memoryview)):
-            data = bytes(src)
+            data = _as_buf(src)
             self._files.append(_Planned(path, len(data), 0o644 if mode is None else mode,
                                         now if mtime is None else mtime, data=data))
             return self
@@ -254,7 +284,7 @@ def _open_local(f: _Planned) -> BinaryIO:
 
 def _read_slice(f: _Planned, offset: int, length: int) -> bytes:
     if f.data is not None:
-        return f.data[offset:offset + length]
+        return bytes(f.data[offset:offset + length])
     assert f.local is not None
     with _open_local(f) as fh:
         fh.seek(offset)
@@ -336,6 +366,120 @@ def _upload_result(commits: List[Dict[str, Any]], files: int, blocks: int, nbyte
 def _commit_backoff(e: CommitFailedError, attempt: int) -> float:
     hinted = float(e.retry_after_seconds) if e.retry_after_seconds is not None else 0.0
     return max(hinted, 0.5 * float(2 ** attempt))
+
+
+# ── upload pacing and retries ──
+
+
+def _refused(e: BaseException) -> bool:
+    """The server refused the call without doing it (429, or a 503 with a code): safe to send again."""
+    return isinstance(e, RateLimitError) or (
+        isinstance(e, PlatinumError) and e.status == 503 and not isinstance(e, CommitFailedError))
+
+
+def _transient(e: BaseException) -> bool:
+    """A block PUT that may succeed if sent again: refused, timed out, cut off, or a 5xx."""
+    if isinstance(e, (PlatinumTimeoutError, PlatinumConnectionError)):
+        return True
+    return _refused(e) or (isinstance(e, PlatinumError) and e.status in (500, 502, 503, 504, 520, 521, 522, 523, 524))
+
+
+def _retry_wait(e: BaseException, attempt: int) -> float:
+    """The server's Retry-After (header or body), else exponential backoff with jitter."""
+    hinted = getattr(e, "retry_after_seconds", None)
+    body = getattr(e, "body", None)
+    if hinted is None and isinstance(body, dict):
+        hinted = body.get("retryAfterSeconds", body.get("retry_after"))
+    try:
+        h = float(hinted) if hinted is not None else 0.0
+    except (TypeError, ValueError):
+        h = 0.0
+    if h > 0:
+        return min(_RETRY_WAIT_CAP_S, h)
+    return min(_RETRY_WAIT_CAP_S, 0.5 * float(2 ** attempt)) * (0.5 + random.random() / 2)
+
+
+def _plan_lost(e: BaseException) -> bool:
+    """The gateway lost the upload plan (it restarted, or the plan lapsed)."""
+    return isinstance(e, NotFoundError) and getattr(e, "code", None) == "not_found"
+
+
+def _plan_released(e: BaseException) -> bool:
+    """The server already dropped the plan (its commit was refused for good)."""
+    body = getattr(e, "body", None)
+    return isinstance(body, dict) and body.get("upload_released") is True
+
+
+class _Pacer:
+    """How many blocks go at once and how long each may take. The link's
+    speed is measured as blocks land: a slow uplink runs fewer blocks at once
+    (each should take about _TARGET_BLOCK_S), and a block's timeout follows
+    from how long it should take. A timeout halves the width."""
+
+    def __init__(self, most: int):
+        self.most = max(1, most)
+        self.cap = min(self.most, _SLOW_START_BLOCKS)
+        self.in_flight = 0
+        self.bytes = 0
+        self.t0 = time.monotonic()
+
+    def _rate(self) -> float:
+        return self.bytes / max(1e-3, time.monotonic() - self.t0) if self.bytes else 0.0
+
+    def width(self) -> int:
+        r = self._rate()
+        by_speed = int(r * _TARGET_BLOCK_S / VOLUME_BLOCK_SIZE) if r > 0 else self.cap
+        return max(1, min(self.most, self.cap, max(1, by_speed)))
+
+    def timeout(self, n: int) -> float:
+        r = self._rate()
+        expect = self.width() * n / r if r > 0 else 0.0
+        return min(_BLOCK_TIMEOUT_MAX_S, max(_BLOCK_TIMEOUT_MIN_S, 4 * expect))
+
+    def landed(self, n: int) -> None:
+        self.bytes += n
+        if self.cap < self.most:
+            self.cap += 1
+
+    def stalled(self) -> None:
+        self.cap = max(1, self.cap // 2)
+
+
+class _SyncPacer(_Pacer):
+    def __init__(self, most: int):
+        super().__init__(most)
+        self.cv = threading.Condition()
+
+    def acquire(self) -> None:
+        with self.cv:
+            while self.in_flight >= self.width():
+                self.cv.wait(1.0)
+            self.in_flight += 1
+
+    def release(self) -> None:
+        with self.cv:
+            self.in_flight -= 1
+            self.cv.notify_all()
+
+
+class _AsyncPacer(_Pacer):
+    def __init__(self, most: int):
+        super().__init__(most)
+        self.cv = asyncio.Condition()
+
+    async def acquire(self) -> None:
+        async with self.cv:
+            while self.in_flight >= self.width():
+                try:
+                    await asyncio.wait_for(self.cv.wait(), 1.0)
+                except asyncio.TimeoutError:
+                    pass
+            self.in_flight += 1
+
+    async def release(self) -> None:
+        async with self.cv:
+            self.in_flight -= 1
+            self.cv.notify_all()
 
 
 class VolumePage:
@@ -569,12 +713,32 @@ class _VolumeFiles:
     def read_text(self, path: str, *, at: Optional[str] = None, encoding: str = "utf-8") -> str:
         return self.read(path, at=at).decode(encoding)
 
+    def read_stream(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
+                    length: Optional[int] = None, chunk_size: int = VOLUME_BLOCK_SIZE,
+                    timeout: Optional[float] = None) -> Iterator[bytes]:
+        """A file's bytes as chunks, without holding the whole file in memory::
+
+            with open("model.bin", "wb") as out:
+                for chunk in vol.files.read_stream("/models/model.bin"):
+                    out.write(chunk)
+        """
+        route = f"{self._v._base}/files/content"
+        params = {k: v for k, v in {"path": _abs_path(path), "at": at}.items() if v}
+        with self._c._http.stream("GET", self._c.api_url + route, params=params,
+                                  headers=_range_header(offset, length), timeout=timeout) as r:
+            if r.status_code >= 400:
+                r.read()
+                raise _error_from_response("GET", route, r.status_code, _body_of(r))
+            yield from r.iter_bytes(chunk_size)
+
     def write(self, path: str, data: _Data, *, overwrite: bool = True, mode: Optional[int] = None,
               timeout: Optional[float] = None) -> Dict[str, Any]:
-        """Write one file as one commit. Bodies over 64 MiB switch to the upload
-        protocol on their own, which also skips blocks the volume already has."""
+        """Write one file as one commit. Bodies over 8 MiB (``VOLUME_MAX_PUT_BYTES``)
+        switch to the upload protocol on their own, which also skips blocks the
+        volume already has and survives a slow or flaky link. A bytearray or
+        memoryview is sent without being copied whole."""
         _abs_path(path)
-        body = data.encode() if isinstance(data, str) else bytes(data)
+        body = data.encode() if isinstance(data, str) else _as_buf(data)
         if len(body) > VOLUME_MAX_PUT_BYTES:
             up = VolumeUploader().file(body, path, mode=mode)
             r = self._run_upload(up, overwrite, _BLOCK_PUT_CONCURRENCY)
@@ -583,7 +747,7 @@ class _VolumeFiles:
         return dict(self._c.request(
             "PUT", f"{self._v._base}/files/content",
             query={"path": path, "overwrite": "true" if overwrite else "false", "mode": _octal(mode)},
-            content=body, headers={"content-type": "application/octet-stream"},
+            content=bytes(body), headers={"content-type": "application/octet-stream"},
             timeout=timeout if timeout is not None else _LONG_CALL_S))
 
     def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
@@ -598,7 +762,13 @@ class _VolumeFiles:
 
         or ``vol.files.upload(lambda up: up.dir("./d", "/d"))``, which returns
         the result. Without ``overwrite`` an existing path fails the batch with
-        ``path_exists``."""
+        ``path_exists``.
+
+        Each block is retried on its own (timeouts, dropped connections, 429
+        and 5xx), and fewer go at once on a slow link. A plan refused because
+        the org's upload slots are all taken waits for one (up to 10 minutes).
+        If the upload fails or is interrupted (Ctrl-C), its plan is cancelled
+        so it holds no slot and reserves no bytes."""
         if fill is None:
             return _VolumeUpload(self, overwrite, concurrency)
         up = VolumeUploader()
@@ -610,42 +780,124 @@ class _VolumeFiles:
         commits: List[Dict[str, Any]] = []
         counts = [0, 0]
         lock = threading.Lock()
-        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+        pacer = _SyncPacer(concurrency)
+        stop = threading.Event()
+        pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
+        interrupted = False
+        try:
             for i, batch in enumerate(_batches(up._files)):
                 hashes = list(pool.map(_hash_blocks, batch))
                 body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite)
-                plan = self._c.request("POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S)
-                uid = _resource_id_segment(plan["upload_id"], "upload id")
 
-                def put(sha: str) -> None:
+                def put(uid: str, sha: str) -> None:
                     if sha not in where:
                         raise PlatinumError(0, {"sha": sha}, f"server asked for block {sha} that is not in this upload",
                                             "bad_request")
                     f, off, n = where[sha]
-                    self._c.request("PUT", f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}",
-                                    content=_read_slice(f, off, n), headers={"content-type": "application/octet-stream"})
-                    with lock:
-                        counts[0] += 1
-                        counts[1] += n
+                    route = f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}"
+                    attempt = 0
+                    while True:
+                        if stop.is_set():
+                            raise PlatinumConnectionError(None, "upload stopped")
+                        pacer.acquire()
+                        try:
+                            self._c.request("PUT", route, content=_read_slice(f, off, n),
+                                            headers={"content-type": "application/octet-stream"},
+                                            timeout=pacer.timeout(n))
+                            with pacer.cv:
+                                pacer.landed(n)
+                        except PlatinumError as e:
+                            attempt += 1
+                            if stop.is_set() or not _transient(e) or attempt >= _UPLOAD_RETRIES:
+                                raise
+                            if isinstance(e, (PlatinumTimeoutError, PlatinumConnectionError)):
+                                with pacer.cv:
+                                    pacer.stalled()
+                            wait = _retry_wait(e, attempt - 1)
+                        else:
+                            with lock:
+                                counts[0] += 1
+                                counts[1] += n
+                            return
+                        finally:
+                            pacer.release()
+                        stop.wait(wait)
 
-                list(pool.map(put, sorted(set(plan.get("missing") or []))))
-                attempt = 0
+                def put_all(uid: str, shas: List[str]) -> None:
+                    futs = [pool.submit(put, uid, s) for s in sorted(set(shas))]
+                    first: Optional[BaseException] = None
+                    for fut in futs:
+                        try:
+                            fut.result()
+                        except BaseException as e:  # noqa: BLE001 - re-raised below
+                            if not isinstance(e, Exception):  # Ctrl-C: do not wait for the blocks in flight
+                                stop.set()
+                                raise
+                            if first is None:
+                                first = e
+                                stop.set()  # no new block starts; the ones in flight finish
+                    if first is not None:
+                        raise first
+
+                # A gateway restart loses the plan (404): plan again; stored blocks are not
+                # resent. That goes on while each plan has less left to send than the one
+                # before, and three times without that.
+                stale, left = 0, -1
                 while True:
+                    plan = _sync_while_refused(lambda: self._c.request(
+                        "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
+                    uid = _resource_id_segment(plan["upload_id"], "upload id")
+                    n_left = len(plan.get("missing") or [])
+                    stale = 0 if left < 0 or n_left < left else stale + 1
+                    left = n_left
                     try:
-                        commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit"))
+                        put_all(uid, plan.get("missing") or [])
+                        attempt = 0
+                        while True:
+                            try:
+                                commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit"))
+                                break
+                            except PlatinumError as e:
+                                missing = _missing_from(e)
+                                if not missing or attempt >= 2:
+                                    raise
+                                attempt += 1
+                                put_all(uid, missing)
                         break
-                    except PlatinumError as e:
-                        missing = _missing_from(e)
-                        if not missing or attempt >= 2:
+                    except BaseException as e:
+                        interrupted = not isinstance(e, Exception)
+                        # A failed or interrupted upload must not hold one of the
+                        # org's upload slots, or its reserved bytes, until it lapses.
+                        if not _plan_released(e):
+                            self._cancel_plan(uid)
+                        if interrupted or not _plan_lost(e) or stale >= 3:
                             raise
-                        attempt += 1
-                        list(pool.map(put, sorted(set(missing))))
+                        stop.clear()
+        finally:
+            stop.set()
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
         if commits and commits[-1].get("head_commit_id"):
             self._v._data["head_commit_id"] = commits[-1]["head_commit_id"]
         return _upload_result(commits, len(up._files), counts[0], counts[1])
 
+    def uploads(self) -> List[Dict[str, Any]]:
+        """Upload plans on this volume that have not committed, been cancelled or lapsed."""
+        return list(self._c.request("GET", f"{self._v._base}/files/upload").get("uploads") or [])
+
+    def cancel_upload(self, upload_id: str) -> None:
+        """Cancel an upload plan: frees its slot and its reserved bytes. A no-op on one that already ended."""
+        self._c.request("DELETE", f"{self._v._base}/files/upload/{_resource_id_segment(upload_id, 'upload id')}")
+
+    def _cancel_plan(self, uid: str) -> None:
+        try:
+            self._c.request("DELETE", f"{self._v._base}/files/upload/{uid}", timeout=15.0)
+        except Exception:
+            pass
+
     def _commit_upload(self, route: str) -> Dict[str, Any]:
-        return dict(_sync_commit_retry(lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S)))
+        return dict(_sync_commit_retry(lambda: _sync_while_refused(
+            lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S),
+            _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
 
     def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
         """Copy within this volume. Whole 1 MiB blocks are shared, not copied."""
@@ -659,6 +911,31 @@ class _VolumeFiles:
     def remove(self, path: str, *, recursive: bool = False) -> Dict[str, Any]:
         return dict(self._c.request("DELETE", f"{self._v._base}/files",
                                     query={"path": _abs_path(path), "recursive": _flag(recursive)}))
+
+
+def _sync_while_refused(fn: Callable[[], Any], budget_s: float, dropped: int = 0) -> Any:
+    """Retry a call the server refused (429/503), for up to budget_s in all, and up
+    to ``dropped`` whose connection was refused or cut (the API restarting)."""
+    until = time.monotonic() + budget_s
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except PlatinumError as e:
+            wait = _retry_wait(e, attempt)
+            cut = isinstance(e, PlatinumConnectionError) and dropped > 0
+            dropped -= int(cut)
+            if (not _refused(e) and not cut) or time.monotonic() + wait > until:
+                raise
+            time.sleep(wait)
+            attempt += 1
+
+
+def _body_of(r: Any) -> Any:
+    try:
+        return r.json()
+    except Exception:
+        return r.text
 
 
 def _sync_commit_retry(fn: Callable[[], Any]) -> Any:
@@ -821,6 +1098,24 @@ class _SandboxVolumes:
 
 
 # ───────────────────────── async ─────────────────────────
+
+
+async def _async_while_refused(fn: Callable[[], Any], budget_s: float, dropped: int = 0) -> Any:
+    """Retry a call the server refused (429/503), for up to budget_s in all, and up
+    to ``dropped`` whose connection was refused or cut (the API restarting)."""
+    until = time.monotonic() + budget_s
+    attempt = 0
+    while True:
+        try:
+            return await fn()
+        except PlatinumError as e:
+            wait = _retry_wait(e, attempt)
+            cut = isinstance(e, PlatinumConnectionError) and dropped > 0
+            dropped -= int(cut)
+            if (not _refused(e) and not cut) or time.monotonic() + wait > until:
+                raise
+            await asyncio.sleep(wait)
+            attempt += 1
 
 
 async def _async_commit_retry(fn: Callable[[], Any]) -> Any:
@@ -986,10 +1281,25 @@ class _AsyncVolumeFiles:
     async def read_text(self, path: str, *, at: Optional[str] = None, encoding: str = "utf-8") -> str:
         return (await self.read(path, at=at)).decode(encoding)
 
+    async def read_stream(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
+                          length: Optional[int] = None, chunk_size: int = VOLUME_BLOCK_SIZE,
+                          timeout: Optional[float] = None) -> AsyncIterator[bytes]:
+        """``async for chunk in vol.files.read_stream("/big.bin"): ...`` without
+        holding the whole file in memory."""
+        route = f"{self._v._base}/files/content"
+        params = {k: v for k, v in {"path": _abs_path(path), "at": at}.items() if v}
+        async with self._c._http.stream("GET", self._c.api_url + route, params=params,
+                                        headers=_range_header(offset, length), timeout=timeout) as r:
+            if r.status_code >= 400:
+                await r.aread()
+                raise _error_from_response("GET", route, r.status_code, _body_of(r))
+            async for chunk in r.aiter_bytes(chunk_size):
+                yield chunk
+
     async def write(self, path: str, data: _Data, *, overwrite: bool = True, mode: Optional[int] = None,
                     timeout: Optional[float] = None) -> Dict[str, Any]:
         _abs_path(path)
-        body = data.encode() if isinstance(data, str) else bytes(data)
+        body = data.encode() if isinstance(data, str) else _as_buf(data)
         if len(body) > VOLUME_MAX_PUT_BYTES:
             up = VolumeUploader().file(body, path, mode=mode)
             r = await self._run_upload(up, overwrite, _BLOCK_PUT_CONCURRENCY)
@@ -998,8 +1308,22 @@ class _AsyncVolumeFiles:
         return dict(await self._c.request(
             "PUT", f"{self._v._base}/files/content",
             query={"path": path, "overwrite": "true" if overwrite else "false", "mode": _octal(mode)},
-            content=body, headers={"content-type": "application/octet-stream"},
+            content=bytes(body), headers={"content-type": "application/octet-stream"},
             timeout=timeout if timeout is not None else _LONG_CALL_S))
+
+    async def uploads(self) -> List[Dict[str, Any]]:
+        """Upload plans on this volume that have not committed, been cancelled or lapsed."""
+        return list((await self._c.request("GET", f"{self._v._base}/files/upload")).get("uploads") or [])
+
+    async def cancel_upload(self, upload_id: str) -> None:
+        """Cancel an upload plan: frees its slot and its reserved bytes. A no-op on one that already ended."""
+        await self._c.request("DELETE", f"{self._v._base}/files/upload/{_resource_id_segment(upload_id, 'upload id')}")
+
+    async def _cancel_plan(self, uid: str) -> None:
+        try:
+            await asyncio.wait_for(self._c.request("DELETE", f"{self._v._base}/files/upload/{uid}", timeout=15.0), 20.0)
+        except BaseException:  # noqa: BLE001 - best effort, also while being cancelled
+            pass
 
     def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
                concurrency: int = _BLOCK_PUT_CONCURRENCY) -> _AsyncVolumeUpload:
@@ -1015,39 +1339,92 @@ class _AsyncVolumeFiles:
         base = self._v._base
         commits: List[Dict[str, Any]] = []
         counts = [0, 0]
-        sem = asyncio.Semaphore(max(1, concurrency))
+        pacer = _AsyncPacer(concurrency)
+        width = asyncio.Semaphore(max(1, concurrency))
         for i, batch in enumerate(_batches(up._files)):
             hashes = await asyncio.gather(*(asyncio.to_thread(_hash_blocks, f) for f in batch))
             body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite)
-            plan = await self._c.request("POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S)
-            uid = _resource_id_segment(plan["upload_id"], "upload id")
+            failed: List[BaseException] = []
 
-            async def put(sha: str, where: _Where = where, uid: str = uid) -> None:
+            async def put(uid: str, sha: str, where: _Where = where, failed: List[BaseException] = failed) -> None:
                 if sha not in where:
                     raise PlatinumError(0, {"sha": sha}, f"server asked for block {sha} that is not in this upload",
                                         "bad_request")
                 f, off, n = where[sha]
-                async with sem:
-                    chunk = await asyncio.to_thread(_read_slice, f, off, n)
-                    await self._c.request("PUT", f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}",
-                                          content=chunk, headers={"content-type": "application/octet-stream"})
-                counts[0] += 1
-                counts[1] += n
+                route = f"{base}/files/upload/{uid}/blocks/{_resource_id_segment(sha, 'block sha')}"
+                attempt = 0
+                async with width:
+                    while True:
+                        if failed:
+                            return
+                        await pacer.acquire()
+                        try:
+                            chunk = await asyncio.to_thread(_read_slice, f, off, n)
+                            await self._c.request("PUT", route, content=chunk,
+                                                  headers={"content-type": "application/octet-stream"},
+                                                  timeout=pacer.timeout(n))
+                            pacer.landed(n)
+                        except PlatinumError as e:
+                            attempt += 1
+                            if not _transient(e) or attempt >= _UPLOAD_RETRIES:
+                                raise
+                            if isinstance(e, (PlatinumTimeoutError, PlatinumConnectionError)):
+                                pacer.stalled()
+                            wait = _retry_wait(e, attempt - 1)
+                        else:
+                            counts[0] += 1
+                            counts[1] += n
+                            return
+                        finally:
+                            await pacer.release()
+                        await asyncio.sleep(wait)
 
-            await asyncio.gather(*(put(s) for s in sorted(set(plan.get("missing") or []))))
-            attempt = 0
-            route = f"{base}/files/upload/{uid}/commit"
+            async def put_all(uid: str, shas: List[str], failed: List[BaseException] = failed) -> None:
+                async def one(sha: str) -> None:
+                    try:
+                        await put(uid, sha)
+                    except Exception as e:  # no new block starts; the ones in flight finish
+                        failed.append(e)
+                await asyncio.gather(*(one(s) for s in sorted(set(shas))))
+                if failed:
+                    raise failed[0]
+
+            # A gateway restart loses the plan (404): plan again; stored blocks are not
+            # resent. That goes on while each plan has less left to send than the one
+            # before, and three times without that.
+            stale, left = 0, -1
             while True:
+                plan = await _async_while_refused(lambda: self._c.request(
+                    "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
+                uid = _resource_id_segment(plan["upload_id"], "upload id")
+                route = f"{base}/files/upload/{uid}/commit"
+                n_left = len(plan.get("missing") or [])
+                stale = 0 if left < 0 or n_left < left else stale + 1
+                left = n_left
                 try:
-                    commits.append(await _async_commit_retry(
-                        lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S)))
+                    await put_all(uid, plan.get("missing") or [])
+                    attempt = 0
+                    while True:
+                        try:
+                            commits.append(await _async_commit_retry(lambda: _async_while_refused(
+                                lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S),
+                                _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
+                            break
+                        except PlatinumError as e:
+                            missing = _missing_from(e)
+                            if not missing or attempt >= 2:
+                                raise
+                            attempt += 1
+                            await put_all(uid, missing)
                     break
-                except PlatinumError as e:
-                    missing = _missing_from(e)
-                    if not missing or attempt >= 2:
+                except BaseException as e:
+                    # A failed or cancelled upload must not hold one of the org's
+                    # upload slots, or its reserved bytes, until it lapses.
+                    if not _plan_released(e):
+                        await self._cancel_plan(uid)
+                    if not isinstance(e, Exception) or not _plan_lost(e) or stale >= 3:
                         raise
-                    attempt += 1
-                    await asyncio.gather(*(put(s) for s in sorted(set(missing))))
+                    failed.clear()
         if commits and commits[-1].get("head_commit_id"):
             self._v._data["head_commit_id"] = commits[-1]["head_commit_id"]
         return _upload_result(commits, len(up._files), counts[0], counts[1])

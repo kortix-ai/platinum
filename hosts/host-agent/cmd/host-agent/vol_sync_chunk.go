@@ -1,0 +1,516 @@
+package main
+
+// Drive-mode sync, the file copies: head's files reach a live read/write
+// mount in chunks (vol_sync.go decides what to copy). Each chunk is staged
+// beside its paths, given head's owner, mtime and holes, recorded with vold as
+// head's copies, and only then renamed into place, so a sync cut short never
+// leaves a copy the mount's next commit takes for its own.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
+)
+
+// volSyncBudget is how long a sync starts new chunks of files. One that runs
+// out returns what it applied and names no mounted commit, so the control
+// plane sends another (a head move, or the minute reconcile) and that one
+// continues: a big tree lands over several syncs instead of none.
+const volSyncBudget = 150 * time.Second
+
+// A chunk of copied files: staged, recorded and renamed into place together.
+const (
+	volSyncChunkFiles = 300
+	volSyncChunkBytes = 256 << 20
+)
+
+// volKeepHeld renews a mount's commit hold (vold caps one at MaxHold) until
+// the returned stop, which returns once no renewal can follow it.
+func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int) (stop func()) {
+	quit, exited := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(exited)
+		t := time.NewTicker(vold.MaxHold / 3)
+		defer t.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := c.Hold(ctx, mountID, gen, vold.MaxHold); err != nil {
+					log.Printf("[host-agent] sync %s: renew commit hold: %v", mountID, err)
+				}
+			}
+		}
+	}()
+	return func() { close(quit); <-exited }
+}
+
+// volMountOps serializes what changes the files a live mount's guest sees:
+// a drive sync writes into the mounted filesystem, a pull swaps the disk
+// under it. A sync that raced a pull (the resume after a stop pulls every
+// mount) diffed from the old disk's commit and read the new disk's files
+// (head's, which it had not written) as the guest's own newer work, and
+// moved each one aside as a conflict copy.
+var volMountOps sync.Map // mountID -> *volMountGate
+
+type volMountGate struct {
+	mu      sync.Mutex
+	waiting atomic.Int32
+}
+
+// volMountOp takes mountID's gate and returns its release.
+func volMountOp(mountID string) func() {
+	v, _ := volMountOps.LoadOrStore(mountID, &volMountGate{})
+	gt := v.(*volMountGate)
+	gt.waiting.Add(1)
+	gt.mu.Lock()
+	gt.waiting.Add(-1)
+	return gt.mu.Unlock
+}
+
+// volMountOpWanted reports someone waiting for mountID's gate: a sync stops
+// between chunks and lets it go first.
+func volMountOpWanted(mountID string) bool {
+	v, ok := volMountOps.Load(mountID)
+	return ok && v.(*volMountGate).waiting.Load() > 0
+}
+
+// volStageItem is a file of head the sync copies in through a temp file.
+type volStageItem struct {
+	path   string
+	e      *volimg.Entry
+	expect string // the guarded batch's expect (volGuardOp)
+}
+
+type volChunkCounts struct{ applied, kept int }
+
+// volStagedTmps are, per mount, the temp files a sync staged and has not
+// yet renamed or removed (guest-absolute). A sync that died with some (the
+// VM stopped under it) has the next one remove them.
+var (
+	volStagedMu   sync.Mutex
+	volStagedTmps = map[string]map[string]bool{}
+)
+
+func volNoteStaged(mountID string, tmps []string, add bool) {
+	volStagedMu.Lock()
+	defer volStagedMu.Unlock()
+	set := volStagedTmps[mountID]
+	if add && set == nil {
+		set = map[string]bool{}
+		volStagedTmps[mountID] = set
+	}
+	for _, t := range tmps {
+		if add {
+			set[t] = true
+		} else {
+			delete(set, t)
+		}
+	}
+	if len(set) == 0 {
+		delete(volStagedTmps, mountID)
+	}
+	var list []string
+	for t := range set {
+		list = append(list, t)
+	}
+	volSaveSyncState(mountID, "staged", len(list), list)
+}
+
+// The staged temp files and unreported adoptions of a mount are kept on
+// disk too: a host agent killed mid-sync came back without them, so the
+// temp files stayed visible in the guest for good (and kept the directories
+// holding them from being removed), and the copies read as the mount's own.
+func volSyncStatePath(mountID, kind string) string {
+	return filepath.Join(dataRoot, "vol-sync", mountID+"."+kind+".json")
+}
+
+func volSaveSyncState(mountID, kind string, n int, v any) {
+	p := volSyncStatePath(mountID, kind)
+	if n == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	b, err := json.Marshal(v)
+	if err == nil {
+		if err = os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
+			tmp := p + ".tmp"
+			if err = os.WriteFile(tmp, b, 0o600); err == nil {
+				err = os.Rename(tmp, p)
+			}
+		}
+	}
+	if err != nil {
+		log.Printf("[host-agent] sync %s: save %s: %v", mountID, kind, err)
+	}
+}
+
+// volLoadSyncState brings back what an earlier host agent left for a mount.
+func volLoadSyncState(mountID string) {
+	if b, err := os.ReadFile(volSyncStatePath(mountID, "staged")); err == nil {
+		var tmps []string
+		if json.Unmarshal(b, &tmps) == nil && len(tmps) > 0 {
+			volNoteStaged(mountID, tmps, true)
+		}
+	}
+	if b, err := os.ReadFile(volSyncStatePath(mountID, "adopting")); err == nil {
+		var entries []vold.AdoptEntry
+		if json.Unmarshal(b, &entries) == nil && len(entries) > 0 {
+			volAdoptingMu.Lock()
+			if len(volAdopting[mountID]) == 0 {
+				volAdopting[mountID] = entries
+			}
+			volAdoptingMu.Unlock()
+		}
+	}
+}
+
+// volAdopting are, per mount, the adoption records of a chunk whose renames
+// did not report back: a stop froze the guest mid-batch, and the batch may
+// still rename once the memory image resumes, on a mount generation vold
+// reopened without them. The next sync or pull of the mount records them
+// again before it commits; one whose file never got the copy matches
+// nothing.
+var (
+	volAdoptingMu sync.Mutex
+	volAdopting   = map[string][]vold.AdoptEntry{}
+)
+
+func volNoteAdopting(mountID string, entries []vold.AdoptEntry, add bool) {
+	volAdoptingMu.Lock()
+	defer volAdoptingMu.Unlock()
+	if add {
+		volAdopting[mountID] = append(volAdopting[mountID], entries...)
+	} else {
+		delete(volAdopting, mountID)
+	}
+	volSaveSyncState(mountID, "adopting", len(volAdopting[mountID]), volAdopting[mountID])
+}
+
+// volReadopt records a mount's unreported adoptions again, on gen.
+func volReadopt(ctx context.Context, c *vold.Client, mountID string, gen int) {
+	volAdoptingMu.Lock()
+	entries := volAdopting[mountID]
+	volAdoptingMu.Unlock()
+	if len(entries) == 0 {
+		return
+	}
+	if err := c.Adopt(ctx, mountID, gen, entries); err != nil {
+		log.Printf("[host-agent] sync %s: record %d unreported copies again: %v", mountID, len(entries), err)
+		return
+	}
+	volNoteAdopting(mountID, nil, false)
+}
+
+// dropStaged removes what an earlier sync of the mount left staged.
+func (g volGuestFS) dropStaged(ctx context.Context, mountID string) {
+	volStagedMu.Lock()
+	var tmps []string
+	for t := range volStagedTmps[mountID] {
+		tmps = append(tmps, t)
+	}
+	volStagedMu.Unlock()
+	if len(tmps) > 0 && g.rmAbs(ctx, tmps) == nil {
+		volNoteStaged(mountID, tmps, false)
+	}
+}
+
+// rmAbs removes guest-absolute paths, a batch per exec.
+func (g volGuestFS) rmAbs(ctx context.Context, abs []string) error {
+	for i := 0; i < len(abs); i += 400 {
+		if err := g.exec(ctx, append([]string{"rm", "-f", "--"}, abs[i:min(i+400, len(abs))]...)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyChunk copies one chunk of files: stage each beside its path, set its
+// owner and times, record the copies with vold, then rename them into place
+// with the guarded batch. Temp files it leaves on a failure are removed.
+func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.MountInfo, items []volStageItem,
+	read func(e *volimg.Entry, w io.Writer) error, done map[string]volSyncedFile) (volChunkCounts, error) {
+	var n volChunkCounts
+	tmps := make([]string, len(items))
+	for i, it := range items {
+		tmps[i] = volimg.Join(volimg.ParentOf(it.path), fmt.Sprintf(".pt-repl.sync%x%04x.tmp", time.Now().UnixNano(), i&0xffff))
+	}
+	abs := make([]string, len(tmps))
+	for i, t := range tmps {
+		abs[i] = g.abs(t)
+	}
+	volNoteStaged(mi.MountID, abs, true)
+	cleanup := func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if g.rmAbs(rctx, abs) == nil {
+			volNoteStaged(mi.MountID, abs, false)
+		}
+	}
+
+	// Stage, a few at a time: each is one round trip to the guest agent.
+	errs := make([]error, len(items))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i := range items {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			e := items[i].e
+			errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			cleanup()
+			return n, err
+		}
+	}
+	ids, err := g.prepStaged(ctx, abs, items)
+	if err != nil {
+		cleanup()
+		return n, err
+	}
+
+	// Recorded before the renames: a copy renamed into place has exactly
+	// the size and mtime of its temp file, and an entry whose path never
+	// got the copy matches nothing there.
+	var ops []volChunkOp
+	var adopt []vold.AdoptEntry
+	var opItem []int
+	for i, it := range items {
+		id, ok := ids[abs[i]]
+		if !ok {
+			n.kept++
+			continue
+		}
+		size, mtimeMs, ino, ok := volParseStatLine(id)
+		if !ok {
+			n.kept++
+			continue
+		}
+		adopt = append(adopt, vold.AdoptEntry{Path: it.path, Vid: volimg.VidString(it.e.Vid), Size: size, MtimeMs: mtimeMs, Ino: ino})
+		ops = append(ops, volChunkOp{path: g.abs(it.path), tmp: abs[i], id: id, expect: it.expect})
+		opItem = append(opItem, i)
+	}
+	if len(adopt) > 0 {
+		if err := c.Adopt(ctx, mi.MountID, mi.Generation, adopt); err != nil {
+			cleanup()
+			return n, fmt.Errorf("sync: adopt: %w", err)
+		}
+	}
+	volNoteAdopting(mi.MountID, adopt, true)
+	res, err := g.renameChunk(ctx, ops)
+	if err != nil {
+		cleanup()
+		return n, err
+	}
+	volNoteAdopting(mi.MountID, adopt, false)
+	volNoteStaged(mi.MountID, abs, false) // renamed, or removed by the batch
+	for k, ok := range res {
+		if !ok {
+			n.kept++ // the guest changed the path meanwhile: its version stays
+			continue
+		}
+		n.applied++
+		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
+	}
+	if len(ops) < len(items) {
+		cleanup() // the temp files whose stat did not come back
+	}
+	return n, nil
+}
+
+// stageAt writes head's content for a file to tmp, a temp file beside it
+// under a name every merge, sync and index ignores (volimg.IsTransient).
+// Owner and times are set by prepStaged, for the whole chunk at once.
+func (g volGuestFS) stageAt(ctx context.Context, tmp string, e *volimg.Entry, body func(io.Writer) error) error {
+	timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
+	r, err := g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	if err != nil {
+		return err
+	}
+	if !r.OK {
+		return fmt.Errorf("guest write %s: %s", tmp, r.Error)
+	}
+	return nil
+}
+
+// volChunkOp renames a staged copy over its path (guest-absolute paths).
+type volChunkOp struct {
+	path, tmp string
+	id        string // tmp's stat line, from prepStaged
+	expect    string // path's stat line the sync decided on, MISSING: absent
+}
+
+// volChunkScript renames a chunk's staged copies into place: "path tmp id
+// expect" per file. Each rename happens only while path is still expect, a
+// few microseconds before it; otherwise the copy is dropped and the guest's
+// newer version left alone. One line per file: OK or KEPT. A path expected
+// absent is tested with the shell's own test, not a stat process: a big
+// sync is mostly new files, and a process per check was most of its time.
+const volChunkScript = `
+st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
+while [ $# -gt 0 ]; do
+  t=$1; tmp=$2; exp=$4; shift 4
+  if [ ! -f "$tmp" ]; then echo KEPT; continue; fi
+  if [ "$exp" = MISSING ] && [ ! -e "$t" ] && [ ! -L "$t" ]; then cur=MISSING; else cur=$(st "$t"); fi
+  if [ "$cur" = "$exp" ] && mv -f -- "$tmp" "$t"; then echo OK; else rm -f -- "$tmp"; echo KEPT; fi
+done`
+
+// renameChunk runs volChunkScript, 300 files per exec at most.
+func (g volGuestFS) renameChunk(ctx context.Context, ops []volChunkOp) ([]bool, error) {
+	out := make([]bool, 0, len(ops))
+	for i := 0; i < len(ops); i += volSyncChunkFiles {
+		part := ops[i:min(i+volSyncChunkFiles, len(ops))]
+		args := []string{"sh", "-c", volChunkScript, "sh"}
+		for _, o := range part {
+			args = append(args, o.path, o.tmp, o.id, o.expect)
+		}
+		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		lines := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
+		if r.ExitCode != 0 || len(lines) != len(part) {
+			return nil, fmt.Errorf("guest sync batch: exit %d, %d of %d answers: %s", r.ExitCode, len(lines), len(part), strings.TrimSpace(r.Stderr))
+		}
+		for _, l := range lines {
+			out = append(out, l == "OK")
+		}
+	}
+	return out, nil
+}
+
+// setMeta gives a file written in place head's owner and mtime.
+func (g volGuestFS) setMeta(ctx context.Context, p string, e *volimg.Entry) error {
+	if err := g.chown(ctx, p, e); err != nil {
+		return err
+	}
+	tn, ts := volTouchTimes(e.MtimeNs)
+	return g.exec(ctx, "sh", "-c", `touch -m -d "$1" -- "$3" 2>/dev/null || touch -m -d "$2" -- "$3" 2>/dev/null; exit 0`, "sh", tn, ts, g.abs(p))
+}
+
+// volSyncLeftovers finishes what an earlier sync of the mount left: the temp
+// files it staged and its copies whose rename batch never reported back.
+func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi vold.MountInfo) {
+	volLoadSyncState(mi.MountID)
+	volGuestFS{sandboxID: sandboxID, root: mi.MountPath}.dropStaged(ctx, mi.MountID)
+	volReadopt(ctx, c, mi.MountID, mi.Generation)
+}
+
+// volPrepScript gives staged files head's metadata, then stats them all.
+// Its arguments are groups of "file sparse owner mode mtime
+// mtime-in-seconds", then "--" and the files again:
+//
+//   - sparse=1: head stores the file with holes; the zeros the copy wrote
+//     are punched back out (util-linux fallocate; skipped where missing).
+//   - owner "uid:gid", or "-" to leave the agent's root.
+//   - mode, octal: the agent created the file under its umask. After the
+//     owner (a chown clears setuid and setgid).
+//   - the mtime as "@sec.nsec", with "@sec" for a touch that takes no
+//     fraction (busybox). Written last: the other two move it.
+//
+// One line per file that exists: "size|ino|type|mtime|path".
+const volPrepScript = `
+while [ "$1" != -- ]; do
+  f=$1; sp=$2; own=$3; mode=$4; tn=$5; ts=$6; shift 6
+  [ "$sp" = 1 ] && fallocate -d -- "$f" 2>/dev/null
+  [ "$own" = - ] || chown -h -- "$own" "$f" 2>/dev/null
+  chmod -- "$mode" "$f" 2>/dev/null
+  touch -m -d "$tn" -- "$f" 2>/dev/null || touch -m -d "$ts" -- "$f" 2>/dev/null
+done
+shift
+stat -c '%s|%i|%F|%y|%n' -- "$@" 2>/dev/null
+exit 0`
+
+// prepStaged sets the staged files' owner, mtime and holes to head's, and
+// returns each one's stat line (the guarded batch's format), by
+// guest-absolute path. A file missing from the answer did not stage.
+func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volStageItem) (map[string]string, error) {
+	args := []string{"sh", "-c", volPrepScript, "sh"}
+	for i, it := range items {
+		sparse := "0"
+		var data uint64
+		for _, x := range it.e.Extents {
+			data += x.Len
+		}
+		if data < it.e.Size {
+			sparse = "1"
+		}
+		own := "-"
+		if it.e.UID != 0 || it.e.GID != 0 {
+			own = fmt.Sprintf("%d:%d", it.e.UID, it.e.GID)
+		}
+		mode := it.e.Mode & 0o7777
+		if mode == 0 {
+			mode = 0o644 // replace_file's own default
+		}
+		tn, ts := volTouchTimes(it.e.MtimeNs)
+		args = append(args, abs[i], sparse, own, fmt.Sprintf("%o", mode), tn, ts)
+	}
+	args = append(args, "--")
+	args = append(args, abs...)
+	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 60_000}, nil, 65*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if r.ExitCode != 0 {
+		return nil, fmt.Errorf("guest sync prep: exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
+	}
+	want := make(map[string]bool, len(abs))
+	for _, a := range abs {
+		want[a] = true
+	}
+	out := make(map[string]string, len(abs))
+	for _, line := range strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n") {
+		f := strings.SplitN(line, "|", 5)
+		if len(f) != 5 || !want[f[4]] {
+			continue // a path with a newline in it: that file is kept back
+		}
+		out[f[4]] = strings.Join(f[:4], "|")
+	}
+	return out, nil
+}
+
+// volTouchTimes renders an mtime for touch -d: with nanoseconds, and whole
+// seconds for a touch that takes no fraction.
+func volTouchTimes(ns int64) (string, string) {
+	sec, nsec := ns/1e9, ns%1e9
+	if nsec < 0 {
+		sec, nsec = sec-1, nsec+1e9
+	}
+	return fmt.Sprintf("@%d.%09d", sec, nsec), fmt.Sprintf("@%d", sec)
+}
+
+// volParseStatLine reads the size, mtime (ms) and inode of a stat line.
+func volParseStatLine(raw string) (size, mtimeMs int64, ino uint64, ok bool) {
+	f := strings.SplitN(raw, "|", 4)
+	if len(f) != 4 {
+		return 0, 0, 0, false
+	}
+	size, err := strconv.ParseInt(f[0], 10, 64)
+	ino, ierr := strconv.ParseUint(f[1], 10, 64)
+	mt, perr := time.Parse("2006-01-02 15:04:05.999999999 -0700", f[3])
+	if err != nil || ierr != nil || perr != nil {
+		return 0, 0, 0, false
+	}
+	return size, mt.UnixMilli(), ino, true
+}
