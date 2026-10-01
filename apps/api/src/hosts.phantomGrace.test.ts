@@ -36,6 +36,15 @@ test('a sandbox the host has NEVER listed is caught after the host has been repo
   expect(phantomsAfterSustainedAbsence(['sbx_ghost'], H, ['sbx_other'], T0 + PHANTOM_ABSENCE_MS)).toEqual(['sbx_ghost']);
 });
 
+test('a NEW sandbox left out of one late heartbeat is not reaped — the 2026-09-23 node-5 reap', () => {
+  // The host has been reporting for an hour; the VM was created 70 s ago and has
+  // never been listed. One beat without it starts its window, it does not end it.
+  phantomsAfterSustainedAbsence([], H, ['sbx_other'], T0 - 3_600_000);
+  expect(phantomsAfterSustainedAbsence(['sbx_new'], H, ['sbx_other'], T0)).toEqual([]);
+  phantomsAfterSustainedAbsence([], H, ['sbx_other', 'sbx_new'], T0 + 5_000);  // next beat lists it
+  expect(phantomsAfterSustainedAbsence(['sbx_new'], H, ['sbx_other'], T0 + 5_000 + PHANTOM_ABSENCE_MS - 1)).toEqual([]);
+});
+
 test('hosts are tracked independently', () => {
   phantomsAfterSustainedAbsence([], 'host_B', ['sbx_b'], T0);   // B has been reporting since T0
   // A first reports much later: its never-listed ghost is not reaped on B\'s clock.

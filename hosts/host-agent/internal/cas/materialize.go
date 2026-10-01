@@ -42,6 +42,22 @@ func followerWaitTimeout() time.Duration {
 // spawn is still bounded (worst case ~0.9 s of sleep before the caller errors).
 const chunkFetchTries = 3
 
+// chunkGetTimeout bounds ONE S3 GET of one chunk, and it grows per attempt:
+// 8 s, 16 s, 32 s. A chunk is at most 1 MiB, which a healthy endpoint serves in
+// well under a second even with PT_CAS_PARALLELISM GETs in flight; the slowest
+// healthy prod samples land in the 2.5-5 s bucket. A GET still running at 8 s
+// is almost always a stalled connection, not a slow transfer, and a fresh
+// request on a new connection is the fix for that.
+//
+// It used to be a flat 60 s per attempt. Prod 2026-09-24: one chunk's GET
+// stalled on all three attempts, so a fetch_snap sat 189 s on a single 1 MiB
+// object before failing. Escalating rather than flat keeps the last attempt
+// patient enough for a genuinely saturated link, while the sum (56 s plus
+// backoff) stays under the warmer's 60 s bound on a whole fetchChunk.
+func chunkGetTimeout(attempt int) time.Duration {
+	return (8 * time.Second) << uint(attempt)
+}
+
 // manifestHeadTries bounds attempts on the freshness HEAD. Same shape of
 // failure as chunkFetchTries (per-bucket throttle / a single 503 / a dropped
 // connection, all of which clear in tens to hundreds of ms), and the same
@@ -56,8 +72,8 @@ const manifestHeadTries = 3
 // read unboundedly before DecodeManifest gets a chance to reject it.
 const maxManifestBytes int64 = 64 << 20
 
-// defaultEncodedChunkCacheTimeout is deliberately much shorter than the S3
-// timeout below. The regional cache is an optional latency optimization: a
+// defaultEncodedChunkCacheTimeout is deliberately much shorter than chunkGetTimeout,
+// the S3 bound. The regional cache is an optional latency optimization: a
 // slow or partitioned cache must be skipped quickly enough that it cannot make
 // the authoritative S3 path slower than it was before the cache existed.
 const defaultEncodedChunkCacheTimeout = time.Second
@@ -1328,7 +1344,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			}
 		}
 		attemptStart := time.Now()
-		blob, err := m.s3GetChunkBlob(ctx, bucket, key)
+		blob, err := m.s3GetChunkBlob(ctx, bucket, key, chunkGetTimeout(attempt))
 		tr.s3Wait[attempt] = time.Since(attemptStart)
 		tr.s3Attempts++
 		if err != nil {
@@ -1369,7 +1385,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// object is fine. Logged loudly because reaching here means the sweep took
 	// something that was still referenced, which an operator wants to know.
 	trashKey := TrashChunkKey(chunkPrefix, sha)
-	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey); terr == nil {
+	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey, chunkGetTimeout(chunkFetchTries-1)); terr == nil {
 		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
 			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
 			// Put it back. Every precondition for doing so is already proven at
@@ -1533,6 +1549,11 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 	// is unchanged across codec versions — the SHA is what binds the
 	// chunk identity, not its on-disk envelope.
 	data, derr := decodeChunk(blob)
+	if (derr != nil || len(data) != expectedLen || hexSHA(data) != sha) && len(blob) == expectedLen && hexSHA(blob) == sha {
+		// A raw chunk that starts with the v2 magic, stored bare before
+		// producers wrapped such chunks, is still those bytes.
+		data, derr = blob, nil
+	}
 	if derr != nil {
 		return nil, derr
 	}
@@ -1566,12 +1587,12 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 // and SHA-verifying. The length isn't validated here because for v2
 // blobs the transport length is the compressed size, which doesn't have
 // a tight a priori bound; only the post-decode raw size is meaningful.
-func (m *Materializer) s3GetChunkBlob(ctx context.Context, bucket, key string) ([]byte, error) {
-	if m.getChunkBlob != nil {
-		return m.getChunkBlob(ctx, bucket, key)
-	}
-	gctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+func (m *Materializer) s3GetChunkBlob(ctx context.Context, bucket, key string, timeout time.Duration) ([]byte, error) {
+	gctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if m.getChunkBlob != nil {
+		return m.getChunkBlob(gctx, bucket, key)
+	}
 	obj, err := m.mc.GetObject(gctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, err
