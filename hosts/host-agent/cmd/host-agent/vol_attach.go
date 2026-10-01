@@ -1467,6 +1467,16 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 		if err := volEnsureNode(mi.Device); err != nil {
 			return false, err
 		}
+		if !m.ReadOnly {
+			// Copies a drive sync wrote and the stop cut off before it
+			// reported them are recorded again before the guest runs: the
+			// mount's first commit after the resume would otherwise carry
+			// them as its own changes, and the sync then keeps them as the
+			// mount's work for good (files of a tree another mount moved
+			// away stayed on this one).
+			volLoadSyncState(m.Mount.MountID)
+			volReadopt(ctx, c, m.Mount.MountID, mi.Generation)
+		}
 		opened = append(opened, m.Mount)
 	}
 	volEnsureHelperListener(sandboxID)
