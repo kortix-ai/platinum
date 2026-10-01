@@ -107,14 +107,14 @@ const arm = (hostId: string) => pg!`
                    metadata = metadata - 'cordoned'
    WHERE id = ${hostId}`;
 
-function fakeFetch(hostId: string, status: 'done' | 'failed') {
+function fakeFetch(hostId: string, status: 'done' | 'failed', op = 'sandbox.fetch_snap') {
   let stopping = false;
   const loop = (async () => {
     while (!stopping) {
       await pg!`UPDATE host_commands
                    SET status = ${status}, finished_at = now(),
                        error_message = ${status === 'failed' ? 'injected fetch failure' : null}
-                 WHERE host_id = ${hostId} AND op = 'sandbox.fetch_snap'
+                 WHERE host_id = ${hostId} AND op = ${op}
                    AND status IN ('pending', 'in_progress')`;
       await Bun.sleep(10);
     }
@@ -165,6 +165,48 @@ afterAll(async () => {
 });
 
 describe('/start stateful relocation', () => {
+  dbTest('an archived start avoids both its source IP holder and a conflicting alternative', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const occupied = await host(fam);
+    const tgt = await host(fam);
+    const id = await stopped(src);
+    await pg!`UPDATE sandboxes SET state='archived', archive_s3_key=${`archive/${id}.tar.zst`} WHERE id=${id}`;
+    const holder = await neighbour(src, 'running');
+    await neighbour(occupied, 'running');
+    const before = await alloc(src);
+    const finish = fakeFetch(tgt, 'done', 'sandbox.unarchive');
+    try {
+      const res = await start(id);
+      expect(res.status).toBe(200);
+      expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting' });
+      expect(await row(holder)).toMatchObject({ host_id: src, state: 'running' });
+      expect(await ops(tgt)).toEqual(['sandbox.unarchive', 'sandbox.start']);
+      expect(await ops(src)).not.toContain('sandbox.unarchive');
+      expect(await ops(occupied)).not.toContain('sandbox.unarchive');
+      expect(await alloc(src)).toEqual(before);
+      expect(await alloc(tgt)).toMatchObject({ cpu: 1, ram: 512, disk: 2, gpus: 0 });
+    } finally { await finish(); }
+  });
+
+  dbTest('an archived IP conflict without a compatible S3 target stays archived and books nothing', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const incompatible = await host(`${fam}-other`);
+    const noS3 = await host(fam, { s3: false });
+    const id = await stopped(src);
+    await pg!`UPDATE sandboxes SET state='archived', archive_s3_key=${`archive/${id}.tar.zst`} WHERE id=${id}`;
+    await neighbour(src, 'running');
+    const before = await alloc(src);
+    const res = await start(id);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'relocation_unavailable', state: 'archived' });
+    expect(await row(id)).toMatchObject({ host_id: src, state: 'archived' });
+    expect(await alloc(src)).toEqual(before);
+    for (const h of [src, incompatible, noS3]) expect(await ops(h)).not.toContain('sandbox.unarchive');
+    for (const h of [incompatible, noS3]) expect(await alloc(h)).toMatchObject({ cpu: 0, ram: 0, disk: 0, gpus: 0 });
+  });
+
   dbTest('a live IP holder moves the sandbox and preserves the target booking exactly once', async () => {
     const fam = family();
     const src = await host(fam);

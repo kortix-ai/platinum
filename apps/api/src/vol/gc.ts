@@ -10,6 +10,7 @@
 // only if its LastModified did not move meanwhile (a writer's claim-on-dedup
 // refresh). Any list or read error aborts the org's sweep without deleting.
 
+import { reconcileDriveSync } from './driveSync';
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -22,7 +23,7 @@ import { VolConflict, type CommitRecord } from './commits';
 import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { notifyVol, subimageKey } from './events';
-import { markHostMountsLost } from './mounts';
+import { departingWaits, markHostMountsLost } from './mounts';
 import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
 import { eachLimit, sweepSharded, SweepAbort, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
@@ -522,6 +523,7 @@ export async function runReapers(): Promise<void> {
     `);
   });
   await step('merge-fifo', reapMergeJobs);
+  await step('drive-sync', reconcileDriveSync);
   await step('commit-json', () => flushPendingCommitJson());
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
@@ -727,9 +729,11 @@ export async function volumeMetricsLines(): Promise<string[]> {
       (SELECT count(*)::int FROM volume_mounts WHERE state = 'unflushed' AND unmounted_at IS NULL) AS unflushed,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(updated_at))::int, 0) FROM volume_mounts
         WHERE state = 'unflushed' AND unmounted_at IS NULL) AS unflushed_oldest_s,
-      (SELECT count(*)::int FROM volume_merge_jobs WHERE state IN ('pending','running')) AS merge_backlog,
-      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_merge_jobs
-        WHERE state IN ('pending','running')) AS merge_oldest_s,
+      (SELECT count(*)::int FROM volume_merge_jobs j WHERE j.state IN ('pending','running')
+        AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_backlog,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(j.created_at))::int, 0) FROM volume_merge_jobs j
+        WHERE j.state IN ('pending','running')
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_oldest_s,
       (SELECT count(*)::int FROM volume_merge_jobs j WHERE j.state = 'failed' AND j.superseded_at IS NULL
         AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_failed,
       (SELECT count(*)::int FROM volume_commits WHERE s3_written = false AND created_at < now() - interval '10 minutes') AS json_lag,
@@ -745,6 +749,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
   const age = (t?: number) => (t === undefined ? -1 : Math.max(0, Math.round((Date.now() - t) / 1000)));
   const g = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, `${name} ${v}`];
+  const counter = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} counter`, `${name} ${v}`];
   return [
     ...g('aec_vol_volumes', 'Live v1 volumes', Number(r?.volumes ?? 0)),
     ...g('aec_vol_mounts_unflushed', 'Mounts whose final commit has not landed (the host keeps the overlay and retries)', Number(r?.unflushed ?? 0)),
@@ -761,5 +766,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...g('aec_vol_sweep_last_success_age_s', 'Seconds since the block sweep (billing and reclaim) last completed; -1 = never', age(sweep.lastSuccessAt)),
     ...g('aec_vol_sweep_aborted_orgs', 'Orgs whose last block sweep aborted (nothing reclaimed or billed for them)', Number(sweep.abortedCount ?? 0)),
     ...g('aec_vol_retention_last_success_age_s', 'Seconds since commit retention last completed; -1 = never', age(retention.lastSuccessAt)),
+    ...counter('aec_vol_mount_departing_waits_total', 'Mounts that waited for a departing writer\'s last commit to reach the head (this process)', departingWaits.waited),
+    ...counter('aec_vol_mount_departing_timeouts_total', 'Of those, mounts that went ahead at the wait bound with the writer still outstanding', departingWaits.timedOut),
   ];
 }

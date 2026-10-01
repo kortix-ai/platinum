@@ -147,6 +147,34 @@ func dataDiskHeadroomErr(needBytes int64, what string) error {
 // floor. Cheap (one statfs), so callers may ask per chunk.
 func dataDiskBelowHeadroom() bool { return dataDiskHeadroomErr(0, "") != nil }
 
+// Optional prefetch must yield before the 85% reclaim valve, not only at the
+// 95% emergency write floor. On 2026-09-27 ams-3 reclaimed 1.44 TiB and then
+// warmed new snapshot generations straight back toward pressure. Hysteresis
+// avoids oscillating on every chunk at the boundary. Foreground materialization
+// and durability work do not use this gate. The warmer calls it serially.
+type warmerDiskGate struct{ paused bool }
+
+func (g *warmerDiskGate) update(usedPct int, known bool) bool {
+	if !known {
+		return true // optional cache writes can wait for an authoritative reading
+	}
+	if usedPct >= 80 {
+		g.paused = true
+	} else if usedPct <= 75 {
+		g.paused = false
+	}
+	return g.paused
+}
+
+func (g *warmerDiskGate) throttle() bool {
+	before := g.paused
+	paused := g.update(dataDiskUsedPct())
+	if before != g.paused {
+		log.Printf("[cas-warmer] disk-pressure pause=%t (pause at 80%%, resume at 75%%)", paused)
+	}
+	return paused
+}
+
 // allocatedBytes is the space a file actually occupies (st_blocks, 512-byte
 // units), which for a sparse rootfs is far below its apparent size. Falls back
 // to the apparent size when st_blocks is unavailable, and 0 when unreadable.

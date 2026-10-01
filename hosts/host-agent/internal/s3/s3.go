@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,10 +170,14 @@ const (
 // same reason — the exported constant is the documented contract, this is the
 // value the loop reads.
 var (
-	uploadPartSize     int64 = UploadPartSize
-	uploadPartTimeout        = 5 * time.Minute
-	uploadPartAttempts       = 3
+	uploadPartSize      int64 = UploadPartSize
+	uploadPartTimeout         = 5 * time.Minute
+	uploadPartAttempts        = 3
+	uploadCreateTimeout       = 30 * time.Second
+	uploadCreateBackoff       = 500 * time.Millisecond
 )
+
+const uploadCreateAttempts = 3
 
 // completeTimeout bounds CompleteMultipartUpload and the size read-back. Both
 // are small requests; S3 can take a while to assemble a many-part object, which
@@ -253,9 +259,7 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 // which goroutine finished first.
 func (c *Client) uploadMultipart(ctx context.Context, f *os.File, size int64, key string) (string, int64, error) {
 	core := minio.Core{Client: c.mc}
-	uploadID, err := core.NewMultipartUpload(ctx, c.cfg.Bucket, key, minio.PutObjectOptions{
-		ContentType: "application/zstd",
-	})
+	uploadID, err := c.createMultipart(ctx, core, key)
 	if err != nil {
 		return "", 0, fmt.Errorf("s3.upload create-multipart: %w", err)
 	}
@@ -339,6 +343,41 @@ func (c *Client) uploadMultipart(ctx context.Context, f *os.File, size int64, ke
 		return info.ETag, size, nil
 	}
 	return info.ETag, stored, nil
+}
+
+// A proxy can return an HTML 408, which minio cannot classify as S3's XML
+// RequestTimeout and does not retry. Before any part is sent, retry transient
+// initiation failures with a fresh deadline inside the original upload budget.
+// A lost initiation response can leave an empty upload ID, never uploaded parts;
+// never list/abort other uploads by key (another writer may own them).
+func (c *Client) createMultipart(ctx context.Context, core minio.Core, key string) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < uploadCreateAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Duration(attempt) * uploadCreateBackoff):
+			}
+		}
+		actx, cancel := context.WithTimeout(ctx, uploadCreateTimeout)
+		id, err := core.NewMultipartUpload(actx, c.cfg.Bucket, key, minio.PutObjectOptions{ContentType: "application/zstd"})
+		cancel()
+		if err == nil {
+			return id, nil
+		}
+		lastErr = err
+		status := minio.ToErrorResponse(err).StatusCode
+		var networkErr net.Error
+		if !(status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500 && status <= 599 ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &networkErr)) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("after %d attempts: %w", uploadCreateAttempts, lastErr)
 }
 
 // putPart uploads one part, retrying it in isolation.

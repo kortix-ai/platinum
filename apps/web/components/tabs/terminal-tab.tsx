@@ -13,7 +13,7 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { sandboxWsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, IMG_EXT, registerTerm, unregisterTerm } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
 // Mouse-tracking DECSET/DECRST params. When an app (Claude Code does) enables mouse
@@ -136,9 +136,12 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       if (exists === false) { setGone(true); setStatus('closed'); return; }
     }
     setStatus('connecting');
-    const url = `${wsBase()}/v1/sandboxes/${sandboxId}/terminal`;
     let ws: WebSocket;
-    try { ws = new WebSocket(url); } catch { scheduleReconnect(); return; }
+    try {
+      const base = await sandboxWsBase(sandboxId);
+      if (disposedRef.current || !runningRef.current) return;
+      ws = new WebSocket(`${base}/v1/sandboxes/${sandboxId}/terminal`);
+    } catch { scheduleReconnect(); return; }
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
     ws.onopen = () => {

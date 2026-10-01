@@ -143,6 +143,7 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	} else if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
 		return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
 	}
+	adopted := volAdoptOps(ops, r.Adopt)
 	sfs, err := fs.StatFS()
 	if err != nil {
 		return vold.IndexResult{}, err
@@ -151,7 +152,7 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}
-	res := vold.IndexResult{Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
+	res := vold.IndexResult{Adopted: adopted, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
 	if r.NoUpload {
 		// The commit sends the pages inline or uploads them in its own wave.
@@ -189,4 +190,40 @@ func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) e
 		return err
 	}
 	return fs.Close()
+}
+
+// volAdoptOps gives a file a drive-mode sync copied in from head that head
+// version's vid, while it is still exactly as the sync left it (same size,
+// same mtime to the millisecond). It returns every adopted path the ops
+// decided, adopted or not.
+func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
+	if len(adopt) == 0 {
+		return nil
+	}
+	byPath := make(map[string]vold.AdoptEntry, len(adopt))
+	for _, a := range adopt {
+		byPath[a.Path] = a
+	}
+	var settled []string
+	for _, op := range ops {
+		path := op.Path
+		if op.Entry != nil {
+			path = op.Entry.Path
+		}
+		a, ok := byPath[path]
+		if !ok {
+			continue
+		}
+		settled = append(settled, path)
+		e := op.Entry
+		if op.Del || e == nil || e.Type != volimg.TypeFile || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs {
+			continue
+		}
+		vid, err := volimg.ParseULID(a.Vid)
+		if err != nil {
+			continue
+		}
+		e.Vid = vid
+	}
+	return settled
 }

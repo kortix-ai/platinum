@@ -517,3 +517,6 @@ func statusOf(err error) int {
 	}
 	return http.StatusInternalServerError
 }
+
+// BlockStore is the object store the gateway reads commits from.
+func (g *Gateway) BlockStore() volimg.BlockStore { return g.cfg.Store }

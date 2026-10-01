@@ -10,6 +10,7 @@ HOST_TARGET="${HOST_TARGET:?HOST_TARGET is required}"
 EXPECTED_AGENT_VERSION="${EXPECTED_AGENT_VERSION:?EXPECTED_AGENT_VERSION is required}"
 ROLLOUT_STARTED_AT="${ROLLOUT_STARTED_AT:?ROLLOUT_STARTED_AT is required}"
 SSH_BIN="${SSH_BIN:-ssh}"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ATTEMPTS="${PT_HOST_READBACK_ATTEMPTS:-30}"
 SLEEP_SECONDS="${PT_HOST_READBACK_SLEEP_SECONDS:-2}"
 
@@ -33,19 +34,19 @@ state_accepted() {
 [[ "$ROLLOUT_STARTED_AT" =~ ^[0-9]{10,}$ ]] || unavailable invalid-rollout-epoch 64
 [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ && "$SLEEP_SECONDS" =~ ^[0-9]+$ ]] || unavailable invalid-retry-policy 64
 
-# HOST_TARGET is constrained above before interpolation. DATABASE_URL remains
-# root-only on the CP and is expanded only by the remote shell, never echoed.
+# HOST_TARGET is constrained above before interpolation. Query the active CP's
+# runtime database, including regional overrides, without a secret in argv.
 #
 # Scoped to rows that heartbeated since this roll began. `hosts` has no unique
 # constraint on public_ip and no soft delete, so a reinstall leaves the old row
 # behind forever. A stale row cannot have beaten the rollout clock, so this
 # selects the registration that is live for THIS roll while still refusing a
 # genuinely ambiguous address (two fresh rows).
-remote_query="psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -F '|' -v ON_ERROR_STOP=1 -c \"SELECT agent_version, state, EXTRACT(EPOCH FROM last_heartbeat)::bigint FROM hosts WHERE public_ip = '$HOST_TARGET' AND last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT)\""
+query="SELECT agent_version, state, EXTRACT(EPOCH FROM last_heartbeat)::bigint FROM hosts WHERE public_ip = '$HOST_TARGET' AND last_heartbeat >= to_timestamp($ROLLOUT_STARTED_AT);"
 last_seen=''
 last_rows=0
 for attempt in $(seq 1 "$ATTEMPTS"); do
-  rows="$($SSH_BIN -o BatchMode=yes -o ConnectTimeout=15 "$CP_TARGET" "$remote_query" 2>/dev/null || true)"
+  rows="$(printf '%s\n' "$query" | SSH_BIN="$SSH_BIN" bash "$ROOT/infra/scripts/read-cp-runtime.sh" "$CP_TARGET" query 2>/dev/null || true)"
   row_count="$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l | tr -d ' ')"
   last_rows="$row_count"
   if [ "$row_count" = 1 ]; then

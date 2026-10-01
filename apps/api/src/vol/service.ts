@@ -14,11 +14,12 @@ import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
 import { tagsJson, type CommitRef } from './format';
-import { volS3, commitDir, platformEmptyDir, tagsKey, copyObject, putObject, type VolS3 } from './s3';
+import { volS3, volStorageFingerprint, commitDir, platformEmptyDir, tagsKey, copyObject, putObject, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed } from './meta';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { headKey, notifyVol } from './events';
+import { scheduleDriveSync } from './driveSync';
 
 type Tx = any;
 const GIB = 1024 ** 3;
@@ -66,6 +67,7 @@ export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
     id: v.id, name: v.name, kind: 'volume', temporary: v.temporary, head_commit_id: v.headCommitId,
     size_limit_bytes: Number(v.maxBytes ?? v.sizeGb * GIB), logical_bytes: Number(v.logicalBytes),
     unique_bytes: Number(v.uniqueBytes), file_count: Number(v.fileCount), region: publicRegionForDatacenter(v.region) ?? v.region,
+    sync_mode: (v.syncMode ?? 'git') as SyncMode,
     forked_from: v.forkedFromVolumeId ? { volume_id: v.forkedFromVolumeId, commit_id: v.forkedFromCommitId } : null,
     created_at: iso(v.createdAt), updated_at: iso(v.updatedAt ?? v.createdAt), last_commit_at: iso(v.lastCommitAt),
     live_mounts: liveMounts,
@@ -192,8 +194,16 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  * — no block is written. 503 until that empty image exists on the chosen
  * object store (the first create on a fresh deployment kicks off its build).
  */
+export type SyncMode = 'drive' | 'git';
+
+/** A sync_mode from a request: absent is drive, the default for new volumes. */
+export function parseSyncMode(v: unknown): SyncMode | null {
+  if (v === undefined || v === null || v === '') return 'drive';
+  return v === 'drive' || v === 'git' ? v : null;
+}
+
 export async function createVolume(orgId: string, opts: {
-  name?: string | null; temporary?: boolean; author: Author;
+  name?: string | null; temporary?: boolean; author: Author; syncMode?: SyncMode;
   /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
   legacyHandoff?: LegacyHandoff;
 }): Promise<VolumeRecord> {
@@ -203,8 +213,11 @@ export async function createVolume(orgId: string, opts: {
     throw new VolConflict(400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
   }
   const s3 = requireS3();
-  const gw = await pickGatewayHost(null);
-  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host is available; retry shortly', { retry_after: 5 });
+  // The empty-image receipt belongs to the host's object store, but the CP
+  // performs the copy. Both must name the SAME store and namespace; accepting
+  // any healthy host turned namespace drift into a CopyObject 500.
+  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg));
+  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
   const sizeGiB = volLimits(orgId).volMaxGiB;
   const empty = await emptyImage(gw.fingerprint, sizeGiB);
   if (!empty) {
@@ -225,7 +238,7 @@ export async function createVolume(orgId: string, opts: {
       const now = new Date();
       const [v] = await tx.insert(volumes).values({
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null,
+        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: opts.syncMode ?? 'drive',
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
         temporary, tempHeartbeatAt: temporary ? now : null, volFormat: 1, updatedAt: now,
       }).returning();
@@ -263,7 +276,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       const gib = Math.ceil(Number(at.sizeBytes) / GIB);
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: null,
+        sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: 1, updatedAt: now,
       }).returning();
@@ -298,6 +311,7 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
   });
   void writeCommitJson(row);
   notifyVol(headKey(vol.id));
+  void scheduleDriveSync(vol.id);
   return row;
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -29,6 +30,8 @@ import (
 // — podman's own "while running runtime: exit status 100" wrapper, or the RUN
 // command echoed back in full.
 var buildErrorPatterns = []*regexp.Regexp{
+	// The rootfs builder's explicit refusal must beat echoed Dockerfile source.
+	regexp.MustCompile(`(?m)^ERROR:\s+\S.*$`),
 	// apt/dpkg speak first: they name the package, and they are what most
 	// Dockerfile RUN steps are doing when they fail.
 	regexp.MustCompile(`(?m)^(?:E|Err):\s+\S.*$`),
@@ -49,6 +52,24 @@ const buildDetailMaxBytes = 240
 // print several `E:` lines and the last is the one it died on, but an apt error
 // always beats podman's wrapper regardless of which came later in the stream.
 func buildFailureDetail(logs string) string {
+	// A RUN instruction can contain error strings without ever executing them.
+	lines := strings.Split(logs, "\n")
+	output := lines[:0]
+	for _, line := range lines {
+		if !echoedBuildStep.MatchString(strings.TrimSpace(line)) {
+			output = append(output, line)
+		}
+	}
+	logs = strings.Join(output, "\n")
+	// Podman's commit wrapper echoes the entire RUN step before the cause.
+	// Taking its first 240 bytes hid ENOSPC, even though it was in the log.
+	if i := strings.LastIndex(strings.ToLower(logs), "no space left on device"); i >= 0 {
+		start := strings.LastIndex(logs[:i], "\n") + 1
+		if i-start > buildDetailMaxBytes-40 {
+			start = i - (buildDetailMaxBytes - 40)
+		}
+		return trimBuildDetail(logs[start : i+len("no space left on device")])
+	}
 	for _, re := range buildErrorPatterns {
 		if m := re.FindAllString(logs, -1); len(m) > 0 {
 			if d := trimBuildDetail(m[len(m)-1]); d != "" {
@@ -57,6 +78,15 @@ func buildFailureDetail(logs string) string {
 		}
 	}
 	return ""
+}
+
+var echoedBuildStep = regexp.MustCompile(`(?i)^STEP\s+\d+/\d+:`)
+
+func rootfsBuildFailure(err error, output string) error {
+	if d := buildFailureDetail(redactSecrets(output)); d != "" {
+		return fmt.Errorf("rootfs build: %w — %s", err, d)
+	}
+	return fmt.Errorf("rootfs build: %w", err)
 }
 
 func trimBuildDetail(s string) string {

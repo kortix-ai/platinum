@@ -66,8 +66,12 @@ import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { PT_REGION } from '../cpRegion';
 import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
-import { residencyFor } from '../templateResidency';
-import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
+import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
+
+/** How long a client waits before retrying a create whose template is being copied to its region. */
+const TEMPLATE_COPY_RETRY_AFTER_S = 15;
+import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
+import { regionalCreate } from '../regionalCreate';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
@@ -88,7 +92,7 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -110,6 +114,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { claimAndEnqueueSandboxArchive } from '../sandboxArchiveAdmission';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -321,6 +326,47 @@ const SBX_NAME_MSG = 'name may contain letters, numbers, spaces, dots, underscor
 // callers (and the dashboard, which always sends the field) don't 400 on "".
 const sbxNameSchema = z.string().trim().min(1).max(SBX_NAME_MAX).regex(SBX_NAME_RE, SBX_NAME_MSG);
 
+/**
+ * PATCH /v1/sandboxes/:id/env body.
+ *
+ * A null value REMOVES that key; an absent key is left untouched. Merge rather
+ * than replace, so a caller that knows about one variable cannot silently drop
+ * every other variable the sandbox was created with.
+ */
+const SandboxEnvPatchBody = z.object({
+  env: z.record(z.string().nullable()),
+});
+
+/**
+ * Ceiling on the RESULT of a patch, not on the patch itself — otherwise a
+ * sequence of small patches walks past anything a single create could set.
+ * Matches the practical bound create is held to by SPAWN_BODY_MAX.
+ */
+const SANDBOX_ENV_MAX_BYTES = 256 * 1024;
+
+/**
+ * Apply an env patch to a sandbox's current envVars.
+ *
+ * MERGE, not replace: a null value removes that key, an absent key is left
+ * untouched. Replacing wholesale would mean a caller that knows about one
+ * variable silently drops every other variable the sandbox was created with —
+ * and for a sandbox whose env holds credentials, that is a box that can never
+ * authenticate again.
+ *
+ * Exported so the rule is tested directly rather than through a copy of it.
+ */
+export function mergeSandboxEnv(
+  current: Record<string, string>,
+  patch: Record<string, string | null>,
+): Record<string, string> {
+  const next: Record<string, string> = { ...current };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete next[k];
+    else next[k] = v;
+  }
+  return next;
+}
+
 // PATCH /v1/sandboxes/:id body. name is nullable: a blank/whitespace string or
 // explicit null clears the label (the id is displayed again).
 const RenameBody = z.object({
@@ -396,6 +442,13 @@ const CreateBody = z.object({
   auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
   auto_archive_days:  z.number().int().min(0).max(365).optional(),
   auto_delete_days:   z.number().int().min(0).max(365).optional(),
+  // Whether an inbound preview request may wake this sandbox when it is
+  // stopped or archived. Omitted = true (the historical behavior). false = only
+  // an explicit /start or /resume by the owner brings it back.
+  auto_resume:        z.boolean().optional(),
+  // Disposable CI jobs do not need periodic recovery snapshots. Opt-in field:
+  // omission preserves the existing 60-minute policy for every other caller.
+  backup_interval_min: z.number().int().min(0).max(43200).optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
   // Public region (e.g. 'eu-west' — see GET /v1/regions). Optional: absent →
   // inherit the template's region, else anywhere. Validated against the region
@@ -2077,6 +2130,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const throttled = await spawnThrottled(c, auth);
     if (throttled) return throttled;
     const raw = CreateBody.parse(await c.req.json());
+    const regional = await regionalCreate(c, raw, raw.region ?? undefined, !!raw.image);
+    if (regional) return regional;
 
     // Volumes: parsed and validated before anything is reserved. Resolving them
     // to images (and building a sub_path image) happens just before the spawn
@@ -2327,7 +2382,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       const { resolveImageSpecToTemplate } = await import('./templates');
       try {
-        const { templateId } = await resolveImageSpecToTemplate(raw.image, auth);
+        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth);
         raw.template = templateId;
       } catch (e) {
         return c.json({ error: 'inline-image build failed', detail: (e as Error).message }, 502);
@@ -2586,17 +2641,35 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       effectiveRegion,
     );
     if (!residency.resident) {
+      // Ask for the copy ourselves (templateResidency.ts requestResidency): a
+      // client that places by region must not need an operator for every
+      // template it builds. The copy runs in the background, so the answer is
+      // still a 409 — `replicating` with a retry hint — and the same request
+      // succeeds once the copy lands. Only a control plane that cannot copy
+      // (legacy template, or it lacks one of the buckets) keeps the old answer.
+      const auto = requestResidency(
+        { id: tpl.id, manifestS3Key: tpl.manifestS3Key ?? null, manifestS3Bucket: tpl.manifestS3Bucket ?? null, region: tpl.region ?? null },
+        residency,
+      );
+      const copying = auto === 'queued' || auto === 'copying' || residency.state === 'replicating';
+      const state = copying ? 'replicating' : residency.state;
+      if (copying) c.header('Retry-After', String(TEMPLATE_COPY_RETRY_AFTER_S));
       return c.json({
-        error: residency.state === 'replicating'
+        error: copying
           ? `template ${tpl.id} is being copied to region '${residency.region}' — retry shortly`
-          : residency.state === 'failed'
+          : state === 'failed'
             ? `template ${tpl.id} failed to copy to region '${residency.region}': ${residency.error ?? 'unknown error'}`
             : `template ${tpl.id} is not available in region '${residency.region}' yet`,
         code: 'template_not_resident',
         template: tpl.id,
         region: residency.region,
-        state: residency.state,
-        hint: `POST /internal/admin/templates/${tpl.id}/replicate?region=${residency.region} on that region's control plane, or create in the template's home region`,
+        state,
+        ...(copying ? { retry_after_s: TEMPLATE_COPY_RETRY_AFTER_S } : {}),
+        hint: copying
+          ? 'retry the same request; the copy runs on its own'
+          : state === 'failed'
+            ? `retry after ${Math.round(FAILED_RETRY_MS / 1000)}s to copy again, or create in the template's home region`
+            : `POST /internal/admin/templates/${tpl.id}/replicate?region=${residency.region} on that region's control plane, or create in the template's home region`,
       }, 409);
     }
     // The bucket the spawn payload names: the home bucket at home, the regional
@@ -2638,7 +2711,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Each mount resolved to the image it will serve. Before the transaction:
     // it may take a gateway round trip (a missing subdir, a sub_path image).
     let preparedMounts: PreparedMount[] = [];
-    let mountNeeds: { minVolV: number; volFingerprint: string | null } = { minVolV: 0, volFingerprint: null };
+    let mountNeeds: { minVolV: number; volFingerprint: string | null; preferHostId?: string | null } = { minVolV: 0, volFingerprint: null };
     if (mountSpecs.length) {
       try {
         // A template whose in-VM agent predates volumes would boot with the
@@ -2650,7 +2723,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             { template_id: tpl.id });
         }
         preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000 });
-        mountNeeds = mountPlacement(preparedMounts);
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
         if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
@@ -2928,6 +3001,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         autoStopMinutes:  body.auto_stop_minutes,
         autoArchiveDays:  body.auto_archive_days,
         autoDeleteDays:   body.auto_delete_days,
+        autoResume:       body.auto_resume ?? true,
+        backupIntervalMin: body.backup_interval_min ?? 60,
         lastActivityAt:   new Date(),
         language:         body.language ?? null,
         envVars:          body.envVars,
@@ -3496,6 +3571,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
     const paginated = c.req.query('paginated') === 'true';
+    const peers = sandboxListPeers(c);
+    const prefix = peers.length ? offset + limit : limit;
+    // Bound global offset scans instead of turning a large offset into an
+    // unbounded cross-region fetch. Local-only pagination retains its contract.
+    if (peers.length && prefix > 10_000) return c.json({ error: 'regional listing offset exceeds 10000 rows', code: 'pagination_limit' }, 400);
+    const regionalPages = peers.length ? regionalSandboxPages(c, peers, prefix) : Promise.resolve([]);
     // Org scoping. Default for everyone (admin or not) is the active org so
     // the dashboard's org switcher actually changes the visible list. Admins
     // can ask for cross-org explicitly via ?org_id=<id> (specific org) or
@@ -3539,10 +3620,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
-    const rows = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
+    const rows = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where)
+      .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id)).limit(prefix).offset(peers.length ? 0 : offset);
     // Inline-resolve template name for the UI (avoids a separate round-trip per
-    // page render). Bounded to the page (≤200 rows) so a single batched select
-    // is fine.
+    // page render). One batched lookup covers the local page or regional prefix.
     if (rows.length) {
       const tplIds = [...new Set(rows.map(r => r.templateId).filter((v): v is string => !!v))];
       if (tplIds.length) {
@@ -3553,26 +3634,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const out = (rows as any[]).map(withPublicRegion);
 
-    // ?regions=all — the whole fleet from one endpoint. The index is regional
-    // (db/ownership.ts), so a list served here is a list of what is HERE: the
-    // dashboard, which hits one origin, saw zero US sandboxes while the US
-    // region was running them. With this, the other regions are asked the same
-    // question in parallel and their rows are merged (regionFanout.ts).
-    //
-    // Opt-in, because the default shape is an SDK contract and because a caller
-    // that only wants its own region should not pay a cross-ocean round trip.
-    // `unavailable` is always reported rather than swallowed: a fleet view that
-    // silently drops a region looks exactly like a region with nothing in it.
-    if (wantsAllRegions(c) && fanoutPossible()) {
-      const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
-      const merged = mergeRows(out as any[], replies, { limit, sortKey: 'created_at' });
-      if (!paginated) return c.json(merged.rows);
+    // Multi-region organizations see one list automatically, preserving the
+    // existing response shape. EU-only organizations stay local. regions=local
+    // opts out; regions=all explicitly discovers every region. Never hide a
+    // failed peer behind what looks like an empty regional inventory.
+    if (peers.length) {
+      const replies = await regionalPages;
+      const merged = mergeRows(out as any[], replies, { sortKey: 'createdAt' });
+      const page = merged.rows.slice(offset, offset + limit);
+      if (merged.unavailable.length) c.header('x-pt-unavailable-regions', merged.unavailable.map(r => r.region).join(','));
+      if (!paginated) return c.json(page);
       const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
       const localTotal = Number(count ?? 0);
-      const remote = replies.reduce((n, r) => n + r.rows.length, 0);
+      const remote = replies.reduce((n, r) => n + (r.ok ? r.total ?? 0 : 0), 0);
       return c.json({
-        rows: merged.rows, total: localTotal + remote, offset, limit,
-        has_more: merged.rows.length >= limit,
+        rows: page, total: localTotal + remote, offset, limit,
+        has_more: offset + page.length < localTotal + remote,
         regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable },
       });
     }
@@ -3658,22 +3735,140 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(mounts ? { ...withPublicRegion(fresh), volume_mounts: mounts } : withPublicRegion(fresh));
   })
 
-  // PATCH /v1/sandboxes/:id — update mutable sandbox fields. Today only `name`
-  // (the display label). Pass name:null or "" to clear it (the id is shown
-  // again). 409 if the name is already used by another active sandbox in the org.
+  /**
+   * PATCH /v1/sandboxes/:id/env — change a sandbox's envVars after create.
+   *
+   * WHY THIS EXISTS. `envVars` was settable only at create, and nothing could
+   * change it afterwards: `/start` and `/resume` take an empty body and
+   * `PATCH /:id` takes only `name`. That made a sandbox's environment immutable
+   * for its entire life, which is fine until one of those values is a
+   * CREDENTIAL that has to be rotated.
+   *
+   * Reported by Kortix, 2026-09-28, with a measured failure. Their control
+   * plane rotates a sandbox's API token, writes the new value into the guest at
+   * runtime, and records it. The guest accepts it while it is running. Then the
+   * sandbox cold-boots, host-agent rewrites /etc/pt-env from THIS column (see
+   * the cold-boot envVars comment in the spawn path), pt-init seeds
+   * /etc/environment from that file, and the guest comes back holding the
+   * ORIGINAL create-time token. Their control plane is now signing with a token
+   * the guest will never accept, and no retry can fix it: every boot re-asserts
+   * the old value. Healthy sandboxes, permanently unreachable.
+   *
+   * WHAT THIS DOES NOT DO. It does not touch a RUNNING guest: a process reads
+   * its environment once, at exec. The new value lands in /etc/pt-env on the
+   * next cold boot, exactly like a create-time value, and the response says so
+   * rather than implying the change is live.
+   *
+   * MERGE, not replace. A key set to null is removed; keys not mentioned are
+   * left alone. Replacing wholesale would make a partial caller silently drop
+   * every value it did not happen to know about.
+   */
+  .patch('/:id/env', async (c) => {
+    const { sbx, auth, id } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+
+    let body: { env: Record<string, string | null> };
+    try {
+      body = SandboxEnvPatchBody.parse(await c.req.json());
+    } catch (e: any) {
+      return c.json(
+        { error: 'invalid body', code: 'invalid_env', detail: e?.errors?.[0]?.message ?? 'env must be an object of string or null values' },
+        400,
+      );
+    }
+
+    const next = mergeSandboxEnv((sbx.envVars ?? {}) as Record<string, string>, body.env);
+
+    // The SAME gates create applies. A value that could not be set at create
+    // must not become settable by patching it in afterwards.
+    const trustEnvConflicts = secretTrustEnvConflicts(next);
+    if (trustEnvConflicts.length) {
+      return c.json({
+        error: 'a sandbox with org secrets cannot override the host-managed TLS trust environment',
+        code: 'secret_tls_env_conflict',
+        conflicts: trustEnvConflicts,
+      }, 409);
+    }
+    const rejectedEnv = rejectedCellEnvKeys(sbx.runtime ?? DEFAULT_RUNTIME, next);
+    if (rejectedEnv.length) {
+      return c.json({
+        error: `runtime '${sbx.runtime ?? DEFAULT_RUNTIME}' manages its own object storage; these envVars are not accepted: ${rejectedEnv.join(', ')}`,
+        code: 'runtime_manages_storage',
+        keys: rejectedEnv,
+      }, 409);
+    }
+    // Same ceiling the create body is held to, applied to the RESULT so a
+    // sequence of small patches cannot walk past what one create could set.
+    const nextBytes = Buffer.byteLength(JSON.stringify(next), 'utf8');
+    if (nextBytes > SANDBOX_ENV_MAX_BYTES) {
+      return c.json({
+        error: `envVars would be ${nextBytes} bytes, over the ${SANDBOX_ENV_MAX_BYTES} byte limit`,
+        code: 'env_too_large',
+        bytes: nextBytes,
+        limit: SANDBOX_ENV_MAX_BYTES,
+      }, 413);
+    }
+
+    await db.update(sandboxes).set({ envVars: next }).where(eq(sandboxes.id, id));
+    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
+    // Keys only, never values: this column holds credentials.
+    await audit(auth, 'sandbox.env_update', id, c, {
+      set: Object.keys(body.env).filter((k) => body.env[k] !== null).sort(),
+      removed: Object.keys(body.env).filter((k) => body.env[k] === null).sort(),
+    });
+
+    // Never echo values back — this column holds credentials. Keys only, the
+    // same shape `withPublicRegion` already exposes as `env_var_keys`.
+    return c.json({
+      id,
+      env_var_keys: Object.keys(next).sort(),
+      applies: sbx.state === 'running' || sbx.state === 'starting' ? 'next_cold_boot' : 'next_start',
+      detail:
+        sbx.state === 'running' || sbx.state === 'starting'
+          ? 'the running guest keeps the environment it was exec\'d with; this lands on its next cold boot'
+          : 'this lands when the sandbox next starts',
+    });
+  })
+
+  // PATCH /v1/sandboxes/:id — update mutable sandbox fields:
+  //   name         the display label. null or "" clears it (the id is shown
+  //                again). 409 if another active sandbox in the org uses it.
+  //   auto_resume  whether an inbound preview request may wake the sandbox
+  //                while it is stopped or archived.
+  // A field that is absent is left alone. The one exception is a body that
+  // names neither field: that has always cleared the name, and still does.
   .patch('/:id', async (c) => {
     const { sbx, auth, id } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    let parsed: { name: string | null };
+    let body: Record<string, unknown>;
     try {
-      parsed = RenameBody.parse(await c.req.json());
+      const raw = await c.req.json();
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('body must be a JSON object');
+      body = raw as Record<string, unknown>;
     } catch (e: any) {
-      return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.errors?.[0]?.message ?? SBX_NAME_MSG }, 400);
+      return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.message ?? SBX_NAME_MSG }, 400);
     }
-    const newName = parsed.name; // already trimmed; '' coerced to null by the schema
-    // No-op rename — return the current row unchanged (idempotent PATCH).
-    if (newName === (sbx.name ?? null)) return c.json(withPublicRegion(sbx as any));
-    if (newName) {
+    let autoResume: boolean | undefined;
+    if ('auto_resume' in body) {
+      if (typeof body.auto_resume !== 'boolean') {
+        return c.json({ error: 'invalid body', code: 'invalid_auto_resume', detail: 'auto_resume must be true or false' }, 400);
+      }
+      autoResume = body.auto_resume;
+    }
+    const renames = 'name' in body || autoResume === undefined;
+    let newName: string | null = sbx.name ?? null;
+    if (renames) {
+      try {
+        newName = RenameBody.parse({ name: body.name }).name; // trimmed; '' coerced to null
+      } catch (e: any) {
+        return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.errors?.[0]?.message ?? SBX_NAME_MSG }, 400);
+      }
+    }
+    const nameChanges = renames && newName !== (sbx.name ?? null);
+    const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
+    // Nothing to change — return the current row unchanged (idempotent PATCH).
+    if (!nameChanges && !autoResumeChanges) return c.json(withPublicRegion(sbx as any));
+    if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
         eq(sandboxes.name, newName),
@@ -3682,8 +3877,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       )).limit(1);
       if (dupe) return c.json({ error: `name '${newName}' is already in use by another active sandbox in this org`, code: 'name_taken', name: newName }, 409);
     }
+    const patch: { name?: string | null; autoResume?: boolean } = {};
+    if (nameChanges) patch.name = newName;
+    if (autoResumeChanges) patch.autoResume = autoResume;
     try {
-      await db.update(sandboxes).set({ name: newName }).where(eq(sandboxes.id, id));
+      await db.update(sandboxes).set(patch).where(eq(sandboxes.id, id));
     } catch (e: any) {
       // Backstop for the rename-vs-rename / rename-vs-create race (no advisory
       // lock on this path): the partial unique index turns a collision into a
@@ -3693,8 +3891,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       throw e;
     }
-    fireForget('audit', audit(auth, 'sandbox.rename', id, c));
-    return c.json(withPublicRegion({ ...sbx, name: newName } as any));
+    invalidateSbx(id);
+    if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
+    if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
+    return c.json(withPublicRegion({ ...sbx, ...patch } as any));
   })
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
@@ -4776,12 +4976,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
-    await db.update(sandboxes).set({ state: 'archiving' }).where(eq(sandboxes.id, id));
+    const commandId = sbx.hostId && await claimAndEnqueueSandboxArchive(db, { sandboxId: id, hostId: sbx.hostId });
+    if (!commandId) return c.json({ error: 'archive already in progress or placement changed', code: 'in_progress' }, 409);
     invalidateSbx(id);
-    await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.archive',
-      payload: { sandboxId: id },
-    });
     await audit(auth, 'sandbox.archive', id, c);
     return c.json({ id, state: 'archiving' });
   })
@@ -5191,8 +5388,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // captures CPUID flags, and restoring on a host with a different
     // microarchitecture fails with `CpuidCheckCompatibility`. Verified in
     // vivo (h1 ≠ h2 microarch → unarchive→start = failed-start). Fall back
-    // to the scheduler ONLY if the original host is gone/unhealthy AND
-    // there's an S3 key (otherwise the .tar.zst is host-local).
+    // to the scheduler if the original host is unavailable or its guest IP
+    // has been reused, and there's an S3 key to restore elsewhere.
     const needsUnarchive = !!sbx.archiveS3Key
       && (sbx.state === 'archived' || sbx.state === 'failed-start');
     if (needsUnarchive) {
@@ -5207,7 +5404,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
           && hostMeetsVol(origHost, volNeeds);
-        if (!origAlive) {
+        const ipConflict = isGuestIpConflict(sbx.errorMessage) || (!!sbx.internalIp && (await db.select({ id: sandboxes.id })
+          .from(sandboxes).where(and(
+            eq(sandboxes.hostId, sbx.hostId), eq(sandboxes.internalIp, sbx.internalIp),
+            ne(sandboxes.id, id), sqlExpr`${sandboxes.deletedAt} IS NULL`,
+            inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
+          )).limit(1)).length > 0);
+        if (!origAlive || ipConflict) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
             // memory snapshot (stop-snap), so unarchive→start does --restore
@@ -5217,7 +5420,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // host and fails-start. null family (legacy host) = no pin.
             // Restore stays in-region — the S3 archive is region-local (see
             // /restore-from-backup). No-op on a single-region fleet.
-            const sched = await schedule({
+            const sched = await scheduleAvoidingGuestIp({
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
               gpus: sbx.gpus ?? 0,
               region: normalizeToPublicRegion(sbx.region) ?? undefined,
@@ -5226,9 +5429,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               family: origHost?.family || null,
               requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV, ...volNeeds,
-            });
+              excludeHostIds: [sbx.hostId], requireS3Configured: true,
+              capacityReconcileExcludeSandboxId: id,
+            }, sbx, 'unarchive');
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
+          if (targetHostId === sbx.hostId && ipConflict) {
+            // The source is known to refuse. Keep the durable archive retryable
+            // instead of downloading it there and spending a failed start.
+            await db.update(sandboxes).set({ state: sbx.state }).where(and(
+              eq(sandboxes.id, id), eq(sandboxes.hostId, sbx.hostId),
+              inArray(sandboxes.state, ['starting', 'unarchiving']), sqlExpr`${sandboxes.deletedAt} IS NULL`,
+            ));
+            invalidateSbx(id);
+            return c.json({
+              error: 'no compatible host currently has enough capacity to restore this archive without its source IP conflict',
+              code: 'relocation_unavailable', state: sbx.state,
+            }, 503);
+          }
         }
       }
       await db.transaction(async (tx) => {
@@ -6410,6 +6628,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
       : (await loadSbx(c)).sbx;
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A host key reaches this route only from the edge's auto-resume: an
+    // inbound preview request found the sandbox stopped. The owner turned that
+    // off, so the edge may not wake it. 403 is one of the statuses the edge
+    // treats as a definitive refusal (apps/edge/src/autoResume.ts REFUSED), so
+    // it answers the request at once instead of polling for a start that will
+    // never come. The owner's own /start and /resume are unaffected.
+    if (auth?.role === 'host' && sbx.autoResume === false) {
+      return c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx.state }, 403);
+    }
+    // A competing resume can observe the winner's claim during loadSbx, before
+    // reaching our own UPDATE. Report the same typed conflict in both windows.
+    if (['starting', 'unarchiving', 'migrating'].includes(sbx.state)) {
+      return c.json({ error: 'resume already in progress', code: 'in_progress', state: sbx.state }, 409);
+    }
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
     }
