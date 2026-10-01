@@ -68,6 +68,7 @@ const MergeBody = z.object({
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   jobs: z.array(z.object({ jobId: z.string().min(1).max(64), overwritten: z.array(Report).max(1000).default([]), skipped: z.array(Report).max(1000).default([]) })).min(1).max(64),
   stats: z.record(z.unknown()).default({}),
+  unchanged: z.boolean().default(false),
 });
 
 type Authority = { kind: 'mount'; mount: typeof volumeMounts.$inferSelect; sandboxDeleted: boolean } | { kind: 'gateway' };
