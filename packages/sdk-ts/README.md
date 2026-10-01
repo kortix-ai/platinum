@@ -97,36 +97,7 @@ Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `Forbidden
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (async iterator of change events) |
 | Networking | `expose(port, {public, ttlSeconds})` · `unexpose` · `exposedUrl` · `revokeExposeToken` · `setEgressPolicy` · `addSshKeys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
-| Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `volumes.*` (create/getOrCreate/list/get/delete/attach/detach) · `regions.list` · `me()` · `health.check` |
-
-### JuiceFS Shared Volumes
-
-When `features.juicefsVolumesEnabled` is enabled for the organization:
-
-```ts
-// Returns the volume named "data", creating it (and waiting for it) if absent.
-const vol = await dn.volumes.getOrCreate('data', { type: 'shared', driver: 'juicefs', sizeGiB: 20, inode_quota: 100_000 });
-await dn.volumes.attach(vol.id, sbx.id, { mountPath: '/mnt/data' });
-
-// Choose the key yourself when a retry must be safe across process restarts.
-await dn.volumes.resize(vol.id, 40, { idempotencyKey: `resize-${vol.id}-40` });
-```
-
-Every lifecycle write sends an `Idempotency-Key`. The SDK generates one per call
-when you pass none and never retries on its own. If a call fails with an unknown
-outcome (lost response, timeout, 5xx), the key it sent is on the error as
-`err.idempotencyKey`: resend it with `{ idempotencyKey: err.idempotencyKey }` to
-recover the same operation instead of starting a second one. Pass your own
-`{ idempotencyKey }` when a retry must survive a process restart or comes from
-your own retry loop. `volumes.sync.barrier(id)` returns the key it used as
-`idempotency_key` on the receipt. Durable operations are read with
-`volumes.operations.get/wait` without resubmitting.
-`snapshots.restore` is fork-only and returns its target volume id. The complete
-cross-client contract is in [the JuiceFS client parity guide](../../docs/juicefs-client-parity.md).
-When `juicefsGitWorkspacesEnabled` is discovered, `volumes.git` exposes the
-public Git project/workspace lifecycle and project usage reconciliation. Git
-reads are a content-or-`{ pending: true, error }` union and never surface an
-internal command id, repository path, remote, gitdir, or credential.
+| Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `regions.list` · `me()` · `health.check` |
 
 Watch for file changes:
 

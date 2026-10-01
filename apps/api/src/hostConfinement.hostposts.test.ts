@@ -88,6 +88,23 @@ describe('the allowlist is still a deny-by-default list', () => {
     expect(hostConfinementDenial(HOST_AUTH, 'POST', '/v1/orgs')).not.toBeNull();
   });
 
+  test('the volume routes vold builds from a prefix are allowed, each for its one method', () => {
+    // vol_cp.go joins "/internal/hosts/%s/vol/" with a format per call, so the
+    // literal scan above never sees these paths.
+    const base = '/internal/hosts/host_abc/vol';
+    const posts = ['intents', 'intents/vi_1/release', 'commits', 'mounts/vm_1/report', 'merges/complete',
+      'commits/vc_1/meta-flushed', 'blocks/flushed'];
+    for (const p of posts) {
+      expect(hostConfinementDenial(HOST_AUTH, 'POST', `${base}/${p}`), p).toBeNull();
+      expect(hostConfinementDenial(HOST_AUTH, 'GET', `${base}/${p}`), p).not.toBeNull();
+    }
+    for (const kind of ['image', 'index', 'maps', 'idx']) {
+      expect(hostConfinementDenial(HOST_AUTH, 'GET', `${base}/meta/${kind}/${'a'.repeat(64)}`)).toBeNull();
+      expect(hostConfinementDenial(HOST_AUTH, 'POST', `${base}/meta/${kind}/${'a'.repeat(64)}`)).not.toBeNull();
+    }
+    expect(hostConfinementDenial(HOST_AUTH, 'GET', `${base}/mounts/vm_1/head`)).toBeNull();
+  });
+
   test('the two degradation reporters are allowed, and only for POST', () => {
     const base = '/internal/hosts/host_abc/sandboxes/sbx_1';
     for (const ep of ['no-stop-snapshot', 'prefault-ram-discarded']) {

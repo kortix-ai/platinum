@@ -300,6 +300,18 @@ export function shouldForceCollection(a: {
 export const HEAP_SNAPSHOT_AT_BYTES = parseBytesEnv('PT_HEAP_SNAPSHOT_AT_BYTES', 2.5 * 1024 ** 3);
 export const HEAP_SNAPSHOT_MIN_INTERVAL_MS = 60 * 60_000;
 export const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+
+/**
+ * The same directory, resolved per call.
+ *
+ * HEAP_SNAPSHOT_DIR freezes the env at module load, which is right for the
+ * watcher (one process, one directory, decided at boot) and wrong for anything
+ * that wants to point a single snapshot somewhere else — a test, or an
+ * operator with a bigger disk mounted after the fact.
+ */
+export function heapSnapshotDir(): string {
+  return process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+}
 export const HEAP_SNAPSHOT_KEEP = 3;
 
 function parseBytesEnv(name: string, dflt: number): number {
@@ -307,10 +319,47 @@ function parseBytesEnv(name: string, dflt: number): number {
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
 }
 
-export function shouldSnapshotHeap(a: { externalBytes: number; now: number; lastAt: number; enabled?: boolean }): boolean {
+/**
+ * How close to the handover line RSS must be for the snapshot to be worth
+ * taking on RSS alone.
+ *
+ * WHY AN RSS ARM EXISTS AT ALL. The external-bytes trigger catches a pile of
+ * ArrayBuffers, which is one way a CP fills up and the one this file was
+ * written for. It is not the only way, and it does not catch the leak prod has
+ * now: measured 2026-09-23, external held at ~48% of RSS the whole way up, so a
+ * process walking 0.6 GB -> 3.5 GB in ~23 minutes tops out near 1.6 GB
+ * external — under the 2.5 GB gate, every single cycle. The CP handed itself
+ * over roughly 62 times that day (the comment above calls 48/day "a bug that
+ * must be found") and never once wrote the snapshot that would name the holder.
+ * heapHolders.ts was ready to answer the question and was never given an input.
+ *
+ * 0.9 of the handover trigger, not of the cgroup limit: the snapshot is only
+ * diagnostically interesting when the process is about to be replaced, and
+ * taking it just BEFORE the swap puts the walk's event-loop pause in a window
+ * the handover was going to cost anyway — the same trade the interval comment
+ * above already accepts.
+ */
+export const HEAP_SNAPSHOT_AT_HANDOVER_FRACTION = 0.9;
+
+export function shouldSnapshotHeap(a: {
+  externalBytes: number;
+  now: number;
+  lastAt: number;
+  enabled?: boolean;
+  /** cgroup memory.current. Absent from an older caller, which keeps external-only behaviour. */
+  rssBytes?: number;
+  /** handoverTrigger(limitBytes).triggerBytes for this process. */
+  handoverTriggerBytes?: number;
+}): boolean {
   if (a.enabled === false) return false;
-  if (a.externalBytes < HEAP_SNAPSHOT_AT_BYTES) return false;
-  return a.now - a.lastAt >= HEAP_SNAPSHOT_MIN_INTERVAL_MS;
+  // The interval is the cost control and governs BOTH arms, so it is checked
+  // once, first, rather than duplicated into each.
+  if (a.now - a.lastAt < HEAP_SNAPSHOT_MIN_INTERVAL_MS) return false;
+  if (a.externalBytes >= HEAP_SNAPSHOT_AT_BYTES) return true;
+  const rss = a.rssBytes, trig = a.handoverTriggerBytes;
+  if (Number.isFinite(rss) && Number.isFinite(trig) && (trig as number) > 0
+      && (rss as number) >= (trig as number) * HEAP_SNAPSHOT_AT_HANDOVER_FRACTION) return true;
+  return false;
 }
 
 /** Take the snapshot, write it, prune to the newest HEAP_SNAPSHOT_KEEP. Returns the path or null. */
@@ -903,7 +952,10 @@ export function startMemoryWatch(): void {
         lastForcedGcAt = now;
         await forceCollection(fc.reason, { external: heap.external, rss: m.usedBytes });
       }
-      if (shouldSnapshotHeap({ externalBytes: heap.external, now, lastAt: lastHeapSnapshotAt })) {
+      if (shouldSnapshotHeap({
+          externalBytes: heap.external, now, lastAt: lastHeapSnapshotAt,
+          rssBytes: m.usedBytes, handoverTriggerBytes: handoverTrigger(m.limitBytes).triggerBytes,
+        })) {
         lastHeapSnapshotAt = now;
         await writeHeapSnapshot();
       }

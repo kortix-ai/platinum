@@ -22,7 +22,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled, sharedVolumesEnabled, juicefsVolumesEnabled, juicefsGitWorkspacesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled } from '../config';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -131,7 +131,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
       passwordResetEnabled: !!process.env.PT_SMTP_URL,
-      // Mailtrap configured → invites are emailed. When false, the dashboard
+      // An email provider configured → invites are emailed. When false, the dashboard
       // shows the copy-link fallback instead of promising "we emailed them".
       emailEnabled: emailEnabled(),
       oauthProviders,
@@ -207,19 +207,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
       appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
-      // Persistent volumes (flags.volumes_enabled) — gates the dashboard Volumes tab.
-      volumesEnabled: volumesEnabled(auth.orgId, auth.role === 'admin'),
-      // Gated Shared Volumes require both volume master flags and an
-      // explicit organization opt-in. The dashboard uses this independently
-      // from volumesEnabled so Local Volumes remain available when Shared is off.
-      sharedVolumesEnabled: sharedVolumesEnabled(auth.orgId, auth.role === 'admin'),
-      // JuiceFS is a separate development-only Shared Volume product. It does
-      // not inherit object-FUSE access just because sharedVolumesEnabled is on.
-      juicefsVolumesEnabled: juicefsVolumesEnabled(auth.orgId, auth.role === 'admin'),
-      // This is an organization/configuration gate only. The dashboard still
-      // requires a fresh Git-capable host before it exposes or calls the Git
-      // workspace surface.
-      juicefsGitWorkspacesEnabled: juicefsGitWorkspacesEnabled(auth.orgId, auth.role === 'admin'),
+      // Volumes v1 (flags.volumes_enabled + flags.vol_v1_enabled / the org's
+      // volV1 override) — gates the dashboard Volumes tab. The same predicate
+      // every /v1/volumes route answers 404 behind.
+      volV1Enabled: volV1Enabled(auth.orgId),
       // The `cell` runtime (flags.cell_runtime_enabled) — gates the dashboard
       // Workers tab. Read with the SAME cfgBool the create path refuses on
       // (api/sandboxes.ts), so the tab and the 501 cannot disagree: before this,
@@ -775,12 +766,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // not already a member of (a stale pending row shouldn't nag someone who joined
   // via link). Available to any user-scoped session (no owner/admin gate — these
   // are the caller's own invites).
+  //
+  // Unverified addresses see nothing. Email/password signup never proves the
+  // address, and an invited email is allowed to sign up, so without this anyone
+  // could register as an invitee and read the invite id (the accept code) off
+  // this list. An unverified invitee joins through the link instead: the id in
+  // it only ever reached the addressee.
   .get('/orgs/invites/received', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    const [u] = await db.select({ email: bauthUser.email })
+    const [u] = await db.select({ email: bauthUser.email, emailVerified: bauthUser.emailVerified })
       .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
-    if (!u) return c.json([]);
+    if (!u || !u.emailVerified) return c.json([]);
     const rows = await db.execute<any>(sql`
       SELECT i.id,
              i.organization_id AS "orgId",
@@ -804,13 +801,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //
   // Exists because the dashboard badge only ever needed a count, and was paying
   // for the full joined list (org names, inviter identities) on every session
-  // refresh to render one integer.
+  // refresh to render one integer. Same unverified-email rule as the list.
   .get('/orgs/invites/received/count', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    const [u] = await db.select({ email: bauthUser.email })
+    const [u] = await db.select({ email: bauthUser.email, emailVerified: bauthUser.emailVerified })
       .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
-    if (!u) return c.json({ count: 0 });
+    if (!u || !u.emailVerified) return c.json({ count: 0 });
     const rows = await db.execute<any>(sql`
       SELECT count(*)::int AS n
         FROM bauth_invitation i

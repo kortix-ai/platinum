@@ -343,7 +343,6 @@ async function startVerifications(): Promise<void> {
             vsockCid: placement.vsockCid,
             kernelPath: tpl.kernel_path,
             rootfsPath: tpl.rootfs_path,
-            volumes: [],
             envVars: {},
             templateId: tpl.id,
             manifestS3Key: tpl.manifest_s3_key,

@@ -19,8 +19,8 @@
 //
 // The list is exhaustive against the host-agent as of this commit: every
 // host→CP call is a POST under /internal/ (hosts/host-agent/cmd/host-agent,
-// via postJSON/postJSONTimeout, plus one raw request for the vsock cert).
-// There are no GETs and no /v1/* calls. If you add a host→CP call, add it
+// via postJSON/postJSONTimeout, plus one raw request for the vsock cert),
+// except the volume head long-poll and metadata fallback, which are GETs. If you add a host→CP call, add it
 // here in the same PR or the agent will 403 in production.
 
 // A pattern segment starting with ':' matches exactly one non-empty path
@@ -77,17 +77,23 @@ const ALLOWED: Route[] = [
   // does NOT fail loudly — the host leaves every recovered sandbox marked
   // unhydrated and every substituting request for it fails closed, forever.
   'POST /internal/hosts/:hostId/egress-policies',
-  // Quota-aware Shared Volume writer protocol. These remain additionally
-  // bound to the caller's own host id and attachment/capability generation.
-  'POST /internal/hosts/:hostId/shared-volume-rw/open',
-  'POST /internal/hosts/:hostId/shared-volume-rw/activate',
-  'POST /internal/hosts/:hostId/shared-volume-rw/reserve',
-  'POST /internal/hosts/:hostId/shared-volume-rw/commit',
-  'POST /internal/hosts/:hostId/shared-volume-rw/abort',
-  'POST /internal/hosts/:hostId/shared-volume-rw/recover',
-  'POST /internal/hosts/:hostId/shared-volume-rw/close',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
+  // Volumes v1 (vold and the volume gateway). Each handler additionally pins
+  // the caller to the mount it owns or the volume it is the gateway for. The
+  // head long-poll is a GET; it is also served as a POST for helpers that only post.
+  'POST /internal/hosts/:hostId/vol/intents',
+  'POST /internal/hosts/:hostId/vol/intents/:intentId/release',
+  'POST /internal/hosts/:hostId/vol/commits',
+  'GET /internal/hosts/:hostId/vol/mounts/:mountId/head',
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
+  'POST /internal/hosts/:hostId/vol/merges/complete',
+  // Fast commits (vol_v >= 2): inline metadata flushed, fast-acked blocks
+  // flushed, and the metadata read fallback (a GET).
+  'POST /internal/hosts/:hostId/vol/commits/:commitId/meta-flushed',
+  'POST /internal/hosts/:hostId/vol/blocks/flushed',
+  'GET /internal/hosts/:hostId/vol/meta/:kind/:sha',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

@@ -17,7 +17,7 @@
 
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
-import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, storageNodeBootstrapTokens, auditEvents } from './db/schema';
+import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
@@ -186,11 +186,7 @@ export type AuthCtx = {
   //   'org'   — everyone else.
   // 'host' exists precisely so the ~68 `role === 'admin'` checks fail CLOSED
   // for a stolen host key without each one needing to remember `&& !hostId`.
-  //   'storage' — a machine credential belonging to ONE storage node (a
-  //             `storage:*`-scoped key bound to api_keys.storage_node_id, or a
-  //             single-use `stok_` enrollment token). Same posture as 'cache':
-  //             confined by storageConfinement, fails every admin gate.
-  role: 'admin' | 'host' | 'cache' | 'storage' | 'org';
+  role: 'admin' | 'host' | 'cache' | 'org';
   orgRole?: 'owner' | 'admin' | 'member';
   // API-key permission scopes (see scopes.ts). Set for user-minted pt_live_
   // keys AND for host keys (which carry their literal ['host:*'], matching no
@@ -217,11 +213,6 @@ export type AuthCtx = {
   // Structural identity for a `cache:*` machine credential. Never inferred
   // from a display name; registration stamps api_keys.cache_node_id once.
   cacheNodeId?: string;
-  // Structural identity for a `storage:*` machine credential, on the same
-  // terms: stamped once by /internal/storage-nodes/register, never derived
-  // from `name`, and the thing the heartbeat route pins a beat to so one
-  // node's key cannot report as another's.
-  storageNodeId?: string;
   // Set when a platform admin is impersonating this session's user (better-auth
   // admin plugin stamps bauth_session.impersonated_by). Audit rows written
   // during impersonation carry it in metadata so "who really did this" is
@@ -247,7 +238,7 @@ export type AuthCtx = {
  */
 export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user'): Promise<AuthCtx | null> {
   if (!token) return null;
-  const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_') || token.startsWith('stok_'))
+  const lane: AuthLane = (token.startsWith('htok_') || token.startsWith('ctok_'))
     ? 'internal' : laneHint;
   return withAuthSlot(lane, () => authenticateInner(token));
 }
@@ -340,27 +331,6 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
       cacheNodeId: row.nodeId,
     };
   }
-  // Storage-node enrollment credentials. Same construction as `ctok_` above,
-  // deliberately duplicated rather than factored into a shared helper: the two
-  // fleets have separate tables, separate confinement allow-lists and separate
-  // roles precisely so that a change to one cannot silently widen the other,
-  // and a shared helper would put them back on one code path.
-  if (token.startsWith('stok_')) {
-    // Minted tokens are exactly stok_ + 39 Crockford-base32 characters. Reject
-    // malformed/oversized attacker input before hashing or touching Postgres.
-    if (!/^stok_[0-9a-hjkmnp-tv-z]{39}$/i.test(token)) return null;
-    const tokenHash = await sha256Hex(token);
-    const [row] = await db.select().from(storageNodeBootstrapTokens)
-      .where(eq(storageNodeBootstrapTokens.tokenHash, tokenHash)).limit(1);
-    if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
-    return {
-      orgId: await getAdminOrgId(),
-      apiKeyId: `bootstrap-storage:${row.id}`,
-      role: 'storage',
-      scopes: ['storage:*'],
-      storageNodeId: row.nodeId,
-    };
-  }
   if (ctEq(token, ADMIN_TOKEN)) {
     return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
   }
@@ -415,13 +385,15 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     const scopes = (key.scopes ?? []) as string[];
     const isHostKey = scopes.includes('host:*') || scopes.includes('host');
     const hasCacheScope = scopes.includes('cache:*') || scopes.includes('cache');
-    const hasStorageScope = scopes.includes('storage:*') || scopes.includes('storage');
-    // A cache or storage role is granted only by BOTH the structural DB binding
-    // and its machine scope. A user-created key labelled/scoped "storage"
-    // cannot turn itself into a storage node, and a key carrying the binding
-    // without the scope is a half-written row rather than a credential.
+    // A cache role is granted only by BOTH the structural DB binding and its
+    // machine scope. A user-created key labelled/scoped "cache" cannot turn
+    // itself into a cache node, and a key carrying the binding without the
+    // scope is a half-written row rather than a credential.
     const isCacheKey = hasCacheScope && !!key.cacheNodeId;
-    const isStorageKey = hasStorageScope && !!key.storageNodeId;
+    // Storage-node machine keys belong to a retired subsystem. Their binding
+    // column survives until a contract migration drops it; until then a key
+    // carrying it authenticates as nobody rather than falling through to 'org'.
+    if (key.storageNodeId) return null;
     // AT MOST ONE machine binding, enforced here as well as by the
     // api_keys_one_machine_binding_ck CHECK. The CHECK cannot describe rows
     // written before it existed, and this is the gate that decides what a
@@ -429,8 +401,8 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // constraint added by an expand-only migration.
     const bindings = [key.hostId, key.cacheNodeId, key.storageNodeId].filter(Boolean).length;
     if (bindings > 1) return null;
-    if ((isHostKey && isCacheKey) || (isHostKey && isStorageKey) || (isCacheKey && isStorageKey)) return null;
-    if ((!!key.cacheNodeId && !hasCacheScope) || (!!key.storageNodeId && !hasStorageScope)) return null;
+    if (isHostKey && isCacheKey) return null;
+    if (!!key.cacheNodeId && !hasCacheScope) return null;
     // Bound host id, so the /internal/hosts/:id/* handlers can pin the
     // credential to one host. `api_keys.host_id` is the real binding: it is
     // stamped once at mint time by /internal/hosts/register and nothing
@@ -451,12 +423,11 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
       orgId: key.orgId,
       apiKeyId: key.id,
       userId: key.userId ?? undefined,
-      role: isHostKey ? 'host' : isCacheKey ? 'cache' : isStorageKey ? 'storage' : 'org',
+      role: isHostKey ? 'host' : isCacheKey ? 'cache' : 'org',
       orgRole,
       hostId,
       hostIdSource: boundHostId ? 'binding' : legacyHostId ? 'legacy-name' : undefined,
       cacheNodeId: isCacheKey ? key.cacheNodeId! : undefined,
-      storageNodeId: isStorageKey ? key.storageNodeId! : undefined,
       // Host keys keep their literal ['host:*'] rather than `undefined`. The
       // scope gate (server.ts) and terminalScopeAllowed/compat dispatch both
       // treat a non-array `scopes` as "unscoped ⇒ full access", so handing a
@@ -466,9 +437,7 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
         ? (scopes.length ? scopes : ['host:*'])
         : isCacheKey
           ? (scopes.length ? scopes : ['cache:*'])
-          : isStorageKey
-            ? (scopes.length ? scopes : ['storage:*'])
-            : (scopes.length ? scopes : ['*']),
+          : (scopes.length ? scopes : ['*']),
     };
   }
   return null;

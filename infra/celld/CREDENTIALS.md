@@ -47,7 +47,7 @@ its own and carries a prefix restriction. (Even if there were, celld reads
 `AWS_*` from the environment once at startup, so a rotating credential would
 need a refresh mechanism it does not have.)
 
-### 3. The credential never enters the guest — OPEN, AND ALREADY THE HOUSE STYLE
+### 3. The credential never enters the guest — OPEN
 
 The existing org-secrets datapath cannot help here, and it is worth saying why
 rather than leaving it as an assumption: that path is **transform-only** — the
@@ -57,18 +57,8 @@ and the secret key is the *signing key*, not a header value. There is nothing to
 substitute after the fact. A signed request cannot be re-secreted downstream; it
 can only be **re-signed**.
 
-Which is exactly what Platinum already does for shared volumes.
-`hosts/host-agent/cmd/host-agent/shared_volume_write_gateway.go`, 3,034 lines of
-shipped and tested code, opens with:
-
-> The RW gateway is deliberately an in-process, loopback-only S3 reverse proxy.
-> It is the sole component that holds PT_VOLUME_S3 credentials for a mounted
-> writer. rclone gets a freshly-generated local SigV4 identity and can therefore
-> neither learn nor use a provider endpoint directly.
-
-That is the credential model a cell needs, described in the present tense, about
-code that runs in production. The client holds a locally-minted identity; the
-host holds the real key; the gateway re-signs and forwards.
+So the gateway re-signs: the client holds a locally-minted identity; the host
+holds the real key; the gateway re-signs and forwards.
 
 ## The decision — BUILT
 
@@ -133,15 +123,6 @@ buffering a body or recomputing a hash would cost.
 And none of it touches the fast path: the 5.09 ms cross-VM fleet-acked write
 never reaches S3. Only LTX segment upload does.
 
-### What it is NOT
-
-The shared-volume gateway is **not** reusable as-is. Its v1 "deliberately permits
-only virtual multipart writes", shaped around rclone's write pattern; celld does
-ordinary `PUT`/`GET`/`ListObjectsV2` plus the conditional writes
-(`If-Match` / `If-None-Match`) that its bucket-as-coordinator design depends on.
-What carries over is the pattern and its parts — local identity minting, the
-re-sign path, loopback binding, the budget and metric scaffolding — not the
-request handler.
 
 ## The prefix fence, precisely
 

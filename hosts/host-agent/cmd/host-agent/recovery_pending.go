@@ -161,7 +161,7 @@ func bumpPendingAttempts(sandboxID string) int {
 // happily accept the wrapper as proof of life, and could return its PID
 // instead of the hypervisor's.
 func scanCHProcs() (map[string]int, bool) {
-	return scanCHProcsWith("/proc", os.ReadFile)
+	return scanCHProcsWith("/proc", procReadFileBounded)
 }
 
 func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (map[string]int, bool) {
@@ -179,6 +179,9 @@ func scanCHProcsWith(procRoot string, readFile func(string) ([]byte, error)) (ma
 		if err != nil {
 			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
 				continue // exited during the scan
+			}
+			if errors.Is(err, errProcWedged) {
+				continue // inside its own exit: no vCPU runs, nothing to adopt (procread.go)
 			}
 			return nil, false // unreadable is not evidence of death
 		}
@@ -224,7 +227,7 @@ func newHeldVM(sandboxID string, pid int) *pendingVM {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	p := &pendingVM{apiSock: filepath.Join(jailDir, "api.sock"), jailDir: jailDir, firstSeen: time.Now()}
 	if pid > 0 {
-		if b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
+		if b, err := procCmdline(strconv.Itoa(pid)); err == nil {
 			p.tap, p.ip = recovery.ParseCHArgvTapIP(string(b))
 		}
 	}
@@ -380,9 +383,6 @@ func pendingRetryOnce(budget time.Duration) {
 		vmsMu.Unlock()
 		if tracked {
 			dropPending(id)
-			if err := recoverSharedVolumesForSandbox(id); err != nil {
-				log.Printf("[recover-retry] %s adopted elsewhere but shared-volume recovery is still pending: %v", id, err)
-			}
 			return
 		}
 		p := pendingCopy(id)
@@ -405,9 +405,6 @@ func pendingRetryOnce(budget time.Duration) {
 			}
 			_ = os.Remove(q.apiSock)
 			log.Printf("[recover-retry] %s: CH exited while held → released ip=%s tap=%s", id, q.ip, q.tap)
-			if err := recoverSharedVolumesForSandbox(id); err != nil {
-				log.Printf("[recover-retry] %s: post-exit shared-volume recovery is still pending: %v", id, err)
-			}
 			return
 		}
 		v, err := entryFromDiskT(id, budget)
@@ -420,14 +417,6 @@ func pendingRetryOnce(budget time.Duration) {
 			}
 			if pid > 0 {
 				go watchCHByPid(id, pid, v.epoch)
-			}
-			if err := recoverSharedVolumesForSandbox(id); err != nil {
-				// Adoption remains successful. Persisted cleanup metadata and the
-				// periodic shared-volume debt pass retain ownership of any drain
-				// that could not complete in this attempt.
-				log.Printf("[recover-retry] %s adopted but shared-volume recovery is still pending: %v", id, err)
-				captureErr(fmt.Errorf("shared-volume recovery after pending VM adoption: %w", err),
-					"pendingRetry", map[string]string{"sandbox": id})
 			}
 			log.Printf("[recover-retry] %s adopted after %d attempts, held %s (state=%s ip=%s tap=%s)",
 				id, p.attempts+1, time.Since(p.firstSeen).Round(time.Second), v.chState, v.ip, v.tapName)

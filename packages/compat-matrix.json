@@ -52,7 +52,7 @@
         },
         {
           "operation": "volumes",
-          "reason": "Platinum volumes are managed through the native API"
+          "reason": "no volume API is served at this time"
         }
       ]
     },
@@ -73,7 +73,7 @@
         "toolbox.listPorts", "toolbox.portInUse"
       ],
       "partial": [
-        { "operation": "sandbox.create", "reason": "inline image builds (`buildInfo`) are refused — name a Platinum template through `snapshot` instead. A `volumes` array and the network fields no longer cause a refusal" },
+        { "operation": "sandbox.create", "reason": "inline image builds (`buildInfo`) are refused — name a Platinum template through `snapshot` instead. The network fields no longer cause a refusal" },
         { "operation": "sandbox.setAutoArchiveInterval", "reason": "minute values round up to Platinum day granularity" },
         { "operation": "sandbox.setAutoDeleteInterval", "reason": "minute values round up to Platinum day granularity" },
         {
@@ -86,7 +86,6 @@
           "reason": "the lifecycle is served on managed processes — one `sh` per session, fed commands on stdin, living in the guest's registry until it is deleted (sessions.ts:323 registerSessionRoutes: create, list, get, delete, exec with runAsync, per-command status and logs) — so `cd` and `export` do persist between calls, which is the whole contract. Six observable differences. (1) GET .../command/:cmdId/logs answers `text/plain` (sessions.ts:494), while the generated client parses that endpoint as JSON {output, stdout, stderr} and its callback/follow overload opens a WebSocket: `getSessionCommandLogs()` therefore reads back empty strings and the streaming overload cannot connect. (2) `stdout` and `stderr` on the exec response are never populated — the session shell runs under `exec 2>&1` (sessions.ts:63), so everything is merged into `output`. (3) Per-COMMAND history (output, exit code, command ids) lives only in the CP process that served it; the session itself is re-discovered from the guest's registry, so another CP instance can keep using it, but it lists no past commands there and old command ids 404. (4) A synchronous exec is capped at 300s and then answers 504 carrying the cmdId to poll, per-command output is truncated at 1 MiB, and one CP holds at most 256 sessions and 128 commands per session. (5) sessionId must match [A-Za-z0-9._-]{1,128} — it is interpolated into shell text, so a newline or a `%` in it would change what the shell runs. (6) A sandbox whose in-VM agent predates managed processes gets a typed 501 naming the rebuild (sessions.ts:190), never a 500, and /process/execute and /process/code-run keep working on it"
         },
         { "operation": "files.replace", "reason": "the pattern is a regular expression, matching the vendor contract; a path that does not exist is a per-file failure rather than a silent success" },
-        { "operation": "volumes.attach", "reason": "only the volume id is honored. `subpath` is refused: a volume attaches whole, so a narrowed mount cannot be enforced and honoring the id alone would expose everything the volume holds. `mountPath` is refused when it disagrees with the volume's own mount path, which is fixed at volume-create time" },
         { "operation": "files.bulkDownload", "reason": "capped at 64 paths and 128 MiB per request; a batch over either cap is refused rather than truncated" }
       ],
       "unsupported": [
@@ -131,8 +130,8 @@
           "reason": "no tenant-facing object storage API exists at any layer"
         },
         {
-          "operation": "volumes.manage",
-          "reason": "the standalone volume create/list/delete API is not served on this surface; Platinum volumes are managed through the native API"
+          "operation": "volumes",
+          "reason": "no volume API is served at this time, so neither volume management nor attaching a volume at create is available"
         }
       ]
     }

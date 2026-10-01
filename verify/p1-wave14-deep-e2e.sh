@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Wave 14 — DEEP feature coverage. wave13 covered auth + rebrand; this one
 # covers every other user-facing flow: sandbox lifecycle (stop/start/fork/
-# snapshot/restore/archive), templates (list/get/patch/build/delete), volumes
-# (create/attach/detach/delete + host-pinning), exec edge cases (timeout/
-# env/array vs string), files/share, webhooks (register + deliver), billing
+# snapshot/restore/archive), templates (list/get/patch/build/delete), exec
+# edge cases (timeout/env/array vs string), webhooks (register + deliver), billing
 # events, capacity refusal, plus admin paths (provider CRUD, host bootstrap,
 # host state, pricing).
 #
@@ -87,10 +86,8 @@ spawn_wait() {
                      *) echo ""; return ;;
   esac
   # Total wait budget: up to ~90 s. Warm-pool claims hit "running" in
-  # <2 s; cold-boot (volume attach, snapshot restore, fresh template)
-  # can take 30–60 s especially when virtio-fs needs to mount.
-  # Budget: ~120s. Volume cold-boot + virtio-fs mount can climb past 60s
-  # under contention (warm pool refill is in flight, etc.).
+  # <2 s; cold-boot (snapshot restore, fresh template) can take 30–60 s.
+  # Budget: ~120s under contention (warm pool refill is in flight, etc.).
   for i in 1 1 1 2 2 3 3 5 5 10 10 15 15 20 20; do
     local st
     st=$(api GET "/v1/sandboxes/$sid" '' "$jarh" | jget '["state"]')
@@ -179,36 +176,6 @@ case "$BAD" in 4*) ok "B.4 spawn with bogus template → 4xx" "$BAD" ;;
 esac
 
 # ──────────────────────────────────────────────────────────────────────
-hr "§C · volumes"
-VOL=$(api POST /v1/volumes '{"size_gb":1,"mount_path":"/mnt/w14"}' "$JAR")
-VID=$(echo "$VOL" | jget '["id"]')
-case "$VID" in vol_*) ok "C.1 create volume" "$VID" ;;
-                  *) bad "C.1 create volume" "$VOL" ;;
-esac
-
-LIST=$(api GET /v1/volumes '' "$JAR")
-FOUND=$(echo "$LIST" | python3 -c "import json,sys;d=json.load(sys.stdin);print(any(v.get('id')=='$VID' for v in d))")
-[ "$FOUND" = "True" ] && ok "C.2 volume in list" "" || bad "C.2 volume in list" "$LIST"
-
-# Spawn with the volume attached
-SBX_V=$(spawn_wait "{\"template\":\"pt-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"type\":\"ephemeral\",\"volume_ids\":[\"$VID\"]}")
-[ -n "$SBX_V" ] && ok "C.3 sandbox spawn with volume" "$SBX_V" || bug "C.3 sandbox spawn with volume" ""
-
-# Verify mountpoint inside guest
-if [ -n "$SBX_V" ]; then
-  MNT=$(api POST "/v1/sandboxes/$SBX_V/exec" '{"cmd":["sh","-c","mount | grep w14; df -h /mnt/w14 2>&1 | tail -1"],"timeout_ms":5000}' "$JAR" | jget '["result"]["stdout"]')
-  [ -n "$MNT" ] && ok "C.4 volume mounted in guest" "$(echo $MNT | head -c 60)" || bug "C.4 volume mounted" ""
-  api DELETE "/v1/sandboxes/$SBX_V" '' "$JAR" >/dev/null
-  sleep 1
-fi
-
-# Delete volume (refused if still attached)
-DEL=$(api_status DELETE "/v1/volumes/$VID" '' "$JAR")
-case "$DEL" in 200|204) ok "C.5 delete unattached volume" "$DEL" ;;
-                    *) bug "C.5 delete unattached volume" "$DEL" ;;
-esac
-
-# ──────────────────────────────────────────────────────────────────────
 hr "§D · snapshots"
 SBX_S=$(spawn_wait '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"persistent"}')
 if [ -n "$SBX_S" ]; then
@@ -283,56 +250,6 @@ if [ -n "$SBX_E" ]; then
   [ "$OK" = "False" ] && [ -n "$ERR" ] && ok "E.4 timeout enforced" "$ERR" || bad "E.4 timeout enforced" "$R"
 
   api DELETE "/v1/sandboxes/$SBX_E" '' "$JAR" >/dev/null
-fi
-
-# ──────────────────────────────────────────────────────────────────────
-hr "§F · files/share API"
-# skipWarmPool=true forces cold-boot so virtio-fs is attached (the warm-pool
-# trade-off is no in-VM /mnt/pt-share; this section needs it).
-SBX_F=$(spawn_wait '{"template":"'"$TPL"'","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral","skipWarmPool":true}')
-if [ -n "$SBX_F" ]; then
-  # Upload via POST /share/put (not PUT — Hono routes it as POST).
-  PUT_R=$(curl -sS --max-time 10 -X POST -H 'Origin: https://platinum.dev' -H 'Content-Type: text/plain' \
-    -b "$JAR" -c "$JAR" --data-binary 'hello from w14' \
-    -o /dev/null -w '%{http_code}' \
-    "$API/v1/sandboxes/$SBX_F/share/put?path=hello.txt")
-  case "$PUT_R" in 200|201|204) ok "F.1 PUT small file to share" "$PUT_R" ;;
-                              *) bad "F.1 PUT small file to share" "$PUT_R" ;;
-  esac
-
-  # Verify file is visible inside the guest at /mnt/pt-share/. virtiofsd
-  # exports <jailDir>/share with the FS tag `pt-share`; the rootfs's
-  # pt-init insmods virtiofs.ko + `mount -t virtiofs pt-share …` so
-  # the same file you PUT via the host-side share API is readable in-guest.
-  CONTENT=$(api POST "/v1/sandboxes/$SBX_F/exec" '{"cmd":["cat","/mnt/pt-share/hello.txt"],"timeout_ms":5000}' "$JAR" | jget '["result"]["stdout"]')
-  [ "$CONTENT" = "hello from w14" ] && ok "F.2 share visible inside guest" "" || bad "F.2 share visible inside guest" "got: $CONTENT"
-
-  # Read it back via /share/get
-  GOT=$(curl -sS --max-time 10 -b "$JAR" "$API/v1/sandboxes/$SBX_F/share/get?path=hello.txt")
-  [ "$GOT" = "hello from w14" ] && ok "F.3 GET reads share back" "" || bad "F.3 GET reads share back" "got: $GOT"
-
-  # List
-  LST=$(api GET "/v1/sandboxes/$SBX_F/share/list?path=" '' "$JAR")
-  FOUND=$(echo "$LST" | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin); rows=d.get("entries",d) if isinstance(d,dict) else d
-    print(any(x.get("name")=="hello.txt" for x in rows))
-except: print("err")' 2>/dev/null)
-  [ "$FOUND" = "True" ] && ok "F.4 share/list shows file" "" || bug "F.4 share/list shows file" "$LST"
-
-  # Delete via API. Verify via the canonical host-side /share/list — that's
-  # instantly consistent with the host filesystem. (In-guest ls is bounded
-  # by virtiofsd's --cache=auto dentry TTL and would force a vague sleep.)
-  api DELETE "/v1/sandboxes/$SBX_F/share/delete?path=hello.txt" '' "$JAR" >/dev/null
-  AFTER=$(api GET "/v1/sandboxes/$SBX_F/share/list?path=" '' "$JAR")
-  GONE=$(echo "$AFTER" | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin); rows=d.get("entries",d) if isinstance(d,dict) else d
-    print(not any(x.get("name")=="hello.txt" for x in rows))
-except: print("err")' 2>/dev/null)
-  [ "$GONE" = "True" ] && ok "F.5 share delete removes file" "" || bug "F.5 share delete removes file" "got: $AFTER"
-
-  api DELETE "/v1/sandboxes/$SBX_F" '' "$JAR" >/dev/null
 fi
 
 # ──────────────────────────────────────────────────────────────────────
@@ -445,7 +362,6 @@ case "$ORG_MINT" in 401|403) ok "K.3 org user → admin route = 4xx" "$ORG_MINT"
                           *) bad "K.3 org user → admin route" "got: $ORG_MINT" ;;
 esac
 
-# Trying to spawn with another user's volume id (we don't have one to test; placeholder)
 # Trying to use a revoked api key
 api DELETE "/v1/auth/api-keys/$(api GET /v1/auth/api-keys '' "$JAR" | python3 -c "import json,sys;d=json.load(sys.stdin);print(next(k['id'] for k in d if k['name']=='w14'))")" '' "$JAR" >/dev/null
 REVOKED=$(api_status GET /v1/me '' '' "$KEY_AUTH")

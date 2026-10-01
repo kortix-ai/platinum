@@ -25,6 +25,7 @@ package main
 // skip and log. No new env knobs — the one threshold is hardcoded inline.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -145,6 +146,34 @@ func dataDiskHeadroomErr(needBytes int64, what string) error {
 // dataDiskBelowHeadroom reports whether the data disk already sits under the
 // floor. Cheap (one statfs), so callers may ask per chunk.
 func dataDiskBelowHeadroom() bool { return dataDiskHeadroomErr(0, "") != nil }
+
+// Optional prefetch must yield before the 85% reclaim valve, not only at the
+// 95% emergency write floor. On 2026-09-27 ams-3 reclaimed 1.44 TiB and then
+// warmed new snapshot generations straight back toward pressure. Hysteresis
+// avoids oscillating on every chunk at the boundary. Foreground materialization
+// and durability work do not use this gate. The warmer calls it serially.
+type warmerDiskGate struct{ paused bool }
+
+func (g *warmerDiskGate) update(usedPct int, known bool) bool {
+	if !known {
+		return true // optional cache writes can wait for an authoritative reading
+	}
+	if usedPct >= 80 {
+		g.paused = true
+	} else if usedPct <= 75 {
+		g.paused = false
+	}
+	return g.paused
+}
+
+func (g *warmerDiskGate) throttle() bool {
+	before := g.paused
+	paused := g.update(dataDiskUsedPct())
+	if before != g.paused {
+		log.Printf("[cas-warmer] disk-pressure pause=%t (pause at 80%%, resume at 75%%)", paused)
+	}
+	return paused
+}
 
 // allocatedBytes is the space a file actually occupies (st_blocks, 512-byte
 // units), which for a sparse rootfs is far below its apparent size. Falls back
@@ -327,8 +356,15 @@ func reclaimUnderDiskPressure() {
 		log.Printf("[disk-reclaim] pushed stop-snap eviction freed %d MiB logical across %d sandbox(es)", freed>>20, n)
 	}
 	sweepOrphanSnapStaging()
+	// 0.5) The volume block cache (vol-blocks/) is a true per-block LRU, every
+	//      block of it is in S3, and it refills lazily on the next read, so half
+	//      of it goes before any template or chunk. Never vold's overlays: those
+	//      hold uncommitted data.
+	if freed := volEvictL1UnderPressure(); freed > 0 {
+		log.Printf("[disk-reclaim] volume block cache eviction freed %d MiB", freed>>20)
+	}
 	if now, ok := dataDiskUsedPct(); ok && now < diskPressureHighWaterPct {
-		log.Printf("[disk-reclaim] disk at %d%% after stop-snap eviction — chunk cache and templates left alone", now)
+		log.Printf("[disk-reclaim] disk at %d%% after stop-snap and volume-cache eviction — chunk cache and templates left alone", now)
 		return
 	}
 
@@ -548,6 +584,23 @@ func evictColdChunks() int64 {
 		if n > 0 {
 			log.Printf("[cold-evict] age>%s: evicted %d chunks (%d MiB)", age, n, bytes>>20)
 		}
+	}
+	return freed
+}
+
+// volEvictL1UnderPressure halves the volume daemon's block cache. Returns bytes
+// freed (0 when volumes are off on this host).
+func volEvictL1UnderPressure() int64 {
+	c := volClient()
+	if c == nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	freed, err := c.EvictL1(ctx, volL1Bytes.Load()/2)
+	if err != nil {
+		log.Printf("[disk-reclaim] volume block cache eviction: %v", err)
+		return 0
 	}
 	return freed
 }

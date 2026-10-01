@@ -7,7 +7,7 @@
 #     creates is prefixed "fullsurf-" and deleted in the cleanup trap.
 #   - Never touches a resource it did not create. Never lists-and-deletes
 #     broadly. Never calls /v1/admin/*.
-#   - Flag-gated namespaces (volumes, from-git) SKIP cleanly on 404
+#   - Flag-gated namespaces (from-git) SKIP cleanly on 404
 #     "no such route" instead of failing.
 #   - Org billing limits are read, changed to a test value, then restored
 #     to their exact original values before exit.
@@ -196,7 +196,6 @@ is_route_gated_off() {
 # regardless of how the script exits.
 # ─────────────────────────────────────────────────────────────────────────
 CLEANUP_SANDBOXES=()   # sandboxes to DELETE
-CLEANUP_VOLUMES=()     # volumes to DELETE (detach first)
 CLEANUP_WEBHOOKS=()    # webhooks to DELETE
 CLEANUP_APIKEYS=()     # api key ids to DELETE
 CLEANUP_TEMPLATES=()   # template ids to DELETE (after their sandboxes)
@@ -216,16 +215,9 @@ cleanup() {
     req DELETE "/v1/sandboxes/$sid" >/dev/null || true
   done
 
-  # Give deletes a moment before touching volumes/templates that refuse
+  # Give deletes a moment before touching templates that refuse
   # while still referenced.
   if [ "${#CLEANUP_SANDBOXES[@]}" -gt 0 ]; then sleep 3; fi
-
-  for vid in "${CLEANUP_VOLUMES[@]:-}"; do
-    [ -z "$vid" ] && continue
-    echo "  · detach + delete volume $vid"
-    req POST "/v1/volumes/$vid/detach" '{}' >/dev/null || true
-    req DELETE "/v1/volumes/$vid" >/dev/null || true
-  done
 
   for wid in "${CLEANUP_WEBHOOKS[@]:-}"; do
     [ -z "$wid" ] && continue
@@ -905,120 +897,6 @@ fi
 else
   step "sandbox lifecycle suite"
   fail "sandbox lifecycle suite" "no main sandbox id — skipping all sandbox sub-steps"
-fi
-
-# ═══════════════════════════════════════════════════════════════════════
-# §5 · Volumes (feature-gated — SKIP cleanly if flags.volumes_enabled=off)
-# ═══════════════════════════════════════════════════════════════════════
-
-step "volumes: probe flag (GET /v1/volumes)"
-VOL_PROBE=$(req GET "/v1/volumes")
-VOL_PROBE_CODE=$(reqcode GET "/v1/volumes")
-if [ "$VOL_PROBE_CODE" = "404" ] && is_route_gated_off "$VOL_PROBE"; then
-  skip "volumes namespace" "flag-off (flags.volumes_enabled=false): $VOL_PROBE"
-else
-  VOL_SBX_RESP=$(req POST "/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60000" "{\"template\":\"$TPL_NAME\",\"cpu\":1,\"ram_mb\":512,\"disk_gb\":2,\"type\":\"ephemeral\",\"metadata\":{\"name\":\"$RUN-vol\"}}")
-  VOL_SBX=$(echo "$VOL_SBX_RESP" | jget "['id']")
-  if [[ "$VOL_SBX" == sbx_* ]]; then
-    CLEANUP_SANDBOXES+=("$VOL_SBX")
-    VST=$(echo "$VOL_SBX_RESP" | jget "['state']")
-    [ "$VST" != "running" ] && VST=$(wait_state "$VOL_SBX" "running" 60)
-    pass "volumes: helper sandbox up" "$VOL_SBX state=$VST"
-  else
-    fail "volumes: helper sandbox up" "$VOL_SBX_RESP"
-  fi
-
-  step "volume create (POST /v1/volumes, sandbox_id= -> auto-attach)"
-  VOL_ID=""
-  if [[ "$VOL_SBX" == sbx_* ]] && [ "$VST" = "running" ]; then
-    VOL_RESP=$(req POST "/v1/volumes" "{\"size_gb\":1,\"mount_path\":\"/mnt/fullsurf\",\"sandbox_id\":\"$VOL_SBX\"}")
-    VOL_ID=$(echo "$VOL_RESP" | jget "['id']")
-    if [[ "$VOL_ID" == vol_* ]]; then
-      CLEANUP_VOLUMES+=("$VOL_ID")
-      pass "volume create" "$VOL_ID state=$(echo "$VOL_RESP" | jget "['state']")"
-    else
-      fail "volume create" "$VOL_RESP"
-    fi
-  else
-    skip "volume create" "no running helper sandbox"
-  fi
-
-  step "volume list (GET /v1/volumes)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    VOL_LIST=$(req GET "/v1/volumes")
-    VFOUND=$(echo "$VOL_LIST" | jhas_field_value "id" "$VOL_ID")
-    [ "$VFOUND" = "True" ] && pass "volume list" "found" || fail "volume list" "$VOL_LIST"
-  else
-    skip "volume list" "no volume id"
-  fi
-
-  step "volume get (GET /v1/volumes/:id)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    VOL_GET=$(req GET "/v1/volumes/$VOL_ID")
-    VG_ID=$(echo "$VOL_GET" | jget "['id']")
-    [ "$VG_ID" = "$VOL_ID" ] && pass "volume get" "$VOL_GET" || fail "volume get" "$VOL_GET"
-  else
-    skip "volume get" "no volume id"
-  fi
-
-  step "volume detach (POST /v1/volumes/:id/detach)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    DETACH_CODE=$(reqcode POST "/v1/volumes/$VOL_ID/detach" '{}')
-    if [ "$DETACH_CODE" = "200" ] || [ "$DETACH_CODE" = "204" ]; then
-      pass "volume detach" "$DETACH_CODE"
-    else
-      fail "volume detach" "got $DETACH_CODE"
-    fi
-  else
-    skip "volume detach" "no volume id"
-  fi
-
-  step "volume attach (POST /v1/volumes/:id/attach)"
-  if [[ "$VOL_ID" == vol_* ]] && [[ "$VOL_SBX" == sbx_* ]]; then
-    ATTACH_RESP=$(req POST "/v1/volumes/$VOL_ID/attach" "{\"sandbox_id\":\"$VOL_SBX\",\"mount_path\":\"/mnt/fullsurf\"}")
-    ATTACH_STATE=$(echo "$ATTACH_RESP" | jget "['state']")
-    if [ "$ATTACH_STATE" = "attached" ]; then
-      pass "volume attach" "$ATTACH_RESP"
-    else
-      fail "volume attach" "$ATTACH_RESP"
-    fi
-  else
-    skip "volume attach" "no volume/sandbox id"
-  fi
-
-  step "volume detach again (cleanup for delete)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    req POST "/v1/volumes/$VOL_ID/detach" '{}' >/dev/null
-    pass "volume detach (pre-delete)" ""
-  else
-    skip "volume detach again" "no volume id"
-  fi
-
-  step "volume delete (DELETE /v1/volumes/:id)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    VDEL_CODE=$(reqcode DELETE "/v1/volumes/$VOL_ID")
-    if [ "$VDEL_CODE" = "200" ] || [ "$VDEL_CODE" = "204" ]; then
-      pass "volume delete" "$VDEL_CODE"
-      CLEANUP_VOLUMES=("${CLEANUP_VOLUMES[@]/$VOL_ID}")
-    else
-      fail "volume delete" "got $VDEL_CODE"
-    fi
-  else
-    skip "volume delete" "no volume id"
-  fi
-
-  step "volumes: cleanup helper sandbox"
-  if [[ "$VOL_SBX" == sbx_* ]]; then
-    VDCODE=$(reqcode DELETE "/v1/sandboxes/$VOL_SBX")
-    if [ "$VDCODE" = "200" ] || [ "$VDCODE" = "204" ]; then
-      pass "volumes helper sandbox delete" "$VDCODE"
-      CLEANUP_SANDBOXES=("${CLEANUP_SANDBOXES[@]/$VOL_SBX}")
-    else
-      fail "volumes helper sandbox delete" "got $VDCODE"
-    fi
-  else
-    skip "volumes helper sandbox delete" "no helper sandbox"
-  fi
 fi
 
 # ═══════════════════════════════════════════════════════════════════════

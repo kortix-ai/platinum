@@ -110,7 +110,7 @@ func scanProcs() ([]procInfo, error) {
 		if uptime > 0 {
 			age = int(uptime - startTicks/clkTck)
 		}
-		cmdline, _ := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		cmdline, _ := procCmdline(e.Name())
 		out = append(out, procInfo{
 			pid:    pid,
 			ppid:   ppid,

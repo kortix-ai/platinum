@@ -98,21 +98,11 @@ test('generated installer installs the host-agent failure alert unit', () => {
   expect(body).toContain('/etc/systemd/system/');
 });
 
-test('/install.sh requires Shared Volume storage only when configured or globally enabled', () => {
-  const body = handlerBody('/install.sh');
-  expect(body).toContain('configuredVolumeHostValues.length !== 0');
-  expect(body).toContain('configuredVolumeHostValues.length !== volumeHostKeys.length');
-  expect(body).toContain('sharedVolumeS3Cfg(process.env)');
-  expect(body).toContain('cfgBool(K.SHARED_VOLUMES_ENABLED) && !volumeStorage');
-  expect(body).toContain('complete isolated Shared Volume storage configuration is required');
-});
-
 test('private health exposes rollout metadata without coupling API health to the optional installer', () => {
   const start = SRC.indexOf('const healthPort =');
   const end = SRC.indexOf('// Graceful shutdown.', start);
   const body = SRC.slice(start, end);
   expect(body).toContain('sourceVersion: SOURCE_VERSION');
-  expect(body).toContain('sharedVolumesEnabled: cfgBool(K.SHARED_VOLUMES_ENABLED)');
   expect(body).not.toContain('INSTALL_BUNDLE_SNAPSHOT');
   expect(body).not.toContain("status: 'install_bundle_unavailable'");
 });

@@ -171,13 +171,52 @@ export async function upsertInvoice(
 
   const { orgId, via } = await resolveOrg(inv, hint);
   if (!orgId) {
+    // NOT OURS vs OURS-AND-BROKEN. These need different answers and used to get
+    // the same one.
+    //
+    // This Stripe account is shared with another product, so its webhook
+    // delivers that product's invoices here too. Platinum cannot attribute them
+    // and should not: they are not its invoices. Reporting each one as an error
+    // says the billing pipeline is failing when it is working exactly as
+    // designed. Measured on prod, ALL TIME: every unattributed invoice belonged
+    // to one of two customers, both carrying another product's account id in
+    // their Stripe metadata and neither ever known to Platinum. Not one
+    // Platinum invoice has ever failed to attribute — and the error rows still
+    // cost real retention in the audit log.
+    //
+    // THE DISCRIMINATOR IS POSITIVE LINKAGE, not absence of a customer row. An
+    // invoice is Platinum's if something ties it here: a caller hint, an order,
+    // a topup attempt, or an org named in its own metadata. Any of those
+    // present and still unresolved is a genuine failure and keeps its error —
+    // that is the case where money moved for US and we lost the thread.
+    //
+    // A foreign invoice is RECLASSIFIED, not silenced: same row, same metadata,
+    // distinct action at status 'ok'. It stays countable, it stops paging, and
+    // a Platinum invoice that somehow lost its customer mapping still shows up
+    // here rather than vanishing.
+    const linked = !!(hint?.orgId
+      || hint?.orderId || (typeof inv?.metadata?.order_id === 'string' && inv.metadata.order_id)
+      || hint?.topupAttemptId || (typeof inv?.metadata?.topup_attempt_id === 'string' && inv.metadata.topup_attempt_id)
+      || (typeof inv?.metadata?.org_id === 'string' && inv.metadata.org_id));
+    const metadata = { customer: idOf(inv?.customer), number: inv?.number ?? null, status: inv?.status ?? null };
+    if (!linked) {
+      await billingAudit({
+        orgId: null,
+        action: 'billing.invoice_foreign',
+        resourceType: 'invoice',
+        resourceId: id,
+        metadata,
+        status: 'ok',
+      });
+      return null;
+    }
     console.warn(`[invoices] cannot attribute invoice ${id} to an org — not recorded`);
     await billingAudit({
       orgId: null,
       action: 'billing.invoice_unattributed',
       resourceType: 'invoice',
       resourceId: id,
-      metadata: { customer: idOf(inv?.customer), number: inv?.number ?? null, status: inv?.status ?? null },
+      metadata,
       status: 'error',
     });
     return null;

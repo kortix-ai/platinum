@@ -7,6 +7,7 @@ export type Sandbox = {
   name?: string;
   state?: string;
   region?: string;
+  api_url?: string;
   cpu?: number;
   ramMb?: number;
   diskGb?: number;
@@ -36,6 +37,11 @@ export function getTerm(key: string): TermHandle | undefined { return termRegist
 // rides cross-subdomain. Mirrors the dashboard TerminalPane logic exactly.
 export function wsBase(): string {
   return browserWebSocketOrigin();
+}
+
+export async function sandboxWsBase(sandboxId: string): Promise<string> {
+  const sandbox = await api.get<Sandbox>(`/v1/sandboxes/${encodeURIComponent(sandboxId)}`);
+  return browserWebSocketOrigin(sandbox.api_url);
 }
 
 async function req(method: string, path: string, opts: RequestInit = {}): Promise<Response> {

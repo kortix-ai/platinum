@@ -105,7 +105,7 @@ dbTest('the create payload uses the field names the HOST-AGENT parses', async ()
   });
   const p = (await commandsFor('sandbox.create'))[0].payload as any;
 
-  for (const key of ['sandboxId', 'cpu', 'ramMb', 'diskGb', 'gpus', 'vsockCid', 'envVars', 'volumes', 'runtime', 'orgId']) {
+  for (const key of ['sandboxId', 'cpu', 'ramMb', 'diskGb', 'gpus', 'vsockCid', 'envVars', 'runtime', 'orgId']) {
     expect(Object.keys(p), `payload is missing ${key}`).toContain(key);
     // The agent's struct tag for it must exist, spelled the same way.
     expect(agent, `host-agent has no json:"${key}" tag`).toContain(`json:"${key}`);

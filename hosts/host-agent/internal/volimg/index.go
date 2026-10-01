@@ -1,0 +1,607 @@
+package volimg
+
+import (
+	"container/list"
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// Index is a loaded index root with lazily fetched, cached pages.
+type Index struct {
+	st   BlockStore
+	org  string
+	vol  string // the volume it was loaded for (the metadata fallback's authority)
+	Root *Root
+	Sha  string
+	Raw  []byte
+}
+
+// EmptyIndex is an index with no entries (used before the first write).
+func EmptyIndex(st BlockStore, org string) *Index {
+	x := &Index{st: st, org: org, Root: &Root{}}
+	x.Raw = x.Root.Encode()
+	x.Sha = Sum(x.Raw).String()
+	return x
+}
+
+// LoadIndexAt loads index.bin from dir. When wantSha is set the file must hash
+// to it.
+func LoadIndexAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (*Index, error) {
+	if wantSha != "" {
+		if x, ok := rootCache.get(wantSha); ok {
+			return &Index{st: st, org: org, Root: x.Root, Sha: x.Sha, Raw: x.Raw}, nil
+		}
+	}
+	raw, err := GetFileSha(ctx, st, dir+"/index.bin", "index", org, wantSha)
+	if err != nil {
+		return nil, fmt.Errorf("volimg: load %s/index.bin: %w", dir, err)
+	}
+	sha := Sum(raw).String()
+	if wantSha != "" && sha != wantSha {
+		return nil, fmt.Errorf("volimg: %s/index.bin sha mismatch", dir)
+	}
+	root, err := DecodeRoot(raw)
+	if err != nil {
+		return nil, err
+	}
+	x := &Index{st: st, org: org, Root: root, Sha: sha, Raw: raw}
+	rootCache.put(sha, x)
+	return x, nil
+}
+
+// LoadIndex loads the index a CommitRef names.
+func LoadIndex(ctx context.Context, st BlockStore, org, volumeID string, ref CommitRef) (*Index, error) {
+	x, err := LoadIndexAt(WithVolume(ctx, volumeID), st, org, RefDir(org, volumeID, ref), ref.IndexSha)
+	if err != nil {
+		return nil, err
+	}
+	x.vol = volumeID
+	return x, nil
+}
+
+// ---- decoded caches ----
+
+type countLRU[V any] struct {
+	mu    sync.Mutex
+	max   int
+	ll    *list.List
+	items map[string]*list.Element
+}
+
+type countItem[V any] struct {
+	k string
+	v V
+}
+
+func newCountLRU[V any](n int) *countLRU[V] {
+	return &countLRU[V]{max: n, ll: list.New(), items: map[string]*list.Element{}}
+}
+
+func (c *countLRU[V]) get(k string) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.items[k]; ok {
+		c.ll.MoveToFront(e)
+		return e.Value.(countItem[V]).v, true
+	}
+	var z V
+	return z, false
+}
+
+func (c *countLRU[V]) put(k string, v V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.items[k]; ok {
+		c.ll.MoveToFront(e)
+		return
+	}
+	c.items[k] = c.ll.PushFront(countItem[V]{k, v})
+	for c.ll.Len() > c.max {
+		e := c.ll.Back()
+		c.ll.Remove(e)
+		delete(c.items, e.Value.(countItem[V]).k)
+	}
+}
+
+var (
+	rootCache    = newCountLRU[*Index](512)
+	pageCache    = newCountLRU[[]Entry](384)
+	inoPageCache = newCountLRU[[]InoRow](128)
+)
+
+func (x *Index) loadPage(ctx context.Context, i int) ([]Entry, error) {
+	sha := x.Root.Pages[i].Sha.String()
+	if p, ok := pageCache.get(sha); ok {
+		return p, nil
+	}
+	raw, err := x.st.GetMeta(WithVolume(ctx, x.vol), KindIdx, x.org, sha)
+	if err != nil {
+		return nil, fmt.Errorf("volimg: index page: %w", err)
+	}
+	p, err := DecodePage(raw)
+	if err != nil {
+		return nil, err
+	}
+	pageCache.put(sha, p)
+	return p, nil
+}
+
+func (x *Index) loadInoPage(ctx context.Context, i int) ([]InoRow, error) {
+	sha := x.Root.InoPages[i].Sha.String()
+	if p, ok := inoPageCache.get(sha); ok {
+		return p, nil
+	}
+	raw, err := x.st.GetMeta(WithVolume(ctx, x.vol), KindIdx, x.org, sha)
+	if err != nil {
+		return nil, fmt.Errorf("volimg: ino page: %w", err)
+	}
+	p, err := DecodeInoPage(raw)
+	if err != nil {
+		return nil, err
+	}
+	inoPageCache.put(sha, p)
+	return p, nil
+}
+
+// pageFor returns the page that would hold key: the last page whose first
+// key is <= key (0 when key sorts before every page).
+func (x *Index) pageFor(key string) int {
+	i := sort.Search(len(x.Root.Pages), func(i int) bool { return x.Root.Pages[i].FirstKey > key })
+	return max(i-1, 0)
+}
+
+// Lookup finds one path.
+func (x *Index) Lookup(ctx context.Context, path string) (*Entry, bool, error) {
+	if len(x.Root.Pages) == 0 {
+		return nil, false, nil
+	}
+	p, err := x.loadPage(ctx, x.pageFor(path))
+	if err != nil {
+		return nil, false, err
+	}
+	j := sort.Search(len(p), func(j int) bool { return p[j].Path >= path })
+	if j < len(p) && p[j].Path == path {
+		e := p[j]
+		return &e, true, nil
+	}
+	return nil, false, nil
+}
+
+// Iter walks entries in path order.
+type Iter struct {
+	x    *Index
+	ctx  context.Context
+	pi   int
+	pos  int
+	page []Entry
+	err  error
+}
+
+// Seek positions an iterator at the first entry >= from.
+func (x *Index) Seek(ctx context.Context, from string) *Iter {
+	it := &Iter{x: x, ctx: ctx}
+	it.seek(from)
+	return it
+}
+
+func (it *Iter) seek(from string) {
+	if len(it.x.Root.Pages) == 0 {
+		it.pi = 0
+		it.page = nil
+		return
+	}
+	pi := it.x.pageFor(from)
+	if pi != it.pi || it.page == nil {
+		it.pi = pi
+		it.page, it.err = it.x.loadPage(it.ctx, pi)
+		if it.err != nil {
+			return
+		}
+	}
+	it.pos = sort.Search(len(it.page), func(j int) bool { return it.page[j].Path >= from })
+}
+
+// Next returns the next entry, or nil at the end or on error (see Err).
+func (it *Iter) Next() *Entry {
+	for it.err == nil {
+		if it.page != nil && it.pos < len(it.page) {
+			e := &it.page[it.pos]
+			it.pos++
+			return e
+		}
+		if it.pi+1 >= len(it.x.Root.Pages) {
+			return nil
+		}
+		it.pi++
+		it.pos = 0
+		it.page, it.err = it.x.loadPage(it.ctx, it.pi)
+	}
+	return nil
+}
+
+// AtPageStart reports whether the next entry is the first of a page, and that
+// page's sha: two indexes sharing a page can skip it whole.
+func (it *Iter) AtPageStart() (SHA, bool) {
+	if it.err != nil || len(it.x.Root.Pages) == 0 {
+		return SHA{}, false
+	}
+	if it.page != nil && it.pos < len(it.page) {
+		if it.pos == 0 {
+			return it.x.Root.Pages[it.pi].Sha, true
+		}
+		return SHA{}, false
+	}
+	if it.pi+1 < len(it.x.Root.Pages) {
+		return it.x.Root.Pages[it.pi+1].Sha, true
+	}
+	return SHA{}, false
+}
+
+// SkipPage skips the page AtPageStart reported.
+func (it *Iter) SkipPage() {
+	if it.page != nil && it.pos < len(it.page) && it.pos == 0 {
+		it.pos = len(it.page)
+		return
+	}
+	if it.pi+1 < len(it.x.Root.Pages) {
+		it.pi++
+		it.page = nil
+		it.pos = 0
+		it.page, it.err = it.x.loadPage(it.ctx, it.pi)
+		it.pos = len(it.page)
+	}
+}
+
+// Err reports the first page load error.
+func (it *Iter) Err() error { return it.err }
+
+func childPrefix(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	return dir + "/"
+}
+
+// Children lists the direct children of dir after the given path (exclusive,
+// "" to start), at most limit (<=0: all). Descendant subtrees are skipped by
+// seeking, so a listing costs O(children) lookups, not O(subtree).
+func (x *Index) Children(ctx context.Context, dir, after string, limit int) ([]Entry, error) {
+	prefix := childPrefix(dir)
+	from := prefix
+	if after != "" {
+		from = after + "\x00"
+	}
+	it := x.Seek(ctx, from)
+	var out []Entry
+	for {
+		e := it.Next()
+		if e == nil {
+			return out, it.Err()
+		}
+		if !strings.HasPrefix(e.Path, prefix) {
+			return out, nil
+		}
+		rest := e.Path[len(prefix):]
+		if rest == "" {
+			continue // the root entry itself
+		}
+		if k := strings.IndexByte(rest, '/'); k >= 0 {
+			// A descendant whose parent row is missing or already emitted:
+			// jump past that child's whole subtree.
+			it.seek(prefix + rest[:k] + "0")
+			continue
+		}
+		out = append(out, *e)
+		if limit > 0 && len(out) >= limit {
+			return out, nil
+		}
+	}
+}
+
+// Walk visits dir itself (when present) and every descendant in path order.
+// Returning false from fn stops the walk.
+func (x *Index) Walk(ctx context.Context, dir string, fn func(*Entry) bool) error {
+	it := x.Seek(ctx, dir)
+	for {
+		e := it.Next()
+		if e == nil {
+			return it.Err()
+		}
+		if !IsUnder(e.Path, dir) {
+			if e.Path >= dir+"0" {
+				return nil
+			}
+			continue // a sibling like "dir!" sorts between dir and dir/
+		}
+		if !fn(e) {
+			return nil
+		}
+	}
+}
+
+// ByIno returns every row for ino (hardlinks give several).
+func (x *Index) ByIno(ctx context.Context, ino uint64) ([]InoRow, error) {
+	pages := x.Root.InoPages
+	i := sort.Search(len(pages), func(i int) bool { return pages[i].FirstIno > ino })
+	i = max(i-1, 0)
+	var out []InoRow
+	for ; i < len(pages); i++ {
+		if pages[i].FirstIno > ino {
+			break
+		}
+		rows, err := x.loadInoPage(ctx, i)
+		if err != nil {
+			return nil, err
+		}
+		j := sort.Search(len(rows), func(j int) bool { return rows[j].Ino >= ino })
+		for ; j < len(rows) && rows[j].Ino == ino; j++ {
+			out = append(out, rows[j])
+		}
+		if j < len(rows) {
+			break
+		}
+	}
+	return out, nil
+}
+
+// ---- writing ----
+
+// EntryOp is one change to an index: Del removes Path, otherwise Entry is
+// inserted or replaces the row at Entry.Path.
+type EntryOp struct {
+	Del   bool
+	Path  string
+	Entry *Entry
+}
+
+func (o EntryOp) key() string {
+	if o.Del {
+		return o.Path
+	}
+	return o.Entry.Path
+}
+
+const (
+	pageTarget = 256 << 10
+	inoTarget  = 256 << 10
+)
+
+// WriteIndex applies ops to base, uploads the rewritten pages and returns the
+// new index. Pages the ops do not touch are reused as-is, so a small commit
+// uploads a few pages whatever the volume size. index.bin itself is not
+// uploaded; see SaveIndex.
+func WriteIndex(ctx context.Context, st BlockStore, org string, base *Index, ops []EntryOp) (*Index, error) {
+	x, ups, err := BuildIndex(ctx, st, org, base, ops)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := UploadAll(ctx, st, org, ups, 16); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// BuildIndex is WriteIndex without the uploads: it returns the new index and
+// the page uploads it depends on.
+func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops []EntryOp) (*Index, []Upload, error) {
+	if base == nil {
+		base = EmptyIndex(st, org)
+	}
+	// An entry is only ever written at a clean path: every path the merge
+	// and the gateway later act on comes from here, and one with a ".." or
+	// an empty component would walk out of its directory there.
+	kept := ops[:0:0]
+	for _, op := range ops {
+		if op.Del || ValidIndexPath(op.Entry.Path) {
+			kept = append(kept, op)
+		}
+	}
+	ops = kept
+	// Last op per path wins.
+	sort.SliceStable(ops, func(i, j int) bool { return ops[i].key() < ops[j].key() })
+	dedup := ops[:0:0]
+	for i := range ops {
+		if n := len(dedup); n > 0 && dedup[n-1].key() == ops[i].key() {
+			dedup[n-1] = ops[i]
+			continue
+		}
+		dedup = append(dedup, ops[i])
+	}
+	ops = dedup
+
+	var inoOps []inoOp
+	root := &Root{Flags: base.Root.Flags}
+	count := int64(base.Root.EntryCount)
+	pages := base.Root.Pages
+	var uploads []Upload
+	oi := 0
+	for pi := 0; pi < len(pages) || (pi == 0 && len(pages) == 0 && len(ops) > 0); pi++ {
+		hi := ""
+		last := pi+1 >= len(pages)
+		if !last {
+			hi = pages[pi+1].FirstKey
+		}
+		oj := oi
+		for oj < len(ops) && (last || ops[oj].key() < hi) {
+			oj++
+		}
+		if oj == oi {
+			root.Pages = append(root.Pages, pages[pi])
+			continue
+		}
+		var old []Entry
+		if len(pages) > 0 {
+			p, err := base.loadPage(ctx, pi)
+			if err != nil {
+				return nil, nil, err
+			}
+			old = p
+		}
+		merged, delta, ino := mergeEntries(old, ops[oi:oj])
+		count += delta
+		inoOps = append(inoOps, ino...)
+		for _, chunk := range splitEntries(merged) {
+			raw := EncodePage(chunk)
+			ref := PageRef{FirstKey: chunk[0].Path, Sha: Sum(raw), Entries: uint32(len(chunk))}
+			uploads = append(uploads, Upload{Kind: KindIdx, Raw: raw})
+			root.Pages = append(root.Pages, ref)
+			pageCache.put(ref.Sha.String(), chunk)
+		}
+		oi = oj
+	}
+	root.EntryCount = uint64(max(count, 0))
+
+	inoPages, inoUploads, err := writeInoPages(ctx, base, inoOps)
+	if err != nil {
+		return nil, nil, err
+	}
+	root.InoPages = inoPages
+	for _, u := range inoUploads {
+		uploads = append(uploads, Upload{Kind: KindIdx, Raw: u.raw})
+	}
+	raw := root.Encode()
+	x := &Index{st: st, org: org, vol: base.vol, Root: root, Raw: raw, Sha: Sum(raw).String()}
+	rootCache.put(x.Sha, x)
+	return x, uploads, nil
+}
+
+// SaveIndex writes index.bin into dir.
+func SaveIndex(ctx context.Context, st BlockStore, dir string, x *Index) error {
+	return st.PutFile(ctx, dir+"/index.bin", x.Raw)
+}
+
+type pendingPage struct {
+	raw []byte
+	ref PageRef
+}
+
+type inoOp struct {
+	del bool
+	row InoRow
+}
+
+// mergeEntries applies sorted, deduplicated ops to one sorted page.
+func mergeEntries(old []Entry, ops []EntryOp) ([]Entry, int64, []inoOp) {
+	out := make([]Entry, 0, len(old)+len(ops))
+	var delta int64
+	var ino []inoOp
+	i := 0
+	for _, op := range ops {
+		k := op.key()
+		for i < len(old) && old[i].Path < k {
+			out = append(out, old[i])
+			i++
+		}
+		exists := i < len(old) && old[i].Path == k
+		if exists {
+			ino = append(ino, inoOp{del: true, row: InoRow{Ino: old[i].Ino, Igen: old[i].Igen, Path: k}})
+			i++
+		}
+		if op.Del {
+			if exists {
+				delta--
+			}
+			continue
+		}
+		if !exists {
+			delta++
+		}
+		out = append(out, *op.Entry)
+		ino = append(ino, inoOp{row: InoRow{Ino: op.Entry.Ino, Igen: op.Entry.Igen, Path: k}})
+	}
+	out = append(out, old[i:]...)
+	return out, delta, ino
+}
+
+func splitEntries(es []Entry) [][]Entry {
+	var out [][]Entry
+	start, size := 0, 0
+	for i := range es {
+		n := es[i].encodedLen()
+		if size > 0 && size+n > pageTarget {
+			out = append(out, es[start:i])
+			start, size = i, 0
+		}
+		size += n
+	}
+	if start < len(es) {
+		out = append(out, es[start:])
+	}
+	return out
+}
+
+func writeInoPages(ctx context.Context, base *Index, ops []inoOp) ([]InoPageRef, []pendingPage, error) {
+	pages := base.Root.InoPages
+	if len(ops) == 0 {
+		return pages, nil, nil
+	}
+	// Deletes of a row that is re-added (same ino and path) cancel out.
+	sort.SliceStable(ops, func(i, j int) bool { return inoLess(ops[i].row, ops[j].row) })
+	var out []InoPageRef
+	var uploads []pendingPage
+	oi := 0
+	for pi := 0; pi < len(pages) || (pi == 0 && len(pages) == 0); pi++ {
+		last := pi+1 >= len(pages)
+		oj := oi
+		for oj < len(ops) && (last || inoLess(ops[oj].row, InoRow{Ino: pages[pi+1].FirstIno})) {
+			oj++
+		}
+		if oj == oi {
+			if pi < len(pages) {
+				out = append(out, pages[pi])
+			}
+			continue
+		}
+		var rows []InoRow
+		if len(pages) > 0 {
+			r, err := base.loadInoPage(ctx, pi)
+			if err != nil {
+				return nil, nil, err
+			}
+			rows = r
+		}
+		set := make(map[InoRow]bool, len(rows))
+		for _, r := range rows {
+			set[r] = true
+		}
+		for _, op := range ops[oi:oj] {
+			if op.del {
+				delete(set, op.row)
+			} else {
+				set[op.row] = true
+			}
+		}
+		merged := make([]InoRow, 0, len(set))
+		for r := range set {
+			merged = append(merged, r)
+		}
+		sort.Slice(merged, func(i, j int) bool { return inoLess(merged[i], merged[j]) })
+		start, size := 0, 0
+		flush := func(end int) {
+			if end <= start {
+				return
+			}
+			chunk := merged[start:end]
+			raw := EncodeInoPage(chunk)
+			ref := InoPageRef{FirstIno: chunk[0].Ino, Sha: Sum(raw)}
+			uploads = append(uploads, pendingPage{raw: raw})
+			out = append(out, ref)
+			inoPageCache.put(ref.Sha.String(), chunk)
+		}
+		for i := range merged {
+			n := 14 + len(merged[i].Path)
+			// Never split rows of one ino across pages, so ByIno stays simple.
+			if size > 0 && size+n > inoTarget && merged[i].Ino != merged[i-1].Ino {
+				flush(i)
+				start, size = i, 0
+			}
+			size += n
+		}
+		flush(len(merged))
+		oi = oj
+	}
+	return out, uploads, nil
+}

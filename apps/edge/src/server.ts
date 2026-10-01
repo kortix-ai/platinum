@@ -10,6 +10,7 @@ import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
+import { gatePreviewRequest } from './previewGate';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
@@ -70,6 +71,7 @@ type Route = {
   state: string;
   deleted: boolean;
   exposures: Record<string, { public: boolean; has_token: boolean }>;
+  autoResume?: boolean;
 };
 const cache = new Map<string, { route: Route | null; until: number }>();
 
@@ -112,6 +114,7 @@ async function routeFromHint(hintB64: string | null, sigB64u: string | null): Pr
       state: j.state ?? 'running',
       deleted: !!j.deleted,
       exposures: j.exposures ?? {},
+      autoResume: j.autoResume !== false,
     };
   } catch { return null; }
 }
@@ -129,8 +132,9 @@ async function lookup(shortId: string): Promise<Route | null> {
 async function lookupDB(shortId: string, now: number): Promise<Route | null> {
   const fullPattern = `sbx_${shortId}`;
   const rows = await DB`
-    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata
-      FROM sandboxes
+    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata,
+           to_jsonb(s) -> 'auto_resume' AS auto_resume
+      FROM sandboxes s
      WHERE lower(id) = lower(${fullPattern})
      LIMIT 1
   `;
@@ -144,6 +148,7 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
       state: rows[0].state,
       deleted: !!rows[0].deleted_at,
       exposures: rows[0].metadata?.exposures ?? {},
+      autoResume: rows[0].auto_resume !== false,
     };
   }
   cache.set(shortId, { route, until: now + CACHE_TTL_MS });
@@ -329,36 +334,25 @@ const server = Bun.serve<WSData>({
     );
     if (!route) route = await lookup(parsed.shortId);
     if (!route || route.deleted) return notFound('no-such-sandbox');
-    if (!route.ports.includes(parsed.port)) return notFound('port-not-exposed');
-    // Auto-resume: if the sandbox is stopped/archived but a port is exposed,
-    // wake it up on the first inbound HTTP and let the request through. E2B
-    // calls this "auto-resume on tunneled port". Bounded by AUTO_RESUME_MS.
-    let justWoke = false;
-    if (route.state !== 'running' || !route.internalIp) {
-      const woke = await wakeIfNeeded(parsed.shortId, route);
-      if (woke && woke.state === 'running' && woke.internalIp) {
-        route = woke;
-        justWoke = true;
-      } else {
-        return notFound('not-running');
-      }
+    // Port, then token (default-private; public exposures skip it), then — only
+    // for a request that has earned access — auto-resume: a stopped/archived
+    // sandbox is woken on the first inbound HTTP (E2B's "auto-resume on
+    // tunneled port"), bounded by AUTO_RESUME_MS, unless its owner turned
+    // auto_resume off. The order is the contract; it lives in ./previewGate.
+    // The token arrives as `?t=`, `x-pt-token`, or `x-pt-preview-token`
+    // (./previewToken, extractPreviewToken).
+    const gate = await gatePreviewRequest({
+      route, port: parsed.port,
+      token: extractPreviewToken(req.headers, url),
+      verifyToken: verifyHmac,
+      wake: (r) => wakeIfNeeded(parsed.shortId, r),
+    });
+    if (!gate.ok) {
+      if (gate.reason === 'bad-token') await new Promise(r => setTimeout(r, 50));
+      return notFound(gate.reason);
     }
-
-    // HMAC token check (default-private). Public exposures skip this.
-    const portCfg = route.exposures[String(parsed.port)] ?? { public: false, has_token: true };
-    if (!portCfg.public) {
-      // Token arrives as `?t=`, `x-pt-token`, or `x-pt-preview-token` (platinum's
-      // preview header). Precedence + the accepted-header contract live in
-      // ./previewToken (extractPreviewToken), unit-tested there. Same secret +
-      // verify path regardless of how the token arrived.
-      const token = extractPreviewToken(req.headers, url);
-      if (!token) return notFound('token-required');
-      const portGen = (route.exposures[String(parsed.port)] as any)?.generation ?? 0;
-      if (!(await verifyHmac(token, route.fullId, parsed.port, portGen))) {
-        await new Promise(r => setTimeout(r, 50));
-        return notFound('bad-token');
-      }
-    }
+    route = gate.route;
+    const justWoke = gate.justWoke;
 
     url.searchParams.delete('t');
     const cleanQs = url.searchParams.toString();

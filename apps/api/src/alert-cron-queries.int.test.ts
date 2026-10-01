@@ -576,6 +576,39 @@ dbTest('a backlog on a DOWN host does not count — silentHosts owns that', asyn
   await pg!`DELETE FROM hosts WHERE id IN (${QH_UP}, ${QH_DOWN})`;
 });
 
+// 2026-09-26: two unarchives each held one of the heavy gate's two slots and
+// waited on the other. The host claimed everything and finished nothing.
+const HS = 'cmd_heavystall_';
+
+dbTest('an UP host that finishes none of its heavy work is wedged; one still finishing is not', async () => {
+  const cfg = readConfig({});
+  const host = await makeHost(pg!, { state: 'ready' });
+  await pg!`UPDATE hosts SET last_heartbeat = now() WHERE id = ${host}`;
+  const stalled = async () => (await gather(pg!, cfg)).metrics.heavyStalledHosts;
+  let n = 0;
+  const inFlight = async (count: number) => {
+    for (let i = 0; i < count; i++)
+      await makeHostCommand(pg!, { hostId: host }, { id: `${HS}${n++}`, op: 'sandbox.unarchive', status: 'in_progress' });
+    await pg!`UPDATE host_commands SET picked_at = now() - interval '20 minutes' WHERE id LIKE ${HS + '%'}`;
+  };
+  try {
+    const before = await stalled();
+    // Two long ops holding the two slots: slow, not wedged.
+    await inFlight(2);
+    expect(await stalled()).toBe(before);
+    // A third waits on the gate while nothing finishes: wedged.
+    await inFlight(1);
+    expect(await stalled()).toBe(before + 1);
+    // The same depth on a host that IS finishing heavy work is a queue draining.
+    await makeHostCommand(pg!, { hostId: host }, {
+      id: `${HS}done`, op: 'sandbox.create', status: 'done', finishedAt: new Date() });
+    expect(await stalled()).toBe(before);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE id LIKE ${HS + '%'}`;
+    await pg!`DELETE FROM hosts WHERE id = ${host}`;
+  }
+});
+
 // ── 2026-08-13: nothing watched whether backups were actually HAPPENING ──────
 //
 // Every check above watches the MACHINERY — hosts, queues, commands, builds.

@@ -170,7 +170,7 @@ describe('daytona response fields track real state', () => {
   });
 });
 
-describe('daytona create mapping: volumes + network', () => {
+describe('daytona create mapping: network', () => {
   it('maps networkBlockAll onto a deny-all policy', () => {
     expect(dt.toNeutralCreate({ snapshot: 'pt-base', networkBlockAll: true }).network)
       .toEqual({ deny_out: ['0.0.0.0/0'] });
@@ -193,16 +193,6 @@ describe('daytona create mapping: volumes + network', () => {
     expect(dt.toNeutralCreate({ snapshot: 'pt-base' }).network).toBeUndefined();
     expect(dt.toNeutralCreate({ networkBlockAll: false }).network).toBeUndefined();
     expect(dt.toNeutralCreate({ networkAllowList: '' }).network).toBeUndefined();
-  });
-
-  it('preserves explicit attachment descriptors and keeps bare ids as legacy shorthand', () => {
-    const spec = dt.toNeutralCreate({ volumes: [{ volumeId: 'vol_1', mountPath: '/data', subpath: 'alice', mode: 'ro' }, 'vol_2'] });
-    expect(spec.volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/data', subpath: 'alice', mode: 'ro' }]);
-    expect(spec.volumeIds).toEqual(['vol_2']);
-    expect(dt.toNeutralCreate({ volumes: ['vol_3'] }).volumeIds).toEqual(['vol_3']);
-    expect(dt.toNeutralCreate({ snapshot: 'pt-base' }).volumeIds).toBeUndefined();
-    expect(dt.toNeutralCreate({ volumes: [] }).volumeIds).toBeUndefined();
-    expect(dt.toNeutralCreate({ volumes: [{ mountPath: '/data' }] }).volumeIds).toBeUndefined();
   });
 
   // The two halves have to agree: what create stores must read back as what the

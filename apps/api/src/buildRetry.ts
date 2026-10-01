@@ -99,6 +99,7 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|repository name must be lowercase/, sample: 'invalid reference format' },
   { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted' },
   { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device' },
+  { name: 'rootfs_size_cap', re: /built image needs \d+ mb[^\n]*template size cap is \d+ mb/, sample: 'ERROR: built image needs 27620 MB (image 19546 MB + headroom) but the template size cap is 20480 MB. Shrink the image or raise the cap.' },
   { name: 'git_auth', re: /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/, sample: 'repository not found' },
   { name: 'missing_copy_source', re: /copier: stat:[^\n]*no such file or directory/, sample: 'copier: stat: /x/y: no such file or directory' },
   { name: 'dockerfile_syntax', re: /dockerfile parse error|unknown instruction|unknown flag:/, sample: 'dockerfile parse error' },
@@ -207,7 +208,31 @@ export function isDataDiskHeadroomDeferral(op?: string | null, errorMessage?: st
     && (errorMessage ?? '').startsWith('backup deferred (data disk headroom below floor): ');
 }
 
-export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
+/**
+ * A host chunk GC that aborted fail-closed because S3 (or the CP) timed out
+ * while it was building the live set. Nothing was deleted: an abort is the
+ * safe outcome, and the next cas.gc (dispatched on every template delete, plus
+ * the host's own 6-hourly run) starts over.
+ *
+ * Prod 2026-09-27..30: once a night around 00:10-00:30Z, all five hosts'
+ * cas.gc spent 8 x 15 s on ONE template manifest, aborted, and paged
+ * cmd_failed plus failed_commands; the next run half an hour later succeeded
+ * on every host. That is S3 stalling, not the GC failing.
+ *
+ * Severity-only and narrow: it needs the abort wording AND a network timeout.
+ * A missing manifest, an undecodable one, or an empty live set keeps paging.
+ * A GC that never recovers is caught by alert-cron's cas_gc_stuck instead.
+ * The host mirrors this (isTransientCasGcAbort in gc.go).
+ */
+const CAS_GC_ABORT = /^cas\.gc: (get manifest \S+ \(abort, fail-closed\)|fetch live-manifest list from CP): /;
+const CAS_GC_TRANSIENT = /context deadline exceeded|i\/o timeout|connection reset by peer|TLS handshake timeout|SlowDown/;
+
+export function isTransientCasGcAbort(op?: string | null, errorMessage?: string | null): boolean {
+  const msg = errorMessage ?? '';
+  return op === 'cas.gc' && CAS_GC_ABORT.test(msg) && CAS_GC_TRANSIENT.test(msg);
+}
+
+export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
 
 /**
  * The tenant's INPUTS were unusable: an image we are not allowed to pull, a tag
@@ -340,6 +365,20 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // 2026-09-16 23:56 CEST: 77 of these from one host's roll paged as errors.
   if ((op === 'sandbox.archive' || op === 'sandbox.backup')
     && (/host-agent restarted mid-op/.test(msg) || /past visibility_timeout/.test(msg))) return true;
+
+  // VOLUME REFUSALS the user caused and was already told about.
+  //
+  // A pull or detach while a process in the guest holds a file (or its cwd)
+  // under the mount answers volume_busy with the holders; a commit on a
+  // read-only mount answers read_only_mount; a guest built before volumes
+  // answers template_lacks_volume_support. Each one is returned to the caller
+  // as a typed API error with the fix in it, and nothing on the host is wrong.
+  // prod 2026-09-25: the first user test of the busy case paged cmd_failed.
+  //
+  // Narrow on purpose: only these codes, only on volume ops. commit_failed and
+  // anything else a volume op reports is still a real failure.
+  if (op.startsWith('volume.')
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running)\b/.test(msg)) return true;
 
   // Only the background-copy ops: a user never waits on these.
   // EGRESS POLICY loses the same race as backup, for the same reason.

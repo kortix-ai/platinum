@@ -35,7 +35,7 @@ func TestSnapshotLiveWedgedStop(t *testing.T) {
 
 	const sandboxID = "sbx_snapshot_live_wedged_92355"
 	defer stopVMKeepDisk(sandboxID)
-	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, 92355, nil, nil); err != nil {
+	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, 92355, nil); err != nil {
 		t.Fatalf("production startVM: %v", err)
 	}
 	if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
@@ -89,7 +89,7 @@ func TestSnapshotLiveMissingStopMetaRecovered(t *testing.T) {
 
 	const sandboxID = "sbx_snapshot_live_nometa_92356"
 	defer stopVMKeepDisk(sandboxID)
-	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, 92356, nil, nil); err != nil {
+	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, 92356, nil); err != nil {
 		t.Fatalf("production startVM: %v", err)
 	}
 	if !waitForGuestReady(sandboxID, guestReadyTimeout()) {

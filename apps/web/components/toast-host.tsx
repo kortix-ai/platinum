@@ -6,11 +6,13 @@ import { toastStore } from '@/lib/toast';
 
 export function ToastHost() {
   const notifications = useSyncExternalStore(toastStore.subscribe, toastStore.getSnapshot, toastStore.getServerSnapshot);
+  // z-80: above the drawer (60/61) and Modal (70), so a result raised from
+  // inside a drawer is not painted behind it.
   return (
     <div
       role="region"
       aria-label="Notifications"
-      className="fixed bottom-5 right-5 z-50 flex max-w-[calc(100vw-2.5rem)] flex-col gap-4 pointer-events-none"
+      className="fixed bottom-5 right-5 z-[80] flex max-w-[calc(100vw-2.5rem)] flex-col gap-4 pointer-events-none"
     >
       {notifications.map(item => (
         <div

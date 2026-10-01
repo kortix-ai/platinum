@@ -109,37 +109,8 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (generator of change events) |
 | Networking | `expose(port, public=, ttl_seconds=)` · `unexpose` · `exposed_url` · `revoke_expose_token` · `set_egress_policy` · `add_ssh_keys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
-| Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `volumes.*` · `regions.list()` · `me()` · `health.check()` |
+| Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `regions.list()` · `me()` · `health.check()` |
 | Results | `ExecResult(stdout, stderr, exit_code, duration_ms, lang)` with `.check()` |
-
-### JuiceFS Shared Volumes
-
-With the independent JuiceFS feature enabled:
-
-```python
-# Returns the volume named "data", creating it (and waiting for it) if absent.
-vol = dn.volumes.get_or_create("data", type="shared", driver="juicefs", size_gib=20, inode_quota=100_000)
-dn.volumes.attach(vol["id"], sbx.id, "/mnt/data")
-
-# Choose the key yourself when a retry must be safe across process restarts.
-dn.volumes.resize(vol["id"], 40, idempotency_key=f"resize-{vol['id']}-40")
-```
-
-Every lifecycle write (sync and async) sends an `Idempotency-Key`. The SDK
-generates one per call when you pass none and never retries on its own. If a
-call fails with an unknown outcome (lost response, timeout, 5xx), the key it
-sent is on the error as `err.idempotency_key`: resend it with
-`idempotency_key=err.idempotency_key` to recover the same operation instead of
-starting a second one. Pass your own `idempotency_key` when a retry must survive
-a process restart or comes from your own retry loop. `volumes.barrier(id)`
-returns the key it used as `idempotency_key` on the receipt.
-`get_operation` and `wait_operation` only read the durable operation. Restore is fork-only. See the
-[JuiceFS client parity guide](../../docs/juicefs-client-parity.md) for the
-cross-client contract. When `juicefsGitWorkspacesEnabled` is discovered,
-`volumes.git` / `async_volumes.git` expose public project/workspace lifecycle
-and project usage reconciliation. Git reads return either content or
-`{"pending": True, "error": ...}` and never a host command id, path, remote,
-gitdir, or credential.
 
 Run something that outlives the call — `exec` kills its process group the moment it
 returns, `process.start` does not:

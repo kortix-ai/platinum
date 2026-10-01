@@ -772,6 +772,11 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		}
 	}()
 
+	// A volume freeze's watchdog is a goroutine of this image. Re-exec would
+	// drop it and leave a filesystem frozen with nothing to thaw it.
+	if volAnyFrozen() {
+		return resp{OK: false, Error: "a volume is frozen; retry the upgrade after it thaws"}, nil, nil
+	}
 	newVersion, err := verifyStagedAgent(r.Path, r.SHA256)
 	if err != nil {
 		return resp{OK: false, Error: err.Error()}, nil, nil

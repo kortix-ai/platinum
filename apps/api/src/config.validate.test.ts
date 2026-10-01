@@ -137,12 +137,16 @@ describe('billing.custom_amount', () => {
 });
 
 describe('limits.org_overrides product grants', () => {
-  test('requires explicit booleans for Shared and Local Volume grants', () => {
-    ok(K.ORG_OVERRIDES, { org_a: { sharedVolumes: true, localVolumes: false } });
-    for (const badValue of ['true', 1, null, {}, []]) {
-      expect(bad(K.ORG_OVERRIDES, { org_a: { sharedVolumes: badValue } })).toContain('sharedVolumes');
-      expect(bad(K.ORG_OVERRIDES, { org_a: { localVolumes: badValue } })).toContain('localVolumes');
+  test('the apps grant is a boolean or a non-negative number', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { apps: true } });
+    ok(K.ORG_OVERRIDES, { org_a: { apps: 3 } });
+    for (const badValue of ['true', -1, null, {}, []]) {
+      expect(bad(K.ORG_OVERRIDES, { org_a: { apps: badValue } })).toContain('apps');
     }
+  });
+
+  test('fields a retired product left behind are still accepted as stored', () => {
+    ok(K.ORG_OVERRIDES, { org_a: { sharedVolumes: true, localVolumeMaxCount: 3 } });
   });
 });
 
@@ -248,11 +252,6 @@ describe('newly bounded billing numbers', () => {
 });
 
 describe('the validation hook itself', () => {
-  test('mounted Shared Volume RW switch is boolean and default-off', () => {
-    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, false)).toBeNull();
-    expect(check(K.SHARED_VOLUME_RW_MOUNTS_ENABLED, true)).toBeNull();
-  });
-
   test('coarse type checks still run before the shape validator', () => {
     expect(check('flags.billing_enforced', 'true')).toContain('boolean');
     expect(check('github.app_id', 42)).toContain('string');
@@ -294,9 +293,9 @@ describe('the validation hook itself', () => {
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
-      // One rate for every Volume, and one for the snapshots they leave behind.
-      // Both are money keys with an integer-microdollar validator, because a
-      // fractional rate rounds to zero and would silently bill storage free.
+      // The Volume storage rates. Money keys with an integer-microdollar
+      // validator, because a fractional rate rounds to zero and would silently
+      // bill storage free.
       'billing.volume_gib_hour_micros',
       'billing.volume_snapshot_gib_hour_micros',
       // Closed enum. An unrecognised value must be refused at write time rather

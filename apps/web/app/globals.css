@@ -563,7 +563,7 @@ html.pt-boot-light {
   --color-cyan-950:#ecfeff; --color-cyan-900:#cffafe; --color-cyan-800:#a5f3fc; --color-cyan-700:#67e8f9; --color-cyan-600:#0e7490; --color-cyan-500:#06b6d4; --color-cyan-400:#0e7490; --color-cyan-300:#155e75; --color-cyan-200:#155e75; --color-cyan-100:#164e63; --color-cyan-50:#164e63;
   --color-orange-950:#fff7ed; --color-orange-900:#ffedd5; --color-orange-800:#fed7aa; --color-orange-700:#fdba74; --color-orange-600:#c2410c; --color-orange-500:#f97316; --color-orange-400:#c2410c; --color-orange-300:#9a3412; --color-orange-200:#9a3412; --color-orange-100:#7c2d12; --color-orange-50:#7c2d12;
   --color-yellow-950:#fefce8; --color-yellow-900:#fef9c3; --color-yellow-800:#fef08a; --color-yellow-700:#fde047; --color-yellow-600:#854d0e; --color-yellow-500:#eab308; --color-yellow-400:#854d0e; --color-yellow-300:#854d0e; --color-yellow-200:#713f12; --color-yellow-100:#713f12; --color-yellow-50:#713f12;
-  /* violet is the JuiceFS/brand accent. It had only 400+300 remapped, which is
+  /* violet is the brand accent. It had only 400+300 remapped, which is
    * the exact partial-remap trap called out above: 950/900/800/700/600/500/200
    * kept their dark defaults, so `bg-violet-950/25` rendered as a lavender wash
    * with near-white `text-violet-200` on top — the selected volume-type card and
@@ -596,11 +596,11 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .b-mut  { color: #64646b; }
 
 /* form controls */
-.pt-light .input { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
-.pt-light .input:focus { outline-color: #7c3aed; }
-.pt-light .input.input-error { border-color: #dc2626; }
-.pt-light .input.input-error:focus { outline-color: #dc2626; }
-.pt-light select.input {
+.pt-light .input, html.pt-boot-light .input { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
+.pt-light .input:focus, html.pt-boot-light .input:focus { outline-color: #7c3aed; }
+.pt-light .input.input-error, html.pt-boot-light .input.input-error { border-color: #dc2626; }
+.pt-light .input.input-error:focus, html.pt-boot-light .input.input-error:focus { outline-color: #dc2626; }
+.pt-light select.input, html.pt-boot-light select.input {
   /* `.pt-light .input { background:#fff }` is the `background` SHORTHAND, which
    * resets background-repeat→repeat and background-position→0 0 at specificity
    * (0,2,0) — higher than the base `select.input` caret rule (0,1,1). That made
@@ -629,8 +629,8 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .search-wrap svg { color: #64646b; }
 
 /* ── buttons — NEUTRAL black primary (purple is a rare accent, not chrome) ─── */
-.pt-light .btn-primary { background: #18181b; color: #ffffff; }
-.pt-light .btn-primary:hover:not(:disabled) { background: #000000; }
+.pt-light .btn-primary, html.pt-boot-light .btn-primary { background: #18181b; color: #ffffff; }
+.pt-light .btn-primary:hover:not(:disabled), html.pt-boot-light .btn-primary:hover:not(:disabled) { background: #000000; }
 
 /* hero CTA (sign-in / create-account) — neutral graphite metallic, sheen kept */
 .pt-light .btn-platinum {
@@ -645,12 +645,14 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .btn-platinum:focus-visible { outline-color: #18181b; }
 
 /* secondary / ghost / danger — neutral light */
-.pt-light .btn-secondary { color: #52525b; border-color: #d4d4d8; }
-.pt-light .btn-secondary:hover:not(:disabled) { color: #18181b; border-color: #a1a1aa; }
-.pt-light .btn-ghost { color: #52525b; }
-.pt-light .btn-ghost:hover { color: #18181b; }
-.pt-light .btn-danger { color: #dc2626; border-color: #fca5a5; }
-.pt-light .btn-danger:hover:not(:disabled) { color: #b91c1c; border-color: #f87171; }
+.pt-light .btn-secondary, html.pt-boot-light .btn-secondary { color: #52525b; border-color: #d4d4d8; }
+.pt-light .btn-secondary:hover:not(:disabled), html.pt-boot-light .btn-secondary:hover:not(:disabled) { color: #18181b; border-color: #a1a1aa; }
+.pt-light .btn-ghost, html.pt-boot-light .btn-ghost { color: #52525b; }
+.pt-light .btn-ghost:hover, html.pt-boot-light .btn-ghost:hover { color: #18181b; }
+.pt-light .btn-ghost.danger, html.pt-boot-light .btn-ghost.danger { color: #dc2626; }
+.pt-light .btn-ghost.danger:hover, html.pt-boot-light .btn-ghost.danger:hover { color: #b91c1c; }
+.pt-light .btn-danger, html.pt-boot-light .btn-danger { color: #dc2626; border-color: #fca5a5; }
+.pt-light .btn-danger:hover:not(:disabled), html.pt-boot-light .btn-danger:hover:not(:disabled) { color: #b91c1c; border-color: #f87171; }
 /* .btn-success (green fill) + .btn-danger-solid (red fill) keep their fills —
  * their dark/white text already contrasts on the saturated background. */
 
@@ -1146,10 +1148,10 @@ html.pt-boot-light body { background: #ffffff; }
 .pt-select-option[data-disabled] { opacity: .4; cursor: not-allowed; }
 .pt-select-check { position: absolute; right: 9px; display: flex; }
 .pt-select-scroll { display: flex; justify-content: center; padding: 4px; color: #a1a1aa; }
-.pt-light .pt-select-menu { background: #fff; color: #18181b; border-color: #d4d4d8; box-shadow: 0 8px 24px #0001; }
-.pt-light .pt-select-option[data-state='checked'] { background: #f4f4f5; }
-.pt-light .pt-select-option[data-highlighted] { background: #e4e4e7; color: #09090b; }
-.pt-light .pt-select-trigger:focus-visible { outline-color: #52525b; }
+.pt-light .pt-select-menu, html.pt-boot-light .pt-select-menu { background: #fff; color: #18181b; border-color: #d4d4d8; box-shadow: 0 8px 24px #0001; }
+.pt-light .pt-select-option[data-state='checked'], html.pt-boot-light .pt-select-option[data-state='checked'] { background: #f4f4f5; }
+.pt-light .pt-select-option[data-highlighted], html.pt-boot-light .pt-select-option[data-highlighted] { background: #e4e4e7; color: #09090b; }
+.pt-light .pt-select-trigger:focus-visible, html.pt-boot-light .pt-select-trigger:focus-visible { outline-color: #52525b; }
 
 /* Credit selection stays inside the amount tile; checkout has a steady surface. */
 .billing-amount {

@@ -1,12 +1,13 @@
 name: SDK CI
 
-# Fast checks for the client SDKs on every PR / push that touches them:
+# Client SDK checks on opted-in PRs and main pushes that touch them:
 #   1. TS↔Python parity  — verify/sdk-parity.sh (both SDKs expose the same surface)
 #   2. builds            — each package builds cleanly (the release path's build step)
 # This is the guard that stops the two SDKs from drifting apart again.
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
     paths:
       - 'packages/**'
       - 'verify/sdk-parity.sh'
@@ -19,8 +20,16 @@ on:
       - 'packages/**'
       - '.github/workflows/sdk-ci.yml'
 
+concurrency:
+  group: sdk-ci-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
+  cancel-in-progress: true
+
 jobs:
   parity:
+    if: &pr_checks >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
+       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +43,7 @@ jobs:
         run: ./verify/sdk-parity.sh
 
   build:
+    if: *pr_checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

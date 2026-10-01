@@ -18,9 +18,9 @@ import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
 import { configCommand } from './commands/config';
 import { whoamiCommand } from './commands/whoami';
-import { sandboxCommand } from './commands/sandbox';
+import { sandboxCommand, shellCommand } from './commands/sandbox';
+import { volumeCommand, STDIO_OPERAND } from './commands/volume';
 import { templateCommand } from './commands/template';
-import { volumeCommand } from './commands/volume';
 import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
@@ -45,8 +45,10 @@ const main = defineCommand({
     config: configCommand,
     whoami: whoamiCommand,
     sandbox: sandboxCommand,
-    template: templateCommand,
+    shell: shellCommand,
+    vol: volumeCommand,
     volume: volumeCommand,
+    template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
     app: appCommand,
@@ -97,17 +99,18 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt sandbox cp ./app.py <id>:/workspace/', 'copy files in (or out: <id>:/path ./local)'],
     ['pt sandbox fork <id>', 'fork a running sandbox (snapshot + restore)'],
   ],
+  'pt vol': [
+    ['pt vol cp -r ./dataset data:/dataset', 'upload a tree (creates `data`; only missing blocks are sent)'],
+    ['pt vol cp data:/out/report.pdf .', 'download a file'],
+    ['pt vol ls data:/ -r', 'list everything'],
+    ['pt vol log data', 'commit history; then `pt vol restore data <ref>` or `pt vol fork data new`'],
+    ['pt sandbox create -v data:/data -v ref:/ref:ro', 'mount volumes into a new sandbox'],
+    ['pt vol commit /data', 'inside a sandbox: commit now, return once durable'],
+  ],
   'pt template': [
     ['pt template build my-tpl --image ubuntu:24.04 --wait', 'build from a container image'],
     ['pt template build my-tpl --repo https://github.com/me/app --wait', 'build from a git repo (Dockerfile)'],
     ['pt template list', 'see what you can `pt sandbox create -t`'],
-  ],
-  'pt volume': [
-    ['pt volume create --size 10 --sandbox <id>', 'create a 10 GB volume + hot-attach to a running sandbox'],
-    ['pt volume attach <vol> --sandbox <id>', 'attach an existing volume'],
-    ['pt volume list', 'list volumes'],
-    ['pt volume sync status <vol>', 'what is durable, and whether a receipt proves it'],
-    ['pt volume sync barrier <vol> --idempotency-key <key>', 'take a verifiable durability barrier'],
   ],
   'pt app': [
     ['pt app create my-app --image ghcr.io/me/app:latest --port 8080', 'create an on-demand app'],
@@ -211,7 +214,12 @@ async function printUsage(w: Walked): Promise<void> {
   }
 }
 
-const rawArgs = hoistGlobalFlags(process.argv.slice(2));
+// citty's parser swallows a bare `-`, so `pt vol cp - data:/f` (stdin) and
+// `pt vol cp data:/f -` (stdout) would lose an operand. Only that command gives
+// `-` a meaning, so only there is it carried through as a sentinel.
+const argv = process.argv.slice(2);
+const volCp = (argv[0] === 'vol' || argv[0] === 'volume') && argv[1] === 'cp';
+const rawArgs = hoistGlobalFlags(volCp ? argv.map((a) => (a === '-' ? STDIO_OPERAND : a)) : argv);
 updateCheck();   // non-blocking; notifies if a newer pt is out
 
 (async () => {

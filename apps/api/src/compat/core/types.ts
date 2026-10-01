@@ -69,17 +69,6 @@ export interface NeutralCreateSpec {
    *  vocabulary, so translating here would only add a place to drift. */
   network?: unknown;
   allowInternetAccess?: boolean;
-  /** Legacy Local Volume shorthand. */
-  volumeIds?: string[];
-  /** Explicit attachment descriptors. Unlike `volumeIds`, each carries its
-   * own mount path and can represent a Shared Volume subpath / read-only
-   * mount. Compat adapters must preserve every one of these fields. */
-  volumeAttachments?: Array<{
-    volumeId: string;
-    mountPath: string;
-    subpath?: string;
-    mode?: 'rw' | 'ro';
-  }>;
 }
 
 export interface NeutralExecResult {

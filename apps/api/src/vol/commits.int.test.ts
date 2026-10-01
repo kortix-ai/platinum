@@ -1,0 +1,239 @@
+// The volume paths where a wrong answer loses or resurrects data, against a
+// real schema: a parked merge job its mount has committed again must not be
+// retried (it would re-apply stale bytes over newer ones); an unflushed mount
+// reopened after vold retired its generation must boot on what it last made
+// durable, not on the commit it first opened at; a sub_path side commit is
+// never restored as a whole volume; the gateway is told when a base is the
+// writer's own side commit; and a template's guest caps come only from a boot
+// of the template's own bytes, with a negative that expires.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { newCommitId, newMergeJobId, newMountId, newVolumeId } from './paths';
+
+const pg = intPg();
+let orgId = '';
+let hostId = '';
+const vols: string[] = [];
+const templatesMade: string[] = [];
+const sandboxesMade: string[] = [];
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+const FP = 'a'.repeat(64);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  orgId = await makeOrg(pg);
+  hostId = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  for (const v of vols) {
+    await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volumes WHERE id = ${v}`;
+  }
+  await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  for (const s of sandboxesMade) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${s}`;
+  }
+  for (const t of templatesMade) await pg`DELETE FROM templates WHERE id = ${t}`;
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+type C = { id: string; onHead?: boolean; seq?: number | null; baseId?: string | null; mountId?: string | null; subPath?: string; kind?: string };
+async function commit(volumeId: string, c: C) {
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, mount_id, sub_path,
+             image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${c.id}, ${volumeId}, ${orgId}, ${c.seq ?? null}, ${c.onHead ?? false}, ${c.kind ?? (c.onHead ? 'init' : 'side')},
+             ${c.baseId ?? null}, 'system', ${c.mountId ?? null}, ${c.subPath ?? ''}, ${sha(c.id.slice(-1))}, ${sha('e')}, 1073741824, true)`;
+}
+/** A volume whose head is one init commit. */
+async function volume(): Promise<{ id: string; head: string }> {
+  const id = newVolumeId();
+  const head = newCommitId();
+  vols.push(id);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq)
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1)`;
+  await commit(id, { id: head, onHead: true, seq: 1 });
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
+  return { id, head };
+}
+
+dbTest('a mount that commits again supersedes its parked job, and the retry refuses it', async () => {
+  const { submitCommit, retryFailedMergeJob } = await import('./commits');
+  const v = await volume();
+  const mount = newMountId();
+  // Two parked jobs of this mount. The first (base = head) is what vold
+  // rebases onto and commits again; the second was built on the first's
+  // side commit and is NOT covered by that commit.
+  const s1 = newCommitId(), s2 = newCommitId();
+  await commit(v.id, { id: s1, baseId: v.head, mountId: mount });
+  await commit(v.id, { id: s2, baseId: s1, mountId: mount });
+  const j1 = newMergeJobId(), j2 = newMergeJobId();
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, error, finished_at)
+           VALUES (${j1}, ${v.id}, ${s1}, 'failed', 5, 'side image: unexpected EOF', now()),
+                  (${j2}, ${v.id}, ${s2}, 'failed', 5, 'side image: unexpected EOF', now())`;
+  const again = newCommitId();
+  const r = await submitCommit({
+    volumeId: v.id, commitId: again, baseCommitId: v.head, mountId: mount, imageSha: sha('9'), indexSha: sha('8'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox',
+  });
+  expect(r.outcome).toBe('fast');
+  const rows = await pg`SELECT id, superseded_at FROM volume_merge_jobs WHERE volume_id = ${v.id} ORDER BY id`;
+  const by = new Map(rows.map((x: any) => [x.id, x.superseded_at]));
+  expect(by.get(j1)).not.toBeNull();
+  expect(by.get(j2)).toBeNull();
+  expect(await retryFailedMergeJob(j1)).toBe('superseded');
+  const [st] = await pg`SELECT state FROM volume_merge_jobs WHERE id = ${j1}`;
+  expect(st!.state).toBe('failed');
+});
+
+dbTest('an unflushed mount reopens at the base it last made durable, never the commit it opened at', async () => {
+  const { unflushedReopenRef } = await import('./mounts');
+  const { commitById } = await import('./commits');
+  const v = await volume();
+  const mount = newMountId();
+  const landed = newCommitId();
+  await commit(v.id, { id: landed, onHead: true, seq: 2, kind: 'fast', baseId: v.head, mountId: mount });
+  const row: any = { id: mount, volumeId: v.id, subPath: '', mountedCommitId: v.head, baseCommitId: landed, lastCommitId: landed };
+  expect((await unflushedReopenRef(row))?.commitId).toBe(landed);
+  // The boot payload: the same generation, reopened, with the next one at
+  // head for vold to open if the unflushed one is already gone.
+  const { volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  const sbx = `sbx_reopen_${process.pid}`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id,
+             mounted_commit_id, last_commit_id, state)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${hostId}, '/data', 3, ${landed}, ${v.head}, ${landed}, 'unflushed')`;
+  const { volMounts } = await volMountsForCommand(db, sbx, hostId, 'sandbox.start', true);
+  expect(volMounts).toHaveLength(1);
+  const vm = volMounts![0]!;
+  expect([vm.generation, vm.commit.commitId, vm.baseCommitId, vm.reopen]).toEqual([3, landed, landed, true]);
+  expect([vm.fallback?.generation, vm.fallback?.commit.commitId, vm.fallback?.baseCommitId]).toEqual([4, v.head, v.head]);
+  // A sub_path mount's own side commit is already the derived image.
+  const side = newCommitId();
+  await commit(v.id, { id: side, baseId: v.head, mountId: mount, subPath: 'data' });
+  const sub: any = { ...row, subPath: 'data', baseCommitId: side, lastCommitId: side };
+  const ref = await unflushedReopenRef(sub);
+  const c = await commitById(side);
+  expect(ref).toEqual({ commitId: side, imageSha: c!.imageSha, indexSha: c!.indexSha, sizeBytes: Number(c!.sizeBytes), subPath: 'data' });
+});
+
+dbTest('a sub_path side commit is never restored as the whole volume, even with its merge job gone', async () => {
+  const { restorableCommit } = await import('./service');
+  const { commitById } = await import('./commits');
+  const v = await volume();
+  const side = newCommitId();
+  await commit(v.id, { id: side, baseId: v.head, mountId: newMountId(), subPath: 'data' });
+  const [vol] = await pg`SELECT * FROM volumes WHERE id = ${v.id}`;
+  const c = await commitById(side);
+  await expect(restorableCommit({ ...(vol as any), id: v.id }, c!)).rejects.toMatchObject({ status: 409 });
+});
+
+dbTest('a merge job whose base is the same mount\'s side commit is sent with baseSide', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const v = await volume();
+  const mount = newMountId();
+  const s1 = newCommitId(), s2 = newCommitId(), other = newCommitId();
+  await commit(v.id, { id: s1, baseId: v.head, mountId: mount, subPath: 'data' });
+  await commit(v.id, { id: s2, baseId: s1, mountId: mount, subPath: 'data' });
+  await commit(v.id, { id: other, baseId: s1, mountId: newMountId() });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path)
+           VALUES (${newMergeJobId()}, ${v.id}, ${s1}, 'data'), (${newMergeJobId()}, ${v.id}, ${s2}, 'data'), (${newMergeJobId()}, ${v.id}, ${other}, '')`;
+  const cmd = await dispatchMerge(v.id);
+  expect(cmd).toBeTruthy();
+  const [row] = await pg`SELECT payload FROM host_commands WHERE id = ${cmd}`;
+  const jobs = (row!.payload as any).jobs as Array<{ side: { commitId: string }; baseSide: boolean }>;
+  const flag = new Map(jobs.map((j) => [j.side.commitId, j.baseSide]));
+  expect(flag.get(s1)).toBe(false);  // base is the head
+  expect(flag.get(s2)).toBe(true);   // base is its own earlier side commit
+  expect(flag.get(other)).toBe(false); // base is ANOTHER writer's side commit
+});
+
+dbTest('guest caps: only a template\'s own boot counts, and a negative expires', async () => {
+  const { capsEvidenceTemplate, recordGuestCaps, templateVolumeSupport, GUEST_CAPS_NEGATIVE_TTL_MS } = await import('./mounts');
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl });
+  sandboxesMade.push(sbx);
+  // A later boot runs the tenant's own rootfs: never evidence about the template.
+  for (const op of ['sandbox.start', 'sandbox.restore_from_backup', 'sandbox.resize_boot', 'volume.mount']) {
+    expect(capsEvidenceTemplate({ op, sandboxId: sbx, payload: {} })).toBeNull();
+  }
+  expect(capsEvidenceTemplate({ op: 'sandbox.create', sandboxId: sbx, payload: {} })).toEqual({ sandboxId: sbx });
+  expect(capsEvidenceTemplate({ op: 'template.build_from_image', sandboxId: null, payload: { templateId: tpl } })).toEqual({ templateId: tpl });
+
+  expect(await templateVolumeSupport(tpl)).toBeNull();
+  await recordGuestCaps(tpl, []);
+  expect(await templateVolumeSupport(tpl)).toBe(false);
+  await pg`UPDATE templates SET guest_caps_at = now() - make_interval(secs => ${GUEST_CAPS_NEGATIVE_TTL_MS / 1000 + 60}) WHERE id = ${tpl}`;
+  expect(await templateVolumeSupport(tpl)).toBeNull(); // healed: the next boot observes again
+  await recordGuestCaps(tpl, ['exec', 'vol1']);
+  expect(await templateVolumeSupport(tpl)).toBe(true);
+});
+
+dbTest('a new mount waits for a deleted writer\'s last commit, never for a live one\'s', async () => {
+  const { departingWriters, onSandboxState, waitForDepartingWriters } = await import('./mounts');
+  const { notifyVol, headKey } = await import('./events');
+  const v = await volume();
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId });
+  sandboxesMade.push(sbx);
+  const mount = newMountId(), side = newCommitId(), job = newMergeJobId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, 'mounted')`;
+  await commit(v.id, { id: side, baseId: v.head, mountId: mount });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${job}, ${v.id}, ${side}, 'pending')`;
+  // A busy shared volume: its live writer's merges hold no mount up.
+  expect(await departingWriters(v.id)).toEqual({ mounts: 0, merges: 0 });
+  // DELETE returned; the host has not run the final commit yet.
+  await pg`UPDATE sandboxes SET state = 'stopping', deleted_at = now() WHERE id = ${sbx}`;
+  expect(await departingWriters(v.id)).toEqual({ mounts: 1, merges: 1 });
+  // The host finished the delete; the final commit is still in the merge queue.
+  await onSandboxState(sbx, 'deleted');
+  expect(await departingWriters(v.id)).toEqual({ mounts: 0, merges: 1 });
+  const landed = setTimeout(async () => {
+    await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
+    notifyVol(headKey(v.id));
+  }, 300);
+  const t0 = Date.now();
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 5_000)).toBe(true);
+  expect(Date.now() - t0).toBeLessThan(2_000);
+  clearTimeout(landed);
+  expect(await waitForDepartingWriters({ id: v.id, name: v.id }, 5_000)).toBe(false);
+});
+
+dbTest('a lost host ends its live mounts but keeps the unflushed ones', async () => {
+  const { markHostMountsLost } = await import('./mounts');
+  const v = await volume();
+  const live = newMountId(), unflushed = newMountId();
+  for (const [id, state] of [[live, 'mounted'], [unflushed, 'unflushed']] as const) {
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${id}, ${v.id}, ${orgId}, ${`sbx_lost_${id}`}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, ${state})`;
+  }
+  await markHostMountsLost(hostId);
+  const rows = await pg`SELECT id, state FROM volume_mounts WHERE id IN (${live}, ${unflushed})`;
+  const st = new Map(rows.map((r: any) => [r.id, r.state]));
+  expect(st.get(live)).toBe('lost');
+  // Its overlays are durable on that host: a reboot brings them back.
+  expect(st.get(unflushed)).toBe('unflushed');
+});
+
+dbTest('a deleted volume opens no upload intent', async () => {
+  const { hostBeginIntent } = await import('./hostApi');
+  const v = await volume();
+  await pg`UPDATE volumes SET gateway_host_id = ${hostId}, deleted_at = now() WHERE id = ${v.id}`;
+  const r = await hostBeginIntent(hostId, { volumeId: v.id, commitId: newCommitId(), baseCommitId: v.head });
+  expect([r.status, (r.body as any).code]).toEqual([404, 'volume_not_found']);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_commit_intents WHERE volume_id = ${v.id}`;
+  expect(n).toBe(0);
+});

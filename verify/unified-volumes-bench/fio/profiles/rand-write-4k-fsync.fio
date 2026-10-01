@@ -1,7 +1,0 @@
-# The worst realistic case: 4k random writes, each one made durable before the next.
-[uvbench-rand-write-4k-fsync]
-rw=randwrite
-bs=4k
-iodepth=1
-numjobs=1
-fsync=1

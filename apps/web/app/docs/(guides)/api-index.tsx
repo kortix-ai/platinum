@@ -9,7 +9,6 @@ const GROUP_TITLES: Record<string, string> = {
   sandboxes: 'Sandboxes',
   files: 'Files',
   templates: 'Templates',
-  volumes: 'Volumes',
   webhooks: 'Webhooks',
   platform: 'Platform',
 };

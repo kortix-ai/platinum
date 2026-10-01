@@ -3,7 +3,7 @@
 Every page follows these rules. Edits that break them get rejected.
 
 1. **Open capability-first.** First line = what it is and what it does, plain words. No history, no mechanics, no edge cases in paragraph one.
-2. **Imperative section titles.** "Create a sandbox", "Attach a volume" — not "Sandbox creation", not "Attaching".
+2. **Imperative section titles.** "Create a sandbox", "Expose a port" — not "Sandbox creation", not "Attaching".
 3. **One idea per sentence.** If a sentence has two semicolons or three clauses, split it or cut it.
 4. **≤1 line of prose before a code block.** Lead in, then show.
 5. **Usage over internals.** Say what happens, not how the kernel does it.

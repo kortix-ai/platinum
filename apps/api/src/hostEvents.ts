@@ -44,14 +44,11 @@ export type HostEventKind =
   | 'probation_failed'       // a host in the fleet cannot boot a guest
   | 'stop_without_snapshot' // the stop force-tore the VM down with NO snapshot: the sandbox is stopped but CANNOT resume, and recovery is restoreLostStopSnap() from a fresh backup
   | 'prefault_ram_discarded' // a stop degraded to disk-only because the UFFD prefault was unconfirmed: the sandbox RESUMES fine (disk intact) but its process state is gone — NOT stop_without_snapshot, which is the unresumable case
-  | 'juicefs_memory_image_discarded' // a stop of a sandbox with a JuiceFS attachment degraded to disk-only because the guest could not be taken off its virtio-fs device before the snapshot. Same tenant-visible cost as prefault_ram_discarded (disk intact, process state gone) and a different operator response: this one names a storage transport, not a hypervisor build
-  | 'juicefs_transport_poisoned' // a start restored a guest whose virtio-fs binding was already dead and could not be re-probed. The memory image was DISCARDED, the attachment is `failed` in place, and the sandbox's next start cold-boots. Error severity: a tenant lost process state and a volume at the same time
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
   | 'restore_stale_backup'    // refused failover restore because backup is too stale
   | 'vm_disk_pressure'        // in-VM rootfs %used crossed the warning threshold (default 85)
   | 'vm_disk_freed'           // self-heal RPC ran inside the guest and freed N bytes
-  | 'volume_stranded'         // attached sandbox moved hosts; v1 volume is host-local → detached
   | 'proxy_unreachable'       // CP cannot reach host's vsock-rpc proxy (:18048) → host excluded from scheduling
   | 'proxy_reachable'         // CP->host:18048 reachable again → host returns to scheduling
   | 'boot_retry'              // cold-boot failed-start (in-VM agent never came up) → retrying on a different host

@@ -32,7 +32,7 @@ await client.delete(sandbox);
 
 ## Compatibility matrix
 
-The matrix covers the layer's control-plane and toolbox handlers. An unsupported operation on the mounted surface returns a typed error (`statusCode` · `message` · `code`, HTTP `501`). It never returns a false success. Services this layer does not host at all — the snapshot registry, the standalone volume API, object storage — are not routed and answer `404`.
+The matrix covers the layer's control-plane and toolbox handlers. An unsupported operation on the mounted surface returns a typed error (`statusCode` · `message` · `code`, HTTP `501`). It never returns a false success. Services this layer does not host at all — the snapshot registry, a volume API, object storage — are not routed and answer `404`.
 
 The machine-readable version lives in `packages/compat-matrix.json`.
 
@@ -54,7 +54,7 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 | Sandbox metrics | Supported | CPU, memory and disk telemetry for one sandbox |
 | Set labels after create (`PUT /labels`) | Unsupported | No native backing — `PATCH /:id` renames only |
 | Inline image build (`buildInfo`) | Unsupported | Rejected at create; name a template through `snapshot` |
-| Standalone volume API | Unsupported | Platinum [volumes](../volumes.md) are managed through the native API |
+| Volumes | Unsupported | Use Platinum [volumes](../volumes.md) through the native API |
 | Snapshot registry | Unsupported | Platinum has no named-image registry — `snapshot` on create names a template |
 
 ### Run code and commands

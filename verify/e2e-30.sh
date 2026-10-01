@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 30 end-to-end flows against the live control plane.
+# End-to-end flows against the live control plane.
 #
 # Covers: auth + sandbox create paths + lifecycle + interactions +
-# snapshots/archive + volumes + concurrent burst.
+# snapshots/archive + concurrent burst.
 #
 # Required env:
 #   PT_API_URL    — defaults to https://api.platinum.dev
@@ -42,13 +42,11 @@ hr()    { printf "\n\033[1m── %s ──\033[0m\n" "$1"; }
 clock() { date +%s%N | cut -b1-13; }
 
 declare -a SBX_TO_DEL=()
-declare -a VOL_TO_DEL=()
 declare -a USR_TO_DEL=()
 cleanup() {
   echo
   hr "cleanup"
   for s in "${SBX_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s" || true; done
-  for v in "${VOL_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v"   >/dev/null 2>&1 && echo "  rm vol $v" || true; done
 }
 trap cleanup EXIT
 
@@ -169,27 +167,6 @@ else
   nope "5. cold-boot spawn ($SMALL_TPL)" "$resp"
 fi
 
-# 6. spawn with volume cold-attach. Create vol first (no sandbox so it lands anywhere),
-#    then spawn pinned to that vol via volume_ids.
-t=$(clock)
-vol_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"size_gb":1}' "$API/v1/volumes")
-VID_PRE=$(printf '%s' "$vol_resp" | extract_id vol)
-if [ -n "$VID_PRE" ]; then
-  VOL_TO_DEL+=("$VID_PRE")
-  resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-    -d "{\"template\":\"$SMALL_TPL\",\"type\":\"ephemeral\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID_PRE\"]}" \
-    "$API/v1/sandboxes")
-  SBX_VOL=$(printf '%s' "$resp" | extract_id sbx)
-  if [ -n "$SBX_VOL" ]; then
-    SBX_TO_DEL+=("$SBX_VOL")
-    ok "6. spawn with volume cold-attach" "$SBX_VOL vol=$VID_PRE  $(($(clock)-t))ms"
-  else
-    nope "6. spawn with volume cold-attach" "$resp"
-  fi
-else
-  nope "6. spawn with volume cold-attach" "volume create failed: $vol_resp"
-fi
-
 # 7. spawn invalid template → 404
 t=$(clock)
 code=$(http_code -X POST -H "$H" -H "$JSON" \
@@ -288,18 +265,6 @@ if [ "$wcode" = "200" ] && [ "$rcontent" = "$CONTENT" ] && \
   ok "14. files write/read/list/delete" "$(($(clock)-t))ms"
 else
   nope "14. files write/read/list/delete" "w=$wcode r='$(echo $rcontent | head -c30)' d=$dcode"
-fi
-
-# 15. share put → get → list (virtio-fs)
-t=$(clock)
-SH_CONTENT="share-content-${RUN}"
-pcode=$(http_code -X POST -H "$H" --data-binary "$SH_CONTENT" "$API/v1/sandboxes/$SBX_WARM/share/put?path=hello-$RUN.txt")
-gresp=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX_WARM/share/get?path=hello-$RUN.txt" 2>/dev/null)
-lresp=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX_WARM/share/list?path=" 2>/dev/null)
-if [ "$pcode" = "200" ] && [ "$gresp" = "$SH_CONTENT" ] && printf '%s' "$lresp" | grep -q "hello-$RUN"; then
-  ok "15. share put/get/list (virtio-fs)" "$(($(clock)-t))ms"
-else
-  nope "15. share put/get/list (virtio-fs)" "p=$pcode g='$(echo $gresp | head -c30)'"
 fi
 
 # 16. ssh key inject + verify via exec
@@ -462,75 +427,6 @@ if [ -n "${SBX_ARCH:-}" ]; then
   fi
 else
   skip "25. unarchive → running (via /start)" "no archived sandbox"
-fi
-
-# ════════════════════════════════════════════════════════════════════
-# G. VOLUMES (4)
-# ════════════════════════════════════════════════════════════════════
-hr "G. volumes"
-
-# 26. create-only volume → available
-t=$(clock)
-resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"size_gb":1}' "$API/v1/volumes")
-VID1=$(printf '%s' "$resp" | extract_id vol)
-state=$(printf '%s' "$resp" | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4)
-if [ -n "$VID1" ] && [ "$state" = "available" ]; then
-  VOL_TO_DEL+=("$VID1")
-  ok "26. create volume (no sandbox)"   "$VID1 state=$state  $(($(clock)-t))ms"
-else
-  nope "26. create volume (no sandbox)" "$resp"
-fi
-
-# 27. create + auto-attach in one call. Spawn a dedicated fresh sandbox
-#     so we don't race with SBX_WARM's state. Use sandbox_id to pin host.
-t=$(clock)
-spawn=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"voltest-$RUN\"}}" \
-  "$API/v1/sandboxes")
-SBX_VOLTGT=$(printf '%s' "$spawn" | extract_id sbx)
-if [ -n "$SBX_VOLTGT" ]; then
-  SBX_TO_DEL+=("$SBX_VOLTGT")
-  wait_for_state "$SBX_VOLTGT" running 60 || true
-  resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-    -d "{\"size_gb\":1,\"sandbox_id\":\"$SBX_VOLTGT\"}" "$API/v1/volumes")
-  VID2=$(printf '%s' "$resp" | extract_id vol)
-  ok2=$(printf '%s' "$resp" | grep -oE '"auto_attach":\{"ok":true' || true)
-  if [ -n "$VID2" ] && [ -n "$ok2" ]; then
-    VOL_TO_DEL+=("$VID2")
-    ok "27. create + auto-attach"         "$VID2  $(($(clock)-t))ms"
-  else
-    nope "27. create + auto-attach"       "$resp"
-  fi
-else
-  nope "27. create + auto-attach"         "spawn failed: $spawn"
-fi
-
-# 28. detach → available
-t=$(clock)
-if [ -n "${VID2:-}" ]; then
-  dt_resp=$(curl -sS -X POST -H "$H" "$API/v1/volumes/$VID2/detach")
-  dt_state=$(printf '%s' "$dt_resp" | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4)
-  if [ "$dt_state" = "available" ]; then
-    ok "28. detach → available"         "$VID2  $(($(clock)-t))ms"
-  else
-    nope "28. detach → available"       "$dt_resp"
-  fi
-else
-  skip "28. detach → available"         "no attached vol"
-fi
-
-# 29. delete volume → state=deleted
-t=$(clock)
-if [ -n "${VID1:-}" ]; then
-  del_resp=$(curl -sS -X DELETE -H "$H" "$API/v1/volumes/$VID1")
-  if printf '%s' "$del_resp" | grep -q '"state":"deleted"'; then
-    VOL_TO_DEL=("${VOL_TO_DEL[@]/$VID1}")  # already deleted
-    ok "29. delete volume"              "$VID1  $(($(clock)-t))ms"
-  else
-    nope "29. delete volume"            "$del_resp"
-  fi
-else
-  skip "29. delete volume"              "no vol created"
 fi
 
 # ════════════════════════════════════════════════════════════════════

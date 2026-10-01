@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,7 +128,7 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	}
 	safetyWindow := casGCSafetyWindowFor(dataDiskUsedPct())
 	if safetyWindow != casGCSafetyWindow {
-		log.Printf("[cas-gc] data disk at/above %d%% — sweeping orphans older than %s instead of %s", diskPressureHighWaterPct, safetyWindow, casGCSafetyWindow)
+		log.Printf("[cas-gc] data disk at/above %d%% — sweeping orphans older than %s instead of %s", casGCEarlyReclaimPct, safetyWindow, casGCSafetyWindow)
 	}
 	started := time.Now()
 
@@ -430,6 +431,24 @@ func fetchManifestChunks(ctx context.Context, bucket, key string) ([]string, err
 	return nil, fmt.Errorf("after %d attempts: %w", casGCManifestFetchTries, lastErr)
 }
 
+// isTransientCasGcAbort reports a cas.gc that aborted fail-closed because S3
+// or the CP timed out while the live set was being built. Nothing was deleted
+// and the next run starts over, so it is logged but does not page. Prod
+// 2026-09-27..30: once a night near 00:15Z every host spent its full retry
+// budget on one manifest, aborted and paged, and the next run half an hour
+// later succeeded everywhere. The control plane mirrors this
+// (isTransientCasGcAbort in apps/api/src/buildRetry.ts); keep both narrow and
+// byte-identical: a missing or undecodable manifest, or an empty live set,
+// still pages, and a GC that never recovers pages as cas_gc_stuck.
+var (
+	casGCAbortRe     = regexp.MustCompile(`^cas\.gc: (get manifest \S+ \(abort, fail-closed\)|fetch live-manifest list from CP): `)
+	casGCTransientRe = regexp.MustCompile(`context deadline exceeded|i/o timeout|connection reset by peer|TLS handshake timeout|SlowDown`)
+)
+
+func isTransientCasGcAbort(op, errMsg string) bool {
+	return op == "cas.gc" && casGCAbortRe.MatchString(errMsg) && casGCTransientRe.MatchString(errMsg)
+}
+
 // getManifestChunksOnce performs a single get+read+decode of a manifest object.
 // casGCManifestFetchTimeout bounds ONE attempt. A manifest is ~1.4 MB and
 // reads in well under a second; what the attempt is really waiting out is a
@@ -466,7 +485,7 @@ func getManifestChunksOnce(ctx context.Context, bucket, key string) ([]string, e
 const casGCSafetyWindow = 24 * time.Hour
 
 // casGCSafetyWindowUnderPressure: the window once the data disk is at or
-// above diskPressureHighWaterPct. The race the window guards against is
+// above casGCEarlyReclaimPct. The race the window guards against is
 // bounded by a push's own 30-minute deadline (pause.go) and a transfer's
 // fetch_snap; two hours is four times the longest of them. 24 hours was
 // chosen for a host that is not in trouble. node-6, 2026-09-16 23:55Z: at
@@ -475,8 +494,12 @@ const casGCSafetyWindow = 24 * time.Hour
 // unpinning could free nothing and the host climbed toward ENOSPC.
 const casGCSafetyWindowUnderPressure = 2 * time.Hour
 
+// Reclaim unreferenced cache before optional prefetch pauses at 80%, rather
+// than letting 24h of snapshot churn accumulate until the 85% emergency sweep.
+const casGCEarlyReclaimPct = 75
+
 func casGCSafetyWindowFor(usedPct int, ok bool) time.Duration {
-	if ok && usedPct >= diskPressureHighWaterPct {
+	if ok && usedPct >= casGCEarlyReclaimPct {
 		return casGCSafetyWindowUnderPressure
 	}
 	return casGCSafetyWindow

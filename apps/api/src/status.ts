@@ -10,7 +10,6 @@ import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { hostHealthGate, ramAllocRatio } from './scheduler';
-import { juicefsRecoveryMaintenanceHostGate } from './juicefsRecoveryMaintenance';
 
 export type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outage';
 const RANK: Record<Level, number> = { operational: 0, degraded: 1, partial_outage: 2, major_outage: 3 };
@@ -63,8 +62,7 @@ export async function computeComponents(): Promise<Component[]> {
                               AND (cpu_total - cpu_allocated) > 0
                               AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) > 0
                               AND (disk_total_gb - disk_allocated_gb) > 0
-                              AND ${hostHealthGate()}
-                              AND ${juicefsRecoveryMaintenanceHostGate()}) AS placeable
+                              AND ${hostHealthGate()}) AS placeable
       FROM hosts
   `)) as any[])[0];
   const known = Number(f.known), ready = Number(f.ready), placeable = Number(f.placeable);

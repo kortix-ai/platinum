@@ -71,17 +71,16 @@ export function logsQuery(source?: string | null, tail?: number | string | null)
 
 /**
  * The sandbox drawer's workspace tabs, by what the box can do. A cell (runtime
- * 'cell') has no terminal, files, volumes or snapshots — the runtime gate answers
+ * 'cell') has no terminal, files or snapshots — the runtime gate answers
  * 501 for those routes — so it gets Logs where Terminal would be and nothing
  * that would 501. Mobile prepends Overview (the details column becomes a tab).
  */
-export function detailTabs(o: { isCell: boolean; mobile: boolean; volumesEnabled: boolean }): { id: string; label: string }[] {
+export function detailTabs(o: { isCell: boolean; mobile: boolean }): { id: string; label: string }[] {
   return [
     o.mobile ? { id: 'overview', label: 'Overview' } : null,
     ...(o.isCell
       ? [{ id: 'logs', label: 'Logs' }]
       : [{ id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' }]),
-    o.volumesEnabled && !o.isCell ? { id: 'volumes', label: 'Volumes' } : null,
     { id: 'ports', label: 'Network' },
     o.isCell ? null : { id: 'snapshots', label: 'Snapshots' },
     { id: 'settings', label: 'Settings' },

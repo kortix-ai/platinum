@@ -196,7 +196,7 @@ func runLatencySamples(t *testing.T, n int, do func(int) (int, error)) latSummar
 }
 
 func putDirectToProvider(cfg cellS3Config, key string, body []byte) (int, error) {
-	endpoint, err := canonicalSharedVolumeEndpoint(cfg.Endpoint)
+	endpoint, err := canonicalS3Endpoint(cfg.Endpoint)
 	if err != nil {
 		return 0, err
 	}

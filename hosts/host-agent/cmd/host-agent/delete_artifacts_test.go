@@ -13,7 +13,6 @@ import (
 // the delete handler removed vms/<id> and snapshots/<id> but left the archive
 // tarball orphaned forever → ~394 GB pileup on prod .119.
 func TestDeleteRemovesLocalArchiveTarball(t *testing.T) {
-	withAttachmentRoot(t, t.TempDir())
 	prev := dataRoot
 	dataRoot = t.TempDir()
 	defer func() { dataRoot = prev }()
@@ -47,7 +46,6 @@ func TestDeleteRemovesLocalArchiveTarball(t *testing.T) {
 // queue semantics) on a box whose files are already gone is a clean no-op, not a
 // panic or error.
 func TestDeleteArtifactsIdempotent(t *testing.T) {
-	withAttachmentRoot(t, t.TempDir())
 	prev := dataRoot
 	dataRoot = t.TempDir()
 	defer func() { dataRoot = prev }()
@@ -61,7 +59,6 @@ func TestDeleteArtifactsIdempotent(t *testing.T) {
 // path-traversal id and only ever deletes files under its own id — a sibling
 // sandbox's archive tarball must survive.
 func TestDeleteArtifactsIsIDScoped(t *testing.T) {
-	withAttachmentRoot(t, t.TempDir())
 	prev := dataRoot
 	dataRoot = t.TempDir()
 	defer func() { dataRoot = prev }()

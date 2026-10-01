@@ -24,7 +24,6 @@ PASS=0; FAIL=0; FAILS=""
 declare -a SBX_TO_DEL=()
 declare -a HTOK_TO_DEL=()
 declare -a HOST_TO_DEL=()
-declare -a VOL_TO_DEL=()
 declare -a WEBHOOK_TO_DEL=()
 
 ok()   { PASS=$((PASS+1)); printf "  \033[32m✓\033[0m %s\n" "$1"; }
@@ -47,7 +46,6 @@ clean_pretest() {
   # hosts so they're invisible to scheduler. Cleanup also removes any
   # sandboxes referencing those hosts (provisioning-stuck phantoms).
   psql_x "DELETE FROM sandboxes  WHERE id ~ '^sbx_E2E_' OR id ~ '^sbx_e2e_';
-          DELETE FROM volumes    WHERE id ~ '^vol_E2E_';
           DELETE FROM sandboxes  WHERE host_id ~ '^host_e2e_';
           DELETE FROM hosts      WHERE id ~ '^host_e2e_';
           DELETE FROM host_bootstrap_tokens WHERE label ~ '^(e2e-|burst-)';
@@ -76,7 +74,6 @@ drain_sbxes() {
 cleanup() {
   for s in "${SBX_TO_DEL[@]:-}"; do [ -n "$s" ] && curl -s -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null & done
   for t in "${HTOK_TO_DEL[@]:-}"; do [ -n "$t" ] && curl -s -X DELETE -H "$H" "$API/v1/admin/hosts/bootstrap-tokens/$t" >/dev/null & done
-  for v in "${VOL_TO_DEL[@]:-}"; do [ -n "$v" ] && curl -s -X DELETE -H "$H" "$API/v1/volumes/$v" >/dev/null & done
   for h in "${HOST_TO_DEL[@]:-}"; do [ -n "$h" ] && curl -s -X DELETE -H "$H" "$API/v1/admin/hosts/$h" >/dev/null & done
   for w in "${WEBHOOK_TO_DEL[@]:-}"; do [ -n "$w" ] && curl -s -X DELETE -H "$H" "$API/v1/webhooks/$w" >/dev/null & done
   wait
@@ -281,8 +278,7 @@ echo "$DEL2" | grep -q '"ok":true' && ok "C5 delete after clearing sandboxes →
 HOST_TO_DEL=("${HOST_TO_DEL[@]/host_e2e_${RUN}_A}")
 
 # C5b — REAL BUG that this run discovered: deleting a host that has historical
-# host_commands rows used to 500 (FK constraint). FIXED by ON DELETE CASCADE
-# + adding a volume check. Verify both:
+# host_commands rows used to 500 (FK constraint). FIXED by ON DELETE CASCADE:
 psql_x "INSERT INTO hosts(id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, agent_version)
         VALUES ('host_e2e_${RUN}_B', 'e2e', 'e2e', '203.0.113.50', 'draining', 4, 8192, 100, NOW() - INTERVAL '10 minutes', 'e2e');
         INSERT INTO host_commands(id, host_id, op, payload, status, created_at)
@@ -291,18 +287,6 @@ HOST_TO_DEL+=("host_e2e_${RUN}_B")
 DEL3=$(curl -s -X DELETE -H "$H" "$API/v1/admin/hosts/host_e2e_${RUN}_B")
 echo "$DEL3" | grep -q '"ok":true' && ok "C5b host with historical host_commands deletes cleanly (FK CASCADE works)" || nope "C5b host-cmd FK" "$DEL3"
 HOST_TO_DEL=("${HOST_TO_DEL[@]/host_e2e_${RUN}_B}")
-
-# C5c — host with a live volume should refuse (now that we check)
-psql_x "INSERT INTO hosts(id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, agent_version)
-        VALUES ('host_e2e_${RUN}_C', 'e2e', 'e2e', '203.0.113.51', 'draining', 4, 8192, 100, NOW() - INTERVAL '10 minutes', 'e2e');
-        INSERT INTO volumes(id, org_id, host_id, size_gb, state, mount_path, created_at)
-        VALUES ('vol_E2E_${RUN}', (SELECT id FROM orgs LIMIT 1), 'host_e2e_${RUN}_C', 1, 'available', '/mnt/data', NOW());" >/dev/null
-HOST_TO_DEL+=("host_e2e_${RUN}_C")
-VOL_TO_DEL+=("vol_E2E_${RUN}")
-DEL4=$(curl -s -X DELETE -H "$H" "$API/v1/admin/hosts/host_e2e_${RUN}_C")
-echo "$DEL4" | grep -q 'still has 1 volume' && ok "C5c host with live volume refuses (409 with volume_count)" || nope "C5c host-vol" "$DEL4"
-# clean up so trap can remove host afterward
-psql_x "UPDATE volumes SET deleted_at = NOW(), state = 'deleted' WHERE id = 'vol_E2E_${RUN}'" >/dev/null
 
 N4=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE -H "$H" "$API/v1/admin/hosts/host_does_not_exist_$RUN")
 [ "$N4" = "404" ] && ok "C6 delete missing host → 404" || nope "C6 missing" "got $N4"
@@ -637,7 +621,7 @@ psql_x "DELETE FROM sandboxes WHERE id ~ '^sbx_E2E_K[0-9]+_'" >/dev/null
 drain_sbxes
 
 # ════════════════════════════════════════════════════════════════════
-hr "G. CROSS-FEATURE — type × region × sig × hot-volume"
+hr "G. CROSS-FEATURE — type × region × sig"
 # ════════════════════════════════════════════════════════════════════
 
 SG=$(spawn '{"template":"'"$TPL"'","type":"ephemeral","region":"fr-par"}'); sleep 2
@@ -653,23 +637,6 @@ SNID=$(echo "$SN_R" | python3 -c 'import sys,json;print(json.load(sys.stdin).get
 psql_x "UPDATE snapshots SET manifest_signature = REPLACE(manifest_signature, '\"sig\":\"', '\"sig\":\"AAAA') WHERE id = '$SNID'" >/dev/null
 TMPR=$(curl -s -X POST -H "$H" -H "$J" "$API/v1/sandboxes/$SG/restore" -d "{\"snapshot_id\":\"$SNID\"}")
 echo "$TMPR" | grep -q "signature invalid\|signature mismatch" && ok "G3 tampered sig blocks restore (409)" || nope "G3 tamper" "$TMPR"
-
-VOL=$(curl -s -X POST -H "$H" -H "$J" "$API/v1/volumes" -d '{"size_gb":1}' | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
-[ -n "$VOL" ] && VOL_TO_DEL+=("$VOL")
-VOL_HOST=$(curl -s -H "$H" "$API/v1/volumes/$VOL" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("hostId"))')
-SBX_ON_VH=""
-for i in $(seq 1 20); do
-  S=$(spawn "{\"template\":\"pt-base\",\"type\":\"ephemeral\"}"); sleep 2
-  H_=$(detail "$S" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("hostId"))')
-  if [ "$H_" = "$VOL_HOST" ]; then SBX_ON_VH=$S; break; fi
-done
-if [ -n "$SBX_ON_VH" ]; then
-  ATT=$(curl -s -X POST -H "$H" -H "$J" "$API/v1/volumes/$VOL/attach" -d "{\"sandbox_id\":\"$SBX_ON_VH\",\"mount_path\":\"/mnt/g\"}")
-  echo "$ATT" | grep -q '/dev/vd' && ok "G4 hot-attach works on ephemeral sandbox" || nope "G4 hot-attach" "$ATT"
-  curl -s -X POST -H "$H" "$API/v1/volumes/$VOL/detach" >/dev/null
-else
-  nope "G4 hot-attach" "no sbx landed on VOL host"
-fi
 
 # ════════════════════════════════════════════════════════════════════
 hr "H. WEBHOOK regression — fires + retries"

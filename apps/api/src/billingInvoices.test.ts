@@ -105,6 +105,47 @@ test('an invoice nothing can attribute is NOT written, and is audited', async ()
   expect(state.audits.map((a: any) => a.action)).toContain('billing.invoice_unattributed');
 });
 
+// ONE STRIPE ACCOUNT, TWO PRODUCTS.
+//
+// The live Stripe account is shared, so its webhook delivers the other
+// product's invoices here as well. Platinum cannot attribute them and should
+// not try: they are not its invoices. Reporting each as an error says the
+// billing pipeline is failing while it is working exactly as designed.
+//
+// Measured on prod, ALL TIME: every unattributed invoice belonged to one of two
+// customers, both carrying another product's account id in their Stripe
+// metadata, neither ever known to Platinum. Not one Platinum invoice has ever
+// failed to attribute.
+test('a foreign invoice is reclassified, not reported as a failure', async () => {
+  const org = await upsertInvoice(INVOICE({ customer: 'cus_someoneelse', metadata: {} }));
+  expect(org).toBeNull();
+  expect(inserts()).toHaveLength(0);           // still not written — it is not ours
+  const a = state.audits.at(-1);
+  expect(a.action).toBe('billing.invoice_foreign');
+  expect(a.status).toBe('ok');
+  // Reclassified, NOT silenced: the row still carries what it was, so these stay
+  // countable and a mistake here is still visible.
+  expect(a.metadata.customer).toBe('cus_someoneelse');
+});
+
+test('POSITIVE LINKAGE still errors — that is the case where money moved for US', async () => {
+  // Anything that ties an invoice to Platinum and then fails to resolve is a
+  // real failure: an order, a topup attempt, an org named in metadata, or a
+  // caller hint. Absence of a customer row is not evidence of foreignness; the
+  // presence of our own thread is evidence of ownership.
+  for (const inv of [
+    INVOICE({ customer: 'cus_x', metadata: { org_id: 'org_ghost' } }),
+    INVOICE({ customer: 'cus_x', metadata: { order_id: 'ord_missing' } }),
+    INVOICE({ customer: 'cus_x', metadata: { topup_attempt_id: 'tua_missing' } }),
+  ]) {
+    state.audits.length = 0;
+    expect(await upsertInvoice(inv)).toBeNull();
+    const a = state.audits.at(-1);
+    expect(a.action).toBe('billing.invoice_unattributed');
+    expect(a.status).toBe('error');
+  }
+});
+
 test('the caller\'s org hint wins without a lookup', async () => {
   const org = await upsertInvoice(INVOICE(), { orgId: 'org_direct', source: 'topup', topupAttemptId: 'tua_9' });
   expect(org).toBe('org_direct');

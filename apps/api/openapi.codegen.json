@@ -459,13 +459,6 @@
               "type": "integer"
             }
           },
-          "volume_attachments": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/SandboxVolumeAttachment"
-            },
-            "description": "Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy."
-          },
           "metadata": {
             "type": "object",
             "additionalProperties": true
@@ -496,6 +489,17 @@
               "string",
               "null"
             ]
+          },
+          "autoResume": {
+            "type": "boolean",
+            "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH."
+          },
+          "volume_mounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VolumeMount"
+            },
+            "description": "Present when Volumes are enabled for the org."
           }
         },
         "required": [
@@ -536,6 +540,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ExposedPort"
+            }
+          },
+          "volume_mounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VolumeMount"
             }
           }
         },
@@ -595,6 +605,525 @@
           "id",
           "name",
           "state"
+        ]
+      },
+      "Volume": {
+        "type": "object",
+        "description": "A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "vol_<ulid>"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "volume"
+            ]
+          },
+          "temporary": {
+            "type": "boolean",
+            "description": "Deleted 10 minutes after its last heartbeat or live mount."
+          },
+          "head_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_limit_bytes": {
+            "type": "integer",
+            "description": "The filesystem size; the tier cap."
+          },
+          "logical_bytes": {
+            "type": "integer",
+            "description": "Bytes used by files at the head."
+          },
+          "unique_bytes": {
+            "type": "integer",
+            "description": "Stored bytes billed to this volume, sampled daily."
+          },
+          "file_count": {
+            "type": "integer"
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forked_from": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "volume_id": {
+                "type": "string"
+              },
+              "commit_id": {
+                "type": "string"
+              }
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "last_commit_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "live_mounts": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "temporary",
+          "head_commit_id",
+          "size_limit_bytes",
+          "created_at"
+        ]
+      },
+      "LegacyVolume": {
+        "type": "object",
+        "description": "A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "legacy": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "read_only": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "engine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The retired engine: local, object_fuse or juicefs."
+          },
+          "size_limit_bytes": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          },
+          "retired": {
+            "type": "boolean",
+            "description": "Its data was imported (or given up) and the row is kept for the record."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "legacy",
+          "read_only",
+          "engine",
+          "size_limit_bytes",
+          "state",
+          "retired",
+          "created_at"
+        ]
+      },
+      "FileEntry": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Absolute path within the volume."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "file",
+              "dir",
+              "symlink",
+              "other"
+            ]
+          },
+          "size": {
+            "type": "integer"
+          },
+          "mtime": {
+            "type": "integer",
+            "description": "Unix milliseconds."
+          }
+        },
+        "required": [
+          "path",
+          "type",
+          "size",
+          "mtime"
+        ]
+      },
+      "VolumeStat": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FileEntry"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "integer"
+              },
+              "uid": {
+                "type": "integer"
+              },
+              "gid": {
+                "type": "integer"
+              },
+              "symlink_target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Id of the commit that last changed this entry."
+              },
+              "commit_id": {
+                "type": "string",
+                "description": "The commit that was read."
+              }
+            }
+          }
+        ]
+      },
+      "PathReport": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "reason"
+        ]
+      },
+      "VolumeCommit": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "volume_id": {
+            "type": "string"
+          },
+          "seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Position on the head chain; null for a side commit."
+          },
+          "on_head": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "init",
+              "fast",
+              "side",
+              "merge",
+              "api",
+              "restore",
+              "fork",
+              "import",
+              "orphan"
+            ]
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "merged_from": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "author": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mount_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "logical_bytes": {
+            "type": "integer"
+          },
+          "file_count": {
+            "type": "integer"
+          },
+          "overwritten_count": {
+            "type": "integer"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "stats": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "overwritten": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathReport"
+            },
+            "description": "Only on GET …/commits/{ref}."
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathReport"
+            },
+            "description": "Only on GET …/commits/{ref}."
+          }
+        },
+        "required": [
+          "id",
+          "volume_id",
+          "on_head",
+          "kind",
+          "created_at"
+        ]
+      },
+      "CommitResult": {
+        "type": "object",
+        "description": "The outcome of one commit. `merged`: someone committed first and the changed paths were laid over the new head (per-file last write wins); `overwritten` lists newer paths this commit replaced, `skipped` the deletes that lost.",
+        "properties": {
+          "commit_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "fast",
+              "merged",
+              "queued",
+              "noop"
+            ]
+          },
+          "head_commit_id": {
+            "type": "string"
+          },
+          "overwritten": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathReport"
+            }
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathReport"
+            }
+          },
+          "overwritten_count": {
+            "type": "integer"
+          },
+          "duration_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "commit_id",
+          "outcome",
+          "head_commit_id",
+          "overwritten",
+          "skipped"
+        ]
+      },
+      "VolumeMount": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "vm_<ulid>"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "volume_id": {
+            "type": "string"
+          },
+          "volume_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mount_path": {
+            "type": "string"
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "subdir": {
+            "type": "string",
+            "description": "\"/\" for the whole volume."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "mounted",
+              "pulling",
+              "unmounting",
+              "unmounted",
+              "unflushed",
+              "parked",
+              "lost",
+              "failed"
+            ]
+          },
+          "generation": {
+            "type": "integer"
+          },
+          "base_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mounted_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_commit_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dirty_bytes": {
+            "type": "integer"
+          },
+          "unflushed": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "sandbox_id",
+          "volume_id",
+          "mount_path",
+          "read_only",
+          "state"
+        ]
+      },
+      "VolumeTag": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "commit_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "commit_id"
+        ]
+      },
+      "SandboxVolumeSpec": {
+        "type": "object",
+        "properties": {
+          "volume": {
+            "type": "string",
+            "description": "Volume name or id."
+          },
+          "read_only": {
+            "type": "boolean",
+            "default": false
+          },
+          "subdir": {
+            "type": "string",
+            "description": "Mount only this directory of the volume; created if missing. \"/\" or empty = the whole volume."
+          }
+        },
+        "required": [
+          "volume"
         ]
       },
       "ApiError": {
@@ -696,610 +1225,6 @@
           "ts"
         ]
       },
-      "VolumeAttachmentRequest": {
-        "type": "object",
-        "description": "A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.",
-        "properties": {
-          "volume_id": {
-            "type": "string"
-          },
-          "mount_path": {
-            "type": "string",
-            "description": "Absolute guest path. System directories and conflicting mount paths are refused."
-          },
-          "subpath": {
-            "type": "string",
-            "description": "Relative Shared Volume subtree. Empty means the volume root."
-          },
-          "mode": {
-            "type": "string",
-            "enum": [
-              "rw",
-              "ro"
-            ],
-            "description": "Shared Volume access mode. Local Volumes are read/write."
-          }
-        },
-        "required": [
-          "volume_id",
-          "mount_path"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeAttachment": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "volume_id": {
-            "type": "string"
-          },
-          "sandbox_id": {
-            "type": "string"
-          },
-          "host_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "mount_path": {
-            "type": "string"
-          },
-          "subpath": {
-            "type": "string"
-          },
-          "mode": {
-            "type": "string",
-            "enum": [
-              "rw",
-              "ro"
-            ]
-          },
-          "driver": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "local",
-              "object_fuse",
-              "juicefs",
-              null
-            ]
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "pending",
-              "attached",
-              "detaching",
-              "detached",
-              "failed"
-            ]
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "attached_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "detached_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "updated_at": {
-            "type": "string"
-          },
-          "consistency": {
-            "$ref": "#/components/schemas/VolumeAttachmentConsistency"
-          },
-          "durability": {
-            "$ref": "#/components/schemas/VolumeDurability"
-          }
-        },
-        "required": [
-          "id",
-          "volume_id",
-          "sandbox_id",
-          "mount_path",
-          "subpath",
-          "mode",
-          "state",
-          "created_at",
-          "updated_at"
-        ]
-      },
-      "VolumeAttachmentConsistency": {
-        "type": "object",
-        "description": "What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. The shared paths also refuse shared mappings (mmap(MAP_SHARED) fails with ENODEV, for reads as well as writes; MAP_PRIVATE works) and carry no extended attributes (setxattr/getxattr fail with ENOTSUP), so a workload that memory-maps its data file — most embedded databases do — belongs on a host-local volume. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.",
-        "properties": {
-          "model": {
-            "type": "string",
-            "enum": [
-              "close-to-open",
-              "whole-object-replace",
-              "posix"
-            ]
-          },
-          "atomic_append": {
-            "type": "boolean"
-          },
-          "advisory_locks": {
-            "type": "boolean"
-          },
-          "shared_mmap": {
-            "type": "boolean",
-            "description": "Whether mmap(MAP_SHARED) works on this mount. False on the shared paths, where it fails with ENODEV for reads as well as writes; MAP_PRIVATE is unaffected."
-          },
-          "extended_attributes": {
-            "type": "boolean",
-            "description": "Whether extended attributes are carried. False on the shared paths, where setxattr/getxattr fail with ENOTSUP."
-          },
-          "shared_file_writes": {
-            "type": "string",
-            "enum": [
-              "unsafe",
-              "single-writer"
-            ]
-          },
-          "attachment_model": {
-            "type": "string",
-            "enum": [
-              "single-writer",
-              "multi-writer"
-            ],
-            "description": "Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it."
-          },
-          "safe_pattern": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "model",
-          "atomic_append",
-          "advisory_locks",
-          "shared_mmap",
-          "extended_attributes",
-          "shared_file_writes",
-          "attachment_model",
-          "safe_pattern"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeDurability": {
-        "type": "object",
-        "description": "Where an acknowledged write to this volume has actually landed, and what is deliberately NOT true of it. Published on every volume: silence here was being read as \"it is replicated somewhere\". `replicated` is the state `unavailable` — one region, one bucket, one copy — reported as a state rather than as 0 or by omission, because an omitted field reads as fine and a 0 reads as a counter that might move. `buffered_writes` is `not-observable`: nothing in the API can see a sandbox’s page cache, so bytes written but not yet closed or fsynced are never counted, never covered, and never reported as zero. `atomic_multi_file_snapshot` is always false: no barrier, checkpoint or restore point captures every file of a volume at one instant, and none of them makes a database data directory on a shared volume crash-safe.",
-        "properties": {
-          "class": {
-            "type": "string",
-            "enum": [
-              "remote-object-store",
-              "single-machine-disk"
-            ]
-          },
-          "acknowledged_writes": {
-            "type": "string",
-            "enum": [
-              "accepted-by-the-remote-object-store",
-              "written-to-one-machines-disk"
-            ],
-            "description": "What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine."
-          },
-          "replicated": {
-            "type": "string",
-            "enum": [
-              "unavailable"
-            ]
-          },
-          "scope": {
-            "type": "string",
-            "enum": [
-              "single-region-single-bucket",
-              "single-machine"
-            ]
-          },
-          "buffered_writes": {
-            "type": "string",
-            "enum": [
-              "not-observable"
-            ]
-          },
-          "atomic_multi_file_snapshot": {
-            "type": "boolean",
-            "enum": [
-              false
-            ]
-          },
-          "barrier_supported": {
-            "type": "boolean",
-            "description": "False when there is no remote durable store to verify against; POST /v1/volumes/{id}/barriers then returns 409 volume_barrier_unsupported rather than inventing a receipt."
-          },
-          "verification": {
-            "type": "string",
-            "enum": [
-              "barrier",
-              "unavailable"
-            ]
-          }
-        },
-        "required": [
-          "class",
-          "acknowledged_writes",
-          "replicated",
-          "scope",
-          "buffered_writes",
-          "atomic_multi_file_snapshot",
-          "barrier_supported",
-          "verification"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeBarrier": {
-        "type": "object",
-        "description": "A durability barrier receipt. It is NOT a flush: an acknowledged close()/fsync() on this deployment has already been accepted by the durable store, so there is no staging queue to drain. It is a verification primitive that identifies exactly what it covers — one volume, one generation, and the live read-write attachments frozen at the instant it was accepted — and records whether that coverage could be confirmed. It covers writes CLOSED OR FSYNCED BEFORE `covers.accepted_at`; it never covers bytes still in a sandbox’s page cache, and it is never widened to cover writes other attachments made afterwards. It takes no lock and blocks no writer. A checkpoint or restore point receipt is a different thing and is not a capture of every write to the volume.",
-        "properties": {
-          "barrier_id": {
-            "type": "string"
-          },
-          "volume_id": {
-            "type": "string"
-          },
-          "generation": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "The volume generation this receipt is bound to. A restore moves the generation and supersedes the receipt."
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "pending",
-              "settled",
-              "failed",
-              "uncertain"
-            ],
-            "description": "`uncertain` is a first-class outcome: a check that could not be completed — including a timeout — is reported as uncertain, never as failed and never as success."
-          },
-          "covers": {
-            "type": "object",
-            "description": "The verbatim coverage statement, stored on the receipt so an old receipt re-reads exactly as issued. Carries accepted_at, the buffered/durable/replicated states, what is excluded, and what is not implied."
-          },
-          "attachments_at_barrier": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/VolumeBarrierAttachment"
-            }
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "storage_binding_unconfirmed",
-              "machine_unreachable",
-              "storage_recovery_in_progress",
-              "generation_advanced",
-              "volume_deleted",
-              "settle_window_elapsed",
-              null
-            ],
-            "description": "A stable code, never prose and never machine detail. Null once settled."
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "settled_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "poll_after_ms": {
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "barrier_id",
-          "volume_id",
-          "generation",
-          "state",
-          "covers",
-          "attachments_at_barrier",
-          "created_at",
-          "settled_at"
-        ]
-      },
-      "VolumeBarrierAttachment": {
-        "type": "object",
-        "description": "One covered attachment, frozen at admission. `verification` is filled in when the receipt settles and says whether the machine serving it still reports the same storage binding the control plane holds — machine-reported evidence, not an assumption from configuration.",
-        "properties": {
-          "attachment_id": {
-            "type": "string"
-          },
-          "sandbox_id": {
-            "type": "string"
-          },
-          "host_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "mount_path": {
-            "type": "string"
-          },
-          "mode": {
-            "type": "string"
-          },
-          "state_at_barrier": {
-            "type": "string"
-          },
-          "verification": {
-            "type": "string",
-            "enum": [
-              "confirmed",
-              "unconfirmed"
-            ]
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "attachment_id",
-          "sandbox_id",
-          "mount_path",
-          "mode",
-          "state_at_barrier"
-        ]
-      },
-      "VolumeSyncStatus": {
-        "type": "object",
-        "description": "Per-attachment write state and the volume’s durability class. `state` is `verified` if and ONLY if a SETTLED barrier receipt of the volume’s CURRENT generation proves it — no attachment state, machine health or elapsed time produces that word on its own, and a receipt taken before a restore replaced the volume’s contents is reported as superseded (`last_settled_barrier.current: false`) rather than as proof. `unverifiable` means this volume has no remote durable store to verify against.",
-        "properties": {
-          "volume_id": {
-            "type": "string"
-          },
-          "generation": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "durability": {
-            "$ref": "#/components/schemas/VolumeDurability"
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "verified",
-              "verifying",
-              "unverified",
-              "uncertain",
-              "unverifiable"
-            ]
-          },
-          "verified_through": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The instant a current-generation receipt proved coverage through. Null whenever state is not `verified`."
-          },
-          "last_settled_barrier": {
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "pending_barrier_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "attachments": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/VolumeSyncAttachment"
-            }
-          },
-          "error": {
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "caveat": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "volume_id",
-          "generation",
-          "durability",
-          "state",
-          "attachments"
-        ]
-      },
-      "VolumeSyncAttachment": {
-        "type": "object",
-        "description": "One live read-write attachment. `writes` uses the same three words everywhere a durability state is reported, so one cannot be taken for another: buffered (not observable from here), durable (on-close when the machine confirms its binding, unconfirmed when it does not), replicated (unavailable).",
-        "properties": {
-          "attachment_id": {
-            "type": "string"
-          },
-          "sandbox_id": {
-            "type": "string"
-          },
-          "host_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "mount_path": {
-            "type": "string"
-          },
-          "mode": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string"
-          },
-          "writes": {
-            "type": "object",
-            "properties": {
-              "buffered": {
-                "type": "string",
-                "enum": [
-                  "not-observable"
-                ]
-              },
-              "durable": {
-                "type": "string",
-                "enum": [
-                  "on-close",
-                  "unconfirmed"
-                ]
-              },
-              "replicated": {
-                "type": "string",
-                "enum": [
-                  "unavailable"
-                ]
-              }
-            },
-            "required": [
-              "buffered",
-              "durable",
-              "replicated"
-            ],
-            "additionalProperties": false
-          },
-          "verification": {
-            "type": "string",
-            "enum": [
-              "confirmed",
-              "unconfirmed"
-            ]
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "attachment_id",
-          "sandbox_id",
-          "mount_path",
-          "mode",
-          "state",
-          "writes",
-          "verification"
-        ]
-      },
-      "SandboxVolumeAttachment": {
-        "type": "object",
-        "description": "Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.",
-        "properties": {
-          "volume_id": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "local",
-              "shared"
-            ]
-          },
-          "driver": {
-            "type": "string",
-            "enum": [
-              "local",
-              "object_fuse",
-              "juicefs"
-            ]
-          },
-          "mount_path": {
-            "type": "string"
-          },
-          "subpath": {
-            "type": "string"
-          },
-          "mode": {
-            "type": "string",
-            "enum": [
-              "rw",
-              "ro"
-            ]
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "pending",
-              "attached",
-              "detaching",
-              "detached",
-              "failed"
-            ],
-            "description": "Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path."
-          },
-          "error": {
-            "type": "string",
-            "nullable": true,
-            "description": "Why the attachment failed, when state is failed. Null otherwise."
-          }
-        },
-        "required": [
-          "volume_id",
-          "type",
-          "mount_path",
-          "subpath",
-          "mode"
-        ],
-        "additionalProperties": false
-      },
-      "VolumePolicyError": {
-        "type": "object",
-        "description": "A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.",
-        "properties": {
-          "error": {
-            "type": "string"
-          },
-          "code": {
-            "type": "string",
-            "description": "For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported."
-          },
-          "snapshot_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "error",
-          "code"
-        ],
-        "additionalProperties": true
-      },
       "SandboxCloneResult": {
         "type": "object",
         "properties": {
@@ -1317,9 +1242,6 @@
             "enum": [
               "resuming"
             ]
-          },
-          "warning": {
-            "type": "string"
           }
         },
         "required": [
@@ -1354,9 +1276,6 @@
           "snapshot_took_ms": {
             "type": "integer",
             "minimum": 0
-          },
-          "warning": {
-            "type": "string"
           }
         },
         "required": [
@@ -1364,1436 +1283,6 @@
           "forked_from",
           "snapshot_id",
           "state"
-        ]
-      },
-      "Volume": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "local",
-              "shared"
-            ]
-          },
-          "driver": {
-            "type": "string",
-            "enum": [
-              "local",
-              "object_fuse",
-              "juicefs"
-            ]
-          },
-          "kind": {
-            "type": "string",
-            "enum": [
-              "volume",
-              "local-legacy",
-              "shared-object-legacy"
-            ],
-            "description": "The single customer-facing product word. Every volume created since the products were unified is `volume`, whichever storage implementation serves it. The two legacy values identify rows written earlier whose behaviour differs in ways a UI must be able to show, and are derived from the row itself — never from a storage implementation name a tenant should not have to learn."
-          },
-          "placement": {
-            "type": "object",
-            "description": "Whether this volume constrains where its sandbox can run. `reason` is a stable code, not display text: `single_host_backed` means the volume’s bytes live on one machine, so a sandbox that mounts it is scheduled there.",
-            "properties": {
-              "pinned": {
-                "type": "boolean"
-              },
-              "reason": {
-                "type": "string",
-                "enum": [
-                  "single_host_backed"
-                ]
-              }
-            },
-            "required": [
-              "pinned"
-            ],
-            "additionalProperties": false
-          },
-          "capacity": {
-            "type": "object",
-            "description": "Declared capacity. GiB means 2^30 bytes; `bytes` is published so no client performs that multiplication itself.",
-            "properties": {
-              "gib": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "bytes": {
-                "type": "integer",
-                "minimum": 0
-              }
-            },
-            "required": [
-              "gib",
-              "bytes"
-            ],
-            "additionalProperties": false
-          },
-          "consistency": {
-            "$ref": "#/components/schemas/VolumeAttachmentConsistency"
-          },
-          "size_gb": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 8192,
-            "description": "Declared capacity in GiB (2^30 bytes), despite the `gb` in the frozen wire name. Identical to capacity.gib; kept for compatibility and never removed."
-          },
-          "state": {
-            "type": "string"
-          },
-          "host_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "mount_path": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "attachment_count": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "attachments": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/VolumeAttachment"
-            }
-          },
-          "usage_bytes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0,
-            "description": "Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero."
-          },
-          "inode_quota": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 1,
-            "description": "JuiceFS logical inode hard quota; null for Local and object-FUSE volumes."
-          },
-          "usage_inodes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0,
-            "description": "Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume."
-          },
-          "usage_drift_bytes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed."
-          },
-          "usage_drift_inodes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed."
-          },
-          "usage_reconciled_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Timestamp of the last completed JuiceFS usage reconciliation."
-          },
-          "generation": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "JuiceFS namespace generation. Checkpoints are valid only for their source generation."
-          },
-          "write_locked": {
-            "type": "boolean",
-            "description": "True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers."
-          },
-          "object_count": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "usage_updated_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "deleted_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "deletion_started_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Shared Volume object-reaping start time."
-          },
-          "deletion_completed_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Set only after the complete isolated S3 namespace has been reaped."
-          },
-          "deletion_error": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Sanitized last asynchronous deletion error; the reaper continues retrying."
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "type",
-          "size_gb",
-          "state"
-        ]
-      },
-      "VolumeLimits": {
-        "type": "object",
-        "description": "The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.",
-        "properties": {
-          "capacity": {
-            "type": "object",
-            "description": "GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself.",
-            "properties": {
-              "default_gib": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "What a create form should pre-fill. Advisory: never substituted for a size the caller actually sent."
-              },
-              "max_gib": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "Largest capacity a create, or a resize that grows a volume, may ask for."
-              },
-              "unit": {
-                "type": "string",
-                "enum": [
-                  "GiB"
-                ]
-              },
-              "default_bytes": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "max_bytes": {
-                "type": "integer",
-                "minimum": 0
-              }
-            },
-            "required": [
-              "default_gib",
-              "max_gib",
-              "unit",
-              "default_bytes",
-              "max_bytes"
-            ],
-            "additionalProperties": false
-          },
-          "inodes": {
-            "type": "object",
-            "description": "The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.",
-            "properties": {
-              "default": {
-                "type": "integer",
-                "minimum": 0,
-                "description": "What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`."
-              },
-              "max": {
-                "type": "integer",
-                "minimum": 0,
-                "description": "Largest inode_quota a create may ask for. The same value admission enforces."
-              },
-              "unit": {
-                "type": "string",
-                "enum": [
-                  "inodes"
-                ]
-              },
-              "required": {
-                "type": "boolean",
-                "description": "Whether inode_quota must be supplied on a Shared Volume create. Always true today."
-              }
-            },
-            "required": [
-              "default",
-              "max",
-              "unit",
-              "required"
-            ],
-            "additionalProperties": false
-          },
-          "permitted": {
-            "type": "object",
-            "description": "What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.",
-            "properties": {
-              "local": {
-                "type": "boolean"
-              },
-              "shared": {
-                "type": "boolean"
-              },
-              "juicefs": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "local",
-              "shared",
-              "juicefs"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "required": [
-          "capacity",
-          "inodes",
-          "permitted"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeCapacityError": {
-        "type": "object",
-        "description": "A capacity refusal a caller can act on: what was asked for, what the ceiling is, and the unit both are in.",
-        "properties": {
-          "error": {
-            "type": "string"
-          },
-          "code": {
-            "type": "string",
-            "enum": [
-              "volume_capacity_above_max"
-            ]
-          },
-          "requested_gib": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "max_gib": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "unit": {
-            "type": "string",
-            "enum": [
-              "GiB"
-            ]
-          }
-        },
-        "required": [
-          "error",
-          "code",
-          "requested_gib",
-          "max_gib",
-          "unit"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeAvailability": {
-        "type": "object",
-        "description": "Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.",
-        "properties": {
-          "local": {
-            "type": "object",
-            "properties": {
-              "enabled": {
-                "type": "boolean"
-              },
-              "available": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "enabled",
-              "available"
-            ],
-            "additionalProperties": false
-          },
-          "shared": {
-            "type": "object",
-            "properties": {
-              "enabled": {
-                "type": "boolean"
-              },
-              "available": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "enabled",
-              "available"
-            ],
-            "additionalProperties": false
-          },
-          "juicefs": {
-            "type": "object",
-            "properties": {
-              "enabled": {
-                "type": "boolean"
-              },
-              "available": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "enabled",
-              "available"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "required": [
-          "local",
-          "shared",
-          "juicefs"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeCreateResponse": {
-        "type": "object",
-        "description": "Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "local",
-              "shared"
-            ]
-          },
-          "driver": {
-            "type": "string",
-            "enum": [
-              "local",
-              "object_fuse"
-            ]
-          },
-          "size_gb": {
-            "type": "integer"
-          },
-          "state": {
-            "type": "string"
-          },
-          "mount_path": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "host_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "attachment_id": {
-            "type": "string"
-          },
-          "attached_to": {
-            "type": "string"
-          },
-          "device_path": {
-            "type": "string"
-          },
-          "auto_attach": {
-            "type": "object",
-            "additionalProperties": true
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "type",
-          "size_gb",
-          "state"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeDeleteResponse": {
-        "type": "object",
-        "description": "Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "deleting",
-              "deleted"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "state"
-        ]
-      },
-      "VolumeLocalAttachResponse": {
-        "type": "object",
-        "description": "Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "attachment_id": {
-            "type": "string"
-          },
-          "sandbox_id": {
-            "type": "string"
-          },
-          "mount_path": {
-            "type": "string"
-          },
-          "device_path": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeLocalDetachResponse": {
-        "type": "object",
-        "description": "Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "attachment_id": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "state"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeRenameResponse": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "local",
-              "shared"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "type"
-        ],
-        "additionalProperties": false
-      },
-      "VolumeSnapshot": {
-        "type": "object",
-        "description": "An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "volume_id": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "local",
-              "shared"
-            ]
-          },
-          "driver": {
-            "type": "string",
-            "enum": [
-              "local",
-              "object_fuse",
-              "juicefs"
-            ]
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "creating",
-              "ready",
-              "failed",
-              "restoring",
-              "restored",
-              "deleting",
-              "deleted"
-            ]
-          },
-          "manifest_key": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "object_count": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "size_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "logical_bytes": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count."
-          },
-          "inode_count": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "Logical checkpoint inode count."
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "source_generation": {
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "restore_volume_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "retention_until": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "completed_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "volume_id",
-          "state"
-        ]
-      },
-      "JuicefsVolumeOperation": {
-        "type": "object",
-        "description": "Durable asynchronous JuiceFS lifecycle operation. Poll its id rather than resubmitting a logical operation after a lost response.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "operation_id": {
-            "type": "string"
-          },
-          "kind": {
-            "type": "string",
-            "enum": [
-              "bootstrap",
-              "create",
-              "resize",
-              "usage",
-              "checkpoint",
-              "snapshot_delete",
-              "restore",
-              "delete",
-              "attach",
-              "detach",
-              "git_workspace_create",
-              "git_checkpoint",
-              "git_restore",
-              "git_workspace_delete",
-              "git_merge",
-              "git_project_usage",
-              "git_project_delete"
-            ]
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "pending",
-              "dispatched",
-              "running",
-              "succeeded",
-              "failed",
-              "uncertain",
-              "cancelled"
-            ]
-          },
-          "volume_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "target_volume_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "attachment_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "snapshot_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "manual_required": {
-            "type": "boolean",
-            "description": "True only when the host exhausted bounded same-operation recovery without a completion proof. The operation remains fenced and requires operator recovery; it is not a successful or rolled-back mutation."
-          },
-          "manual_resolution": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "bootstrap_identity",
-              "attachment_transport",
-              "namespace_mutation",
-              "git_workspace",
-              "usage_evidence",
-              null
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "completed_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "poll_after_ms": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0,
-            "description": "Null for terminal operations and manual-required recovery; otherwise the recommended next poll delay."
-          }
-        },
-        "required": [
-          "id",
-          "operation_id",
-          "kind",
-          "state",
-          "created_at"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsVolumeCreateResponse": {
-        "type": "object",
-        "description": "Initial asynchronous JuiceFS create receipt. Replay may instead return JuicefsVolumeOperation directly.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "shared"
-            ]
-          },
-          "driver": {
-            "type": "string",
-            "enum": [
-              "juicefs"
-            ]
-          },
-          "size_gb": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "inode_quota": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "pending"
-            ]
-          },
-          "operation_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "type",
-          "driver",
-          "size_gb",
-          "inode_quota",
-          "state",
-          "operation_id"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsCheckpointResponse": {
-        "type": "object",
-        "description": "Durable JuiceFS checkpoint receipt. The same nested operation shape is returned for first admission and exact idempotency replay.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "volume_id": {
-            "type": "string"
-          },
-          "driver": {
-            "type": "string",
-            "enum": [
-              "juicefs"
-            ]
-          },
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsVolumeOperation"
-          }
-        },
-        "required": [
-          "id",
-          "volume_id",
-          "driver",
-          "operation"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsRestoreForkResponse": {
-        "type": "object",
-        "description": "Creates a new JuiceFS volume from a ready checkpoint; the source volume is never overwritten.",
-        "properties": {
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsVolumeOperation"
-          },
-          "target_volume_id": {
-            "type": "string"
-          },
-          "source_volume_id": {
-            "type": "string"
-          },
-          "snapshot_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "operation",
-          "target_volume_id",
-          "source_volume_id",
-          "snapshot_id"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitOperation": {
-        "type": "object",
-        "description": "Durable public Git workspace operation. The same id is read through GET /v1/volume-operations/{id}; no host Git path, remote, gitdir, or credential is returned.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "pending",
-              "dispatched",
-              "running",
-              "succeeded",
-              "failed",
-              "uncertain",
-              "cancelled"
-            ]
-          },
-          "kind": {
-            "type": "string",
-            "enum": [
-              "git_workspace_create",
-              "git_checkpoint",
-              "git_restore",
-              "git_workspace_delete",
-              "git_merge",
-              "git_project_usage",
-              "git_project_delete"
-            ]
-          },
-          "result": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "additionalProperties": true
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "manual_required": {
-            "type": "boolean"
-          },
-          "manual_resolution": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "bootstrap_identity",
-              "attachment_transport",
-              "namespace_mutation",
-              "git_workspace",
-              "usage_evidence",
-              null
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "updated_at": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "state",
-          "kind",
-          "manual_required",
-          "manual_resolution",
-          "created_at",
-          "updated_at"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitProject": {
-        "type": "object",
-        "description": "Tenant-visible Git project projection. Storage paths, remotes, and credentials remain host-only.",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "default_branch": {
-            "type": "string"
-          },
-          "default_commit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "quota_bytes": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "inode_quota": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "logical_bytes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0
-          },
-          "logical_inodes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0
-          },
-          "usage_reconciled_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "creating",
-              "ready",
-              "conflicted",
-              "failed",
-              "deleting",
-              "deleted"
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "updated_at": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "default_branch",
-          "quota_bytes",
-          "inode_quota",
-          "logical_bytes",
-          "logical_inodes",
-          "usage_reconciled_at",
-          "state",
-          "created_at",
-          "updated_at"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitWorkspace": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "project_id": {
-            "type": "string"
-          },
-          "volume_id": {
-            "type": "string"
-          },
-          "sandbox_id": {
-            "type": "string"
-          },
-          "attachment_id": {
-            "type": "string"
-          },
-          "branch": {
-            "type": "string"
-          },
-          "base_commit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "head_commit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "head_tree": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "creating",
-              "ready",
-              "checkpointing",
-              "restoring",
-              "deleting",
-              "retained",
-              "conflicted",
-              "failed",
-              "deleted"
-            ]
-          },
-          "generation": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "retention_until": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "last_checkpoint_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "updated_at": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "project_id",
-          "volume_id",
-          "sandbox_id",
-          "attachment_id",
-          "branch",
-          "base_commit",
-          "head_commit",
-          "head_tree",
-          "state",
-          "generation",
-          "retention_until",
-          "last_checkpoint_at",
-          "created_at",
-          "updated_at"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitCheckpoint": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "branch": {
-            "type": "string"
-          },
-          "commit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "tree": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "message": {
-            "type": "string"
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "creating",
-              "ready",
-              "failed",
-              "deleted"
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "completed_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "restored_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "branch",
-          "commit",
-          "tree",
-          "message",
-          "state",
-          "created_at",
-          "completed_at",
-          "restored_at"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitMerge": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "source_branch": {
-            "type": "string"
-          },
-          "target_branch": {
-            "type": "string"
-          },
-          "commit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "tree": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "state": {
-            "type": "string",
-            "enum": [
-              "creating",
-              "ready",
-              "conflicted",
-              "failed"
-            ]
-          },
-          "conflict_code": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "completed_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "source_branch",
-          "target_branch",
-          "commit",
-          "tree",
-          "state",
-          "conflict_code",
-          "created_at",
-          "completed_at"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitWorkspaceCreateResponse": {
-        "type": "object",
-        "properties": {
-          "workspace_id": {
-            "type": "string"
-          },
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsGitOperation"
-          }
-        },
-        "required": [
-          "workspace_id",
-          "operation"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitCheckpointCreateResponse": {
-        "type": "object",
-        "properties": {
-          "checkpoint_id": {
-            "type": "string"
-          },
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsGitOperation"
-          }
-        },
-        "required": [
-          "checkpoint_id",
-          "operation"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitRestoreResponse": {
-        "type": "object",
-        "properties": {
-          "checkpoint_id": {
-            "type": "string"
-          },
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsGitOperation"
-          }
-        },
-        "required": [
-          "checkpoint_id",
-          "operation"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitWorkspaceDeleteResponse": {
-        "type": "object",
-        "properties": {
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsGitOperation"
-          }
-        },
-        "required": [
-          "operation"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitMergeResponse": {
-        "type": "object",
-        "properties": {
-          "merge_id": {
-            "type": "string"
-          },
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsGitOperation"
-          }
-        },
-        "required": [
-          "merge_id",
-          "operation"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitProjectUsageResponse": {
-        "type": "object",
-        "properties": {
-          "project_id": {
-            "type": "string"
-          },
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsGitOperation"
-          }
-        },
-        "required": [
-          "project_id",
-          "operation"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitProjectDeleteResponse": {
-        "type": "object",
-        "properties": {
-          "project_id": {
-            "type": "string"
-          },
-          "operation": {
-            "$ref": "#/components/schemas/JuicefsGitOperation"
-          }
-        },
-        "required": [
-          "project_id",
-          "operation"
-        ],
-        "additionalProperties": false
-      },
-      "JuicefsGitRead": {
-        "type": "object",
-        "properties": {
-          "status": {
-            "type": "string"
-          },
-          "diff": {
-            "type": "string"
-          },
-          "log": {
-            "type": "string"
-          },
-          "branches": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      },
-      "SharedVolumeFileEntry": {
-        "type": "object",
-        "properties": {
-          "path": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "file",
-              "directory"
-            ]
-          },
-          "size_bytes": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "etag": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "last_modified": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "path",
-          "name",
-          "type"
         ]
       },
       "Secret": {
@@ -3114,178 +1603,6 @@
     }
   },
   "paths": {
-    "/v1/git-projects/{projectId}": {
-      "delete": {
-        "operationId": "deleteV1GitprojectsProjectId",
-        "parameters": [
-          {
-            "name": "projectId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitProjectDeleteResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitProjectDeleteResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/git-workspaces/{id}": {
-      "delete": {
-        "operationId": "deleteV1GitworkspacesId",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "retention_days": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 365,
-                    "default": 30
-                  }
-                },
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitWorkspaceDeleteResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitWorkspaceDeleteResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      },
-      "get": {
-        "operationId": "getV1GitworkspacesId",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitWorkspace"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
     "/v1/sandboxes/{id}": {
       "delete": {
         "operationId": "deleteV1SandboxesId",
@@ -3382,6 +1699,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Fields that are absent are left unchanged. A body naming neither field clears the name.",
                 "properties": {
                   "name": {
                     "type": [
@@ -3389,6 +1707,10 @@
                       "null"
                     ],
                     "description": "Display label; null/blank clears it."
+                  },
+                  "auto_resume": {
+                    "type": "boolean",
+                    "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived."
                   }
                 }
               }
@@ -3719,6 +2041,212 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/volumes/{mount}": {
+      "delete": {
+        "operationId": "deleteV1SandboxesIdVolumesMount",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "commit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commit": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/CommitResult"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "commit"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1SandboxesIdVolumesMount",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeMount"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1SandboxesIdVolumesMount",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "{mount} is the URL-encoded absolute mount path (e.g. %2Fdata).",
+                "properties": {
+                  "volume": {
+                    "type": "string"
+                  },
+                  "read_only": {
+                    "type": "boolean"
+                  },
+                  "subdir": {
+                    "type": "string"
+                  },
+                  "mount_path": {
+                    "type": "string",
+                    "description": "The mount path, when {mount} is not one."
+                  }
+                },
+                "required": [
+                  "volume"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeMount"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeMount"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/secrets/bindings/{id}": {
       "delete": {
         "operationId": "deleteV1SecretsBindingsId",
@@ -3947,12 +2475,12 @@
         }
       }
     },
-    "/v1/volumes/{id}": {
+    "/v1/volumes/{v}": {
       "delete": {
-        "operationId": "deleteV1VolumesId",
+        "operationId": "deleteV1VolumesV",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
@@ -3960,13 +2488,11 @@
             }
           },
           {
-            "name": "Idempotency-Key",
-            "in": "header",
+            "name": "missing_ok",
+            "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
+              "type": "boolean"
             }
           }
         ],
@@ -3976,50 +2502,46 @@
           }
         ],
         "responses": {
-          "200": {
+          "204": {
             "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeDeleteResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeDeleteResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                    }
-                  ]
+                  "type": "null"
                 }
               }
             }
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       },
       "get": {
-        "operationId": "getV1VolumesId",
+        "operationId": "getV1VolumesV",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
@@ -4045,14 +2567,24 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       },
       "patch": {
-        "operationId": "patchV1VolumesId",
+        "operationId": "patchV1VolumesV",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
@@ -4067,15 +2599,12 @@
                 "type": "object",
                 "properties": {
                   "name": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128
+                    "type": "string"
                   }
                 },
                 "required": [
                   "name"
-                ],
-                "additionalProperties": false
+                ]
               }
             }
           }
@@ -4091,7 +2620,70 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeRenameResponse"
+                  "$ref": "#/components/schemas/Volume"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "putV1VolumesV",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Volume"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Volume"
                 }
               }
             }
@@ -4102,12 +2694,207 @@
         }
       }
     },
-    "/v1/volumes/{id}/files": {
+    "/v1/volumes/{v}/files": {
       "delete": {
-        "operationId": "deleteV1VolumesIdFiles",
+        "operationId": "deleteV1VolumesVFiles",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1VolumesVFiles",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/FileEntry"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "commit_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "entries",
+                    "next_cursor",
+                    "commit_id"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/tags/{tag}": {
+      "delete": {
+        "operationId": "deleteV1VolumesVTagsTag",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "put": {
+        "operationId": "putV1VolumesVTagsTag",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tag",
             "in": "path",
             "required": true,
             "schema": {
@@ -4121,18 +2908,11 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "path": {
-                    "type": "string"
-                  },
-                  "recursive": {
-                    "type": "boolean",
-                    "default": false
+                  "commit": {
+                    "type": "string",
+                    "description": "A commit id, a tag, or \"head\" (default)."
                   }
-                },
-                "required": [
-                  "path"
-                ],
-                "additionalProperties": false
+                }
               }
             }
           }
@@ -4148,238 +2928,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "path": {
-                      "type": "string"
-                    },
-                    "deleted": {
-                      "type": "integer",
-                      "minimum": 0
-                    },
-                    "recursive": {
-                      "type": "boolean"
-                    }
-                  },
-                  "required": [
-                    "path",
-                    "deleted",
-                    "recursive"
-                  ]
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      },
-      "get": {
-        "operationId": "getV1VolumesIdFiles",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "path",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "cursor",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "path": {
-                      "type": "string"
-                    },
-                    "entries": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/SharedVolumeFileEntry"
-                      }
-                    },
-                    "next_cursor": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "path",
-                    "entries",
-                    "next_cursor"
-                  ]
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      },
-      "put": {
-        "operationId": "putV1VolumesIdFiles",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "path",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/octet-stream": {
-              "schema": {
-                "type": "string",
-                "format": "binary",
-                "description": "Raw file bytes. Stream this request body; do not buffer large uploads in client memory."
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "path": {
-                      "type": "string"
-                    },
-                    "size_bytes": {
-                      "type": "integer",
-                      "minimum": 0
-                    }
-                  },
-                  "required": [
-                    "path",
-                    "size_bytes"
-                  ]
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/snapshots/{snapshotId}": {
-      "delete": {
-        "operationId": "deleteV1VolumesIdSnapshotsSnapshotId",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "snapshotId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeSnapshot"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeSnapshot"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/VolumeTag"
                 }
               }
             }
@@ -4400,405 +2949,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Health"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/git-projects": {
-      "get": {
-        "operationId": "getV1Gitprojects",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/JuicefsGitProject"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/git-projects/{projectId}/merges": {
-      "get": {
-        "operationId": "getV1GitprojectsProjectIdMerges",
-        "parameters": [
-          {
-            "name": "projectId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/JuicefsGitMerge"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/git-projects/{projectId}/workspaces": {
-      "get": {
-        "operationId": "getV1GitprojectsProjectIdWorkspaces",
-        "parameters": [
-          {
-            "name": "projectId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/JuicefsGitWorkspace"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/git-workspaces/{id}/branches": {
-      "get": {
-        "operationId": "getV1GitworkspacesIdBranches",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitRead"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          },
-          "503": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/git-workspaces/{id}/checkpoints": {
-      "get": {
-        "operationId": "getV1GitworkspacesIdCheckpoints",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/JuicefsGitCheckpoint"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      },
-      "post": {
-        "operationId": "postV1GitworkspacesIdCheckpoints",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "expected_head": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "pattern": "^[0-9a-fA-F]{40,64}$"
-                  },
-                  "message": {
-                    "type": "string",
-                    "maxLength": 512,
-                    "default": ""
-                  }
-                },
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitCheckpointCreateResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitCheckpointCreateResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/git-workspaces/{id}/diff": {
-      "get": {
-        "operationId": "getV1GitworkspacesIdDiff",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitRead"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          },
-          "503": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/git-workspaces/{id}/log": {
-      "get": {
-        "operationId": "getV1GitworkspacesIdLog",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitRead"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          },
-          "503": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/git-workspaces/{id}/status": {
-      "get": {
-        "operationId": "getV1GitworkspacesIdStatus",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitRead"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          },
-          "503": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -5062,20 +3212,6 @@
                       "type": "string"
                     }
                   },
-                  "volume_ids": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  },
-                  "volumes": {
-                    "type": "array",
-                    "maxItems": 16,
-                    "items": {
-                      "$ref": "#/components/schemas/VolumeAttachmentRequest"
-                    },
-                    "description": "Explicit Local or Shared Volume attachments. May be mixed with `volume_ids`; all mount paths must be distinct."
-                  },
                   "ssh_keys": {
                     "type": "array",
                     "items": {
@@ -5103,6 +3239,17 @@
                     "type": "integer",
                     "minimum": 0
                   },
+                  "auto_resume": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back."
+                  },
+                  "backup_interval_min": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 43200,
+                    "description": "Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60."
+                  },
                   "metadata": {
                     "type": "object",
                     "additionalProperties": true
@@ -5128,6 +3275,13 @@
                       "required": [
                         "port"
                       ]
+                    }
+                  },
+                  "volumes": {
+                    "type": "object",
+                    "description": "Volume mounts keyed by absolute guest path, e.g. {\"/data\": {\"volume\": \"data\"}}. At most 8; paths must not nest. The legacy array [{volume_id, mount_path, subpath, mode}] is also accepted.",
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/SandboxVolumeSpec"
                     }
                   },
                   "secrets": {
@@ -5854,6 +4008,52 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/volumes": {
+      "get": {
+        "operationId": "getV1SandboxesIdVolumes",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "mounts": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/VolumeMount"
+                      }
+                    }
+                  },
+                  "required": [
+                    "mounts"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/secrets": {
       "get": {
         "operationId": "getV1Secrets",
@@ -6026,57 +4226,20 @@
         }
       }
     },
-    "/v1/volume-operations/{id}": {
-      "get": {
-        "operationId": "getV1VolumeoperationsId",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "wait_ms",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 5000
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
     "/v1/volumes": {
       "get": {
         "operationId": "getV1Volumes",
         "parameters": [
           {
-            "name": "include_deleted",
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "before",
             "in": "query",
             "required": false,
             "schema": {
@@ -6084,11 +4247,19 @@
             }
           },
           {
-            "name": "include_deleting",
+            "name": "include_temporary",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "include_legacy",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -6103,10 +4274,32 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/Volume"
-                  }
+                  "type": "object",
+                  "properties": {
+                    "volumes": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Volume"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "legacy_volumes": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/LegacyVolume"
+                      },
+                      "description": "Only with include_legacy=true."
+                    }
+                  },
+                  "required": [
+                    "volumes",
+                    "next_cursor"
+                  ]
                 }
               }
             }
@@ -6118,81 +4311,21 @@
       },
       "post": {
         "operationId": "postV1Volumes",
-        "parameters": [
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Either a name or {\"temporary\": true}.",
                 "properties": {
                   "name": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
                   },
-                  "type": {
-                    "type": "string",
-                    "enum": [
-                      "local",
-                      "shared"
-                    ],
-                    "default": "local"
-                  },
-                  "driver": {
-                    "type": "string",
-                    "enum": [
-                      "local",
-                      "object_fuse",
-                      "juicefs"
-                    ],
-                    "description": "Storage implementation. JuiceFS is a separately gated Shared Volume driver; do not infer it for legacy Shared Volumes."
-                  },
-                  "size_gb": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 8192,
-                    "default": 1,
-                    "description": "Capacity in GiB (2^30 bytes) — the `gb` in this frozen wire name has always meant gibibytes. The effective maximum is server policy, identical for every storage implementation, and is readable at GET /v1/volumes/limits; exceeding it returns 413 volume_capacity_above_max. Per-implementation organization caps still apply on top."
-                  },
-                  "inode_quota": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 100000000,
-                    "description": "Required for driver=juicefs; the logical inode hard quota."
-                  },
-                  "mount_path": {
-                    "type": "string",
-                    "description": "Local Volume default mount path. Shared Volume paths belong to individual attachments."
-                  },
-                  "mount_path_policy": {
-                    "type": "string",
-                    "enum": [
-                      "volume_id"
-                    ],
-                    "description": "Opt-in, additive. When set to \"volume_id\", the server derives the Local Volume mount path as `/mnt/<id>` from the id it mints for this row, instead of using `mount_path`. Mutually exclusive with an explicit non-default `mount_path`."
-                  },
-                  "sandbox_id": {
-                    "type": "string",
-                    "description": "Local Volume only: pick this sandbox host and attach when it is running."
-                  },
-                  "host_id": {
-                    "type": "string",
-                    "description": "Local Volume only: pin the backing disk to this host."
+                  "temporary": {
+                    "type": "boolean"
                   }
-                },
-                "description": "Name is required for Shared Volumes. Legacy Local Volume clients may omit it and receive a deterministic immutable-id-derived name.",
-                "additionalProperties": false
+                }
               }
             }
           }
@@ -6203,114 +4336,7 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                }
-              }
-            }
-          },
           "201": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeCreateResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeCreateResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "207": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeCreateResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          },
-          "413": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeCapacityError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/volumes/availability": {
-      "get": {
-        "operationId": "getV1VolumesAvailability",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeAvailability"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/by-name": {
-      "get": {
-        "operationId": "getV1VolumesByname",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
             "description": "OK",
             "content": {
               "application/json": {
@@ -6322,6 +4348,26 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -6340,7 +4386,32 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeLimits"
+                  "type": "object",
+                  "properties": {
+                    "max_volumes": {
+                      "type": "integer"
+                    },
+                    "max_bytes_per_volume": {
+                      "type": "integer"
+                    },
+                    "commits_per_minute": {
+                      "type": "integer"
+                    },
+                    "max_mounts_per_sandbox": {
+                      "type": "integer"
+                    },
+                    "subdir_max_bytes": {
+                      "type": "integer"
+                    },
+                    "used_volumes": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "max_volumes",
+                    "max_bytes_per_volume",
+                    "used_volumes"
+                  ]
                 }
               }
             }
@@ -6351,12 +4422,97 @@
         }
       }
     },
-    "/v1/volumes/{id}/attachments": {
+    "/v1/volumes/{v}/commits": {
       "get": {
-        "operationId": "getV1VolumesIdAttachments",
+        "operationId": "getV1VolumesVCommits",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "include_side",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commits": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/VolumeCommit"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "commits",
+                    "next_cursor"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/commits/{ref}": {
+      "get": {
+        "operationId": "getV1VolumesVCommitsRef",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
             "in": "path",
             "required": true,
             "schema": {
@@ -6375,69 +4531,33 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/VolumeAttachment"
-                  }
+                  "$ref": "#/components/schemas/VolumeCommit"
                 }
               }
             }
           },
           "401": {
             "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/barriers/{barrierId}": {
-      "get": {
-        "operationId": "getV1VolumesIdBarriersBarrierId",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
           },
-          {
-            "name": "barrierId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
+          "404": {
             "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeBarrier"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
-          },
-          "401": {
-            "description": "Unauthorized"
           }
         }
       }
     },
-    "/v1/volumes/{id}/files/download": {
+    "/v1/volumes/{v}/files/content": {
       "get": {
-        "operationId": "getV1VolumesIdFilesDownload",
+        "operationId": "getV1VolumesVFilesContent",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
@@ -6448,6 +4568,22 @@
             "name": "path",
             "in": "query",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -6465,8 +4601,18 @@
               "application/octet-stream": {
                 "schema": {
                   "type": "string",
-                  "format": "binary",
-                  "description": "File bytes. This response is streamed and must not be buffered for large files."
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "OK",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
                 }
               }
             }
@@ -6475,14 +4621,12 @@
             "description": "Unauthorized"
           }
         }
-      }
-    },
-    "/v1/volumes/{id}/files/stat": {
-      "get": {
-        "operationId": "getV1VolumesIdFilesStat",
+      },
+      "put": {
+        "operationId": "putV1VolumesVFilesContent",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
@@ -6492,6 +4636,167 @@
           {
             "name": "path",
             "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "overwrite",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "The file bytes, at most 64 MiB. Larger files use the upload protocol."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/CommitResult"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "size": {
+                          "type": "integer"
+                        },
+                        "version": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/files/stat": {
+      "get": {
+        "operationId": "getV1VolumesVFilesStat",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeStat"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/mounts": {
+      "get": {
+        "operationId": "getV1VolumesVMounts",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
             "required": true,
             "schema": {
               "type": "string"
@@ -6511,41 +4816,15 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "path": {
-                      "type": "string"
-                    },
-                    "type": {
-                      "type": "string",
-                      "enum": [
-                        "file",
-                        "directory"
-                      ]
-                    },
-                    "size_bytes": {
-                      "type": "integer",
-                      "minimum": 0
-                    },
-                    "etag": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "content_type": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "last_modified": {
-                      "type": "string"
+                    "mounts": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/VolumeMount"
+                      }
                     }
                   },
                   "required": [
-                    "path",
-                    "type",
-                    "size_bytes",
-                    "last_modified"
+                    "mounts"
                   ]
                 }
               }
@@ -6557,12 +4836,12 @@
         }
       }
     },
-    "/v1/volumes/{id}/snapshots": {
+    "/v1/volumes/{v}/tags": {
       "get": {
-        "operationId": "getV1VolumesIdSnapshots",
+        "operationId": "getV1VolumesVTags",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
@@ -6581,116 +4860,18 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/VolumeSnapshot"
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      },
-      "post": {
-        "operationId": "postV1VolumesIdSnapshots",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeSnapshot"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeSnapshot"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsCheckpointResponse"
+                  "type": "object",
+                  "properties": {
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/VolumeTag"
+                      }
                     }
+                  },
+                  "required": [
+                    "tags"
                   ]
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/sync": {
-      "get": {
-        "operationId": "getV1VolumesIdSync",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeSyncStatus"
                 }
               }
             }
@@ -6772,170 +4953,9 @@
         }
       }
     },
-    "/v1/git-projects/{projectId}/merge": {
-      "post": {
-        "operationId": "postV1GitprojectsProjectIdMerge",
-        "parameters": [
-          {
-            "name": "projectId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "source_branch": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 255,
-                    "pattern": "^[A-Za-z0-9_-]+$"
-                  },
-                  "target_branch": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 255,
-                    "pattern": "^[A-Za-z0-9_-]+$"
-                  },
-                  "expected_target": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "pattern": "^[0-9a-fA-F]{40,64}$"
-                  },
-                  "message": {
-                    "type": "string",
-                    "maxLength": 512,
-                    "default": ""
-                  }
-                },
-                "required": [
-                  "source_branch",
-                  "target_branch"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitMergeResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitMergeResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/git-projects/{projectId}/usage/reconcile": {
-      "post": {
-        "operationId": "postV1GitprojectsProjectIdUsageReconcile",
-        "parameters": [
-          {
-            "name": "projectId",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitProjectUsageResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitProjectUsageResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/git-workspaces/{id}/restore": {
-      "post": {
-        "operationId": "postV1GitworkspacesIdRestore",
+    "/v1/sandboxes/{id}/env": {
+      "patch": {
+        "operationId": "patchV1SandboxesIdEnv",
         "parameters": [
           {
             "name": "id",
@@ -6944,16 +4964,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
           }
         ],
         "requestBody": {
@@ -6961,25 +4971,21 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {
-                  "checkpoint_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                    "pattern": "^[A-Za-z0-9_-]+$"
-                  },
-                  "expected_head": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "pattern": "^[0-9a-fA-F]{40,64}$"
-                  }
-                },
                 "required": [
-                  "checkpoint_id"
+                  "env"
                 ],
-                "additionalProperties": false
+                "properties": {
+                  "env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "description": "Environment variables to MERGE into the sandbox. A null value removes that key; keys not mentioned are left untouched. Applies on the sandbox's next COLD BOOT — a running guest keeps the environment it was exec'd with. Values are never echoed back; the response returns key names only."
+                  }
+                }
               }
             }
           }
@@ -6991,24 +4997,7 @@
         ],
         "responses": {
           "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitRestoreResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitRestoreResponse"
-                }
-              }
-            }
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
@@ -7034,19 +5023,10 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Clone the latest or selected sandbox snapshot. volume_policy is required whenever that snapshot recorded volume attachments.",
+                "description": "Clone the latest or selected sandbox snapshot.",
                 "properties": {
                   "snapshot_id": {
                     "type": "string"
-                  },
-                  "volume_policy": {
-                    "type": "string",
-                    "enum": [
-                      "omit",
-                      "reattach",
-                      "clone"
-                    ],
-                    "description": "omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported."
                   }
                 },
                 "additionalProperties": false
@@ -7070,28 +5050,8 @@
               }
             }
           },
-          "400": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumePolicyError"
-                }
-              }
-            }
-          },
           "401": {
             "description": "Unauthorized"
-          },
-          "409": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumePolicyError"
-                }
-              }
-            }
           }
         }
       }
@@ -7280,18 +5240,8 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Snapshot a running sandbox and clone it. volume_policy is required whenever the source has volume attachments.",
-                "properties": {
-                  "volume_policy": {
-                    "type": "string",
-                    "enum": [
-                      "omit",
-                      "reattach",
-                      "clone"
-                    ],
-                    "description": "omit creates no child attachments; reattach permits Shared Volumes only; clone is reserved and currently returns volume_clone_unsupported."
-                  }
-                },
+                "description": "Snapshot a running sandbox and clone it.",
+                "properties": {},
                 "additionalProperties": false
               }
             }
@@ -7313,28 +5263,8 @@
               }
             }
           },
-          "400": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumePolicyError"
-                }
-              }
-            }
-          },
           "401": {
             "description": "Unauthorized"
-          },
-          "409": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumePolicyError"
-                }
-              }
-            }
           }
         }
       }
@@ -7710,6 +5640,192 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/volumes/{mount}/commit": {
+      "post": {
+        "operationId": "postV1SandboxesIdVolumesMountCommit",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "wait": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitResult"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "command_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "command_id"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/volumes/{mount}/pull": {
+      "post": {
+        "operationId": "postV1SandboxesIdVolumesMountPull",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commit": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/CommitResult"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "head_commit_id": {
+                      "type": "string"
+                    },
+                    "mounted_commit_id": {
+                      "type": "string"
+                    },
+                    "generation": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "commit",
+                    "head_commit_id",
+                    "mounted_commit_id",
+                    "generation"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/secrets/bindings": {
       "post": {
         "operationId": "postV1SecretsBindings",
@@ -7927,26 +6043,16 @@
         }
       }
     },
-    "/v1/volumes/{id}/attach": {
+    "/v1/volumes/{v}/files/copy": {
       "post": {
-        "operationId": "postV1VolumesIdAttach",
+        "operationId": "postV1VolumesVFilesCopy",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
             }
           }
         ],
@@ -7956,30 +6062,23 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "sandbox_id": {
+                  "src": {
                     "type": "string"
                   },
-                  "mount_path": {
-                    "type": "string",
-                    "default": "/mnt/data"
+                  "dst": {
+                    "type": "string"
                   },
-                  "subpath": {
-                    "type": "string",
-                    "default": ""
+                  "recursive": {
+                    "type": "boolean"
                   },
-                  "mode": {
-                    "type": "string",
-                    "enum": [
-                      "rw",
-                      "ro"
-                    ],
-                    "default": "rw"
+                  "overwrite": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
-                  "sandbox_id"
-                ],
-                "additionalProperties": false
+                  "src",
+                  "dst"
+                ]
               }
             }
           }
@@ -7995,37 +6094,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeAttachment"
-                    },
-                    {
-                      "$ref": "#/components/schemas/VolumeLocalAttachResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeAttachment"
-                    },
-                    {
-                      "$ref": "#/components/schemas/VolumeLocalAttachResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/CommitResult"
                 }
               }
             }
@@ -8036,71 +6105,16 @@
         }
       }
     },
-    "/v1/volumes/{id}/barriers": {
+    "/v1/volumes/{v}/files/move": {
       "post": {
-        "operationId": "postV1VolumesIdBarriers",
+        "operationId": "postV1VolumesVFilesMove",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string"
-            }
-          }
-        ],
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeBarrier"
-                }
-              }
-            }
-          },
-          "201": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeBarrier"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/detach": {
-      "post": {
-        "operationId": "postV1VolumesIdDetach",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
             }
           }
         ],
@@ -8110,14 +6124,20 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "sandbox_id": {
+                  "src": {
                     "type": "string"
                   },
-                  "mount_path": {
+                  "dst": {
                     "type": "string"
+                  },
+                  "overwrite": {
+                    "type": "boolean"
                   }
                 },
-                "additionalProperties": false
+                "required": [
+                  "src",
+                  "dst"
+                ]
               }
             }
           }
@@ -8133,37 +6153,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeAttachment"
-                    },
-                    {
-                      "$ref": "#/components/schemas/VolumeLocalDetachResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeAttachment"
-                    },
-                    {
-                      "$ref": "#/components/schemas/VolumeLocalDetachResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/CommitResult"
                 }
               }
             }
@@ -8174,12 +6164,12 @@
         }
       }
     },
-    "/v1/volumes/{id}/files/copy": {
+    "/v1/volumes/{v}/files/upload": {
       "post": {
-        "operationId": "postV1VolumesIdFilesCopy",
+        "operationId": "postV1VolumesVFilesUpload",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
@@ -8193,480 +6183,102 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "source_path": {
-                    "type": "string"
+                  "overwrite": {
+                    "type": "boolean",
+                    "default": false
                   },
-                  "destination_path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "source_path",
-                  "destination_path"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/files/mkdir": {
-      "post": {
-        "operationId": "postV1VolumesIdFilesMkdir",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "path"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "path": {
-                      "type": "string"
-                    },
-                    "type": {
-                      "type": "string",
-                      "enum": [
-                        "directory"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "path",
-                    "type"
-                  ]
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/files/move": {
-      "post": {
-        "operationId": "postV1VolumesIdFilesMove",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "source_path": {
-                    "type": "string"
-                  },
-                  "destination_path": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "source_path",
-                  "destination_path"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/files/presign": {
-      "post": {
-        "operationId": "postV1VolumesIdFilesPresign",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "path": {
-                    "type": "string"
-                  },
-                  "operation": {
-                    "type": "string",
-                    "enum": [
-                      "download"
-                    ],
-                    "default": "download"
-                  },
-                  "expires_in": {
-                    "type": "integer",
-                    "minimum": 60,
-                    "maximum": 3600,
-                    "default": 900
-                  },
-                  "content_type": {
-                    "type": "string",
-                    "maxLength": 255
-                  }
-                },
-                "required": [
-                  "path",
-                  "operation"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "path": {
-                      "type": "string"
-                    },
-                    "operation": {
-                      "type": "string",
-                      "enum": [
-                        "download"
-                      ]
-                    },
-                    "url": {
-                      "type": "string",
-                      "format": "uri"
-                    },
-                    "expires_in": {
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "path",
-                    "operation",
-                    "url",
-                    "expires_in"
-                  ]
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/git/workspaces": {
-      "post": {
-        "operationId": "postV1VolumesIdGitWorkspaces",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "description": "Creates a separately gated guest project-file export and host-owned Git workspace. No path, remote, gitdir, or credential is accepted.",
-                "properties": {
-                  "project_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                    "pattern": "^[A-Za-z0-9_-]+$"
-                  },
-                  "sandbox_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                    "pattern": "^[A-Za-z0-9_-]+$"
-                  },
-                  "branch": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 255,
-                    "pattern": "^[A-Za-z0-9_-]+$"
-                  },
-                  "base_commit": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "pattern": "^[0-9a-fA-F]{40,64}$"
-                  },
-                  "mount_path": {
-                    "type": "string",
-                    "minLength": 2,
-                    "maxLength": 512,
-                    "default": "/mnt/workspace"
-                  }
-                },
-                "required": [
-                  "project_id",
-                  "sandbox_id"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitWorkspaceCreateResponse"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsGitWorkspaceCreateResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{id}/resize": {
-      "post": {
-        "operationId": "postV1VolumesIdResize",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "size_gb": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 8192,
-                    "description": "New capacity in GiB (2^30 bytes). The capacity maximum is enforced only when GROWING: a volume already larger than the current maximum keeps working and may still be resized DOWN to any legal value."
-                  }
-                },
-                "required": [
-                  "size_gb"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
+                  "files": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "items": {
                       "type": "object",
                       "properties": {
-                        "id": {
+                        "path": {
                           "type": "string"
                         },
-                        "size_gb": {
+                        "size": {
                           "type": "integer"
+                        },
+                        "mode": {
+                          "type": "integer"
+                        },
+                        "mtime": {
+                          "type": "integer",
+                          "description": "Unix ms."
+                        },
+                        "blocks": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "sha256 of each 1 MiB chunk of the file, in order; the last may be short."
                         }
                       },
                       "required": [
-                        "id",
-                        "size_gb"
+                        "path",
+                        "size",
+                        "blocks"
                       ]
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsVolumeOperation"
                     }
-                  ]
+                  },
+                  "dirs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
                 }
               }
             }
-          },
-          "202": {
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
             "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/JuicefsVolumeOperation"
+                  "type": "object",
+                  "properties": {
+                    "upload_id": {
+                      "type": "string"
+                    },
+                    "missing": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "expires_at": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "upload_id",
+                    "missing",
+                    "expires_at"
+                  ]
                 }
               }
             }
           },
           "401": {
             "description": "Unauthorized"
-          },
-          "413": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VolumeCapacityError"
-                }
-              }
-            }
           }
         }
       }
     },
-    "/v1/volumes/{id}/snapshots/{snapshotId}/restore": {
+    "/v1/volumes/{v}/files/upload/{uploadId}/commit": {
       "post": {
-        "operationId": "postV1VolumesIdSnapshotsSnapshotIdRestore",
+        "operationId": "postV1VolumesVFilesUploadUploadIdCommit",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
@@ -8674,21 +6286,68 @@
             }
           },
           {
-            "name": "snapshotId",
+            "name": "uploadId",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string"
             }
-          },
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        },
+        "security": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/CommitResult"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "files": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/fork": {
+      "post": {
+        "operationId": "postV1VolumesVFork",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
             "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
+              "type": "string"
             }
           }
         ],
@@ -8699,13 +6358,16 @@
                 "type": "object",
                 "properties": {
                   "name": {
+                    "type": "string"
+                  },
+                  "at": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                    "description": "Optional name for the new JuiceFS fork volume."
+                    "description": "A commit id, tag or \"head\" (default)."
                   }
                 },
-                "additionalProperties": false
+                "required": [
+                  "name"
+                ]
               }
             }
           }
@@ -8716,29 +6378,12 @@
           }
         ],
         "responses": {
-          "200": {
+          "201": {
             "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeSnapshot"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/VolumeSnapshot"
-                    },
-                    {
-                      "$ref": "#/components/schemas/JuicefsRestoreForkResponse"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/Volume"
                 }
               }
             }
@@ -8749,26 +6394,51 @@
         }
       }
     },
-    "/v1/volumes/{id}/usage/reconcile": {
+    "/v1/volumes/{v}/heartbeat": {
       "post": {
-        "operationId": "postV1VolumesIdUsageReconcile",
+        "operationId": "postV1VolumesVHeartbeat",
         "parameters": [
           {
-            "name": "id",
+            "name": "v",
             "in": "path",
             "required": true,
             "schema": {
               "type": "string"
             }
-          },
+          }
+        ],
+        "security": [
           {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/restore": {
+      "post": {
+        "operationId": "postV1VolumesVRestore",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
             "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 255
+              "type": "string"
             }
           }
         ],
@@ -8777,8 +6447,15 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {},
-                "additionalProperties": false
+                "properties": {
+                  "to": {
+                    "type": "string",
+                    "description": "A commit id or tag."
+                  }
+                },
+                "required": [
+                  "to"
+                ]
               }
             }
           }
@@ -8794,17 +6471,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/JuicefsVolumeOperation"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JuicefsVolumeOperation"
+                  "$ref": "#/components/schemas/VolumeCommit"
                 }
               }
             }
@@ -8965,6 +6632,68 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}": {
+      "put": {
+        "operationId": "putV1VolumesVFilesUploadUploadIdBlocksSha",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sha",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "One chunk, at most 1 MiB; its sha256 must equal {sha}."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "null"
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"

@@ -442,12 +442,21 @@ describe('enqueueHostCommand applies the per-row deadline', () => {
     // so it takes the same size-derived deadline (S3_OFFLOAD_OPS) — see the test
     // below. The cost argument that keeps exec here does not reach it: prod ran
     // 2,494 archives in 30 days, about three an hour.
-    for (const op of ['sandbox.exec', 'sandbox.delete', 'sandbox.snapshot']) {
+    for (const op of ['sandbox.exec', 'sandbox.snapshot']) {
       executes = 0; enqueued = null;
       await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op, payload: { sandboxId: 'sbx_1' } });
       expect(executes, `${op} must not query the sandbox row`).toBe(0);
       expect(enqueued.visibilityTimeoutS, op).toBe(policyFor(op).visibilityTimeoutS);
     }
+  });
+
+  test('sandbox.delete probes for volume mounts once and keeps the table value without one', async () => {
+    // Its final volume commit runs inside the delete, so a sandbox with a
+    // read/write mount gets more time; one without keeps the table deadline.
+    executes = 0; enqueued = null;
+    await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.delete', payload: { sandboxId: 'sbx_1' }, destroys: 'user_delete' as any });
+    expect(executes).toBe(1);
+    expect(enqueued.visibilityTimeoutS).toBe(policyFor('sandbox.delete').visibilityTimeoutS);
   });
 
   test('the upload ops DO take the size-derived deadline', async () => {

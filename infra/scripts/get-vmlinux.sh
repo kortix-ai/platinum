@@ -46,7 +46,7 @@ set -euo pipefail
 # template-from-docker.sh copies). On Ubuntu's generic/cloud 6.8 kernel these are
 # the ONLY genuinely-loadable .ko the guest needs — virtio/virtio_net/virtio_blk/
 # fuse are BUILT-IN (in modules.builtin, no .ko). Keeping virtiofs here means a
-# missing /mnt/pt-share mount is caught at STAGING, not silently at guest boot.
+# kernel without it is caught at STAGING, not silently at guest boot.
 GUEST_REQ_MODS="vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtiofs"
 
 # has_all_req: true iff EVERY required .ko (or .ko.zst) exists under <dir>/kernel.

@@ -535,6 +535,9 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
+		if d := buildFailureDetail(logs); d != "" {
+			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
+		}
 		return logs, fmt.Errorf("podman build: %w", berr)
 	}
 
@@ -572,7 +575,7 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
 	}
 	if serr != nil {
-		return logs, fmt.Errorf("rootfs build: %w", serr)
+		return logs, rootfsBuildFailure(serr, string(sout))
 	}
 
 	if _, statErr := os.Stat(rootfsPath); statErr != nil {
@@ -658,6 +661,9 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
+		if d := buildFailureDetail(logs); d != "" {
+			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
+		}
 		return logs, fmt.Errorf("podman build: %w", berr)
 	}
 
@@ -694,7 +700,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
 	}
 	if serr != nil {
-		return logs, fmt.Errorf("rootfs build: %w", serr)
+		return logs, rootfsBuildFailure(serr, string(sout))
 	}
 	if _, statErr := os.Stat(rootfsPath); statErr != nil {
 		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)
@@ -826,6 +832,9 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
+		if d := buildFailureDetail(logs); d != "" {
+			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
+		}
 		return logs, fmt.Errorf("podman build: %w", berr)
 	}
 
@@ -857,7 +866,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
 	}
 	if serr != nil {
-		return logs, fmt.Errorf("rootfs build: %w", serr)
+		return logs, rootfsBuildFailure(serr, string(sout))
 	}
 	if _, statErr := os.Stat(rootfsPath); statErr != nil {
 		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)

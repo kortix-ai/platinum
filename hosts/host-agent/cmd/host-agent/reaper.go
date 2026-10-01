@@ -386,8 +386,7 @@ func templateManifestBackedInS3(name string) bool {
 // CH-snapshot artefacts: rootfs-template.ext4 + memory-ranges + config/state,
 // ~25 GB each) that are BOTH:
 //  1. NOT in the CP-provided keep-set (the seed-baker's desired snapshots:
-//     static/dynamic pools + every stateful-<id> for a ready capture=stateful
-//     template), and
+//     static/dynamic pools + active/recent stateful templates), and
 //  2. atime-stale beyond PT_TEMPLATE_EVICT_AFTER_HOURS (default 72; the SAME
 //     knob the rootfs evictor uses — no new env).
 //
@@ -526,9 +525,9 @@ func liveCHPidsForJail(jailDir string) []int {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		b, err := procCmdline(e.Name())
 		if err != nil || len(b) == 0 {
-			continue // exited mid-scan, or a zombie awaiting reap
+			continue // exited mid-scan, a zombie awaiting reap, or wedged inside its own exit (procread.go)
 		}
 		raw := string(b)
 		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")

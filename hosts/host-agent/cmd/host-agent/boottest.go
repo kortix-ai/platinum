@@ -37,16 +37,9 @@ package main
 // the existing launch + readiness + teardown code — no parallel boot path to
 // drift from production.
 //
-// FAITHFULNESS (2026-07-07): the canary now boots WITH virtiofsd + --fs attached
-// and a real disk grow, EXACTLY like a production spawn — it no longer sets
-// skipVirtiofsForSandbox or diskGb=0. The stripped-down variant gave FALSE
-// CONFIDENCE: it passed templates whose real (fs-attached) spawns failed, because
-// it never exercised the virtio-fs vhost-user handshake that gates CH's --vsock
-// bind — the very path the virtiofsd-starvation failure lives on. Making the
-// canary faithful is only SAFE once virtiofsd is CPU-protected (launchVirtiofsd →
-// pt-vms.slice) and builds are CPU-capped (pt-builds.slice); without those two
-// fixes a build storm would false-fail this now-fs-attached canary. The three
-// ship together for exactly this reason.
+// FAITHFULNESS: the canary boots with a real disk grow through the same startVM
+// a production spawn uses (no diskGb=0 shortcut), so a template that passes here
+// boots the way a tenant's sandbox will.
 
 import (
 	"fmt"
@@ -105,26 +98,15 @@ func bootTestTemplate(templateID, rootfsPath string) error {
 		// with a real sandbox in the vms map (real IDs are "sbx_…"), and no CP
 		// reconciler will ever touch it (it isn't a row in the sandboxes table).
 		//
-		// MUST BE SHORT. Now that the canary boots WITH virtiofsd (faithful path),
-		// the virtiofsd unix socket lives at
-		//   <dataRoot>/vms/<sbxID>/virtiofs-<19-digit-nanos>.sock
-		// and unix sun_path is capped at 108 bytes. The old ID embedded the full
-		// templateID + a nanosecond stamp → a 118-char socket path that silently
-		// failed to bind (EADDRINUSE/ENAMETOOLONG), so virtiofsd never came up and
-		// the canary quietly fell back to no-share — defeating the whole point of
-		// the faithful gate. A compact random suffix keeps uniqueness (per-attempt,
-		// collision-safe against concurrent builds) while leaving ample sun_path
-		// budget. templateID is still in every boot-test LOG line for forensics.
+		// Kept SHORT: per-jail unix sockets live under <dataRoot>/vms/<sbxID>/
+		// and unix sun_path is capped at 108 bytes. A compact random suffix keeps
+		// uniqueness (per-attempt, collision-safe against concurrent builds).
+		// templateID is still in every boot-test LOG line for forensics.
 		sbxID := fmt.Sprintf("boottest-%08x%d", rand.Uint32(), attempt)
 
-		// FAITHFUL PATH: boot WITH virtiofsd + --fs attached (do NOT set
-		// skipVirtiofsForSandbox) so the canary exercises the virtio-fs vhost-user
-		// handshake that gates CH's --vsock bind — the exact path a real spawn takes
-		// and the one the virtiofsd-starvation failure lives on. A canary that
-		// skipped the share passed templates whose fs-attached spawns failed.
 		cid := allocBootTestCid()
 		t0 := time.Now()
-		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, bootTestDiskGb, kernelPath, rootfsPath, cid, nil, nil /*egress: a throwaway boot probe, never on the bridge for a tenant*/)
+		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, bootTestDiskGb, kernelPath, rootfsPath, cid, nil /*egress: a throwaway boot probe, never on the bridge for a tenant*/)
 		if err != nil {
 			// startVM failing outright (clone/tap/CH-start error) is usually
 			// environmental, not the rootfs — but still a failure to boot. Clean

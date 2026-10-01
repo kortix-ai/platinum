@@ -37,9 +37,8 @@ type presenceSnapshot struct {
 // diskBreakdownCategory is one row in the per-host storage panel. `bytes`
 // is the apparent (du-like) size — XFS-reflinked files (e.g. per-sandbox
 // disks reflinked from a template rootfs) report their full nominal size
-// even though they share blocks with the source, because the dashboard
-// uses these numbers to answer "if I delete X, how much do I reclaim?"
-// which (modulo unique blocks) is roughly the apparent size.
+// even though they share blocks with the source. These are logical bytes,
+// not reclaimable space; statfs supplies the physical filesystem total.
 type diskBreakdownCategory struct {
 	Name  string `json:"name"`
 	Bytes int64  `json:"bytes"`
@@ -55,7 +54,7 @@ type diskUsageSnapshot struct {
 	DataRoot     string                  `json:"dataRoot"`     // /var/platinum/data
 	FsTotalBytes int64                   `json:"fsTotalBytes"` // statfs.Blocks * statfs.Bsize
 	FsAvailBytes int64                   `json:"fsAvailBytes"` // statfs.Bavail * statfs.Bsize
-	Categories   []diskBreakdownCategory `json:"categories"`   // templates / cas-chunks / vms / snapshots / volumes / builds / logs
+	Categories   []diskBreakdownCategory `json:"categories"`
 }
 
 // walkSize sums file sizes under root, recursive. Returns (bytes, file count).
@@ -116,7 +115,7 @@ func scanDiskUsage() diskUsageSnapshot {
 
 	now := time.Now().Unix()
 	// Stable order — dashboard relies on this for colour assignment.
-	for _, name := range []string{"templates", "cas-chunks", "vms", "snapshots", "volumes", "builds", "logs"} {
+	for _, name := range []string{"templates", "cas-chunks", "vms", "snapshots", "volumes", "builds", "logs", "snapshot-templates"} {
 		p := filepath.Join(dataRoot, name)
 		fi, err := os.Stat(p)
 		if err != nil {
