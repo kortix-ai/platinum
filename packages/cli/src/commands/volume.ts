@@ -170,9 +170,15 @@ const vol = (ctx: Ctx, name: string, create = false): Promise<Volume> =>
 
 const create = defineCommand({
   meta: { name: 'create', description: 'Create a volume.' },
-  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'Volume name' } },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name' },
+    mode: { type: 'string', description: 'drive (default: syncs on its own) or git (commit and pull)' },
+  },
   run: handler(async (ctx, args) => {
-    const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name)));
+    const mode = args.mode as string | undefined;
+    if (mode !== undefined && mode !== 'drive' && mode !== 'git') throw new CliError('--mode must be drive or git');
+    const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), mode ? { syncMode: mode } : undefined));
     note(ctx, paint.green('✓') + ` created ${v.name} (${v.id})`);
     render(v.data, ctx.output);
   }, { resourceIds: false }),

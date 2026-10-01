@@ -27,10 +27,10 @@ mock.module('./db/client', () => ({
       const params: unknown[] = (q?.queryChunks ?? []).filter((c: any) => typeof c !== 'object' || Array.isArray(c) === false && !('value' in (c ?? {})));
       statements.push(text.trim().split(/\s+/).slice(0, 2).join(' '));
       const vals = (q?.queryChunks ?? []).filter((c: any) => typeof c === 'string' || typeof c === 'number' || c === null);
-      if (/^\s*SELECT bucket, state, error FROM template_regions/.test(text)) {
+      if (/^\s*SELECT bucket, state, error, updated_at FROM template_regions/.test(text)) {
         const [templateId, region] = vals as string[];
         const r = table.get(`${templateId}:${region}`);
-        return r ? [{ bucket: r.bucket, state: r.state, error: r.error ?? null }] : [];
+        return r ? [{ bucket: r.bucket, state: r.state, error: r.error ?? null, updated_at: r.updated_at ?? null }] : [];
       }
       if (/^\s*INSERT INTO template_regions/.test(text)) {
         const [templateId, region, bucket, manifestKey] = vals as string[];
@@ -60,7 +60,7 @@ mock.module('./db/client', () => ({
 const realCpRegion = await import('./cpRegion');
 mock.module('./cpRegion', () => ({ ...realCpRegion, PT_REGION: 'us-east', isHomeRegion: () => false }));
 
-const { residencyFor, residencySql, chunkKeysFor, templateDirOf, replicateTemplate } = await import('./templateResidency');
+const { residencyFor, residencySql, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS } = await import('./templateResidency');
 const { PgDialect } = await import('drizzle-orm/pg-core');
 const { sql } = await import('drizzle-orm');
 const render = (q: any) => new PgDialect().sqlToQuery(q);
@@ -70,9 +70,10 @@ function memStore(initial: Record<string, string> = {}) {
   const objects = new Map<string, Uint8Array>(Object.entries(initial).map(([k, v]) => [k, new TextEncoder().encode(v)]));
   const writes: string[] = [];
   let failOn: string | null = null;
+  let failTimes = 0;
   return {
     objects, writes,
-    failNextWriteOf(key: string) { failOn = key; },
+    failNextWriteOf(key: string, times = 1) { failOn = key; failTimes = times; },
     file(key: string) {
       return {
         exists: async () => objects.has(key),
@@ -81,7 +82,7 @@ function memStore(initial: Record<string, string> = {}) {
       };
     },
     async write(key: string, data: ArrayBuffer | Uint8Array | string) {
-      if (failOn === key) { failOn = null; throw new Error(`injected write failure at ${key}`); }
+      if (failOn === key && failTimes > 0) { if (--failTimes === 0) failOn = null; throw new Error(`injected write failure at ${key}`); }
       const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data instanceof Uint8Array ? data : new Uint8Array(data);
       objects.set(key, bytes); writes.push(key); return bytes.byteLength;
     },
@@ -130,7 +131,7 @@ describe('with buckets declared', () => {
 
   test('elsewhere with no copy: refused as absent, naming the regional bucket', async () => {
     const d = await residencyFor(TPL, 'us-east');
-    expect(d).toEqual({ resident: false, region: 'us-east', bucket: 'platinum-prod-us', state: 'absent', error: null });
+    expect(d).toEqual({ resident: false, region: 'us-east', bucket: 'platinum-prod-us', state: 'absent', error: null, updatedAt: null });
   });
 
   test('elsewhere mid-copy: refused as replicating; after failure: refused with the error', async () => {
@@ -192,18 +193,30 @@ describe('the copy', () => {
   test('a failure is recorded with its reason, the manifest is NOT written, and a re-run resumes', async () => {
     const source = memStore(sourceObjects);
     const target = memStore();
-    target.failNextWriteOf('prod/chunks/c3/c3');
-    await expect(replicateTemplate(TPL, 'us-east', { source, target })).rejects.toThrow('injected write failure');
+    target.failNextWriteOf('prod/chunks/c3/c3', 99);                  // persistent: outlasts the retries
+    await expect(replicateTemplate(TPL, 'us-east', { source, target }, { sleep: async () => {} })).rejects.toThrow('injected write failure');
     const row = table.get('tpl_1:us-east')!;
     expect(row.state).toBe('failed');
     expect(String(row.error)).toContain('prod/chunks/c3/c3');
     expect(target.objects.has('prod/templates/tpl_1/manifest.json')).toBe(false);
     expect((await residencyFor(TPL, 'us-east')).resident).toBe(false);
 
-    const again = await replicateTemplate(TPL, 'us-east', { source, target });
+    target.failNextWriteOf('prod/chunks/c3/c3', 0);                    // the store recovered
+    const again = await replicateTemplate(TPL, 'us-east', { source, target }, { sleep: async () => {} });
     expect(again.chunksSkipped).toBe(2);                              // c1, c2 survived the first attempt
     expect(again.chunksCopied).toBe(1);
     expect(table.get('tpl_1:us-east')!.state).toBe('ready');
+  });
+
+  test('a transient store error on one object is retried, and the copy completes', async () => {
+    const source = memStore(sourceObjects);
+    const target = memStore();
+    target.failNextWriteOf('prod/chunks/c2/c2', 2);                   // fails twice, then succeeds
+    const slept: number[] = [];
+    const r = await replicateTemplate(TPL, 'us-east', { source, target }, { sleep: async (ms) => { slept.push(ms); } });
+    expect(r.chunksCopied).toBe(3);
+    expect(table.get('tpl_1:us-east')!.state).toBe('ready');
+    expect(slept).toEqual([500, 1000]);                               // backoff between the tries
   });
 
   test('refuses to copy a template into its own home bucket, and into a region with no bucket', async () => {
@@ -236,5 +249,97 @@ describe('the SQL twin (catalogue scans: prewarm, on-demand materialize)', () =>
     expect(pred.params[regionalIdx + 1]).toBe('us-east');
     const bucket = render(r.bucket);
     expect(bucket.sql).toMatch(/^COALESCE\(\(SELECT tr\.bucket FROM template_regions tr\s.*\), t\.manifest_s3_bucket\)$/s);
+  });
+});
+
+// ── Auto-residency: the create path asks for the copy itself ─────────────────
+describe('requestResidency (auto-residency)', () => {
+  const NOW = Date.parse('2026-09-29T18:00:00Z');
+  const refused = (over: Record<string, unknown> = {}) =>
+    ({ resident: false, region: 'us-east', bucket: 'platinum-prod-us', state: 'absent', error: null, updatedAt: null, ...over }) as any;
+  const yes = () => true;
+  const TPL2 = { ...TPL, region: 'eu-west' };
+
+  function recorder(result: 'ok' | 'fail' = 'ok') {
+    const copies: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const replicate = async (tpl: { id: string }, region: string) => {
+      copies.push(`${tpl.id}:${region}`);
+      await gate;
+      if (result === 'fail') throw new Error('store said no');
+      return { templateId: tpl.id, region, bucket: 'platinum-prod-us', manifestKey: 'm', chunksTotal: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
+    };
+    return { copies, replicate, release };
+  }
+
+  test('absent ⇒ queued, copied once in the background; a second create while it runs does not start another', async () => {
+    const r = recorder();
+    expect(requestResidency(TPL2, refused(), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('queued');
+    expect(requestResidency(TPL2, refused(), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('queued');
+    r.release(); await residencyQueueIdle();
+    expect(r.copies).toEqual(['tpl_1:us-east']);
+  });
+
+  test('copies run ONE AT A TIME, in the order they were asked for', async () => {
+    const order: string[] = [];
+    let inFlight = 0, maxInFlight = 0;
+    const replicate = async (tpl: { id: string }, region: string) => {
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((res) => setTimeout(res, 5));
+      order.push(tpl.id); inFlight--;
+      return { templateId: tpl.id, region, bucket: 'b', manifestKey: 'm', chunksTotal: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
+    };
+    for (const id of ['tpl_a', 'tpl_b', 'tpl_c']) {
+      expect(requestResidency({ ...TPL2, id }, refused(), { now: NOW, replicate, canCopy: yes })).toBe('queued');
+    }
+    await residencyQueueIdle();
+    expect(order).toEqual(['tpl_a', 'tpl_b', 'tpl_c']);
+    expect(maxInFlight).toBe(1);
+  });
+
+  test('a FRESH replicating row belongs to another process (admin copy, other deploy colour): left alone', async () => {
+    const r = recorder(); r.release();
+    const fresh = new Date(NOW - 30_000).toISOString();
+    expect(requestResidency(TPL2, refused({ state: 'replicating', updatedAt: fresh }), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('copying');
+    await residencyQueueIdle();
+    expect(r.copies).toEqual([]);
+  });
+
+  test('a replicating row that stopped moving is abandoned and copied again (it resumes: present chunks are skipped)', async () => {
+    const r = recorder(); r.release();
+    const stale = new Date(NOW - STALE_REPLICATING_MS - 1_000).toISOString();
+    expect(requestResidency(TPL2, refused({ state: 'replicating', updatedAt: stale }), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('queued');
+    await residencyQueueIdle();
+    expect(r.copies).toEqual(['tpl_1:us-east']);
+  });
+
+  test('a failed copy cools down before it is retried, then is retried', async () => {
+    const r = recorder(); r.release();
+    const justFailed = new Date(NOW - 10_000).toISOString();
+    expect(requestResidency(TPL2, refused({ state: 'failed', updatedAt: justFailed }), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('cooling_down');
+    const failedLongAgo = new Date(NOW - FAILED_RETRY_MS - 1_000).toISOString();
+    expect(requestResidency(TPL2, refused({ state: 'failed', updatedAt: failedLongAgo }), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('queued');
+    await residencyQueueIdle();
+    expect(r.copies).toEqual(['tpl_1:us-east']);
+  });
+
+  test('a copy that throws frees its slot: the next create asks again', async () => {
+    const r = recorder('fail'); r.release();
+    expect(requestResidency(TPL2, refused(), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('queued');
+    await residencyQueueIdle();
+    expect(requestResidency(TPL2, refused(), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('queued');
+    await residencyQueueIdle();
+    expect(r.copies).toEqual(['tpl_1:us-east', 'tpl_1:us-east']);
+  });
+
+  test('a control plane that cannot see both buckets, or a legacy unchunked template, keeps the operator answer', async () => {
+    const r = recorder(); r.release();
+    expect(requestResidency(TPL2, refused(), { now: NOW, replicate: r.replicate, canCopy: () => false })).toBe('unavailable');
+    expect(requestResidency({ ...TPL2, manifestS3Key: null }, refused(), { now: NOW, replicate: r.replicate, canCopy: yes })).toBe('unavailable');
+    // Default gate: no PT_S3_* / PT_S3_PEER_* configured in this test process.
+    expect(requestResidency(TPL2, refused(), { now: NOW, replicate: r.replicate })).toBe('unavailable');
+    await residencyQueueIdle();
+    expect(r.copies).toEqual([]);
   });
 });

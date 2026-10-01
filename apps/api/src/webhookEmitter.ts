@@ -44,6 +44,9 @@ export const WEBHOOK_EVENTS = [
   // the ONLY signal that an org was out of credits, so an unattended workload got
   // no warning at all before the reaper stopped its sandboxes.
   'billing.credits_low', 'billing.credits_exhausted',
+  // Auto top-up stopped charging the saved card (decline, authentication, or the
+  // daily limit). Sent once per pause, deduped in billing_notifications.
+  'billing.auto_topup_paused',
 ] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 

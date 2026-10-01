@@ -467,6 +467,7 @@ class _Sandboxes:
                auto_stop_minutes: Optional[int] = None,
                auto_archive_days: Optional[int] = None,
                auto_delete_days: Optional[int] = None,
+               auto_resume: Optional[bool] = None,
                metadata: Optional[dict[str, Any]] = None,
                expose: Optional[list[dict[str, Any]]] = None,
                allow_internet_access: Optional[bool] = None,
@@ -526,6 +527,7 @@ class _Sandboxes:
             ("auto_stop_minutes", auto_stop_minutes),
             ("auto_archive_days", auto_archive_days),
             ("auto_delete_days", auto_delete_days),
+            ("auto_resume", auto_resume),
             ("metadata", metadata), ("expose", expose),
             ("allow_internet_access", allow_internet_access),
         ):
@@ -624,6 +626,20 @@ class _Sandboxes:
         Raises PlatinumError(409) if another active sandbox uses the name."""
         return cast("dict[str, Any]", self._c.request(
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
+
+    def update(self, sandbox_id: str, *, auto_resume: Optional[bool] = None) -> dict[str, Any]:
+        """PATCH /v1/sandboxes/:id. Fields left as ``None`` are unchanged.
+
+        ``auto_resume=False`` stops an inbound request to an exposed port from
+        waking the sandbox while it is stopped; only ``start()``/``resume()``
+        bring it back. Rename with ``rename()``."""
+        body: dict[str, Any] = {}
+        if auto_resume is not None:
+            body["auto_resume"] = auto_resume
+        if not body:
+            raise ValueError("update() needs at least one field")
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json=body))
 
 
 class _Templates:
@@ -1175,6 +1191,11 @@ class Sandbox:
         s = self._c.sandboxes.rename(self.id, name)
         self.name = s.get("name")
         return s
+
+    def set_auto_resume(self, enabled: bool) -> dict[str, Any]:
+        """Whether an inbound request to an exposed port may wake this sandbox
+        while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
+        return self._c.sandboxes.update(self.id, auto_resume=enabled)
 
     def backup(self) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))

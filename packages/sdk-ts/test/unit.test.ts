@@ -31,6 +31,16 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
   return { dn: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch }), calls: m.calls };
 }
 
+test('setEnv preserves null removals and the server application timing', async () => {
+  const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_cold_boot', detail: 'after cold boot' };
+  const { dn, calls } = client(() => json(200, receipt));
+  expect(await new Sandbox(dn, 'sbx_1').setEnv({ KEEP: 'fixture', REMOVE: null })).toEqual(receipt);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].method).toBe('PATCH');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/env');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ env: { KEEP: 'fixture', REMOVE: null } });
+});
+
 describe('resource ids stay inside one URL segment', () => {
   const invalid = ['.', '..', '../templates/tpl_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
 

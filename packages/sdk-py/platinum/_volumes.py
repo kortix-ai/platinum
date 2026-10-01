@@ -384,6 +384,11 @@ class _VolumeBase:
         return self._data.get("logical_bytes")
 
     @property
+    def sync_mode(self) -> str:
+        """``"drive"`` (syncs on its own, keeps both versions on a conflict) or ``"git"`` (commit and pull)."""
+        return self._data.get("sync_mode") or "git"
+
+    @property
     def file_count(self) -> Optional[int]:
         return self._data.get("file_count")
 
@@ -688,18 +693,30 @@ class VolumeListing:
             before = p.next_cursor
 
 
+
+def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
+    if sync_mode is None:
+        return {}
+    if sync_mode not in ("drive", "git"):
+        raise ValueError('sync_mode must be "drive" or "git"')
+    return {"sync_mode": sync_mode}
+
 class _Volumes:
     def __init__(self, client: Any):
         self._c = client
 
-    def open(self, name: str) -> Volume:
-        """The volume called ``name``, created if it does not exist."""
-        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={}))
+    def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
+        """The volume called ``name``, created if it does not exist. ``sync_mode`` applies only when it is created (default ``"drive"``)."""
+        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
 
-    def create(self, name: str) -> Volume:
-        """Create a volume. Raises :class:`VolumeExistsError` when the name is taken."""
+    def create(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
+        """Create a volume (``sync_mode`` ``"drive"`` by default, or ``"git"``). Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
-        return Volume(self._c, self._c.request("POST", "/v1/volumes", json={"name": name}))
+        return Volume(self._c, self._c.request("POST", "/v1/volumes", json={"name": name, **_sync_body(sync_mode)}))
+
+    def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
+        """Switch a volume between ``"drive"`` and ``"git"``."""
+        return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
 
     def get(self, name_or_id: str) -> Volume:
         return Volume(self._c, self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))
@@ -1103,12 +1120,15 @@ class _AsyncVolumes:
     def __init__(self, client: Any):
         self._c = client
 
-    async def open(self, name: str) -> AsyncVolume:
-        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={}))
+    async def open(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
 
-    async def create(self, name: str) -> AsyncVolume:
+    async def create(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
         _volume_segment(name)
-        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json={"name": name}))
+        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json={"name": name, **_sync_body(sync_mode)}))
+
+    async def set_sync_mode(self, name_or_id: str, sync_mode: str) -> AsyncVolume:
+        return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
 
     async def get(self, name_or_id: str) -> AsyncVolume:
         return AsyncVolume(self._c, await self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))

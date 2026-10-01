@@ -81,6 +81,7 @@ import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { startStorageReclaimLoop } from './storageReclaim';
 import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K } from './config';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -3102,6 +3103,11 @@ globalLeader.runAsLeader(() => {
 // loop has to keep its own leadership check so a lost lease stops the scans
 // rather than leaving two processes asking the same question.
 startBoundarySentinel(() => globalLeader.isLeader());
+// The storage-reclaim loop: the only caller of the archive-tarball and
+// archived-backup reapers (archiveTarballReap.ts, storageReclaim.ts). Region-scoped like the
+// reconciler, with its own leadership check per pass for the same reason as
+// startBoundarySentinel. Each reaper's flag still gates it.
+startStorageReclaimLoop(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();

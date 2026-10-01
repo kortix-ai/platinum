@@ -265,6 +265,11 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			sandboxID, srcSandbox, snapshotID, clone, ip)
 		return ip, nil
 	}
+	// A memory image brings back only the devices its own config names, so
+	// volume devices prepared for this boot would never reach the guest.
+	// Reported, the mounts park and the next start opens them; dropped
+	// silently they would sit pending on a running sandbox.
+	volAbortBootReport(sandboxID, "restored from a memory image, which carries no volume devices; stop and start the sandbox to remount")
 
 	// Read the snapshot's config so we can re-create matching pre-conditions
 	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))

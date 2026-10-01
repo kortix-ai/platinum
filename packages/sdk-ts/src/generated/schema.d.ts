@@ -580,6 +580,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/env": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["patchV1SandboxesIdEnv"];
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/clone": {
         parameters: {
             query?: never;
@@ -1136,6 +1152,8 @@ export interface components {
             startedAt?: string | null;
             stoppedAt?: string | null;
             deletedAt?: string | null;
+            /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH. */
+            autoResume?: boolean;
             /** @description Present when Volumes are enabled for the org. */
             volume_mounts?: components["schemas"]["VolumeMount"][];
         };
@@ -1521,6 +1539,8 @@ export interface operations {
                 "application/json": {
                     /** @description Display label; null/blank clears it. */
                     name?: string | null;
+                    /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. */
+                    auto_resume?: boolean;
                 };
             };
         };
@@ -2471,6 +2491,13 @@ export interface operations {
                     auto_stop_minutes?: number;
                     auto_archive_days?: number;
                     auto_delete_days?: number;
+                    /**
+                     * @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.
+                     * @default true
+                     */
+                    auto_resume?: boolean;
+                    /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
+                    backup_interval_min?: number;
                     metadata?: {
                         [key: string]: unknown;
                     };
@@ -3484,6 +3511,42 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Worker"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1SandboxesIdEnv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Environment variables to MERGE into the sandbox. A null value removes that key; keys not mentioned are left untouched. Applies on the sandbox's next COLD BOOT — a running guest keeps the environment it was exec'd with. Values are never echoed back; the response returns key names only. */
+                    env: {
+                        [key: string]: string | null;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {

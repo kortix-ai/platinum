@@ -174,6 +174,7 @@ export const COMPONENTS: Record<string, JSON> = {
       startedAt: { type: ['string', 'null'] },
       stoppedAt: { type: ['string', 'null'] },
       deletedAt: { type: ['string', 'null'] },
+      autoResume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.' },
       volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },
     },
     required: ['id', 'name', 'state', 'cpu', 'ramMb', 'diskGb', 'createdAt'],
@@ -538,6 +539,8 @@ const CreateRequest: JSON = {
     auto_stop_minutes: { type: 'integer', minimum: 0 },
     auto_archive_days: { type: 'integer', minimum: 0 },
     auto_delete_days: { type: 'integer', minimum: 0 },
+    auto_resume: { type: 'boolean', default: true, description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.' },
+    backup_interval_min: { type: 'integer', minimum: 0, maximum: 43200, description: 'Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60.' },
     metadata: { type: 'object', additionalProperties: true },
     expose: {
       type: 'array', maxItems: 8,
@@ -704,7 +707,23 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PATCH /v1/sandboxes/{id}': {
     type: 'object',
-    properties: { name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' } },
+    description: 'Fields that are absent are left unchanged. A body naming neither field clears the name.',
+    properties: {
+      name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
+      auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
+    },
+  },
+  'PATCH /v1/sandboxes/{id}/env': {
+    type: 'object',
+    required: ['env'],
+    properties: {
+      env: {
+        type: 'object',
+        additionalProperties: { type: ['string', 'null'] },
+        description:
+          "Environment variables to MERGE into the sandbox. A null value removes that key; keys not mentioned are left untouched. Applies on the sandbox's next COLD BOOT — a running guest keeps the environment it was exec'd with. Values are never echoed back; the response returns key names only.",
+      },
+    },
   },
   'POST /v1/sandboxes/{id}/run-code': {
     type: 'object',

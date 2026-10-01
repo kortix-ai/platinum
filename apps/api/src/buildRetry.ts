@@ -208,7 +208,31 @@ export function isDataDiskHeadroomDeferral(op?: string | null, errorMessage?: st
     && (errorMessage ?? '').startsWith('backup deferred (data disk headroom below floor): ');
 }
 
-export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
+/**
+ * A host chunk GC that aborted fail-closed because S3 (or the CP) timed out
+ * while it was building the live set. Nothing was deleted: an abort is the
+ * safe outcome, and the next cas.gc (dispatched on every template delete, plus
+ * the host's own 6-hourly run) starts over.
+ *
+ * Prod 2026-09-27..30: once a night around 00:10-00:30Z, all five hosts'
+ * cas.gc spent 8 x 15 s on ONE template manifest, aborted, and paged
+ * cmd_failed plus failed_commands; the next run half an hour later succeeded
+ * on every host. That is S3 stalling, not the GC failing.
+ *
+ * Severity-only and narrow: it needs the abort wording AND a network timeout.
+ * A missing manifest, an undecodable one, or an empty live set keeps paging.
+ * A GC that never recovers is caught by alert-cron's cas_gc_stuck instead.
+ * The host mirrors this (isTransientCasGcAbort in gc.go).
+ */
+const CAS_GC_ABORT = /^cas\.gc: (get manifest \S+ \(abort, fail-closed\)|fetch live-manifest list from CP): /;
+const CAS_GC_TRANSIENT = /context deadline exceeded|i\/o timeout|connection reset by peer|TLS handshake timeout|SlowDown/;
+
+export function isTransientCasGcAbort(op?: string | null, errorMessage?: string | null): boolean {
+  const msg = errorMessage ?? '';
+  return op === 'cas.gc' && CAS_GC_ABORT.test(msg) && CAS_GC_TRANSIENT.test(msg);
+}
+
+export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
 
 /**
  * The tenant's INPUTS were unusable: an image we are not allowed to pull, a tag
