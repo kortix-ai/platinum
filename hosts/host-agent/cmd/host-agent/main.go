@@ -2130,9 +2130,6 @@ func heartbeatLoop(ctx context.Context) {
 	}
 }
 
-// jailDirsNotInVMs lists sbx_* subdirs of dataRoot/vms that aren't in the
-// in-memory vms map. The CP decides which of these are truly safe to delete
-// (vs e.g. stopped sandboxes that need their disk kept around for resume).
 // ownedSandboxSnapshot is the set of sandboxes this host owns right now: every
 // VM in the vms map plus every VM held for re-adoption, sorted. inMap holds the
 // same ids for membership checks.
@@ -2162,6 +2159,9 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
 	return owned, inMap
 }
 
+// jailDirsNotInVMs lists sbx_* subdirs of dataRoot/vms that aren't in the
+// in-memory vms map. The CP decides which of these are truly safe to delete
+// (vs e.g. stopped sandboxes that need their disk kept around for resume).
 func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
