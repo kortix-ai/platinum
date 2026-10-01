@@ -974,7 +974,8 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 func volQuiesceForPause(sandboxID string) *volPauseState {
 	s := &volPauseState{sandboxID: sandboxID, mounts: volSandboxMounts(sandboxID), notFrozen: map[string]bool{}}
 	c := volClient()
-	for _, m := range s.mounts {
+	for i := range s.mounts {
+		m := s.mounts[i]
 		if m.ReadOnly && !m.View {
 			continue
 		}
@@ -993,6 +994,13 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 			continue
 		}
 		s.gates = append(s.gates, release)
+		// The pull this waited for (a resume's catch-up, typically) moved the
+		// mount to its next generation: freezing the one listed before the
+		// wait found no such mount, and the memory image was thrown away.
+		if cur, ok := volCurrentMount(c, m); ok {
+			m = cur
+			s.mounts[i] = cur
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		frozen, err := c.Freeze(ctx, m.MountID, m.Generation)
 		cancel()
@@ -1004,6 +1012,17 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 		s.frozen = append(s.frozen, m)
 	}
 	return s
+}
+
+// volCurrentMount is m as vold has it now (its current generation).
+func volCurrentMount(c *vold.Client, m vold.MountInfo) (vold.MountInfo, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cur, err := c.Mount(ctx, m.MountID, 0)
+	if err != nil || cur.Closed || cur.SandboxID != m.SandboxID {
+		return m, false
+	}
+	return cur, true
 }
 
 // volStopGateWait bounds how long a stop waits for a mount's pull.
