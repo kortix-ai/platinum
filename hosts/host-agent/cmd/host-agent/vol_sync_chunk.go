@@ -26,9 +26,10 @@ import (
 
 // volSyncBudget is how long a sync starts new chunks of files. One that runs
 // out returns what it applied and names no mounted commit, so the control
-// plane sends another (a head move, or the minute reconcile) and that one
-// continues: a big tree lands over several syncs instead of none.
-const volSyncBudget = 150 * time.Second
+// plane sends another at once and that one continues: a big tree lands over
+// several syncs instead of none. Short, because a sync holds the mount's own
+// commits: between two, the guest's writes go out.
+const volSyncBudget = 15 * time.Second
 
 // A chunk of copied files: staged, recorded and renamed into place together.
 const (

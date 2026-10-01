@@ -16,6 +16,7 @@ import { recordEmptyImage, splitOverwritten } from './service';
 import { headKey, mountKey, notifyVol, waitUntil } from './events';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
+import { scheduleMountSync } from './driveSync';
 
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
@@ -434,6 +435,9 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         if (body.status === 'done' && r.mountedCommitId) {
           await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, error: null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else if (body.status === 'done' && r.partial) {
+          // Out of budget part way (a big tree): the next one goes on now.
+          void scheduleMountSync(mountId);
         } else if (body.status !== 'done') {
           await db.update(volumeMounts).set({ error: body.errorMessage ?? r.code ?? 'sync failed', updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
