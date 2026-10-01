@@ -1304,6 +1304,17 @@ func volAfterRestore(sandboxID, snapDir string) {
 			}
 			cancel()
 		}
+		if !m.ReadOnly && m.Serial != "" {
+			// The memory image is trusted to have the volume mounted; a guest
+			// that lost it (an older stop cut a pull mid-way) would run on
+			// writing into an empty directory. vol_mount is a no-op when the
+			// volume is already mounted where asked.
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			if _, err := (volGuest{}).Mount(ctx, sandboxID, vold.GuestMountReq{Serial: m.Serial, MountPath: m.Mount.MountPath}); err != nil {
+				log.Printf("[host-agent] %s: volume %s is not mounted after resume and could not be mounted again: %v", sandboxID, m.Mount.MountID, err)
+			}
+			cancel()
+		}
 		// Read-only mounts too: the start left every row pending.
 		volReport(sandboxID, m.Mount.MountID, vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
 			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial})
