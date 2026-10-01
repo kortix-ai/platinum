@@ -238,6 +238,10 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		switch {
 		case op.Del || e == nil:
 			continue
+		case a.Pending:
+			if a.Dir && e.Type != volimg.TypeDir || !a.Dir && (e.Type != volimg.TypeSymlink || int64(e.Size) != a.Size) {
+				continue
+			}
 		case a.Dir:
 			// A directory's times move with its children: the inode decides.
 			if e.Type != volimg.TypeDir || a.Ino == 0 || e.Ino != a.Ino {
