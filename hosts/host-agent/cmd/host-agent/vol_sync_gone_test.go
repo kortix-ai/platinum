@@ -116,3 +116,36 @@ func TestVolDirMetaLeavesAMissingDirectoryAlone(t *testing.T) {
 		t.Fatalf("mode = %o, want 775", st.Mode().Perm())
 	}
 }
+
+// A sync's staged temp files and unreported adoptions outlive the host agent.
+func TestVolSyncStateSurvivesARestart(t *testing.T) {
+	defer func(d string) { dataRoot = d }(dataRoot)
+	dataRoot = t.TempDir()
+	const id = "vm_test_restart"
+	volNoteStaged(id, []string{"/d/a/.pt-repl.sync1.tmp", "/d/b/.pt-repl.sync2.tmp"}, true)
+	volNoteAdopting(id, []vold.AdoptEntry{{Path: "a/x", Vid: "01J0000000000000000000000A", Size: 1}}, true)
+	// What a new process has.
+	volStagedMu.Lock()
+	delete(volStagedTmps, id)
+	volStagedMu.Unlock()
+	volAdoptingMu.Lock()
+	delete(volAdopting, id)
+	volAdoptingMu.Unlock()
+	volLoadSyncState(id)
+	volStagedMu.Lock()
+	n := len(volStagedTmps[id])
+	volStagedMu.Unlock()
+	volAdoptingMu.Lock()
+	a := len(volAdopting[id])
+	volAdoptingMu.Unlock()
+	if n != 2 || a != 1 {
+		t.Fatalf("after a restart: %d staged, %d adopting; want 2 and 1", n, a)
+	}
+	volNoteStaged(id, []string{"/d/a/.pt-repl.sync1.tmp", "/d/b/.pt-repl.sync2.tmp"}, false)
+	volNoteAdopting(id, nil, false)
+	for _, k := range []string{"staged", "adopting"} {
+		if _, err := os.Stat(volSyncStatePath(id, k)); !os.IsNotExist(err) {
+			t.Fatalf("%s state left on disk once settled: %v", k, err)
+		}
+	}
+}

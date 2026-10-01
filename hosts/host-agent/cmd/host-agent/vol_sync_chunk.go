@@ -8,9 +8,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,6 +125,59 @@ func volNoteStaged(mountID string, tmps []string, add bool) {
 	if len(set) == 0 {
 		delete(volStagedTmps, mountID)
 	}
+	var list []string
+	for t := range set {
+		list = append(list, t)
+	}
+	volSaveSyncState(mountID, "staged", len(list), list)
+}
+
+// The staged temp files and unreported adoptions of a mount are kept on
+// disk too: a host agent killed mid-sync came back without them, so the
+// temp files stayed visible in the guest for good (and kept the directories
+// holding them from being removed), and the copies read as the mount's own.
+func volSyncStatePath(mountID, kind string) string {
+	return filepath.Join(dataRoot, "vol-sync", mountID+"."+kind+".json")
+}
+
+func volSaveSyncState(mountID, kind string, n int, v any) {
+	p := volSyncStatePath(mountID, kind)
+	if n == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	b, err := json.Marshal(v)
+	if err == nil {
+		if err = os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
+			tmp := p + ".tmp"
+			if err = os.WriteFile(tmp, b, 0o600); err == nil {
+				err = os.Rename(tmp, p)
+			}
+		}
+	}
+	if err != nil {
+		log.Printf("[host-agent] sync %s: save %s: %v", mountID, kind, err)
+	}
+}
+
+// volLoadSyncState brings back what an earlier host agent left for a mount.
+func volLoadSyncState(mountID string) {
+	if b, err := os.ReadFile(volSyncStatePath(mountID, "staged")); err == nil {
+		var tmps []string
+		if json.Unmarshal(b, &tmps) == nil && len(tmps) > 0 {
+			volNoteStaged(mountID, tmps, true)
+		}
+	}
+	if b, err := os.ReadFile(volSyncStatePath(mountID, "adopting")); err == nil {
+		var entries []vold.AdoptEntry
+		if json.Unmarshal(b, &entries) == nil && len(entries) > 0 {
+			volAdoptingMu.Lock()
+			if len(volAdopting[mountID]) == 0 {
+				volAdopting[mountID] = entries
+			}
+			volAdoptingMu.Unlock()
+		}
+	}
 }
 
 // volAdopting are, per mount, the adoption records of a chunk whose renames
@@ -140,9 +196,10 @@ func volNoteAdopting(mountID string, entries []vold.AdoptEntry, add bool) {
 	defer volAdoptingMu.Unlock()
 	if add {
 		volAdopting[mountID] = append(volAdopting[mountID], entries...)
-		return
+	} else {
+		delete(volAdopting, mountID)
 	}
-	delete(volAdopting, mountID)
+	volSaveSyncState(mountID, "adopting", len(volAdopting[mountID]), volAdopting[mountID])
 }
 
 // volReadopt records a mount's unreported adoptions again, on gen.
@@ -354,6 +411,7 @@ func (g volGuestFS) setMeta(ctx context.Context, p string, e *volimg.Entry) erro
 // volSyncLeftovers finishes what an earlier sync of the mount left: the temp
 // files it staged and its copies whose rename batch never reported back.
 func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi vold.MountInfo) {
+	volLoadSyncState(mi.MountID)
 	volGuestFS{sandboxID: sandboxID, root: mi.MountPath}.dropStaged(ctx, mi.MountID)
 	volReadopt(ctx, c, mi.MountID, mi.Generation)
 }

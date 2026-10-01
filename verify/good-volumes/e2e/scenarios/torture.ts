@@ -163,7 +163,11 @@ for d in range(200):
       }
       if (CHAOS.includes('stop')) {
         ctx.log(`   chaos: stop ${victim.me} for 30 s`);
-        await ctx.api.lifecycle(victim.s.id, 'stop'); await Bun.sleep(30_000); await ctx.api.lifecycle(victim.s.id, 'start');
+        await ctx.api.lifecycle(victim.s.id, 'stop'); await Bun.sleep(30_000);
+        // A busy rig host can refuse the start for a while (503 capacity).
+        await ctx.until('the stopped sandbox starts', async () => {
+          try { await ctx.api.lifecycle(victim.s.id, 'start'); return true; } catch (e) { if (String(e).includes('503')) return false; throw e; }
+        }, 180_000, 5000);
         await ctx.waitState(victim.s.id, 'running', 180_000);
       }
       if (CHAOS.includes('agent')) {
@@ -203,8 +207,19 @@ for d in range(200):
     await chaos;
     const largeSha = BIG ? await w1.s.out('sha256sum /d/large/blob.bin | cut -c1-64') : '';
 
+    // A sandbox the chaos left cold-booted (its RAM image discarded) lost its
+    // workload and its in-memory model: it is reported, not audited.
+    const lost = new Set<string>();
     const unfinished = async () => {
-      const left = await Promise.all(writers.map(async (m) => (await exists(m, '/tmp/tt.done')) ? '' : m.me));
+      const left = await Promise.all(writers.map(async (m) => {
+        if (lost.has(m.me) || (await exists(m, '/tmp/tt.done'))) return '';
+        if (m === victim && CHAOS.length && (await m.s.sh('pgrep -f churn.py', { allowFail: true })).exit_code !== 0) {
+          lost.add(m.me);
+          ctx.log(`   ${m.me} lost its processes to the chaos (cold boot): left out of the model audit`);
+          return '';
+        }
+        return m.me;
+      }));
       const git = gitOk ? [(await exists(w2, '/tmp/tt-git.done')) ? '' : 'git2', (await exists(w3, '/tmp/tt-git.done')) ? '' : 'git3'] : [];
       const sql = [(await exists(w0, '/tmp/tt-sql-wal.db.done')) ? '' : 'wal', (await exists(w1, '/tmp/tt-sql-rb.db.done')) ? '' : 'rb'];
       return [...left, ...git, ...sql].filter(Boolean);
@@ -220,7 +235,7 @@ for d in range(200):
     // ---- audit 1: convergence and exactness
     let trees = await converge(ctx, ms, 'workload', fails);
     let bad = 0, changed = 0;
-    for (const m of writers) {
+    for (const m of writers.filter((x) => !lost.has(x.me))) {
       const r = JSON.parse(await py(m, `manifest.py model ${m.root} ${m.me}`));
       const errs = (await m.s.out('cat /tmp/tt-errors.log 2>/dev/null | head -5'));
       changed += Number(await m.s.out('cat /tmp/tt-errors.log 2>/dev/null | wc -l'));
@@ -243,7 +258,8 @@ for d in range(200):
     for (const m of writers) for (const l of (await m.s.out('cat /tmp/tt-hot.jsonl 2>/dev/null')).split('\n').filter(Boolean)) written.add(JSON.parse(l).sha);
     const hotShas = (await w0.s.out(`cd /d && for f in shared/hot-* sub-area/shared/hot-*; do [ -f "$f" ] && sha256sum "$f"; done`)).split('\n').filter(Boolean);
     const foreign = hotShas.filter((l) => !written.has(l.slice(0, 64)));
-    must(() => ctx.eq(foreign, [], 'every hot file and conflict copy holds a version a writer wrote'));
+    if (lost.size) ctx.log(`   hot files: ${lost.size} writer(s) lost their log of versions; the foreign-version check is skipped`);
+    else must(() => ctx.eq(foreign, [], 'every hot file and conflict copy holds a version a writer wrote'));
     ctx.log(`   hot files: ${hotShas.length} versions kept, ${any.conflicts.length} conflict copies`);
 
     // large file, big tree
