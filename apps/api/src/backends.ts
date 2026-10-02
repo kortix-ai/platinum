@@ -54,7 +54,6 @@ export interface ProvisionSpec {
   kernelPath?: string | null;
   rootfsPath?: string | null;
   env?: Record<string, string>;
-  volumes?: Array<{ id: string; backingPath: string; mountPath: string }>;
   gpus?: number;
 }
 

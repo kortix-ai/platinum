@@ -23,6 +23,7 @@ a 429 or a failed create is surfaced to the caller, never silently retried.
 
 from __future__ import annotations
 
+import copy
 import base64
 import codecs
 import json as _json
@@ -30,7 +31,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
 
 import httpx
 
@@ -41,108 +42,51 @@ __all__ = [
     # errors
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
-    "PlatinumTimeoutError", "PlatinumConnectionError", "JuicefsManualRecoveryRequiredError",
+    "PlatinumTimeoutError", "PlatinumConnectionError",
+    "AtomicReplaceUnsupportedError",
+    "VolumeNotFoundError", "VolumeExistsError", "VolumeBusyError", "QuotaExceededError",
+    "ReadOnlyMountError", "CommitFailedError",
+    # volumes
+    "Volume", "VolumeMountSpec", "VolumeUploader", "SandboxVolume",
     "ALL_TRAFFIC",
     "serialize_network",
-    # volume capacity — GiB (2**30 bytes) everywhere
-    "VOLUME_GIB_BYTES", "volume_gib_to_bytes", "volume_size_gib",
+    # exec
+    "MAX_EXEC_TIMEOUT_MS",
 ]
 
-# Default per-request timeout (seconds). Share/file bulk I/O overrides per call.
+# Default per-request timeout (seconds). File bulk I/O overrides per call.
 _DEFAULT_TIMEOUT = 60.0
-_SHARE_TIMEOUT = 5 * 60.0
 
 _Bytes = Union[bytes, bytearray, str]
 
 
-#: 2**30 bytes. The wire field is ``size_gb`` and the ``gb`` is a frozen legacy
-#: spelling: it has always meant gibibytes, never 10**9 bytes.
-VOLUME_GIB_BYTES = 1024 ** 3
+#: The longest an ``exec`` / ``sh`` / ``run_code`` call can actually run.
+#:
+#: This is the EDGE's budget, not a product choice. The hosted API sits behind a
+#: reverse proxy whose ``response_header_timeout`` is 90 s, itself under the
+#: CDN's ~100 s origin ceiling. A request the origin has not answered by then
+#: has its response replaced with an HTML error page, so a typed client gets
+#: markup and no ``code``. Measured against the hosted API: a 30 s command
+#: returned in 30.2 s, a 110 s command died at 90.2 s with an HTML 504.
+#:
+#: A larger ``timeout_ms`` is not refused — the API accepts it and clamps the
+#: command's deadline to this, then reports the clamp on the result
+#: (``timeout_ms`` / ``timeout_ms_clamped``). Nothing that runs inside the
+#: budget changes. Past it you get a normal timed-out ``ExecResult`` instead of
+#: an edge error page.
+#:
+#: Work that genuinely needs longer belongs on ``sbx.process`` — a managed
+#: process is started in one short request, outlives it, and is polled for
+#: output.
+MAX_EXEC_TIMEOUT_MS = 85_000
 
 
-def volume_gib_to_bytes(gib: int) -> int:
-    """GiB (2**30 bytes) -> bytes, so no caller reaches for 10**9 by accident."""
-    return gib * VOLUME_GIB_BYTES
-
-
-def volume_size_gib(volume: dict[str, Any]) -> Optional[int]:
-    """Declared capacity in GiB (2**30 bytes), under a name that says the unit.
-
-    Prefers ``capacity.gib`` and falls back to the frozen ``size_gb`` field,
-    which means the same thing and is what an older control plane sends.
-    """
-    capacity = volume.get("capacity")
-    if isinstance(capacity, dict) and isinstance(capacity.get("gib"), int):
-        return cast(int, capacity["gib"])
-    size = volume.get("size_gb")
-    return size if isinstance(size, int) else None
-
-
-def _volume_create_size_gib(size_gb: Optional[int], size_gib: Optional[int]) -> Optional[int]:
-    """``size_gib`` and ``size_gb`` name the same number (GiB, 2**30 bytes).
-
-    Refuse rather than pick a winner when both arrive with different values: a
-    silent choice there is a volume of the wrong size.
-    """
-    if size_gib is None:
-        return size_gb
-    if size_gb is not None and size_gb != size_gib:
-        raise PlatinumError(
-            0, None,
-            "volume create received both size_gib and size_gb with different values; "
-            "they are the same field (GiB, 2**30 bytes)",
-            "invalid_volume_size")
-    return size_gib
-
-
-def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
-                                  content_length: Optional[int]) -> dict[str, str]:
-    """Return explicit admission headers without ever consuming a stream.
-
-    The Shared Volume API must know the byte count before it begins reading so
-    it can atomically reserve direct-upload quota. httpx uses chunked transfer
-    encoding for iterators, so callers must supply the length for those bodies.
-    """
-    inferred: Optional[int]
-    if isinstance(content, str):
-        inferred = len(content.encode("utf-8"))
-    elif isinstance(content, (bytes, bytearray, memoryview)):
-        inferred = memoryview(content).nbytes
-    else:
-        inferred = None
-    length = content_length if content_length is not None else inferred
-    if length is None:
-        raise ValueError(
-            "Shared Volume streamed uploads require content_length; the server "
-            "admits writes before it starts reading the iterator."
-        )
-    if isinstance(length, bool) or not isinstance(length, int) or length < 0:
-        raise ValueError("Shared Volume content_length must be a non-negative integer")
-    if inferred is not None and content_length is not None and content_length != inferred:
-        raise ValueError(
-            f"Shared Volume content_length ({content_length}) does not match "
-            f"the {inferred}-byte body"
-        )
-    headers = {"content-length": str(length)}
-    if content_type:
-        headers["content-type"] = content_type
-    return headers
-
-
-def _volume_idempotency_headers(idempotency_key: Optional[str] = None) -> dict[str, str]:
-    """Return a caller-owned lifecycle key, never a process-local fallback.
-
-    JuiceFS/Git routes reject an absent header, which makes the caller retain
-    the only safe retry identity across process restarts and lost responses.
-    Local/object-FUSE callers may omit it and preserve their existing API
-    behavior without an invented key.
-    """
-    if idempotency_key is None:
-        return {}
-    key = idempotency_key.strip()
-    if not key:
-        raise ValueError("idempotency_key must not be empty")
-    return {"idempotency-key": key}
+def _attach_idempotency_key(error: "PlatinumError", headers: Optional[Dict[str, str]]) -> None:
+    """Keep the key a failed request carried on its error, so a key the SDK
+    minted is never lost together with the response."""
+    key = (headers or {}).get("idempotency-key")
+    if key and error.idempotency_key is None:
+        error.idempotency_key = key
 
 
 class PlatinumError(Exception):
@@ -159,6 +103,10 @@ class PlatinumError(Exception):
         self.status = status
         self.body = body
         self.code = code
+        #: The Idempotency-Key the failed request carried, when it sent one.
+        #: When the outcome is unknown (lost response, timeout, 5xx), resend
+        #: the call with the same key to recover the same operation.
+        self.idempotency_key: Optional[str] = None
 
 
 class ValidationError(PlatinumError):
@@ -206,18 +154,27 @@ class PlatinumTimeoutError(PlatinumError):
         super().__init__(0, body, message, code)
 
 
-class JuicefsManualRecoveryRequiredError(PlatinumError):
-    """A JuiceFS host could not prove a post-side-effect outcome.
+class AtomicReplaceUnsupportedError(PlatinumError):
+    """The CONTROL PLANE cannot do an atomic replace: it has no
+    ``PUT /v1/sandboxes/{id}/files/atomic`` route and answered the route itself
+    with a 404.
 
-    ``operation`` is the safe public receipt. The durable control-plane fence
-    remains active; callers must not submit a fresh mutation to recover it.
+    Deliberately not a silent downgrade. Asked for as a query flag on the
+    ordinary write, an atomic replace would have been IGNORED by an older
+    control plane, which would then have done the in-place write the caller was
+    trying to avoid and returned 200 — and by the time anything could be
+    checked, the unsafe write had already happened. A separate route cannot be
+    misread that way: it is either there or it is a 404.
+
+    Distinct from a 409 ``atomic_write_unsupported`` (:class:`ConflictError`),
+    which means the control plane does support it but this sandbox's in-VM agent
+    predates the guest verb — rebuild the template for that one. Here the fix is
+    to upgrade the control plane, or to call ``files.write()`` and accept a
+    non-atomic in-place write.
     """
 
-    def __init__(self, operation: dict[str, Any]):
-        super().__init__(0, operation,
-                         "JuiceFS operation requires manual recovery; its lifecycle fence remains active",
-                         "juicefs_manual_recovery_required")
-        self.operation = operation
+    def __init__(self, status: int, body: Any, message: str):
+        super().__init__(status, body, message, "atomic_replace_unsupported")
 
 
 class PlatinumConnectionError(PlatinumError):
@@ -226,6 +183,72 @@ class PlatinumConnectionError(PlatinumError):
 
     def __init__(self, body: Any, message: str):
         super().__init__(0, body, message, "connection_error")
+
+
+# ── Volumes: the closed error set, keyed on ``code`` ──
+# Each one subclasses the status class it arrives as, so existing
+# ``except ConflictError`` / ``except NotFoundError`` handlers keep matching.
+
+
+def _body_field(body: Any, key: str) -> Any:
+    return body.get(key) if isinstance(body, dict) else None
+
+
+class VolumeNotFoundError(NotFoundError):
+    """404 ``volume_not_found``."""
+
+
+class VolumeExistsError(ConflictError):
+    """409 ``volume_exists`` — the name is taken (unique per org, case-insensitively)."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "volume_exists"):
+        super().__init__(status, body, message, code)
+        self.volume_name: Optional[str] = _body_field(body, "name")
+
+
+class VolumeBusyError(ConflictError):
+    """409 ``volume_busy``. A pull or detach found processes holding the mount
+    (``holders``: ``[{pid, comm, kind, path}]``), or a volume delete found live
+    mounts (``mounts``)."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "volume_busy"):
+        super().__init__(status, body, message, code)
+        self.holders: List[Dict[str, Any]] = _body_field(body, "holders") or []
+        self.mounts: List[Dict[str, Any]] = _body_field(body, "mounts") or []
+
+
+class QuotaExceededError(ForbiddenError):
+    """403 ``quota_exceeded``. ``limit`` says which: ``volumes``, ``bytes`` or ``mounts``."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "quota_exceeded"):
+        super().__init__(status, body, message, code)
+        self.limit: Optional[str] = _body_field(body, "limit")
+        self.max: Optional[int] = _body_field(body, "max")
+
+
+class ReadOnlyMountError(ConflictError):
+    """409 ``read_only_mount`` — commit on a mount attached read-only."""
+
+
+class CommitFailedError(ServerError):
+    """503 ``commit_failed``. Always retryable; the SDK already retried a few
+    times before raising it."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "commit_failed",
+                 retry_after_seconds: Optional[int] = None):
+        super().__init__(status, body, message, code)
+        retryable = _body_field(body, "retryable")
+        self.retryable: bool = True if retryable is None else bool(retryable)
+        self.retry_after_seconds = retry_after_seconds
+
+
+_VOLUME_ERRORS: Dict[str, Any] = {
+    "volume_not_found": VolumeNotFoundError,
+    "volume_exists": VolumeExistsError,
+    "volume_busy": VolumeBusyError,
+    "quota_exceeded": QuotaExceededError,
+    "read_only_mount": ReadOnlyMountError,
+}
 
 
 def _error_from_response(method: str, path: str, status: int, body: Any,
@@ -243,6 +266,10 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
         message += f" [{code}]"
     if detail and isinstance(detail, str):
         message += f": {detail}"
+    if code == "commit_failed":
+        return CommitFailedError(status, body, message, code, retry_after_seconds)
+    if code in _VOLUME_ERRORS:
+        return cast(PlatinumError, _VOLUME_ERRORS[code](status, body, message, code))
     if status in (400, 422):
         return ValidationError(status, body, message, code)
     if status == 401:
@@ -260,6 +287,14 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
     return PlatinumError(status, body, message, code)
 
 
+def _atomic_route_missing(route: str, cause: PlatinumError) -> AtomicReplaceUnsupportedError:
+    """The 404 that means "this control plane has no atomic replace"."""
+    return AtomicReplaceUnsupportedError(
+        cause.status, cause.body,
+        f"PUT {route} -> 404: this control plane has no atomic-replace endpoint — "
+        "upgrade it, or call files.write() without atomic=True and accept an in-place write")
+
+
 @dataclass
 class ExecResult:
     """Result of exec/sh/run_code. stdout/stderr are ALWAYS strings — the
@@ -272,6 +307,12 @@ class ExecResult:
     # run_code only — wall time measured by the API / language that actually ran.
     duration_ms: Optional[int] = None
     lang: Optional[str] = None
+    #: The deadline the API actually applied, in ms. Only sent when it differs
+    #: from the one asked for; see ``MAX_EXEC_TIMEOUT_MS``.
+    timeout_ms: Optional[int] = None
+    #: True when ``timeout_ms`` above is a clamped-down version of what this
+    #: call asked for. ``None`` whenever the request was honoured as sent.
+    timeout_ms_clamped: Optional[bool] = None
 
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
@@ -307,8 +348,24 @@ class Platinum:
         self.regions = _Regions(self)
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
-        self.volumes = _Volumes(self)
         self.secrets = _Secrets(self)
+        #: Volumes: named, versioned filesystems you mount into sandboxes or
+        #: reach directly with ``vol.files``. See :class:`Volume`.
+        self.volumes = _Volumes(self)
+
+    def _for_origin(self, origin: Optional[str]) -> "Platinum":
+        """This client, addressed at another API origin. Same token, same HTTP
+        session, same timeouts; only ``api_url`` differs. Sandbox handles use it
+        to pin themselves to the control plane that owns the sandbox (``api_url``
+        on the sandbox object) so exec/files/processes never cross regions.
+        Returns ``self`` for a missing or identical origin — every single-region
+        deployment — so nothing changes there."""
+        o = (origin or "").strip().rstrip("/")
+        if not o or o == self.api_url:
+            return self
+        pinned = copy.copy(self)
+        pinned.api_url = o
+        return pinned
 
     def __enter__(self) -> "Platinum":
         return self
@@ -328,9 +385,10 @@ class Platinum:
                 data: Optional[Dict[str, Any]] = None,
                 headers: Optional[Dict[str, str]] = None,
                 raw: bool = False,
+                raw_response: bool = False,
                 timeout: Optional[float] = None) -> Any:
-        """Issue a raw request. Returns parsed JSON, or raw ``bytes`` when
-        ``raw=True``. Drops ``None``/empty query values. Redirects are followed
+        """Issue a raw request. Returns parsed JSON, raw ``bytes`` when
+        ``raw=True``, or the ``httpx.Response`` when ``raw_response=True``. Drops ``None``/empty query values. Redirects are followed
         (like fetch in the TS SDK); any status >= 400 raises the matching
         PlatinumError subclass, and transport failures raise
         PlatinumTimeoutError / PlatinumConnectionError."""
@@ -352,20 +410,26 @@ class Platinum:
         if timeout is not None:
             kwargs["timeout"] = timeout
         try:
-            r = self._http.request(method, self.api_url + path, **kwargs)
-        except httpx.TimeoutException as e:
-            raise PlatinumTimeoutError(
-                None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-        except httpx.HTTPError as e:
-            raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-        if r.status_code >= 400:
             try:
-                body: Any = r.json()
-            except Exception:
-                body = r.text
-            ra = r.headers.get("retry-after")
-            retry_after = int(ra) if ra and ra.isdigit() else None
-            raise _error_from_response(method, path, r.status_code, body, retry_after)
+                r = self._http.request(method, self.api_url + path, **kwargs)
+            except httpx.TimeoutException as e:
+                raise PlatinumTimeoutError(
+                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+            except httpx.HTTPError as e:
+                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+            if r.status_code >= 400:
+                try:
+                    body: Any = r.json()
+                except Exception:
+                    body = r.text
+                ra = r.headers.get("retry-after")
+                retry_after = int(ra) if ra and ra.isdigit() else None
+                raise _error_from_response(method, path, r.status_code, body, retry_after)
+        except PlatinumError as e:
+            _attach_idempotency_key(e, headers)
+            raise
+        if raw_response:
+            return r
         if raw:
             return r.content
         try:
@@ -400,19 +464,19 @@ class _Sandboxes:
                gpus: Optional[int] = None,
                env: Optional[dict[str, Any]] = None,
                env_vars: Optional[dict[str, Any]] = None,
-               volume_ids: Optional[List[str]] = None,
-               volumes: Optional[List[dict[str, Any]]] = None,
                ssh_keys: Optional[List[str]] = None,
                language: Optional[str] = None,
                parent_id: Optional[str] = None,
                auto_stop_minutes: Optional[int] = None,
                auto_archive_days: Optional[int] = None,
                auto_delete_days: Optional[int] = None,
+               auto_resume: Optional[bool] = None,
                metadata: Optional[dict[str, Any]] = None,
                expose: Optional[list[dict[str, Any]]] = None,
                allow_internet_access: Optional[bool] = None,
                network: Optional[dict[str, Any]] = None,
                secrets: Optional[List[Any]] = None,
+               volumes: Optional[Dict[str, Any]] = None,
                wait_for_running: bool = False,
                wait_timeout_ms: Optional[int] = None) -> "Sandbox":
         """Create a sandbox. Pass ``template`` (pre-built name/id) or ``image``
@@ -445,6 +509,12 @@ class _Sandboxes:
         cannot spend what it was created with is the failure this exists to
         kill. Nothing lands in the guest: no env var, no file, no placeholder.
         Read back what is attached with ``sbx.secrets.list()``.
+
+        ``volumes``: volumes to mount before first boot, keyed by guest mount
+        path (max 8). A value is a :class:`Volume`, a
+        ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::
+
+            volumes={"/data": vol, "/ref": other.read_only()}
         """
         body: Dict[str, Any] = {}
         if template is not None:
@@ -454,12 +524,13 @@ class _Sandboxes:
         for k, v in (
             ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
-            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
+            ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
             ("auto_archive_days", auto_archive_days),
             ("auto_delete_days", auto_delete_days),
+            ("auto_resume", auto_resume),
             ("metadata", metadata), ("expose", expose),
             ("allow_internet_access", allow_internet_access),
         ):
@@ -478,6 +549,8 @@ class _Sandboxes:
         # loop is exactly the silent-drop this whitelist exists to prevent.
         if secrets is not None:
             body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
+        if volumes is not None:
+            body["volumes"] = serialize_volume_mounts(volumes)
 
         query = None
         rpc_timeout = None
@@ -490,7 +563,9 @@ class _Sandboxes:
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
         r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
-        return Sandbox(self._c, r["id"], state=r.get("state"), name=r.get("name"),
+        # The handle talks to the control plane that OWNS the sandbox (its
+        # region); the client object keeps talking to the global endpoint.
+        return Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
                        host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
@@ -500,7 +575,7 @@ class _Sandboxes:
         """Fetch an existing sandbox by id and return a hydrated handle
         (name/host_id populated; verifies existence — 404 → NotFoundError)."""
         s = self.get(sandbox_id)
-        return Sandbox(self._c, s["id"], state=s.get("state"), name=s.get("name"),
+        return Sandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                        host_id=s.get("hostId"))
 
     def list(self, *, limit: int = 50, offset: int = 0,
@@ -554,6 +629,20 @@ class _Sandboxes:
         Raises PlatinumError(409) if another active sandbox uses the name."""
         return cast("dict[str, Any]", self._c.request(
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
+
+    def update(self, sandbox_id: str, *, auto_resume: Optional[bool] = None) -> dict[str, Any]:
+        """PATCH /v1/sandboxes/:id. Fields left as ``None`` are unchanged.
+
+        ``auto_resume=False`` stops an inbound request to an exposed port from
+        waking the sandbox while it is stopped; only ``start()``/``resume()``
+        bring it back. Rename with ``rename()``."""
+        body: dict[str, Any] = {}
+        if auto_resume is not None:
+            body["auto_resume"] = auto_resume
+        if not body:
+            raise ValueError("update() needs at least one field")
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json=body))
 
 
 class _Templates:
@@ -615,379 +704,6 @@ class _Webhooks:
         """POST — retry a failed/dead-lettered delivery now, fresh attempt budget."""
         return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/webhooks/{_resource_id_segment(webhook_id, 'webhook id')}/deliveries/{_resource_id_segment(delivery_id, 'delivery id')}/retry", json={}))
-
-
-class _Volumes:
-    """Named Local and Shared Volumes.
-
-    Local Volumes are host-pinned virtio-blk disks. Shared Volumes are
-    object-storage-backed, may attach to multiple sandboxes, and are not
-    database/POSIX-transaction storage. Shared operations need the server's
-    per-org rollout flag in addition to the main volumes flag.
-    """
-
-    def __init__(self, client: "Platinum"):
-        self._c = client
-        self.git = _GitWorkspaces(client)
-
-    def create(self, name: Optional[str] = None, *, type: str = "local", driver: Optional[str] = None,
-               size_gb: Optional[int] = None, size_gib: Optional[int] = None, inode_quota: Optional[int] = None,
-               mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
-               host_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Create a named Local or Shared Volume.
-
-        ``size_gib`` and ``size_gb`` are the same field: capacity in GiB
-        (2**30 bytes). ``size_gib`` is the spelling to reach for in new code;
-        the wire name keeps its frozen ``gb``.
-
-        ``mount_path``/host selection apply to Local Volumes. Attach Shared
-        Volumes with :meth:`attach` or pass explicit ``volumes`` descriptors
-        to ``sandboxes.create``.
-        """
-        return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
-                               json=_compact({"name": name, "type": type, "driver": driver,
-                                              "size_gb": _volume_create_size_gib(size_gb, size_gib),
-                                              "inode_quota": inode_quota, "mount_path": mount_path,
-                                              "sandbox_id": sandbox_id, "host_id": host_id}),
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    def limits(self) -> dict[str, Any]:
-        """The effective capacity policy for this organization.
-
-        Read this instead of hardcoding a maximum: a client-side constant
-        drifts the moment an operator moves the server-side limit, and the
-        customer then meets the ceiling as a failed request rather than as a
-        disabled control. Capacity is in GiB (2**30 bytes); exceeding
-        ``capacity.max_gib`` returns 413 ``volume_capacity_above_max`` with the
-        requested and permitted sizes on the error body.
-        """
-        return cast("dict[str, Any]", self._c.request("GET", "/v1/volumes/limits"))
-
-    def list(self, include_deleted: bool = False, include_deleting: bool = False) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
-                               query={"include_deleted": "true" if include_deleted else None,
-                                      "include_deleting": "true" if include_deleting else None}))
-
-    def get(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}"))
-
-    def get_by_name(self, name: str) -> dict[str, Any]:
-        """Case-insensitive exact lookup without the list endpoint's 200-row cap."""
-        return cast("dict[str, Any]", self._c.request("GET", "/v1/volumes/by-name", query={"name": name}))
-
-    def rename(self, volume_id: str, name: str) -> dict[str, Any]:
-        """Rename without moving the backing disk or Shared Volume objects."""
-        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}", json={"name": name}))
-
-    def resize(self, volume_id: str, size_gib: int, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Resize a cap. JuiceFS returns a durable asynchronous operation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/resize", json={"size_gb": size_gib},
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    def delete(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}",
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    def attachments(self, volume_id: str) -> List[dict[str, Any]]:
-        """List all attachments (Shared Volumes can have many)."""
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attachments"))
-
-    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
-               subpath: Optional[str] = None, mode: Optional[str] = None,
-               *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Hot-attach with mount path/subpath/mode. JuiceFS returns an operation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/attach",
-                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
-                                              "subpath": subpath, "mode": mode}),
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
-               mount_path: Optional[str] = None, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Detach. Shared Volume calls select an attachment with sandbox + path."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/detach",
-                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}),
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    def create_snapshot(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Create an explicit volume snapshot.
-
-        Shared snapshots require no active read/write attachments. Local
-        snapshots use an offline verified capture and require detachment.
-        """
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots", json={},
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots"))
-
-    def restore_snapshot(self, volume_id: str, snapshot_id: str, *, name: Optional[str] = None,
-                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Restore a snapshot. JuiceFS always forks a new target volume."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}/restore",
-                               json=_compact({"name": name}), headers=_volume_idempotency_headers(idempotency_key)))
-
-    def delete_snapshot(self, volume_id: str, snapshot_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/snapshots/{_resource_id_segment(snapshot_id, 'snapshot id')}",
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    def reconcile_usage(self, volume_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Queue a read-only JuiceFS logical-byte/inode reconciliation."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/usage/reconcile", json={},
-                               headers=_volume_idempotency_headers(idempotency_key)))
-
-    # ── Durability: what is safe, and how you would know ──────────────────
-    #
-    # A barrier is a VERIFICATION, not a flush. An acknowledged close()/fsync()
-    # is already accepted by the durable store, so there is nothing to drain:
-    # the receipt names exactly what it covers and records whether that
-    # coverage could be confirmed. It takes no lock and blocks no writer.
-
-    def sync_status(self, volume_id: str) -> dict[str, Any]:
-        """Durability status: per-attachment write state and the last receipt.
-
-        ``state`` is ``verified`` if and ONLY if a SETTLED barrier receipt of
-        the volume's CURRENT generation proves it. A healthy attachment is not
-        proof, and a receipt taken before a restore replaced the contents is
-        reported as superseded (``last_settled_barrier.current`` false) rather
-        than as proof. ``unverifiable`` means this volume has no remote durable
-        store to verify against.
-
-        Every write state uses the same three words: ``buffered``
-        (``not-observable`` — nothing in the API can see a sandbox's page
-        cache), ``durable``, and ``replicated`` (``unavailable``: one region,
-        one bucket, one copy, reported as a state rather than as 0 or by
-        omission).
-        """
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/sync"))
-
-    def barrier(self, volume_id: str, *, idempotency_key: str) -> dict[str, Any]:
-        """Take a durability barrier and return its receipt.
-
-        The key is REQUIRED and is never invented for you: a receipt is
-        something you keep and quote later, so a lost response has to recover
-        the SAME receipt instead of taking a second one covering a different
-        instant.
-
-        A ``pending`` receipt is not a failure — poll it with
-        :meth:`get_barrier`. An ``uncertain`` one means the check could not be
-        completed; it is neither success nor failure, and taking another
-        barrier will not turn it into either.
-        """
-        if not idempotency_key or not idempotency_key.strip():
-            raise ValueError("idempotency_key is required for a durability barrier; keep it and resend it to recover the same receipt")
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers",
-                               json={}, headers=_volume_idempotency_headers(idempotency_key)))
-
-    def get_barrier(self, volume_id: str, barrier_id: str, *, wait_ms: int = 0) -> dict[str, Any]:
-        """Read one barrier receipt; the server-side wait is capped at 5 s."""
-        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
-            raise ValueError("wait_ms must be an integer from 0 through 5000")
-        return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/barriers/{_resource_id_segment(barrier_id, 'barrier id')}",
-            query={"wait_ms": wait_ms}))
-
-    def get_operation(self, operation_id: str, *, wait_ms: int = 0,
-                      timeout: Optional[float] = None) -> dict[str, Any]:
-        """Read one durable JuiceFS operation; server-side wait is capped at 5 s."""
-        if isinstance(wait_ms, bool) or not isinstance(wait_ms, int) or wait_ms < 0 or wait_ms > 5_000:
-            raise ValueError("wait_ms must be an integer from 0 through 5000")
-        return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/volume-operations/{_resource_id_segment(operation_id, 'operation id')}",
-            query={"wait_ms": wait_ms}, timeout=timeout))
-
-    def wait_operation(self, operation_id: str, *, timeout: float = 60.0) -> dict[str, Any]:
-        """Poll until a JuiceFS operation is terminal without resubmitting it."""
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0 or timeout > 3600:
-            raise ValueError("timeout must be a number from 0 through 3600 seconds")
-        deadline = time.monotonic() + float(timeout)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise PlatinumTimeoutError(None, f"GET /v1/volume-operations/{_resource_id_segment(operation_id, 'operation id')} did not reach a terminal state within {timeout}s")
-            operation = self.get_operation(
-                operation_id, wait_ms=min(5_000, max(0, int(remaining * 1000))),
-                # Never let the normal SDK request timeout extend a caller's
-                # bounded operation wait. Polling does not re-submit a write.
-                timeout=max(0.001, remaining),
-            )
-            if operation.get("state") == "uncertain" and operation.get("manual_required") is True:
-                raise JuicefsManualRecoveryRequiredError(operation)
-            if operation.get("state") in {"succeeded", "failed", "cancelled"}:
-                return operation
-            delay = min(max(float(operation.get("poll_after_ms") or 500) / 1000.0, 0.025), deadline - time.monotonic())
-            if delay > 0:
-                time.sleep(delay)
-
-    def upload(self, volume_id: str, path: str, content: Any, *,
-               content_type: Optional[str] = None, content_length: Optional[int] = None,
-               timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
-        """Upload bytes or a sync byte iterator without buffering it in this SDK.
-
-        Byte payloads infer their length. Pass ``content_length`` for an
-        iterator or file-like stream; it is sent before the stream is consumed
-        so the control plane can admit the write safely.
-        """
-        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                               query={"path": path}, content=content,
-                               headers=_shared_volume_upload_headers(content, content_type, content_length),
-                               timeout=timeout))
-
-    def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
-        """Download a file into memory. Use ``download_stream`` for large files."""
-        return cast(bytes, self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
-                                           query={"path": path}, raw=True, timeout=timeout))
-
-    def download_stream(self, volume_id: str, path: str, *, chunk_size: int = 64 * 1024,
-                        timeout: float = _SHARE_TIMEOUT) -> Iterator[bytes]:
-        """Yield a Shared Volume file without buffering it in control-plane or SDK memory."""
-        def iterator() -> Iterator[bytes]:
-            try:
-                with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download",
-                                          params={"path": path}, timeout=timeout) as response:
-                    if response.status_code >= 400:
-                        try: body: Any = response.json()
-                        except Exception: body = response.text
-                        raise _error_from_response("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/download", response.status_code, body)
-                    yield from response.iter_bytes(chunk_size=chunk_size)
-            except PlatinumError:
-                raise
-            except httpx.TimeoutException as e:
-                raise PlatinumTimeoutError(None, "Shared Volume download timed out client-side") from e
-            except httpx.HTTPError as e:
-                raise PlatinumConnectionError(None, f"Shared Volume download failed: {e}") from e
-        return iterator()
-
-    def stat(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/stat", query={"path": path}))
-
-    def list_files(self, volume_id: str, *, path: Optional[str] = None,
-                   cursor: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                               query={"path": path, "cursor": cursor, "limit": limit}))
-
-    def mkdir(self, volume_id: str, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/mkdir", json={"path": path}))
-
-    def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files",
-                               json={"path": path, "recursive": recursive}))
-
-    def copy(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/copy",
-                               json={"source_path": source_path, "destination_path": destination_path}))
-
-    def move(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
-        """Move is object-store copy+delete and is not atomic across paths."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/move",
-                               json={"source_path": source_path, "destination_path": destination_path}))
-
-    def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
-                content_type: Optional[str] = None) -> dict[str, Any]:
-        """Return a short-lived path-bound Shared Volume download URL.
-
-        Upload presigns are intentionally refused by the current rollout policy because
-        they bypass snapshot write barriers and direct upload quota admission.
-        """
-        if operation != "download":
-            raise ValueError('Shared Volume upload presigns are disabled; use upload()')
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/files/presign",
-                               json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
-                                              "content_type": content_type})))
-
-
-class _GitWorkspaces:
-    """Development-gated public Git workspace contract over JuiceFS.
-
-    No method exposes a host path, bare repository, remote URL, gitdir, or
-    credential. Guests write plain project files; checkpoints, restores, and
-    merges are durable host-side operations. Project usage reconciliation is a
-    separate observe-only operation over the hidden canonical bare repository.
-    """
-
-    def __init__(self, client: "Platinum"):
-        self._c = client
-
-    def list_projects(self) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/git-projects"))
-
-    def project_workspaces(self, project_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/workspaces"))
-
-    def project_merges(self, project_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/merges"))
-
-    def reconcile_project_usage(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/usage/reconcile", json={},
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    def delete_project(self, project_id: str, *, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Durably purge a project after every workspace has been deleted.
-
-        Host receipt proof—not this request—releases the hidden bare Git
-        repository quota. Reuse the supplied key if the HTTP response is lost.
-        """
-        return cast("dict[str, Any]", self._c.request(
-            "DELETE", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}", json={},
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    def create_workspace(self, volume_id: str, project_id: str, sandbox_id: str, *,
-                         branch: Optional[str] = None, base_commit: Optional[str] = None,
-                         mount_path: Optional[str] = None,
-                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/volumes/{_resource_id_segment(volume_id, 'volume id')}/git/workspaces",
-            json=_compact({"project_id": project_id, "sandbox_id": sandbox_id,
-                           "branch": branch, "base_commit": base_commit, "mount_path": mount_path}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    def get_workspace(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}"))
-
-    def status(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/status"))
-
-    def diff(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/diff"))
-
-    def log(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/log"))
-
-    def branches(self, workspace_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/branches"))
-
-    def list_checkpoints(self, workspace_id: str) -> List[dict[str, Any]]:
-        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/checkpoints"))
-
-    def checkpoint(self, workspace_id: str, *, expected_head: Optional[str] = None,
-                   message: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/checkpoints",
-            json=_compact({"expected_head": expected_head, "message": message}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    def restore(self, workspace_id: str, checkpoint_id: str, *, expected_head: Optional[str] = None,
-                idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}/restore",
-            json=_compact({"checkpoint_id": checkpoint_id, "expected_head": expected_head}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    def delete_workspace(self, workspace_id: str, *, retention_days: Optional[int] = None,
-                         idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request(
-            "DELETE", f"/v1/git-workspaces/{_resource_id_segment(workspace_id, 'git workspace id')}",
-            json=_compact({"retention_days": retention_days}),
-            headers=_volume_idempotency_headers(idempotency_key)))
-
-    def merge(self, project_id: str, source_branch: str, target_branch: str, *,
-              expected_target: Optional[str] = None, message: Optional[str] = None,
-              idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/git-projects/{_resource_id_segment(project_id, 'git project id')}/merge",
-            json=_compact({"source_branch": source_branch, "target_branch": target_branch,
-                           "expected_target": expected_target, "message": message}),
-            headers=_volume_idempotency_headers(idempotency_key)))
 
 
 # ───────────────────────── org secrets ─────────────────────────
@@ -1394,12 +1110,9 @@ class Sandbox:
         # Managed processes — the only way to run something that outlives the
         # call that started it. `exec` SIGKILLs its process group on return.
         self.process = _SandboxProcesses(self)
-        # virtio-fs share DISABLED 2026-07-15 — `sbx.share` removed from the SDK
-        # surface: nothing uses /mnt/pt-share (clients use exec + the files API),
-        # it caused repeated boot/resume incidents, so the platform no longer
-        # attaches it and the API doesn't register the /share/* routes. The
-        # _SandboxShare class is kept below; restore this line to re-enable.
-        # self.share = _SandboxShare(self)
+        #: Volumes mounted on this sandbox. ``sbx.volumes.get("/data").commit()``
+        #: is one request: the handle itself makes none.
+        self.volumes = _SandboxVolumes(self)
 
     def exposed_url(self, port: int) -> Optional[str]:
         """URL of an exposed port — from the inline expose at create or a later
@@ -1446,8 +1159,8 @@ class Sandbox:
     def resume(self) -> None:
         self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
 
-    def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json=_compact({"volume_policy": volume_policy})))
+    def fork(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json={}))
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
@@ -1481,6 +1194,11 @@ class Sandbox:
         s = self._c.sandboxes.rename(self.id, name)
         self.name = s.get("name")
         return s
+
+    def set_auto_resume(self, enabled: bool) -> dict[str, Any]:
+        """Whether an inbound request to an exposed port may wake this sandbox
+        while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
+        return self._c.sandboxes.update(self.id, auto_resume=enabled)
 
     def backup(self) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))
@@ -1520,11 +1238,11 @@ class Sandbox:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resize",
                                json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
+    def clone(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/clone — boot a NEW sandbox from one of this sandbox's
         snapshots (latest when omitted). The source keeps running."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/clone",
-                               json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
+                               json=_compact({"snapshot_id": snapshot_id})))
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         """GET /:id/snapshots — snapshots taken of this sandbox (newest first)."""
@@ -1551,6 +1269,10 @@ class Sandbox:
     def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
         """Run a command. Pass argv (``["ls","-la"]``, direct execve) or a
         plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
+        # Sent as asked. A ``timeout_ms`` above MAX_EXEC_TIMEOUT_MS is clamped
+        # by the API, which says so on the response — refusing it here would
+        # break callers whose commands finish well inside the budget anyway.
+        #
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
         r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
@@ -1560,7 +1282,9 @@ class Sandbox:
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
         return ExecResult(stdout=rr.get("stdout", ""), stderr=rr.get("stderr", ""),
-                          exit_code=rr.get("exit_code", 0), error=rr.get("error"))
+                          exit_code=rr.get("exit_code", 0), error=rr.get("error"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
         return self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
@@ -1575,7 +1299,9 @@ class Sandbox:
                             json=body, timeout=timeout_ms / 1000.0 + 10.0)
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
                           exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"))
+                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                          timeout_ms=r.get("timeout_ms"),
+                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,
@@ -1666,9 +1392,48 @@ class _SandboxFiles:
         return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
                                query={"path": path}, raw=True, timeout=timeout))
 
-    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
-        self._c.request("PUT", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
-                        query={"path": path}, content=body, timeout=timeout)
+    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None,
+              *, atomic: bool = False) -> None:
+        """PUT /:id/files — write ``body`` to ``path``.
+
+        ``atomic=True`` goes to a DIFFERENT endpoint
+        (``PUT /:id/files/atomic``), where the guest streams the bytes into a
+        sibling temp file, fsyncs it and renames it over the destination, so a
+        concurrent reader sees the whole old file or the whole new one and never
+        the zero-length window a plain write opens.
+
+        The separate endpoint IS the guarantee: a query flag would be ignored by
+        a control plane that predates it, which would then do the in-place write
+        and answer 200, and no later check could undo it. A missing route is a
+        404, raised here as :class:`AtomicReplaceUnsupportedError`. A control
+        plane that HAS the route but a sandbox whose in-VM agent predates the
+        guest verb raises :class:`ConflictError` with code
+        ``atomic_write_unsupported``.
+
+        It is not the default because it swaps the inode: a symlink at ``path``
+        becomes a regular file, hard links keep the old bytes, and the old
+        file's ownership and mode are not inherited.
+        """
+        route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
+        if atomic:
+            route += "/atomic"
+        try:
+            self._c.request("PUT", route, query={"path": path}, content=body, timeout=timeout)
+        except NotFoundError as e:
+            # The route itself is missing -> an older control plane. A genuinely
+            # missing sandbox is also a 404, but carries ``sandbox_not_found``
+            # and keeps its NotFoundError. Neither may read as a success.
+            if atomic and e.code != "sandbox_not_found":
+                raise _atomic_route_missing(route, e) from e
+            raise
+
+    def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
+        """``write(path, body, atomic=True)``, named for what it guarantees.
+
+        Not to be confused with :meth:`replace`, which is an in-place ``sed -E``
+        find/replace across many files.
+        """
+        self.write(path, body, timeout=timeout, atomic=True)
 
     def delete(self, path: str, recurse: bool = False) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
@@ -2685,40 +2450,6 @@ class _SandboxSecrets:
             "DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/secrets/{_secret_path(alias)}"))
 
 
-class _SandboxShare:
-    """virtio-fs bulk transfer — works while the sandbox is paused."""
-
-    def __init__(self, sbx: "Sandbox"):
-        self._c = sbx._c
-        self._id = sbx.id
-
-    def info(self) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/info"))
-
-    def list(self, path: str = "") -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/list", query={"path": path}))
-
-    def stat(self, path: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request(
-            "GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/stat", query={"path": path}))
-
-    def get(self, path: str, timeout: float = _SHARE_TIMEOUT) -> bytes:
-        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/get",
-                               query={"path": path}, raw=True, timeout=timeout))
-
-    def put(self, path: str, body: _Bytes, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/put",
-                               query={"path": path}, content=body, timeout=timeout))
-
-    def mkdir(self, path: str) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/mkdir", query={"path": path})
-
-    def delete(self, path: str, recursive: bool = False) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/share/delete",
-                        query={"path": path, "recursive": "1" if recursive else None})
-
-
 # ───────────────────────── template builder ─────────────────────────
 
 
@@ -2973,6 +2704,13 @@ class Template:
             f"Template.build: template {tid} still building after {wait_ms}ms "
             f"(build continues server-side; poll templates.get('{tid}'))")
 
+
+# ── volumes ─────────────────────────────────────────────────────────────────
+# Imported here, after every name it borrows from this module is defined.
+from ._volumes import (  # noqa: E402
+    SandboxVolume, Volume, VolumeListing, VolumeMountSpec, VolumeUploader,
+    _SandboxVolumes, _Volumes, serialize_volume_mounts,
+)
 
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this

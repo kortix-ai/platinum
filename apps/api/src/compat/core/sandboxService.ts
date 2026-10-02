@@ -7,7 +7,7 @@
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../db/client';
-import { sandboxes, volumes } from '../../db/schema';
+import { sandboxes } from '../../db/schema';
 import { internalRequest } from './dispatch';
 import { toNeutralState } from './state';
 import type { AuthCtx, NeutralCreateSpec, NeutralSandbox } from './types';
@@ -30,24 +30,6 @@ export async function resolveFullId(auth: AuthCtx, idOrShort: string): Promise<s
   const [row] = await db.select({ id: sandboxes.id }).from(sandboxes).where(scope).limit(1);
   if (!row) throw new CompatError(404, 'sandbox not found', 'not_found');
   return row.id;
-}
-
-// The mount path a volume is actually mounted at, or null when this caller
-// cannot see the volume (wrong org, soft-deleted, or never existed — the create
-// that follows fails the attach with its own error, which is the better place
-// to report it).
-//
-// Read straight from the table rather than through internalRequest: the compat
-// dispatcher mounts ONLY sandboxesRoute, so a `/v1/volumes/...` path there never
-// matches a route and comes back 404 — a guard built on it silently passes
-// everything. Org-scoped exactly like resolveFullId, so this cannot be used to
-// probe another tenant's volumes.
-export async function volumeMountPath(auth: AuthCtx, volumeId: string): Promise<string | null> {
-  const scope = auth.role === 'admin'
-    ? sql`${volumes.id} = ${volumeId} and ${volumes.deletedAt} is null`
-    : sql`${volumes.id} = ${volumeId} and ${volumes.orgId} = ${auth.orgId} and ${volumes.deletedAt} is null`;
-  const [row] = await db.select({ mountPath: volumes.mountPath }).from(volumes).where(scope).limit(1);
-  return row?.mountPath ?? null;
 }
 
 // Map a raw Platinum sandbox row (create response OR GET row) to a NeutralSandbox.
@@ -108,18 +90,6 @@ export async function createSandbox(auth: AuthCtx, spec: NeutralCreateSpec): Pro
   if (spec.autoDeleteDays != null) body.auto_delete_days = spec.autoDeleteDays;
   if (spec.network !== undefined) body.network = spec.network;
   if (spec.allowInternetAccess !== undefined) body.allow_internet_access = spec.allowInternetAccess;
-  // Preserve both the legacy Local Volume shorthand and explicit descriptors.
-  // Dropping a descriptor's subpath or mode would widen an attachment from an
-  // isolated/RO Shared Volume mount into a whole-volume RW mount.
-  if (spec.volumeIds?.length) body.volume_ids = spec.volumeIds;
-  if (spec.volumeAttachments?.length) {
-    body.volumes = spec.volumeAttachments.map((a) => ({
-      volume_id: a.volumeId,
-      mount_path: a.mountPath,
-      ...(a.subpath !== undefined ? { subpath: a.subpath } : {}),
-      ...(a.mode !== undefined ? { mode: a.mode } : {}),
-    }));
-  }
   // Vendors' create() returns a ready-to-use sandbox, so default to waiting.
   body.wait = spec.wait ?? true;
 
@@ -228,33 +198,9 @@ export const archiveSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id,
  *  answers 201 with a receipt — `{id, forked_from, snapshot_id, state, …}`,
  *  not a sandbox row. Vendors expect the new sandbox back, so the row is
  *  fetched here. Every native precondition failure propagates unchanged. */
-export async function forkSandbox(
-  auth: AuthCtx,
-  id: string,
-  volumePolicy?: 'omit' | 'reattach' | 'clone',
-): Promise<NeutralSandbox> {
+export async function forkSandbox(auth: AuthCtx, id: string): Promise<NeutralSandbox> {
   const full = await resolveFullId(auth, id);
-  let res: any;
-  try {
-    res = unwrap<any>(await internalRequest(
-      auth,
-      'POST',
-      `/${full}/fork`,
-      volumePolicy === undefined ? {} : { volume_policy: volumePolicy },
-    ));
-  } catch (e) {
-    // Daytona has no standard volume-policy field. An unextended SDK must not
-    // look as though it forked successfully while native safely rejected its
-    // attached-volume request. Tell callers exactly which extension is needed.
-    if (e instanceof CompatError && e.code === 'volume_policy_required' && volumePolicy === undefined) {
-      throw new CompatError(
-        501,
-        'Daytona fork with attached volumes is unsupported without the Platinum volumePolicy extension; pass volumePolicy: "omit" or "reattach" (Shared Volumes only)',
-        'attached_volumes_unsupported',
-      );
-    }
-    throw e;
-  }
+  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/fork`, {}));
   const newId: string = res?.id ?? res?.sandbox_id ?? '';
   // A 2xx with no id means the fork ran but we cannot name what it produced —
   // report it instead of handing back a sandbox object built around ''.

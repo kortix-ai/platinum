@@ -42,6 +42,22 @@ func followerWaitTimeout() time.Duration {
 // spawn is still bounded (worst case ~0.9 s of sleep before the caller errors).
 const chunkFetchTries = 3
 
+// chunkGetTimeout bounds ONE S3 GET of one chunk, and it grows per attempt:
+// 8 s, 16 s, 32 s. A chunk is at most 1 MiB, which a healthy endpoint serves in
+// well under a second even with PT_CAS_PARALLELISM GETs in flight; the slowest
+// healthy prod samples land in the 2.5-5 s bucket. A GET still running at 8 s
+// is almost always a stalled connection, not a slow transfer, and a fresh
+// request on a new connection is the fix for that.
+//
+// It used to be a flat 60 s per attempt. Prod 2026-09-24: one chunk's GET
+// stalled on all three attempts, so a fetch_snap sat 189 s on a single 1 MiB
+// object before failing. Escalating rather than flat keeps the last attempt
+// patient enough for a genuinely saturated link, while the sum (56 s plus
+// backoff) stays under the warmer's 60 s bound on a whole fetchChunk.
+func chunkGetTimeout(attempt int) time.Duration {
+	return (8 * time.Second) << uint(attempt)
+}
+
 // manifestHeadTries bounds attempts on the freshness HEAD. Same shape of
 // failure as chunkFetchTries (per-bucket throttle / a single 503 / a dropped
 // connection, all of which clear in tens to hundreds of ms), and the same
@@ -56,8 +72,8 @@ const manifestHeadTries = 3
 // read unboundedly before DecodeManifest gets a chance to reject it.
 const maxManifestBytes int64 = 64 << 20
 
-// defaultEncodedChunkCacheTimeout is deliberately much shorter than the S3
-// timeout below. The regional cache is an optional latency optimization: a
+// defaultEncodedChunkCacheTimeout is deliberately much shorter than chunkGetTimeout,
+// the S3 bound. The regional cache is an optional latency optimization: a
 // slow or partitioned cache must be skipped quickly enough that it cannot make
 // the authoritative S3 path slower than it was before the cache existed.
 const defaultEncodedChunkCacheTimeout = time.Second
@@ -721,6 +737,82 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 // Yielding the GC to clones would have bought that and risked a disk leak.
 var materializeInflight = make(chan struct{}, defaultParallelism)
 
+// casMaterializeManifestTries is the per-manifest retry budget on the START
+// path. The GC sweep has had one since it was written —
+//
+//	casGCManifestFetchTries = 8
+//	"so a transient S3 blip doesn't needlessly skip a sweep"
+//
+// — but materialize, the path every sandbox start runs through, had none: a
+// single GetObject under one 30s deadline, and a read that outlasted it failed
+// the start outright.
+//
+// WHY minio-go's OWN RETRIES DO NOT COVER THIS. minio-go retries 5xx and
+// connection errors internally, but every one of those attempts spends the same
+// context. Once that 30s deadline fires there is nothing left to retry with, so
+// the failure that reaches the caller is `context deadline exceeded` — the one
+// shape minio-go cannot do anything about. The fix is an OUTER attempt with a
+// FRESH deadline, which is exactly the shape gc.go already uses.
+//
+// PROD, 2026-09-25 12:38, host_12592VNS37J85Q1PYZ4SWQCDK1:
+//
+//	sandbox.start: snap fetch before start: rootfs materialize:
+//	cas.materialize manifest read: Get ".../rootfs.manifest":
+//	context deadline exceeded
+//
+// One occurrence, one host, one sandbox — and that start was simply lost. A
+// blip that must not skip a sweep must not kill a start either.
+//
+// Budget is 4, not the sweep's 8: a sweep runs unattended at night, a start has
+// a caller waiting on it. Worst case here is 4 attempts plus 3s of backoff.
+const casMaterializeManifestTries = 4
+
+// materializeManifestAttemptTimeout bounds ONE attempt, not the sequence. A var
+// so the retry test can drive it down; nothing in production writes it.
+var materializeManifestAttemptTimeout = 30 * time.Second
+
+// fetchManifest gets the manifest object, retrying transport failures with the
+// same backoff shape the GC sweep uses. Each attempt owns its own deadline and
+// closes its own object, and the caller's ctx always wins over the budget.
+func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < casMaterializeManifestTries; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt > 0 {
+			// Backoff, but bail immediately if the start is already aborting.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			}
+		}
+		body, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("cas.materialize manifest after %d attempts: %w", casMaterializeManifestTries, lastErr)
+}
+
+// fetchManifestOnce performs a single get+read under its own fresh deadline.
+func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3Key string) ([]byte, error) {
+	mctx, mcancel := context.WithTimeout(ctx, materializeManifestAttemptTimeout)
+	defer mcancel()
+	mObj, err := m.mc.GetObject(mctx, bucket, manifestS3Key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("cas.materialize manifest GET: %w", err)
+	}
+	defer mObj.Close()
+	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+	}
+	return body, nil
+}
+
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
 func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string, stats *MaterializeStats) error {
 	tStart := time.Now()
@@ -739,17 +831,12 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		}
 	}()
 
-	// 1. Fetch + validate manifest.
-	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
-	defer mcancel()
-	mObj, err := m.mc.GetObject(mctx, bucket, manifestS3Key, minio.GetObjectOptions{})
+	// 1. Fetch + validate manifest. Transport failures retry with a fresh
+	//    deadline; a manifest that ARRIVES and is wrong does not — that stays
+	//    fail-closed below.
+	body, err := m.fetchManifest(ctx, bucket, manifestS3Key)
 	if err != nil {
-		return fmt.Errorf("cas.materialize manifest GET: %w", err)
-	}
-	defer mObj.Close()
-	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
-	if err != nil {
-		return fmt.Errorf("cas.materialize manifest read: %w", err)
+		return err
 	}
 	if int64(len(body)) > maxManifestBytes {
 		return fmt.Errorf("cas.materialize manifest exceeds %d bytes", maxManifestBytes)
@@ -1257,7 +1344,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			}
 		}
 		attemptStart := time.Now()
-		blob, err := m.s3GetChunkBlob(ctx, bucket, key)
+		blob, err := m.s3GetChunkBlob(ctx, bucket, key, chunkGetTimeout(attempt))
 		tr.s3Wait[attempt] = time.Since(attemptStart)
 		tr.s3Attempts++
 		if err != nil {
@@ -1298,7 +1385,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// object is fine. Logged loudly because reaching here means the sweep took
 	// something that was still referenced, which an operator wants to know.
 	trashKey := TrashChunkKey(chunkPrefix, sha)
-	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey); terr == nil {
+	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey, chunkGetTimeout(chunkFetchTries-1)); terr == nil {
 		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
 			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
 			// Put it back. Every precondition for doing so is already proven at
@@ -1462,6 +1549,11 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 	// is unchanged across codec versions — the SHA is what binds the
 	// chunk identity, not its on-disk envelope.
 	data, derr := decodeChunk(blob)
+	if (derr != nil || len(data) != expectedLen || hexSHA(data) != sha) && len(blob) == expectedLen && hexSHA(blob) == sha {
+		// A raw chunk that starts with the v2 magic, stored bare before
+		// producers wrapped such chunks, is still those bytes.
+		data, derr = blob, nil
+	}
 	if derr != nil {
 		return nil, derr
 	}
@@ -1495,12 +1587,12 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 // and SHA-verifying. The length isn't validated here because for v2
 // blobs the transport length is the compressed size, which doesn't have
 // a tight a priori bound; only the post-decode raw size is meaningful.
-func (m *Materializer) s3GetChunkBlob(ctx context.Context, bucket, key string) ([]byte, error) {
-	if m.getChunkBlob != nil {
-		return m.getChunkBlob(ctx, bucket, key)
-	}
-	gctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+func (m *Materializer) s3GetChunkBlob(ctx context.Context, bucket, key string, timeout time.Duration) ([]byte, error) {
+	gctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if m.getChunkBlob != nil {
+		return m.getChunkBlob(gctx, bucket, key)
+	}
 	obj, err := m.mc.GetObject(gctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, err

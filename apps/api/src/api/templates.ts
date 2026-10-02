@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
+import { pinnableHostId } from '../templateHostPin';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
@@ -14,11 +16,15 @@ import { err } from '../apiError';
 import { orgLimits, orgTemplateSizeCapMb } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
+import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
+import { inlineTemplateName } from '../inlineTemplateName';
+import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -151,7 +157,12 @@ export async function pickHealthyBuildHost(
 async function pickBuildHost(
   auth: AuthCtx,
   args: { name: string; version: string; image: string; sizeMb: number; region?: string },
+  c?: import('hono').Context, body?: unknown,
 ): Promise<{ id: string; region: string | null } | Response> {
+  if (c) {
+    const regional = await regionalCreate(c, body, args.region, true);
+    if (regional) return regional;
+  }
   if (auth.role !== 'admin') {
     const capMb = orgTemplateSizeCapMb(auth.orgId);
     if (args.sizeMb > capMb) {
@@ -231,7 +242,13 @@ async function admitBaseTemplateBuild(
   if (auth.role !== 'admin' && values.orgId !== auth.orgId) {
     throw new Error('base-template admission org scope does not match the authenticated organization');
   }
-  return db.transaction(async (tx): Promise<BaseTemplateAdmission> => {
+  // The template CATALOGUE is global (db/ownership.ts): this whole admission —
+  // the per-org build lock, the name-collision check, the quota count and the
+  // insert — reads and writes `templates` and nothing else, so it belongs in
+  // the global database. On a regional control plane the local copy is a
+  // read-only replica; writing it fails with "permission denied for table
+  // templates" (observed registering a template on us-east, 2026-09-17).
+  return dbGlobal.transaction(async (tx): Promise<BaseTemplateAdmission> => {
     if (auth.role !== 'admin') {
       await tx.execute(sqlExpr`
         SELECT pg_advisory_xact_lock(hashtext(${`template-build:${auth.orgId}`}))
@@ -258,6 +275,33 @@ async function admitBaseTemplateBuild(
     await tx.insert(templates).values(values);
     return { kind: 'created' };
   });
+}
+
+/**
+ * Audit an early admission return, then hand the response back.
+ *
+ * Both branches of baseTemplateAdmissionResponse return BEFORE the handler
+ * reaches its own audit(), so on prod every one of them landed as a generic
+ * `unaudited_mutation` row: no action, no resource, no metadata — a tombstone.
+ * Measured 24 h to 2026-09-23: six dedup 202s, plus the quota 429s inside the
+ * 1,012 the safety net no longer records at all.
+ *
+ * A dedup is not nothing. "Your build was folded into an in-flight one" and
+ * "you are at your template quota" are both answers an operator will be asked
+ * to reconstruct, and neither was recoverable from the log.
+ */
+async function auditTemplateAdmission(c: any, admission: BaseTemplateAdmission): Promise<void> {
+  if (admission.kind === 'existing') {
+    await audit(c, 'template.build_deduped', {
+      resourceType: 'template', resourceId: admission.template.id,
+      metadata: { state: admission.template.state, existing: true },
+    });
+  } else if (admission.kind === 'quota_exceeded') {
+    await audit(c, 'template.build_refused', {
+      resourceType: 'template', resourceId: null, status: 'denied',
+      metadata: { reason: 'org_template_quota_exceeded', used: admission.used, cap: admission.cap },
+    });
+  }
 }
 
 function baseTemplateAdmissionResponse(admission: BaseTemplateAdmission): Response | null {
@@ -371,7 +415,8 @@ export async function resolveImageSpecToTemplate(
   opts?: { waitTimeoutMs?: number },
 ): Promise<{ templateId: string; built: boolean; hash: string }> {
   const hash = hashImageSpec(spec);
-  const name = `inline-${hash}`;
+  const region = normalizeToPublicRegion(spec.region) ?? publicRegionForDatacenter(PT_REGION);
+  const name = inlineTemplateName(hash, region, PT_HOME_REGION);
   // Inline sandbox-image builds (POST /v1/sandboxes with body.image) are always
   // org-scoped — an implementation detail of that org's sandbox, never a global.
   const orgScope = auth.orgId;
@@ -395,7 +440,7 @@ export async function resolveImageSpecToTemplate(
       // callers forever. Drop the failed row and fall through to rebuild — if
       // the spec is genuinely broken the rebuild will fail the same way and
       // the next call will see the new failed row.
-      await db.delete(templates).where(eq(templates.id, existing.id));
+      await dbGlobal.delete(templates).where(eq(templates.id, existing.id));
     }
   }
 
@@ -443,8 +488,12 @@ export async function resolveImageSpecToTemplate(
     rootfsPath,
     // Pin to the build host — rootfs is host-local (v1, no shared storage).
     // Sandboxes from this template MUST schedule onto this host or the boot
-    // will fail-start trying to mount a rootfs that isn't there.
-    hostId: host.id,
+    // will fail-start trying to mount a rootfs that isn't there. Null on a
+    // regional control plane: the catalogue is global and this host is not in
+    // it, so the row would be rejected outright (templateHostPin.ts). The
+    // build is routed by its host command, and a chunked template clears the
+    // pin the moment its manifest lands.
+    hostId: pinnableHostId(host.id),
     defaultCpu: spec.default_cpu ?? 1,
     defaultRamMb: spec.default_ram_mb ?? 512,
     defaultDiskGb: spec.default_disk_gb ?? 2,
@@ -622,13 +671,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.contentHash && actualHash && body.contentHash !== actualHash) {
       return c.json({ error: 'contentHash mismatch', expected: body.contentHash, actual: actualHash }, 400);
     }
-    await db.insert(templates).values({
+    await dbGlobal.insert(templates).values({
       id, orgId: scope.orgId, name: body.name, version: body.version,
       kernelPath: body.kernelPath, rootfsPath: body.rootfsPath,
       defaultCpu: body.defaultCpu, defaultRamMb: body.defaultRamMb, defaultDiskGb: body.defaultDiskGb,
       state: 'ready',
       region: body.region ?? null,
-      hostId: body.hostId ?? null,
+      hostId: pinnableHostId(body.hostId),
       contentHash: body.contentHash ?? actualHash ?? null,
       capture: body.capture,
       captureCondition: body.captureCondition ?? null,
@@ -694,7 +743,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const scope = resolveTemplateScope(c, auth, body.global);
     if ('deny' in scope) return scope.deny;
     const id = `tpl_${ulid()}`;
-    await db.insert(templates).values({
+    await dbGlobal.insert(templates).values({
       id,
       orgId: scope.orgId,
       name: body.name,
@@ -702,7 +751,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       region: parent.region,
       kernelPath: parent.kernelPath,
       rootfsPath: parent.rootfsPath,
-      hostId: parent.hostId,
+      hostId: pinnableHostId(parent.hostId),
       defaultCpu: body.default_cpu ?? parent.defaultCpu,
       defaultRamMb: body.default_ram_mb ?? parent.defaultRamMb,
       defaultDiskGb: body.default_disk_gb ?? parent.defaultDiskGb,
@@ -769,7 +818,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.image, sizeMb: body.size_mb, region: body.region,
-    });
+    }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -807,7 +856,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
 
     await enqueueHostCommand({
       hostId: host.id,
@@ -886,7 +935,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.base_image, sizeMb: body.size_mb, region: body.region,
-    });
+    }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -912,7 +961,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_spec',
@@ -941,6 +990,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // PUT (no gateway in the path, no size cap), then calls /from-build with the
   // returned key. Same pattern large-artifact builders use.
   .post('/from-build/presign', async (c) => {
+    // Both phases use the same region so the build reads its own object store.
+    // An empty body retains the original home-region presign contract.
+    const text = await c.req.text();
+    const body = z.object({ region: z.string().min(1).max(64).optional() }).parse(text ? JSON.parse(text) : {});
+    const regional = await regionalCreate(c, body, body.region, true);
+    if (regional) return regional;
     const bucket = process.env.PT_S3_BUCKET, endpoint = process.env.PT_S3_ENDPOINT;
     const access = process.env.PT_S3_ACCESS_KEY, secret = process.env.PT_S3_SECRET_KEY;
     if (!bucket || !endpoint || !access || !secret) {
@@ -995,7 +1050,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
     // a no-op for 0 (the host enforces maxSizeMb against the computed size).
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region });
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1021,7 +1076,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_context',
@@ -1068,7 +1123,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       region:          z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region });
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1094,7 +1149,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_git',
@@ -1155,7 +1210,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'source template has no CAS manifest (not chunked) — patch requires a chunked template', code: 'source_not_chunked' }, 409);
     }
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `patch:${body.name}`, sizeMb: 0, region: src.region ?? undefined });
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `patch:${body.name}`, sizeMb: 0, region: src.region ?? undefined }, c, body);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1182,7 +1237,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
-    if (admissionResponse) return admissionResponse;
+    if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.patch',
@@ -1326,8 +1381,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.ready_cmd      !== undefined) set.readyCmd      = body.ready_cmd;
     if (body.entrypoint     !== undefined) set.entrypoint    = body.entrypoint;
     if (Object.keys(set).length === 0) return c.json({ error: 'nothing to update' }, 400);
-    await db.update(templates).set(set).where(eq(templates.id, id));
-    const [updated] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    await dbGlobal.update(templates).set(set).where(eq(templates.id, id));
+    // Read back from the same database we just wrote: the regional copy is a
+    // replica and can still be a moment behind.
+    const [updated] = await dbGlobal.select().from(templates).where(eq(templates.id, id)).limit(1);
     await audit(c, 'template.update', { resourceType: 'template', resourceId: id,
       metadata: { fields: Object.keys(set) } });
     return c.json(updated);
@@ -1357,6 +1414,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
+    const regional = await regionalTemplateMutation(c, tpl.region);
+    if (regional) return regional;
     // Idempotent: only a still-building template can be cancelled. A ready/failed/
     // deprecated row is already terminal — report the current state, don't error.
     if (tpl.state !== 'building') {
@@ -1402,7 +1461,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Flip the template to failed with a cancel note so it's now deletable. Guard
     // on state='building' so we never clobber a build that raced to ready/failed in
     // the meantime, and never resurrect a deprecated row.
-    const flipped = await db.update(templates).set({
+    const flipped = await dbGlobal.update(templates).set({
       state: 'failed',
       buildLogs: sqlExpr`COALESCE(NULLIF(build_logs, ''), '') || E'\n[cancel] build cancelled by user — process killed on the host; template is now deletable.'` as any,
       buildPhase: 'cancelled',
@@ -1425,6 +1484,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
+    const regional = await regionalTemplateMutation(c, tpl.region);
+    if (regional) return regional;
     // Refuse while a build is actually in flight. Deprecating a building row
     // frees its name, and the rootfs dir is derived from the name — a same-name
     // rebuild would race the still-running build writing the SAME
@@ -1448,13 +1509,14 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }, 409);
       }
     }
-    // Refuse if active sandboxes still reference it. failed-start rows that
-    // NEVER ran (started_at IS NULL — failed creates, no disk, not retryable)
-    // are corpses kept for audit; they must not pin the template forever.
+    // Refuse if sandboxes that could still need this template's ROOTFS reference
+    // it. Which rows those are is SANDBOX_PINS_TEMPLATE's job, shared with the
+    // reconciler's retention sweep — see templatePins.ts for why an archived box
+    // (self-contained tarball, never reads the template) and a never-run
+    // failed-start corpse are excluded.
     const r = await db.execute(sqlExpr`
       SELECT count(*)::int AS count FROM sandboxes
-       WHERE template_id = ${id} AND deleted_at IS NULL
-         AND NOT (state = 'failed-start' AND started_at IS NULL)`) as any[];
+       WHERE template_id = ${id} AND ${SANDBOX_PINS_TEMPLATE}`) as any[];
     const using = Number(r[0]?.count ?? 0);
     if (using > 0) {
       return c.json({ error: `template still in use by ${using} sandbox(es); delete those first`, code: 'template_in_use', in_use: using }, 409);
@@ -1470,7 +1532,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // deleted snapshot; so must we. Mangle the stored name to keep the row
     // (and its templateId) intact for audit while releasing the original name.
     const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;
-    await db.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
+    await dbGlobal.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
     // Stateful templates carry warm snapshots (snapshot-templates/stateful-<id>)
     // on every host — those dirs are NOT covered by the orphan-template disk
     // reaper (different directory tree), so drop them explicitly.
@@ -1498,7 +1560,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // on two hosts for hours). Children are re-derivable by construction, so
     // deprecate them with the parent regardless of their sandbox usage —
     // existing sandboxes keep running; only NEW bakes/boots stop.
-    const children = await db.execute(sqlExpr`
+    const children = await dbGlobal.execute(sqlExpr`
       UPDATE templates
          SET state = 'deprecated',
              name = name || '__parent_deleted_' || ${id.slice(4, 12)}
@@ -1567,7 +1629,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const tplId = `tpl_${ulid()}`;
     const rootfsPath = (snap as any).manifestKey ?? `/var/platinum/data/snapshots/${snap.sandboxId}/${snap.id}/rootfs-template.ext4`;
     const kernelPath = '/var/platinum/data/templates/_kernel/vmlinux';
-    await db.insert(templates).values({
+    await dbGlobal.insert(templates).values({
       id: tplId, orgId: scope.orgId, name: body.name, version: body.version ?? '1.0.0',
       kernelPath, rootfsPath,
       defaultCpu: 1, defaultRamMb: 512, defaultDiskGb: 2,

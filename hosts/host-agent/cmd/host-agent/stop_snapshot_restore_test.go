@@ -1277,3 +1277,25 @@ func TestResumeConsumesTheMemoryImageBeforeTheHypervisorStarts(t *testing.T) {
 		t.Fatal("the consumed image may only be restored on the exec-failure branch")
 	}
 }
+
+// A stop that force-terminates a wedged hypervisor writes no snapshot but still
+// becomes the row's capture epoch. The next start cold-boots the kept disk and
+// must report that stop, not the earlier capture whose marker was left behind
+// (prod 2026-09-23: snapshot_epoch_mismatch on a disk-only start).
+func TestForceTerminatedStopRestampsTheLocalCapture(t *testing.T) {
+	jail := t.TempDir()
+	writeRestoreTestGeneration(t, jail, "local")
+	writeRestoreTestMarker(t, jail, restoreTestToken(2), restoreTestGeneration)
+	// The guest that wedged was resumed from that capture, which consumed it.
+	if _, err := consumeStopSnapMemoryImage(filepath.Join(jail, "stop-snap")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stampForceTerminatedStop(jail, restoreTestToken(3)); err != nil {
+		t.Fatal(err)
+	}
+	// The control plane withholds refs uploaded before the current stop.
+	result, fetches := runRestoreTestStart(t, "sbx-force-terminated-stop", jail, nil, nil)
+	if fetches != 0 || result.ResumedCaptureToken != restoreTestToken(3) || result.ResumedGeneration != "" {
+		t.Fatalf("fetches=%d result=%#v, want the force-terminated stop's capture", fetches, result)
+	}
+}

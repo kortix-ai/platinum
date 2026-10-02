@@ -10,6 +10,7 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
+import { vsockCaPath, ensureVsockCaFile } from './vsockCa';
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -114,39 +115,6 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
  *  did? Unknown (legacy PT_VSOCK_PROXY_URL path, no host row) reads as yes. */
 function hostHeartbeating(sandboxId: string): boolean {
   return _proxyCache.get(sandboxId)?.hostHeartbeating ?? true;
-}
-
-// shareRequest forwards an HTTP request to the per-host-agent /v1/share/<sbx>/<op>
-// endpoint. It bypasses vsock — the file ops operate directly on the host-side
-// virtio-fs share directory (<jailDir>/share), which is mirrored into the guest
-// at /mnt/pt-share by the virtio-fs daemon. Used by sandboxesRoute's /share/*
-// handlers; the request/response semantics are 1:1 with the host-agent route.
-export async function shareRequest(opts: {
-  sandboxId: string;
-  op: 'list' | 'stat' | 'get' | 'put' | 'mkdir' | 'delete';
-  method: 'GET' | 'POST' | 'DELETE';
-  path?: string;          // relative inside the share root (default "")
-  body?: any;             // for PUT only — passes straight to fetch (Uint8Array/ReadableStream/etc.)
-  recursive?: boolean;    // for DELETE only
-  timeoutMs?: number;
-}): Promise<Response> {
-  const proxyURL = await vsockProxyURLFor(opts.sandboxId);
-  const tlsOpts = await vsockProxyTLSOpts();
-  const q = new URLSearchParams();
-  if (opts.path) q.set('path', opts.path);
-  if (opts.recursive) q.set('recursive', '1');
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 120_000);
-  try {
-    return await fetch(`${proxyURL}/v1/share/${encodeURIComponent(opts.sandboxId)}/${opts.op}?${q}`, {
-      method: opts.method,
-      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}` },
-      body: opts.body ?? null,
-      signal: ctl.signal,
-      // @ts-ignore Bun pin
-      tls: tlsOpts,
-    });
-  } finally { clearTimeout(timer); }
 }
 
 // Same lookup as vsockProxyURLFor but returns just the hostname — used by the
@@ -1309,7 +1277,7 @@ export async function readWriteFileProxyAck(response: Response): Promise<{ ok: b
   } finally { finalize(); }
 }
 
-async function sendWriteFileSession(sess: Session, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
+async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
   const reader = body.getReader();
   let remaining = size;
   // A source that stops producing must not outlive the session: its deadline,
@@ -1317,7 +1285,7 @@ async function sendWriteFileSession(sess: Session, path: string, body: ReadableS
   const sessionEnded = sess.closed.then((e) => { throw e; });
   sessionEnded.catch(() => {});
   try {
-    await sess.send(jsonHeader({ op: 'write_file', path, size, mode }));
+    await sess.send(jsonHeader({ op, path, size, mode }));
     for (;;) {
       const next = await Promise.race([reader.read(), sessionEnded]);
       if (next.done) break;
@@ -1398,6 +1366,23 @@ export function assertWriteFitsTransport(payloadBytes: number): void {
 // body, or a session write completing), so a slow link that keeps moving is
 // never cut before the ceiling. Buffered writes (writeFile) keep one absolute
 // deadline: they are small, and there is no progress to observe.
+/**
+ * Which guest verb carries a write.
+ *
+ * `replace_file` streams the bytes into a sibling temp file, fsyncs it and
+ * renames it over the destination, so a reader on a shared volume sees either
+ * the old file or the new one and never the zero-length window `write_file`
+ * opens with O_TRUNC. It is a SEPARATE verb, not a flag, so a guest agent that
+ * predates it answers `unknown op: replace_file` and the caller fails closed
+ * instead of silently getting the in-place write it asked not to have.
+ *
+ * Everything else about the exchange — the header shape, the payload framing,
+ * the ack, the size cap and the deadlines — is identical.
+ */
+export type WriteOp = 'write_file' | 'replace_file';
+export type WriteFileMode = { atomic?: boolean };
+const writeOp = (opts: WriteFileMode | undefined): WriteOp => (opts?.atomic ? 'replace_file' : 'write_file');
+
 export const WRITE_FILE_IDLE_MS = 120_000;
 export const WRITE_FILE_CEILING_MS = 300_000;
 export type WriteFileLimits = { idleMs?: number; ceilingMs?: number };
@@ -1504,8 +1489,15 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
  * `body` must yield exactly `size` bytes; it is consumed or cancelled on every
  * path, and `signal` aborts the upload. `timeoutMs` bounds the connect and the
  * ack wait; the payload is bounded by the idle and ceiling limits above.
+ *
+ * `opts.atomic` sends `replace_file` instead (see WriteOp): the destination is
+ * never opened in place, so a concurrent reader — on a shared volume, another
+ * sandbox, possibly on another host — never sees a truncated or half-written
+ * file. The spool above is still what guarantees the guest receives a complete
+ * body; atomicity is about what OTHER readers observe while it arrives.
  */
-export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}): Promise<void> {
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}, opts: WriteFileMode = {}): Promise<void> {
+  const op = writeOp(opts);
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) {
     body.cancel().catch(() => {});
     throw new Error(`invalid write_file size ${size}`);
@@ -1518,7 +1510,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
     try { assertWriteFitsTransport(size); }
     catch (error) { body.cancel(error).catch(() => {}); throw error; }
     const deadline = streamedWriteDeadline(size, timeoutMs, limits);
-    const upload = prefixedStream(jsonHeader({ op: 'write_file', path, size, mode }), body, size, {
+    const upload = prefixedStream(jsonHeader({ op, path, size, mode }), body, size, {
       onBytes: (n) => deadline.progress(n),
       onEnd: () => deadline.payloadSent(),
     });
@@ -1535,7 +1527,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
   sess.clearDeadline();
   const deadline = streamedWriteDeadline(size, timeoutMs, limits);
   deadline.start(() => sess.close());
-  try { await sendWriteFileSession(sess, path, body, size, mode, deadline); }
+  try { await sendWriteFileSession(sess, op, path, body, size, mode, deadline); }
   finally { deadline.stop(); sess.close(); }
 }
 
@@ -1829,7 +1821,11 @@ const VSOCK_PROXY_URL         = process.env.PT_VSOCK_PROXY_URL ?? '';
 export const VSOCK_PROXY_TOKEN_EXPORT = process.env.PT_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
 export const VSOCK_PROXY_PORT_EXPORT  = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? '18048');
 const VSOCK_PROXY_TOKEN       = process.env.PT_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
-const VSOCK_PROXY_CA          = process.env.PT_VSOCK_PROXY_CA ?? '';
+// The trust bundle path always resolves (vsockCa.ts): PT_VSOCK_PROXY_CA when
+// set, else /etc/platinum/vsock-ca.pem. An empty or absent bundle means "no
+// host trusted yet" and dials proceed without a pinned CA exactly as when the
+// variable was unset, rather than failing to read a file.
+const VSOCK_PROXY_CA          = vsockCaPath();
 // mTLS client cert/key — when the host-agent runs with PT_VSOCK_RPC_CLIENT_CA
 // set, the proxy refuses connections that don't present a cert signed by that
 // CA. Set the matching cert+key here so the CP can authenticate as itself.
@@ -1845,7 +1841,11 @@ export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
   const gen = _vsockProxyTLSGen;
   const fs = await import('node:fs/promises');
   const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};
-  if (VSOCK_PROXY_CA)          opts.ca   = await fs.readFile(VSOCK_PROXY_CA);
+  if (VSOCK_PROXY_CA) {
+    // An empty or missing bundle is "no host trusted yet", not an error.
+    const ca = await fs.readFile(VSOCK_PROXY_CA).catch(() => Buffer.alloc(0));
+    if (ca.length > 0) opts.ca = ca;
+  }
   if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT);
   if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY);
   const val: VsockProxyTLS = Object.keys(opts).length ? opts : undefined;

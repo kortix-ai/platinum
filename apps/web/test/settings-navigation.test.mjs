@@ -7,25 +7,10 @@ const source = readFileSync(new URL('../app/admin/admin-app.tsx', import.meta.ur
 // The point of these guards is not the tab strip itself — it is that making
 // Settings navigable did not quietly drop a section or a config key on the way.
 
-test('Settings still renders all storage sections plus runtime config', () => {
-  for (const view of ['SharedVolumeLimitsView', 'LocalVolumeLimitsView', 'JuicefsAdminView', 'ConfigView', 'VolumeCapacityView']) {
-    assert.match(source, new RegExp(`\\$\\{${view}\\}`), `${view} is no longer rendered by the settings page`);
-  }
-});
-
-test('every Settings sub-tab has a branch that renders something', () => {
-  const subs = ['shared-volumes', 'local-volumes', 'juicefs-volumes', 'runtime', 'volume-capacity'];
-  for (const id of subs) {
-    assert.match(source, new RegExp(`id: '${id}'`), `sub-tab ${id} is missing from SETTINGS_SUBS`);
-    assert.match(source, new RegExp(`current === '${id}'`), `sub-tab ${id} renders nothing`);
-  }
-});
-
-test('Settings sub-tabs are registered in NAV so the hash deep-links them', () => {
-  const nav = source.slice(source.indexOf("id: 'settings'"), source.indexOf("id: 'settings'") + 400);
-  for (const id of ['shared-volumes', 'local-volumes', 'runtime', 'volume-capacity']) {
-    assert.match(nav, new RegExp(`id: '${id}'`), `${id} is not in NAV.settings.subs`);
-  }
+test('Settings still renders runtime config', () => {
+  assert.match(source, /\$\{ConfigView\}/, 'ConfigView is no longer rendered by the settings page');
+  assert.match(source, /id: 'runtime'/);
+  assert.match(source, /current === 'runtime'/);
 });
 
 test('runtime config is the first tab, and the default matches it', () => {
@@ -36,7 +21,7 @@ test('runtime config is the first tab, and the default matches it', () => {
   const end = source.indexOf('\n];', start) + 3;
   const subs = source.slice(start, end);
   const order = [...subs.matchAll(/id: '([a-z-]+)'/g)].map((m) => m[1]);
-  assert.deepEqual(order, ['runtime', 'volume-capacity', 'shared-volumes', 'local-volumes', 'juicefs-volumes']);
+  assert.deepEqual(order, ['runtime']);
   // Landing on #settings must open the tab the strip marks active.
   assert.match(source, /\?\? SETTINGS_SUBS\[0\]\.id/);
   const nav = source.slice(source.indexOf("id: 'settings'"), source.indexOf("id: 'settings'") + 400);
@@ -72,17 +57,4 @@ test('search spans key AND description across every category', () => {
 test('filtering is view-only: rows are filtered, never removed from cfg', () => {
   assert.match(source, /cfg\.filter\(c => c\.category === catName && matches\(c\)\)/);
   assert.doesNotMatch(source, /setCfg\(/, 'config list must not be mutated by the filter');
-});
-
-test('Local Volume limits section is still fully present', () => {
-  for (const field of [
-    'localVolumeMaxCount', 'localVolumeMaxTotalGiB', 'localVolumeMaxSizeGiB',
-    'localVolumeMaxSnapshotsPerVolume', 'localVolumeMaxMountedPerSandbox',
-    'localVolumeCreatePerMinute', 'localVolumeCreatePerHour',
-    'localVolumeSnapshotPerTenMinutes', 'localVolumeSnapshotPerDay',
-    'localVolumeAllowCreate',
-  ]) assert.match(source, new RegExp(field), `${field} disappeared from the admin panel`);
-  assert.match(source, /local_volume_host_min_free_gib/);
-  assert.match(source, /local_volume_host_min_free_pct/);
-  assert.match(source, /local-volume-host-capacity\.json/);
 });

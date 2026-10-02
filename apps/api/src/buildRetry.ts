@@ -99,6 +99,7 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|repository name must be lowercase/, sample: 'invalid reference format' },
   { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted' },
   { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device' },
+  { name: 'rootfs_size_cap', re: /built image needs \d+ mb[^\n]*template size cap is \d+ mb/, sample: 'ERROR: built image needs 27620 MB (image 19546 MB + headroom) but the template size cap is 20480 MB. Shrink the image or raise the cap.' },
   { name: 'git_auth', re: /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/, sample: 'repository not found' },
   { name: 'missing_copy_source', re: /copier: stat:[^\n]*no such file or directory/, sample: 'copier: stat: /x/y: no such file or directory' },
   { name: 'dockerfile_syntax', re: /dockerfile parse error|unknown instruction|unknown flag:/, sample: 'dockerfile parse error' },
@@ -207,7 +208,31 @@ export function isDataDiskHeadroomDeferral(op?: string | null, errorMessage?: st
     && (errorMessage ?? '').startsWith('backup deferred (data disk headroom below floor): ');
 }
 
-export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
+/**
+ * A host chunk GC that aborted fail-closed because S3 (or the CP) timed out
+ * while it was building the live set. Nothing was deleted: an abort is the
+ * safe outcome, and the next cas.gc (dispatched on every template delete, plus
+ * the host's own 6-hourly run) starts over.
+ *
+ * Prod 2026-09-27..30: once a night around 00:10-00:30Z, all five hosts'
+ * cas.gc spent 8 x 15 s on ONE template manifest, aborted, and paged
+ * cmd_failed plus failed_commands; the next run half an hour later succeeded
+ * on every host. That is S3 stalling, not the GC failing.
+ *
+ * Severity-only and narrow: it needs the abort wording AND a network timeout.
+ * A missing manifest, an undecodable one, or an empty live set keeps paging.
+ * A GC that never recovers is caught by alert-cron's cas_gc_stuck instead.
+ * The host mirrors this (isTransientCasGcAbort in gc.go).
+ */
+const CAS_GC_ABORT = /^cas\.gc: (get manifest \S+ \(abort, fail-closed\)|fetch live-manifest list from CP): /;
+const CAS_GC_TRANSIENT = /context deadline exceeded|i\/o timeout|connection reset by peer|TLS handshake timeout|SlowDown/;
+
+export function isTransientCasGcAbort(op?: string | null, errorMessage?: string | null): boolean {
+  const msg = errorMessage ?? '';
+  return op === 'cas.gc' && CAS_GC_ABORT.test(msg) && CAS_GC_TRANSIENT.test(msg);
+}
+
+export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
 
 /**
  * The tenant's INPUTS were unusable: an image we are not allowed to pull, a tag
@@ -286,6 +311,30 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // Narrow on purpose — it must name the vanished JAIL PATH. A resize2fs that
   // fails for any other reason (ENOSPC, a corrupt fs) is still a real failure
   // that cost a user their sandbox.
+  //
+  // START IS DELIBERATELY NOT IN THIS LIST, and the reason is worth keeping.
+  // A start can fail with the identical "no such file" shape:
+  //
+  //   read stop-meta: open /var/platinum/data/vms/sbx_.../stop-snap/stop-meta.json:
+  //   no such file or directory
+  //
+  // and it has TWO causes that this function cannot tell apart, because it sees
+  // only an op and a string:
+  //
+  //   BENIGN  prod 2026-09-22 21:36:51 — a box created, stopped, started and
+  //           deleted inside four seconds. delete and start were enqueued in the
+  //           same second, delete ran first and removed the jail. Nobody wanted
+  //           that start.
+  //   REAL    prod 2026-09-23 — 12 starts failed with this message in 12 hours
+  //           and NOT ONE of their sandboxes was deleted; every one was left
+  //           'failed-start'. push_snap was timing out under disk pressure, so
+  //           the stop never wrote stop-meta.json at all. Those are customers
+  //           who can no longer resume their sandbox.
+  //
+  // Adding start here would have silenced all twelve. The difference is not in
+  // the message, it is in whether the sandbox still exists — so the judgement
+  // belongs at the call site that can read deleted_at (see api/hosts.ts), and
+  // this function stays honest about what it can actually know.
   if (op === 'sandbox.create' || op === 'sandbox.restore_clone' || op === 'sandbox.fork') {
     if (/no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg)) return true;
   }
@@ -317,6 +366,29 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if ((op === 'sandbox.archive' || op === 'sandbox.backup')
     && (/host-agent restarted mid-op/.test(msg) || /past visibility_timeout/.test(msg))) return true;
 
+  // VOLUME REFUSALS the user caused and was already told about.
+  //
+  // A pull or detach while a process in the guest holds a file (or its cwd)
+  // under the mount answers volume_busy with the holders; a commit on a
+  // read-only mount answers read_only_mount; a guest built before volumes
+  // answers template_lacks_volume_support. Each one is returned to the caller
+  // as a typed API error with the fix in it, and nothing on the host is wrong.
+  // prod 2026-09-25: the first user test of the busy case paged cmd_failed.
+  //
+  // Narrow on purpose: only these codes, only on volume ops. commit_failed and
+  // anything else a volume op reports is still a real failure.
+  if (op.startsWith('volume.')
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running)\b/.test(msg)) return true;
+
+  // The same refusal at create time: a sandbox created WITH a volume on such a
+  // template fails its create, and that one refusal was filed twice as paging
+  // errors (cmd_failed and failed_start, prod 2026-09-25 07:28). The caller
+  // sees the failed-start with the fix in it, the CP records the template's
+  // caps and answers the next create 409 up front, and the host agent already
+  // treats it as tenant input (isTemplateVolumeRefusal). Create is the only
+  // boot op that returns it; a later boot of an existing sandbox keeps running.
+  if (op === 'sandbox.create' && /^template_lacks_volume_support\b/.test(msg)) return true;
+
   // Only the background-copy ops: a user never waits on these.
   // EGRESS POLICY loses the same race as backup, for the same reason.
   //
@@ -342,6 +414,20 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
  * subject that has already gone away. A deferred delete still needs delivery
  * after the earlier command drains; this function is observability-only.
  */
+/**
+ * The vanished-jail SHAPE for a resume, and nothing more. A true answer means
+ * only "the jail this start needed is gone" — which is benign when the sandbox
+ * was deleted and a real lost-resume when it was not. The caller MUST establish
+ * which; on its own this is not permission to stay silent. Split out of
+ * isBenignCommandFailure after that distinction cost twelve silenced failures.
+ */
+export function isVanishedJailResume(op?: string | null, errorMessage?: string | null): boolean {
+  const msg = errorMessage ?? '';
+  if (!msg) return false;
+  if (op !== 'sandbox.start' && op !== 'sandbox.resume') return false;
+  return /no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg);
+}
+
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
   return op === 'sandbox.delete'
     && /deferred: another command is still executing/i.test(errorMessage ?? '');

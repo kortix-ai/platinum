@@ -39,7 +39,6 @@ EXPECTED_VERSION="${2:?usage: verify-control-plane-manifest.sh <cp-target> <git:
 SSH_BIN="${SSH_BIN:-ssh}"
 ATTEMPTS="${PT_MANIFEST_VERIFY_ATTEMPTS:-20}"
 SLEEP_SECONDS="${PT_MANIFEST_VERIFY_SLEEP_SECONDS:-2}"
-REQUIRE_SHARED_VOLUMES_DISABLED="${PT_REQUIRE_SHARED_VOLUMES_DISABLED:-0}"
 # Escape hatch for a deliberately coupled, operator-watched release: demand the
 # exact pair and nothing else.
 REQUIRE_EXACT="${PT_MANIFEST_REQUIRE_EXACT:-0}"
@@ -68,10 +67,6 @@ refuse() { # <reason> [exit-code]
 }
 [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ && "$SLEEP_SECONDS" =~ ^[0-9]+$ ]] || {
   echo "control-plane-manifest: unavailable:invalid-retry-policy" >&2
-  exit 64
-}
-[[ "$REQUIRE_SHARED_VOLUMES_DISABLED" = 0 || "$REQUIRE_SHARED_VOLUMES_DISABLED" = 1 ]] || {
-  echo "control-plane-manifest: unavailable:invalid-shared-volume-policy" >&2
   exit 64
 }
 [[ "$REQUIRE_EXACT" = 0 || "$REQUIRE_EXACT" = 1 ]] || {
@@ -169,15 +164,8 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   seen="$(printf '%s' "$manifest" | sed -n \
     -e 's/.*"sourceVersion":"\(git:[0-9a-f]\{12\}\)".*/\1/p' \
     -e 's/.*"version":"\(git:[0-9a-f]\{12\}\)".*/\1/p' | head -1)"
-  shared_enabled="$(printf '%s' "$manifest" | sed -n \
-    -e 's/.*"sharedVolumesEnabled":true.*/true/p' \
-    -e 's/.*"sharedVolumesEnabled":false.*/false/p' | head -1)"
-  # A compatible version still has to prove the feature is off in a lane that
-  # ships no Shared Volume carrier. This holds on EVERY pass path below.
-  volumes_ok=0
-  if [ "$REQUIRE_SHARED_VOLUMES_DISABLED" = 0 ] || [ "$shared_enabled" = false ]; then volumes_ok=1; fi
 
-  if [ -n "$seen" ] && [ "$seen" = "$EXPECTED_VERSION" ] && [ "$volumes_ok" = 1 ]; then
+  if [ -n "$seen" ] && [ "$seen" = "$EXPECTED_VERSION" ]; then
     echo "control-plane-manifest: ready"
     exit 0
   fi
@@ -192,8 +180,6 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
     else
       last_detail="served ${#manifest} bytes carrying neither sourceVersion nor version"
     fi
-  elif [ "$volumes_ok" != 1 ]; then
-    last_reason='shared-volumes-enabled-without-host-carrier'; last_detail=''
   elif [ "$REQUIRE_EXACT" = 1 ]; then
     last_reason='exact-required-version-mismatch'; last_detail="serving $seen"
   else

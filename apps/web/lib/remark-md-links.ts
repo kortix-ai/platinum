@@ -6,11 +6,11 @@ import path from 'node:path'
  * remark-md-links
  *
  * The repo docs cross-link each other with relative Markdown paths —
- * `[templates](templates.md)`, `[volumes](../volumes.md)`,
+ * `[templates](templates.md)`, `[snapshots](../snapshots.md)`,
  * `[archive](sandboxes.md#archive)`. Left alone, the browser resolves those
  * against the current page URL (`/docs/quickstart/templates.md`) and 404s /
  * serves raw markdown. This rewrites every relative `*.md` link to its rendered
- * docs URL (`/docs/templates`, `/docs/volumes`, `/docs/sandboxes#archive`),
+ * docs URL (`/docs/templates`, `/docs/snapshots`, `/docs/sandboxes#archive`),
  * resolved from the current file's directory under content/docs so bare sibling
  * links in `sdk/` (`python.md`) and `../` links up to root both land right.
  *

@@ -283,6 +283,21 @@ func (m *Manager) GetVerified(ctx context.Context, sha string) ([]byte, []byte, 
 	}
 	return c.GetVerified(ctx, sha)
 }
+
+// GetVerifiedAt is Client.GetVerifiedAt on the selected client.
+func (m *Manager) GetVerifiedAt(ctx context.Context, sha, node string) ([]byte, []byte, error) {
+	if m == nil {
+		return nil, nil, ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return nil, nil, ErrDisabled
+	}
+	return c.GetVerifiedAt(ctx, sha, node)
+}
+
 func (m *Manager) Put(ctx context.Context, sha string, blob []byte) error {
 	if m == nil {
 		return ErrDisabled
@@ -312,6 +327,37 @@ func (m *Manager) PutProducer(ctx context.Context, sha string, blob []byte) erro
 	m.noteProducerOutcome(err)
 	return err
 }
+
+// PutPinned writes a volume block the node keeps from eviction until until.
+func (m *Manager) PutPinned(ctx context.Context, sha string, blob []byte, until time.Time) (string, error) {
+	if m == nil {
+		return "", ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return "", ErrDisabled
+	}
+	node, err := c.PutPinned(ctx, sha, blob, until)
+	m.noteProducerOutcome(err)
+	return node, err
+}
+
+// Unpin releases a PutPinned object.
+func (m *Manager) Unpin(ctx context.Context, sha string) error {
+	if m == nil {
+		return ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return ErrDisabled
+	}
+	return c.Unpin(ctx, sha)
+}
+
 func (m *Manager) Snapshot() Metrics {
 	if m == nil {
 		return Metrics{}
@@ -355,7 +401,10 @@ func addMetrics(a, b Metrics) Metrics {
 		FillsStored:  a.FillsStored + b.FillsStored,
 		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
 		FillsSuppressed: a.FillsSuppressed + b.FillsSuppressed,
+		FillTimeouts:    a.FillTimeouts + b.FillTimeouts,
 		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
+		RunnerUpHits: a.RunnerUpHits + b.RunnerUpHits, ReadRepairs: a.ReadRepairs + b.ReadRepairs,
+		FillsRedirected: a.FillsRedirected + b.FillsRedirected,
 	}
 }
 func (m *Manager) Close() {

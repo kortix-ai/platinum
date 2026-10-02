@@ -359,6 +359,7 @@ dbTest('THE CUTOVER MID-FLUSH: a boundary committing while the flush waits for t
   const holder = holdOnAnotherConnection((t) =>
     t`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${id} FOR UPDATE`);
   let flush: Promise<any>;
+  let straddlingBefore = 0;
   try {
     await holder.taken;
     const spec: Spec = { sandboxId: id, orgId: ORG, userId: USER, cpu: 2, ramMb: 2048, diskGb: 8 };
@@ -369,6 +370,10 @@ dbTest('THE CUTOVER MID-FLUSH: a boundary committing while the flush waits for t
       .toBe('blocked');
     // ... and THIS is the cutover committing in the gap.
     await plantBoundaryUnseen(boundary);
+    // verifyCutover counts the whole shared database; what matters is only what
+    // this flush adds to it.
+    straddlingBefore = (await pg!`SELECT count(*)::int AS n FROM billing_usage_segments
+      WHERE settled_through >= ${boundary} AND started_at < ${boundary} AND settle_count > 1`)[0]!.n;
     expect(compactReadFrom()).toBeNull();        // never via the cache: the row is the source
   } finally {
     holder.release();
@@ -387,7 +392,7 @@ dbTest('THE CUTOVER MID-FLUSH: a boundary committing while the flush waits for t
   expect(spanning).toEqual([]);
   expect(after.some((s: any) => s.close_reason === 'cutover')).toBe(true);
   await loadConfig();
-  expect((await verifyCutover()).straddling).toBe(0);
+  expect((await verifyCutover()).straddling).toBe(straddlingBefore);
 });
 
 dbTest("write_mode='events' is refused against a boundary this process has not seen yet", async () => {

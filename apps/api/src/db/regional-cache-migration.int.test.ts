@@ -530,11 +530,32 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // and no migration ever created): 1789800007221.
   //
   // Moved for 0107 (host_cas_tier_hourly + host_cas_tier_cursor, the per-host
-  // CAS chunk-source rollup): 1789812743498, the current tail.
+  // CAS chunk-source rollup): 1789812743498.
+  //
+  // Moved for 0108 (volume_billing_intervals / _config_epochs / _usage, the
+  // Volume meter): 1789825084011. Its first draft was
+  // hand-numbered 0101, which now sits far below this watermark and would have
+  // been skipped with exit 0 — the exact silence this pin exists to catch.
+  //
+  // Moved for 0109 (JuiceFS deployment namespace constraints): 1789843756955.
+  //
+  // Moved for 0111-0114 (volumes: commits, mounts, merge jobs, hardening, and
+  // inline commit metadata): 1790266436494.
+  //
+  // Moved for 0115 (hosts.unarchive_refs_v, the unarchive-reader capability the
+  // archive-tarball reaper is gated on): 1790374027394.
+  //
+  // Moved for 0116 (volumes.sync_mode, drive or git sync): 1790510255247.
+  //
+  // Moved for 0117 (sandboxes.auto_resume, whether an inbound preview request
+  // may wake a stopped sandbox): 1790692505663.
+  //
+  // Moved for 0118 (billing_notifications.delivered_at / delivery_attempted_at,
+  // the delivery state of auto top-up pause notices): 1790786640455.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1789812743498);
+  expect(finalMigration.folderMillis).toBe(1790786640455);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

@@ -49,20 +49,19 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/prefault-ram-discarded': 'machine channel — the host reporting that a stop degraded to disk-only and discarded guest RAM; records a host_event only, never state or columns',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
-  // Attachment lifecycle and quota mutation protocol for the root-only
-  // Shared Volume write gateway. These are host-key-authenticated data-plane
-  // calls, not user actions. Per-operation identity and outcome are retained in
-  // shared_volume_rw_attachments / shared_volume_mutation_reservations, while
-  // aggregate outcomes are exported as gateway metrics. Emitting a human audit
-  // row per file or multipart part would drown the audit log just like command
-  // polling and direct file I/O.
-  'hosts.ts:POST:/:id/shared-volume-rw/open': 'machine data plane — durable attachment row and gateway metrics',
-  'hosts.ts:POST:/:id/shared-volume-rw/activate': 'machine data plane — durable attachment row and gateway metrics',
-  'hosts.ts:POST:/:id/shared-volume-rw/reserve': 'machine data plane — durable reservation row and gateway metrics',
-  'hosts.ts:POST:/:id/shared-volume-rw/commit': 'machine data plane — durable reservation row and gateway metrics',
-  'hosts.ts:POST:/:id/shared-volume-rw/abort': 'machine data plane — durable reservation row and gateway metrics',
-  'hosts.ts:POST:/:id/shared-volume-rw/recover': 'machine data plane — read-only recovery of durable reservation rows',
-  'hosts.ts:POST:/:id/shared-volume-rw/close': 'machine data plane — durable attachment row and gateway metrics',
+  // Volumes v1 host channel: vold and the gateway, per commit / per report.
+  // The commits they create are rows in volume_commits, author and all.
+  'hosts.ts:POST:/:id/vol/intents': 'machine channel — per commit, before its blocks upload',
+  'hosts.ts:POST:/:id/vol/intents/:intentId/release': 'machine channel — per abandoned commit',
+  'hosts.ts:POST:/:id/vol/commits': 'machine channel — every volume commit, up to every few seconds per mount; recorded in volume_commits',
+  'hosts.ts:POST:/:id/vol/mounts/:mountId/head': 'machine channel — a read-only long-poll; POST only for helpers that only post',
+  'hosts.ts:POST:/:id/vol/mounts/:mountId/report': 'machine channel — mount state reports',
+  'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
+  'hosts.ts:POST:/:id/vol/commits/:commitId/meta-flushed': 'machine channel — a commit\'s inline metadata reached S3; recorded as volume_commits.meta_flushed',
+  'hosts.ts:POST:/:id/vol/blocks/flushed': 'machine channel — fast-acked blocks reached S3; recorded by deleting their volume_pending_blocks rows',
+  // Volume data-plane traffic from a user credential.
+  'volumes.ts:POST:/:v/heartbeat': 'a temporary volume\'s keep-alive every 30 s; one row each would bury the log',
+  'volumes.ts:PUT:/:v/files/upload/:uploadId/blocks/:sha': 'one request per MiB of an upload; the plan and the commit are audited',
   'cacheNodes.ts:POST:/:id/heartbeat': 'machine channel — every 5s per cache node; state and counters are retained on cache_nodes',
   // Enrollment install-progress breadcrumbs, ticked once per stage as the
   // box's oneshot works through the install (inventory -> disk prep -> TLS ->
@@ -70,20 +69,6 @@ const EXEMPT: Record<string, string> = {
   // actor. One audit row per tick would bury the log for a stage list that's
   // already fully retained on cache_node_bootstrap_tokens.install_stage.
   'cacheNodes.ts:POST:/enrollment/stage': 'machine channel — install-progress ticks; retained on cache_node_bootstrap_tokens.install_stage',
-  // The storage fleet's two machine channels, exempt on exactly the reasoning
-  // the cache fleet's are. The heartbeat is the control channel — every node
-  // beats continuously and the full state, counters and depool decision are
-  // retained on storage_nodes, so a row per beat would bury every human action
-  // in the log while adding nothing the row does not already hold.
-  'storageNodes.ts:POST:/:id/heartbeat': 'machine channel — continuous per storage node; state and counters are retained on storage_nodes',
-  // Install-progress breadcrumbs, ticked once per stage as the box's oneshot
-  // works through the install (inventory -> disk prep -> register). A machine
-  // channel bearing the one-time stok, not a user actor, and the whole stage
-  // list is already retained on storage_node_bootstrap_tokens.install_stage.
-  // Every OTHER mutating route in that file audits, enrollment/inventory and
-  // plan approval included — those are the ones an operator has to be able to
-  // answer for.
-  'storageNodes.ts:POST:/enrollment/stage': 'machine channel — install-progress ticks; retained on storage_node_bootstrap_tokens.install_stage',
   // POST only because it carries a batch of ids in the body. It reads the
   // canonical egress policy for sandboxes the calling host already runs and
   // mutates nothing; a row per recovery batch would bury the log for a
@@ -94,12 +79,13 @@ const EXEMPT: Record<string, string> = {
   // of file ops; auditing each would bury the control-plane events. This is the
   // same boundary NET_SKIP draws in audit.ts — keep the two in agreement.
   'sandboxes.ts:PUT:/:id/files': 'data-plane file I/O — see NET_SKIP',
+  // Same handler and the same boundary as the write above — it differs only in
+  // which verb the guest is asked for (replace_file rather than write_file),
+  // and NET_SKIP's /files\b already covers the path.
+  'sandboxes.ts:PUT:/:id/files/atomic': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:DELETE:/:id/files': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/mkdir': 'data-plane file I/O — see NET_SKIP',
   'sandboxes.ts:POST:/:id/files/replace': 'data-plane file I/O — see NET_SKIP',
-  'sandboxes.ts:POST:/:id/share/mkdir': 'data-plane share I/O — see NET_SKIP',
-  'sandboxes.ts:POST:/:id/share/put': 'data-plane share I/O — see NET_SKIP',
-  'sandboxes.ts:DELETE:/:id/share/delete': 'data-plane share I/O — see NET_SKIP',
   
   // ── Unauthenticated public form: no AuthCtx to attribute, and org_id-NULL
   // rows from anonymous spam are worse than no rows (audit.ts agrees).
@@ -116,6 +102,8 @@ const EXEMPT: Record<string, string> = {
  *  are audited — listing them here records WHERE, so the next reader does not
  *  re-investigate and does not "fix" them by adding a second audit call. */
 const AUDITED_VIA_HELPER: Record<string, string> = {
+  'admin.ts:POST:/archive-tarballs/reap': 'reapRoute() audits admin.archive_tarballs_reaped (sync) for dry and live runs',
+  'admin.ts:POST:/archived-backups/reap': 'reapRoute() audits admin.archived_backups_reaped (sync) for dry and live runs',
   'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
   'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
@@ -132,9 +120,9 @@ const BASELINE = new Set<string>([]);
 
 /** Split a route file into (method, path, body) per mutating handler.
  *  Paren-matched from the route call itself, so it handles BOTH a block body
- *  (`async (c) => { … }`) and an expression body (`(c) => shareDispatch(c, …)`)
- *  — the share routes use the latter, and brace-matching alone walked past the
- *  end of the call into the next handler. String- and comment-aware, so a
+ *  (`async (c) => { … }`) and an expression body (`(c) => putSandboxFile(c, …)`)
+ *  — the file upload routes use the latter, and brace-matching alone walked
+ *  past the end of the call into the next handler. String- and comment-aware, so a
  *  bracket inside a message or a regex literal cannot end a handler early. */
 function handlers(src: string): Array<{ method: string; path: string; body: string }> {
   const out: Array<{ method: string; path: string; body: string }> = [];

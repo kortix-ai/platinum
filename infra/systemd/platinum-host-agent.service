@@ -47,12 +47,6 @@ KillMode=process
 #   PT_S3_SECRET_KEY=…
 #   PT_S3_REGION=fr-par
 #   PT_S3_PREFIX=prod
-#   PT_VOLUME_S3_ENDPOINT=…                  (optional, Shared Volumes only)
-#   PT_VOLUME_S3_REGION=…
-#   PT_VOLUME_S3_BUCKET=…
-#   PT_VOLUME_S3_PREFIX=…                    (must not overlap CAS prefix)
-#   PT_VOLUME_S3_ACCESS_KEY=…
-#   PT_VOLUME_S3_SECRET_KEY=…
 #   PT_L2_ISOLATION=enforce                  (audit|enforce, default audit)
 #     Layer-2 anti-spoof on the sandbox bridge. In `audit` it reports and does
 #     not drop, so a guest can forge another guest's source address. The egress
@@ -69,7 +63,6 @@ KillMode=process
 # (the second one wins if both exist).
 EnvironmentFile=-/etc/platinum/host.env
 EnvironmentFile=-/etc/platinum/host.env
-EnvironmentFile=-/etc/platinum/juicefs.env
 
 # ── Plaintext-never-hits-disk ───────────────────────────────────────────────
 # The egress proxy holds decrypted secret values in process memory in order to
@@ -82,8 +75,8 @@ EnvironmentFile=-/etc/platinum/juicefs.env
 #   MemorySwapMax=0 — anonymous pages holding plaintext must never be written to
 #                     swap. Requires cgroup v2 (Ubuntu 22.04+ default).
 #
-# Scope note: cloud-hypervisor and virtiofsd are spawned as transient scopes
-# under pt-vms.slice (cmd/host-agent/cgroup.go), so neither limit reaches guest
+# Scope note: cloud-hypervisor is spawned as a transient scope under
+# pt-vms.slice (cmd/host-agent/cgroup.go), so neither limit reaches guest
 # RAM on a correctly provisioned host. On a host where pt-vms.slice is absent
 # the isolation self-disables and CH inherits this cgroup, so guest memory would
 # stop swapping too — such hosts are already cordoned out of new placement by

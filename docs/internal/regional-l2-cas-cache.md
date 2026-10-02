@@ -96,7 +96,7 @@ that behavior in the first version.
 
 | Layer | Stores | Purpose | Authoritative |
 | --- | --- | --- | --- |
-| Running sandbox storage | Rootfs, local volumes, warm state | Live I/O | Yes, while live |
+| Running sandbox storage | Rootfs, warm state | Live I/O | Yes, while live |
 | Compute-host L1 | CAS chunks and materialized files | Fastest local reuse | No |
 | Regional L2 | Immutable encoded CAS objects | Shared regional reuse | No |
 | Object Storage | CAS chunks, manifests, snapshots, archives, backups, build objects | Durable cross-host storage | Yes |

@@ -18,6 +18,53 @@ need a migrated database, and host tests need Linux capabilities.
 7. Tag and delete every live resource. Treat cleanup proof as an assertion.
 8. Never default a mutating suite to Production.
 
+## Running everything against a region
+
+A second region is the case none of the offline or integration tiers can see:
+they have one database, one bucket and one control plane. Everything below runs
+against a live deployment and is how `us-east` was actually shaken out.
+
+```bash
+# the whole product surface, through one region's API
+PT_API=https://us-east.api.platinum.dev PT_KEY=<admin token> \
+  PT_TEMPLATE=<a template resident there> verify/feature-matrix-e2e.sh
+
+# what makes a REGION a region: in-region image build, foreign-template
+# handling, fleet-wide listing, its own health gauges
+PT_API=... PT_KEY=... verify/region-e2e.sh
+
+# credentials, proved from the ORIGIN's own log rather than a response
+bash verify/origin-fixture.sh install <host-ssh-target>
+ADMIN_TOKEN=<token> PT_API=... PT_HOST_SSH=<host> PT_TEMPLATE=... \
+  verify/secrets-live-e2e.sh
+bash verify/origin-fixture.sh remove <host-ssh-target>
+
+# manual tier: cut the region off from its home database and watch it serve
+PT_API=... PT_KEY=... PT_CP_SSH=<cp-ssh-target> PT_TEMPLATE=... \
+  verify/region-outage-e2e.sh
+```
+
+Three things are worth knowing before the first run.
+
+**A template is not a given.** These suites default to production's template
+names, which do not exist in a new region. Pass `PT_TEMPLATE`, or let
+`region-e2e.sh` build one from an image — that is one of the things it proves.
+
+**The template decides what the guest can do.** A minimal image has no `wget`,
+no `python3`, no daemon to expose, and every probe that needs one reads as a
+failure of the platform rather than of the fixture. `secrets-live-e2e.sh` now
+picks whatever HTTP client the guest actually has; the feature matrix still
+expects a template with a real userland.
+
+**The secret proof needs an origin, and the origin needs the host's trust.**
+`origin-fixture.sh` installs an HTTPS listener, puts its certificate in the
+host's trust store and its name in the host's `/etc/hosts` — the egress proxy
+resolves and verifies on the way out, so both are load-bearing. The host agent
+caches the trust store at startup, so a certificate installed after it started
+is not trusted until it restarts. Always run `remove` afterwards: a test
+certificate left in a host's trust store is a standing trust decision nobody
+made.
+
 ## Commands
 
 ```bash
@@ -41,6 +88,39 @@ PT_QA_API_KEY=<dedicated QA organization key>
 
 The runner rejects other live API URLs. It never reads a personal CLI profile.
 Fleet-chaos suites additionally require `PT_ALLOW_FLEET_CHAOS=1`.
+
+### Cross-client live regression gate
+
+`bun tests/test.ts run client-surface-live` uses the same real QA guest through
+the TypeScript SDK, Python sync/async SDKs, CLI subprocesses and MCP stdio. It
+checks binary/ranged files, atomic replacement, watches, managed process streams,
+PTY resize, preview token enforcement, origin-observed secret substitution,
+HTTPS webhook lifecycle delivery/HMAC and volume commits/mounts. Failures are retained while independent checks continue;
+resource deletion is asserted before exit.
+
+Prerequisites: install/build `packages/sdk-ts`, install `packages/cli` and
+`packages/mcp`, and install `packages/sdk-py` in an isolated Python environment.
+`PT_PYTHON` selects that environment's interpreter. By default the suite builds
+and deletes a fresh Python template with the current guest agent. `PT_TEMPLATE`
+can select a ready rich template with Python and current process/volume support.
+Volumes must be enabled for the QA organization.
+The expiring QA key must be attributed to that organization's owner/admin;
+userless full-scope keys intentionally cannot manage tenant secrets.
+
+The full client suite passed on Development `574f75e94cf3` on 2026-09-27
+(`qa-client-surface-1790548109097`), including preview revocation, origin-observed
+secrets, signed lifecycle webhooks and gateway/guest volume persistence. The
+run's failures and repairs are recorded in #1310, #1312 and #1313. This dated
+proof does not replace the exact-SHA gate for later releases.
+The suite does not change operator feature flags. An operator-scoped temporary
+fixture must restore its original flags and QA override, with an independent
+rollback deadline. Disabled features are failures, never silent passes.
+
+`PT_E2E_RECEIPT` optionally writes the resource IDs and individual check results.
+Credentials stay in environment variables; signed preview tokens and dummy
+secret values are redacted from failures. TypeScript requests and the published
+sandbox origin are checked against Development, catching cross-lane `api_url` regressions before sending
+credentials elsewhere. The CLI uses an isolated temporary home/config directory.
 
 ## Adding a feature
 

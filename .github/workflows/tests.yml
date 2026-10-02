@@ -14,9 +14,13 @@ name: Tests
 #   mcp  — packages/mcp tool + anti-drift suite.
 #   cli  — packages/cli command suite. These tests existed but nothing ran
 #          them, so a red CLI change could merge unnoticed.
+#   web-unit — apps/web unit suite. Same hole: quality.yml lints and typechecks it,
+#          but the dashboard pages are @ts-nocheck so neither could see a break.
 #   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
 #          shipped) + tests with -race. Host-only integration tests self-skip
 #          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
+#   infra-sh — infra/test/*.test.sh: the deploy scripts, host installers and the
+#          Caddy sandbox edge. 48 suites, of which CI ran one.
 #   test-guards — fast repo grep: fails on committed focused tests
 #          ((test|it|describe).only in *.test.ts). Go t.Skip is fine.
 # Each test job tees its output to a log and uploads it as an artifact on
@@ -26,6 +30,7 @@ name: Tests
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
   # No standalone `push: [main]`: on a push to main this suite runs exactly once,
   # as the workflow_call gate inside deploy-cp.yml (which needs: tests before it
   # deploys). Running it here too would double every main-push run. PRs cover
@@ -35,21 +40,22 @@ on:
 concurrency:
   # github.workflow is the CALLER's name on workflow_call runs, so a
   # standalone push run and a deploy-gating run never share a group.
-  group: tests-${{ github.workflow }}-${{ github.ref }}
+  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
   cancel-in-progress: true
 
 jobs:
   test-guards:
+    if: &pr_checks >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
+       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      # This job RUNS bun (the JuiceFS verifier guards below execute `bun test`,
-      # and one shell guard drives a runner that requires it), and it had no
-      # toolchain. So that step could not pass on any branch, in any run, since
-      # the day it was added — the exact failure it was written to prevent, one
-      # level up. Pinned to the same version as the suites: 'latest' would let a
-      # bun point-release turn a BLOCKING job red with no repo change.
+      # Some infra shell guards drive `bun test` or a bun runner. Pinned to the
+      # same version as the suites: 'latest' would let a bun point-release turn
+      # a BLOCKING job red with no repo change.
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.3.14 }
       - name: no committed focused tests (.only)
@@ -69,6 +75,10 @@ jobs:
             exit "$rc" # real grep error
           fi
           echo "test-guards: clean"
+      - name: CI runner lifecycle
+        run: bun test infra/ci
+      - name: Independent CI expiration guards
+        run: python3 -m unittest discover -s infra/ci -p '*_test.py'
       - name: host deployment guards
         run: |
           bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
@@ -92,39 +102,6 @@ jobs:
           done
           [ "$ran" -gt 0 ] || { echo "::error::no infra shell tests were discovered — the glob is wrong"; exit 1; }
           echo "host deployment guards: $ran suite(s) passed"
-      - name: scoped JuiceFS verifier guards
-        # DISCOVERED, never listed. A hardcoded list is a silent opt-out: two of
-        # these suites (the Development runner's source guard and the local
-        # lifecycle driver's, 366 lines between them) shipped with no CI entry
-        # at all and had therefore never run anywhere. A test that never runs is
-        # worse than no test, because it reads as coverage. Every guard below is
-        # source-only or fixture-only — no Development tokens, no network, no
-        # host — so discovery cannot drag a live-rig suite into this job.
-        run: |
-          set -euo pipefail
-          # Say it here, once, rather than letting it surface 100 lines deep in
-          # a runner as "required local tool missing: bun" — which reads as a
-          # defect in the runner instead of a missing toolchain in this job.
-          command -v bun >/dev/null || { echo "::error::bun is not installed in the test-guards job; the JuiceFS verifier guards cannot run"; exit 1; }
-          python3 -m unittest discover -s verify -p 'test_*.py'
-          bash -n verify/juicefs-outage-vm/*.sh
-          ran=0
-          for t in verify/juicefs-outage-vm/test-*.sh verify/juicefs-*.test.sh; do
-            [ -e "$t" ] || continue
-            echo "--- $t"
-            bash "$t" || exit 1
-            ran=$((ran+1))
-          done
-          [ "$ran" -ge 3 ] || { echo "::error::only $ran JuiceFS shell guards were discovered — the glob is wrong"; exit 1; }
-          ts=0
-          for t in verify/juicefs-*.test.ts; do
-            [ -e "$t" ] || continue
-            echo "--- $t"
-            bun test "$t" || exit 1
-            ts=$((ts+1))
-          done
-          [ "$ts" -ge 1 ] || { echo "::error::no JuiceFS verifier bun suites were discovered — the glob is wrong"; exit 1; }
-          echo "JuiceFS verifier guards: $ran shell + $ts bun suite(s) passed"
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
   #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;
@@ -134,6 +111,7 @@ jobs:
   #              or misconfigured DB reds this job there — the harness itself just
   #              warns-and-skips (see src/test/integration.ts).
   api-unit:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -164,6 +142,7 @@ jobs:
           retention-days: 14
 
   api-int:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
@@ -189,10 +168,6 @@ jobs:
       PT_INT_S3_BUCKET: pt-int
       PT_INT_S3_ACCESS_KEY: platinum
       PT_INT_S3_SECRET_KEY: platinum-int-secret
-      # The two JuiceFS absence-evidence suites run in their own databases
-      # below, not in this sweep's DB — see that step for why.
-      PT_ABSENCE_ROUTE_DB: platinum_test_absence_route
-      PT_ABSENCE_COLLECTOR_DB: platinum_test_absence_collector
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -215,9 +190,20 @@ jobs:
           done
       - name: Start MinIO (a real S3 for the suites that write object storage)
         run: |
-          docker run -d --name minio -p 19000:9000 -e MINIO_ROOT_USER=platinum -e MINIO_ROOT_PASSWORD=platinum-int-secret quay.io/minio/minio server /data >/dev/null
-          for i in $(seq 1 60); do curl -sf http://127.0.0.1:19000/minio/health/live >/dev/null && break; sleep 1; done
-          docker run --rm --network host --entrypoint sh quay.io/minio/mc -c "mc alias set m http://127.0.0.1:19000 platinum platinum-int-secret >/dev/null && mc mb --ignore-existing m/pt-int >/dev/null && echo 'minio: bucket pt-int ready'"
+          # The step speaks plain S3 (SigV4 via curl) with the job's PT_INT_S3_*
+          # settings, so any S3-compatible server can take this image's place.
+          # MinIO withdrew its public images and binaries on 2026-09-24 (quay.io
+          # 401, docker.io repository deleted, dl.min.io 410); this is Bitnami's
+          # frozen MinIO build, pinned by digest.
+          # Host networking: CI sandboxes run Docker without bridge networking.
+          docker run -d --name minio --label platinum.ci.service=1 --network host \
+            -e MINIO_ROOT_USER="$PT_INT_S3_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$PT_INT_S3_SECRET_KEY" \
+            --entrypoint minio bitnamilegacy/minio:2025.7.23-debian-12-r5@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20 \
+            server --address :19000 --console-address :19001 /bitnami/minio/data >/dev/null
+          s3() { curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user "$PT_INT_S3_ACCESS_KEY:$PT_INT_S3_SECRET_KEY" "$@"; }
+          for _ in $(seq 60); do s3 -X PUT "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null && break; sleep 1; done
+          s3 -I "$PT_INT_S3_ENDPOINT/$PT_INT_S3_BUCKET" >/dev/null || { docker logs minio 2>&1 | tail -20; exit 1; }
+          echo "s3: bucket $PT_INT_S3_BUCKET ready"
       - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
         run: |
@@ -228,25 +214,6 @@ jobs:
           n=$(find src scripts -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
           find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-int.log"
-      - name: absence-evidence suites (one empty database each)
-        working-directory: apps/api
-        # Both suites assert over recovery evidence that is immutable by design
-        # and never cleared by a test. The collector refuses to start unless its
-        # database has none; the route suite writes epochs and evidence rows that
-        # break nine downstream suites if left in a shared DB (measured: 22
-        # failures). So each gets its own database instead of a weakened guard.
-        # Until 2026-09-07 both were gated on a hand-made dated database name, so
-        # they skipped in silence and this intake path shipped with no CI cover.
-        run: |
-          set -euo pipefail
-          for db in "$PT_ABSENCE_ROUTE_DB" "$PT_ABSENCE_COLLECTOR_DB"; do
-            PGPASSWORD=platinum createdb -h localhost -U platinum "$db"
-            DATABASE_URL="postgres://platinum:platinum@localhost:5432/$db" bun run db:migrate
-          done
-          DATABASE_URL="postgres://platinum:platinum@localhost:5432/$PT_ABSENCE_ROUTE_DB" \
-            PT_ABSENCE_ROUTE_DB_TEST=1 bun test src/api/hosts.juicefsRecoveryAbsence.int.test.ts
-          DATABASE_URL="postgres://platinum:platinum@localhost:5432/$PT_ABSENCE_COLLECTOR_DB" \
-            PT_ABSENCE_COLLECTOR_DB_TEST=1 bun test src/juicefsRecoveryAbsenceCollector.int.test.ts
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -256,6 +223,7 @@ jobs:
           retention-days: 14
 
   edge:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -277,6 +245,7 @@ jobs:
           retention-days: 14
 
   sdk:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -306,6 +275,7 @@ jobs:
           retention-days: 14
 
   mcp:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -332,6 +302,7 @@ jobs:
           retention-days: 14
 
   cli:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -364,7 +335,79 @@ jobs:
           path: ${{ runner.temp }}/cli-tests.log
           retention-days: 14
 
+  # apps/web's 256 tests existed and NOTHING ran them: quality.yml does lint and
+  # typecheck only, and page.tsx + the admin pages are @ts-nocheck, so typecheck
+  # cannot see them either. A red web change merged unnoticed — the same hole
+  # this file already closed for the cli, for the same reason.
+  # NOT `web:` — quality.yml already publishes a check by that name (its
+  # lint+typecheck step), and two checks with one name is unreadable on the PR:
+  # a red quality run and a green test run both appear as "web".
+  web-unit:
+    if: *pr_checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: apps/web unit tests
+        working-directory: apps/web
+        run: |
+          set -o pipefail
+          bun install
+          bun test test 2>&1 | tee "$RUNNER_TEMP/web-tests.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-test-logs
+          path: ${{ runner.temp }}/web-tests.log
+          retention-days: 14
+
+  # infra/test holds 48 shell suites over the deploy scripts, the host
+  # installers and the Caddy sandbox edge, and CI ran exactly ONE of them
+  # (secret-gate, from secret-scan.yml). The other 47 were dead letters: the
+  # sandbox-edge suite asserted that a main Caddyfile serving the bare wildcard
+  # should be left alone, which skipped the *.<region>.<domain> blocks entirely
+  # — staging served *.sbx-staging.platinum.dev while every regional preview URL
+  # answered "tlsv1 alert internal error", and no run could have said so. Same
+  # hole as cli and web-unit above, third instance.
+  # Each suite exits nonzero on a failed claim; the loop reports every file and
+  # fails the job if any did, so one red suite cannot hide behind the others.
+  infra-sh:
+    if: *pr_checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # Some suites drive `bun test` or a bun runner; pinned like every other job.
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: infra shell suites
+        run: |
+          set -o pipefail
+          {
+            ok=0; bad=0; failed=""
+            for f in infra/test/*.test.sh; do
+              printf '\n=== %s ===\n' "$f"
+              # </dev/null: at least one suite reads stdin (deploy-cache-nodes
+              # blocks forever on an inherited one) and no suite needs input.
+              if bash "$f" </dev/null; then printf 'OK   %s\n' "$f"; ok=$((ok+1))
+              else rc=$?; printf 'FAIL %s (exit %s)\n' "$f" "$rc"; bad=$((bad+1)); failed="$failed $f"; fi
+            done
+            printf '\ninfra shell suites: %s passed, %s failed\n' "$ok" "$bad"
+            [ "$bad" -eq 0 ] || { printf 'failed:%s\n' "$failed"; exit 1; }
+          } 2>&1 | tee "$RUNNER_TEMP/infra-sh.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: infra-sh-logs
+          path: ${{ runner.temp }}/infra-sh.log
+          retention-days: 14
+
   go:
+    if: *pr_checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -389,7 +432,9 @@ jobs:
           # drags in cgo fails HERE, not at the health-gated host roll. The race
           # detector needs cgo, so only the build is static; the test run isn't.
           CGO_ENABLED=0 go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
-          go test -race ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # Bound package/compiler concurrency on the shared CI VM; retain the
+          # race detector and every package (vold's block tests are memory-heavy).
+          GOMAXPROCS=2 go test -race -p 2 ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above

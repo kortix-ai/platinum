@@ -1,4 +1,0 @@
-9	FAIL	enospc=0 remounted_ro=0 canary_before=47aef78024b28fc2701f5d4ddfc567163023677e20ed3916ce50e0d139793a29 canary_after=47aef78024b28fc2701f5d4ddfc567163023677e20ed3916ce50e0d139793a29
-10	FAIL	2500 creates against a 2000-inode quota produced no error (created=) — the quota did not bind
-11	PASS	3 creates with one key returned the same id vol_01M2VWPSQNS9FQRE7Q6QTYEK8T and exactly 1 volume exists; a keyless create was refused with HTTP 400 and a different key with the same name with HTTP 409
-12	PASS	3 identical attaches produced 1 attachment row (vatt_a8e369f113f630f5f00ef72072bf01f99c546930); 3 identical detaches left 0 live rows ()

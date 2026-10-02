@@ -41,6 +41,9 @@ func caseBody(t *testing.T, src, op string) string {
 	if end := strings.Index(rest, "\n\tcase \""); end >= 0 { // next case at the same indent
 		rest = rest[:end]
 	}
+	if end := strings.Index(rest, "\n\tdefault:"); end >= 0 { // last case before the default
+		rest = rest[:end]
+	}
 	return rest
 }
 

@@ -48,12 +48,18 @@ type Server struct {
 	// writeSlots bounds how many PUT-method requests may occupy the data plane
 	// at once, so a write flood can never hold the slots reads need. See
 	// requireDataAuth.
-	writeSlots  chan struct{}
-	writeLimit  int64
-	putSlotWait time.Duration
-	putMu       sync.Mutex
-	putPending  map[string]struct{}
-	serveData   atomic.Bool
+	writeSlots chan struct{}
+	writeLimit int64
+	// volWriteSlots is the volume class's share of write admission, at most
+	// half of it. A volume commit storm and a template-snapshot upload burst
+	// then each keep the other's fills flowing instead of one class holding
+	// every write slot the node has.
+	volWriteSlots chan struct{}
+	volWriteLimit int64
+	putSlotWait   time.Duration
+	putMu         sync.Mutex
+	putPending    map[string]struct{}
+	serveData     atomic.Bool
 	// localRefusal is a node-side reason to refuse serving that OUTRANKS the
 	// control plane's serve_data. SetServeData is called on every heartbeat,
 	// so a one-shot SetServeData(false) at boot survives about five seconds
@@ -108,6 +114,12 @@ type Server struct {
 	rejectedData  atomic.Uint64
 	activeWrites  atomic.Int64
 	peakWrites    atomic.Int64
+
+	// The volume class's own view of the same traffic (a subset of the totals
+	// above), so a volume regression is visible without template noise.
+	volGets, volHits, volMisses, volPuts atomic.Uint64
+	volBytesServed, volBytesStored       atomic.Uint64
+	rejectedVolPuts                      atomic.Uint64
 }
 
 // ServerMetrics is what leaves the box on the node heartbeat. The write-path
@@ -178,6 +190,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		putLimit:       int64(cfg.MaxConcurrentPuts),
 		writeSlots:     make(chan struct{}, writeAdmission),
 		writeLimit:     int64(writeAdmission),
+		volWriteSlots:  make(chan struct{}, max(1, writeAdmission/2)),
+		volWriteLimit:  int64(max(1, writeAdmission/2)),
 		putSlotWait:    cfg.PutSlotWait,
 		putPending:     make(map[string]struct{}),
 	}
@@ -236,6 +250,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/readyz", s.ready)
 	mux.HandleFunc("/metrics", loopbackOnly(s.metrics))
 	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
+	mux.HandleFunc("/v1/pins/", s.requireDataAuth(s.unpin))
 	return securityHeaders(mux)
 }
 
@@ -317,6 +332,17 @@ func (s *Server) requireDataAuth(next http.HandlerFunc) http.HandlerFunc {
 				w.Header().Set("Retry-After", "1")
 				http.Error(w, "too many concurrent cache writes", http.StatusServiceUnavailable)
 				return
+			}
+			if isVolClass(r) {
+				select {
+				case s.volWriteSlots <- struct{}{}:
+					defer func() { <-s.volWriteSlots }()
+				default:
+					s.rejectPut(&s.rejectedVolPuts)
+					w.Header().Set("Retry-After", "1")
+					http.Error(w, "too many concurrent volume cache writes", http.StatusServiceUnavailable)
+					return
+				}
 			}
 		}
 		// Bound the whole authenticated data plane before parsing or verifying
@@ -408,8 +434,43 @@ func (s *Server) chunk(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// PinUntilHeader on a volume-class PUT keeps the object from eviction until
+// the given unix time (at most MaxPinFor ahead).
+const PinUntilHeader = "X-Platinum-Pin-Until"
+
+// unpin serves DELETE /v1/pins/<sha>: the writer's S3 copy exists, so the
+// object may be evicted like any other.
+func (s *Server) unpin(w http.ResponseWriter, r *http.Request) {
+	sha := strings.TrimPrefix(r.URL.Path, "/v1/pins/")
+	if !ValidSHA256(sha) || strings.Contains(sha, "/") {
+		http.Error(w, "invalid chunk id", http.StatusBadRequest)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "DELETE")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isVolClass(r) {
+		http.Error(w, "only volume blocks are pinned", http.StatusBadRequest)
+		return
+	}
+	s.store.Unpin(sha)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func isVolClass(r *http.Request) bool { return r.Header.Get(cacheClassHeader) == VolCacheClass }
+
+// countVol bumps a volume-class counter for a volume-class request.
+func countVol(r *http.Request, c *atomic.Uint64, n uint64) {
+	if isVolClass(r) {
+		c.Add(n)
+	}
+}
+
 func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.gets.Add(1)
+	countVol(r, &s.volGets, 1)
 	select {
 	case s.getSlots <- struct{}{}:
 		active := s.activeGets.Add(1)
@@ -430,6 +491,7 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			s.misses.Add(1)
+			countVol(r, &s.volMisses, 1)
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
@@ -439,6 +501,7 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	defer f.Close()
 	s.hits.Add(1)
+	countVol(r, &s.volHits, 1)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
@@ -457,14 +520,35 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		return
 	}
 	s.bytesServed.Add(uint64(n))
+	countVol(r, &s.volBytesServed, uint64(n))
 }
 
 func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.puts.Add(1)
+	countVol(r, &s.volPuts, 1)
 	if ct := r.Header.Get("Content-Type"); ct != "application/octet-stream" {
 		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "content type must be application/octet-stream", http.StatusUnsupportedMediaType)
 		return
+	}
+	// A fast-acked volume commit pins what it writes until its S3 copy
+	// exists. Taken before the write, so no eviction can slip in between.
+	if v := r.Header.Get(PinUntilHeader); v != "" {
+		if !isVolClass(r) {
+			http.Error(w, "only volume blocks can be pinned", http.StatusBadRequest)
+			return
+		}
+		sec, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || sec <= 0 {
+			http.Error(w, "bad pin time", http.StatusBadRequest)
+			return
+		}
+		if err := s.store.Pin(sha, time.Unix(sec, 0)); err != nil {
+			s.rejectPut(&s.rejectedVolPuts)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if r.ContentLength > s.store.maxObjectBytes {
 		s.rejectPut(&s.rejectedPutMedia)
@@ -514,6 +598,7 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	if created {
 		s.bytesStored.Add(uint64(size))
+		countVol(r, &s.volBytesStored, uint64(size))
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
@@ -649,6 +734,13 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"platinum_regional_cache_bytes_stored_total", s.bytesStored.Load()},
 		{"platinum_regional_cache_put_coalesced_total", s.coalescedPuts.Load()},
 		{"platinum_regional_cache_evictions_total", st.Evictions},
+		{"platinum_regional_cache_vol_get_requests_total", s.volGets.Load()},
+		{"platinum_regional_cache_vol_hits_total", s.volHits.Load()},
+		{"platinum_regional_cache_vol_misses_total", s.volMisses.Load()},
+		{"platinum_regional_cache_vol_put_requests_total", s.volPuts.Load()},
+		{"platinum_regional_cache_vol_put_rejected_total", s.rejectedVolPuts.Load()},
+		{"platinum_regional_cache_vol_bytes_served_total", s.volBytesServed.Load()},
+		{"platinum_regional_cache_vol_bytes_stored_total", s.volBytesStored.Load()},
 	}
 	for _, m := range metrics {
 		_, _ = fmt.Fprintf(w, "%s %d\n", m.name, m.value)
@@ -697,4 +789,5 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_active %d\n", s.activeWrites.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_peak %d\n", s.peakWrites.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_limit %d\n", s.writeLimit)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_vol_write_limit %d\n", s.volWriteLimit)
 }

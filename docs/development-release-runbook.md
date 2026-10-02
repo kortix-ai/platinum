@@ -35,9 +35,9 @@ GitHub Environment deployment policies bind:
 - `Staging` to `staging`;
 - `Production` to `prod`.
 
-`main` requires a pull request and required checks. `main`, `staging`, and
-`prod` block deletion and force-pushes. The release branches must remain a
-single fast-forward history.
+`main` requires a pull request and resolved review threads. PR checks are optional and advisory.
+`main`, `staging`, and `prod` block deletion and force-pushes.
+The release branches remain a single fast-forward history.
 
 ## First-time setup
 
@@ -93,6 +93,39 @@ When an application or deployment change merges, the `main` push starts:
 
 Vercel separately builds the `main` web commit for `dev.platinum.dev`.
 
+### Platinum CI execution
+
+The Platinum controller runs workflow YAML in disposable Development sandboxes and posts `Platinum / …` commit statuses.
+Add `ready-for-test` to a non-draft PR to run its checks.
+Pushes rerun checks while that label remains.
+Remove the label or convert to draft to cancel checks and reclaim the guest.
+
+Remove and re-add the label to retry the same commit.
+Wait one controller poll between removal and addition, normally 30 seconds.
+Unlabelled PRs allocate no sandbox, and PR results do not block merging.
+Deployment tests remain mandatory for all three lanes.
+
+This execution path is independent of GitHub Actions billing.
+Each PR/commit run shares one guest.
+Independent PR checks use two executor lanes with separate tool caches; all
+service-backed jobs share one sequential lane with fresh per-job containers.
+Matrix legs stay sequential within each lane. Deployments retain their dependency
+graph and sequential executor.
+
+Use the repository's `PLATINUM_CI_URL` and provide `PLATINUM_CI_TOKEN` through
+the process environment. Never place the token in a command argument. Dispatch
+and wait for an exact deployment with:
+
+```bash
+node infra/ci/dispatch.mjs --workflow deploy-cp.yml --ref main --sha <full-sha> --wait
+```
+
+The returned `/runs/<id>` receipt binds the workflow, branch and SHA to its
+conclusion; `/logs/<id>` holds the execution log. A branch update or an accepted
+dispatch is not deployment proof. Controller setup, lane credential mirroring,
+backup opt-out bootstrap order and independent physical cleanup verification
+are documented in [`infra/ci/README.md`](../infra/ci/README.md).
+
 ## Promote Development to Staging
 
 Promote a known `main` SHA. Blank `sha` means the current `main` head.
@@ -100,8 +133,7 @@ Promote a known `main` SHA. Blank `sha` means the current `main` head.
 ```bash
 git fetch origin
 target="$(git rev-parse origin/main)"
-gh workflow run promote-staging.yml --ref main -f sha="$target"
-gh run list --workflow promote-staging.yml --limit 5
+node infra/ci/dispatch.mjs --workflow promote-staging.yml --ref main --input "sha=$target" --wait
 ```
 
 The workflow checks that the target belongs to `main`, fast-forwards `staging`,
@@ -119,13 +151,12 @@ Do not continue to Production until:
 ## Promote Staging to Production
 
 Production can only receive a commit already on `staging`. Dispatch this
-workflow from the `prod` ref so GitHub applies the Production environment gate.
+workflow from the `prod` ref so it selects the Production lane and credentials.
 
 ```bash
 git fetch origin
 target="$(git rev-parse origin/staging)"
-gh workflow run promote-prod.yml --ref prod -f sha="$target"
-gh run list --workflow promote-prod.yml --limit 5
+node infra/ci/dispatch.mjs --workflow promote-prod.yml --ref prod --input "sha=$target" --wait
 ```
 
 The workflow fast-forwards `prod`, dispatches `deploy-cp.yml` on `prod`, binds
@@ -162,15 +193,6 @@ The deploy renders the selected ciphertext profile to `/etc/platinum.env`,
 applies both migration systems, and starts the inactive color. It only swaps
 traffic after health and exact-version checks pass. A broken incoming color
 leaves the old color serving.
-
-Normal host binary rolls preserve optional Shared Volume state. A watched
-manual roll selects `shared_volume_mode=configure` to render the complete
-six-key `PT_VOLUME_S3_*` carrier from the lane profile, transfer it root-only,
-merge it into `/etc/platinum/host.env`, and enforce the exact capability
-receipt. `shared_volume_mode=disable` is the only removal path; it requires the
-control-plane feature flag to be off and refuses removal under a live mount.
-Neither path copies the rest of the control-plane environment or enables the RW
-gateway advertisement. Partial configuration fails before a host is touched.
 
 The post-deploy smoke checks:
 
@@ -220,7 +242,8 @@ git rev-list --left-right --count origin/staging...origin/main
 git rev-list --left-right --count origin/prod...origin/staging
 ```
 
-Confirm recent promotions and deployments:
+Confirm each Platinum promotion and deployment from its returned run receipt.
+When using the GitHub Actions fallback, inspect its workflow runs instead:
 
 ```bash
 gh run list --workflow promote-staging.yml --limit 5
@@ -294,6 +317,32 @@ append-only and expand-only. A code rollback must tolerate the migrated schema.
 Retrying `deploy-cp.yml` on the same branch is valid when the code is correct
 and the failure was transient. The workflow still reruns tests, exact-version
 proof, and smoke checks.
+
+### Scoped regional repair
+
+Both deployment workflows accept optional `cp_alias`, naming one alias already
+in the selected GitHub Environment's `CP_HOSTS`. It cannot introduce an arbitrary
+SSH target. Blank retains the full configured CP set; normal promotions still
+deploy every configured CP.
+
+For a regional host repair, also supply explicit `hosts`. Before mutation the
+workflow resolves each fresh host row against the selected CP's **active runtime
+database**, verifies its API origin matches the host configuration, and reads
+back the receipt from that same regional database. A missing/ambiguous owner or
+wrong-region selection fails closed. HA CPs with the same region/origin can share
+the same host row. A full-fleet roll unions inventory across configured CPs.
+
+```bash
+gh workflow run deploy-cp.yml --repo kortix-ai/platinum --ref prod \
+  -f cp_alias=<configured-regional-alias>
+gh workflow run deploy-hosts.yml --repo kortix-ai/platinum --ref prod \
+  -f environment=Production -f cp_alias=<configured-regional-alias> \
+  -f hosts='<regional-host-public-ip>'
+```
+
+Complete the regional public and authenticated smoke, database/region/storage
+identity checks and any changed private-RPC/DNS/TLS proof after the scoped roll;
+the lane's shared public smoke endpoint does not establish regional readiness.
 
 ## Credential handling
 

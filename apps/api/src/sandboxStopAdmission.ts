@@ -1,6 +1,7 @@
-import { and, eq, inArray, isNull, type SQL } from 'drizzle-orm';
-import { sandboxes } from './db/schema';
-import { enqueueHostCommand } from './hostCommandPolicy';
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
+import { sandboxes, hostCommands } from './db/schema';
+import { policyFor, stopVisibilityTimeoutSql } from './hostCommandPolicy';
+import { ulid } from 'ulid';
 import { wakeHost } from './commandWake';
 
 type StopState = 'running' | 'starting';
@@ -22,30 +23,41 @@ export async function claimAndEnqueueSandboxStop(
     extraWhere?: SQL;
   },
 ): Promise<string | null> {
-  const commandId = await database.transaction(async (tx: any) => {
-    const conditions: SQL[] = [
-      eq(sandboxes.id, args.sandboxId),
-      inArray(sandboxes.state, args.fromStates ?? ['running']),
-      isNull(sandboxes.deletedAt),
-    ];
-    if (args.extraWhere) conditions.push(args.extraWhere);
-    const claimed = await tx.update(sandboxes)
-      .set({ state: 'stopping' })
-      .where(and(...conditions))
-      .returning({ id: sandboxes.id, runtime: sandboxes.runtime });
-    if (!claimed.length) return null;
-    return enqueueHostCommand({
-      hostId: args.hostId,
-      sandboxId: args.sandboxId,
-      op: 'sandbox.stop',
-      // The runtime rides along so the host can decide the stop's shape even
-      // when its own memory of the sandbox is gone: a cell stops disk-only
-      // (state is in the bucket) and cold-boots the activated Worker; the host
-      // recognised cells by an in-memory storage identity that a host-agent
-      // restart forgets.
-      payload: { sandboxId: args.sandboxId, runtime: claimed[0].runtime ?? undefined },
-    }, tx);
-  });
-  if (commandId) wakeHost(args.hostId);
-  return commandId;
+  // ONE STATEMENT. This used to be a transaction of five round trips — BEGIN,
+  // the guarded UPDATE, a SELECT of ram_mb for the deadline, the command
+  // INSERT, COMMIT — on the critical path of every stop. A data-modifying CTE
+  // does the same work atomically in one: the claim's RETURNING feeds the
+  // INSERT, so a row that was not in a stoppable state produces no command,
+  // and the deadline is computed from the claimed row's own ram_mb
+  // (stopVisibilityTimeoutSql == stopVisibilityTimeoutS, tested equal).
+  // Payload and policy match what enqueueHostCommand would have written for
+  // 'sandbox.stop': it is a no-tap op, so there is no egress replay to fold in.
+  const conditions: SQL[] = [
+    eq(sandboxes.id, args.sandboxId),
+    inArray(sandboxes.state, args.fromStates ?? ['running']),
+    isNull(sandboxes.deletedAt),
+  ];
+  if (args.extraWhere) conditions.push(args.extraWhere);
+  const policy = policyFor('sandbox.stop');
+  const commandId = `cmd_${ulid()}`;
+  const rows = await database.execute(sql`
+    WITH claimed AS (
+      UPDATE ${sandboxes}
+         SET state = 'stopping'
+       WHERE ${and(...conditions)!}
+      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb
+    )
+    INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+    SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
+           jsonb_build_object('sandboxId', c.id)
+             || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END,
+           'pending',
+           ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
+           ${policy.maxAttempts}
+      FROM claimed c
+    RETURNING id
+  `) as Array<{ id: string }>;
+  const inserted = rows[0]?.id ?? null;
+  if (inserted) wakeHost(args.hostId);
+  return inserted;
 }

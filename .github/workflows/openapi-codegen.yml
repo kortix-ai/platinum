@@ -9,6 +9,7 @@ name: OpenAPI codegen
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
     paths:
       - 'apps/api/openapi.codegen.json'
       - 'apps/api/src/openapi/**'
@@ -22,8 +23,16 @@ on:
       - 'apps/api/src/openapi/**'
       - '.github/workflows/openapi-codegen.yml'
 
+concurrency:
+  group: openapi-codegen-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
+  cancel-in-progress: true
+
 jobs:
   codegen:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
+       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

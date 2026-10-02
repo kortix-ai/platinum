@@ -160,7 +160,7 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=10
 | Download (`GET /files`) | 256 MiB per request |
 | RPC replies (stat, list, find, grep) | 16 MiB per call |
 
-Every write replaces the whole file. There is no append, so one path cannot be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md). Or stage them on a [volume](volumes.md).
+Every write replaces the whole file. There is no append, so one path cannot be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md), or upload them to a [volume](volumes.md) and mount it.
 
 File calls reset the auto-stop idle timer. Steady traffic keeps an ephemeral sandbox alive.
 
@@ -192,5 +192,5 @@ The sandbox detail view in the [dashboard](https://platinum.dev/dashboard#sandbo
 ## See also
 
 - **[Exec](exec.md)** — run commands and code, redirect large output to files
-- **[Volumes](volumes.md)** — persistent storage that survives sandbox deletion
+- **[Volumes](volumes.md)** — persistent storage that outlives a sandbox
 - **[API reference](/docs/api)** — exact request/response schemas

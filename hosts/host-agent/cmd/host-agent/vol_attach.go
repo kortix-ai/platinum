@@ -1,0 +1,1588 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+)
+
+// Volume mounts in the sandbox lifecycle: devices are opened in the volume
+// daemon before CH boots or restores, attached as plain virtio-blk disks, and
+// mounted by the in-VM agent once it answers. Every path that stops the guest
+// runs a final commit first.
+
+// ---- boot ----
+
+type volBootDisk struct {
+	Mount  vold.VolMount
+	Device vold.Device
+}
+
+var (
+	volBootMu    sync.Mutex
+	volBootDisks = map[string][]volBootDisk{}
+	// volPendingStart holds the volMounts of a sandbox.start until the resume
+	// path knows whether it cold-boots (it uses them) or restores memory (it
+	// reopens what vol-meta.json names instead).
+	volPendingStart = map[string][]vold.VolMount{}
+)
+
+// volSteps times the steps of one volume operation for its [perf] line.
+type volSteps struct {
+	t0, last time.Time
+	b        strings.Builder
+}
+
+func newVolSteps() *volSteps {
+	now := time.Now()
+	return &volSteps{t0: now, last: now}
+}
+
+func (s *volSteps) mark(step string) {
+	now := time.Now()
+	fmt.Fprintf(&s.b, " %s=%dms", step, now.Sub(s.last).Milliseconds())
+	s.last = now
+}
+
+func (s *volSteps) String() string {
+	return fmt.Sprintf("%s total=%dms", s.b.String(), time.Since(s.t0).Milliseconds())
+}
+
+func jailDirFor(sandboxID string) string { return filepath.Join(dataRoot, "vms", sandboxID) }
+
+func volSpec(sandboxID string, m vold.VolMount) vold.MountSpec {
+	return vold.MountSpec{VolMount: m, SandboxID: sandboxID, JailDir: jailDirFor(sandboxID)}
+}
+
+// volPrepareBoot opens every mount's device ahead of a cold boot, so startVM
+// can put them on the CH command line.
+func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMount) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	c := volClient()
+	if c == nil {
+		return errVolUnavailable
+	}
+	disks := make([]volBootDisk, 0, len(mounts))
+	steps := newVolSteps()
+	defer func() { log.Printf("[perf] %s volPrepareBoot mounts=%d%s", sandboxID, len(mounts), steps) }()
+	for _, m := range mounts {
+		mi, err := c.Open(ctx, volSpec(sandboxID, m))
+		steps.mark("open")
+		if err != nil {
+			for _, d := range disks {
+				_, _ = c.Close(context.Background(), d.Mount.MountID, d.Mount.Generation, true, false)
+			}
+			return fmt.Errorf("open volume mount %s: %w", m.MountID, err)
+		}
+		if m.Reopen && m.Fallback != nil && mi.Generation == m.Fallback.Generation {
+			// The unflushed generation was gone: the daemon opened the next
+			// one at head, and that is what the mount report must name.
+			m = *m.Fallback
+		}
+		disks = append(disks, volBootDisk{Mount: m, Device: mi.Device})
+	}
+	volBootMu.Lock()
+	volBootDisks[sandboxID] = disks
+	volBootMu.Unlock()
+	volEnsureHelperListener(sandboxID)
+	return nil
+}
+
+// volDiskSpec is the CH --disk / add-disk spec of a volume device. direct=on:
+// otherwise the host caches every block three times (guest page cache, the
+// ublk bdev cache, the daemon's overlay) and hides IO from the daemon.
+func volDiskSpec(d vold.Device, queues int) string {
+	ro := "off"
+	if queues < 1 {
+		queues = 1
+	}
+	if d.ReadOnly {
+		ro = "on"
+	}
+	return fmt.Sprintf("path=%s,readonly=%s,image_type=raw,direct=on,num_queues=%d,queue_size=256,id=%s,serial=%s",
+		d.NodePath, ro, queues, d.CHID, d.Serial)
+}
+
+// volDiskSpecs are the volume disks startVM appends after the rootfs. The
+// nodes are re-created if a failed boot attempt's teardown removed the jail.
+func volDiskSpecs(sandboxID string, queues int) []string {
+	volBootMu.Lock()
+	disks := volBootDisks[sandboxID]
+	volBootMu.Unlock()
+	if len(disks) > 0 {
+		volEnsureHelperListener(sandboxID)
+	}
+	out := make([]string, 0, len(disks))
+	for _, d := range disks {
+		if err := volEnsureNode(d.Device); err != nil {
+			log.Printf("[host-agent] %s: volume node %s: %v", sandboxID, d.Device.NodePath, err)
+		}
+		out = append(out, volDiskSpec(d.Device, queues))
+	}
+	return out
+}
+
+// volEnsureNode creates the block node CH opens, at its stable path.
+func volEnsureNode(d vold.Device) error {
+	want := unix.Mkdev(d.Major, d.Minor)
+	var st unix.Stat_t
+	if err := unix.Stat(d.NodePath, &st); err == nil {
+		if st.Mode&unix.S_IFMT == unix.S_IFBLK && uint64(st.Rdev) == want {
+			return nil
+		}
+		_ = os.Remove(d.NodePath)
+	}
+	if err := os.MkdirAll(filepath.Dir(d.NodePath), 0o700); err != nil {
+		return err
+	}
+	return unix.Mknod(d.NodePath, unix.S_IFBLK|0o600, int(want))
+}
+
+// volTemplateLacksSupport is the code of a mount refused because the guest's
+// agent (baked into its template) has no volume verbs.
+const volTemplateLacksSupport = "template_lacks_volume_support"
+
+// volGuestSupport reports whether the guest can mount volumes: its agent
+// answers with the vol1 capability. An agent that cannot answer the caps
+// probe at all is no evidence either way (err != nil); the mount is tried.
+func volGuestSupport(ctx context.Context, sandboxID string) (bool, []string, error) {
+	caps, err := (volGuest{}).Caps(ctx, sandboxID)
+	if err != nil {
+		return false, nil, err
+	}
+	for _, c := range caps {
+		if c == vold.GuestCap {
+			return true, caps, nil
+		}
+	}
+	return false, caps, nil
+}
+
+func volUnsupportedErr() *vold.CodedError {
+	return &vold.CodedError{Code: volTemplateLacksSupport,
+		Msg: "this sandbox's template was built before volumes were available; build a new template from any image (for example 'pt template build my-template --image ubuntu:24.04 --wait') and create the sandbox from it; see the Templates docs"}
+}
+
+// volBootOps are the ops that boot a guest; their result carries the guest's
+// caps (templates.guest_caps on the CP) whenever the probe got an answer.
+var volBootOps = map[string]bool{
+	"sandbox.create":              true,
+	"sandbox.start":               true,
+	"sandbox.restore_from_backup": true,
+	"sandbox.resize_boot":         true,
+}
+
+// volBootResult adds guestCaps to the result of a boot op that left the
+// guest running, so the CP knows the template's volume support before the
+// first mount. sandbox.resize_boot reports before its guest is up, so its
+// result has none: the mount reports of that boot carry the caps instead.
+// A probe that gets no answer adds nothing (no evidence either way).
+func volBootResult(op string, result any, stateUpdate map[string]any) any {
+	if !volBootOps[op] || op == "sandbox.resize_boot" || stateUpdate == nil || stateUpdate["state"] != "running" {
+		return result
+	}
+	id, _ := stateUpdate["sandboxId"].(string)
+	if id == "" {
+		return result
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	caps, err := (volGuest{}).Caps(ctx, id)
+	cancel()
+	if err != nil {
+		log.Printf("[host-agent] %s: guest caps after %s: %v", id, op, err)
+		return result
+	}
+	// A guest restored from memory (a resume, or a create from a captured
+	// template) runs whatever agent it had. Bring it onto the host's agent now,
+	// so what the CP records for it is what a mount here would find, and a
+	// stale negative never refuses a mount this host would have upgraded for.
+	if platformAgentEnabled() && !slices.Contains(caps, vold.GuestCap) {
+		uctx, ucancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if _, upgraded, uerr := ensureGuestAgentAfterBoot(uctx, id); uerr == nil {
+			caps = upgraded
+		}
+		ucancel()
+	}
+	return volWithCaps(result, caps)
+}
+
+// volWithCaps sets guestCaps on a command result (a nil result becomes one).
+func volWithCaps(result any, caps []string) any {
+	if caps == nil {
+		caps = []string{}
+	}
+	switch r := result.(type) {
+	case nil:
+		return map[string]any{"guestCaps": caps}
+	case map[string]any:
+		r["guestCaps"] = caps
+		return r
+	}
+	return result
+}
+
+// volBootRefused is volAfterBoot's answer when the boot must not go on with
+// its volumes: the guest's agent has no volume verbs, or a mount could not be
+// made in the guest. The boot's disks are still attached, so the caller that
+// fails the boot stops the VM first and then closes them.
+type volBootRefused struct {
+	*vold.CodedError
+	disks []volBootDisk
+	// mountFailed: a guest mount failed (rather than the template lacking
+	// support). Every boot fails on it, a start as well as a create.
+	mountFailed bool
+}
+
+// closeDisks drops the refused boot's devices. The VM must already be down.
+func (r *volBootRefused) closeDisks() {
+	c := volClient()
+	if c == nil {
+		return
+	}
+	for _, d := range r.disks {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = c.Close(ctx, d.Mount.MountID, d.Mount.Generation, true, false)
+		cancel()
+	}
+}
+
+// volMountFailed is the code of a boot that failed because a volume could not
+// be mounted in the guest for a reason other than the mount path.
+const volMountFailed = "volume_mount_failed"
+
+// volMountRetryDelays space the extra attempts at a guest mount that failed:
+// a disk the guest has not finished probing or an agent that answers late
+// mounts on a later try. Two retries bound the wait at a few seconds.
+var volMountRetryDelays = []time.Duration{time.Second, 3 * time.Second}
+
+// volMountRetryable: a refused mount path (coded) or a malformed request
+// fails the same way every time.
+func volMountRetryable(err error) bool {
+	var ce *vold.CodedError
+	if errors.As(err, &ce) {
+		return false
+	}
+	return !strings.Contains(err.Error(), "unknown op") && !strings.Contains(err.Error(), "bad_request")
+}
+
+// volGuestMount mounts a volume in the guest, retrying a failure that may
+// pass.
+func volGuestMount(ctx context.Context, sandboxID string, req vold.GuestMountReq) (string, error) {
+	for i := 0; ; i++ {
+		dev, err := volGuestMountFn(ctx, sandboxID, req)
+		if err == nil || i >= len(volMountRetryDelays) || !volMountRetryable(err) {
+			return dev, err
+		}
+		log.Printf("[host-agent] %s: guest mount at %s (attempt %d): %v; retrying", sandboxID, req.MountPath, i+1, err)
+		select {
+		case <-ctx.Done():
+			return "", err
+		case <-time.After(volMountRetryDelays[i]):
+		}
+	}
+}
+
+// volGuestMountFn and volReportFn are the guest and CP calls of a boot's
+// mounts (replaced in tests).
+var (
+	volGuestMountFn = func(ctx context.Context, sandboxID string, req vold.GuestMountReq) (string, error) {
+		return volGuest{}.Mount(ctx, sandboxID, req)
+	}
+	volReportFn = func(ctx context.Context, mountID string, r vold.MountReport) error {
+		return volCP{}.ReportMount(ctx, mountID, r)
+	}
+	volGuestSupportFn = volEnsureGuestSupport
+)
+
+// volBootFailState is what a boot's mounts are reported as when the boot
+// fails on one of them: a create never runs, so its mounts end (failed); a
+// start of an existing sandbox leaves them for its next start (unmounted,
+// which parks them). volBootGoesOn is a boot that already reported running:
+// each mount is reported as it is.
+const (
+	volBootFailCreate = "failed"
+	volBootFailStart  = "unmounted"
+	volBootGoesOn     = ""
+)
+
+// volAfterBoot mounts every prepared disk in the guest and reports it. A
+// sandbox must never run with an empty directory where a volume should be:
+// its writes would land on its root disk and never reach the volume. So a
+// mount that fails (after retries) refuses the boot, and every mount of the
+// boot is reported failState; the caller stops the VM and fails the create or
+// start. A guest whose agent has no volume verbs (a template built before
+// volumes) is reported failed with template_lacks_volume_support and refused
+// too: sandbox.create fails on it, while a later boot of an existing sandbox
+// keeps running (the CP refuses new attaches for that template up front).
+func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefused {
+	volBootMu.Lock()
+	disks := volBootDisks[sandboxID]
+	delete(volBootDisks, sandboxID)
+	volBootMu.Unlock()
+	steps := newVolSteps()
+	defer func() {
+		if len(disks) > 0 {
+			log.Printf("[perf] %s volAfterBoot mounts=%d%s", sandboxID, len(disks), steps)
+		}
+	}()
+	if len(disks) == 0 {
+		return nil
+	}
+	supported, caps, cerr := volGuestSupportFn(ctx, sandboxID, false)
+	steps.mark("caps")
+	if cerr == nil && !supported {
+		ce := volUnsupportedErr()
+		ce.GuestCaps = caps
+		if ce.GuestCaps == nil {
+			ce.GuestCaps = []string{}
+		}
+		for _, d := range disks {
+			log.Printf("[host-agent] %s: guest agent has no %s capability; volume %s at %s is not mounted", sandboxID, vold.GuestCap, d.Mount.MountID, d.Mount.MountPath)
+			volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "failed", Code: volTemplateLacksSupport, Generation: d.Mount.Generation,
+				GuestCaps: caps, Error: volUnsupportedErr().Msg})
+		}
+		return &volBootRefused{CodedError: ce, disks: disks}
+	}
+	errs := make([]error, len(disks))
+	var refused *volBootRefused
+	for i, d := range disks {
+		_, err := volGuestMount(ctx, sandboxID, volGuestMountReq(d.Mount.MountPath, d.Mount.ReadOnly, d.Mount.View, d.Device))
+		steps.mark("guestMount")
+		errs[i] = err
+		if err == nil {
+			if d.Mount.ReadOnly && d.Mount.View {
+				go volViewEnsureWALAfterMount(sandboxID, d.Mount.MountID)
+			}
+			continue
+		}
+		log.Printf("[host-agent] %s: guest mount of %s at %s: %v", sandboxID, d.Mount.MountID, d.Mount.MountPath, err)
+		if refused == nil && failState != volBootGoesOn {
+			code := volMountFailed
+			var ce *vold.CodedError
+			if errors.As(err, &ce) && ce.Code != "" {
+				code = ce.Code
+			}
+			refused = &volBootRefused{CodedError: &vold.CodedError{Code: code, GuestCaps: caps,
+				Msg: fmt.Sprintf("the volume for %s could not be mounted in the sandbox: %v", d.Mount.MountPath, err)},
+				disks: disks, mountFailed: true}
+		}
+	}
+	for i, d := range disks {
+		r := vold.MountReport{State: "mounted", Generation: d.Mount.Generation, MountedCommitID: d.Mount.Commit.CommitID,
+			BaseCommitID: d.Mount.BaseCommitID, DeviceID: d.Device.CHID, Serial: d.Device.Serial}
+		switch {
+		case refused != nil:
+			r = vold.MountReport{State: failState, Generation: d.Mount.Generation, Error: "not mounted: " + refused.Msg}
+			if errs[i] != nil {
+				r.Code = refused.Code
+				r.Error = "guest mount failed: " + errs[i].Error()
+			}
+		case errs[i] != nil:
+			r = vold.MountReport{State: "unmounted", Generation: d.Mount.Generation, Error: "guest mount failed: " + errs[i].Error()}
+		}
+		if cerr == nil {
+			// Every report of a boot carries the caps the probe saw, so the
+			// CP learns them even from a boot op that answers before the
+			// guest is up (sandbox.resize_boot).
+			r.GuestCaps = caps
+		}
+		volReport(sandboxID, d.Mount.MountID, r)
+		steps.mark("report")
+	}
+	return refused
+}
+
+// volAbortBoot drops the devices of a boot that failed.
+func volAbortBoot(sandboxID string) {
+	volBootMu.Lock()
+	disks := volBootDisks[sandboxID]
+	delete(volBootDisks, sandboxID)
+	volBootMu.Unlock()
+	c := volClient()
+	if c == nil {
+		return
+	}
+	for _, d := range disks {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _ = c.Close(ctx, d.Mount.MountID, d.Mount.Generation, true, false)
+		cancel()
+	}
+}
+
+// volAbortBootReport is volAbortBoot for a boot that goes on without the
+// devices: each mount is reported unmounted, which parks it (the sandbox is
+// alive), so the next start remounts it at head.
+func volAbortBootReport(sandboxID, why string) {
+	volBootMu.Lock()
+	disks := volBootDisks[sandboxID]
+	volBootMu.Unlock()
+	volAbortBoot(sandboxID)
+	for _, d := range disks {
+		volReport(sandboxID, d.Mount.MountID, vold.MountReport{State: "unmounted", Generation: d.Mount.Generation, Error: why})
+	}
+}
+
+func volReport(sandboxID, mountID string, r vold.MountReport) {
+	if len(r.Error) > 1000 {
+		r.Error = r.Error[:1000]
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := volReportFn(ctx, mountID, r); err != nil {
+		log.Printf("[host-agent] %s: report mount %s %s: %v", sandboxID, mountID, r.State, err)
+	}
+}
+
+func volParseMounts(raw json.RawMessage) []vold.VolMount {
+	if len(raw) == 0 {
+		return nil
+	}
+	var ms []vold.VolMount
+	if err := json.Unmarshal(raw, &ms); err != nil {
+		log.Printf("[host-agent] volMounts: %v", err)
+		return nil
+	}
+	return ms
+}
+
+// ---- host commands ----
+
+type volCommandFunc func(ctx context.Context, payload json.RawMessage) (any, error)
+
+// volCommandHandlers are the mount-side volume.* host commands. The
+// volume.gateway.* ops are dispatched by volGatewayCommand (vol_gateway.go).
+var volCommandHandlers = map[string]volCommandFunc{
+	"volume.mount":    volCmdMount,
+	"volume.unmount":  volCmdUnmount,
+	"volume.commit":   volCmdCommit,
+	"volume.pull":     volCmdPull,
+	"volume.sync":     volCmdSync,
+	"volume.flush_l2": volCmdFlushL2,
+}
+
+// volFlushL2Max bounds one volume.flush_l2 command.
+const volFlushL2Max = 4096
+
+// volCmdFlushL2 stores in S3 the blocks a host fast-acked (on its L1 and the
+// L2) and died before storing: read back from the L2 verified, stored,
+// reported flushed. Blocks the L2 no longer has come back as missing.
+func volCmdFlushL2(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		OrgID      string            `json:"orgId"`
+		VolumeID   string            `json:"volumeId"`
+		FromHostID string            `json:"fromHostId"`
+		L2Node     string            `json:"l2Node"`
+		Blocks     []json.RawMessage `json:"blocks"` // {sha, commitId} or a bare sha
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || p.OrgID == "" || len(p.Blocks) == 0 || len(p.Blocks) > volFlushL2Max {
+		return nil, fmt.Errorf("volume.flush_l2: invalid payload")
+	}
+	shas := make([]string, 0, len(p.Blocks))
+	for _, raw := range p.Blocks {
+		var b struct {
+			Sha string `json:"sha"`
+		}
+		if err := json.Unmarshal(raw, &b); err != nil {
+			if err := json.Unmarshal(raw, &b.Sha); err != nil {
+				return nil, fmt.Errorf("volume.flush_l2: invalid block %s", raw)
+			}
+		}
+		shas = append(shas, b.Sha)
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	return c.FlushL2(ctx, p.OrgID, p.L2Node, shas)
+}
+
+// handleVolCommand runs a volume.* command. A coded failure puts its code in
+// the result, which the control plane turns into the API error.
+func handleVolCommand(ctx context.Context, c hostCommand) (result any, errMsg string, ok bool) {
+	if res, msg, ok := volGatewayCommand(ctx, c); ok {
+		return res, msg, true
+	}
+	h := volCommandHandlers[c.Op]
+	if h == nil {
+		return nil, "", false
+	}
+	res, err := h(ctx, c.Payload)
+	if err != nil {
+		var ce *vold.CodedError
+		if errors.As(err, &ce) {
+			r := map[string]any{"code": ce.Code}
+			if ce.Retryable {
+				r["retryable"] = true
+			}
+			if ce.Holders != nil {
+				r["holders"] = ce.Holders
+			}
+			if ce.GuestCaps != nil {
+				r["guestCaps"] = ce.GuestCaps
+			}
+			return r, err.Error(), true
+		}
+		// Only the ops that commit can fail to commit; any other op's failure
+		// leaves the code unset and the control plane picks the op's own.
+		if volCommittingOps[c.Op] {
+			return map[string]any{"code": "commit_failed", "retryable": true}, err.Error(), true
+		}
+		return map[string]any{"retryable": true}, err.Error(), true
+	}
+	return res, "", true
+}
+
+var volCommittingOps = map[string]bool{"volume.commit": true, "volume.pull": true, "volume.unmount": true, "volume.sync": true}
+
+func volChAPISock(sandboxID string) (string, error) {
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok {
+		return "", &vold.CodedError{Code: "sandbox_not_running", Msg: "sandbox is not running on this host"}
+	}
+	return v.apiSock, nil
+}
+
+// volHotplugQueues is the queue count of a disk added to a running VM: one per
+// vCPU, capped at 8, the rule the boot disks follow. CH refuses a disk with
+// more queues than the VM booted vCPUs, so a fixed 2 failed every attach to a
+// 1-vCPU sandbox.
+func volHotplugQueues(sandboxID string) int {
+	vmsMu.Lock()
+	cpu := 0
+	if v, ok := vms[sandboxID]; ok {
+		cpu = v.cpu
+	}
+	vmsMu.Unlock()
+	return min(max(cpu, 1), 8)
+}
+
+func volAddDisk(sandboxID, apiSock string, d vold.Device) error {
+	if err := volEnsureNode(d); err != nil {
+		return err
+	}
+	out, err := chRemoteCtx(apiSock, 30*time.Second, "add-disk", volDiskSpec(d, volHotplugQueues(sandboxID)))
+	if err != nil {
+		return fmt.Errorf("ch add-disk: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func volRemoveDisk(apiSock, chID string) error {
+	out, err := chRemoteCtx(apiSock, 30*time.Second, "remove-device", chID)
+	if err != nil {
+		return fmt.Errorf("ch remove-device: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID string        `json:"sandboxId"`
+		Mount     vold.VolMount `json:"mount"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil {
+		return nil, fmt.Errorf("volume.mount: invalid payload")
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	apiSock, err := volChAPISock(p.SandboxID)
+	if err != nil {
+		return nil, err
+	}
+	steps := newVolSteps()
+	defer func() { log.Printf("[perf] %s volume.mount %s%s", p.SandboxID, p.Mount.MountID, steps) }()
+	mi, err := c.Open(ctx, volSpec(p.SandboxID, p.Mount))
+	steps.mark("open")
+	if err != nil {
+		return nil, err
+	}
+	d := mi.Device
+	rollback := func() {
+		_, _ = c.Close(context.Background(), p.Mount.MountID, p.Mount.Generation, true, false)
+	}
+	ok, caps, cerr := volEnsureGuestSupport(ctx, p.SandboxID, true)
+	if errors.Is(cerr, errGuestBusy) {
+		rollback()
+		return nil, cerr
+	}
+	if cerr == nil && !ok {
+		rollback()
+		ue := volUnsupportedErr()
+		ue.GuestCaps = caps
+		if ue.GuestCaps == nil {
+			ue.GuestCaps = []string{}
+		}
+		return nil, ue
+	}
+	steps.mark("caps")
+	volEnsureHelperListener(p.SandboxID)
+	if err := volAddDisk(p.SandboxID, apiSock, d); err != nil {
+		rollback()
+		return nil, err
+	}
+	steps.mark("addDisk")
+	// A hot attach that cannot be mounted fails as a whole: the disk comes
+	// out again and the CP ends the mount, so nothing reads as attached.
+	guestDev, err := volGuestMount(ctx, p.SandboxID, volGuestMountReq(p.Mount.MountPath, p.Mount.ReadOnly, p.Mount.View, d))
+	steps.mark("guestMount")
+	if err != nil {
+		_ = volRemoveDisk(apiSock, d.CHID)
+		rollback()
+		return nil, err
+	}
+	if p.Mount.ReadOnly && p.Mount.View {
+		go volViewEnsureWALAfterMount(p.SandboxID, p.Mount.MountID)
+	}
+	volReport(p.SandboxID, p.Mount.MountID, vold.MountReport{State: "mounted", Generation: p.Mount.Generation,
+		MountedCommitID: p.Mount.Commit.CommitID, BaseCommitID: p.Mount.BaseCommitID, DeviceID: d.CHID, Serial: d.Serial})
+	res := map[string]any{
+		"mountId": p.Mount.MountID, "deviceId": d.CHID, "serial": d.Serial, "guestDevice": guestDev,
+		"generation": p.Mount.Generation, "mountedCommitId": p.Mount.Commit.CommitID,
+	}
+	if cerr == nil {
+		res["guestCaps"] = caps
+	}
+	return res, nil
+}
+
+func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID string `json:"sandboxId"`
+		MountID   string `json:"mountId"`
+		Commit    *bool  `json:"commit"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil {
+		return nil, fmt.Errorf("volume.unmount: invalid payload")
+	}
+	// One device swap at a time per sandbox: a pull that raced this detach
+	// swapped the disk out from under it and failed on the device the detach
+	// had just removed.
+	lk, _ := volPullLocks.LoadOrStore(p.SandboxID, &sync.Mutex{})
+	lk.(*sync.Mutex).Lock()
+	defer lk.(*sync.Mutex).Unlock()
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	// A drive sync writing into this mount stops at its next chunk: after
+	// the guest unmount its writes would land in the bare mount point.
+	defer volMountOp(p.MountID)()
+	mi, err := c.Mount(ctx, p.MountID, 0)
+	if errors.Is(err, vold.ErrNotFound) {
+		return map[string]any{"finalCommit": nil}, nil // already gone: idempotent
+	}
+	if err != nil {
+		return nil, err
+	}
+	commit := !mi.ReadOnly && (p.Commit == nil || *p.Commit)
+	discard := p.Commit != nil && !*p.Commit
+	apiSock, err := volChAPISock(p.SandboxID)
+	running := err == nil && !mi.Closed
+	g := volGuest{}
+	// A discarding detach holds the mount's commits first. The guest unmount
+	// writes the page cache back, and that flush started a commit which then
+	// landed the very writes the caller asked to throw away. A commit already
+	// running when the hold lands still finishes; the close below waits for
+	// it, so it is on the volume before this command answers.
+	held := false
+	holder := "detach:" + p.SandboxID
+	if discard && !mi.ReadOnly && !mi.Closed {
+		if err := c.HoldAs(ctx, p.MountID, mi.Generation, holder, vold.MaxHold); err != nil {
+			log.Printf("[host-agent] %s: hold commits of %s for a discarding detach: %v", p.SandboxID, p.MountID, err)
+		} else {
+			held = true
+		}
+	}
+	release := func() {
+		if held {
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = c.HoldAs(rctx, p.MountID, mi.Generation, holder, 0)
+			cancel()
+		}
+	}
+	// Unmount in the guest first: an open file refuses it before anything
+	// changed, and the final commit then captures a cleanly unmounted image.
+	if running {
+		if holders, err := g.Busy(ctx, p.SandboxID, mi.Device.Serial); err == nil && len(holders) > 0 {
+			release()
+			return nil, volBusy(holders)
+		}
+		if holders, err := g.Unmount(ctx, p.SandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+			release()
+			if len(holders) > 0 {
+				return nil, volBusy(holders)
+			}
+			return nil, err
+		}
+	}
+	var final *vold.CommitResult
+	if commit {
+		res, err := c.Commit(ctx, p.MountID, mi.Generation, vold.CommitOpts{Reason: "final", Unmounted: running, NoFreeze: !running})
+		if err != nil {
+			// The detach completes as unflushed: the overlay stays on this
+			// host and keeps retrying its commit (contract: any state ->
+			// unflushed on a failed final commit).
+			if running {
+				if rerr := volRemoveDisk(apiSock, mi.Device.CHID); rerr != nil {
+					log.Printf("[host-agent] %s: %v", p.SandboxID, rerr)
+				}
+			}
+			if _, cerr := c.Close(ctx, p.MountID, mi.Generation, false, false); cerr != nil {
+				log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, cerr)
+			}
+			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying: " + err.Error()})
+			return nil, &vold.CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: true}
+		}
+		res.Ref, res.HeadRef = nil, nil
+		final = &res
+	}
+	if running {
+		if err := volRemoveDisk(apiSock, mi.Device.CHID); err != nil {
+			log.Printf("[host-agent] %s: %v", p.SandboxID, err)
+		}
+	}
+	if _, err := c.Close(ctx, p.MountID, mi.Generation, discard, false); err != nil {
+		log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, err)
+	}
+	volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unmounted"})
+	return map[string]any{"finalCommit": final}, nil
+}
+
+// errVolMountGone answers a command for a mount that a detach, stop or
+// delete took away while the command waited: nothing is wrong with the host.
+var errVolMountGone = &vold.CodedError{Code: "mount_gone", Msg: "the mount was detached or its sandbox stopped while the operation waited"}
+
+func volBusy(holders []vold.Holder) error {
+	return &vold.CodedError{Code: "volume_busy", Msg: "there are open files preventing the operation", Holders: holders}
+}
+
+func volCmdCommit(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID string `json:"sandboxId"`
+		MountID   string `json:"mountId"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return nil, fmt.Errorf("volume.commit: invalid payload")
+	}
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	mi, err := c.Mount(ctx, p.MountID, 0)
+	if errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed) {
+		return nil, errVolMountGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	if mi.ReadOnly {
+		return nil, vold.ErrReadOnly
+	}
+	if p.Reason == "" {
+		p.Reason = "api"
+	}
+	res, err := c.Commit(ctx, p.MountID, mi.Generation, vold.CommitOpts{Reason: p.Reason, WaitMerge: true})
+	if err != nil {
+		return nil, err
+	}
+	res.Ref, res.HeadRef = nil, nil
+	return res, nil
+}
+
+func volCmdPull(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID string          `json:"sandboxId"`
+		MountID   string          `json:"mountId"`
+		Head      *vold.CommitRef `json:"head"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil {
+		return nil, fmt.Errorf("volume.pull: invalid payload")
+	}
+	return volPull(ctx, p.SandboxID, p.MountID, p.Head)
+}
+
+// volPullLocks serializes pulls per sandbox: a device swap must not race another.
+var volPullLocks sync.Map
+
+// volPull commits pending changes, then swaps the mount to the head on a new
+// device generation. An open file at any step aborts it without swapping.
+//
+// Order: busy check, head; nothing to do when the device already serves head
+// and holds nothing uncommitted. Otherwise unmount in the guest (the busy
+// refusal leaves everything as it was), commit the cleanly unmounted image,
+// open the next generation lazily at the new head, and swap the disks.
+func volPull(ctx context.Context, sandboxID, mountID string, head *vold.CommitRef) (map[string]any, error) {
+	return volPullOpts(ctx, sandboxID, mountID, head, false)
+}
+
+// volPullOpts is volPull; view opens a read-only mount's next generation as a
+// view (a drive-mode catch-up that had to swap).
+func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.CommitRef, view bool) (map[string]any, error) {
+	lk, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	lk.(*sync.Mutex).Lock()
+	defer lk.(*sync.Mutex).Unlock()
+	defer volMountOp(mountID)() // never under a drive sync (vol_sync.go)
+	pg := volPullGate(mountID)  // never across a stop's snapshot (volQuiesceForPause)
+	pg.Lock()
+	defer pg.Unlock()
+	steps := newVolSteps()
+	defer func() { log.Printf("[perf] %s volume.pull %s%s", sandboxID, mountID, steps) }()
+	c := volClient()
+	if c == nil {
+		return nil, errVolUnavailable
+	}
+	apiSock, err := volChAPISock(sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	mi, err := c.Mount(ctx, mountID, 0)
+	if errors.Is(err, vold.ErrNotFound) {
+		return nil, errVolMountGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	if mi.SandboxID != sandboxID || mi.Closed {
+		return nil, errVolMountGone
+	}
+	g := volGuest{}
+	steps.mark("lookup")
+	if holders, err := g.Busy(ctx, sandboxID, mi.Device.Serial); err != nil {
+		return nil, err
+	} else if len(holders) > 0 {
+		return nil, volBusy(holders)
+	}
+	steps.mark("busy")
+	latest := func() (*vold.CommitRef, error) {
+		hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
+		if err == nil && hr.Head.ImageSha != "" {
+			return &hr.Head, nil
+		}
+		if head != nil {
+			return head, nil
+		}
+		return nil, fmt.Errorf("pull: no head: %v", err)
+	}
+	// The command carries the head as of the request; asking again would
+	// only cost a round trip to the control plane.
+	h := head
+	if h == nil || h.ImageSha == "" {
+		if h, err = latest(); err != nil {
+			return nil, err
+		}
+	}
+	steps.mark("head")
+	shown := mi.BaseRef
+	if mi.ReadOnly && mi.Mounted.ImageSha != "" {
+		shown = mi.Mounted // a read-only view: what its files show
+	}
+	out := map[string]any{"commit": nil, "generation": mi.Generation, "deviceId": mi.Device.CHID, "serial": mi.Device.Serial,
+		"mountedCommitId": shown.CommitID}
+	if (mi.Clean || mi.ReadOnly) && h.ImageSha == shown.ImageSha {
+		return out, nil // the device already serves head
+	}
+	remount := func() {
+		if _, err := g.Mount(ctx, sandboxID, volGuestMountReq(mi.MountPath, mi.ReadOnly, mi.View, mi.Device)); err != nil {
+			log.Printf("[host-agent] %s: remount %s after an abandoned pull: %v", sandboxID, mountID, err)
+		}
+	}
+	if mi.ReadOnly {
+		nmi, next, err := volSwapReadOnly(ctx, sandboxID, apiSock, mi, h, view, remount, steps)
+		if err != nil {
+			return nil, err
+		}
+		return volPullDone(ctx, sandboxID, mountID, mi, nmi, next, h, out, steps), nil
+	}
+	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+		if len(holders) > 0 {
+			return nil, volBusy(holders)
+		}
+		return nil, err
+	}
+	steps.mark("unmount")
+	if !mi.ReadOnly {
+		volReadopt(ctx, c, mountID, mi.Generation) // a drive sync's copies a stop cut short
+		res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "pull", WaitMerge: true, Unmounted: true})
+		if err != nil {
+			remount()
+			return nil, err
+		}
+		ref, merged := res.Ref, res.HeadRef
+		res.Ref, res.HeadRef = nil, nil
+		out["commit"] = &res
+		steps.mark("commit")
+		switch {
+		case res.Outcome == "noop":
+			// Nothing was committed: the head as of the request stands.
+		case res.Outcome == "fast" && ref != nil && mi.SubPath == "":
+			h = ref // our own commit is the head
+		case res.Outcome == "merged" && merged != nil:
+			h = merged // the head the merge wait saw land
+		default:
+			// Merged, or a sub_path mount whose head is a derived image.
+			if h, err = latest(); err != nil {
+				remount()
+				return nil, err
+			}
+			steps.mark("head2")
+		}
+	}
+	// The next generation is lazy: opening it costs the image map, not data.
+	next := vold.VolMount{MountID: mountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
+		ReadOnly: mi.ReadOnly, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
+		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.ReadOnly && (mi.View || view)}
+	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
+	if err != nil {
+		remount()
+		return nil, err
+	}
+	steps.mark("open")
+	dropNext := func() { _, _ = c.Close(context.Background(), mountID, next.Generation, true, false) }
+	if err := volRemoveDisk(apiSock, mi.Device.CHID); err != nil {
+		dropNext()
+		remount()
+		return nil, err
+	}
+	steps.mark("removeDisk")
+	if err := volAddDisk(sandboxID, apiSock, nmi.Device); err != nil {
+		dropNext()
+		if aerr := volAddDisk(sandboxID, apiSock, mi.Device); aerr == nil {
+			remount()
+		}
+		return nil, err
+	}
+	steps.mark("addDisk")
+	if _, err := g.Mount(ctx, sandboxID, volGuestMountReq(mi.MountPath, mi.ReadOnly, nmi.View, nmi.Device)); err != nil {
+		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
+		dropNext()
+		if aerr := volAddDisk(sandboxID, apiSock, mi.Device); aerr == nil {
+			remount()
+		}
+		return nil, err
+	}
+	steps.mark("guestMount")
+	return volPullDone(ctx, sandboxID, mountID, mi, nmi, next, h, out, steps), nil
+}
+
+// volSwapReadOnly is a pull's device change for a read-only mount shown in
+// place (its guest agent predates views, or the view could not be set up):
+// the only catch-up such a mount has. A read-only mount commits nothing, so
+// the new disk is opened and attached before the old one comes off. A reader
+// of the mount path then finds it gone only between the guest's unmount and
+// mount, two calls in a row, not for the whole device change (which also
+// waits for the guest to probe the new disk): a SQLite reader opening its
+// database in that gap gets "unable to open database file".
+func volSwapReadOnly(ctx context.Context, sandboxID, apiSock string, mi vold.MountInfo, h *vold.CommitRef, view bool, remount func(), steps *volSteps) (vold.MountInfo, vold.VolMount, error) {
+	c, g := volClient(), volGuest{}
+	next := vold.VolMount{MountID: mi.MountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
+		ReadOnly: true, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
+		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.View || view}
+	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
+	if err != nil {
+		return nmi, next, err
+	}
+	steps.mark("open")
+	dropNext := func() { _, _ = c.Close(context.Background(), mi.MountID, next.Generation, true, false) }
+	if err := volAddDisk(sandboxID, apiSock, nmi.Device); err != nil {
+		dropNext()
+		return nmi, next, err
+	}
+	steps.mark("addDisk")
+	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
+		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
+		dropNext()
+		if len(holders) > 0 {
+			return nmi, next, volBusy(holders)
+		}
+		return nmi, next, err
+	}
+	steps.mark("unmount")
+	if _, err := g.Mount(ctx, sandboxID, volGuestMountReq(mi.MountPath, true, nmi.View, nmi.Device)); err != nil {
+		remount()
+		_ = volRemoveDisk(apiSock, nmi.Device.CHID)
+		dropNext()
+		return nmi, next, err
+	}
+	steps.mark("guestMount")
+	if err := volRemoveDisk(apiSock, mi.Device.CHID); err != nil {
+		log.Printf("[host-agent] %s: remove %s's old disk after pull: %v", sandboxID, mi.MountID, err)
+	}
+	steps.mark("removeDisk")
+	return nmi, next, nil
+}
+
+// volPullDone finishes a pull whose new device is mounted in the guest:
+// the old generation closes and the new one is reported.
+func volPullDone(ctx context.Context, sandboxID, mountID string, mi, nmi vold.MountInfo, next vold.VolMount, h *vold.CommitRef, out map[string]any, steps *volSteps) map[string]any {
+	c := volClient()
+	if mi.ReadOnly && nmi.View {
+		go volViewEnsureWALAfterMount(sandboxID, mountID)
+	}
+	// The old generation is committed and unmounted: nothing in it is kept.
+	// Closing it and reporting the new one touch different things, so they
+	// run side by side.
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		if _, err := c.Close(ctx, mountID, mi.Generation, true, false); err != nil {
+			log.Printf("[host-agent] %s: close %s g%d after pull: %v", sandboxID, mountID, mi.Generation, err)
+		}
+	}()
+	volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: next.Generation, MountedCommitID: h.CommitID,
+		BaseCommitID: h.CommitID, DeviceID: nmi.Device.CHID, Serial: nmi.Device.Serial})
+	<-closed
+	steps.mark("closeAndReport")
+	out["mountedCommitId"] = h.CommitID
+	out["generation"] = next.Generation
+	out["deviceId"] = nmi.Device.CHID
+	out["serial"] = nmi.Device.Serial
+	return out
+}
+
+// ---- stop, pause, resume, delete ----
+
+// volMeta is one entry of <snapDir>/vol-meta.json: what a memory resume must
+// reopen, at the same node path, before CH restores.
+type volMeta struct {
+	Mount    vold.VolMount  `json:"mount"`
+	DeviceID string         `json:"deviceId"`
+	Serial   string         `json:"serial"`
+	Node     string         `json:"node"`
+	Commit   vold.CommitRef `json:"commit"`
+	ReadOnly bool           `json:"readOnly"`
+	Portable bool           `json:"portable"`
+	// NotFrozen: the stop could not freeze this mount's guest filesystem, so
+	// the memory image is never resumed (cold boot).
+	NotFrozen bool `json:"notFrozen,omitempty"`
+	// View: a read-only view. Its device holds writes no commit has (a
+	// catch-up's), so only its kept overlay on this host can resume it.
+	View bool `json:"view,omitempty"`
+}
+
+const volMetaFile = "vol-meta.json"
+
+// volPauseState carries a stop's frozen mounts from before the CH pause to
+// after the snapshot.
+type volPauseState struct {
+	sandboxID string
+	mounts    []vold.MountInfo
+	frozen    []vold.MountInfo
+	// gates are the stopped mounts' pull gates, held through the snapshot.
+	gates []func()
+	// notFrozen are read/write mounts whose guest could not be frozen: no
+	// commit holds what the memory image expects of them.
+	notFrozen map[string]bool
+}
+
+func volSandboxMounts(sandboxID string) []vold.MountInfo {
+	c := volClient()
+	if c == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ms, err := c.Mounts(ctx, sandboxID)
+	if err != nil {
+		log.Printf("[host-agent] %s: list volume mounts: %v", sandboxID, err)
+		return nil
+	}
+	out := ms[:0]
+	for _, m := range ms {
+		if !m.Closed {
+			out = append(out, m)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].MountPath < out[j].MountPath })
+	return out
+}
+
+// volQuiesceForPause freezes every read/write mount's filesystem and switches
+// its epoch, holding the freeze through the CH pause and snapshot. A read-only
+// view is frozen too (its device takes writes), without an epoch.
+func volQuiesceForPause(sandboxID string) *volPauseState {
+	s := &volPauseState{sandboxID: sandboxID, mounts: volSandboxMounts(sandboxID), notFrozen: map[string]bool{}}
+	c := volClient()
+	for i := range s.mounts {
+		m := s.mounts[i]
+		if m.ReadOnly && !m.View {
+			continue
+		}
+		if c == nil {
+			s.notFrozen[m.MountID] = true
+			continue
+		}
+		// No pull may be under way across the snapshot: one cut between its
+		// guest unmount and remount left a memory image with the volume
+		// unmounted, and every resume of it ran on with the guest writing
+		// into an empty directory while the mount read as mounted.
+		release, ok := volPullGateWithin(m.MountID, volStopGateWait)
+		if !ok {
+			log.Printf("[host-agent] %s: volume %s is mid-pull at stop; its memory image will not be resumed", sandboxID, m.MountID)
+			s.notFrozen[m.MountID] = true
+			continue
+		}
+		s.gates = append(s.gates, release)
+		// The pull this waited for (a resume's catch-up, typically) moved the
+		// mount to its next generation: freezing the one listed before the
+		// wait found no such mount, and the memory image was thrown away.
+		if cur, ok := volCurrentMount(c, m); ok {
+			m = cur
+			s.mounts[i] = cur
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		frozen, err := c.Freeze(ctx, m.MountID, m.Generation)
+		cancel()
+		if err != nil || !frozen {
+			log.Printf("[host-agent] %s: volume %s could not be frozen for stop (%v); its memory image will not be resumed", sandboxID, m.MountID, err)
+			s.notFrozen[m.MountID] = true
+			continue
+		}
+		s.frozen = append(s.frozen, m)
+	}
+	return s
+}
+
+// volCurrentMount is m as vold has it now (its current generation).
+func volCurrentMount(c *vold.Client, m vold.MountInfo) (vold.MountInfo, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cur, err := c.Mount(ctx, m.MountID, 0)
+	if err != nil || cur.Closed || cur.SandboxID != m.SandboxID {
+		return m, false
+	}
+	return cur, true
+}
+
+// volStopGateWait bounds how long a stop waits for a mount's pull.
+var volStopGateWait = 20 * time.Second
+
+// release lets pulls of the stopped mounts run again, once the
+// snapshot is taken or the stop abandoned.
+func (s *volPauseState) release() {
+	if s == nil {
+		return
+	}
+	for _, r := range s.gates {
+		r()
+	}
+	s.gates = nil
+}
+
+// thaw undoes the freeze when the stop is abandoned and the guest runs on.
+func (s *volPauseState) thaw() {
+	if s == nil {
+		return
+	}
+	c := volClient()
+	for _, m := range s.frozen {
+		if c == nil {
+			break
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := c.Thaw(ctx, m.MountID, m.Generation); err != nil {
+			log.Printf("[host-agent] %s: thaw volume %s: %v (the guest watchdog thaws it)", s.sandboxID, m.MountID, err)
+		}
+		cancel()
+	}
+	s.frozen = nil
+}
+
+// finish runs after the snapshot, with the VM down: the final commit of every
+// frozen epoch, vol-meta.json for the resume, and the devices closed. A mount
+// whose final commit failed keeps its overlays (same-host resume reopens
+// them) and is reported unflushed.
+func (s *volPauseState) finish(snapDir string) []map[string]any {
+	if s == nil || len(s.mounts) == 0 {
+		return nil
+	}
+	c := volClient()
+	var metas []volMeta
+	var report []map[string]any
+	for _, m := range s.mounts {
+		portable := true
+		flushed := true
+		ref := m.BaseRef
+		if !m.ReadOnly && c != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			res, err := c.Flush(ctx, m.MountID, m.Generation)
+			cancel()
+			if err != nil {
+				portable, flushed = false, false
+				log.Printf("[host-agent] %s: final commit of %s at stop: %v", s.sandboxID, m.MountID, err)
+			} else if res.Ref != nil {
+				ref = *res.Ref
+			}
+		}
+		if m.View {
+			// The memory image holds the view's filesystem as its overlay
+			// has it: the overlay stays here, and only this host resumes it.
+			portable = false
+		}
+		if c != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			var err error
+			if m.View {
+				_, err = c.CloseStoppedForResume(ctx, m.MountID, m.Generation)
+			} else {
+				_, err = c.CloseStopped(ctx, m.MountID, m.Generation, false)
+			}
+			cancel()
+			if err != nil {
+				log.Printf("[host-agent] %s: close %s at stop: %v", s.sandboxID, m.MountID, err)
+			}
+		}
+		vm := vold.VolMount{MountID: m.MountID, VolumeID: m.VolumeID, OrgID: m.OrgID, MountPath: m.MountPath,
+			ReadOnly: m.ReadOnly, SubPath: m.SubPath, Generation: m.Generation, Commit: ref, BaseCommitID: ref.CommitID,
+			Policy: m.Policy, View: m.View}
+		// A mount the pause could not freeze took writes up to the CH pause
+		// that no commit holds: the memory image cannot be paired with any
+		// commit of it, here or anywhere (resume cold-boots).
+		notFrozen := s.notFrozen[m.MountID]
+		if notFrozen {
+			portable = false
+		}
+		metas = append(metas, volMeta{Mount: vm, DeviceID: m.Device.CHID, Serial: m.Device.Serial, Node: m.Device.NodePath,
+			Commit: ref, ReadOnly: m.ReadOnly, Portable: portable, NotFrozen: notFrozen, View: m.View})
+		report = append(report, map[string]any{"mountId": m.MountID, "flushed": flushed, "commitId": ref.CommitID})
+		// Unflushed only when data is still waiting: a mount that could not
+		// be frozen but whose final commit landed is clean (its generation is
+		// already retired), and only the memory image is unusable, which
+		// vol-meta's NotFrozen says. Reported unflushed, the row stayed so
+		// for good, refusing the volume's delete and paging.
+		if !flushed {
+			why := "final commit at stop failed; retrying"
+			if notFrozen {
+				why = "final commit at stop failed (the guest filesystem could not be frozen either); retrying, and the sandbox resumes with a cold boot"
+			}
+			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: why})
+		}
+	}
+	if b, err := json.MarshalIndent(metas, "", " "); err == nil {
+		if err := os.WriteFile(filepath.Join(snapDir, volMetaFile), b, 0o644); err != nil {
+			log.Printf("[host-agent] %s: write %s: %v", s.sandboxID, volMetaFile, err)
+		}
+	}
+	return report
+}
+
+// volFinalCommit is the final commit of a stop that keeps no memory image,
+// and of a delete. With the guest alive it freezes; otherwise the epoch is
+// crash-consistent and the journal is replayed in userspace. It returns the
+// mounts whose commit failed: they keep their overlays and keep retrying.
+func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
+	failed := map[string]bool{}
+	c := volClient()
+	if c == nil {
+		return failed
+	}
+	for _, m := range volSandboxMounts(sandboxID) {
+		if m.ReadOnly {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		_, err := c.Commit(ctx, m.MountID, m.Generation, vold.CommitOpts{Reason: "final", NoFreeze: !guestAlive})
+		cancel()
+		if err != nil {
+			failed[m.MountID] = true
+			log.Printf("[host-agent] %s: final commit of %s: %v; overlay kept, retrying", sandboxID, m.MountID, err)
+		}
+	}
+	return failed
+}
+
+// volCloseAll closes every device of a sandbox whose VM is down. A mount that
+// is still dirty keeps retrying its commit; orphan marks one whose sandbox is
+// gone, so the retry goes through the merge path.
+func volCloseAll(sandboxID string, orphan bool) {
+	c := volClient()
+	if c == nil {
+		return
+	}
+	for _, m := range volSandboxMounts(sandboxID) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		flushed, err := c.CloseStopped(ctx, m.MountID, m.Generation, orphan)
+		cancel()
+		if err != nil {
+			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
+		}
+		// The generation rides along: a boot that already re-pointed the
+		// mount at the next one (restore_from_backup on this host) must not
+		// read this close as its own and park.
+		if flushed || m.ReadOnly {
+			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation})
+		} else {
+			volReport(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, Error: "final commit failed; retrying"})
+		}
+	}
+	if orphan {
+		// The sandbox is gone: a read-only view kept closed for its memory
+		// resume never will be.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if ms, err := c.Mounts(ctx, sandboxID); err == nil {
+			for _, m := range ms {
+				if m.Closed && m.View {
+					_, _ = c.Close(ctx, m.MountID, m.Generation, true, false)
+				}
+			}
+		}
+		cancel()
+	}
+	volStopHelperListener(sandboxID)
+}
+
+// volFinalCommitAndClose is volFinalCommit then volCloseAll.
+func volFinalCommitAndClose(sandboxID string, guestAlive, orphan bool) {
+	volFinalCommit(sandboxID, guestAlive)
+	volCloseAll(sandboxID, orphan)
+}
+
+// volReaping holds the sandboxes whose stale reap is committing their volumes.
+var volReaping sync.Map
+
+// volReapStaleVM is reapStaleVM for the heartbeat's stale list, with the
+// final commit every other path that stops a guest runs first. A sandbox the
+// control plane no longer places here was deleted (and its delete deferred
+// behind other work) or moved to another host (restore_from_backup): killed
+// bare, its guest's last writes died with it, and its devices stayed open
+// with nothing left to close them. The commit freezes the guest, so it runs
+// off the heartbeat, once per sandbox however often the list repeats it.
+func volReapStaleVM(sandboxID string) {
+	if len(volSandboxMounts(sandboxID)) == 0 {
+		reapStaleVM(sandboxID)
+		return
+	}
+	if _, running := volReaping.LoadOrStore(sandboxID, true); running {
+		return
+	}
+	go func() {
+		defer volReaping.Delete(sandboxID)
+		vmsMu.Lock()
+		_, alive := vms[sandboxID]
+		vmsMu.Unlock()
+		log.Printf("[host-agent] %s: committing its volumes before the stale reap", sandboxID)
+		volFinalCommit(sandboxID, alive)
+		reapStaleVM(sandboxID)
+		// Orphan: the head has moved on without this generation, so what is
+		// left merges like any side commit.
+		volCloseAll(sandboxID, true)
+	}()
+}
+
+// volPrepareForRestore reopens every mount vol-meta.json names at the same
+// node path before CH restores. It returns coldBoot=true when a mount cannot
+// be restored with its memory image here (its final commit failed on another
+// host), in which case the caller cold-boots on head instead.
+func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldBoot bool, err error) {
+	b, rerr := os.ReadFile(filepath.Join(snapDir, volMetaFile))
+	if rerr != nil {
+		if os.IsNotExist(rerr) {
+			return false, nil
+		}
+		return false, rerr
+	}
+	var metas []volMeta
+	if err := json.Unmarshal(b, &metas); err != nil {
+		return false, fmt.Errorf("%s: %w", volMetaFile, err)
+	}
+	if len(metas) == 0 {
+		return false, nil
+	}
+	c := volClient()
+	if c == nil {
+		return false, errVolUnavailable
+	}
+	var opened []vold.VolMount
+	// Mounts reopened before one refused are closed again, never discarded:
+	// a reopened generation may carry overlays still waiting for S3.
+	closeOpened := func() {
+		for _, o := range opened {
+			_, _ = c.CloseStopped(context.Background(), o.MountID, o.Generation, false)
+		}
+	}
+	for _, m := range metas {
+		if m.NotFrozen && (!m.ReadOnly || m.View) {
+			closeOpened()
+			return true, nil
+		}
+		spec := volSpec(sandboxID, m.Mount)
+		spec.Restore = true
+		if !m.Portable {
+			// Only this host's overlays can restore it.
+			if _, err := os.Stat(filepath.Join(volDataDir(), "mounts", m.Mount.MountID, fmt.Sprintf("g%d", m.Mount.Generation), "state.json")); err != nil {
+				closeOpened()
+				return true, nil
+			}
+			// And they must still be there when the daemon opens it: the
+			// generation may finish draining and retire in between. Opened
+			// afresh from vol-meta's commit (the one from before the failed
+			// final commit) the device would lack the writes the guest's RAM
+			// holds, and its next commit writes that mix back (a file whose
+			// inode survived but whose data reads as zeros, seen on the rig).
+			spec.Reopen = true
+		}
+		mi, err := c.Open(ctx, spec)
+		if err != nil {
+			closeOpened()
+			var ce *vold.CodedError
+			if errors.As(err, &ce) && (ce.Code == vold.ErrNotRestorable.Code || ce.Code == "generation_gone") {
+				return true, nil
+			}
+			return false, fmt.Errorf("reopen volume mount %s: %w", m.Mount.MountID, err)
+		}
+		if mi.Device.NodePath != m.Node {
+			log.Printf("[host-agent] %s: volume node moved %s -> %s", sandboxID, m.Node, mi.Device.NodePath)
+		}
+		if err := volEnsureNode(mi.Device); err != nil {
+			return false, err
+		}
+		opened = append(opened, m.Mount)
+	}
+	volEnsureHelperListener(sandboxID)
+	return false, nil
+}
+
+// volReadMetas reads the vol-meta.json of a memory image (nil without one).
+func volReadMetas(snapDir string) []volMeta {
+	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
+	if err != nil {
+		return nil
+	}
+	var metas []volMeta
+	if json.Unmarshal(b, &metas) != nil {
+		return nil
+	}
+	return metas
+}
+
+// volEnsureMountedAfterRestore checks, before anything in the guest is
+// thawed, that every volume the memory image carries is still mounted where it
+// belongs, and mounts it again if not. The image is trusted to have it, but a
+// guest that lost it (an older stop cut a pull mid-way) would run on writing
+// into an empty directory on its root disk. vol_mount is a no-op when the
+// volume is already mounted where asked. An error means a volume is not
+// mounted: the caller must not let the guest run.
+func volEnsureMountedAfterRestore(sandboxID, snapDir string) error {
+	for _, m := range volReadMetas(snapDir) {
+		if m.Serial == "" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		_, err := volGuestMount(ctx, sandboxID, vold.GuestMountReq{Serial: m.Serial, MountPath: m.Mount.MountPath,
+			ReadOnly: m.ReadOnly, View: m.ReadOnly && m.View})
+		cancel()
+		if err != nil {
+			log.Printf("[host-agent] %s: volume %s is not mounted after resume and could not be mounted again: %v", sandboxID, m.Mount.MountID, err)
+			return &vold.CodedError{Code: volMountFailed, Msg: fmt.Sprintf("the volume for %s is not mounted after the resume and could not be mounted again: %v", m.Mount.MountPath, err)}
+		}
+	}
+	return nil
+}
+
+// volAfterRestore thaws what the pause froze. The guest's own watchdog may
+// have thawed it already; the verb is idempotent.
+func volAfterRestore(sandboxID, snapDir string) {
+	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
+	if err != nil {
+		return
+	}
+	var metas []volMeta
+	if json.Unmarshal(b, &metas) != nil {
+		return
+	}
+	for _, m := range metas {
+		if !m.ReadOnly || m.View {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := (volGuest{}).Thaw(ctx, sandboxID, m.Serial); err != nil {
+				log.Printf("[host-agent] %s: thaw volume %s after resume: %v", sandboxID, m.Mount.MountID, err)
+			}
+			cancel()
+		}
+		// Read-only mounts too: the start left every row pending.
+		volReport(sandboxID, m.Mount.MountID, vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
+			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial})
+	}
+	// The memory image had to come back on the commit it was frozen at. Other
+	// mounts may have committed while the sandbox was stopped, and a merged
+	// final commit leaves the head past it, so each mount now pulls to head.
+	// Off the resume path; a mount with open files stays where it is.
+	go volPullAfterRestore(sandboxID, metas)
+}
+
+func volPullAfterRestore(sandboxID string, metas []volMeta) {
+	for _, m := range metas {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		var out map[string]any
+		var err error
+		if m.View {
+			// A view catches up in place, open files and all.
+			out, err = volSync(ctx, sandboxID, m.Mount.MountID)
+		} else {
+			out, err = volPull(ctx, sandboxID, m.Mount.MountID, nil)
+		}
+		cancel()
+		if err != nil {
+			log.Printf("[host-agent] %s: pull %s after resume: %v", sandboxID, m.Mount.MountID, err)
+			continue
+		}
+		if id, _ := out["mountedCommitId"].(string); id != m.Commit.CommitID {
+			log.Printf("[host-agent] %s: %s moved to head %s after resume", sandboxID, m.Mount.MountID, id)
+		}
+	}
+}
+
+// volPullToHead pulls each mount of a boot to the volume's head, for a boot
+// whose devices opened at a head read before the old guest's final commit.
+// A pull of a mount already at head is a lookup and nothing else.
+func volPullToHead(sandboxID string, mounts []vold.VolMount) {
+	for _, m := range mounts {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		out, err := volPull(ctx, sandboxID, m.MountID, nil)
+		cancel()
+		if err != nil {
+			log.Printf("[host-agent] %s: pull %s after boot: %v", sandboxID, m.MountID, err)
+			continue
+		}
+		if id, _ := out["mountedCommitId"].(string); id != m.Commit.CommitID {
+			log.Printf("[host-agent] %s: %s moved to head %s after boot", sandboxID, m.MountID, id)
+		}
+	}
+}
+
+// volStashStart keeps a start's volMounts for the resume path.
+func volStashStart(sandboxID string, mounts []vold.VolMount) {
+	volBootMu.Lock()
+	defer volBootMu.Unlock()
+	if len(mounts) == 0 {
+		delete(volPendingStart, sandboxID)
+		return
+	}
+	volPendingStart[sandboxID] = mounts
+}
+
+func volTakeStart(sandboxID string) []vold.VolMount {
+	volBootMu.Lock()
+	defer volBootMu.Unlock()
+	ms := volPendingStart[sandboxID]
+	delete(volPendingStart, sandboxID)
+	return ms
+}

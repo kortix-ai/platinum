@@ -104,7 +104,14 @@
 
 
 # ── api.platinum.dev — programmatic API ─────────────────────────────
-api.platinum.dev {
+# Each control plane also answers on ITS REGION's hostname
+# (<region>.api.platinum.dev): once PT_REGIONAL_API=1 the API puts that origin
+# on every sandbox object as `api_url`, and SDK/CLI handles pin per-sandbox
+# calls (exec, files, terminal WebSocket) to it, so nothing crosses regions. The
+# EU node lists eu-west; a US node's Caddyfile lists us-east.api.platinum.dev
+# instead. The DNS record must exist before the name is added here, or Caddy
+# retries certificate issuance for it forever.
+api.platinum.dev, eu-west.api.platinum.dev {
 	encode zstd gzip
 	import security_headers
 	header X-Robots-Tag "noindex, nofollow"

@@ -24,6 +24,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { url } from './db/client';
 import { sampleUptime } from './billing';
+import { shipSettlement } from './billingSettlementShip';
 
 /** One claim tuple, as the settlement builds them. */
 type SettlementClaim = {
@@ -48,7 +49,7 @@ let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; upd
 const ORGS_PER_TX = 'billing.settle_orgs_per_tx';
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_RESUME_AT, K.COMPACT_READ_FROM,
                   K.CPU_PRICE, K.RAM_PRICE, K.BILL_STORAGE, ORGS_PER_TX,
-                  'billing.settle_lock_timeout_ms', 'billing.sample_cursor'] as const;
+                  'billing.settle_lock_timeout_ms'] as const;
 
 const claim = (id: string, orgId: string): SettlementClaim => ({
   id, orgId, observed: '', storageObserved: '', next: '', nextStorage: '',
@@ -72,7 +73,23 @@ async function seed(orgId: string): Promise<string> {
   return id;
 }
 
+/**
+ * Orgs whose MONEY moved.
+ *
+ * Not billing_events any more. The settlement outbox split metering from the
+ * ledger: the regional transaction records usage whatever happens, and the
+ * debit crosses into the global database when the shipper can take the wallet.
+ * A billing_events row therefore no longer means "this org was charged", which
+ * is precisely what this suite is about; a stamped debit row does.
+ */
 async function settledOrgs(): Promise<Set<string>> {
+  const r = await pg!`SELECT DISTINCT org_id FROM billing_settlement_outbox
+                       WHERE target = 'debit' AND shipped_at IS NOT NULL AND org_id = ANY(${ORGS})`;
+  return new Set(r.map((x: any) => x.org_id as string));
+}
+
+/** Orgs whose usage was metered, settled or not — the regional half. */
+async function meteredOrgs(): Promise<Set<string>> {
   const r = await pg!`SELECT DISTINCT org_id FROM billing_events
                        WHERE event_type = 'sandbox.uptime' AND org_id = ANY(${ORGS})`;
   return new Set(r.map((x: any) => x.org_id as string));
@@ -83,7 +100,9 @@ beforeAll(async () => {
   pg = intPg();
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
-  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM}, 'billing.sample_cursor')`;
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  // The sampler's rotation cursor is regional state, not shared config.
+  await pg`DELETE FROM region_state WHERE key = 'billing.sample_cursor'`;
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSettleChunk.int');
   await setConfig(K.CPU_PRICE, 9, 'billingSettleChunk.int');
   await setConfig(K.RAM_PRICE, 3, 'billingSettleChunk.int');
@@ -141,53 +160,75 @@ dbTest('chunks are bounded by ORGS and never split one', async () => {
 // ── 2. a contended wallet costs its chunk, not the batch ──────────────────
 
 dbTest('one org holding its own wallet row does not defer every other org', async () => {
-  for (let i = 0; i < 6; i++) {
-    const o = await makeOrg(pg!);
-    ORGS.push(o);
-    await makeCreditAccount(pg!, o, 50_000_000);
-    await seed(o);
+  // THIS SCENARIO ONLY EXISTS WHERE MONEY MOVES. The suite's default write mode
+  // is 'events' — metering rows and no ledger — and metering is regional, so
+  // nothing there ever waits on a wallet. The contention this test is about
+  // lives in the settlement, so the settlement has to be on.
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'billingSettleChunk.int');
+  try {
+    for (let i = 0; i < 6; i++) {
+      const o = await makeOrg(pg!);
+      ORGS.push(o);
+      await makeCreditAccount(pg!, o, 50_000_000);
+      await seed(o);
+    }
+    // ONE ORG PER TRANSACTION. The sampler is fleet-wide, so anything else this
+    // database happens to hold is settled by the same cycle and would interleave
+    // with these six in id order. At a chunk size of one, which org shares a
+    // transaction with which stops mattering: only the settlement holding the
+    // contended row can defer. Multi-org chunking is covered exactly, as a pure
+    // function, by the case above.
+    await setNum(ORGS_PER_TX, 1);
+    await setNum('billing.settle_lock_timeout_ms', 300);
+
+    // Hold one org's wallet row from another session — exactly what a concurrent
+    // refund, admin adjustment or request settlement does.
+    const other = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
+    const held = ORGS[2];
+    let release: (() => void) | null = null;
+    const holding = new Promise<void>((resolve) => { release = resolve; });
+    const holder = other.begin(async (tx) => {
+      await tx`SELECT balance_micros FROM credit_accounts WHERE org_id = ${held} FOR UPDATE`;
+      await holding;
+    });
+    // Give the holder time to take the lock before the sampler starts.
+    await Bun.sleep(250);
+
+    const flags: GateFlags = { enforced: true, allowlist: ORGS };
+    await sampleUptime(flags);
+
+    const settled = await settledOrgs();
+    // The settlement that needed the held row deferred; every other one paid.
+    // Before chunking there was ONE transaction, so this single held row took
+    // all six orgs down with it. The bound now lives in the shipper
+    // (billingSettlementShip.ts), which is where the wallet lock is taken —
+    // without it the shipper waits forever and the whole cycle stops.
+    expect(settled.has(ORGS[0])).toBe(true);
+    expect(settled.has(ORGS[1])).toBe(true);
+    expect(settled.has(ORGS[4])).toBe(true);
+    expect(settled.has(ORGS[5])).toBe(true);
+    expect(settled.has(held)).toBe(false);
+    // And its metering is NOT deferred with it: the regional half commits for
+    // every org, and only the debit waits.
+    expect((await meteredOrgs()).has(held)).toBe(true);
+
+    release!();
+    await holder;
+    await other.end();
+
+    // The deferral is exactly that: once the row is free, the settlement the
+    // outbox kept is applied in full. Shipped by key rather than by waiting for
+    // the loop: a row that has failed once is held back five seconds by the
+    // shipper's backoff, and this asserts the outcome, not the clock.
+    const [pending] = await pg!`SELECT key FROM billing_settlement_outbox
+                                 WHERE target = 'debit' AND org_id = ${held} AND shipped_at IS NULL
+                                 ORDER BY created_at DESC LIMIT 1` as any;
+    expect(pending?.key).toBeTruthy();
+    const out = await shipSettlement(pending.key as string);
+    expect(out.status).toBe('shipped');
+    expect((await settledOrgs()).has(held)).toBe(true);
+  } finally {
+    await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSettleChunk.int');
   }
-  // ONE ORG PER TRANSACTION. The sampler is fleet-wide, so anything else this
-  // database happens to hold is settled by the same cycle and would interleave
-  // with these six in id order. At a chunk size of one, which org shares a
-  // transaction with which stops mattering: only the chunk holding the
-  // contended row can defer. Multi-org chunking is covered exactly, as a pure
-  // function, by the case above.
-  await setNum(ORGS_PER_TX, 1);
-  await setNum('billing.settle_lock_timeout_ms', 300);
-
-  // Hold one org's wallet row from another session — exactly what a concurrent
-  // refund, admin adjustment or request settlement does.
-  const other = postgres(url, { max: 1, prepare: false, onnotice: () => {} });
-  const held = ORGS[2];
-  let release: (() => void) | null = null;
-  const holding = new Promise<void>((resolve) => { release = resolve; });
-  const holder = other.begin(async (tx) => {
-    await tx`SELECT balance_micros FROM credit_accounts WHERE org_id = ${held} FOR UPDATE`;
-    await holding;
-  });
-  // Give the holder time to take the lock before the sampler starts.
-  await Bun.sleep(250);
-
-  const flags: GateFlags = { enforced: true, allowlist: ORGS };
-  await sampleUptime(flags);
-
-  release!();
-  await holder;
-  await other.end();
-
-  const settled = await settledOrgs();
-  // The chunk that contained the held row deferred; every other chunk committed.
-  // Before chunking there was ONE transaction, so this single held row took all
-  // six orgs' metering down with it — and with no lock_timeout, took it down for
-  // as long as the other session held on.
-  expect(settled.has(ORGS[0])).toBe(true);
-  expect(settled.has(ORGS[1])).toBe(true);
-  expect(settled.has(ORGS[4])).toBe(true);
-  expect(settled.has(ORGS[5])).toBe(true);
-  expect(settled.has(held)).toBe(false);
-
-  // And the deferral is exactly that: the next cycle bills the interval in full.
-  await sampleUptime(flags);
-  expect((await settledOrgs()).has(held)).toBe(true);
 });
+

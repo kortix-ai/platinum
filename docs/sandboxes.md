@@ -46,13 +46,15 @@ Common create fields:
 | `template` | `pt-base` | Template to boot from. Or pass `image` for an inline [build](declarative-builder.md). Set one, not both. |
 | `type` | `persistent` | `persistent` never auto-stops. `ephemeral` applies the auto-lifecycle defaults. See [Retention](#retention). |
 | `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
-| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. |
+| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. Changeable later with [`setEnv`](#update-environment-variables), which applies on the next cold boot. |
 | `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
+| `volumes` | — | Persistent volumes to mount, keyed by guest path. See [Volumes](volumes.md). |
 | `region` | template's, else any | Placement. See [Regions](regions.md). |
 | `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
+| `backup_interval_min` | `60` | Automatic recovery-backup interval. Set `0` for disposable workloads that should not receive periodic backups. This is independent of stop/archive/delete timers. |
 
-The create body also accepts `ssh_keys` ([Terminal](terminal.md)), `volume_ids` ([Volumes](volumes.md)), and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
+The create body also accepts `ssh_keys` ([Terminal](terminal.md)) and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
 
 - TypeScript: [`sandboxes.create` options](sdk/typescript.md#create-options)
 - Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxes)
@@ -88,6 +90,20 @@ Only `running` bills compute. `stopped` bills local storage. `archived` bills no
 | `ephemeral` | 15 min | 7 days | 30 days |
 
 These are defaults. Pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override one. `0` disables that timer.
+
+### Auto-resume
+
+A request to one of a stopped or archived sandbox's [preview URLs](networking.md#use-preview-urls) starts it, then forwards the request. Only a request that passes the token check can start it.
+
+Turn this off when your own system decides when the sandbox runs. With `auto_resume: false`, only `start` or `resume` brings the sandbox back. A request to a stopped sandbox gets a `404` with the reason `auto-resume-disabled`.
+
+```ts
+const sbx = await client.sandboxes.create({ template: "pt-base", auto_resume: false });
+await sbx.setAutoResume(true);                                  // turn it back on
+await client.sandboxes.update(sbx.id, { auto_resume: false });  // or by id
+```
+
+`PATCH /v1/sandboxes/:id` with `{"auto_resume": false}` changes an existing sandbox. The setting does not affect a running sandbox.
 
 ## List
 
@@ -215,6 +231,37 @@ pt sandbox rename $SBX --clear
 curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name":"ci-runner-2"}'
 ```
+
+## Update environment variables
+
+Merge variables into a sandbox after it was created. A `null` value removes that
+key; keys you do not mention are left untouched.
+
+**This applies on the sandbox's next cold boot, not immediately.** A running
+guest keeps the environment it was started with, exactly like `docker run -e`.
+Stop and start the sandbox for the new value to take effect.
+
+Use this to rotate a credential the sandbox holds. Before it existed, `env` was
+fixed at create for the sandbox's whole life: every cold boot re-seeded
+`/etc/pt-env` from the create-time values, so a rotated token written into a
+running guest was silently replaced by the original on the next boot, and the
+sandbox could never authenticate again.
+
+Values are never echoed back — the response carries key names only.
+
+```ts
+await sbx.setEnv({ API_TOKEN: "new-value", OLD_UNUSED: null });
+await sbx.stop();
+await sbx.start();   // the guest now sees API_TOKEN=new-value
+```
+
+```curl
+curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX/env" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"env":{"API_TOKEN":"new-value","OLD_UNUSED":null}}'
+```
+
+For a value the sandbox should never be able to read, use a
+[secret](secrets.md) instead — the same guidance as `env` at create.
 
 ## Stop and start
 

@@ -19,48 +19,18 @@
 // when the other colour enqueues and our waiter never hears about it.
 
 import { expect, beforeAll, afterAll, describe, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { wakeHost, waitForWork, resetWaiters } from './commandWake';
+import { claimHostCommands } from './hostCommandClaim';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', tplId = '', hostId = '', sbxId = '';
 const cmdIds: string[] = [];
-const HOSTS_ROUTE = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
 
-/**
- * The production claim query, verbatim from api/hosts.ts. Long-polling changed WHEN this
- * runs, never what it returns — so the tests drive the real statement.
- */
-async function claim(host: string, max = 4): Promise<any[]> {
-  return await pg!.unsafe(`
-    WITH picked AS (
-      SELECT hc.id FROM host_commands hc
-       WHERE hc.host_id = $1 AND hc.finished_at IS NULL AND (
-         hc.status = 'pending'
-         OR (hc.status = 'in_progress' AND hc.acked_at IS NULL
-             AND hc.picked_at < now() - interval '3 seconds')
-       )
-       AND (hc.sandbox_id IS NULL OR NOT EXISTS (
-         SELECT 1 FROM host_commands barrier
-          WHERE barrier.host_id = hc.host_id
-            AND barrier.sandbox_id = hc.sandbox_id
-            AND barrier.finished_at IS NULL
-            AND (barrier.created_at, barrier.id) < (hc.created_at, hc.id)
-            AND (hc.op = 'sandbox.delete' OR barrier.op = 'sandbox.delete')
-       ))
-       ORDER BY hc.created_at ASC
-       LIMIT ${max}
-       FOR UPDATE SKIP LOCKED
-    )
-    UPDATE host_commands
-       SET status = 'in_progress', picked_at = now()
-     WHERE id IN (SELECT id FROM picked)
-     RETURNING id, op, status`, [host]);
-}
+/** The production claim. Long-polling changed WHEN it runs, never what it returns. */
+const claim = (host: string, max = 4) => claimHostCommands(host, max);
 
 /** Insert a command WITHOUT touching the wakeup bus — i.e. as another CP colour would. */
 async function enqueueSilently(host: string, op = 'sandbox.stop'): Promise<string> {
@@ -248,14 +218,6 @@ describe('sandbox.delete is a causal fence', () => {
     expect(rows.map((r: any) => r.id)).toContain(first);
     expect(rows.map((r: any) => r.id)).not.toContain(second);
   });
-});
-
-test('the production poll query keeps the delete fence', () => {
-  const start = HOSTS_ROUTE.indexOf(".post('/:id/commands/poll'");
-  const body = HOSTS_ROUTE.slice(start, start + 4_000);
-  expect(start).toBeGreaterThan(-1);
-  expect(body).toMatch(/hc\.op = 'sandbox\.delete'[\s\S]*barrier\.op = 'sandbox\.delete'/);
-  expect(body).toMatch(/\(barrier\.created_at, barrier\.id\) < \(hc\.created_at, hc\.id\)/);
 });
 
 describe('visibility: a wakeup is only emitted when the row is COMMITTED', () => {

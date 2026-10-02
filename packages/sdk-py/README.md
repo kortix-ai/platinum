@@ -109,23 +109,8 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (generator of change events) |
 | Networking | `expose(port, public=, ttl_seconds=)` · `unexpose` · `exposed_url` · `revoke_expose_token` · `set_egress_policy` · `add_ssh_keys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
-| Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `volumes.*` · `regions.list()` · `me()` · `health.check()` |
+| Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `regions.list()` · `me()` · `health.check()` |
 | Results | `ExecResult(stdout, stderr, exit_code, duration_ms, lang)` with `.check()` |
-
-### JuiceFS Shared Volumes
-
-With the independent JuiceFS feature enabled, create with
-`type="shared", driver="juicefs", size_gb=..., inode_quota=...`.
-Sync and async JuiceFS/Git lifecycle calls require a caller-owned
-`idempotency_key`: persist it before I/O and reuse it after a lost response.
-The SDK never generates one; mixed Local/object-FUSE calls can omit it.
-`get_operation` and `wait_operation` only read the durable operation. Restore is fork-only. See the
-[JuiceFS client parity guide](../../docs/juicefs-client-parity.md) for the
-cross-client contract. When `juicefsGitWorkspacesEnabled` is discovered,
-`volumes.git` / `async_volumes.git` expose public project/workspace lifecycle
-and project usage reconciliation. Git reads return either content or
-`{"pending": True, "error": ...}` and never a host command id, path, remote,
-gitdir, or credential.
 
 Run something that outlives the call — `exec` kills its process group the moment it
 returns, `process.start` does not:

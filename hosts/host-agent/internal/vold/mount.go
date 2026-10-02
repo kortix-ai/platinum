@@ -1,0 +1,907 @@
+//go:build linux
+
+package vold
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
+)
+
+// Epoch states in state.json.
+const (
+	epActive    = "active"
+	epFrozen    = "frozen"
+	epUploading = "uploading"
+)
+
+type epochRec struct {
+	E        int    `json:"e"`
+	State    string `json:"state"`
+	CommitID string `json:"commitId,omitempty"`
+	Crash    bool   `json:"crash,omitempty"`
+}
+
+// mountState is state.json, written durably on every transition.
+type mountState struct {
+	MountID       string     `json:"mountId"`
+	VolumeID      string     `json:"volumeId"`
+	OrgID         string     `json:"orgId"`
+	SandboxID     string     `json:"sandboxId"`
+	JailDir       string     `json:"jailDir"`
+	MountPath     string     `json:"mountPath"`
+	Generation    int        `json:"generation"`
+	ReadOnly      bool       `json:"readOnly"`
+	SubPath       string     `json:"subPath"`
+	S3Prefix      string     `json:"s3Prefix"`
+	Policy        Policy     `json:"policy"`
+	MountedCommit CommitRef  `json:"mountedCommit"`
+	BaseCommitID  string     `json:"baseCommitId"`
+	BaseRef       CommitRef  `json:"baseRef"`
+	Epochs        []epochRec `json:"epochs"`
+	NextEpoch     int        `json:"nextEpoch"`
+	DevID         int        `json:"devId"`
+	BootID        string     `json:"bootId"`
+	Closed        bool       `json:"closed,omitempty"`
+	Orphan        bool       `json:"orphan,omitempty"`
+	LastCommitID  string     `json:"lastCommitId,omitempty"`
+	LastCommitAt  time.Time  `json:"lastCommitAt,omitempty"`
+	UnflushedAt   time.Time  `json:"unflushedAt,omitempty"`
+	// LastLogical and LastFiles are the base image's usage, sent again when
+	// the base is resubmitted.
+	LastLogical int64 `json:"lastLogical,omitempty"`
+	LastFiles   int64 `json:"lastFiles,omitempty"`
+	// PendingJobs are this mount's side commits not yet seen merged, oldest
+	// first. Kept here, not only in memory, so a pull after a daemon restart
+	// still waits for the mount's own queued writes to reach head.
+	PendingJobs []pendingJob `json:"pendingJobs,omitempty"`
+	// Replayed is set once a crash epoch's journal replay became part of the
+	// base: the device no longer holds the bytes a paused guest's memory
+	// expects, so the mount can never back a memory resume again.
+	Replayed bool `json:"replayed,omitempty"`
+	// Synced is set when a closed mount's overlays were made durable: they
+	// survive a host reboot and keep retrying their commit after it.
+	Synced bool `json:"synced,omitempty"`
+	// LocalWrites: a read-only mount shown through a guest view (VolMount.View).
+	// Its device takes writes into an overlay that is never committed: a
+	// drive-mode catch-up writes head's files through it. MountedCommit is
+	// then the commit whose files the view shows.
+	LocalWrites bool `json:"localWrites,omitempty"`
+	// Toward are the commits a view's catch-up began writing and did not
+	// finish (it failed part way, or the host-agent stopped under it): the
+	// view shows MountedCommit's files except where one of these changed
+	// them, which may be at that commit's version. The next catch-up
+	// rewrites those paths too. A finished catch-up clears them.
+	Toward []CommitRef `json:"toward,omitempty"`
+}
+
+// writable reports whether the device takes writes: every read/write mount,
+// and a read-only view (its writes stay on this host).
+func (s *mountState) writable() bool { return !s.ReadOnly || s.LocalWrites }
+
+// pendingJob is one queued side commit of the mount.
+type pendingJob struct {
+	JobID    string `json:"jobId"`
+	CommitID string `json:"commitId"`
+	// BaseID is the commit the side commit was submitted against: a
+	// resubmission diffs from there, so it carries the same changes.
+	BaseID    string `json:"baseId"`
+	Resubmits int    `json:"resubmits,omitempty"`
+}
+
+// MountStats is a mount's live counters.
+type MountStats struct {
+	MountID       string    `json:"mountId"`
+	Generation    int       `json:"generation"`
+	SandboxID     string    `json:"sandboxId"`
+	ReadOnly      bool      `json:"readOnly"`
+	DirtyBytes    int64     `json:"dirtyBytes"`
+	Epochs        int       `json:"epochs"`
+	PendingEpochs int       `json:"pendingEpochs"`
+	BaseCommitID  string    `json:"baseCommitId"`
+	LastCommitID  string    `json:"lastCommitId,omitempty"`
+	LastCommitAt  time.Time `json:"lastCommitAt,omitempty"`
+	Unflushed     bool      `json:"unflushed"`
+	Clean         bool      `json:"clean"` // nothing left to commit
+	Closed        bool      `json:"closed"`
+	LastError     string    `json:"lastError,omitempty"`
+	Reads         int64     `json:"reads"`
+	Writes        int64     `json:"writes"`
+	Flushes       int64     `json:"flushes"`
+	ColdReads     int64     `json:"coldReads"`
+	Device        Device    `json:"device"`
+}
+
+// Mount is one generation of one volume mount on this host.
+type Mount struct {
+	d   *Daemon
+	dir string
+
+	stMu sync.Mutex
+	st   mountState
+
+	dev    *ublk.Device
+	device Device
+
+	ls      atomic.Pointer[layerSet]
+	lsMu    sync.Mutex
+	retired []*layerSet
+
+	wmu      sync.RWMutex // writes vs the epoch switch
+	stripes  [512]sync.Mutex
+	inflight atomic.Int64 // writes in flight
+
+	retireOnce sync.Once
+	// baseMu orders base.bin writes; baseGen names the newest one wanted.
+	baseMu   sync.Mutex
+	baseGen  atomic.Int64
+	baseWG   sync.WaitGroup
+	freezeMu sync.Mutex // one guest freeze sequence at a time
+	commitMu sync.Mutex // one commit in flight
+
+	// adopt: files a drive-mode sync copied in from head, by path, until a
+	// commit indexes them (see AdoptEntry).
+	adoptMu sync.Mutex
+	adopt   map[string]AdoptEntry
+	// holdUntil (unix nanos): a drive-mode sync is writing into the guest,
+	// and no commit starts before it ends or this passes, so none captures
+	// a file mid-write. A closing mount's final commit never waits.
+	holdUntil atomic.Int64
+	// holdMu guards holds, the live hold of each holder (unix nanos until;
+	// holdUntil is their max), and holdSeq, which counts each holder's calls
+	// so a hold that waited out a commit renews itself only if that holder
+	// did not release (or hold again) meanwhile.
+	holdMu  sync.Mutex
+	holds   map[string]int64
+	holdSeq map[string]uint64
+
+	flushCh  chan struct{}
+	commitCh chan *commitWaiter
+	stopCh   chan struct{}
+	stopOnce *sync.Once
+	loopDone chan struct{}
+	closed   atomic.Bool
+	// reopened: a later Open took this closed generation over with a new
+	// Mount. This one's reports are stale from then on (an "unmounted" from
+	// its drain would park the live mount the reopen just reported).
+	reopened atomic.Bool
+	lastThaw atomic.Int64 // unix nanos
+	caps     atomic.Pointer[[]string]
+	lastErr  atomic.Pointer[string]
+	// lastAlert throttles this mount's unflushed alert (unix nanos).
+	lastAlert atomic.Int64
+
+	ra readahead
+	wb mountWB
+
+	reads, writes, flushes, coldReads atomic.Int64
+}
+
+func (m *Mount) key() string { return mountKey(m.st.MountID, m.st.Generation) }
+
+func mountKey(id string, gen int) string { return fmt.Sprintf("%s/g%d", id, gen) }
+
+// Device returns the disk CH attaches.
+func (m *Mount) Device() Device { return m.device }
+
+// ID is the mount id.
+func (m *Mount) ID() string { return m.st.MountID }
+
+// Generation is the mount generation.
+func (m *Mount) Generation() int { return m.st.Generation }
+
+// SandboxID is the sandbox the mount belongs to.
+func (m *Mount) SandboxID() string { return m.st.SandboxID }
+
+// ReadOnly reports whether the mount is read-only.
+func (m *Mount) ReadOnly() bool { return m.st.ReadOnly }
+
+// SetMounted records the commit whose files a read-only view now shows.
+func (m *Mount) SetMounted(ref CommitRef) error {
+	if !m.st.LocalWrites {
+		return ErrReadOnly
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	m.st.MountedCommit, m.st.Toward = ref, nil
+	return m.saveStateLocked()
+}
+
+// maxToward bounds mountState.Toward (the host swaps the view's disk long
+// before, unless something holds the view open all along).
+const maxToward = 64
+
+// AddToward records, before a view's catch-up writes anything, the commit
+// it moves toward (mountState.Toward).
+func (m *Mount) AddToward(ref CommitRef) error {
+	if !m.st.LocalWrites {
+		return ErrReadOnly
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	for _, t := range m.st.Toward {
+		if t.CommitID == ref.CommitID {
+			return nil
+		}
+	}
+	if len(m.st.Toward) >= maxToward {
+		return fmt.Errorf("vold: %d catch-ups of this view did not finish; it needs a disk swap", len(m.st.Toward))
+	}
+	m.st.Toward = append(m.st.Toward, ref)
+	return m.saveStateLocked()
+}
+
+// MountPath is the guest mount path.
+func (m *Mount) MountPath() string { return m.st.MountPath }
+
+// BaseRef is the image the mount's committed state equals.
+func (m *Mount) BaseRef() CommitRef {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	return m.st.BaseRef
+}
+
+func (m *Mount) org() string { return m.st.OrgID }
+
+// restorable reports whether the device still holds exactly what the guest
+// last saw: no journal replay went into the base, and no epoch taken without
+// a freeze waits to be committed (committing it would replay its journal
+// under the resumed guest).
+func (m *Mount) restorable() bool {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	if m.st.Replayed {
+		return false
+	}
+	for _, r := range m.st.Epochs {
+		if r.Crash {
+			return false
+		}
+	}
+	return true
+}
+
+// Stats reports the mount's counters.
+func (m *Mount) Stats() MountStats {
+	ls := m.acquire()
+	defer m.release(ls)
+	var dirty int64
+	if ls.active != nil {
+		dirty += ls.active.bm.setUnits.Load() * UnitSize
+	}
+	for _, e := range ls.frozen {
+		dirty += e.bm.setUnits.Load() * UnitSize
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	s := MountStats{
+		MountID: m.st.MountID, Generation: m.st.Generation, SandboxID: m.st.SandboxID, ReadOnly: m.st.ReadOnly,
+		DirtyBytes: dirty, Epochs: len(m.st.Epochs), PendingEpochs: len(ls.frozen),
+		BaseCommitID: m.st.BaseCommitID, LastCommitID: m.st.LastCommitID, LastCommitAt: m.st.LastCommitAt,
+		Unflushed: !m.st.UnflushedAt.IsZero(), Closed: m.st.Closed,
+		Reads: m.reads.Load(), Writes: m.writes.Load(), Flushes: m.flushes.Load(), ColdReads: m.coldReads.Load(),
+		Device: m.device,
+		Clean:  len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active)),
+	}
+	if e := m.lastErr.Load(); e != nil {
+		s.LastError = *e
+	}
+	return s
+}
+
+// saveState writes state.json durably. Callers hold stMu.
+func (m *Mount) saveStateLocked() error {
+	b, err := json.MarshalIndent(&m.st, "", " ")
+	if err != nil {
+		return err
+	}
+	return writeFileDurable(filepath.Join(m.dir, "state.json"), b)
+}
+
+func (m *Mount) saveState() error {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	return m.saveStateLocked()
+}
+
+// writeFile replaces p atomically without the fsyncs: for local caches whose
+// entries are checked against their sha on every read.
+func writeFile(p string, b []byte) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", p, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// writeFileDurable replaces p atomically, durable across a daemon crash or
+// handoff, which is all vold's state has to survive: a host crash discards it
+// anyway (Recover drops state from an earlier boot, and the volume is its
+// last commit by contract). So there is no fsync; on the data filesystem one
+// costs 5 to 10 ms, and state.json is written inside the commit pause.
+func writeFileDurable(p string, b []byte) error { return writeFile(p, b) }
+
+// ---- block I/O ----
+
+// handle serves one ublk request. A request that trips a bug fails with EIO
+// and leaves the daemon, and every other mount on the host, serving.
+func (m *Mount) handle(r *ublk.Request) (res int32) {
+	defer func() {
+		if p := recover(); p != nil {
+			m.ioErr("request", r.Off, r.Len, fmt.Errorf("panic: %v", p))
+			res = -int32(syscall.EIO)
+		}
+	}()
+	ctx := r.Ctx
+	switch r.Op {
+	case ublk.OpRead:
+		m.reads.Add(1)
+		if err := m.readAt(ctx, r.Buf, r.Off); err != nil {
+			m.ioErr("read", r.Off, r.Len, err)
+			return -int32(syscall.EIO)
+		}
+		return int32(r.Len)
+	case ublk.OpWrite:
+		m.writes.Add(1)
+		if err := m.writeAt(ctx, r.Buf, r.Off); err != nil {
+			m.ioErr("write", r.Off, r.Len, err)
+			return -int32(syscall.EIO)
+		}
+		return int32(r.Len)
+	case ublk.OpFlush:
+		m.flushes.Add(1)
+		// The volume's durability is the S3 commit: a host crash loses the
+		// VM anyway, and a server crash keeps the page cache. So a flush is
+		// acknowledged at once and schedules a commit.
+		select {
+		case m.flushCh <- struct{}{}:
+		default:
+		}
+		return 0
+	case ublk.OpDiscard, ublk.OpWriteZeroes:
+		if err := m.zeroRange(ctx, r.Off, int64(r.Len)); err != nil {
+			m.ioErr("discard", r.Off, r.Len, err)
+			return -int32(syscall.EIO)
+		}
+		return 0
+	}
+	return -int32(syscall.EOPNOTSUPP)
+}
+
+func (m *Mount) ioErr(op string, off int64, n int, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	log.Printf("[vold] %s %s %d+%d: %v", m.key(), op, off, n, err)
+	s := fmt.Sprintf("%s: %v", op, err)
+	m.lastErr.Store(&s)
+}
+
+func (m *Mount) readAt(ctx context.Context, p []byte, off int64) error {
+	ls := m.acquire()
+	defer m.release(ls)
+	return ls.readAt(ctx, m, p, off, false)
+}
+
+// readBase implements blockReader for the mount's own reads. Their lane is
+// "r/" (volimg.DemandLanePrefix): the store keeps slots for it that hedges,
+// commits and a lowered share cannot take.
+func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
+	miss, err := m.d.readBlock(m.d.lane(ctx, "r/"+m.key()), m.org(), sha, p, off, m.st.Policy.L2)
+	if miss {
+		m.coldReads.Add(1)
+	}
+	m.noteBaseRead(blk)
+	return err
+}
+
+func (m *Mount) stripe(blk int64) *sync.Mutex { return &m.stripes[blk%int64(len(m.stripes))] }
+
+// lockBlocks locks the stripes of blocks [b0, b1] in ascending stripe order.
+func (m *Mount) lockBlocks(b0, b1 int64) func() {
+	idx := make([]int, 0, 2)
+	seen := map[int]bool{}
+	for b := b0; b <= b1; b++ {
+		i := int(b % int64(len(m.stripes)))
+		if !seen[i] {
+			seen[i] = true
+			idx = append(idx, i)
+		}
+	}
+	sort.Ints(idx)
+	for _, i := range idx {
+		m.stripes[i].Lock()
+	}
+	return func() {
+		for j := len(idx) - 1; j >= 0; j-- {
+			m.stripes[idx[j]].Unlock()
+		}
+	}
+}
+
+// writeAt writes p at off into the active epoch. A unit written for the first
+// time in this epoch is completed from the layers below when the write covers
+// only part of it; the base is never copied up wholesale.
+func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
+	m.wmu.RLock()
+	defer m.wmu.RUnlock()
+	m.inflight.Add(1)
+	defer m.inflight.Add(-1)
+	ls := m.acquire()
+	defer m.release(ls)
+	a := ls.active
+	if a == nil {
+		return syscall.EROFS
+	}
+	end := off + int64(len(p))
+	u0, u1 := off/UnitSize, (end+UnitSize-1)/UnitSize
+	fast := true
+	for u := u0; u < u1; u++ {
+		if a.bm.state(u) != unitWritten {
+			fast = false
+			break
+		}
+	}
+	if fast {
+		_, err := a.ovl.WriteAt(p, off)
+		a.bm.bump(off/BlockSize, (end-1)/BlockSize)
+		return err
+	}
+	unlock := m.lockBlocks(off/BlockSize, (end-1)/BlockSize)
+	defer unlock()
+	partial := func(u int64) bool { return u*UnitSize < off || (u+1)*UnitSize > end }
+	// rmw completes a unit this write covers only in part, the first time
+	// the unit is written in this epoch, from the layers below.
+	rmw := func(u int64) error {
+		buf := make([]byte, UnitSize)
+		if a.bm.state(u) != unitZero {
+			if err := ls.readAt(ctx, m, buf, u*UnitSize, true); err != nil {
+				return err
+			}
+		}
+		s, e := max(off, u*UnitSize), min(end, (u+1)*UnitSize)
+		copy(buf[s-u*UnitSize:], p[s-off:e-off])
+		_, err := a.ovl.WriteAt(buf, u*UnitSize)
+		return err
+	}
+	mo, me := off, end
+	if partial(u0) && a.bm.state(u0) != unitWritten {
+		if err := rmw(u0); err != nil {
+			return err
+		}
+		mo = (u0 + 1) * UnitSize
+	}
+	if u1-1 != u0 && partial(u1-1) && a.bm.state(u1-1) != unitWritten {
+		if err := rmw(u1 - 1); err != nil {
+			return err
+		}
+		me = (u1 - 1) * UnitSize
+	}
+	if me > mo {
+		if _, err := a.ovl.WriteAt(p[mo-off:me-off], mo); err != nil {
+			return err
+		}
+	}
+	a.bm.setWritten(u0, u1)
+	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
+	return nil
+}
+
+var zeroUnit = make([]byte, UnitSize)
+
+// zeroRange handles DISCARD and WRITE_ZEROES: whole units become holes in the
+// overlay and read as zero; partial units are written with zeros.
+func (m *Mount) zeroRange(ctx context.Context, off, n int64) error {
+	end := off + n
+	for off < end {
+		u := off / UnitSize
+		in := off % UnitSize
+		if in != 0 || end-off < UnitSize {
+			l := min(UnitSize-in, end-off)
+			if err := m.writeAt(ctx, zeroUnit[:l], off); err != nil {
+				return err
+			}
+			off += l
+			continue
+		}
+		// A run of whole units.
+		ue := end / UnitSize
+		if err := m.punch(u, ue); err != nil {
+			return err
+		}
+		off = ue * UnitSize
+	}
+	return nil
+}
+
+func (m *Mount) punch(u0, u1 int64) error {
+	m.wmu.RLock()
+	defer m.wmu.RUnlock()
+	ls := m.acquire()
+	defer m.release(ls)
+	a := ls.active
+	if a == nil {
+		return syscall.EROFS
+	}
+	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
+	defer unlock()
+	off, n := u0*UnitSize, (u1-u0)*UnitSize
+	if err := unix.Fallocate(int(a.ovl.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, n); err != nil {
+		return err
+	}
+	a.bm.setZero(u0, u1)
+	a.bm.bump(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
+	return nil
+}
+
+// ---- epochs ----
+
+// switchEpoch freezes the active epoch and opens a new one, with writes
+// excluded. It returns the frozen epoch, or nil when nothing was written.
+func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
+	t0 := time.Now()
+	m.wmu.Lock()
+	defer m.wmu.Unlock()
+	m.lsMu.Lock()
+	defer m.lsMu.Unlock()
+	cur := m.ls.Load()
+	if cur.active == nil {
+		return nil, ErrReadOnly
+	}
+	if cur.active.bm.empty() {
+		return nil, nil
+	}
+	m.stMu.Lock()
+	next := m.st.NextEpoch
+	m.stMu.Unlock()
+	ne, err := openEpoch(m.dir, next, cur.base.SizeBytes)
+	if err != nil {
+		return nil, fmt.Errorf("open epoch %d: %w", next, err)
+	}
+	// No msync: the bitmap is a shared mapping, so the page cache carries it
+	// across a daemon crash, and a host crash discards the epoch anyway.
+	frozen := cur.active
+	frozen.commitID = NewID("vc")
+	frozen.crash = crash
+	m.stMu.Lock()
+	for i := range m.st.Epochs {
+		if m.st.Epochs[i].E == frozen.id {
+			m.st.Epochs[i].State = epFrozen
+			m.st.Epochs[i].CommitID = frozen.commitID
+			m.st.Epochs[i].Crash = crash
+		}
+	}
+	m.st.Epochs = append(m.st.Epochs, epochRec{E: next, State: epActive})
+	m.st.NextEpoch = next + 1
+	err = m.saveStateLocked()
+	m.stMu.Unlock()
+	if err != nil {
+		ne.remove(m.dir)
+		return nil, fmt.Errorf("persist epoch switch: %w", err)
+	}
+	fz := append([]*epoch{frozen}, cur.frozen...)
+	m.publish(&layerSet{active: ne, frozen: fz, base: cur.base})
+	if d := time.Since(t0); d > 20*time.Millisecond {
+		log.Printf("[vold] %s epoch switch %d->%d took %s", m.key(), frozen.id, next, d)
+	}
+	return frozen, nil
+}
+
+// oldestFrozen is the next epoch to commit.
+func (m *Mount) oldestFrozen() *epoch {
+	ls := m.ls.Load()
+	if len(ls.frozen) == 0 {
+		return nil
+	}
+	return ls.frozen[len(ls.frozen)-1]
+}
+
+// mergeDown makes epoch e part of the base: newBase already contains its
+// blocks. The epoch's files go once no reader can still reach them.
+func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
+	m.lsMu.Lock()
+	cur := m.ls.Load()
+	fz := make([]*epoch, 0, len(cur.frozen))
+	for _, f := range cur.frozen {
+		if f != e {
+			fz = append(fz, f)
+		}
+	}
+	m.publish(&layerSet{active: cur.active, frozen: fz, base: newBase})
+	m.lsMu.Unlock()
+	m.stMu.Lock()
+	recs := m.st.Epochs[:0]
+	for _, r := range m.st.Epochs {
+		if r.E != e.id {
+			recs = append(recs, r)
+		}
+	}
+	m.st.Epochs = recs
+	m.stMu.Unlock()
+	dir := m.dir
+	m.drainRetired(func() { e.remove(dir) })
+}
+
+// ---- readahead ----
+
+// readahead detects sequential streams over base reads. A run of consecutive
+// blocks opens a window ahead that is fetched straight from S3 (bulk never
+// goes through the L2), bounded by the daemon's readahead budget.
+type readahead struct {
+	mu     sync.Mutex
+	last   int64
+	streak int
+	high   int64
+}
+
+const raWindow = 64
+
+func (m *Mount) noteBaseRead(blk int64) {
+	r := &m.ra
+	r.mu.Lock()
+	if blk == r.last {
+		r.mu.Unlock()
+		return
+	}
+	if blk == r.last+1 {
+		r.streak++
+	} else {
+		r.streak = 0
+		r.high = blk
+	}
+	r.last = blk
+	if r.streak < 2 {
+		r.mu.Unlock()
+		return
+	}
+	ls := m.ls.Load()
+	nb := int64(len(ls.base.Blocks))
+	from := max(r.high+1, blk+1)
+	to := min(blk+raWindow, nb-1)
+	if to > r.high {
+		r.high = to
+	}
+	r.mu.Unlock()
+	for b := from; b <= to; b++ {
+		sha := ls.base.Blocks[b]
+		if sha.IsZero() {
+			continue
+		}
+		m.d.prefetch(m.org(), sha)
+	}
+}
+
+// Adopt records files a drive-mode sync copied in from head.
+func (m *Mount) Adopt(entries []AdoptEntry) {
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	if m.adopt == nil {
+		m.adopt = map[string]AdoptEntry{}
+	}
+	for _, e := range entries {
+		m.adopt[e.Path] = e
+	}
+	m.saveAdoptLocked()
+}
+
+// adoptFile holds a mount generation's adoption records on disk: a host
+// agent killed between a sync's copies and the commit that indexes them
+// would otherwise come back without them, and that commit would carry every
+// copy as the mount's own change (bringing back what other mounts removed).
+const adoptFile = "adopt.json"
+
+// saveAdoptLocked writes the records (callers hold adoptMu).
+func (m *Mount) saveAdoptLocked() {
+	if m.dir == "" {
+		return
+	}
+	p := filepath.Join(m.dir, adoptFile)
+	if len(m.adopt) == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	out := make([]AdoptEntry, 0, len(m.adopt))
+	for _, e := range m.adopt {
+		out = append(out, e)
+	}
+	b, err := json.Marshal(out)
+	if err == nil {
+		err = writeFile(p, b)
+	}
+	if err != nil {
+		log.Printf("[vold] %s: save adoption records: %v", m.key(), err)
+	}
+}
+
+// loadAdopt reads the records an earlier host agent left for this generation.
+func (m *Mount) loadAdopt() []AdoptEntry {
+	if m.dir == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(m.dir, adoptFile))
+	if err != nil {
+		return nil
+	}
+	var out []AdoptEntry
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func (m *Mount) adoptSnapshot() []AdoptEntry {
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	out := make([]AdoptEntry, 0, len(m.adopt))
+	for _, e := range m.adopt {
+		out = append(out, e)
+	}
+	return out
+}
+
+// adoptSettled drops entries a committed index has decided, unless a newer
+// sync replaced them meanwhile.
+func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	byPath := make(map[string]AdoptEntry, len(sent))
+	for _, e := range sent {
+		byPath[e.Path] = e
+	}
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	for _, p := range paths {
+		if cur, ok := m.adopt[p]; ok && cur == byPath[p] {
+			delete(m.adopt, p)
+		}
+	}
+	m.saveAdoptLocked()
+}
+
+// adoptStash keeps the adoption records a mount generation still held when
+// it retired, for the next open of the same generation. A stop that froze a
+// drive sync's rename batch leaves the batch to finish once the memory image
+// resumes, on the generation reopened as a new Mount: without its records
+// those copies read as the mount's own writes and come back as conflict
+// copies.
+var adoptStash sync.Map // "<daemon>|<mount key>" -> adoptStashed
+
+type adoptStashed struct {
+	at      time.Time
+	entries []AdoptEntry
+}
+
+// adoptStashFor bounds how long a retired generation's records wait.
+const adoptStashFor = time.Hour
+
+func (m *Mount) adoptStashKey() string { return fmt.Sprintf("%p|%s", m.d, m.key()) }
+
+// stashAdopt keeps what a retiring mount still has to adopt.
+func (m *Mount) stashAdopt() {
+	now := time.Now()
+	adoptStash.Range(func(k, v any) bool {
+		if now.Sub(v.(adoptStashed).at) > adoptStashFor {
+			adoptStash.Delete(k)
+		}
+		return true
+	})
+	if e := m.adoptSnapshot(); len(e) > 0 {
+		adoptStash.Store(m.adoptStashKey(), adoptStashed{at: now, entries: e})
+	}
+}
+
+// takeAdoptStash gives a reopened generation the records it had.
+func (m *Mount) takeAdoptStash() {
+	if v, ok := adoptStash.LoadAndDelete(m.adoptStashKey()); ok && time.Since(v.(adoptStashed).at) <= adoptStashFor {
+		m.Adopt(v.(adoptStashed).entries)
+	} else if e := m.loadAdopt(); len(e) > 0 {
+		log.Printf("[vold] %s: %d adoption records from an earlier process", m.key(), len(e))
+		m.Adopt(e)
+	}
+}
+
+// stopDevice stops a mount's ublk device (STOP_DEV then DEL_DEV, which can
+// take seconds); a test models a slow one.
+var stopDevice = func(d *ublk.Device) error { return d.Stop() }
+
+// MaxHold bounds a commit hold, whatever the caller asks.
+const MaxHold = 60 * time.Second
+
+// Hold keeps commits from starting for d (0 ends a hold), as the unnamed holder.
+func (m *Mount) Hold(d time.Duration) { m.HoldFor("", d) }
+
+// HoldFor keeps commits from starting for d on behalf of holder; 0 ends that
+// holder's hold only. Commits wait while any holder's hold lasts: a drive-mode
+// sync finishing inside a discarding detach must not release the detach's
+// hold (its flush would then commit the writes being discarded), nor a busy
+// detach giving up end a sync's hold mid-write.
+//
+// A new hold returns once no commit is in flight: the sync that asked for it
+// compares the mount's base with the commit it diffed from, and a background
+// commit still uploading would land after that check with the guest's newest
+// writes, which the sync then also moves aside (two conflict copies of one
+// write). The hold counts from when that commit ends, so a commit slower than
+// the hold does not use it up. Renewing a live hold does not wait: an explicit
+// commit running under it would otherwise delay the renewer (and the release).
+func (m *Mount) HoldFor(holder string, d time.Duration) {
+	m.holdMu.Lock()
+	if m.holdSeq == nil {
+		m.holdSeq = map[string]uint64{}
+	}
+	m.holdSeq[holder]++
+	seq := m.holdSeq[holder]
+	if d <= 0 {
+		delete(m.holds, holder)
+		m.storeHoldUntilLocked()
+		m.holdMu.Unlock()
+		return
+	}
+	d = min(d, MaxHold)
+	renew := m.holds[holder] > time.Now().UnixNano()
+	m.setHoldLocked(holder, d) // no cadence commit starts meanwhile
+	m.holdMu.Unlock()
+	if renew {
+		return
+	}
+	m.commitMu.Lock()
+	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+	m.holdMu.Lock()
+	if m.holdSeq[holder] == seq {
+		m.setHoldLocked(holder, d)
+	}
+	m.holdMu.Unlock()
+}
+
+func (m *Mount) setHoldLocked(holder string, d time.Duration) {
+	if m.holds == nil {
+		m.holds = map[string]int64{}
+	}
+	m.holds[holder] = time.Now().Add(d).UnixNano()
+	m.storeHoldUntilLocked()
+}
+
+// storeHoldUntilLocked drops lapsed holds and publishes the latest end.
+func (m *Mount) storeHoldUntilLocked() {
+	now := time.Now().UnixNano()
+	var until int64
+	for h, u := range m.holds {
+		if u <= now {
+			delete(m.holds, h)
+			continue
+		}
+		until = max(until, u)
+	}
+	m.holdUntil.Store(until)
+}
+
+// cadenceCommit reports a commit the background cadence started, not a
+// caller: one a hold keeps from running.
+func (o CommitOpts) cadenceCommit() bool {
+	switch o.Reason {
+	case "background", "flush", "retry", "pending":
+		return true
+	}
+	return false
+}
+
+func (m *Mount) held(now time.Time) bool {
+	return !m.closed.Load() && now.UnixNano() < m.holdUntil.Load()
+}

@@ -27,6 +27,9 @@ let hostId = '';
 let otherHostId = '';
 let templateId = '';
 let hostAuth: any;
+// Unique per box on the shared host (sandboxes_host_vsock_cid_uniq): a random
+// pick collided often enough to fail CI.
+let cidSeq = 0;
 
 const hostApp = new Hono<{ Variables: { auth: any } }>();
 hostApp.use('*', async (c, next) => { c.set('auth', hostAuth); await next(); });
@@ -101,8 +104,10 @@ const running = (sandboxId: string, commandId: string, result?: unknown) => comp
   sandboxStateUpdate: { sandboxId, state: 'running', internalIp: '10.42.7.9' },
 });
 
+// A staging host agent (the only kind the control plane replays a failed fetch
+// for) marks the completion; these cases exercise the fences behind that gate.
 const failed = (sandboxId: string, commandId: string, errorMessage: string) => complete(hostId, {
-  commandId, status: 'failed', errorMessage,
+  commandId, status: 'failed', errorMessage, result: { snapshotRestoreStaged: true },
   sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage },
 });
 
@@ -283,6 +288,44 @@ describe('sandbox.start completion: stale reports stay fenced', () => {
   });
 });
 
+// 2026-09-25: the reconciler failed 17 prod starts while each was still in
+// flight (platinum#1284). The host finished every one; its running report was
+// dropped because the row no longer read 'starting', and the next heartbeat
+// reaped the VM it had just booted. A verdict the host disproves loses.
+describe('sandbox.start completion: a control-plane verdict the host disproves', () => {
+  /** The reconciler's stuck-start write, landing after the start was issued. */
+  const reconcilerFails = async (sandboxId: string) => {
+    await Bun.sleep(5);
+    await pg!`UPDATE sandboxes SET state = 'failed-start',
+      error_message = COALESCE(error_message, 'reconcile: stuck starting, guest dead'), stopped_at = NOW()
+      WHERE id = ${sandboxId} AND state IN ('starting','resuming')`;
+  };
+
+  dbTest('a failed-start stamped while the start ran is overturned by the host\'s running report', async () => {
+    const { sandboxId, commandId } = await seedStaleByTimeStart();
+    await reconcilerFails(sandboxId);
+    const res = await running(sandboxId, commandId);
+    expect(res.status).toBe(200);
+    expect(await row(sandboxId)).toMatchObject({ state: 'running', internal_ip: '10.42.7.9', error_message: null });
+  });
+
+  dbTest('a failed-start from before this start was issued is not overturned by it', async () => {
+    const { sandboxId, commandId } = await seedStaleByTimeStart();
+    await pg!`UPDATE sandboxes SET state = 'failed-start', error_message = 'an older failure',
+      stopped_at = (SELECT created_at FROM host_commands WHERE id = ${commandId}) - INTERVAL '1 minute'
+      WHERE id = ${sandboxId}`;
+    await running(sandboxId, commandId);
+    expect(await row(sandboxId)).toMatchObject({ state: 'failed-start', error_message: 'an older failure' });
+  });
+
+  dbTest('the host reporting the start failed leaves the verdict standing', async () => {
+    const { sandboxId, commandId } = await seedStaleByTimeStart();
+    await reconcilerFails(sandboxId);
+    await failed(sandboxId, commandId, 'resume sbx: guest readiness timeout');
+    expect((await row(sandboxId)).state).toBe('failed-start');
+  });
+});
+
 describe('sandbox.start failure: the owned failure always lands', () => {
   dbTest('a declined retry (generation moved) still records failed-start and keeps stopped_at', async () => {
     const { sandboxId, commandId } = await seedStaleByTimeStart();
@@ -339,7 +382,7 @@ describe('/start and /resume only dispatch refs that describe the current stop',
     const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'stopped' });
     await pg!`UPDATE sandboxes SET state = 'stopped', cpu = 1, ram_mb = 512, disk_gb = 2, region = 'test-dc',
       internal_ip = ${`10.42.9.${nextIp++}`}, error_message = NULL,
-      vsock_cid = ${710_000 + Math.floor(Math.random() * 10_000)},
+      vsock_cid = ${710_000 + ++cidSeq},
       stopped_at = now() - interval '1 minute', snap_capture_token = ${currentToken}
       WHERE id = ${sandboxId}`;
     await setRefs(sandboxId, olderGeneration, uploaded);
@@ -437,7 +480,7 @@ describe('the refs stop epoch follows the real lifecycle writes', () => {
     const sandboxId = await makeSandbox(pg!, { orgId, templateId, hostId }, { state: 'stopping' });
     await pg!`UPDATE sandboxes SET cpu = 1, ram_mb = 512, disk_gb = 2, region = 'test-dc',
       internal_ip = ${`10.42.8.${nextIp++}`}, error_message = NULL,
-      vsock_cid = ${720_000 + Math.floor(Math.random() * 10_000)}, started_at = now() - interval '1 hour'
+      vsock_cid = ${720_000 + ++cidSeq}, started_at = now() - interval '1 hour'
       WHERE id = ${sandboxId}`;
     const stop = token();
     await stopWith(sandboxId, stop);

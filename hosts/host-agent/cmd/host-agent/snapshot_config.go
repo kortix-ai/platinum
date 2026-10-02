@@ -1,0 +1,50 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+// rewriteSnapConfigForRestore patches a CH snapshot config.json for restore:
+//   - memory.mergeable → false (CH v52 rejects mergeable+shared with
+//     InvalidSharedMemoryWithMergeable; legacy stop-snaps from v51 host-
+//     agents had mergeable=true baked in, which would fail every restore
+//     until rewritten)
+//   - fs device: DROPPED entirely (fs → null).
+//
+// Why drop the fs device: snapshots taken by older agents can carry a
+// vhost-user-fs device, and CH v52's `--restore` BLOCKS its api-socket HTTP
+// thread while it restores that device (the backend handshake against a
+// daemon that no longer exists never completes), so api.sock never becomes
+// pingable and the resume fails. Proven on node-1 2026-07-08 by an A/B restore
+// of the SAME stop-snap: with the fs device the api was never pingable in
+// 10 s; with it stripped the api answered in 27 ms and the guest vsock in
+// 58 ms. The agent no longer attaches any fs device, so dropping it makes
+// every restore identical to the cold-boot topology. A snapshot that never had
+// an fs device is a no-op.
+//
+// Atomic via tmp + rename. Idempotent.
+func rewriteSnapConfigForRestore(cfgPath string) error {
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
+	var c map[string]any
+	if err := json.Unmarshal(b, &c); err != nil {
+		return fmt.Errorf("parse: %w", err)
+	}
+	if mem, ok := c["memory"].(map[string]any); ok {
+		mem["mergeable"] = false
+	}
+	delete(c, "fs")
+	out, err := json.Marshal(c)
+	if err != nil {
+		return fmt.Errorf("encode: %w", err)
+	}
+	tmp := cfgPath + ".new"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return fmt.Errorf("write tmp: %w", err)
+	}
+	return os.Rename(tmp, cfgPath)
+}

@@ -16,7 +16,6 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
 import { resetPeerGroupCache } from './peerGroups';
-import { juicefsFilesystemRecoveryHeartbeatIntakeToken } from './juicefsQuotaRecovery';
 
 const { hostsRoute } = await import('./api/hosts');
 
@@ -164,15 +163,14 @@ dbTest('a rolled-back agent stops advertising isolate, rather than keeping a sta
   expect(await kinds(), 'a stale isolate claim survived an agent rollback').toBeNull();
 });
 
-dbTest('the withdrawal preserves unrelated metadata while recording legacy recovery uncertainty', async () => {
+dbTest('the withdrawal preserves unrelated metadata', async () => {
   // What I first tried to assert here was "no extra UPDATE fires", using xmin.
   // That cannot work: the heartbeat rewrites the row every beat anyway to move
   // last_heartbeat, so xmin changes regardless and says nothing about the
   // metadata statement. The premise was wrong, not the guard.
   //
   // What IS observable: once the key is gone, repeated legacy beats leave the
-  // unrelated metadata untouched. Each authenticated beat also records its
-  // recovery observation; omission must remain unknown, never healthy.
+  // unrelated metadata untouched.
   await pg!`UPDATE hosts SET metadata = '{"cpu_used_pct":1,"keepMe":"yes"}'::jsonb WHERE id = ${hostId}`;
   const read = async () => (await pg!`SELECT metadata FROM hosts WHERE id = ${hostId}`)[0] as any;
   const before = (await read()).metadata;
@@ -186,36 +184,14 @@ dbTest('the withdrawal preserves unrelated metadata while recording legacy recov
   const after = (await read()).metadata;
   expect(after.runnerKinds, 'the key must stay gone').toBeUndefined();
   expect(after.keepMe, 'the withdrawal stripped an unrelated key').toBe('yes');
-  const { juicefsRootRecoveryObservation: observation, juicefsQuotaHandoffV, juicefsRecoveryIntake, ...unrelated } = after;
-  expect(unrelated).toEqual(before);
-  expect(juicefsQuotaHandoffV, 'legacy heartbeat explicitly withdraws handoff capability').toBe(0);
-  expect(observation.reported).toBe(false);
-  expect(observation.incident).toBeNull();
-  expect(Number.isFinite(Date.parse(observation.observedAt))).toBe(true);
-  // Omission is explicitly unknown, not a healthy no-incident witness. It
-  // remains recorded for diagnostics, but may never complete the intake.
-  const intake = { rootIncidentReported: false, incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
-  const token = juicefsFilesystemRecoveryHeartbeatIntakeToken(intake);
-  expect(juicefsRecoveryIntake).toEqual({ token, completedToken: null });
-});
-
-dbTest('an explicit null root incident is a certified healthy recovery witness', async () => {
-  const { status } = await beat(hostId, { juicefsRootRecoveryIncident: null });
-  expect(status).toBe(200);
-  const [row] = await pg!`SELECT metadata FROM hosts WHERE id = ${hostId}`;
-  const metadata = (row as any).metadata;
-  expect(metadata.juicefsRootRecoveryObservation).toMatchObject({ reported: true, incident: null });
-  const intake = { rootIncidentReported: true, incident: null, quotaSignals: [], rootSignals: [], gitSignals: [], gitManifestComplete: false };
-  const token = juicefsFilesystemRecoveryHeartbeatIntakeToken(intake);
-  expect(metadata.juicefsRecoveryIntake).toEqual({ token, completedToken: token });
+  expect(after).toEqual(before);
 });
 
 dbTest('and the statement itself carries the existence guard', async () => {
   // The reason for the guard is not correctness but churn: without it a legacy
   // heartbeat issues the same no-op UPDATE every five seconds, on every host,
   // forever. That cost is invisible from outside the process, so it is pinned in
-  // the source instead — the same way the sharedVolumeGatewayMetrics rollback
-  // below it is.
+  // the source instead.
   const { readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const src = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');

@@ -17,7 +17,27 @@ PT_API="${PT_API:-https://api.platinum.dev}"
 [ -n "${PT_KEY:-}" ] || { echo "PT_KEY required"; exit 2; }
 AUTH=(-H "Authorization: Bearer $PT_KEY")
 JSON=(-H "content-type: application/json")
-TPL="${PT_TEMPLATE:-kortix-default-45ef09713f92}"
+# A HARDCODED template id is a fixture with an expiry date. kortix-default-45ef09713f92
+# was deleted from development, and every run after that reported 13 failures —
+# "no such route", a broken warm fork — for a create that had
+# simply been refused "template not found". Ask the deployment what it HAS, and
+# only fall back to the pinned name when the listing cannot be read.
+TPL="${PT_TEMPLATE:-}"
+if [ -z "$TPL" ]; then
+  TPL=$(curl -s -m 20 -H "Authorization: Bearer $PT_KEY" "$PT_API/v1/templates" 2>/dev/null | python3 -c "
+import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: raise SystemExit
+rows=rows if isinstance(rows,list) else rows.get('templates',[])
+ready=[t for t in rows if t.get('state')=='ready']
+for pref in ('kortix-default','pt-base'):
+    for t in ready:
+        if str(t.get('name','')).startswith(pref): print(t['name']); raise SystemExit
+if ready: print(ready[0]['name'])
+" 2>/dev/null)
+  [ -n "$TPL" ] || TPL=kortix-default-45ef09713f92
+  echo "  template: $TPL (discovered)"
+fi
 
 PASS=0; FAIL=0; CLEANUP=()
 ok()   { PASS=$((PASS+1)); echo "  PASS  $1"; }
@@ -131,19 +151,6 @@ PV=$(guest "$SBX" "cat /root/p.txt 2>/dev/null")
 echo "── usage ───────────────────────────────────────────────────────"
 api "$PT_API/v1/sandboxes/$SBX/usage" | grep -qE '"(cpu|usd|billed)' && ok "GET /:id/usage" || bad "usage"
 
-echo "── cold boot + volume ──────────────────────────────────────────"
-VOL=$(api -X POST "$PT_API/v1/volumes" "${JSON[@]}" -d '{"name":"fm-vol","size_gb":1}'); VID=$(echo "$VOL" | jq_ id)
-[ -n "$VID" ] && ok "volume create" || bad "volume create" "$(echo "$VOL" | head -c 100)"
-R2=$(api -m 180 -X POST "$PT_API/v1/sandboxes" "${JSON[@]}" -d "{\"template\":\"$TPL\",\"wait\":true,\"volume_ids\":[\"$VID\"]}")
-SBX2=$(echo "$R2" | jq_ id); [ -n "$SBX2" ] && CLEANUP+=("$SBX2")
-if [ "$(echo "$R2" | jq_ state)" = "running" ]; then
-  ok "create with volume (cold path) → running"
-  MNT=$(guest "$SBX2" "mount | grep -m1 vdb | head -c 60; ls /mnt 2>/dev/null | head -2")
-  guest "$SBX2" "echo vol-data > /mnt/*/probe.txt 2>/dev/null || echo vol-data > /mnt/probe.txt; sync" >/dev/null
-  VD=$(guest "$SBX2" "cat /mnt/*/probe.txt 2>/dev/null || cat /mnt/probe.txt 2>/dev/null")
-  [ "$VD" = "vol-data" ] && ok "volume mounted + writable" || bad "volume write" "mnt=$MNT got=$VD"
-else bad "create with volume" "$(echo "$R2" | head -c 120)"; fi
-
 echo "── webhooks ────────────────────────────────────────────────────"
 WH=$(api -X POST "$PT_API/v1/webhooks" "${JSON[@]}" -d '{"url":"https://example.com/fm-hook","events":["*"]}'); WID=$(echo "$WH" | jq_ id)
 [ -n "$WID" ] && ok "webhook create" || bad "webhook create" "$(echo "$WH" | head -c 100)"
@@ -172,7 +179,6 @@ fi
 
 echo "── cleanup ─────────────────────────────────────────────────────"
 for s in "${CLEANUP[@]:-}"; do [ -n "$s" ] && api -X DELETE "$PT_API/v1/sandboxes/$s" >/dev/null; done
-[ -n "${VID:-}" ] && api -X DELETE "$PT_API/v1/volumes/$VID" >/dev/null
 # deleted sandbox must 404
 sleep 3
 api "$PT_API/v1/sandboxes/$SBX" | grep -q not_found && ok "deleted sandbox → 404" || bad "delete → 404"

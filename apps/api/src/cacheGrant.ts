@@ -143,5 +143,19 @@ export function issueCacheGrant(hostId: string, region: string, now = new Date()
   return { token: `v1.${signer.kid}.${encoded}.${b64url(signature)}`, expiresAt: new Date(payload.exp * 1000).toISOString() };
 }
 
+/**
+ * Sign an arbitrary grant payload with the cache-grant key material under a
+ * different purpose. The signed bytes are `<purpose>\0<kid>\0<b64url(payload)>`,
+ * so a token minted for one purpose never verifies as another. Null when no
+ * signer is configured.
+ */
+export function signPurposeGrant(purpose: string, payload: Record<string, unknown>): string | null {
+  const signer = currentKeySet().signer;
+  if (!signer) return null;
+  const encoded = b64url(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const message = Buffer.from(`${purpose}\0${signer.kid}\0${encoded}`, 'utf8');
+  return `v1.${signer.kid}.${encoded}.${b64url(sign(null, message, signer.privateKey))}`;
+}
+
 /** Test-only reset. It deliberately has no effect on the signing contract. */
 export function resetCacheGrantSignerForTest(): void { cached = undefined; }

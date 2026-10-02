@@ -1,6 +1,12 @@
 import { expect, test } from 'bun:test';
 import { readFileSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+
+// Each test here spawns `node scripts/sync-docs.mjs`. bun's default test timeout
+// is 5s with no margin for a cold node start on a loaded CI runner: the sync
+// takes ~0.2s locally, and the blocking suite still saw 5003ms and went red on
+// work that had not failed. Give the spawn room.
+const SYNC_TIMEOUT_MS = 60_000;
 const root = new URL('../', import.meta.url);
 
 // Same contract as request-meter-docs.test.js, for the accounting notes: the
@@ -22,7 +28,7 @@ test('internal billing accounting notes stay outside published docs and the LLM 
   // removes discovery and search.
   const api = readFileSync(new URL('../api/src/server.ts', root), 'utf8');
   expect(api).toContain('if (!allowed.has(slug)) return c.notFound()');
-});
+}, SYNC_TIMEOUT_MS);
 
 // The document must not leak operational detail into a repo that also ships to
 // customers: no hosts, no keys, no local paths, no connection strings.
@@ -38,4 +44,4 @@ test('the internal notes carry no infrastructure identifiers or secrets', () => 
   ]) {
     expect(pattern.test(doc), `internal notes must not contain ${pattern}`).toBe(false);
   }
-});
+}, SYNC_TIMEOUT_MS);

@@ -43,12 +43,43 @@ const waiters = new Map<string, Set<() => void>>();
  * is the backstop.
  */
 export function wakeHost(hostId: string): void {
+  if (wakeLocal(hostId)) return;
+  // No one here is waiting for this host. In a single-region CP that only means
+  // the host is between polls, and its next poll will find the row. In a
+  // multi-region CP it can also mean the host long-polls ANOTHER region's CP —
+  // by construction, since a host may only be dialled by its own region
+  // (invmAgent.ts) — and nothing in this process can shorten its wait. Hand the
+  // nudge to peerWake.ts, which knows whether that applies. Absent in tests and
+  // on a single-region CP, where behaviour is exactly as before.
+  if (remoteHook) { try { remoteHook(hostId); } catch { /* a nudge must never fail an enqueue */ } }
+}
+
+/**
+ * Wake only THIS process's waiters. Returns whether anyone was waiting.
+ *
+ * This is what a peer control plane's nudge (`POST /internal/wake/:hostId`) calls:
+ * it must resolve local waiters and stop — going through wakeHost() would hand a
+ * host it does not own straight back to the hook, and two control planes would
+ * nudge each other until one of them fell over.
+ */
+export function wakeLocal(hostId: string): boolean {
   const set = waiters.get(hostId);
-  if (!set || set.size === 0) return;
+  if (!set || set.size === 0) return false;
   // Copy before iterating: each resolver removes itself from the live Set.
   for (const resolve of [...set]) {
     try { resolve(); } catch { /* a dead waiter must not block the rest */ }
   }
+  return true;
+}
+
+// The cross-region hand-off. Kept as an injected hook so this module stays a leaf
+// (no db, no regions import — commandWake.test.ts runs it with no database at all)
+// and so a single-region CP never pays a lookup per wake.
+let remoteHook: ((hostId: string) => void) | null = null;
+
+/** Installed once at startup by peerWake.ts; null = no cross-region hand-off. */
+export function setRemoteWakeHook(fn: ((hostId: string) => void) | null): void {
+  remoteHook = fn;
 }
 
 /**
@@ -83,6 +114,55 @@ export function waitForWork(hostId: string, timeoutMs: number, signal?: AbortSig
     set.add(fire);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+/**
+ * Start listening for work on `hostId` NOW, before the caller looks for it.
+ *
+ * waitForWork() alone has a lost-wakeup window: the poll's claim finds nothing,
+ * a command is enqueued and wakeHost() fires with no waiter registered yet, and
+ * only then does the poll start waiting, for the whole window (measured on the
+ * rig: one volume pull in twenty took 20 s). Arming first closes it: a wake
+ * that lands between the claim and the wait is remembered, and wait() returns
+ * at once. Call cancel() when the claim found work and wait() will not run.
+ */
+export function armWork(hostId: string): { wait(timeoutMs: number, signal?: AbortSignal): Promise<boolean>; cancel(): void } {
+  let fired = false;
+  let resolveWait: ((woken: boolean) => void) | null = null;
+  const set = waiters.get(hostId) ?? new Set();
+  if (!waiters.has(hostId)) waiters.set(hostId, set);
+  const remove = () => {
+    set.delete(fire);
+    if (set.size === 0 && waiters.get(hostId) === set) waiters.delete(hostId);
+  };
+  const fire = () => {
+    fired = true;
+    remove();
+    resolveWait?.(true);
+  };
+  set.add(fire);
+  return {
+    cancel: remove,
+    wait(timeoutMs: number, signal?: AbortSignal) {
+      if (fired) return Promise.resolve(true);
+      if (signal?.aborted) { remove(); return Promise.resolve(false); }
+      return new Promise<boolean>((resolve) => {
+        let done = false;
+        const finish = (woken: boolean) => {
+          if (done) return;
+          done = true;
+          remove();
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          resolve(woken);
+        };
+        const onAbort = () => finish(false);
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        resolveWait = finish;
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  };
 }
 
 /** Waiting hosts, for /metrics and tests. */

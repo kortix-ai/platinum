@@ -15,7 +15,6 @@ import * as svc from '../core/sandboxService';
 import { toDaytonaSandbox, toNeutralCreate, toNetworkPolicy } from './adapters';
 import type { AuthCtx } from '../core/types';
 import { decodeCursor, encodeCursor, pageSize, paginationFingerprint } from '../core/pagination';
-import { volumesEnabled } from '../../config';
 
 type Vars = { auth: AuthCtx };
 
@@ -115,7 +114,7 @@ function toTenantPolicyBody(raw: unknown): unknown {
   return out;
 }
 
-// ── create-time egress + volume inputs ─────────────────────────────────────
+// ── create-time egress inputs ──────────────────────────────────────────────
 const csvList = (v: unknown): string[] =>
   typeof v === 'string' ? v.split(',').map((s) => s.trim()).filter(Boolean)
     : Array.isArray(v) ? v.map((s) => String(s).trim()).filter(Boolean)
@@ -139,45 +138,6 @@ function toCreateEgress(body: any): { allow_out: string[] } | null {
   return { allow_out: allowOut };
 }
 
-/** Validate Daytona's explicit mount descriptors before forwarding them to the
- * native create path. Values are not narrowed or dropped: subpath is the
- * isolation boundary and mode is the permission boundary. */
-async function assertVolumeMountsHonorable(_auth: AuthCtx, volumes: unknown): Promise<void> {
-  if (!Array.isArray(volumes)) return;
-  for (const v of volumes) {
-    if (typeof v === 'string') continue; // legacy Local Volume shorthand
-    if (!v || typeof v !== 'object' || Array.isArray(v)) {
-      throw new CompatError(400, 'volume attachment must be a volume id or an object with volumeId and mountPath', 'validation_error');
-    }
-    const e = v as Record<string, unknown>;
-    const id = (e.volumeId ?? e.volume_id ?? e.id) as string | undefined;
-    const mountPath = (e.mountPath ?? e.mount_path) as string | undefined;
-    if (typeof id !== 'string' || !id || typeof mountPath !== 'string' || !mountPath) {
-      throw new CompatError(400, 'volume attachment requires volumeId and mountPath', 'validation_error');
-    }
-    // Three accepted spellings remain exactly equivalent on the native wire.
-    const subpath = (e.subpath ?? e.sub_path ?? e.subPath) as string | undefined;
-    if (subpath !== undefined && typeof subpath !== 'string') {
-      throw new CompatError(
-        400, `volume ${id}: subpath must be a string`, 'validation_error',
-      );
-    }
-    const mode = e.mode;
-    if (mode !== undefined && mode !== 'rw' && mode !== 'ro') {
-      throw new CompatError(
-        400, `volume ${id}: mode must be rw or ro`, 'validation_error',
-      );
-    }
-  }
-}
-
-function toCreateVolumeIds(volumes: unknown): string[] {
-  if (!Array.isArray(volumes)) return [];
-  return volumes
-    .filter((v): v is string => typeof v === 'string')
-    .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0);
-}
-
 daytonaCompatRoute.use('*', async (c, next) => {
   const auth = await authenticateCompat(c.req.raw, 'daytona');
   if (!auth) return c.json(daytonaError(401, 'Invalid or missing API key', 'unauthorized'), 401);
@@ -197,19 +157,17 @@ daytonaCompatRoute.post('/', async (c) => {
     const body = await c.req.json().catch(() => ({}));
     // Inline image builds are the one create input with no native equivalent:
     // there is no path here that turns a Dockerfile in the request into a
-    // template. Volumes and egress policy DO have one and are forwarded.
+    // template. Egress policy DOES have one and is forwarded.
     if (body.buildInfo) {
       throw new CompatError(501, 'inline image builds (buildInfo) are not supported by this compatibility endpoint', 'not_implemented');
     }
-    // Volumes are supported, but the namespace is feature-gated: with the flag
-    // off /v1/volumes 404s, so the ids in this body cannot have been minted and
-    // the attach would fail on a dangling reference. Say why, up front.
-    if (body.volumes?.length && !volumesEnabled(auth.orgId, auth.role === 'admin')) {
-      throw new CompatError(501, 'persistent volumes are not enabled for this organization', 'not_implemented');
+    // Volume mounts have no native equivalent on this control plane. Refuse
+    // them rather than booting a sandbox without the storage it asked for.
+    if (Array.isArray(body.volumes) && body.volumes.length) {
+      throw new CompatError(501, 'volumes are not supported by this compatibility endpoint', 'not_implemented');
     }
-    await assertVolumeMountsHonorable(auth, body.volumes);
     const spec = toNeutralCreate(body);
-    // The egress and volume inputs stopped being rejected above, so they must
+    // The egress inputs stopped being rejected above, so they must
     // actually REACH the create — accepting "block all network" and then
     // booting an unrestricted VM is strictly worse than the 501 was. Folded in
     // only when the mapper has not already carried them, so this turns into a
@@ -217,10 +175,6 @@ daytonaCompatRoute.post('/', async (c) => {
     if (spec.network === undefined && spec.allowInternetAccess === undefined) {
       const egress = toCreateEgress(body);
       if (egress) { spec.allowInternetAccess = false; spec.network = egress; }
-    }
-    if (!spec.volumeIds?.length) {
-      const volumeIds = toCreateVolumeIds(body.volumes);
-      if (volumeIds.length) spec.volumeIds = volumeIds;
     }
     const sbx = await svc.createSandbox(auth, spec);
     return c.json(mapped(c, sbx), 200);
@@ -404,14 +358,12 @@ daytonaCompatRoute.post('/:id/fork', async (c) => {
   try {
     const body = await c.req.json().catch(() => ({}));
     const auth = c.get('auth');
-    // Daytona itself has no volume-policy field. Accept Platinum's narrow,
-    // explicit extension (camelCase preferred, snake_case tolerated) instead
-    // of silently discarding it before calling the native route.
+    // Only the no-volume policy can be honoured: there is nothing to reattach.
     const rawVolumePolicy = body?.volumePolicy ?? body?.volume_policy;
-    if (rawVolumePolicy !== undefined && rawVolumePolicy !== 'omit' && rawVolumePolicy !== 'reattach' && rawVolumePolicy !== 'clone') {
-      throw new CompatError(400, 'volumePolicy must be one of omit, reattach, or clone', 'invalid_volume_policy');
+    if (rawVolumePolicy !== undefined && rawVolumePolicy !== 'omit') {
+      throw new CompatError(501, 'volumes are not supported by this compatibility endpoint', 'not_implemented');
     }
-    const sandbox = await svc.forkSandbox(auth, c.req.param('id'), rawVolumePolicy);
+    const sandbox = await svc.forkSandbox(auth, c.req.param('id'));
     let out = sandbox;
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     if (name) {

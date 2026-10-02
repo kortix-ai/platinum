@@ -203,11 +203,16 @@ type Store struct {
 	verify        VerifyFunc
 	now           func() time.Time
 
-	mu               sync.Mutex
-	entries          map[string]entry
-	lru              evictionHeap
-	inflight         map[string]*putCall
-	evicting         map[string]chan struct{}
+	mu       sync.Mutex
+	entries  map[string]entry
+	lru      evictionHeap
+	inflight map[string]*putCall
+	evicting map[string]chan struct{}
+	// pins holds volume blocks a fast-acked commit wrote here before their
+	// S3 copy exists, until the writer unpins them or the time passes.
+	// Eviction skips them. In memory only: a node restart forgets them, and
+	// the writer's L1 still holds a pinned copy of every one.
+	pins             map[string]time.Time
 	used             int64
 	reserved         int64
 	physicalReserved int64
@@ -374,6 +379,7 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		now:                 now,
 		entries:             make(map[string]entry),
 		inflight:            make(map[string]*putCall),
+		pins:                make(map[string]time.Time),
 		evicting:            make(map[string]chan struct{}),
 		remove:              os.Remove,
 		rename:              os.Rename,
@@ -1242,9 +1248,80 @@ func (s *Store) popVictimLocked() (*evictionItem, entry, bool) {
 			pinned = append(pinned, item)
 			continue
 		}
+		if until, ok := s.pins[item.sha]; ok {
+			if s.now().Before(until) {
+				pinned = append(pinned, item)
+				continue
+			}
+			delete(s.pins, item.sha)
+		}
 		return item, e, true
 	}
 	return nil, entry{}, false
+}
+
+// MaxPinFor bounds how long one pin keeps an object from eviction.
+const MaxPinFor = 2 * time.Hour
+
+// maxPins bounds the pin table: past it a new pin is refused (the writer
+// then waits for its S3 copy instead of acknowledging early).
+const maxPins = 1 << 20
+
+// pinShare is the share of the node's capacity pins may hold (counted as
+// 1 MiB blocks), so fast-acking writers cannot pin the node full while S3
+// is slow: past it a pin is refused and the writer stores in S3 first.
+const pinShare = 4 // one quarter
+
+// pinLimit is how many objects may be pinned at once.
+func (s *Store) pinLimit() int {
+	n := int(s.capacityBytes / pinShare / (1 << 20))
+	return max(1, min(n, maxPins))
+}
+
+// ErrTooManyPins refuses a pin while the table is full.
+var ErrTooManyPins = errors.New("regional cache: too many pinned objects")
+
+// Pin keeps sha from eviction until until (at most MaxPinFor from now).
+func (s *Store) Pin(sha string, until time.Time) error {
+	now := s.now()
+	if until.After(now.Add(MaxPinFor)) {
+		until = now.Add(MaxPinFor)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.pins[sha]; !ok && len(s.pins) >= s.pinLimit() {
+		for k, u := range s.pins {
+			if !now.Before(u) {
+				delete(s.pins, k)
+			}
+		}
+		if len(s.pins) >= s.pinLimit() {
+			return ErrTooManyPins
+		}
+	}
+	if !until.After(now) {
+		delete(s.pins, sha)
+		return nil
+	}
+	if cur, ok := s.pins[sha]; !ok || until.After(cur) {
+		s.pins[sha] = until
+	}
+	return nil
+}
+
+// Unpin releases sha to ordinary eviction.
+func (s *Store) Unpin(sha string) {
+	s.mu.Lock()
+	delete(s.pins, sha)
+	s.mu.Unlock()
+}
+
+// Pinned reports whether sha is pinned now.
+func (s *Store) Pinned(sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.pins[sha]
+	return ok && s.now().Before(until)
 }
 
 func (s *Store) Ready() bool {

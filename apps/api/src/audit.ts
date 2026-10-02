@@ -22,7 +22,8 @@
 // buffer on every blue-green deploy.
 
 import { db } from './db/client';
-import { auditEvents } from './db/schema';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
+import { auditEvents, auditOutbox } from './db/schema';
 import { ulid } from 'ulid';
 import { clientIpFromHeaders } from './rateLimit';
 import type { AuthCtx } from './auth';
@@ -95,7 +96,7 @@ export function flushAudit(): Promise<void> {
       while (buffer.length > 0) {
         const batch = buffer.splice(0, 500);
         try {
-          await db.insert(auditEvents).values(batch);
+          await dbGlobal.insert(auditEvents).values(batch);
         } catch {
           // The batch failed as a unit. Retry per-row so one poison/constraint
           // row can't take out its 499 neighbours; on a connection-level fault
@@ -103,7 +104,7 @@ export function flushAudit(): Promise<void> {
           // if the outage is long).
           let dropped = 0;
           for (let i = 0; i < batch.length; i++) {
-            try { await db.insert(auditEvents).values(batch[i]); }
+            try { await dbGlobal.insert(auditEvents).values(batch[i]); }
             catch (e2: any) {
               if (isTransient(e2)) { buffer.unshift(...batch.slice(i)); return; }
               dropped++;
@@ -161,19 +162,44 @@ function toInsert(r: AuditRow): PendingRow {
 export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promise<void> {
   const insert = toInsert(row);
   if (opts?.sync) {
-    try { await db.insert(auditEvents).values(insert); }
+    // The guarantee a sync audit buys is "durably recorded before the response".
+    // In the home region that is one local INSERT. In ANY OTHER region the same
+    // INSERT is a transatlantic round trip on the request path — ~90 ms per
+    // create/stop/start/delete when the link is healthy, and a 5 s stall per
+    // call when it is not (us-east, 2026-09-17, Frankfurt firewalled off:
+    // create 50 s, stop 5.1 s). So keep the guarantee and move where it is
+    // paid: commit the row HERE, durably, and let auditOutboxShip.ts carry it
+    // to the global audit_events. The id travels with it, so shipping is
+    // idempotent and the event can be neither lost nor duplicated.
+    if (GLOBAL_DB_IS_SEPARATE) {
+      try {
+        await db.insert(auditOutbox).values({ id: insert.id as string, payload: insert as unknown as Record<string, unknown> });
+        nudgeAuditShipper();
+        return;
+      } catch (e: any) {
+        // The REGIONAL database failing is this region's own outage; fall
+        // through to the global write rather than dropping a security event.
+        console.warn('[audit] regional outbox write failed, trying the global database:', e?.message);
+      }
+    }
+    try { await dbGlobal.insert(auditEvents).values(insert); }
     catch (e: any) { console.warn('[audit] sync write failed:', e?.message); }
     return;
   }
   enqueue(insert);
 }
 
+// Set by auditOutboxShip.startAuditOutboxShipper() so a sync audit can wake the
+// shipper instead of waiting up to its poll interval. A no-op on a control
+// plane that is not the region leader, and before the shipper starts.
+let nudgeAuditShipper: () => void = () => {};
+export function setAuditShipperNudge(fn: () => void) { nudgeAuditShipper = fn; }
+
 export function actorTypeOf(auth: AuthCtx): ActorType {
   if (auth.sessionId) return 'user';
   if (auth.apiKeyId?.startsWith('bootstrap:')
-    || auth.apiKeyId?.startsWith('bootstrap-cache:')
-    || auth.apiKeyId?.startsWith('bootstrap-storage:')) return 'system';
-  if (auth.hostId || auth.cacheNodeId || auth.storageNodeId) return 'system';
+    || auth.apiKeyId?.startsWith('bootstrap-cache:')) return 'system';
+  if (auth.hostId || auth.cacheNodeId) return 'system';
   if (auth.apiKeyId) return 'api_key';
   if (auth.role === 'admin') return 'admin_token';
   return 'system';
@@ -260,7 +286,7 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-// Per-operation data-plane surfaces (in-guest file/share I/O). These are NOT
+// Per-operation data-plane surfaces (in-guest file I/O). These are NOT
 // control-plane actions — the audit boundary excludes them (a busy sandbox
 // does thousands of file ops), so the safety net must not emit one
 // unaudited_mutation row per call and bury the real events. exec/run_code DO
@@ -274,7 +300,7 @@ const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 // unaudited_mutation. At kortix's rate that was ~88% of the audit log and
 // crushed real retention to ~90 min. Skipping the net here keeps every genuine
 // lifecycle/expose event (handler-audited) and drops only the duplicate no-ops.
-const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|share|watch|fs|expose|start|stop|pause|resume)\b/;
+const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|watch|fs|expose|start|stop|pause|resume)\b/;
 
 /**
  * Safety net: any mutating /v1/* request that completes without an audit()
@@ -296,6 +322,35 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
     const status: number = c.res?.status ?? 0;
     if (status >= 300 && status < 400) return;
     if (status === 405) return;
+    // A REFUSAL IS NOT AN UNAUDITED MUTATION.
+    //
+    // This net exists so a new endpoint cannot silently skip auditing. 409 and
+    // 429 are the two statuses that categorically mean the opposite: the
+    // request was turned away and nothing changed. 429 never reaches a handler
+    // at all (the limiter answers first); 409 is a guard-clause refusal that
+    // returns before any write.
+    //
+    // MEASURED ON PROD, 24 h to 2026-09-23 — 1,846 rows under this action:
+    //
+    //     429  1,012  54.8%   rate limited / org_template_quota_exceeded
+    //     409    785  42.5%   state conflict (archive an archiving box, …)
+    //     404     22          202      6      400/422/503/504  17
+    //
+    // Not one of them mutated anything, and the six 202s were the template
+    // admission dedup returning an EXISTING template early. So the action's own
+    // name was wrong for 100% of what it recorded, while the thing it is for —
+    // a handler that writes and forgets to audit — would have been one row in a
+    // thousand.
+    //
+    // This is the second time this net has drowned itself: the NET_SKIP comment
+    // below records the last round at "~88% of the audit log", which "crushed
+    // real retention to ~90 min". Retention is the reason to care. An audit log
+    // that rolls over in 90 minutes cannot answer a question asked tomorrow.
+    //
+    // 401/402/403 stay — the docstring above promises the spend gate's 402s land
+    // here as 'denied', and an authorization refusal on a mutating path is a
+    // security signal even though it, too, changed nothing.
+    if (status === 409 || status === 429) return;
     // A 404 from a route MISS (app.notFound sets route_miss) is path noise; a
     // 404 from a matched handler is a real outcome — often a cross-tenant probe
     // disguised as not-found by org-scoping — which we DO want to capture.

@@ -44,8 +44,15 @@ if [ ! -e "/boot/vmlinuz-$PIN_KVER" ] || [ ! -d "/lib/modules/$PIN_KVER" ]; then
   log "linux-image-$PIN_KVER not fully installed (vmlinuz or modules missing) — installing"
   apt-get update -qq || warn "apt-get update failed (continuing; the .deb may already be cached)"
   if ! apt-get install -y "linux-image-$PIN_KVER" "linux-modules-$PIN_KVER" "linux-modules-extra-$PIN_KVER"; then
-    warn "could not install $PIN_KVER from apt — pin the running kernel instead by setting PIN_KVER=$RUNNING"
-    exit 1
+    # Ubuntu drops superseded kernels from the -updates pocket; by 24.04.5 the
+    # 6.8.0-88 packages were gone from the archive (Launchpad's librarian still
+    # serves the .debs by hand). A fresh box cannot get the pinned version from
+    # apt, and exiting here left the installer's kernel step half done. Pin the
+    # kernel that IS running — an explicit PIN_KVER, or a manually installed
+    # .deb + re-run, still wins.
+    warn "could not install $PIN_KVER from apt (not in the archive?) — pinning the RUNNING kernel $RUNNING instead"
+    warn "  to get $PIN_KVER anyway: fetch linux-{image,modules,modules-extra}-$PIN_KVER from launchpad.net, dpkg -i them, re-run with PIN_KVER=$PIN_KVER"
+    PIN_KVER="$RUNNING"
   fi
 fi
 ok "kernel $PIN_KVER present"
