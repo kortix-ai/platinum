@@ -10,6 +10,7 @@
 //     secret is produced by these routes.
 
 import { Hono } from 'hono';
+import { cacheNodeRollRoutes } from './cacheNodeRoll';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { isIP } from 'node:net';
@@ -701,6 +702,10 @@ export function cacheNodeRaiseCeiling(
 }
 
 export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .route('/', cacheNodeRollRoutes({
+    findNode: async (id) => (await db.select({ state: cacheNodes.state }).from(cacheNodes).where(eq(cacheNodes.id, id)).limit(1))[0],
+    audit: (c, id, metadata) => audit(c, 'cache_node.roll', { sync: true, resourceType: 'cache_node', resourceId: id, metadata }),
+  }))
   // Merged view: registered cache_nodes rows PLUS synthesized pending entries
   // from unused, unexpired bootstrap-token rows. One poll endpoint for the
   // whole lifecycle (discovery -> plan -> install -> registered) so the admin

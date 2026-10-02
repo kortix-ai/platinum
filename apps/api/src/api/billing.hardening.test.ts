@@ -69,6 +69,7 @@ mock.module('../billingGate', () => ({ billingEnforcedFor: async () => false }))
 mock.module('../dashboardOrigins', () => ({
   DASHBOARD_ORIGINS: ['https://dash.example'],
   isDashboardOrigin: (o: string) => o === 'https://dash.example',
+  dashboardCorsHeaders: () => null,
 }));
 
 mock.module('../stripe', () => ({

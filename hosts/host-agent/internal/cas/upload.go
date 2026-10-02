@@ -295,7 +295,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			mc := s3.Mc()
 			bucket := s3.Bucket()
 			encodedBody := func() []byte {
-				if compressEnabled {
+				// Raw bytes that start with the v2 magic would decode as
+				// zstd, so they are wrapped even with compression off.
+				if compressEnabled || hasCompressMagic(data) {
 					return encodeChunk(data)
 				}
 				return data
