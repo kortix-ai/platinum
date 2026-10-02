@@ -79,8 +79,10 @@ guest without changing the default network on other build machines.
 ## Recovery
 
 `CI_DATA_DIR/sandboxes` is a persistent create/delete journal. Run one controller
-per data directory. Keep that directory on persistent storage, including across
-controller upgrades. The journal contains a unique create name, idempotency key,
+per repository, not merely per data directory. Before replacing it, stop the old
+controller and its shell or service supervisor: terminating only its child can
+respawn the old configuration. Keep the data directory on persistent storage
+across controller upgrades. The journal contains a unique create name, idempotency key,
 request spec and eventual sandbox ID; credentials are not written to it.
 
 - The intent is saved before create and the ID before boot readiness checks.

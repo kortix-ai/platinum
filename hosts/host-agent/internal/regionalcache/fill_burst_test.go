@@ -36,9 +36,11 @@ func TestRestoreSizedRefillBurstIsStoredNotDropped(t *testing.T) {
 		}
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for stored.Load() < chunks {
+	// Receiving the request precedes the client's response and metric accounting.
+	// Wait for both observations before checking that every refill was stored.
+	for stored.Load() < chunks || c.Snapshot().FillsStored < chunks {
 		if time.Now().After(deadline) {
-			t.Fatalf("stored %d of %d refills", stored.Load(), chunks)
+			t.Fatalf("stored %d of %d refills; metrics=%+v", stored.Load(), chunks, c.Snapshot())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
