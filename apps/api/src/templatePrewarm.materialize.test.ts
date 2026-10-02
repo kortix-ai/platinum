@@ -79,8 +79,12 @@ mock.module('./commandWake', () => ({
 }));
 
 mock.module('./regionSql', () => ({ regionScope: () => sql`true` }));
+// This control plane serves us-east; a copy into any other region is not ours to warm.
+const realCpRegion = await import('./cpRegion');
+mock.module('./cpRegion', () => ({ ...realCpRegion, PT_REGION: 'us-east' }));
+mock.module('./crossRegionProxy', () => ({ servedHere: (region: string) => region === 'us-east' }));
 
-const { prewarmTemplates, requestTemplateMaterialization } = await import('./templatePrewarm');
+const { prewarmTemplates, requestTemplateMaterialization, prewarmAfterResidency } = await import('./templatePrewarm');
 
 const MISSING_ROW = {
   host_id: 'host_fast',
@@ -274,4 +278,85 @@ test('recurring prewarm reuses an exact command already running on another host'
   expect(state.commands).toHaveLength(0);
   expect(state.wakes).toHaveLength(0);
   expect(state.events).toEqual(['scan', 'tx-start', 'lock', 'retire', 'active', 'tx-commit']);
+});
+
+
+// ── Warm on arrival: a regional copy that just completed ────────────────────
+
+const READY_TEMPLATE = [{ state: 'ready', default_cpu: 2, default_ram_mb: 4096, default_disk_gb: 20 }];
+
+test('a completed copy queues exactly one materialization, without waiting on the host', async () => {
+  state.recurringRows = READY_TEMPLATE;          // the template's own sizes
+  state.rows = [{ ...MISSING_ROW }];             // one eligible host, rootfs absent
+
+  const result = await prewarmAfterResidency('tpl_exact', 'us-east');
+
+  expect(result).toEqual({ status: 'in_progress', queued: 1, hostId: 'host_fast', commandId: 'cmd_materialize' });
+  expect(state.commands).toHaveLength(1);
+  expect(state.commands[0].args.op).toBe('template.materialize');
+  expect(state.commands[0].args.payload.templateId).toBe('tpl_exact');
+  expect(state.wakes).toEqual(['host_fast']);
+  expect(state.events).not.toContain('wait');    // the copy path never blocks on the host
+  expect(state.events.indexOf('lock')).toBeGreaterThan(-1); // the shared exact-template lock
+});
+
+test('a host that already holds the rootfs is left alone', async () => {
+  state.recurringRows = READY_TEMPLATE;
+  state.rows = [{ ...MISSING_ROW, has_rootfs: true }];
+
+  const result = await prewarmAfterResidency('tpl_exact', 'us-east');
+
+  expect(result).toEqual({ status: 'ready', queued: 0, hostId: 'host_fast' });
+  expect(state.commands).toHaveLength(0);
+});
+
+test('an exact materialization already in flight is reused, not doubled', async () => {
+  state.recurringRows = READY_TEMPLATE;
+  state.activeRows = [{ command_id: 'cmd_running', host_id: 'host_busy' }];
+  state.rows = [{ ...MISSING_ROW }];
+
+  const result = await prewarmAfterResidency('tpl_exact', 'us-east');
+
+  expect(result).toEqual({ status: 'in_progress', queued: 0, hostId: 'host_busy', commandId: 'cmd_running' });
+  expect(state.commands).toHaveLength(0);
+});
+
+test('host gates still apply: a busy or absent fleet queues nothing', async () => {
+  state.recurringRows = READY_TEMPLATE;
+  state.rows = [{ ...MISSING_ROW, host_inflight: true }];
+
+  const result = await prewarmAfterResidency('tpl_exact', 'us-east');
+
+  expect(result).toEqual({ status: 'unavailable', queued: 0 });
+  expect(state.commands).toHaveLength(0);
+  const selector = state.queries.find((q) => q.includes('ready_hosts AS MATERIALIZED')) ?? '';
+  expect(selector).toContain('cpu_total');
+  expect(selector).toContain('disk_total_gb');
+});
+
+test('a region this control plane does not serve is never warmed from here', async () => {
+  state.recurringRows = READY_TEMPLATE;
+  state.rows = [{ ...MISSING_ROW }];
+
+  expect(await prewarmAfterResidency('tpl_exact', 'eu-west')).toBeNull();
+  expect(state.queries).toHaveLength(0);         // not even the template lookup
+  expect(state.commands).toHaveLength(0);
+});
+
+test('a template that is no longer ready is not warmed', async () => {
+  state.recurringRows = [{ ...READY_TEMPLATE[0], state: 'deleting' }];
+  state.rows = [{ ...MISSING_ROW }];
+
+  expect(await prewarmAfterResidency('tpl_exact', 'us-east')).toBeNull();
+  expect(state.events).not.toContain('tx-start');
+  expect(state.commands).toHaveLength(0);
+});
+
+test('the recurring pass treats a template copied into this region as hot', async () => {
+  await prewarmTemplates();
+  const recurring = state.queries.find((q) => q.includes('hot AS MATERIALIZED')) ?? '';
+  expect(recurring).toContain('template_regions tr');
+  expect(recurring).toContain("tr.state = 'ready'");
+  // and the spawn-based rule is still there, unchanged
+  expect(recurring).toContain('"sandboxes"');
 });

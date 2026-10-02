@@ -26,6 +26,7 @@
 
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
 import { hosts, templates, sandboxes, hostCommands } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { regionScope } from './regionSql';
@@ -39,7 +40,10 @@ import {
   ramAllocRatio,
   recentTemplateMaterialization,
 } from './scheduler';
-import { residencySql } from './templateResidency';
+import { residencySql, onResidencyArrival } from './templateResidency';
+import { servedHere } from './crossRegionProxy';
+import { publicRegionForDatacenter, resolveRegionToDatacenters } from './regions';
+import { PT_REGION } from './cpRegion';
 
 // A template counts as HOT if something spawned from it recently. Long enough to
 // cover a working day's generations, short enough that we don't warm the fleet
@@ -323,6 +327,74 @@ export async function requestTemplateMaterialization(
   };
 }
 
+// A ready copy of the template in THIS control plane's region, made within
+// HOT_WINDOW. Inert where this region names no public region (single region:
+// nothing is ever copied, and template_regions stays empty).
+function copiedHereRecently(t: SQL): SQL {
+  const here = publicRegionForDatacenter(PT_REGION);
+  if (!here) return sql`false`;
+  return sql`EXISTS (
+    SELECT 1 FROM template_regions tr
+     WHERE tr.template_id = ${t}.id
+       AND tr.region = ${here}
+       AND tr.state = 'ready'
+       AND tr.updated_at > NOW() - ${sql.raw(`INTERVAL '${HOT_WINDOW}'`)}
+  )`;
+}
+
+/** Queue the host command; never wait on it from the copy path. */
+const NO_WAIT = (async () => null) as typeof waitForCommand;
+
+/**
+ * Warm a template on its new region's hosts the moment its regional copy lands.
+ *
+ * PROD us-east 2026-10-02: Kortix's release gate copies each new default
+ * template into the US before rollout, minutes before anyone boots it. But the
+ * recurring pass below warms only templates something was already spawned from,
+ * so the FIRST US create still paid the host-side assembly, and the warm-up came
+ * after it:
+ *
+ *   21:54:58  POST /v1/sandboxes 201 5039ms
+ *   21:55:01  [prewarm] tpl_01M3Z51509… → host host_4G49… — first create there won't pay assembly
+ *
+ * The same create took ~2–3 s in EU. Queueing the exact materialization when the
+ * copy completes moves that cost off the first session.
+ *
+ * Same request as POST /v1/templates/:id/materialize: the template's own sizes
+ * and its target region's datacenters, so every host gate, the shared advisory
+ * lock and the one-active-materialization-per-template rule apply unchanged. It
+ * never waits for the host. Only the control plane that serves the region can
+ * dial its hosts (invmAgent.ts), so elsewhere this does nothing.
+ */
+export async function prewarmAfterResidency(
+  templateId: string,
+  region: string,
+): Promise<TemplateMaterializationResult | null> {
+  if (!servedHere(region)) return null;
+  const rows = await db.execute(sql`
+    SELECT ${templates.state} AS state,
+           ${templates.defaultCpu} AS default_cpu,
+           ${templates.defaultRamMb} AS default_ram_mb,
+           ${templates.defaultDiskGb} AS default_disk_gb
+      FROM ${templates}
+     WHERE ${templates.id} = ${templateId}
+     LIMIT 1
+  `) as Array<{ state: string; default_cpu: number | null; default_ram_mb: number | null; default_disk_gb: number | null }>;
+  const tpl = rows[0];
+  if (!tpl || tpl.state !== 'ready') return null;
+  return requestTemplateMaterialization(templateId, {
+    cpu: tpl.default_cpu ?? undefined,
+    ramMb: tpl.default_ram_mb ?? undefined,
+    diskGb: tpl.default_disk_gb ?? undefined,
+    datacenters: resolveRegionToDatacenters(region),
+  }, NO_WAIT);
+}
+
+// The copy queue lives in templateResidency.ts, which must not import this
+// module (it imports residencySql from there). Any process that can prewarm
+// loads this module, and so registers.
+onResidencyArrival(prewarmAfterResidency);
+
 export async function prewarmTemplates(): Promise<void> {
   // The host reports presence as metadata.templatePresence.templates[] with
   // {name, hasRootfs, sizeBytes}, where `name` is the on-disk DIRECTORY
@@ -420,10 +492,18 @@ export async function prewarmTemplates(): Promise<void> {
          AND (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1]
              = CASE WHEN t.org_id IS NULL THEN t.name
                     ELSE lower(t.org_id) || '__' || t.name END
-         AND EXISTS (
-           SELECT 1 FROM ${sandboxes} s
-            WHERE s.template_id = t.id
-              AND s.created_at > NOW() - ${sql.raw(`INTERVAL '${HOT_WINDOW}'`)}
+         AND (
+           EXISTS (
+             SELECT 1 FROM ${sandboxes} s
+              WHERE s.template_id = t.id
+                AND s.created_at > NOW() - ${sql.raw(`INTERVAL '${HOT_WINDOW}'`)}
+           )
+           -- or copied INTO this region within the window: a template is copied
+           -- here because something is about to boot it here, and the copy is
+           -- made before the first sandbox, so it has no spawn to be hot from
+           -- yet (prewarmAfterResidency warms the first host; this pass warms
+           -- the region's others in turn).
+           OR ${copiedHereRecently(sql`t`)}
          )
     )
     SELECT rh.id AS host_id, hot.id AS template_id, hot.rootfs_path,

@@ -485,6 +485,33 @@ export type AutoResidency =
   | 'unavailable';  // this control plane cannot copy it (legacy template, or it lacks one of the buckets)
 
 type Replicate = (tpl: TemplateLike, region: string) => Promise<ReplicateResult>;
+
+/**
+ * Called once a copy into `region` has published `ready`, to warm the template
+ * on that region's hosts before the first create asks for it. Registered by
+ * templatePrewarm.ts when it loads (the control plane loads it at startup), so
+ * this module neither imports the prewarm path nor triggers it in a process or
+ * test that never prewarms.
+ */
+export type ResidencyArrival = (templateId: string, region: string) => Promise<unknown>;
+let onArrival: ResidencyArrival | null = null;
+export function onResidencyArrival(fn: ResidencyArrival | null): void { onArrival = fn; }
+
+/** Never awaited by the queue and never able to fail the copy that succeeded. */
+function announceArrival(templateId: string, region: string): void {
+  const fn = onArrival;
+  if (!fn) return;
+  Promise.resolve()
+    .then(() => fn(templateId, region))
+    .then((r: any) => {
+      if (r && typeof r === 'object' && 'status' in r) {
+        console.log(`[residency] ${templateId} → ${region}: prewarm ${r.status}${r.hostId ? ` on ${r.hostId}` : ''}`);
+      }
+    })
+    .catch((e: unknown) => {
+      console.warn(`[residency] ${templateId} → ${region}: prewarm not queued: ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}`);
+    });
+}
 const pending: Array<{ tpl: TemplateLike; region: string }> = [];
 const pendingKeys = new Set<string>();
 let draining: Promise<void> | null = null;
@@ -531,6 +558,9 @@ function drain(replicate: Replicate): void {
         const r = await replicate(tpl, region);
         if (r.status === 'copied') {
           console.log(`[residency] ${tpl.id} → ${region}: ready in ${r.ms}ms (${r.chunksCopied} chunks copied, ${r.chunksSkipped} already there, of ${r.chunksTotal} distinct in ${r.manifestEntries} manifest entries; ${r.bytesCopied} bytes)`);
+          // Only a copy THIS attempt completed: already_ready, superseded and
+          // not_claimed published nothing new, and a failure threw above.
+          announceArrival(tpl.id, region);
         } else {
           console.log(`[residency] ${tpl.id} → ${region}: ${r.status}`);
         }

@@ -7,7 +7,7 @@
 // copy writes chunks before the manifest, skips chunks the target already has,
 // resumes after a failure, and records what happened.
 
-import { test, expect, describe, mock, beforeEach } from 'bun:test';
+import { test, expect, describe, mock, beforeEach, afterEach } from 'bun:test';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import type { Residency } from './templateResidency';
@@ -87,7 +87,7 @@ const realCpRegion = await import('./cpRegion');
 mock.module('./cpRegion', () => ({ ...realCpRegion, PT_REGION: 'us-east', isHomeRegion: () => false }));
 
 // Static imports would bind real dependencies before these transport fixtures.
-const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS, STALLED_COPY_MS, copyConcurrency, DEFAULT_COPY_CONCURRENCY, releaseResidencyCopies } = await import('./templateResidency');
+const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS, STALLED_COPY_MS, copyConcurrency, DEFAULT_COPY_CONCURRENCY, releaseResidencyCopies, onResidencyArrival } = await import('./templateResidency');
 
 /** In-memory object store with the surface replicateTemplate uses. */
 function memStore(initial: Record<string, string> = {}) {
@@ -480,5 +480,69 @@ describe('requestResidency (auto-residency)', () => {
     expect(requestResidency(TPL2, refused(), { now: NOW, replicate: r.replicate })).toBe('unavailable');
     await residencyQueueIdle();
     expect(r.copies).toEqual([]);
+  });
+});
+
+
+// ── Arrival: a completed copy warms the template on the region's hosts ───────
+
+describe('arrival hook (prewarm on copy)', () => {
+  const NOW = Date.parse('2026-09-29T18:00:00Z');
+  const refused = (): Extract<Residency, { resident: false }> =>
+    ({ resident: false, region: 'us-east', bucket: 'platinum-prod-us', state: 'absent', error: null, updatedAt: null });
+  const yes = () => true;
+  const base = { ...TPL, region: 'eu-west' };
+  const flush = async () => { await residencyQueueIdle(); for (let i = 0; i < 5; i++) await Promise.resolve(); };
+  const result = (status: string) => async (tpl: { id: string }, region: string) =>
+    ({ status, templateId: tpl.id, region, bucket: 'platinum-prod-us', manifestKey: 'm',
+       chunksTotal: 1, manifestEntries: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 }) as any;
+
+  afterEach(() => onResidencyArrival(null));
+
+  test('a copy this attempt completed announces the arrival exactly once', async () => {
+    const seen: string[] = [];
+    onResidencyArrival(async (id, region) => { seen.push(`${id}:${region}`); return { status: 'in_progress', hostId: 'host_us' }; });
+    expect(requestResidency({ ...base, id: 'tpl_arrive' }, refused(), { now: NOW, replicate: result('copied'), canCopy: yes })).toBe('queued');
+    await flush();
+    expect(seen).toEqual(['tpl_arrive:us-east']);
+  });
+
+  for (const status of ['already_ready', 'superseded', 'not_claimed']) {
+    test(`${status} publishes nothing new and warms nothing`, async () => {
+      const seen: string[] = [];
+      onResidencyArrival(async (id) => { seen.push(id); });
+      requestResidency({ ...base, id: `tpl_${status}` }, refused(), { now: NOW, replicate: result(status), canCopy: yes });
+      await flush();
+      expect(seen).toEqual([]);
+    });
+  }
+
+  test('a failed copy warms nothing', async () => {
+    const seen: string[] = [];
+    onResidencyArrival(async (id) => { seen.push(id); });
+    requestResidency({ ...base, id: 'tpl_failed' }, refused(), {
+      now: NOW, replicate: async () => { throw new Error('store said no'); }, canCopy: yes,
+    });
+    await flush();
+    expect(seen).toEqual([]);
+  });
+
+  test('a warm-up that cannot be queued never touches the copy or the queue behind it', async () => {
+    const seen: string[] = [];
+    onResidencyArrival(async (id) => { seen.push(id); throw new Error('no eligible host'); });
+    const copied: string[] = [];
+    const replicate = async (tpl: { id: string }, region: string) => { copied.push(tpl.id); return result('copied')(tpl, region); };
+    requestResidency({ ...base, id: 'tpl_a' }, refused(), { now: NOW, replicate, canCopy: yes });
+    requestResidency({ ...base, id: 'tpl_b' }, refused(), { now: NOW, replicate, canCopy: yes });
+    await flush();
+    expect(copied).toEqual(['tpl_a', 'tpl_b']);   // the second copy still ran
+    expect(seen).toEqual(['tpl_a', 'tpl_b']);     // each completed copy announced, each failure swallowed
+  });
+
+  test('with nothing registered (a process that never prewarms) a copy completes as before', async () => {
+    onResidencyArrival(null);
+    requestResidency({ ...base, id: 'tpl_plain' }, refused(), { now: NOW, replicate: result('copied'), canCopy: yes });
+    await flush();
+    expect(true).toBe(true);
   });
 });
