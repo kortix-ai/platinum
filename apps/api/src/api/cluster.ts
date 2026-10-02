@@ -22,6 +22,7 @@ import type { AuthCtx } from '../auth';
 import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
 import { adminHostRegion } from '../adminHostRegion';
+import { publicRegionForDatacenter } from '../regions';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -86,8 +87,8 @@ function hostRollRunView(run: GithubWorkflowRun) {
   };
 }
 
-async function findExactHostRollWorkflowRun(token: string, target: string, githubToken: string): Promise<GithubWorkflowRun | null> {
-  const response = await fetch('https://api.github.com/repos/kortix-ai/platinum/actions/workflows/deploy-hosts.yml/runs?event=workflow_dispatch&branch=main&per_page=100', {
+async function findExactHostRollWorkflowRun(token: string, target: string, githubToken: string, ref = 'main'): Promise<GithubWorkflowRun | null> {
+  const response = await fetch(`https://api.github.com/repos/kortix-ai/platinum/actions/workflows/deploy-hosts.yml/runs?event=workflow_dispatch&branch=${encodeURIComponent(ref)}&per_page=100`, {
     headers: {
       authorization: `Bearer ${githubToken}`,
       accept: 'application/vnd.github+json',
@@ -101,7 +102,7 @@ async function findExactHostRollWorkflowRun(token: string, target: string, githu
   const rows = Array.isArray(body.workflow_runs) ? body.workflow_runs : [];
   for (const row of rows) {
     const run = row as Partial<GithubWorkflowRun>;
-    if (run.event === 'workflow_dispatch' && run.head_branch === 'main' && run.display_title === expectedTitle
+    if (run.event === 'workflow_dispatch' && run.head_branch === ref && run.display_title === expectedTitle
       && Number.isSafeInteger(run.id) && typeof run.status === 'string' && typeof run.head_sha === 'string'
       && typeof run.html_url === 'string') {
       return run as GithubWorkflowRun;
@@ -110,14 +111,177 @@ async function findExactHostRollWorkflowRun(token: string, target: string, githu
   return null;
 }
 
-async function awaitExactHostRollWorkflowRun(token: string, target: string, githubToken: string): Promise<GithubWorkflowRun | null> {
+async function awaitExactHostRollWorkflowRun(token: string, target: string, githubToken: string, ref = 'main'): Promise<GithubWorkflowRun | null> {
   const deadline = Date.now() + HOST_ROLL_RUN_DISCOVERY_MS;
   while (Date.now() < deadline) {
-    const run = await findExactHostRollWorkflowRun(token, target, githubToken);
+    const run = await findExactHostRollWorkflowRun(token, target, githubToken, ref);
     if (run) return run;
     await new Promise(resolve => setTimeout(resolve, HOST_ROLL_RUN_POLL_MS));
   }
   return null;
+}
+
+
+// ── host-roll dispatch (shared by the one-host and region-wide rolls) ──────
+//
+// Both buttons kick the SAME deploy-hosts.yml; the workflow does the careful
+// part (serial, health-gated, abort-on-first-failure, regional ownership check).
+// This file only decides WHERE to dispatch it and for WHICH lane.
+//
+// Lane. The workflow's environment decides the host keys, secrets and the CP
+// manifest a roll is verified against, and the CI controller only accepts
+// main→Development, staging→Staging, prod→Production. The roll used to send
+// environment 'Development' from EVERY control plane, so a production button
+// asked for a Development roll of production hosts. The lane now comes from
+// PT_SENTRY_ENV, which env.sh check pins per profile (dev|staging|production);
+// PT_HOST_ROLL_LANE overrides it. Unknown ⇒ refuse, never guess.
+export type HostRollLane = { ref: 'main' | 'staging' | 'prod'; environment: 'Development' | 'Staging' | 'Production' };
+const HOST_ROLL_LANES: Record<string, HostRollLane> = {
+  main: { ref: 'main', environment: 'Development' },
+  dev: { ref: 'main', environment: 'Development' },
+  staging: { ref: 'staging', environment: 'Staging' },
+  prod: { ref: 'prod', environment: 'Production' },
+  production: { ref: 'prod', environment: 'Production' },
+};
+export function hostRollLane(env: Record<string, string | undefined> = process.env): HostRollLane | null {
+  const raw = String(env.PT_HOST_ROLL_LANE || env.PT_SENTRY_ENV || '').trim().toLowerCase();
+  return HOST_ROLL_LANES[raw] ?? null;
+}
+
+// Where. GitHub-hosted runs stopped executing when CI moved to the Platinum CI
+// controller, which takes dispatches on its own POST /dispatch (the one
+// infra/ci/dispatch.mjs and the promote workflows use). PLATINUM_CI_URL +
+// PLATINUM_CI_TOKEN on the CP select it; otherwise the GitHub dispatch below is
+// kept as the fallback so nothing that works today stops working.
+type HostRollRun = { via: 'ci' | 'github'; id: string; status: string; conclusion: string | null; url: string };
+type HostRollDispatch =
+  | { ok: true; lane: HostRollLane; correlation: string; run: HostRollRun }
+  | { ok: false; status: 400 | 502 | 503 | 504; body: Record<string, unknown> };
+
+function ciDispatchConfig(): { base: string; token: string } | null {
+  const url = process.env.PLATINUM_CI_URL, token = process.env.PLATINUM_CI_TOKEN;
+  return url && token ? { base: url.replace(/\/+$/, ''), token } : null;
+}
+
+async function ciRequest(path: string, body?: unknown): Promise<Response> {
+  const ci = ciDispatchConfig()!;
+  return fetch(ci.base + path, {
+    method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(30_000),
+    headers: { authorization: `Bearer ${ci.token}`, 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+function ciRunView(run: any, base: string): HostRollRun {
+  return { via: 'ci', id: String(run.id), status: String(run.status ?? 'queued'), conclusion: run.conclusion ?? null, url: `${base}/logs/${run.id}` };
+}
+
+async function dispatchHostRoll(targets: string[]): Promise<HostRollDispatch> {
+  const lane = hostRollLane();
+  if (!lane) {
+    return { ok: false, status: 503, body: { error: 'host roll lane unknown: set PT_SENTRY_ENV (dev|staging|production) or PT_HOST_ROLL_LANE on this control plane' } };
+  }
+  const hostsInput = targets.join(' ');
+  const correlation = hostRollCorrelation();
+  const inputs = { environment: lane.environment, hosts: hostsInput, roll_token: correlation };
+  const ci = ciDispatchConfig();
+  if (ci) {
+    let resp: Response;
+    try { resp = await ciRequest('/dispatch', { workflow: 'deploy-hosts.yml', ref: lane.ref, inputs }); }
+    catch { return { ok: false, status: 502, body: { error: 'CI dispatch failed: controller unreachable' } }; }
+    if (!resp.ok) {
+      const detail = (await resp.text().catch(() => '')).trim().slice(0, 300);
+      return { ok: false, status: 502, body: { error: 'CI dispatch failed', status: resp.status, detail } };
+    }
+    const queued = await resp.json().catch(() => ({})) as { id?: string };
+    if (!/^[a-f0-9]{32}$/.test(String(queued.id ?? ''))) return { ok: false, status: 502, body: { error: 'CI dispatch returned no run id' } };
+    return { ok: true, lane, correlation, run: ciRunView({ id: queued.id, status: 'queued' }, ci.base) };
+  }
+  const token = process.env.PT_GH_TOKEN;
+  if (!token) {
+    return { ok: false, status: 503, body: {
+      error: 'one-click roll not configured: set PLATINUM_CI_URL + PLATINUM_CI_TOKEN (or PT_GH_TOKEN) on the control plane',
+      manual: `node infra/ci/dispatch.mjs --workflow deploy-hosts.yml --ref ${lane.ref} --input environment=${lane.environment} --input hosts="${hostsInput}"`,
+    } };
+  }
+  const resp = await fetch('https://api.github.com/repos/kortix-ai/platinum/actions/workflows/deploy-hosts.yml/dispatches', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'platinum-control-plane' },
+    body: JSON.stringify({ ref: lane.ref, inputs }),
+  });
+  // GitHub returns 204 No Content on a successful dispatch.
+  if (resp.status !== 204) {
+    const detail = await resp.text().catch(() => '');
+    return { ok: false, status: 502, body: { error: 'github workflow dispatch failed', status: resp.status, detail: detail.slice(0, 400) } };
+  }
+  let workflowRun: GithubWorkflowRun | null;
+  try { workflowRun = await awaitExactHostRollWorkflowRun(correlation, hostsInput, token, lane.ref); }
+  catch { return { ok: false, status: 502, body: { error: 'github workflow dispatch succeeded but exact run lookup failed; do not treat a heartbeat as roll evidence' } }; }
+  if (!workflowRun) return { ok: false, status: 504, body: { error: 'github workflow dispatch succeeded but no exact correlated run became visible' } };
+  return { ok: true, lane, correlation, run: { via: 'github', id: String(workflowRun.id), status: workflowRun.status, conclusion: workflowRun.conclusion, url: workflowRun.html_url } };
+}
+
+// Current state of a dispatched roll, from whichever system ran it.
+async function hostRollRunStatus(run: { via?: string; id?: string }): Promise<HostRollRun | null> {
+  if (run.via === 'ci' && /^[a-f0-9]{32}$/.test(String(run.id)) && ciDispatchConfig()) {
+    const r = await ciRequest(`/runs/${run.id}`);
+    return r.ok ? ciRunView(await r.json(), ciDispatchConfig()!.base) : null;
+  }
+  const token = process.env.PT_GH_TOKEN;
+  if (run.via === 'github' && /^\d+$/.test(String(run.id)) && token) {
+    const r = await fetch(`https://api.github.com/repos/kortix-ai/platinum/actions/runs/${run.id}`, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'platinum-control-plane' },
+    });
+    if (!r.ok) return null;
+    const w = await r.json() as GithubWorkflowRun;
+    return { via: 'github', id: String(w.id), status: w.status, conclusion: w.conclusion, url: w.html_url };
+  }
+  return null;
+}
+
+// Which of this control plane's hosts a region-wide roll would touch. Pure, so
+// the selection rules are testable without a database or a dispatch.
+//   - the public region must match (hosts.region is the datacenter);
+//   - only 'ready' hosts with a fresh heartbeat roll; the rest are listed as
+//     skipped with the reason, never silently dropped;
+//   - hosts already on a current build are skipped unless includeCurrent;
+//   - the least-loaded host goes first, so a bad build is caught by the health
+//     gate on the machine running the fewest sandboxes.
+export const HOST_ROLL_FRESH_HB_S = 90;
+export type RegionRollCandidate = {
+  id: string; region: string | null; publicRegion: string | null; state: string; hbAgeS: number | null;
+  agentVersion: string | null; target: string | null; running: number;
+};
+export function selectRegionRollHosts(
+  rows: RegionRollCandidate[], region: string, currentSet: string[], includeCurrent: boolean,
+) {
+  const isCurrent = (v: string | null) => !!v && currentSet.length > 0
+    && (currentSet.includes(v) || currentSet.includes(v.replace(/^git:/, '')));
+  const roll: RegionRollCandidate[] = [];
+  const skipped: { host_id: string; reason: string }[] = [];
+  for (const h of rows) {
+    if (h.publicRegion !== region) continue;
+    if (h.state !== 'ready') { skipped.push({ host_id: h.id, reason: h.state }); continue; }
+    if (h.hbAgeS == null || h.hbAgeS > HOST_ROLL_FRESH_HB_S) { skipped.push({ host_id: h.id, reason: 'no recent heartbeat' }); continue; }
+    if (!h.target) { skipped.push({ host_id: h.id, reason: 'no deploy address' }); continue; }
+    if (!includeCurrent && isCurrent(h.agentVersion)) { skipped.push({ host_id: h.id, reason: 'already current' }); continue; }
+    roll.push(h);
+  }
+  roll.sort((a, b) => a.running - b.running || a.id.localeCompare(b.id));
+  return { roll, skipped };
+}
+
+// A second roll must not start on hosts a first one is still restarting. The
+// dispatched run is stamped on every targeted host (metadata.lastRoll, merged
+// with || so heartbeats keep it); a region roll is refused while any of them
+// still reports a run that has not completed.
+const HOST_ROLL_INFLIGHT_MAX_MS = 4 * 60 * 60 * 1000;
+
+async function stampHostRoll(ids: string[], d: Extract<HostRollDispatch, { ok: true }>): Promise<void> {
+  const stamp = JSON.stringify({ lastRoll: { at: Date.now(), correlation: d.correlation, lane: d.lane.ref, run: { via: d.run.via, id: d.run.id } } });
+  for (const id of ids) {
+    await db.update(hosts).set({ metadata: sql`COALESCE(${hosts.metadata}, '{}'::jsonb) || ${stamp}::jsonb` }).where(eq(hosts.id, id));
+  }
 }
 
 export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -458,51 +622,94 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!target) {
       return c.json({ error: 'host has no public_ip or metadata.sshAlias — cannot map it to a deploy target' }, 400);
     }
-    const token = process.env.PT_GH_TOKEN;
-    const repo = 'kortix-ai/platinum';
-    const wf = 'deploy-hosts.yml';
-    const runsUrl = `https://github.com/${repo}/actions/workflows/${wf}`;
-    if (!token) {
-      return c.json({
-        error: 'one-click roll not configured: PT_GH_TOKEN absent on the control plane',
-        manual: `gh workflow run ${wf} -f hosts="${target}"`,
-        runs_url: runsUrl,
-      }, 503);
-    }
-    const correlation = hostRollCorrelation();
-    const resp = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/vnd.github+json',
-        'x-github-api-version': '2022-11-28',
-        'user-agent': 'platinum-control-plane',
-      },
-      body: JSON.stringify({ ref: 'main', inputs: { environment: 'Development', hosts: target, roll_token: correlation } }),
-    });
-    // GitHub returns 204 No Content on a successful dispatch.
-    if (resp.status !== 204) {
-      const detail = await resp.text().catch(() => '');
-      return c.json({ error: 'github workflow dispatch failed', status: resp.status, detail: detail.slice(0, 400), runs_url: runsUrl }, 502);
-    }
-    let workflowRun: GithubWorkflowRun | null;
-    try {
-      workflowRun = await awaitExactHostRollWorkflowRun(correlation, target, token);
-    } catch {
-      return c.json({ error: 'github workflow dispatch succeeded but exact run lookup failed; do not treat a heartbeat as roll evidence', runs_url: runsUrl }, 502);
-    }
-    if (!workflowRun) {
-      return c.json({ error: 'github workflow dispatch succeeded but no exact correlated run became visible', runs_url: runsUrl }, 504);
-    }
+    const d = await dispatchHostRoll([target]);
+    if (!d.ok) return c.json(d.body, d.status);
+    await stampHostRoll([id], d);
     const auth = c.get('auth');
-    console.log(`[cluster] host-roll dispatched host=${id} target=${target} by=${auth?.userId ?? 'admin-token'}`);
+    console.log(`[cluster] host-roll dispatched host=${id} target=${target} via=${d.run.via} lane=${d.lane.ref} by=${auth?.userId ?? 'admin-token'}`);
     await audit(c, 'host.roll', { resourceType: 'host', resourceId: id,
-      metadata: { target, ref: 'main', workflow_run_id: workflowRun.id, correlation } });
+      metadata: { target, ref: d.lane.ref, environment: d.lane.environment, via: d.run.via, run_id: d.run.id, correlation: d.correlation } });
     return c.json({
-      ok: true, host: id, target, ref: 'main', runs_url: runsUrl, correlation,
-      workflow_run: hostRollRunView(workflowRun),
-      note: 'deploy-hosts workflow dispatched and exactly correlated. Poll this host-roll receipt until its workflow conclusion is success before accepting a host heartbeat.',
+      ok: true, host: id, target, ref: d.lane.ref, environment: d.lane.environment, runs_url: d.run.url, correlation: d.correlation,
+      workflow_run: d.run,
+      note: 'deploy-hosts dispatched. Poll this host-roll receipt until its conclusion is success before accepting a host heartbeat.',
     });
+  })
+
+  // Region-wide roll: every ready host of ONE public region that is behind, in
+  // ONE deploy-hosts run. The workflow already rolls a host list serially,
+  // health-gated, stopping at the first failure; this only picks the list.
+  // Routed like every /hosts/* action: ?region=<public region> reaches the
+  // control plane that owns those hosts (adminHostRegion).
+  //   {region, dry_run:true}         → the hosts it would roll + the ones skipped
+  //   {region, confirm:<region>}     → dispatch (confirm must repeat the region)
+  //   include_current:true           → also re-roll hosts already current
+  .post('/hosts/roll-region', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const body = z.object({
+      region: z.string().trim().min(1).max(64),
+      dry_run: z.boolean().optional(),
+      include_current: z.boolean().optional(),
+      confirm: z.string().optional(),
+    }).parse(await c.req.json().catch(() => ({})));
+    const rows = await db.execute(sql`
+      SELECT h.id, h.region, h.state, h.agent_version, h.public_ip, h.metadata,
+             extract(epoch from now() - h.last_heartbeat)::int AS hb_age_s,
+             (SELECT count(*)::int FROM ${sandboxes} s
+                WHERE s.host_id = h.id AND s.deleted_at IS NULL AND s.state = 'running') AS running
+        FROM ${hosts} h
+       ORDER BY h.created_at`) as any[];
+    const candidates: RegionRollCandidate[] = rows.map((r) => ({
+      id: r.id, region: r.region ?? null, publicRegion: publicRegionForDatacenter(r.region ?? null),
+      state: String(r.state), hbAgeS: r.hb_age_s == null ? null : Number(r.hb_age_s),
+      agentVersion: r.agent_version ?? null, target: (r.metadata?.sshAlias as string | undefined) || r.public_ip || null,
+      running: Number(r.running ?? 0),
+    }));
+    // Same "current" rule as the admin badge: any build in
+    // PT_HOST_SOURCE_VERSIONS, else PT_SOURCE_VERSION. Neither ⇒ unknown, so
+    // nothing is skipped as current and the response says so.
+    const set = (process.env.PT_HOST_SOURCE_VERSIONS ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+    const currentSet = set.length ? set : [process.env.PT_SOURCE_VERSION ?? ''].filter(Boolean);
+    const { roll, skipped } = selectRegionRollHosts(candidates, body.region, currentSet, !!body.include_current);
+    const view = {
+      region: body.region, lane: hostRollLane(), version_known: currentSet.length > 0,
+      hosts: roll.map((h) => ({ host_id: h.id, datacenter: h.region, agent_version: h.agentVersion, running_sandboxes: h.running })),
+      skipped,
+    };
+    if (body.dry_run) return c.json({ dry_run: true, ...view });
+    if (body.confirm !== body.region) return c.json({ error: 'confirm must repeat the region name', ...view }, 400);
+    if (!roll.length) return c.json({ error: 'no host in this region needs a roll', ...view }, 409);
+
+    // One roll at a time: refuse while a previous roll on any of these hosts
+    // has not finished (or cannot be checked). Stale stamps age out.
+    const inflight = candidates.filter((h) => h.publicRegion === body.region)
+      .map((h) => (rows.find((r) => r.id === h.id)?.metadata as any)?.lastRoll)
+      .filter((lr) => lr?.run && Date.now() - Number(lr.at ?? 0) < HOST_ROLL_INFLIGHT_MAX_MS);
+    for (const runId of [...new Set(inflight.map((lr) => `${lr.run.via}:${lr.run.id}`))]) {
+      const [via, rid] = runId.split(':');
+      const status = await hostRollRunStatus({ via, id: rid }).catch(() => null);
+      if (!status || status.status !== 'completed') {
+        return c.json({ error: 'a roll is already running for this region; wait for it to finish', run: status ?? { via, id: rid }, ...view }, 409);
+      }
+    }
+
+    const d = await dispatchHostRoll(roll.map((h) => h.target!));
+    if (!d.ok) return c.json({ ...d.body, ...view }, d.status);
+    await stampHostRoll(roll.map((h) => h.id), d);
+    await audit(c, 'host.roll_region', { resourceType: 'host', resourceId: body.region,
+      metadata: { hosts: roll.map((h) => h.id), skipped, ref: d.lane.ref, environment: d.lane.environment,
+        via: d.run.via, run_id: d.run.id, correlation: d.correlation, include_current: !!body.include_current } });
+    return c.json({ ok: true, ...view, run: d.run, correlation: d.correlation });
+  })
+
+  // Status of a dispatched roll for the admin panel's progress line. Same
+  // routing as the dispatch; reads the run from whichever system ran it.
+  .get('/hosts/roll-runs/:via/:id', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const via = c.req.param('via'), id = c.req.param('id');
+    if (!(via === 'ci' && /^[a-f0-9]{32}$/.test(id)) && !(via === 'github' && /^\d+$/.test(id))) return c.json({ error: 'invalid run' }, 400);
+    const run = await hostRollRunStatus({ via, id }).catch(() => null);
+    return run ? c.json(run) : c.json({ error: 'run status unavailable' }, 502);
   })
 
   // The acceptance verifier deliberately polls the CP rather than GitHub with
@@ -515,12 +722,18 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!/^jfs-[a-z2-7]{20}$/.test(correlation)) return c.json({ error: 'invalid host-roll correlation' }, 400);
     const [host] = await db.select().from(hosts).where(eq(hosts.id, id)).limit(1);
     if (!host) return c.json({ error: 'host not found' }, 404);
+    // A CI-controller dispatch is found through the stamp the dispatch left.
+    const last = (host.metadata as any)?.lastRoll;
+    if (last?.correlation === correlation && last?.run?.via === 'ci') {
+      const run = await hostRollRunStatus(last.run).catch(() => null);
+      return run ? c.json({ host: id, correlation, state: 'tracked', workflow_run: run }) : c.json({ error: 'CI run lookup failed' }, 502);
+    }
     const target = ((host.metadata as any)?.sshAlias as string | undefined) || host.publicIp;
     const token = process.env.PT_GH_TOKEN;
     if (!token) return c.json({ error: 'one-click roll not configured: PT_GH_TOKEN absent on the control plane' }, 503);
     let workflowRun: GithubWorkflowRun | null;
     try {
-      workflowRun = await findExactHostRollWorkflowRun(correlation, target, token);
+      workflowRun = await findExactHostRollWorkflowRun(correlation, target, token, hostRollLane()?.ref ?? 'main');
     } catch {
       return c.json({ error: 'github workflow run lookup failed' }, 502);
     }

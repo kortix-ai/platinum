@@ -54,7 +54,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
-import { applyCreditAdjustment } from './credits';
+import { applyCreditAdjustment, suspendAutoTopup } from './credits';
 import { maybeEvaluateOrg } from './tierUpgrade';
 import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState, type BillingOrder } from './billingOrders';
 
@@ -85,6 +85,15 @@ export class GrantNotYetAppliedError extends Error {
       + '— returning 5xx so Stripe redelivers once the purchase has been applied');
     this.name = 'GrantNotYetAppliedError';
     this.refundId = refundId;
+  }
+}
+
+/** A reinstatement arrived before the withdrawal it reverses. Retryable: Stripe
+ *  redelivers, and by then the withdrawal has landed and can be replayed. */
+export class WithdrawalNotYetAppliedError extends Error {
+  constructor(disputeId: string) {
+    super(`dispute ${disputeId} reinstated before its withdrawal was applied — returning 5xx so Stripe redelivers`);
+    this.name = 'GrantNotYetAppliedError';   // same retry class as a refund that overtook its grant
   }
 }
 
@@ -320,9 +329,17 @@ function centsToMicros(amount: unknown, currency: unknown, label: string): numbe
  * redelivery of either.
  */
 export async function handleRefund(event: any): Promise<void> {
-  const refund = event?.data?.object ?? {};
-  const refundId: string | undefined = refund.id;
+  const snapshot = event?.data?.object ?? {};
+  const refundId: string | undefined = snapshot.id;
   if (!refundId) return;
+
+  // The event is a SNAPSHOT. A refund can go succeeded → failed days later (a
+  // closed card), and Stripe can deliver the older 'succeeded' after the newer
+  // 'failed'. Money follows the refund's CURRENT status, read from Stripe; a read
+  // failure throws so Stripe retries. The snapshot only fills in when Stripe
+  // gives no status at all.
+  const current: any = await getStripe().refunds.retrieve(refundId);
+  const refund = { ...snapshot, ...(current ?? {}), status: typeof current?.status === 'string' ? current.status : snapshot.status };
 
   // Only a SUCCEEDED refund has actually returned money. pending/failed/canceled
   // must not move the balance — a failed refund the customer never received
@@ -337,6 +354,9 @@ export async function handleRefund(event: any): Promise<void> {
         code: typeof refund.status === 'string' ? refund.status : null,
         message: typeof refund.failure_reason === 'string' ? refund.failure_reason : null,
       });
+      // The money never reached the customer, so a clawback taken while the
+      // refund read 'succeeded' has to be given back.
+      await reverseFailedRefundClawback(refundId, refund, event);
     }
     console.log(`[refunds] ${event.type} ${refundId} status=${refund.status} — no clawback yet`);
     return;
@@ -366,114 +386,121 @@ export async function handleRefund(event: any): Promise<void> {
   });
 
   // What this payment granted, and what remains after clawbacks already applied.
-  const { net: granted, gross } = await grantedMicrosFor(res);
+  // Held from the read of what is still granted through the ledger write.
+  const applied = await withPaymentLock(res, async (tx) => {
+    const { net: granted, gross } = await grantedMicrosFor(res, tx);
 
-  // The refund returns CASH; the ledger holds CREDIT, and a bonus pack means the
-  // two are not the same quantity. Convert at the payment's own exchange rate so a
-  // full refund revokes the whole grant (bonus included) and a partial refund
-  // revokes exactly its share.
-  const basis = clawbackBasisMicros({
-    refundCents: refund.amount as number,
-    refundMicros: amountMicros,
-    order: res.order,
-    grossGranted: gross,
-    chargeAmountCents: res.chargeAmountCents,
-  });
+    // The refund returns CASH; the ledger holds CREDIT, and a bonus pack means the
+    // two are not the same quantity. Convert at the payment's own exchange rate so a
+    // full refund revokes the whole grant (bonus included) and a partial refund
+    // revokes exactly its share.
+    const basis = clawbackBasisMicros({
+      refundCents: refund.amount as number,
+      refundMicros: amountMicros,
+      order: res.order,
+      grossGranted: gross,
+      chargeAmountCents: res.chargeAmountCents,
+    });
 
-  // CLAMP to what is left of the grant. Two proven ways an unclamped clawback
-  // corrupts the ledger:
-  //   - a second refund of an already-fully-reversed payment would debit twice;
-  //   - a charge that granted NOTHING (the old int4 ceiling, or unusable metadata)
-  //     could still be refunded, driving the balance negative and getting the org's
-  //     sandboxes stopped by the reaper for money they never received.
-  // Clawing back more than was granted is always a bug, never a legitimate operation.
-  const clawback = Math.min(basis.micros, Math.max(0, granted));
-  if (clawback <= 0) {
-    // A redelivery AFTER the clawback landed lands here too (the grant is already
-    // net zero), and that is not an anomaly — do not cry wolf in the audit log.
-    if (await alreadyApplied(`refund:${refundId}`)) {
-      console.log(`[refunds] ${refundId}: clawback already applied — redelivery, nothing to do`);
-      return;
-    }
-    // IS THE GRANT MERELY LATE? Two very different situations end up here with
-    // clawback == 0, and acking both is what loses money:
-    //   - nothing was granted and nothing ever will be (unusable metadata, an
-    //     order/amount mismatch we correctly refused, a clawback that already
-    //     landed). Acking is right; retrying could never change the answer.
-    //   - the purchase simply has not been applied yet, because this refund
-    //     overtook it. Acking drops the clawback for ever.
-    // The order state tells them apart: a quoted/paid order is one we still owe
-    // a grant for, so refuse to ack and let Stripe's ladder bring the refund
-    // back after the grant lands.
-    const pendingGrant = res.order && (res.order.state === 'quoted' || res.order.state === 'paid');
-    if (pendingGrant) {
+    // CLAMP to what is left of the grant. Two proven ways an unclamped clawback
+    // corrupts the ledger:
+    //   - a second refund of an already-fully-reversed payment would debit twice;
+    //   - a charge that granted NOTHING (the old int4 ceiling, or unusable metadata)
+    //     could still be refunded, driving the balance negative and getting the org's
+    //     sandboxes stopped by the reaper for money they never received.
+    // Clawing back more than was granted is always a bug, never a legitimate operation.
+    const clawback = Math.min(basis.micros, Math.max(0, granted));
+    if (clawback <= 0) {
+      // A redelivery AFTER the clawback landed lands here too (the grant is already
+      // net zero), and that is not an anomaly — do not cry wolf in the audit log.
+      if (await alreadyApplied(`refund:${refundId}`)) {
+        console.log(`[refunds] ${refundId}: clawback already applied — redelivery, nothing to do`);
+        return null;
+      }
+      // IS THE GRANT MERELY LATE? Two very different situations end up here with
+      // clawback == 0, and acking both is what loses money:
+      //   - nothing was granted and nothing ever will be (unusable metadata, an
+      //     order/amount mismatch we correctly refused, a clawback that already
+      //     landed). Acking is right; retrying could never change the answer.
+      //   - the purchase simply has not been applied yet, because this refund
+      //     overtook it. Acking drops the clawback for ever.
+      // The order state tells them apart: a quoted/paid order is one we still owe
+      // a grant for, so refuse to ack and let Stripe's ladder bring the refund
+      // back after the grant lands.
+      const pendingGrant = await grantPending(res);
+      if (pendingGrant) {
+        await billingAudit({
+          orgId: res.orgId, action: 'billing.refund_before_grant', resourceType: 'refund',
+          resourceId: refundId,
+          metadata: {
+            refundMicros: amountMicros, paymentIntent: res.paymentIntentId,
+            session: res.sessionId, orderId: res.orderId, orderState: pendingGrant,
+            event: event.id,
+          },
+          status: 'error',
+        });
+        throw new GrantNotYetAppliedError(refundId, res.paymentIntentId, pendingGrant);
+      }
+      console.warn(
+        `[refunds] ${refundId}: nothing to claw back (net granted=${granted}µ$ for ` +
+        `pi=${res.paymentIntentId} session=${res.sessionId} order=${res.orderId}) — auditing only`,
+      );
       await billingAudit({
-        orgId: res.orgId, action: 'billing.refund_before_grant', resourceType: 'refund',
+        orgId: res.orgId, action: 'billing.refund_nothing_granted', resourceType: 'refund',
         resourceId: refundId,
         metadata: {
-          refundMicros: amountMicros, paymentIntent: res.paymentIntentId,
-          session: res.sessionId, orderId: res.orderId, orderState: res.order!.state,
+          refundMicros: amountMicros, grantedMicros: granted, grossGrantedMicros: gross,
+          paymentIntent: res.paymentIntentId, session: res.sessionId, orderId: res.orderId,
           event: event.id,
         },
         status: 'error',
       });
-      throw new GrantNotYetAppliedError(refundId, res.paymentIntentId, res.order!.state);
+      return null;
     }
-    console.warn(
-      `[refunds] ${refundId}: nothing to claw back (net granted=${granted}µ$ for ` +
-      `pi=${res.paymentIntentId} session=${res.sessionId} order=${res.orderId}) — auditing only`,
-    );
-    await billingAudit({
-      orgId: res.orgId, action: 'billing.refund_nothing_granted', resourceType: 'refund',
-      resourceId: refundId,
-      metadata: {
-        refundMicros: amountMicros, grantedMicros: granted, grossGrantedMicros: gross,
-        paymentIntent: res.paymentIntentId, session: res.sessionId, orderId: res.orderId,
-        event: event.id,
-      },
-      status: 'error',
-    });
-    return;
-  }
-  if (clawback !== amountMicros) {
-    console.warn(
-      `[refunds] ${refundId}: cash ${amountMicros}µ$ → clawback ${clawback}µ$ ` +
-      `(basis=${basis.micros}µ$ via ${basis.via}, net granted=${granted}µ$)`,
-    );
-  }
+    if (clawback !== amountMicros) {
+      console.warn(
+        `[refunds] ${refundId}: cash ${amountMicros}µ$ → clawback ${clawback}µ$ ` +
+        `(basis=${basis.micros}µ$ via ${basis.via}, net granted=${granted}µ$)`,
+      );
+    }
 
-  const adj = await applyCreditAdjustment({
-    orgId: res.orgId,
-    amountMicros: -clawback,                                 // NEGATIVE — a clawback
-    // REAL cash returned to the customer (USD cents), negative. This is the money
-    // Stripe actually moved, distinct from the clamped credit clawback above — so
-    // net cash for tier qualification drops by exactly what was refunded.
-    cashDeltaCents: Number.isFinite(Number(refund.amount)) ? -Number(refund.amount) : undefined,
-    type: 'refund',
-    // The REFUND id, not the event id: refund.created and refund.updated are two
-    // events for one refund and must not claw back twice.
-    idempotencyKey: `refund:${refundId}`,
-    externalRef: refundId,
-    description: 'Refund',
-    actorType: 'stripe',
-    reason: typeof refund.reason === 'string' ? refund.reason : undefined,
-    metadata: {
-      refund: refundId,
-      charge: idOf(refund.charge),
-      // Both halves of the payment's identity. grantedMicrosFor() reads these back
-      // so a LATER refund of the same payment can see this clawback and stop
-      // itself from reversing the same credit twice.
-      payment_intent: res.paymentIntentId,
-      checkout_session: res.sessionId,
-      order_id: res.orderId,
-      amount_cents: refund.amount,
-      clawback_micros: clawback,
-      clawback_basis: basis.via,
-      source_event: event.type,
-      event_id: event.id,
-      resolved_via: res.via,
-    },
+    const adj = await applyCreditAdjustment({
+      tx,
+      orgId: res.orgId,
+      amountMicros: -clawback,                                 // NEGATIVE — a clawback
+      // REAL cash returned to the customer (USD cents), negative. This is the money
+      // Stripe actually moved, distinct from the clamped credit clawback above — so
+      // net cash for tier qualification drops by exactly what was refunded.
+      cashDeltaCents: Number.isFinite(Number(refund.amount)) ? -Number(refund.amount) : undefined,
+      type: 'refund',
+      // The REFUND id, not the event id: refund.created and refund.updated are two
+      // events for one refund and must not claw back twice.
+      idempotencyKey: `refund:${refundId}`,
+      externalRef: refundId,
+      description: 'Refund',
+      actorType: 'stripe',
+      reason: typeof refund.reason === 'string' ? refund.reason : undefined,
+      metadata: {
+        refund: refundId,
+        charge: idOf(refund.charge),
+        // Both halves of the payment's identity. grantedMicrosFor() reads these back
+        // so a LATER refund of the same payment can see this clawback and stop
+        // itself from reversing the same credit twice.
+        payment_intent: res.paymentIntentId,
+        checkout_session: res.sessionId,
+        order_id: res.orderId,
+        amount_cents: refund.amount,
+        clawback_micros: clawback,
+        clawback_basis: basis.via,
+        source_event: event.type,
+        event_id: event.id,
+        resolved_via: res.via,
+      },
+    });
+    return { adj, granted, clawback, basis };
   });
+  if (!applied) return;
+  const { adj, granted, clawback, basis } = applied;
 
   if (res.orderId) await markOrderState(res.orderId, 'refunded');
 
@@ -563,6 +590,10 @@ export async function handleDisputeCreated(event: any): Promise<void> {
     what: `dispute ${d.id}`,
   });
   if (res.orderId) await markOrderState(res.orderId, 'disputed');
+  // Stop charging the card that just charged back. Left running, auto top-up
+  // re-charged it every cooldown and each charge was disputed again (a fee and
+  // a card-network strike every time). A hold: only an operator lifts it.
+  await suspendAutoTopup(res.orgId, `dispute: ${d.id}`);
   await billingAudit({
     orgId: res.orgId,
     action: 'billing.dispute_created',
@@ -641,78 +672,96 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
 
   // What this payment granted, and what survives the clawbacks already applied to
   // it — a partial refund yesterday is already gone and cannot be taken again.
-  const { net: granted, gross } = await grantedMicrosFor(res);
-  const basis = clawbackBasisMicros({
-    refundCents: d.amount as number,
-    refundMicros: amountMicros,
-    order: res.order,
-    grossGranted: gross,
-    chargeAmountCents: res.chargeAmountCents,
-  });
-  const clawback = Math.min(basis.micros, Math.max(0, granted));
-
-  if (clawback <= 0) {
-    // A redelivery AFTER the withdrawal landed reaches here too (the payment is
-    // already net zero) and is not an anomaly — don't cry wolf in the audit log.
-    if (await alreadyApplied(`dispute:${disputeId}:withdrawn`)) {
-      console.log(`[refunds] dispute ${disputeId}: withdrawal already applied — redelivery, nothing to do`);
-      return;
-    }
-    console.warn(
-      `[refunds] dispute ${disputeId}: nothing to claw back (net granted=${granted}µ$ for ` +
-      `pi=${res.paymentIntentId} session=${res.sessionId} order=${res.orderId}) — auditing only`,
-    );
-    if (res.orderId) await markOrderState(res.orderId, 'disputed');
-    await billingAudit({
-      orgId: res.orgId, action: 'billing.dispute_nothing_granted', resourceType: 'dispute',
-      resourceId: disputeId,
-      metadata: {
-        disputeMicros: amountMicros, grantedMicros: granted, grossGrantedMicros: gross,
-        paymentIntent: res.paymentIntentId, session: res.sessionId, orderId: res.orderId,
-        event: event.id,
-      },
-      status: 'error',
+  // Held from the read of what is still granted through the ledger write.
+  const applied = await withPaymentLock(res, async (tx) => {
+    const { net: granted, gross } = await grantedMicrosFor(res, tx);
+    const basis = clawbackBasisMicros({
+      refundCents: d.amount as number,
+      refundMicros: amountMicros,
+      order: res.order,
+      grossGranted: gross,
+      chargeAmountCents: res.chargeAmountCents,
     });
-    return;
-  }
-  if (clawback !== amountMicros) {
-    console.warn(
-      `[refunds] dispute ${disputeId}: cash ${amountMicros}µ$ → clawback ${clawback}µ$ ` +
-      `(basis=${basis.micros}µ$ via ${basis.via}, net granted=${granted}µ$)`,
-    );
-  }
+    const clawback = Math.min(basis.micros, Math.max(0, granted));
 
-  const adj = await applyCreditAdjustment({
-    orgId: res.orgId,
-    amountMicros: -clawback,                                 // NEGATIVE — a clawback
-    // REAL cash Stripe pulled on the chargeback (USD cents), negative. The
-    // reinstatement below records +d.amount, so the pair nets to zero cash.
-    cashDeltaCents: Number.isFinite(Number(d.amount)) ? -Number(d.amount) : undefined,
-    type: 'dispute',
-    // DISTINCT per half. Same key for both would make the reinstatement a silent
-    // no-op and leave the customer permanently short. It is also what makes a
-    // redelivered withdrawal a no-op instead of a second debit.
-    idempotencyKey: `dispute:${disputeId}:withdrawn`,
-    externalRef: disputeId,
-    description: 'Chargeback',
-    actorType: 'stripe',
-    reason: typeof d.reason === 'string' ? d.reason : undefined,
-    metadata: {
-      dispute: disputeId, kind: 'withdrawn', charge: idOf(d.charge),
-      // Both halves of the payment's identity. grantedMicrosFor() reads these back,
-      // so a later refund of the same payment sees this chargeback and cannot
-      // reverse the same credit a second time — and so the reinstatement below can
-      // carry the identity forward without re-deriving it from Stripe.
-      payment_intent: res.paymentIntentId,
-      checkout_session: res.sessionId,
-      order_id: res.orderId,
-      amount_cents: d.amount,
-      clawback_micros: clawback,
-      clawback_basis: basis.via,
-      source_event: event.type, event_id: event.id,
-      resolved_via: res.via,
-    },
+    if (clawback <= 0) {
+      // A redelivery AFTER the withdrawal landed reaches here too (the payment is
+      // already net zero) and is not an anomaly — don't cry wolf in the audit log.
+      if (await alreadyApplied(`dispute:${disputeId}:withdrawn`)) {
+        console.log(`[refunds] dispute ${disputeId}: withdrawal already applied — redelivery, nothing to do`);
+        return null;
+      }
+      // The purchase has not been applied yet: acking here let the grant land
+      // later unopposed, so the org kept credit for charged-back cash.
+      const pendingGrant = await grantPending(res);
+      if (pendingGrant) {
+        await billingAudit({
+          orgId: res.orgId, action: 'billing.dispute_before_grant', resourceType: 'dispute', resourceId: disputeId,
+          metadata: { paymentIntent: res.paymentIntentId, orderId: res.orderId, pending: pendingGrant, event: event.id },
+          status: 'error',
+        });
+        throw new GrantNotYetAppliedError(disputeId, res.paymentIntentId, pendingGrant);
+      }
+      console.warn(
+        `[refunds] dispute ${disputeId}: nothing to claw back (net granted=${granted}µ$ for ` +
+        `pi=${res.paymentIntentId} session=${res.sessionId} order=${res.orderId}) — auditing only`,
+      );
+      if (res.orderId) await markOrderState(res.orderId, 'disputed');
+      await billingAudit({
+        orgId: res.orgId, action: 'billing.dispute_nothing_granted', resourceType: 'dispute',
+        resourceId: disputeId,
+        metadata: {
+          disputeMicros: amountMicros, grantedMicros: granted, grossGrantedMicros: gross,
+          paymentIntent: res.paymentIntentId, session: res.sessionId, orderId: res.orderId,
+          event: event.id,
+        },
+        status: 'error',
+      });
+      return null;
+    }
+    if (clawback !== amountMicros) {
+      console.warn(
+        `[refunds] dispute ${disputeId}: cash ${amountMicros}µ$ → clawback ${clawback}µ$ ` +
+        `(basis=${basis.micros}µ$ via ${basis.via}, net granted=${granted}µ$)`,
+      );
+    }
+
+    const adj = await applyCreditAdjustment({
+      tx,
+      orgId: res.orgId,
+      amountMicros: -clawback,                                 // NEGATIVE — a clawback
+      // REAL cash Stripe pulled on the chargeback (USD cents), negative. The
+      // reinstatement below records +d.amount, so the pair nets to zero cash.
+      cashDeltaCents: Number.isFinite(Number(d.amount)) ? -Number(d.amount) : undefined,
+      type: 'dispute',
+      // DISTINCT per half. Same key for both would make the reinstatement a silent
+      // no-op and leave the customer permanently short. It is also what makes a
+      // redelivered withdrawal a no-op instead of a second debit.
+      idempotencyKey: `dispute:${disputeId}:withdrawn`,
+      externalRef: disputeId,
+      description: 'Chargeback',
+      actorType: 'stripe',
+      reason: typeof d.reason === 'string' ? d.reason : undefined,
+      metadata: {
+        dispute: disputeId, kind: 'withdrawn', charge: idOf(d.charge),
+        // Both halves of the payment's identity. grantedMicrosFor() reads these back,
+        // so a later refund of the same payment sees this chargeback and cannot
+        // reverse the same credit a second time — and so the reinstatement below can
+        // carry the identity forward without re-deriving it from Stripe.
+        payment_intent: res.paymentIntentId,
+        checkout_session: res.sessionId,
+        order_id: res.orderId,
+        amount_cents: d.amount,
+        clawback_micros: clawback,
+        clawback_basis: basis.via,
+        source_event: event.type, event_id: event.id,
+        resolved_via: res.via,
+      },
+    });
+    return { adj, granted, clawback, basis };
   });
+  if (!applied) return;
+  const { adj, granted, clawback, basis } = applied;
 
   if (res.orderId) await markOrderState(res.orderId, 'disputed');
 
@@ -770,6 +819,13 @@ async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Pr
       action: 'billing.dispute_reinstate_unmatched', resourceType: 'dispute',
       resourceId: disputeId, metadata: { event: event.id }, status: 'error',
     });
+    // Unmatched. If the payment still holds credit a withdrawal would take, the
+    // withdrawal is in flight (retrying, or delivered after this): acking here
+    // left a customer who WON the dispute short for good. Retry instead, and the
+    // replay below credits once the withdrawal has landed. Nothing left to take
+    // (a zero-clamped or refused withdrawal) is a genuine no-op: acked as before,
+    // so a withdrawal that recorded nothing never makes this retry forever.
+    if (await withdrawalStillExpected(d, disputeId)) throw new WithdrawalNotYetAppliedError(disputeId);
     return;
   }
 
@@ -915,7 +971,7 @@ export async function grantedMicrosFor(res: {
   paymentIntentId: string | null;
   sessionId?: string | null;
   orderId?: string | null;
-}): Promise<{ net: number; gross: number }> {
+}, ex: { execute: (q: any) => Promise<any> } = db): Promise<{ net: number; gross: number }> {
   const refs = [res.paymentIntentId, res.sessionId ?? null].filter((v): v is string => !!v);
   const conds: any[] = [];
   if (refs.length) {
@@ -927,7 +983,7 @@ export async function grantedMicrosFor(res: {
   if (res.orderId) conds.push(sql`metadata->>'order_id' = ${res.orderId}`);
   if (!conds.length) return { net: 0, gross: 0 };
 
-  const rows = await db.execute(sql`
+  const rows = await ex.execute(sql`
     SELECT COALESCE(SUM(amount_micros), 0) AS net,
            COALESCE(SUM(amount_micros) FILTER (WHERE type IN ('purchase', 'topup')), 0) AS gross
       FROM credit_ledger
@@ -939,6 +995,96 @@ export async function grantedMicrosFor(res: {
     net: Math.max(0, num(rows[0]?.net)),
     gross: Math.max(0, num(rows[0]?.gross)),
   };
+}
+
+/**
+ * Give back the credit clawed for a refund that later FAILED or was CANCELED.
+ * Keyed `refund_reversal:<refund id>`, so a redelivery (or the refund.updated +
+ * refund.failed pair) returns it once. The row repeats the clawback's payment
+ * metadata, so grantedMicrosFor() sees the grant restored and a later genuine
+ * refund of the same payment still clamps correctly.
+ */
+async function reverseFailedRefundClawback(refundId: string, refund: any, event: any): Promise<void> {
+  const rows = await db.execute(sql`
+    SELECT org_id, amount_micros, cash_delta_cents, metadata
+      FROM credit_ledger WHERE idempotency_key = ${`refund:${refundId}`} LIMIT 1
+  `) as any[];
+  const claw = rows[0];
+  if (!claw || num(claw.amount_micros) >= 0) return;   // nothing was clawed
+  const md = (claw.metadata ?? {}) as Record<string, unknown>;
+  const adj = await applyCreditAdjustment({
+    orgId: claw.org_id,
+    amountMicros: -num(claw.amount_micros),
+    cashDeltaCents: claw.cash_delta_cents == null ? undefined : -Number(claw.cash_delta_cents),
+    type: 'refund',
+    idempotencyKey: `refund_reversal:${refundId}`,
+    externalRef: refundId,
+    description: 'Refund failed, credit returned',
+    actorType: 'stripe',
+    metadata: {
+      refund: refundId, reverses: `refund:${refundId}`, refund_status: refund.status,
+      payment_intent: md.payment_intent ?? null, checkout_session: md.checkout_session ?? null,
+      order_id: md.order_id ?? null, source_event: event?.type, event_id: event?.id,
+    },
+  });
+  await billingAudit({
+    orgId: claw.org_id, action: 'billing.refund_reversed', resourceType: 'refund', resourceId: refundId,
+    metadata: { returned_micros: -num(claw.amount_micros), refund_status: refund.status, applied: adj.applied, event_id: event?.id },
+    status: 'ok',
+  });
+  console.log(`[refunds] ${refundId} ${refund.status}: returned ${-num(claw.amount_micros)}µ$ to ${claw.org_id} applied=${adj.applied}`);
+  void maybeEvaluateOrg(claw.org_id);
+}
+
+/**
+ * Is a grant for this payment still owed? A clawback that finds nothing to take
+ * must not be acked while the credit is merely late, or the grant lands later
+ * unopposed. Covers both payment kinds: a Checkout order still quoted/paid, and
+ * an auto top-up whose charge exists but whose credit has not been applied.
+ */
+async function grantPending(res: Resolution): Promise<string | null> {
+  if (res.order && (res.order.state === 'quoted' || res.order.state === 'paid')) return `order ${res.order.state}`;
+  if (!res.paymentIntentId) return null;
+  const rows = await db.execute(sql`
+    SELECT state FROM topup_attempts
+     WHERE stripe_payment_intent_id = ${res.paymentIntentId} AND granted_at IS NULL
+       AND state IN ('pending', 'processing', 'requires_action', 'succeeded')
+     LIMIT 1
+  `) as any[];
+  return rows[0] ? `top-up ${rows[0].state}` : null;
+}
+
+/**
+ * Serialize every clawback of ONE payment. A refund and a chargeback on the same
+ * payment each read "what is still granted" and then debit; unserialized, both
+ * read the full grant and together took more than it (reproduced: a $4 refund
+ * and a $10 chargeback on a $10 payment clawed $14). The lock is held from that
+ * read through the ledger write.
+ */
+async function withPaymentLock<T>(res: Resolution, fn: (tx: any) => Promise<T>): Promise<T> {
+  const key = res.paymentIntentId ?? res.sessionId ?? res.orderId ?? null;
+  return db.transaction(async (tx: any) => {
+    if (key) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`payment-clawback:${key}`}))`);
+    return fn(tx);
+  });
+}
+
+/** Would a withdrawal for this dispute still claw something? True while the
+ *  payment has credit left, or its grant is still owed. Unresolvable ⇒ false. */
+async function withdrawalStillExpected(d: any, disputeId: string): Promise<boolean> {
+  try {
+    const res = await resolveOrgForCharge({
+      chargeId: idOf(d.charge),
+      paymentIntentId: isPi(d.payment_intent) ? d.payment_intent : idOf(d.payment_intent),
+      metadata: d.metadata ?? null,
+      what: `dispute ${disputeId} reinstated`,
+      allowMetadataFallback: false,
+    });
+    if (await grantPending(res)) return true;
+    return (await grantedMicrosFor(res)).net > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** Has this exact business key already moved money? Distinguishes a redelivery

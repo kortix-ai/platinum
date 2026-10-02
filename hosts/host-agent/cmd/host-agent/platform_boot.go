@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -30,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
 const platformBootABI = "1"
@@ -174,20 +177,31 @@ var platformAgentUpgradeLocks sync.Map // sandboxID -> *sync.Mutex
 // lacks volume support is first moved onto the host's agent when that can be
 // done in place, and otherwise served through its exec (vol_legacy.go). Only
 // with neither does a guest keep the template_lacks_volume_support refusal.
-func volEnsureGuestSupport(ctx context.Context, sandboxID string) (bool, []string, error) {
-	// A mount was asked for: wait a moment for open requests, then go ahead.
-	return ensureGuestAgent(ctx, sandboxID, 3*time.Second, false, true)
+//
+// refuseIfBusy is for an attach to a running sandbox: an agent swap closes the
+// guest's open connections (a long exec, a file transfer, a terminal), so if
+// they have not drained within the wait the upgrade is not attempted. With the
+// exec path available the attach then mounts through exec; without it the
+// attach fails with errGuestBusy, which the caller returns as retryable. Right
+// after a boot nothing long-running is open yet, and the mounts of that boot
+// must not fail, so the boot path still goes ahead.
+func volEnsureGuestSupport(ctx context.Context, sandboxID string, refuseIfBusy bool) (bool, []string, error) {
+	return ensureGuestAgent(ctx, sandboxID, 3*time.Second, false, refuseIfBusy, true)
 }
+
+// errGuestBusy: an attach found the guest's agent in use and left its upgrade
+// for later rather than cut the open requests.
+var errGuestBusy = &vold.CodedError{Code: "guest_busy", Msg: "the sandbox's agent is busy with open requests; retry the attach shortly", Retryable: true}
 
 // ensureGuestAgentAfterBoot is the unasked-for upgrade after a boot or resume:
 // it only happens while nothing is talking to the guest.
 func ensureGuestAgentAfterBoot(ctx context.Context, sandboxID string) (bool, []string, error) {
 	// Never the swap: it stops the agent for a second or two, which a wake
 	// should not pay for a volume nobody asked for.
-	return ensureGuestAgent(ctx, sandboxID, time.Second, true, false)
+	return ensureGuestAgent(ctx, sandboxID, time.Second, true, false, false)
 }
 
-func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, allowSwap bool) (bool, []string, error) {
+func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, refuseIfBusy, allowSwap bool) (bool, []string, error) {
 	ok, caps, err := volGuestSupport(ctx, sandboxID)
 	if err != nil || ok {
 		return ok, caps, err
@@ -196,12 +210,15 @@ func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Durat
 		// With the exec path to fall back on, an upgrade never cuts a
 		// request that is open in the guest: a busy guest mounts through
 		// exec now and is upgraded after a later boot or resume.
-		moved, movedCaps := moveToHostAgent(ctx, sandboxID, idleWait, onlyIfIdle || legacyVolEnabled(), allowSwap)
+		moved, movedCaps, merr := moveToHostAgent(ctx, sandboxID, idleWait, onlyIfIdle || refuseIfBusy || legacyVolEnabled(), allowSwap)
 		if moved {
 			return true, movedCaps, nil
 		}
 		if movedCaps != nil {
 			caps = movedCaps
+		}
+		if refuseIfBusy && !legacyVolEnabled() && errors.Is(merr, errGuestBusy) {
+			return false, caps, errGuestBusy
 		}
 	}
 	if legacyVolEnabled() {
@@ -213,23 +230,24 @@ func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Durat
 // moveToHostAgent puts the host's agent in the guest: agent_upgrade when the
 // guest's agent has it, and when it predates it, the swap (vol_legacy.go) if
 // PT_LEGACY_VOLUMES=swap. It reports whether the guest now has volume verbs
-// of its own, and the caps it saw.
-func moveToHostAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, allowSwap bool) (bool, []string) {
+// of its own, the caps it saw, and errGuestBusy when the upgrade was left
+// because the guest had open requests.
+func moveToHostAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, allowSwap bool) (bool, []string, error) {
 	mu := platformUpgradeLock(sandboxID)
 	mu.Lock()
 	defer mu.Unlock()
 	// Another mount may have upgraded it while this one waited.
 	ok, caps, err := volGuestSupport(ctx, sandboxID)
 	if err != nil || ok {
-		return ok, caps
+		return ok, caps, nil
 	}
 	if n := legacyFrozenCount(sandboxID); n > 0 {
 		// A freeze made through exec is unknown to any agent; it is thawed first.
-		return false, caps
+		return false, caps, nil
 	}
 	info, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "agent_info"}, 3*time.Second)
 	if err != nil {
-		return false, caps
+		return false, caps, nil
 	}
 	t0 := time.Now()
 	how := "agent_upgrade"
@@ -240,18 +258,21 @@ func moveToHostAgent(ctx context.Context, sandboxID string, idleWait time.Durati
 		how = "swap"
 		err = legacySwapAgent(ctx, sandboxID, idleWait)
 	default:
-		return false, caps
+		return false, caps, nil
 	}
 	if err != nil {
 		log.Printf("[host-agent] %s: agent upgrade (%s): %v", sandboxID, how, err)
-		return false, caps
+		if errors.Is(err, errGuestBusy) {
+			return false, caps, errGuestBusy
+		}
+		return false, caps, nil
 	}
 	ok, caps, err = volGuestSupport(ctx, sandboxID)
 	log.Printf("[host-agent] %s: agent upgraded to the host's by %s in %s (volume support=%v)", sandboxID, how, time.Since(t0).Round(time.Millisecond), ok)
 	if err != nil {
-		return false, nil
+		return false, nil, nil
 	}
-	return ok, caps
+	return ok, caps, nil
 }
 
 // upgradeGuestAgent stages the host's agent in the guest and has the guest
@@ -269,7 +290,7 @@ func upgradeGuestAgent(ctx context.Context, sandboxID string, idleWait time.Dura
 	idle := gate.pause(idleWait)
 	defer gate.resume()
 	if !idle && onlyIfIdle {
-		return fmt.Errorf("guest busy; left for its next mount")
+		return errGuestBusy
 	}
 	// The exec path may have staged it already (and a freeze watchdog may be
 	// running from it, which a rewrite would fail on); the guest checks the

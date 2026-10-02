@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1622,28 +1623,13 @@ func heartbeatLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			tick++
-			vmsMu.Lock()
-			owned := make([]string, 0, len(vms))
-			inMap := make(map[string]struct{}, len(vms))
-			for id := range vms {
-				owned = append(owned, id)
-				inMap[id] = struct{}{}
-			}
-			vmsMu.Unlock()
-			// VMs held for re-adoption are alive and this host owns them, so
-			// they must be advertised too. Without this the control plane
-			// flips them to failed-start, releases their capacity, and then
-			// hands them back as stale, which reaps the very VMs recovery
-			// just spared. Deletion authority is unaffected: a genuinely
-			// deleted sandbox is still returned as stale and still reaped.
-			for _, id := range pendingIDs() {
-				if _, dup := inMap[id]; dup {
-					continue
-				}
-				owned = append(owned, id)
-				inMap[id] = struct{}{}
-			}
-			body := map[string]any{"ownedSandboxes": owned, "agentInstanceId": agentInstanceID}
+			buildStart := time.Now()
+			// The VMs this beat's per-sandbox probes walk. NOT the owned set the
+			// beat reports: that is captured again right before the POST,
+			// because the probes can take longer than the control plane's 60 s
+			// phantom window and a VM created meanwhile must not read as absent.
+			owned, _ := ownedSandboxSnapshot()
+			body := map[string]any{"agentInstanceId": agentInstanceID}
 			// A successful heartbeat is the CP's authoritative receipt for an
 			// in-place agent roll. Register only runs on process bootstrap, so
 			// without this the database could keep reporting an older candidate
@@ -1784,9 +1770,8 @@ func heartbeatLoop(ctx context.Context) {
 				body["memUsedPct"] = pct
 			}
 			if tick%6 == 0 {
-				if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
-					body["diskJailDirs"] = dirs
-				}
+				// diskJailDirs is filled at send time, against the same owned
+				// set the beat reports.
 				// Template-presence snapshot for the admin dashboard's
 				// topology view. Cheap (one stat per template + walk of
 				// cas-chunks shards) so 30 s cadence is plenty. Sent under
@@ -2017,6 +2002,25 @@ func heartbeatLoop(ctx context.Context) {
 				// which is exactly today's behaviour.
 				PeerGroups []peerGroupWire `json:"peerGroups"`
 			}
+			// Capture the owned set at send time. The control plane judges it
+			// against the moment the beat arrives: a running sandbox older than
+			// 60 s that is missing from the list is marked failed-start and its
+			// VM reaped as stale on the next beat (prod 2026-09-16 and
+			// 2026-09-23: healthy VMs created while a beat was still building).
+			sendOwned, sendInMap := ownedSandboxSnapshot()
+			ownedAt := time.Now()
+			body["ownedSandboxes"] = sendOwned
+			if tick%6 == 0 {
+				if dirs := jailDirsNotInVMs(sendInMap); len(dirs) > 0 {
+					body["diskJailDirs"] = dirs
+				}
+			}
+			buildMs := time.Since(buildStart).Milliseconds()
+			body["heartbeatBuildMs"] = buildMs
+			body["ownedSandboxesAgeMs"] = time.Since(ownedAt).Milliseconds()
+			if buildMs > 10_000 {
+				log.Printf("[host-agent] WARN heartbeat took %dms to build (tick %d): a probe is stalling the beat", buildMs, tick)
+			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				// A silently dropped heartbeat is indistinguishable from a
 				// healthy agent: the loop keeps ticking, the process keeps
@@ -2076,7 +2080,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			for _, sid := range resp.Stale {
 				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
-				reapStaleVM(sid)
+				volReapStaleVM(sid)
 			}
 			reaped := 0
 			for _, sid := range resp.ReapDisk {
@@ -2124,6 +2128,35 @@ func heartbeatLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// ownedSandboxSnapshot is the set of sandboxes this host owns right now: every
+// VM in the vms map plus every VM held for re-adoption, sorted. inMap holds the
+// same ids for membership checks.
+//
+// Held VMs are alive and this host owns them, so they must be advertised too.
+// Without them the control plane flips them to failed-start, releases their
+// capacity, and then hands them back as stale, which reaps the very VMs
+// recovery just spared. Deletion authority is unaffected: a genuinely deleted
+// sandbox is still returned as stale and still reaped.
+func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
+	vmsMu.Lock()
+	owned = make([]string, 0, len(vms))
+	inMap = make(map[string]struct{}, len(vms))
+	for id := range vms {
+		owned = append(owned, id)
+		inMap[id] = struct{}{}
+	}
+	vmsMu.Unlock()
+	for _, id := range pendingIDs() {
+		if _, dup := inMap[id]; dup {
+			continue
+		}
+		owned = append(owned, id)
+		inMap[id] = struct{}{}
+	}
+	sort.Strings(owned)
+	return owned, inMap
 }
 
 // jailDirsNotInVMs lists sbx_* subdirs of dataRoot/vms that aren't in the
@@ -2731,15 +2764,20 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
-			if refused := volAfterBoot(ctx, p.SandboxID); refused != nil {
-				// The template's agent cannot mount volumes: a sandbox created
-				// with volumes must not run without them (writes would land on
-				// its rootfs). The result carries the code and the caps the CP
-				// records on the template, so the next create is refused up front.
+			if refused := volAfterBoot(ctx, p.SandboxID, volBootFailCreate); refused != nil {
+				// A volume could not be mounted (or the template's agent cannot
+				// mount volumes at all): a sandbox created with volumes must not
+				// run without them, or its writes land on its rootfs. The result
+				// carries the code and the caps the CP records on the template,
+				// so a template without support is refused up front next time.
 				stopVM(p.SandboxID)
 				refused.closeDisks()
 				errMsg = refused.Error()
-				result = map[string]any{"code": refused.Code, "guestCaps": refused.GuestCaps}
+				res := map[string]any{"code": refused.Code, "guestCaps": refused.GuestCaps}
+				if refused.mountFailed {
+					res["volumeMountFailed"] = true
+				}
+				result = res
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 				break
 			}
@@ -2804,6 +2842,13 @@ func handle(ctx context.Context, c hostCommand) {
 		// since released it (post-resume steps) is still a command in flight, and
 		// a start that arrives after the second check waits on the lock and then
 		// finds the jail gone.
+		// A drive-mode sync is no reason to wait: the delete commits and
+		// closes the mounts itself. Cancel it and give it a moment to let go.
+		if volCancelSyncs(p.SandboxID) {
+			for deadline := time.Now().Add(5 * time.Second); sandboxBusyElsewhere(p.SandboxID) && time.Now().Before(deadline); {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
 		if sandboxBusyElsewhere(p.SandboxID) {
 			errMsg = sandboxDeleteDeferral(p.SandboxID)
 			break
@@ -2901,6 +2946,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// sandbox.start. Without this an in-place restore returns a
 			// locked-down sandbox to open egress.
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
+			// The sandbox's volume mounts, re-pointed at head: the snapshot is
+			// the rootfs only, so the restored guest gets its volumes back as
+			// fresh devices, the way a cold start does.
+			VolMounts json.RawMessage `json:"volMounts,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// THE THIRD DOOR. restoreVM overwrites the live rootfs, so it must not run
@@ -2929,20 +2978,45 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("restore: recover interrupted stop snapshot publication: %v", rerr)
 			break
 		}
+		// restoreVM kills the running guest. Its volumes commit first, while
+		// it can still freeze, and close; otherwise the guest's last writes
+		// die with it and the old devices stay open behind the new VM.
+		if len(volSandboxMounts(p.SandboxID)) > 0 {
+			volFinalCommitAndClose(p.SandboxID, true, false)
+		}
+		restoreMounts := volParseMounts(p.VolMounts)
+		if verr := volPrepareBoot(ctx, p.SandboxID, restoreMounts); verr != nil {
+			errMsg = fmt.Sprintf("restore: %v", verr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
 		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress)
 		if err != nil {
+			volAbortBoot(p.SandboxID)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
-		} else {
+		} else if !waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after restore", guestReadyTimeout())
 			// KeepDisk, NOT stopVM: this is a STOPPED sandbox being resumed — its
 			// jailDir holds the user's rootfs + stop-snap. stopVM would RemoveAll
 			// it, turning a transient resume failure into data loss. Kill the
 			// half-restored VM, keep the disk so a retried /start can succeed.
 			stopVMKeepDisk(p.SandboxID)
+			volAbortBoot(p.SandboxID) // the VM is down; its devices never reached the guest
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if refused := volAfterBoot(ctx, p.SandboxID, volBootFailStart); refused != nil && refused.mountFailed {
+			// A volume could not be mounted: never run with an empty
+			// directory in its place. Same teardown as a guest that never
+			// answered; the mounts are parked for the next start.
+			stopVMKeepDisk(p.SandboxID)
+			refused.closeDisks()
+			errMsg = "restore: " + refused.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else {
+			// The devices opened at the head the control plane read when it
+			// sent the restore, which is older than the final commit above.
+			go volPullToHead(p.SandboxID, restoreMounts)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
 	case "sandbox.clone":
@@ -3886,17 +3960,25 @@ func handle(ctx context.Context, c hostCommand) {
 			_ = os.RemoveAll(stageDir)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if waitForGuestReady(p.SandboxID, 30*time.Second) {
-			_ = os.RemoveAll(stageDir)
-			volAfterBoot(ctx, p.SandboxID)
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
-			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
-		} else {
+		} else if !waitForGuestReady(p.SandboxID, 30*time.Second) {
 			_ = os.RemoveAll(stageDir)
 			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
 			volAbortBoot(p.SandboxID)
 			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
+		} else if refused := volAfterBoot(ctx, p.SandboxID, volBootFailStart); refused != nil && refused.mountFailed {
+			_ = os.RemoveAll(stageDir)
+			stopVM(p.SandboxID)
+			refused.closeDisks()
+			errMsg = "restore_from_backup: " + refused.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
+		} else {
+			_ = os.RemoveAll(stageDir)
+			// Same as sandbox.restore: a copy that ran here committed after the
+			// control plane read the head these devices opened at.
+			go volPullToHead(p.SandboxID, volParseMounts(p.VolMounts))
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		}
 
 	case "sandbox.transfer":
@@ -4367,7 +4449,7 @@ func handle(ctx context.Context, c hostCommand) {
 				go func(id string) {
 					defer guard("volResizeMounts")
 					if waitForGuestReady(id, guestReadyTimeout()) {
-						volAfterBoot(context.Background(), id)
+						volAfterBoot(context.Background(), id, volBootGoesOn)
 					}
 				}(p.SandboxID)
 			}
@@ -4879,10 +4961,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// the floor, which the CP's cordon and disk alerts already report, and
 		// every due sandbox would otherwise page once per attempt. The CP files
 		// it warn. See isDataDiskHeadroomDeferral.
+		// AND a cas.gc that aborted fail-closed on an S3/CP timeout: nothing was
+		// deleted and the next run starts over. See isTransientCasGcAbort.
 		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
 			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) &&
-			!isTemplateVolumeRefusal(result) {
+			!isTransientCasGcAbort(c.Op, errMsg) && !isTemplateVolumeRefusal(result) && !isVolumeBusyRefusal(result) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {

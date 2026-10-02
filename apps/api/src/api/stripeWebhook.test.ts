@@ -344,7 +344,10 @@ test('amount_total ≠ quoted charge → NO grant, audit row, 200', async () => 
   expect(r.status).toBe(200);
   expect(state.adjustCalls).toHaveLength(0);
   expect(auditActions()).toContain('billing.order_mismatch');
-  expect(state.markCalls).toHaveLength(0);
+  // The refused order is closed out, so a later refund of this payment sees no
+  // grant owed instead of retrying for Stripe's 72h.
+  expect(state.markCalls).toHaveLength(1);
+  expect(JSON.stringify(state.markCalls[0])).toContain('canceled');
 });
 
 test('currency mismatch → NO grant, audit row', async () => {

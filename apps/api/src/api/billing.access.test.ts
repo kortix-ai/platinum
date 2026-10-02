@@ -28,6 +28,7 @@ mock.module('../db/client', () => {
 let setAutoTopupCalls = 0;
 let setUsageLimitsCalls = 0;
 mock.module('../credits', () => ({
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
   getAccount: async () => ({ balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null }),
   getLedger: async () => [],
   setAutoTopup: async () => { setAutoTopupCalls++; },

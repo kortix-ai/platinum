@@ -117,11 +117,27 @@ async function startDocker(sbx: Sandbox, services: Service[], signal: AbortSigna
     seen.add(key);
     const envArgs = Object.entries(s.env).map(([k, v]) => `-e ${sh(`${k}=${v}`)}`).join(' ');
     const opts = (s.options ?? '').replace(/\s+/g, ' ').trim();
-    const r = await sbx.sh(`docker run -d --name svc${i} --network host ${envArgs} ${opts} ${sh(s.image)} >/dev/null && \
+    const r = await sbx.sh(`${pullWithRetry(s.image)}
+docker run -d --name svc${i} --network host ${envArgs} ${opts} ${sh(s.image)} >/dev/null && \
 for _ in $(seq 180); do h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' svc${i}); \
 [ "$h" = healthy ] || [ "$h" = none ] && exit 0; sleep 1; done; docker logs svc${i} 2>&1 | tail -20; exit 1`, { timeoutMs: 280_000, signal });
     if (r.exit_code !== 0) throw new Error(`service ${s.image} did not become healthy: ${(r.stdout + r.stderr).slice(-500)}`);
   }
+}
+
+// Pull a service image with retries before `docker run` needs it. Each CI guest
+// starts empty, so every job pulls from the registry, and one transient error
+// failed a whole run before any test executed (2026-09-30, staging api-int:
+// "failed to copy: httpReadSeeker: failed open: unexpected status" pulling
+// postgres:16). An image already present is never pulled again.
+export function pullWithRetry(image: string, attempts = 5, backoffSecs = 5): string {
+  const img = sh(image);
+  return `pulled=0
+for a in $(seq ${attempts}); do
+  if docker image inspect ${img} >/dev/null 2>&1 || docker pull -q ${img} >/dev/null; then pulled=1; break; fi
+  echo "pull ${image} failed (attempt $a of ${attempts}), retrying" >&2; sleep $((a * ${backoffSecs}))
+done
+[ "$pulled" = 1 ] || { echo "could not pull ${image} after ${attempts} attempts" >&2; exit 1; }`;
 }
 
 // act --json prints one object per line; the job results are the lines that
@@ -156,7 +172,8 @@ export function serialWorkflow(doc: any, parallelLanes = false): string {
       const start = Object.values(job.services ?? {}).map((raw, i) => {
         const s = raw as { image: string; env?: Record<string, unknown>; options?: string };
         const env = Object.entries(s.env ?? {}).map(([k, v]) => `-e ${sh(`${k}=${v}`)}`).join(' ');
-        return `docker run -d --label platinum.ci.service=1 --name ci-svc${i} --network host ${env} ${s.options ?? ''} ${sh(s.image)} >/dev/null
+        return `${pullWithRetry(s.image)}
+docker run -d --label platinum.ci.service=1 --name ci-svc${i} --network host ${env} ${s.options ?? ''} ${sh(s.image)} >/dev/null
 ready=0
 for _ in $(seq 180); do
   h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' ci-svc${i})

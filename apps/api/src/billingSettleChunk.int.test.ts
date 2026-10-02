@@ -37,7 +37,7 @@ type SettlementClaim = {
 const billingMod: any = await import('./billing');
 const settlementChunks: (c: readonly SettlementClaim[], n: number) => SettlementClaim[][] =
   billingMod.settlementChunks ?? ((c: readonly SettlementClaim[]) => (c.length ? [c as SettlementClaim[]] : []));
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 import type { GateFlags } from './billingGate';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -57,9 +57,7 @@ const claim = (id: string, orgId: string): SettlementClaim => ({
 });
 
 async function setNum(key: string, v: number): Promise<void> {
-  try { await setConfig(key as any, v, 'billingSettleChunk.int'); }
-  catch { /* key absent on the baseline build */ }
-  await loadConfig();
+  __setPolicyForTest(key, v);
 }
 
 async function seed(orgId: string): Promise<string> {
@@ -101,11 +99,12 @@ beforeAll(async () => {
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   // The sampler's rotation cursor is regional state, not shared config.
   await pg`DELETE FROM region_state WHERE key = 'billing.sample_cursor'`;
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSettleChunk.int');
-  await setConfig(K.CPU_PRICE, 9, 'billingSettleChunk.int');
-  await setConfig(K.RAM_PRICE, 3, 'billingSettleChunk.int');
+  __setPolicyForTest(K.CPU_PRICE, 9);
+  __setPolicyForTest(K.RAM_PRICE, 3);
   await setConfig(K.BILL_STORAGE, false, 'billingSettleChunk.int');
   await pg`DELETE FROM app_config WHERE key = ${K.BILLING_RESUME_AT}`;
   await loadConfig();
@@ -123,6 +122,7 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   for (const o of ORGS) await cleanupOrg(pg, o);
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
+  __resetPolicyForTest();
   for (const row of configSnapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;

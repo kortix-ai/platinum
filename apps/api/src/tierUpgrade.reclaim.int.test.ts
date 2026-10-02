@@ -15,11 +15,12 @@
 // inputs makes it raise a rank. That is what makes it safe as a button.
 //
 // SAFETY NOTE (same as tierUpgrade.int.test.ts): these functions read
-// flags/config straight out of the live config cache with no injectable seam,
-// so proving the real paths means flipping real app_config keys. This suite
-// snapshots every key it touches and restores the EXACT prior row in afterAll,
-// and only ever merges its own test orgs into limits.org_overrides. Prefer an
-// isolated database when running it directly.
+// flags/config straight out of the live config cache. The mode and reclaim
+// keys are code constants and go through __setPolicyForTest; the rest are real
+// app_config keys. This suite snapshots every row it touches and restores the
+// EXACT prior row (and clears the policy overrides) in afterAll, and only ever
+// merges its own test orgs into limits.org_overrides. Prefer an isolated
+// database when running it directly.
 //
 // Mocking note: mock.module is process-global. Run PER FILE:
 //   bun test src/tierUpgrade.reclaim.int.test.ts
@@ -30,7 +31,7 @@ import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg } from './test/factories';
 import { evaluateOrgDetailed, reclaimOrgTier, previewOrgTier } from './tierUpgrade';
-import { loadConfig, setConfig, resetConfig, cfgJson, K } from './config';
+import { loadConfig, setConfig, resetConfig, cfgJson, K, isBillingPolicyKey, __setPolicyForTest, __resetPolicyForTest } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const ORGS: string[] = [];
@@ -39,12 +40,14 @@ const USER_IDS: string[] = [];
 const PAST_CUTOFF = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 
 const TOUCHED_KEYS = [
-  K.TIER_AUTO_UPGRADE, K.TIER_UPGRADE_MODE, K.TIER_RECLAIM,
-  K.TIER_ELIGIBILITY_STARTED_AT, K.ORG_OVERRIDES, K.TIERS,
+  K.TIER_AUTO_UPGRADE, K.TIER_ELIGIBILITY_STARTED_AT, K.ORG_OVERRIDES, K.TIERS,
 ] as const;
 const originalRows = new Map<string, { hadRow: boolean; value: unknown }>();
 
-const setCfg = (key: string, value: unknown) => setConfig(key, value, 'tierUpgrade.reclaim.int.test');
+const setCfg = async (key: string, value: unknown) => {
+  if (isBillingPolicyKey(key)) __setPolicyForTest(key, value as any);
+  else await setConfig(key, value, 'tierUpgrade.reclaim.int.test');
+};
 
 async function setOrgOverride(orgId: string, entry: Record<string, unknown> | null): Promise<void> {
   await loadConfig();
@@ -118,6 +121,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  __resetPolicyForTest();
   if (!pg) return;
   for (const [key, snap] of originalRows) {
     if (snap.hadRow) await setConfig(key, snap.value, 'tierUpgrade.reclaim.int.test.restore');

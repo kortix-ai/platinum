@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -206,6 +207,13 @@ func volHelperServe(sandboxID string, req volHelperReq) volHelperResp {
 	return volHelperResp{Error: "unknown op " + req.Op, Code: "bad_request"}
 }
 
+// volGuestDataMount: a mount the guest's agent mounts at a path of its own
+// (vol_mount), as opposed to the guest's root filesystem, which the guest
+// boots from and never mounts again.
+func volGuestDataMount(mountPath string) bool {
+	return strings.HasPrefix(mountPath, "/") && strings.Trim(mountPath, "/") != ""
+}
+
 // volStartup runs before command polling: it brings up the daemon (which
 // recovers every device) and the helper sockets of running VMs with mounts.
 func volStartup(ctx context.Context) {
@@ -215,18 +223,55 @@ func volStartup(ctx context.Context) {
 		return
 	}
 	seen := map[string]bool{}
+	var remount []vold.MountInfo
 	for _, m := range volAllMounts() {
-		if m.Closed || seen[m.SandboxID] {
+		if m.Closed {
 			continue
 		}
-		seen[m.SandboxID] = true
 		vmsMu.Lock()
 		_, running := vms[m.SandboxID]
 		vmsMu.Unlock()
-		if running {
+		if !running {
+			continue
+		}
+		remount = append(remount, m)
+		if !seen[m.SandboxID] {
+			seen[m.SandboxID] = true
 			volEnsureHelperListener(m.SandboxID)
 		}
 	}
+	// A host agent that died inside a pull (between its guest unmount and
+	// remount) left that guest without the volume, writing into an empty
+	// directory while the mount read as mounted. vol_mount is a no-op where
+	// the volume is mounted already.
+	go func() {
+		// First the copies a killed sync had not reported to vold: the
+		// mount's next commit must not carry them as its own changes.
+		if c := volClient(); c != nil {
+			for _, m := range remount {
+				if !m.ReadOnly {
+					volLoadSyncState(m.MountID)
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					volReadopt(ctx, c, m.MountID, m.Generation)
+					cancel()
+				}
+			}
+		}
+		for _, m := range remount {
+			if m.Device.Serial == "" || !volGuestDataMount(m.MountPath) {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			if _, err := (volGuest{}).Mount(ctx, m.SandboxID, volGuestMountReq(m.MountPath, m.ReadOnly, m.View, m.Device)); err != nil {
+				log.Printf("[host-agent] %s: volume %s after a restart: mount in the guest: %v", m.SandboxID, m.MountID, err)
+			} else if !m.ReadOnly {
+				// Temp files a sync the old process ran had staged: removed now,
+				// not at the next sync, which may be long in coming.
+				volGuestFS{sandboxID: m.SandboxID, root: m.MountPath}.dropStaged(ctx, m.MountID)
+			}
+			cancel()
+		}
+	}()
 }
 
 func volAllMounts() []vold.MountInfo {

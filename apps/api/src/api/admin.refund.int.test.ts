@@ -79,6 +79,8 @@ mock.module('../stripe', () => ({
     },
     checkout: { sessions: { list: async () => ({ data: [] }), retrieve: async (id: string) => ({ id }) } },
     refunds: {
+      // No status: handleRefund falls back to the event snapshot.
+      retrieve: async (id: string) => ({ id }), // no status
       list: async (a: any) => {
         if (stripeState.listThrows) throw new Error(stripeState.listThrows);
         return { data: stripeState.byPi.get(a?.payment_intent) ?? [] };
