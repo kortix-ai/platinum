@@ -41,6 +41,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { startVolumeLoops } from './vol/gc';
 import { sandboxRegionRouter } from './crossRegionProxy';
+import { releaseResidencyCopies } from './templateResidency';
 import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
@@ -3758,6 +3759,10 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
+  // A template copy this process owns is handed back fenced with its cooldown
+  // already elapsed, so the next request after the deploy resumes it at once
+  // instead of waiting out STALE_REPLICATING_MS (us-east 2026-10-02: 17 min).
+  try { await releaseResidencyCopies(); } catch {}
   // Stop metering admission, join any running flush, and drain with a hard deadline.
   // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
   await drainRequestUsage(5_000);

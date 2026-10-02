@@ -1919,27 +1919,51 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   return alerts;
 }
 
-export function formatPayload(alerts: Alert[], hostname: string, iso: string) {
+/**
+ * The region these alerts describe: the database this run read. Every region
+ * runs its own alert-cron against its own database, and all of them page the
+ * same channel, so an alert has to say which fleet it is about. PT_REGION comes
+ * from node.env on a regional control plane (see platinum-alert-cron.service).
+ * `home` is true for a single-region lane and for the home region.
+ */
+export function alertRegion(env: Record<string, string | undefined> = process.env): { region: string | null; home: boolean } {
+  const region = env.PT_REGION?.trim() || null;
+  const homeRegion = env.PT_HOME_REGION?.trim() || null;
+  return { region, home: !region || !homeRegion || region === homeRegion };
+}
+
+export function formatPayload(alerts: Alert[], hostname: string, iso: string, region: string | null = null) {
   const worst: Severity = alerts.some(a => a.severity === 'critical') ? 'critical' : 'warning';
   return {
-    text: `🚨 Platinum ${worst} alert (${alerts.length}): ` + alerts.map(a => a.message).join(' | '),
+    text: `🚨 Platinum ${region ? `${region} ` : ''}${worst} alert (${alerts.length}): ` + alerts.map(a => a.message).join(' | '),
     severity: worst,
     host: hostname,
+    ...(region ? { region } : {}),
     at: iso,
     alerts,
   };
 }
 
+/** The Better Stack message, which is also its grouping fingerprint. A
+ *  non-home region gets its own fingerprint so a US alert never folds into the
+ *  open EU issue with the same key; the home region keeps the historical
+ *  fingerprint so its existing issues keep grouping. */
+export function alertFingerprint(a: Alert, scope: { region: string | null; home: boolean }): string {
+  const where = scope.region && !scope.home ? `@${scope.region}` : '';
+  return `[alert:${a.key}${where}] ${a.message}`;
+}
+
 // One Better Stack event PER ALERT: the message is the fingerprint, so each
 // alert key groups into its own issue instead of one churning blob.
-export async function raiseAlerts(alerts: Alert[]): Promise<boolean> {
+export async function raiseAlerts(alerts: Alert[], scope = alertRegion()): Promise<boolean> {
   if (!observabilityEnabled()) return false;
   for (const a of alerts) {
-    captureMessage(`[alert:${a.key}] ${a.message}`, a.severity === 'critical' ? 'error' : 'warning', {
+    captureMessage(alertFingerprint(a, scope), a.severity === 'critical' ? 'error' : 'warning', {
       alertKey: a.key,
       count: a.count,
       severity: a.severity,
       source: 'alert-cron',
+      ...(scope.region ? { region: scope.region } : {}),
     });
   }
   await flushSentry(5000);
@@ -1963,6 +1987,8 @@ export interface RunDeps {
   raise?: (alerts: Alert[]) => Promise<boolean>;
   now?: () => Date;
   host?: () => string;
+  /** Region label for the payload; defaults to alertRegion() of the process env. */
+  region?: string | null;
   // Injected only so the tests do not have to wait out the real retry backoff.
   sleep?: (ms: number) => Promise<void>;
 }
@@ -2224,6 +2250,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     alerts,
     (deps.host ?? (() => os.hostname()))(),
     (deps.now ?? (() => new Date()))().toISOString(),
+    deps.region !== undefined ? deps.region : alertRegion().region,
   );
   if (!cfg.webhookUrl) {
     console.log(`[alert-cron] ${alerts.length} alert(s) (${payload.severity}):`);
@@ -2280,7 +2307,7 @@ export function alertCronRelease(sourceVersion: string | undefined): string {
 // DB being down, so it gets the same alert, and it must never be masked by a
 // webhook error.
 async function emitConfigFailure(cfg: Config, detail: string): Promise<void> {
-  const payload = formatPayload([dbUnreachableAlert(detail)], os.hostname(), new Date().toISOString());
+  const payload = formatPayload([dbUnreachableAlert(detail)], os.hostname(), new Date().toISOString(), alertRegion().region);
   if (!cfg.webhookUrl) {
     console.error('[alert-cron] PT_ALERT_WEBHOOK_URL unset — findings (dry-run):');
     console.error(JSON.stringify(payload, null, 2));

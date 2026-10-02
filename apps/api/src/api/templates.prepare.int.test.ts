@@ -95,7 +95,7 @@ mock.module('../s3', () => ({
   makeClient: (cfg: { bucket: string }) => cfg.bucket === 'prepare-eu' ? sourceStore : targetStore,
 }));
 mock.module('../audit', () => ({ audit: async () => {} }));
-const { residencyQueueIdle, replicateTemplate, requestResidency, FAILED_RETRY_MS, STALE_REPLICATING_MS } = await import('../templateResidency');
+const { residencyQueueIdle, replicateTemplate, requestResidency, releaseResidencyCopies, FAILED_RETRY_MS, STALE_REPLICATING_MS } = await import('../templateResidency');
 const { templatesRoute } = await import('./templates');
 
 let pg: Sql;
@@ -332,6 +332,38 @@ async function residencySnapshot() {
       FROM template_regions WHERE template_id = ${id} AND region = 'us-east'
   `)[0]!;
 }
+
+// us-east 2026-10-02: a deploy restarted the CP mid-copy and the row sat
+// 'replicating' for 17 minutes. A graceful shutdown now hands the copy back,
+// fenced by its attempt, with the cooldown already elapsed.
+dbTest('a graceful shutdown hands an in-flight copy back and the next copy reclaims it at once; the old owner cannot publish', async () => {
+  const entered = deferred();
+  const release = deferred();
+  const baseSource = store(sourceObjects), baseTarget = store(targetObjects);
+  const source: ObjectStore = {
+    ...baseSource,
+    file(key) {
+      const file = baseSource.file(key);
+      return { ...file, text: async () => { entered.resolve(); await release.promise; return file.text(); } };
+    },
+  };
+  const old = directCopy({ source, target: baseTarget });
+  try {
+    await entered.promise;
+    expect((await residencySnapshot()).state).toBe('replicating');
+    expect(await regionContext.run('us-east', () => releaseResidencyCopies())).toBe(1);
+    const handed = await residencySnapshot();
+    expect(handed.state).toBe('failed');
+    expect(String(handed.error)).toContain('shut down');
+    const fresh = await directCopy({ source: baseSource, target: baseTarget });
+    expect(fresh.status).toBe('copied');                     // no FAILED_RETRY_MS wait
+  } finally {
+    release.resolve();
+  }
+  expect((await old).status).toBe('superseded');
+  expect((await residencySnapshot()).state).toBe('ready');
+  expect(await regionContext.run('us-east', () => releaseResidencyCopies())).toBe(0);
+});
 
 dbTest('concurrent direct copies have one SQL owner; contenders never touch stores or reset ready', async () => {
   const entered = deferred();

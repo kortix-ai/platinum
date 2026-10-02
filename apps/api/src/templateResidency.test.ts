@@ -57,6 +57,13 @@ mock.module('./db/client', () => ({
         table.set(key, { bucket, manifestKey, state: 'replicating', chunks_copied: 0, bytes_copied: 0, error: null, started_at: attempt, updated_at: new Date().toISOString() });
         return [{ attempt }];
       }
+      if (/^\s*UPDATE template_regions SET state = 'failed', error = 'control plane shut down/.test(text)) {
+        const [retryMs, templateId, region, attempt, bucket, manifestKey] = vals as [number, string, string, string, string, string];
+        const r = table.get(`${templateId}:${region}`);
+        if (!r || r.state !== 'replicating' || r.started_at !== attempt || r.bucket !== bucket || r.manifestKey !== manifestKey) return [];
+        Object.assign(r, { state: 'failed', error: 'control plane shut down', updated_at: new Date(Date.now() - retryMs).toISOString() });
+        return [{ template_id: templateId }];
+      }
       if (/^\s*UPDATE template_regions SET/.test(text)) {
         const failure = text.includes("state = 'failed'");
         const ready = text.includes("state = 'ready'");
@@ -80,7 +87,7 @@ const realCpRegion = await import('./cpRegion');
 mock.module('./cpRegion', () => ({ ...realCpRegion, PT_REGION: 'us-east', isHomeRegion: () => false }));
 
 // Static imports would bind real dependencies before these transport fixtures.
-const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS, copyConcurrency, DEFAULT_COPY_CONCURRENCY } = await import('./templateResidency');
+const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS, STALLED_COPY_MS, copyConcurrency, DEFAULT_COPY_CONCURRENCY, releaseResidencyCopies } = await import('./templateResidency');
 
 /** In-memory object store with the surface replicateTemplate uses. */
 function memStore(initial: Record<string, string> = {}) {
@@ -306,6 +313,75 @@ describe('the copy', () => {
     }
     expect([copyConcurrency('0'), copyConcurrency('-3'), copyConcurrency('banana'), copyConcurrency(''), copyConcurrency(' 16 ')])
       .toEqual([1, 1, DEFAULT_COPY_CONCURRENCY, DEFAULT_COPY_CONCURRENCY, 16]);
+  });
+
+  // ── Liveness (us-east 2026-10-02: a deploy restarted the CP mid-copy at
+  // 17:36:53 and the row sat 'replicating' until 17:53:51) ─────────────────
+  function gate() { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; }
+  function blockingTarget(blockKey: string, g: { p: Promise<void> }) {
+    const t = memStore();
+    return { ...t, write: async (k: string, d: ArrayBuffer | Uint8Array | string) => { if (k === blockKey) await g.p; return t.write(k, d); } };
+  }
+
+  test('a live copy re-stamps its row on a clock, so it is not stale while it waits on one object', async () => {
+    const g = gate();
+    const run = replicateTemplate(TPL, 'us-east', { source: memStore(sourceObjects), target: blockingTarget('prod/chunks/c2/c2', g) }, { heartbeatMs: 10 });
+    await Bun.sleep(15);
+    const first = Date.parse(table.get('tpl_1:us-east')!.updated_at!);
+    await Bun.sleep(40);
+    expect(Date.parse(table.get('tpl_1:us-east')!.updated_at!)).toBeGreaterThan(first);
+    // a second process asking now is refused: the row is alive
+    expect((await replicateTemplate(TPL, 'us-east', { source: memStore(sourceObjects), target: memStore() })).status).toBe('not_claimed');
+    g.open();
+    expect((await run).status).toBe('copied');
+  });
+
+  test('an orphaned copy is reclaimed after STALE_REPLICATING_MS (2 min), and the old owner can never publish', async () => {
+    expect(STALE_REPLICATING_MS).toBe(120_000);
+    const g = gate();
+    // no heartbeat within the test: the owner behaves like a process that died
+    const a = replicateTemplate(TPL, 'us-east', { source: memStore(sourceObjects), target: blockingTarget('prod/chunks/c2/c2', g) }, { heartbeatMs: 60_000 });
+    await Bun.sleep(5);
+    table.get('tpl_1:us-east')!.updated_at = new Date(Date.now() - STALE_REPLICATING_MS - 1000).toISOString();
+    const b = await replicateTemplate(TPL, 'us-east', { source: memStore(sourceObjects), target: memStore() });
+    expect(b.status).toBe('copied');
+    const winner = table.get('tpl_1:us-east')!.started_at;
+    g.open();
+    expect((await a).status).toBe('superseded');                   // its late writes are fenced out
+    expect(table.get('tpl_1:us-east')!.state).toBe('ready');
+    expect(table.get('tpl_1:us-east')!.started_at).toBe(winner);
+  });
+
+  test('a heartbeat that finds its row taken stops the old owner at once, even while one of its calls hangs', async () => {
+    const g = gate();
+    const a = replicateTemplate(TPL, 'us-east', { source: memStore(sourceObjects), target: blockingTarget('prod/chunks/c2/c2', g) }, { heartbeatMs: 10 });
+    await Bun.sleep(5);
+    table.get('tpl_1:us-east')!.started_at = new Date(Date.now() + 1e6).toISOString();   // another process reclaimed it
+    expect((await a).status).toBe('superseded');                   // resolved without the hung write returning
+    g.open();
+  });
+
+  test('a copy that stops advancing is failed after STALLED_COPY_MS instead of holding its row forever', async () => {
+    expect(STALLED_COPY_MS).toBe(600_000);
+    const stuck = { ...memStore(), write: () => new Promise<number>(() => {}) };
+    await expect(replicateTemplate(TPL, 'us-east', { source: memStore(sourceObjects), target: stuck }, { heartbeatMs: 5, stalledMs: 30 }))
+      .rejects.toThrow('copy stalled');
+    expect(table.get('tpl_1:us-east')!.state).toBe('failed');
+  });
+
+  test('a graceful shutdown hands an in-flight copy back with its cooldown elapsed, so the next request resumes it at once', async () => {
+    const g = gate();
+    const a = replicateTemplate(TPL, 'us-east', { source: memStore(sourceObjects), target: blockingTarget('prod/chunks/c2/c2', g) }, { heartbeatMs: 60_000 });
+    await Bun.sleep(5);
+    expect(await releaseResidencyCopies()).toBe(1);
+    const row = table.get('tpl_1:us-east')!;
+    expect(row.state).toBe('failed');
+    expect(Date.now() - Date.parse(row.updated_at!)).toBeGreaterThanOrEqual(FAILED_RETRY_MS);
+    const b = await replicateTemplate(TPL, 'us-east', { source: memStore(sourceObjects), target: memStore() });
+    expect(b.status).toBe('copied');                                  // reclaimed immediately, no 2-minute cooldown
+    g.open();
+    expect((await a).status).toBe('superseded');
+    expect(await releaseResidencyCopies()).toBe(0);                   // nothing left to hand back
   });
 
   test('refuses to copy a template into its own home bucket, and into a region with no bucket', async () => {

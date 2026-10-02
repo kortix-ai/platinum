@@ -61,8 +61,24 @@ Scaleway STANDARD3-X4C-16G, Ubuntu 24.04, nl-ams. As root:
 # Bun + git + caddy (TLS terminator) + the repo
 curl -fsSL https://bun.sh/install | bash && ln -sf ~/.bun/bin/bun /usr/local/bin/bun
 apt-get update && apt-get install -y git caddy
+# The sandbox edge needs ONE wildcard certificate per region (DNS-01), which
+# stock Caddy cannot issue. Swap in the build with the Cloudflare DNS module and
+# give the service the token (a drop-in, never the Caddyfile):
+caddy add-package github.com/caddy-dns/cloudflare
+caddy list-modules | grep -x dns.providers.cloudflare      # must print the module
+install -d -m 0755 /etc/systemd/system/caddy.service.d
+( umask 077; printf '[Service]\nEnvironment=CLOUDFLARE_API_TOKEN=%s\n' "$CF_DNS_EDIT_TOKEN" \
+    > /etc/systemd/system/caddy.service.d/cf-token.conf )   # DNS-edit token for the platinum.dev zone
+systemctl daemon-reload && systemctl restart caddy
 git clone https://github.com/kubet/platinum /opt/platinum   # or rsync your tree
 ```
+
+With the token and the module present, `infra/caddy/install-sbx-edge.sh` (run by
+every deploy) serves `*.<region>.<PT_SBX_DOMAIN>` from one wildcard certificate.
+Without the module it refuses and prints the fix rather than falling back to one
+Let's Encrypt certificate per sandbox (50 per week per domain; us-east had issued
+40 by 2026-10-02, and every new box's first preview waited 3-5 s on issuance).
+Without a token it stays on per-hostname on-demand certificates.
 
 The CP runs as the blue-green templated unit `platinum-control-plane@{blue,green}`
 reading `/etc/platinum.env`. Install the unit:

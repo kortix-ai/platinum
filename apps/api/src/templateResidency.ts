@@ -239,7 +239,7 @@ async function withRetries<T>(what: string, fn: () => Promise<T>, sleep: (ms: nu
 export async function replicateTemplate(
   tpl: TemplateLike, region: string,
   stores?: { source: ObjectStore; target: ObjectStore },
-  opts: { sleep?: (ms: number) => Promise<void> } = {},
+  opts: { sleep?: (ms: number) => Promise<void>; heartbeatMs?: number; stalledMs?: number } = {},
 ): Promise<ReplicateResult> {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = Date.now();
@@ -302,7 +302,37 @@ export async function replicateTemplate(
     if (!rows.length) throw ownershipLost;
   };
 
-  try {
+  // LIVENESS IS STAMPED ON A CLOCK, NOT ON THE CHUNK CADENCE. `updated_at` is
+  // what tells another process this copy is alive (STALE_REPLICATING_MS). It
+  // used to move only every PROGRESS_EVERY copied chunks, never during a run
+  // of skipped chunks or the sidecar/manifest phase, so "stale" had to be a
+  // generous 10 minutes, and a copy orphaned by a deploy blocked its region for
+  // that long: us-east 2026-10-02, the CP restarted at 17:36:53 mid-copy and the
+  // row sat 'replicating' until 17:53:51 while Kortix's release gate polled
+  // prepare. Now a fenced heartbeat re-stamps the row every HEARTBEAT_MS while
+  // the copy is alive, so a much shorter stale window cannot steal a live copy.
+  // A live copy that stops ADVANCING (a store call hung) is failed after
+  // STALLED_COPY_MS instead of heart-beating forever: the bound a stuck copy had
+  // before, now explicit, and the queue moves on.
+  const inflight = { templateId: tpl.id, region, bucket: targetBucket, manifestKey, attempt };
+  inFlightCopies.add(inflight);
+  let lastAdvance = Date.now();
+  const advanced = () => { lastAdvance = Date.now(); };
+  let stop = false;
+  let abort: (e: unknown) => void = () => {};
+  const aborted = new Promise<never>((_, reject) => { abort = (e) => { stop = true; reject(e); }; });
+  aborted.catch(() => {});
+  const stalledMs = opts.stalledMs ?? STALLED_COPY_MS;
+  const beat = setInterval(() => {
+    if (Date.now() - lastAdvance > stalledMs) {
+      abort(new Error(`copy stalled: no chunk or object completed in ${Math.round(stalledMs / 1000)}s`));
+      return;
+    }
+    progress().catch((e) => { if (e === ownershipLost) abort(ownershipLost); });
+  }, opts.heartbeatMs ?? HEARTBEAT_MS);
+  (beat as { unref?: () => void }).unref?.();
+
+  const copy = async (): Promise<ReplicateResult> => {
     const { source, target } = stores ?? pickStores(home, targetBucket);
     const manifestText = await source.file(manifestKey).text();
     const manifest = JSON.parse(manifestText) as { chunks?: unknown };
@@ -323,13 +353,14 @@ export async function replicateTemplate(
     let next = 0;
     const worker = async () => {
       for (;;) {
+        if (stop) return;
         const i = next++;
         if (i >= keys.length) return;
         const key = keys[i];
-        if (await withRetries(`exists ${key}`, () => target.file(key).exists(), sleep)) { chunksSkipped++; continue; }
+        if (await withRetries(`exists ${key}`, () => target.file(key).exists(), sleep)) { chunksSkipped++; advanced(); continue; }
         const body = await withRetries(`read ${key}`, () => source.file(key).arrayBuffer(), sleep);
         await withRetries(`write ${key}`, () => target.write(key, body), sleep);
-        chunksCopied++; bytesCopied += body.byteLength;
+        chunksCopied++; bytesCopied += body.byteLength; advanced();
         if ((chunksCopied + chunksSkipped) % PROGRESS_EVERY === 0) await progress();
       }
     };
@@ -346,10 +377,12 @@ export async function replicateTemplate(
       token = page.isTruncated ? page.nextContinuationToken : undefined;
     } while (token);
     for (const key of others) {
+      if (stop) throw ownershipLost;
       const body = await withRetries(`read ${key}`, () => source.file(key).arrayBuffer(), sleep);
       await withRetries(`write ${key}`, () => target.write(key, body), sleep);
-      objectsCopied++; bytesCopied += body.byteLength;
+      objectsCopied++; bytesCopied += body.byteLength; advanced();
     }
+    if (stop) throw ownershipLost;
     await withRetries(`write ${manifestKey}`, () => target.write(manifestKey, manifestText), sleep);
     objectsCopied++; bytesCopied += manifestText.length;
 
@@ -362,6 +395,14 @@ export async function replicateTemplate(
     `) as Array<{ template_id: string }>;
     if (!completed.length) return superseded();
     return { ...identity, status: 'copied', chunksTotal, manifestEntries, chunksCopied, chunksSkipped, objectsCopied, bytesCopied, ms: Date.now() - t0 };
+  };
+
+  try {
+    // The copy keeps no promise of its own unobserved: once the race settles on
+    // a stall or a lost fence, its later rejection must not surface as unhandled.
+    const running = copy();
+    running.catch(() => {});
+    return await Promise.race([running, aborted]);
   } catch (e: unknown) {
     if (e === ownershipLost) return superseded();
     const msg = (e instanceof Error ? e.message : String(e)).slice(0, 2000);
@@ -374,7 +415,38 @@ export async function replicateTemplate(
     `).catch(() => null) as Array<{ template_id: string }> | null;
     if (failed !== null && !failed.length) return superseded();
     throw e;
+  } finally {
+    clearInterval(beat);
+    inFlightCopies.delete(inflight);
   }
+}
+
+/** Copies this process owns right now, by their fenced attempt. */
+const inFlightCopies = new Set<{ templateId: string; region: string; bucket: string; manifestKey: string; attempt: string }>();
+
+/**
+ * Hand this process's in-flight copies back on a graceful shutdown (the CP's
+ * SIGTERM drain): each row it still owns, fenced by its exact attempt, becomes
+ * `failed` with its cooldown already elapsed, so the next prepare or create
+ * after the deploy reclaims it at once instead of waiting out the stale window.
+ * A copy another process already took is untouched (the fence does not match).
+ * Chunks already copied stay in the target and are skipped on the retry.
+ */
+export async function releaseResidencyCopies(): Promise<number> {
+  let released = 0;
+  for (const c of [...inFlightCopies]) {
+    const rows = await db.execute(sql`
+      UPDATE template_regions SET state = 'failed', error = 'control plane shut down mid-copy; the next request resumes it',
+             updated_at = clock_timestamp() - ${FAILED_RETRY_MS} * interval '1 millisecond'
+       WHERE template_id = ${c.templateId} AND region = ${c.region}
+         AND state = 'replicating' AND started_at = ${c.attempt}::timestamptz
+         AND bucket = ${c.bucket} AND manifest_key = ${c.manifestKey}
+       RETURNING template_id
+    `).catch(() => []) as Array<{ template_id: string }>;
+    released += rows.length;
+  }
+  if (released) console.log(`[residency] released ${released} in-flight cop${released === 1 ? 'y' : 'ies'} for immediate reclaim`);
+  return released;
 }
 
 // ── Auto-residency ──────────────────────────────────────────────────────────
@@ -394,8 +466,15 @@ export async function replicateTemplate(
 // moving (the process died mid-copy) or failed is retried; the copy resumes,
 // because chunks already in the target are skipped.
 
-/** A `replicating` row whose progress has not moved for this long is abandoned. */
-export const STALE_REPLICATING_MS = 10 * 60_000;
+/** How often a live copy re-stamps its row's updated_at, whatever its chunk cadence. */
+export const HEARTBEAT_MS = 20_000;
+/** A `replicating` row not re-stamped for this long belongs to a dead process
+ *  and is reclaimed: six missed heartbeats. Was 10 minutes while liveness rode
+ *  on the chunk cadence alone. */
+export const STALE_REPLICATING_MS = 2 * 60_000;
+/** A live copy that completes no chunk or object for this long is failed (a
+ *  hung store call), so it neither heart-beats forever nor blocks the queue. */
+export const STALLED_COPY_MS = 10 * 60_000;
 /** A failed copy is retried by the next create after this long, not sooner. */
 export const FAILED_RETRY_MS = 2 * 60_000;
 

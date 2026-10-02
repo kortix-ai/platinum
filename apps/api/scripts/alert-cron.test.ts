@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
+  alertRegion, alertFingerprint,
   markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN,
   type Metrics, type Config,
 } from './alert-cron';
@@ -299,6 +300,46 @@ describe('formatPayload', () => {
   test('warning-only stays warning', () => {
     const p = formatPayload(evaluate({ ...zero, queueBacklog: 3, queueStalled: 3 }, cfg), 'cp', 'now');
     expect(p.severity).toBe('warning');
+  });
+});
+
+// ── Which region is paging (2026-10-02) ─────────────────────────────────────
+// Every region runs this cron against its own database and all of them page the
+// same channel. The us-east unit loaded only /etc/platinum.env, so it read the
+// EU database and nothing watched us-east; and nothing in an alert said which
+// fleet it was about.
+describe('alert region', () => {
+  test('a regional control plane is labelled with its region, not home', () => {
+    expect(alertRegion({ PT_REGION: 'us-east', PT_HOME_REGION: 'eu-west' })).toEqual({ region: 'us-east', home: false });
+    expect(alertRegion({ PT_REGION: 'eu-west', PT_HOME_REGION: 'eu-west' })).toEqual({ region: 'eu-west', home: true });
+    expect(alertRegion({ PT_REGION: 'eu-west' })).toEqual({ region: 'eu-west', home: true });
+    expect(alertRegion({})).toEqual({ region: null, home: true });
+  });
+
+  test('the payload names the region; without one it is unchanged', () => {
+    const alerts = evaluate({ ...zero, silentHosts: 1 }, cfg);
+    const us = formatPayload(alerts, 'cp', 'now', 'us-east');
+    expect(us.text.startsWith('🚨 Platinum us-east critical alert (1): ')).toBe(true);
+    expect(us.region).toBe('us-east');
+    const plain = formatPayload(alerts, 'cp', 'now');
+    expect(plain.text.startsWith('🚨 Platinum critical alert (1): ')).toBe(true);
+    expect('region' in plain).toBe(false);
+  });
+
+  test('a non-home region gets its own Better Stack fingerprint; home keeps the old one', () => {
+    const [a] = evaluate({ ...zero, silentHosts: 1 }, cfg);
+    expect(alertFingerprint(a, { region: 'us-east', home: false })).toBe(`[alert:${a.key}@us-east] ${a.message}`);
+    expect(alertFingerprint(a, { region: 'eu-west', home: true })).toBe(`[alert:${a.key}] ${a.message}`);
+    expect(alertFingerprint(a, { region: null, home: true })).toBe(`[alert:${a.key}] ${a.message}`);
+  });
+
+  test('the unit reads node.env after the lane profile, so a regional CP watches its own database', () => {
+    const unit = readFileSync(join(import.meta.dir, '../../../infra/systemd/platinum-alert-cron.service'), 'utf8');
+    const files = [...unit.matchAll(/^EnvironmentFile=(.+)$/gm)].map((m) => m[1]);
+    expect(files).toEqual(['-/etc/platinum.env', '-/etc/platinum/node.env', '-/etc/platinum/alert.env']);
+    const bundle = readFileSync(join(import.meta.dir, '../../../infra/deploy-bundle.sh'), 'utf8');
+    expect(bundle).toContain('/opt/platinum/infra/systemd/platinum-alert-cron.service');
+    expect(bundle).toContain('systemctl enable --now platinum-alert-cron.timer');
   });
 });
 

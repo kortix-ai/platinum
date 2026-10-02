@@ -10,9 +10,20 @@ OnFailure=platinum-alert-cron-alert.service
 [Service]
 Type=oneshot
 # DATABASE_URL lives in /etc/platinum.env; PT_ALERT_WEBHOOK_URL + thresholds in
-# /etc/platinum/alert.env. Both optional-loaded so a missing file doesn't fail
+# /etc/platinum/alert.env. All optional-loaded so a missing file doesn't fail
 # the unit (the script exits 2 if DATABASE_URL is truly absent).
+#
+# node.env carries the per-node values, read AFTER the lane profile so they win,
+# in the same order platinum-control-plane@.service and platinum-cas-gc.service
+# use. On a regional control plane that is where DATABASE_URL and PT_REGION
+# live: /etc/platinum.env is the lane profile rendered onto every node, so on
+# the us-east CP it still names the home (EU) database and eu-west. Without
+# node.env this unit on the US node watched the EU fleet a second time and
+# nothing watched us-east (2026-10-02: its metrics showed the 5 EU hosts).
+# cp-<colour>.env is not loaded: it only sets PT_HEALTH_PORT, which this script
+# does not read, and a oneshot cannot resolve the active colour (%i) anyway.
 EnvironmentFile=-/etc/platinum.env
+EnvironmentFile=-/etc/platinum/node.env
 EnvironmentFile=-/etc/platinum/alert.env
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun scripts/alert-cron.ts
