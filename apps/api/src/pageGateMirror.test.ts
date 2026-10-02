@@ -112,6 +112,11 @@ const MIRRORS: Array<{
     host: 'isTransientCasGcAbort',
     incident: '2026-09-27..30 — every host\'s cas.gc aborted fail-closed on a nightly S3 stall and paged; the next run succeeded',
   },
+  {
+    cp: 'isVolOpOfEndedSandbox',
+    host: 'isVolumeSubjectGone',
+    incident: '2026-10-02 — a drive sync for a sandbox deleted a minute after create paged "mount is not live"',
+  },
 ];
 
 /** Every predicate the CP actually uses to downgrade a failure below 'error'. */

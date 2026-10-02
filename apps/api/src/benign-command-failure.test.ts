@@ -16,7 +16,7 @@
 // down what it must NEVER silence.
 
 import { test, expect, describe } from 'bun:test';
-import { isBenignCommandFailure, isDeferredDeleteFailure, isVanishedJailResume } from './buildRetry';
+import { isBenignCommandFailure, isDeferredDeleteFailure, isVanishedJailResume, isVolOpOfEndedSandbox } from './buildRetry';
 
 describe('benign command failures', () => {
   test('the prod message is classified benign', () => {
@@ -186,5 +186,24 @@ describe('a start that failed on a vanished jail path', () => {
       + '/var/platinum/data/vms/sbx_01KZ7JEQNHNNZ3D0NGPN7R1NTD/rootfs.ext4';
     expect(isBenignCommandFailure('sandbox.create', CREATE)).toBe(true);
     expect(isBenignCommandFailure('sandbox.fork', CREATE)).toBe(true);
+  });
+});
+
+// A drive sync (or pull, commit, attach) for a sandbox deleted or stopped
+// before the host answered. prod 2026-10-02: a sandbox deleted a minute after
+// create paged "mount ... is not live" for the sync its drive was sent.
+describe('a volume op whose sandbox ended', () => {
+  const running = { state: 'running', deletedAt: null };
+  test('is benign once the sandbox is deleted, stopped or gone', () => {
+    expect(isVolOpOfEndedSandbox('volume.sync', { state: 'running', deletedAt: new Date() })).toBe(true);
+    expect(isVolOpOfEndedSandbox('volume.sync', { state: 'stopped', deletedAt: null })).toBe(true);
+    expect(isVolOpOfEndedSandbox('volume.pull', null)).toBe(true);
+    expect(isBenignCommandFailure('volume.commit', 'mount_gone: the mount was detached or its sandbox stopped while the operation waited')).toBe(true);
+  });
+  test('is still a failure while the sandbox runs, and a detach always is', () => {
+    expect(isVolOpOfEndedSandbox('volume.sync', running)).toBe(false);
+    expect(isVolOpOfEndedSandbox('volume.unmount', { state: 'stopped', deletedAt: null })).toBe(false);
+    expect(isVolOpOfEndedSandbox('volume.sync', undefined)).toBe(false);
+    expect(isBenignCommandFailure('volume.sync', 'commit_failed: s3: put block: 503')).toBe(false);
   });
 });

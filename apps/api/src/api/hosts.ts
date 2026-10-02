@@ -16,7 +16,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -3581,7 +3581,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || isSelfHealingCaptureRefusal(origCmd.op, body.errorMessage)
         || isDataDiskHeadroomDeferral(origCmd.op, body.errorMessage)
         || isTransientCasGcAbort(origCmd.op, body.errorMessage)
-        || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs));
+        || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs))
+        || isVolOpOfEndedSandbox(origCmd.op, await volOpSandbox(origCmd.op, origCmd.sandboxId));
       const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
       recordHostEvent({
         hostId,
@@ -5267,6 +5268,18 @@ export function reapBatch(reapable: string[]): string[] {
 // minutes for a merge, during which every commit of that volume waits). The
 // merge reaper requeues the jobs within a minute; a sync is resent by the next
 // head move. Fifteen seconds covers a pick the heartbeat has not seen yet.
+/** The sandbox row isVolOpOfEndedSandbox judges; undefined when the op is not one it covers. */
+async function volOpSandbox(op: string, sandboxId: string | null): Promise<{ state: string; deletedAt: Date | null } | null | undefined> {
+  if (!sandboxId || !VOL_OPS_ON_A_LIVE_MOUNT.has(op)) return undefined;
+  try {
+    const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes)
+      .where(eq(sandboxes.id, sandboxId)).limit(1);
+    return s ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
 const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.gateway.subimage'];
 async function failCommandsOfDeadAgent(hostId: string, held: string[]): Promise<void> {
   // A bare JS array binds as a record, not text[] ("cannot cast type record
