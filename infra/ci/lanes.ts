@@ -47,6 +47,52 @@ export function planLanes(units: Unit[], count: number, seconds: UnitSeconds = (
   return lanes.map(l => l.units).filter(l => l.length);
 }
 
+/** Estimated wall seconds of one guest running `units` in `lanes` lanes: its slowest lane. */
+export function guestSeconds(units: Unit[], lanes: number, seconds: UnitSeconds = () => undefined, fallback = 60): number {
+  const weigh = (u: Unit) => seconds(u) ?? fallback;
+  return Math.max(0, ...planLanes(units, lanes, seconds, fallback).map(lane => lane.reduce((t, u) => t + weigh(u), 0)));
+}
+
+/**
+ * One run's units spread over up to `guests` guests (CI_GUESTS), each of which
+ * then runs its share in lanes (planLanes).
+ *
+ * Service-backed units go first, longest first, each onto the guest with the
+ * least service work: given as many guests as service jobs, no guest runs two
+ * of them (on one guest they serialize on lane 0, because each one's setup
+ * removes every service container). Every other unit then goes, longest
+ * first, onto the guest whose estimated finish (guestSeconds) grows least,
+ * ties to the lowest index. Empty guests are dropped. `guests` below 2 is one
+ * guest with every unit, exactly today's single-guest plan.
+ */
+export function planGuests(units: Unit[], guests: number, lanes: number, seconds: UnitSeconds = () => undefined, fallback = 60): Unit[][] {
+  const n = Math.max(1, Math.floor(guests));
+  if (n === 1 || units.length < 2) return units.length ? [units] : [];
+  const weigh = (u: Unit) => seconds(u) ?? fallback;
+  const longestFirst = (xs: Unit[]) => xs.map((u, i) => ({ u, i, w: weigh(u) })).sort((a, b) => b.w - a.w || a.i - b.i);
+  const plan = Array.from({ length: n }, () => ({ units: [] as Unit[], service: 0 }));
+  for (const { u, w } of longestFirst(units.filter(u => u.services.length))) {
+    const g = plan.reduce((best, p, i) => (p.service < plan[best].service ? i : best), 0);
+    plan[g].units.push(u);
+    plan[g].service += w;
+  }
+  for (const { u } of longestFirst(units.filter(u => !u.services.length))) {
+    let best = 0, bestT = Infinity;
+    plan.forEach((p, i) => {
+      const t = guestSeconds([...p.units, u], lanes, seconds, fallback);
+      if (t < bestT) { bestT = t; best = i; }
+    });
+    plan[best].units.push(u);
+  }
+  return plan.map(p => p.units).filter(us => us.length);
+}
+
+/** Every unit of an uncoupled bundle, or null when a workflow is coupled (its own dependency graph). */
+export function checkUnits(workflows: Array<{ path: string; doc: any }>): Unit[] | null {
+  if (!workflows.length || workflows.some(w => Object.values(w.doc.jobs ?? {}).some((job: any) => job.needs || job.uses))) return null;
+  return workflows.flatMap(w => unitsFor(w.path, w.doc));
+}
+
 export function checkLanes(workflows: Array<{ path: string; doc: any }>, count = 2, seconds?: UnitSeconds): Unit[][] | null {
   if (!workflows.length || workflows.some(w => Object.values(w.doc.jobs ?? {}).some((job: any) => job.needs || job.uses))) return null;
   const units = workflows.flatMap(w => unitsFor(w.path, w.doc));

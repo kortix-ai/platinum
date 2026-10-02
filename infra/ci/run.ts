@@ -3,10 +3,10 @@
 // A controller run bundles the event's workflows in one disposable sandbox.
 // act preserves needs/reusable-workflow semantics. Independent PR checks use
 // two isolated executor lanes; coupled deployment workflows remain sequential.
-import { Platinum, type Sandbox } from '../../packages/sdk-ts/src/index.ts';
+import { Platinum, PlatinumError, type Sandbox } from '../../packages/sdk-ts/src/index.ts';
 import { TEMPLATE_NAME } from './template.ts';
 import { SandboxJournal, type Lease } from './lifecycle.ts';
-import { checkLanes, laneCommand, planLanes, unitKey } from './lanes.ts';
+import { checkLanes, checkUnits, laneCommand, planGuests, planLanes, unitKey } from './lanes.ts';
 import { deploysAny, planPhases, type WorkflowDoc } from './phases.ts';
 import { TESTS_RECEIPT_VAR } from './runs.ts';
 
@@ -41,14 +41,44 @@ export interface RunInput {
   // A bundle that deploys runs its suite first and deploys on THIS receipt id
   // (the controller's run id) once every leg passed. Omitted: one executor, as before.
   testsFirst?: { receiptId: string };
+  // CI_GUESTS: how many guests one run may spread its lane units over (1 when
+  // unset, today's single guest). Deployments always stay on the first guest.
+  guests?: number;
+  // The controller's guest budget (guests.ts): an additional guest is taken
+  // only if this grants it, without waiting. Unlimited when unset.
+  guestBudget?: { tryAcquire(): boolean; release(): void };
+  capacityBackoffMs?: number; // first wait after a capacity refusal; 5000 when unset
+  // How long an ADDITIONAL guest may wait for capacity before its share runs
+  // on the first guest instead. 120000 when unset.
+  extraGuestWaitMs?: number;
   onProgress?: (event: { stage: string; sandboxId?: string; elapsedMs: number }) => void;
 }
+
+/** Which guest ran which units, recorded on the run's ledger row. */
+export interface GuestShare { sandboxId?: string; units: string[]; fallback?: true }
 
 export interface JobResult { job: string; name: string; matrix: Record<string, unknown>; result: 'success' | 'failure' | 'skipped' | 'cancelled' }
 
 export interface RunOutput { ok: boolean; jobs: JobResult[]; log: string; error?: string; cancelled?: boolean; cleanupError?: string; sandboxId?: string;
   /** Wall seconds of each lane unit that ran, by unitKey: the next run balances its lanes on these. */
-  seconds?: Record<string, number> }
+  seconds?: Record<string, number>;
+  /** Set when phase 1 ran on more than one guest (CI_GUESTS). */
+  guests?: GuestShare[] }
+
+/**
+ * A create that failed for capacity or transport, never for what was asked:
+ * the fleet has no host (503 no capacity), the org is at its quota (429
+ * pool_exceeded, or too many starts in flight), a connection dropped, or a
+ * busy control plane answered 5xx. A queue, never a failure: back off and retry.
+ */
+export function retryableCreate(e: unknown): boolean {
+  if (e instanceof PlatinumError && (e.status === 429 || e.code === 'pool_exceeded')) return true;
+  return /no capacity|too many starts in flight|resource pool exhausted|connection|socket|ServerError/i.test(String(e));
+}
+
+/** A label for one unit in the ledger: `<workflow file>:<job>[ <matrix>]`. */
+export const unitLabel = (u: Unit) =>
+  `${u.workflow.split('/').at(-1)}:${u.job ?? '*'}${u.matrix ? ' ' + JSON.stringify(u.matrix) : ''}`;
 
 export function matchesResult(result: JobResult, job: string, workflowName: string, name: string, matrix: Record<string, unknown>): boolean {
   if (result.job !== job) return false;
@@ -126,6 +156,51 @@ export function unitsFor(
   return jobs.flatMap(([id, j]) => matrixLegs(j).map(leg => ({
     workflow: path, job: id, ...(Object.keys(leg).length ? { matrix: leg } : {}), services: services(j), timeoutMinutes: minutes(j),
   })));
+}
+
+// A full fleet, or an org at its quota, is a queue, not a failure: wait for
+// room like a hosted runner queue would, until `until`.
+async function acquireGuest(pt: Platinum, journal: SandboxJournal, lease: Lease, signal: AbortSignal, until: number, firstWaitMs: number): Promise<Sandbox> {
+  for (let wait = firstWaitMs; ; wait = Math.min(wait * 2, 60_000)) {
+    try {
+      signal.throwIfAborted();
+      return await journal.acquire(pt, lease);
+    } catch (e) {
+      if (!retryableCreate(e) || Date.now() + wait > until) throw e;
+      await pause(wait, signal);
+    }
+  }
+}
+
+// Wait for a created guest to run, then check out the commit under test.
+async function bootAndClone(guest: Sandbox, input: RunInput, signal: AbortSignal, deadline: number, stage: (s: string) => void): Promise<void> {
+  stage('boot');
+  const bootDeadline = Math.min(deadline, Date.now() + 180_000);
+  for (;;) {
+    signal.throwIfAborted();
+    if (Date.now() >= bootDeadline) throw new Error('CI sandbox boot timed out');
+    const state = await guest.refresh();
+    if (input.requireNoBackups !== false && state.backupIntervalMin !== 0) throw new Error('CI requires a control plane supporting backup_interval_min=0');
+    if (state.state === 'running') break;
+    if (['failed', 'failed-start', 'failed-provision', 'lost', 'stopped', 'deleted'].includes(state.state)) throw new Error(`CI sandbox ${state.state}`);
+    await pause(500, signal);
+  }
+  const auth = Buffer.from(`x-access-token:${input.cloneToken}`).toString('base64');
+  stage('clone');
+  // Credentials enter through file I/O, never exec argv or .git/config.
+  await guest.files.write('/work/ci/clone-header', `Authorization: Basic ${auth}\n`, { signal });
+  const clone = await guest.sh(`set -e
+mkdir -p /work/repo && cd /work/repo && git init -q
+git remote add origin https://github.com/${input.repo}.git
+trap 'rm -f /work/ci/clone-header' EXIT
+chmod 600 /work/ci/clone-header
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+export GIT_CONFIG_VALUE_0="$(cat /work/ci/clone-header)"
+git fetch -q origin ${sh(input.sha)} '+refs/heads/*:refs/remotes/origin/*'
+unset GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_0 GIT_CONFIG_COUNT
+git checkout -q --detach ${sh(input.sha)}
+git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
+  if (clone.exit_code !== 0) throw new Error(`clone failed: ${(clone.stdout + clone.stderr).slice(-500)}`);
 }
 
 async function startDocker(sbx: Sandbox, services: Service[], signal: AbortSignal): Promise<void> {
@@ -264,64 +339,42 @@ export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput>
   const started = Date.now();
   let stage = 'allocate';
   let lanes: Unit[][] | null = null;
+  let shares: Unit[][] | null = null; // CI_GUESTS: one entry per guest, the first guest first
+  // Stops every guest's share when one of them fails, and ends additional
+  // guests still booting when the run ends.
+  const fan = new AbortController();
+  const fanSignal = AbortSignal.any([signal, fan.signal]);
   let logPaths = ['/work/ci/act.log']; // what a failure mid-checks can still read
   let done: JobResult[] = []; // a finished phase 1, kept when phase 2 fails
   let doneLog = '';
   const progress = (next: string) => { stage = next; input.onProgress?.({ stage, sandboxId: sbx?.id, elapsedMs: Date.now() - started }); };
+  // Every guest of this run is created from the same spec; additional guests
+  // (CI_GUESTS) differ only in a `guest` metadata tag.
+  const spec = {
+    template: TEMPLATE_NAME,
+    cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
+    metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, workflow: input.unit.workflow, job: input.unit.job ?? '*' } as Record<string, string>,
+    // Fallback caps idle compute if the controller's machine disappears.
+    // Normal completion goes straight to DELETE, never stop/snapshot/archive.
+    auto_stop_minutes: 15, auto_archive_days: 0, auto_delete_days: 0,
+    backup_interval_min: 0,
+  };
+  const backoff = input.capacityBackoffMs ?? 5_000;
+  // Additional guests (CI_GUESTS > 1): each holds a budget token from before its
+  // create until its sandbox is deleted.
+  const extras: Array<{ index: number; lease?: Lease; sbx?: Sandbox; ready: Promise<Sandbox> }> = [];
+  let filesDone!: () => void, filesFailed!: (e: unknown) => void;
+  const filesReady = new Promise<void>((resolve, reject) => { filesDone = resolve; filesFailed = reject; });
+  filesReady.catch(() => {}); // only extras wait on it; a run that fails first just ends them
+  const shared = new Map<string, string>(); // every file the lane units need, written to each guest
   try {
     signal.throwIfAborted();
-    lease = journal.begin(pt, {
-      template: TEMPLATE_NAME,
-      cpu: input.size?.cpu, ram_mb: input.size?.ramMb, disk_gb: input.size?.diskGb,
-      metadata: { ci: 'platinum-ci', repo: input.repo, sha: input.sha, workflow: input.unit.workflow, job: input.unit.job ?? '*' },
-      // Fallback caps idle compute if the controller's machine disappears.
-      // Normal completion goes straight to DELETE, never stop/snapshot/archive.
-      auto_stop_minutes: 15, auto_archive_days: 0, auto_delete_days: 0,
-      backup_interval_min: 0,
-    });
-    // A full fleet is a queue, not a failure: wait for room like a hosted
-    // runner queue would.
-    for (let wait = 5_000; ; wait = Math.min(wait * 2, 60_000)) {
-      try {
-        signal.throwIfAborted();
-        sbx = await journal.acquire(pt, lease);
-        break;
-      } catch (e) {
-        // Also retried: a dropped connection or a 5xx from a busy control plane.
-        if (!/no capacity|connection|socket|ServerError/i.test(String(e)) || Date.now() + wait > deadline) throw e;
-        await pause(wait, signal);
-      }
-    }
+    lease = journal.begin(pt, spec);
+    sbx = await acquireGuest(pt, journal, lease, signal, deadline, backoff);
 
     signal.throwIfAborted();
     // The create response may say starting. Keep its durable ID while waiting.
-    progress('boot');
-    const bootDeadline = Math.min(deadline, Date.now() + 180_000);
-    for (;;) {
-      signal.throwIfAborted();
-      if (Date.now() >= bootDeadline) throw new Error('CI sandbox boot timed out');
-      const state = await sbx.refresh();
-      if (input.requireNoBackups !== false && state.backupIntervalMin !== 0) throw new Error('CI requires a control plane supporting backup_interval_min=0');
-      if (state.state === 'running') break;
-      if (['failed', 'failed-start', 'failed-provision', 'lost', 'stopped', 'deleted'].includes(state.state)) throw new Error(`CI sandbox ${state.state}`);
-      await pause(500, signal);
-    }
-    const auth = Buffer.from(`x-access-token:${input.cloneToken}`).toString('base64');
-    progress('clone');
-    // Credentials enter through file I/O, never exec argv or .git/config.
-    await sbx.files.write('/work/ci/clone-header', `Authorization: Basic ${auth}\n`, { signal });
-    const clone = await sbx.sh(`set -e
-mkdir -p /work/repo && cd /work/repo && git init -q
-git remote add origin https://github.com/${input.repo}.git
-trap 'rm -f /work/ci/clone-header' EXIT
-chmod 600 /work/ci/clone-header
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
-export GIT_CONFIG_VALUE_0="$(cat /work/ci/clone-header)"
-git fetch -q origin ${sh(input.sha)} '+refs/heads/*:refs/remotes/origin/*'
-unset GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_0 GIT_CONFIG_COUNT
-git checkout -q --detach ${sh(input.sha)}
-git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
-    if (clone.exit_code !== 0) throw new Error(`clone failed: ${(clone.stdout + clone.stderr).slice(-500)}`);
+    await bootAndClone(sbx, input, signal, deadline, progress);
 
     signal.throwIfAborted();
     progress('services');
@@ -348,14 +401,52 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
       // keeps the single executor.
       // A bundle that deploys nothing (PR checks, a push of quality and
       // secret-scan only) is checks: lanes, exactly as for a pull request.
+      // Every file a lane unit reads, recorded so an additional guest gets the
+      // same bytes the first guest runs.
+      const put = async (path: string, body: string) => { shared.set(path, body); await guest.files.write(path, body, { signal }); };
+      // CI_GUESTS: spread lane units over additional guests. Budget tokens are
+      // taken without waiting and the plan uses the guests it got; each
+      // additional guest starts at once and writes its files once the first
+      // guest has prepared them. One share is exactly the single-guest plan.
+      const fanOut = (units: Unit[]): Unit[][] => {
+        const want = Math.min(Math.max(1, Math.floor(input.guests ?? 1)), units.length);
+        if (want < 2) return [units];
+        let granted = 0;
+        while (granted < want - 1 && (!input.guestBudget || input.guestBudget.tryAcquire())) granted++;
+        const plan = planGuests(units, 1 + granted, laneCount, secondsOf);
+        // A plan can leave a guest empty: its token goes straight back.
+        for (; granted > plan.length - 1; granted--) input.guestBudget?.release();
+        for (let index = 1; index < plan.length; index++) {
+          const x: (typeof extras)[number] = { index, ready: Promise.resolve(undefined as unknown as Sandbox) };
+          x.ready = (async () => {
+            x.lease = journal.begin(pt, { ...spec, metadata: { ...spec.metadata, guest: String(index) } });
+            x.sbx = await acquireGuest(pt, journal, x.lease, fanSignal, Math.min(deadline, Date.now() + (input.extraGuestWaitMs ?? 120_000)), backoff);
+            await bootAndClone(x.sbx, input, fanSignal, deadline, () => {});
+            await startDocker(x.sbx, [], fanSignal);
+            await filesReady;
+            for (const [path, body] of shared) await x.sbx.files.write(path, body, { signal: fanSignal });
+            return x.sbx;
+          })();
+          x.ready.catch(() => {}); // a guest that never came up hands its share back (runShares)
+          extras.push(x);
+        }
+        return plan;
+      };
       deploying = deploysAny(docs);
-      if (!input.unit.job && (input.event === 'pull_request' || !deploying)) lanes = checkLanes(docs, laneCount, secondsOf);
+      if (!input.unit.job && (input.event === 'pull_request' || !deploying)) {
+        lanes = checkLanes(docs, laneCount, secondsOf);
+        const units = (input.guests ?? 1) > 1 ? checkUnits(docs) : null;
+        if (units) {
+          shares = fanOut(units);
+          if (shares.length > 1) lanes = planLanes(shares[0], laneCount, secondsOf);
+        }
+      }
       else if (input.testsFirst && !input.vars[TESTS_RECEIPT_VAR]) phases = planPhases(docs);
       const prepare = async (path: string, selected: boolean) => {
         if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) throw new Error('Invalid reusable workflow path');
         const existing = prepared.get(path);
         if (existing) {
-          if (selected) await guest.files.write(`/work/ci/workflows/${path.split('/').at(-1)}`, existing, { signal });
+          if (selected) await put(`/work/ci/workflows/${path.split('/').at(-1)}`, existing);
           return;
         }
         const doc = await read(path);
@@ -365,8 +456,8 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
         });
         const serialized = serialWorkflow(doc, !!lanes);
         prepared.set(path, serialized);
-        if (selected) await guest.files.write(`/work/ci/workflows/${path.split('/').at(-1)}`, serialized, { signal });
-        await guest.files.write(`/work/ci/calls/${path.split('/').at(-1)}`, serialized, { signal });
+        if (selected) await put(`/work/ci/workflows/${path.split('/').at(-1)}`, serialized);
+        await put(`/work/ci/calls/${path.split('/').at(-1)}`, serialized);
         for (const dependency of dependencies) await prepare(dependency, false);
       };
       if (phases) {
@@ -375,8 +466,10 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
         const checks: WorkflowDoc[] = await Promise.all(phases.checks.map(async path => ({ path, doc: await read(path) })));
         for (const d of checks) nameOf.set(d.path, d.doc.name ?? d.path);
         testsDoc = checks.find(d => d.path === phases!.tests)!.doc;
-        phaseOne = planLanes(checks.flatMap(d => unitsFor(d.path, d.doc)), laneCount, secondsOf);
-        for (const d of checks) await guest.files.write(`/work/ci/p1/${d.path.split('/').at(-1)}`, serialWorkflow(structuredClone(d.doc), true), { signal });
+        const units = checks.flatMap(d => unitsFor(d.path, d.doc));
+        if ((input.guests ?? 1) > 1) shares = fanOut(units);
+        phaseOne = planLanes(units, laneCount, secondsOf);
+        for (const d of checks) await put(`/work/ci/p1/${d.path.split('/').at(-1)}`, serialWorkflow(structuredClone(d.doc), true));
         for (const path of phases.deploys) await prepare(path, true);
       } else {
         for (const path of input.unit.workflows) await prepare(path, true);
@@ -384,9 +477,11 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
       workflowPath = '/work/ci/workflows';
     }
 
-    await sbx.files.write('/work/ci/secrets.env', dotenv(input.secrets), { signal });
-    await sbx.files.write('/work/ci/vars.env', dotenv(input.vars), { signal });
-    await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload), { signal });
+    for (const [path, body] of [['/work/ci/secrets.env', dotenv(input.secrets)], ['/work/ci/vars.env', dotenv(input.vars)], ['/work/ci/event.json', JSON.stringify(input.payload)]]) {
+      shared.set(path, body);
+      await sbx.files.write(path, body, { signal });
+    }
+    filesDone();
     // ACT_HOST_NO_PTY: steps get an empty stdin, as on hosted runners (see
     // template.ts).
     // The guest exec environment defaults HOME to /. OpenSSH resolves its
@@ -397,46 +492,87 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
   --env PT_BUILD_DOCKER_NETWORK=host \
   -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > ${log} 2>&1`;
     const guest = sbx;
-    const readLog = async (path: string) => new TextDecoder().decode(await guest.files.read(path));
+    const readLog = async (path: string, on: Sandbox = guest) => new TextDecoder().decode(await on.files.read(path));
     const green = (exit: number | null | undefined, jobs: JobResult[]) => exit === 0 && jobs.length > 0 && jobs.every(j => j.result === 'success' || j.result === 'skipped');
     let checksStarted = false;
     // Start one coordinator process and wait for it. A poll that fails (a slow
     // control plane, a network blip) says nothing about the job; only a streak
     // of them does.
-    const execute = async (cmd: string) => {
-      signal.throwIfAborted();
-      const proc = await guest.process.start({ cmd: ['bash', '-c', cmd] });
+    const execute = async (cmd: string, on: Sandbox = guest, sig: AbortSignal = signal) => {
+      sig.throwIfAborted();
+      const proc = await on.process.start({ cmd: ['bash', '-c', cmd] });
       if (!checksStarted) { checksStarted = true; if (stage !== 'deploy') progress('checks'); }
       let info = await proc.info();
-      for (let misses = 0; info.running && !signal.aborted;) {
+      for (let misses = 0; info.running && !sig.aborted;) {
         try {
           info = await proc.info({ waitMs: 10_000 });
           misses = 0;
         } catch (e) {
           if (++misses >= 10) throw e;
-          await pause(5_000, signal);
+          await pause(5_000, sig);
         }
       }
       if (info.running) await proc.kill().catch(() => {});
-      signal.throwIfAborted();
+      sig.throwIfAborted();
       return info;
     };
+    const workflowNames = (units: Unit[]) => units.map(unit => ({ unit, workflowName: nameOf.get(unit.workflow) ?? unit.workflow }));
+    // Phase-1 lane units on every guest at once (CI_GUESTS): each guest runs its
+    // share in lanes, and the results are judged together, so a red leg on any
+    // guest blocks the deploy. A guest that never came up (no capacity in its
+    // wait, a failed boot) hands its share back to the first guest, which runs
+    // it after its own. One failing guest stops the others.
+    const runShares = async (o: { dir: string; logs: string; combined: string }) => {
+      const plan = shares!;
+      const runOn = async (on: Sandbox, units: Unit[], p: { dir: string; logs: string; combined: string }) => {
+        const info = await execute(laneCommand(planLanes(units, laneCount, secondsOf), input.event, p), on, fanSignal);
+        return { exit: info.exit_code, raw: await readLog(p.combined, on), units };
+      };
+      logPaths = planLanes(plan[0], laneCount, secondsOf).map((_, i) => `${o.logs}-${i}.log`);
+      const stop = (e: unknown): never => { fan.abort(e); throw e; };
+      const outs: Array<Awaited<ReturnType<typeof runOn>> | null> = await Promise.all([
+        runOn(guest, plan[0], o).catch(stop),
+        ...extras.map(x => x.ready.then(on => runOn(on, plan[x.index], o).catch(stop), () => null)),
+      ]);
+      const shareLog: GuestShare[] = [];
+      for (const [k, out] of outs.entries()) {
+        if (out) { shareLog.push({ sandboxId: k === 0 ? guest.id : extras[k - 1].sbx?.id, units: plan[k].map(unitLabel) }); continue; }
+        const base = o.combined.replace(/\.log$/, '');
+        outs[k] = await runOn(guest, plan[k], { dir: o.dir, logs: `${o.logs}-f${k}`, combined: `${base}-f${k}.log` });
+        shareLog.push({ sandboxId: guest.id, units: plan[k].map(unitLabel), fallback: true });
+      }
+      const ran = outs as Array<Awaited<ReturnType<typeof runOn>>>;
+      return {
+        exit: ran.every(r => r.exit === 0) ? 0 : 1,
+        raw: ran.map(r => r.raw).join('\n'),
+        seconds: Object.assign({}, ...ran.map(r => jobSeconds(r.raw, workflowNames(r.units)))) as Record<string, number>,
+        guests: shareLog,
+      };
+    };
+    const fanned = !!shares && shares.length > 1;
 
     if (phases && phaseOne) {
-      logPaths = phaseOne.map((_, i) => `/work/ci/p1-lane-${i}.log`);
-      const one = await execute(laneCommand(phaseOne, input.event, { dir: '/work/ci/p1', logs: '/work/ci/p1-lane', combined: '/work/ci/p1.log' }));
-      const raw1 = await readLog('/work/ci/p1.log');
+      let exit1: number | null | undefined, raw1: string, seconds: Record<string, number>, guests: GuestShare[] | undefined;
+      if (fanned) {
+        ({ exit: exit1, raw: raw1, seconds, guests } = await runShares({ dir: '/work/ci/p1', logs: '/work/ci/p1-lane', combined: '/work/ci/p1.log' }));
+      } else {
+        logPaths = phaseOne.map((_, i) => `/work/ci/p1-lane-${i}.log`);
+        const one = await execute(laneCommand(phaseOne, input.event, { dir: '/work/ci/p1', logs: '/work/ci/p1-lane', combined: '/work/ci/p1.log' }));
+        exit1 = one.exit_code;
+        raw1 = await readLog('/work/ci/p1.log');
+        seconds = jobSeconds(raw1, workflowNames(phaseOne.flat()));
+      }
       done = parseResults(raw1);
       doneLog = renderLog(raw1);
-      const seconds = jobSeconds(raw1, phaseOne.flat().map(unit => ({ unit, workflowName: nameOf.get(unit.workflow) ?? unit.workflow })));
-      const checksGreen = green(one.exit_code, done);
+      const fan1 = guests ? { guests } : {};
+      const checksGreen = green(exit1, done);
       if (!checksGreen || !suiteProven(done, testsDoc)) {
         // Red tests = no deploy. A green phase that did not run every leg of
         // the suite (a skipped job) proves nothing either.
-        result = { ok: false, jobs: done, log: doneLog, seconds,
-          error: checksGreen ? 'blocking suite not proven in full: nothing deployed' : `suite or checks failed (act exited ${one.exit_code}): nothing deployed` };
+        result = { ok: false, jobs: done, log: doneLog, seconds, ...fan1,
+          error: checksGreen ? 'blocking suite not proven in full: nothing deployed' : `suite or checks failed (act exited ${exit1}): nothing deployed` };
       } else if (!phases.deploys.length) {
-        result = { ok: true, jobs: done, log: doneLog, seconds };
+        result = { ok: true, jobs: done, log: doneLog, seconds, ...fan1 };
       } else {
         // Phase 2: the deployments, in order, each on THIS run's receipt. The
         // first one that fails stops the rest (deploy-hosts verifies the
@@ -458,9 +594,15 @@ exit "$result"`);
         const raw2 = await readLog('/work/ci/p2.log');
         const deployed = parseResults(raw2);
         const ok = green(two.exit_code, deployed);
-        result = { ok, jobs: [...done, ...deployed], log: `${doneLog}\n${renderLog(raw2)}`, seconds,
+        result = { ok, jobs: [...done, ...deployed], log: `${doneLog}\n${renderLog(raw2)}`, seconds, ...fan1,
           error: ok ? undefined : `deploy phase: act exited ${two.exit_code}` };
       }
+    } else if (fanned && lanes) {
+      // Checks only (a PR, or a push that deploys nothing), over several guests.
+      const r = await runShares({ dir: '/work/ci/workflows', logs: '/work/ci/lane', combined: '/work/ci/act.log' });
+      const jobs = parseResults(r.raw);
+      const ok = green(r.exit, jobs);
+      result = { ok, jobs, log: renderLog(r.raw), error: ok ? undefined : `act exited ${r.exit}`, seconds: r.seconds, guests: r.guests };
     } else {
       const jobArg = [
         // A whole-workflow unit runs its jobs one at a time: on a hosted runner
@@ -500,13 +642,26 @@ ACT_HOST_NO_PTY=1 exec ${act(workflowPath, jobArg, '/work/ci/act.log')}`);
     clearTimeout(timer);
     result.sandboxId = sbx?.id;
     progress('cleanup');
+    // Additional guests still booting or waiting for files stop now.
+    filesFailed(new Error('run ended'));
+    fan.abort(new Error('run ended'));
+    const failures: string[] = [];
     if (lease) {
       try { await journal.release(pt, lease); }
-      catch (e) {
-        result.ok = false;
-        result.cleanupError = String(e);
-        result.error = [result.error, result.cleanupError].filter(Boolean).join('; ');
-      }
+      catch (e) { failures.push(String(e)); }
+    }
+    // Each additional guest is deleted directly (never stopped), then its
+    // budget token goes back, whether or not its sandbox was ever created.
+    await Promise.all(extras.map(async x => {
+      await x.ready.catch(() => {});
+      try { if (x.lease) await journal.release(pt, x.lease); }
+      catch (e) { failures.push(String(e)); }
+      finally { input.guestBudget?.release(); }
+    }));
+    if (failures.length) {
+      result.ok = false;
+      result.cleanupError = failures.join('; ');
+      result.error = [result.error, result.cleanupError].filter(Boolean).join('; ');
     }
   }
   return result;

@@ -24,6 +24,10 @@
 //   CI_CPU / CI_RAM_MB / CI_DISK_GB   sandbox size (template defaults otherwise)
 //   CI_LANES (2)           executor lanes per guest: lane 0 serializes service-backed
 //                          jobs, the rest share the other lanes, longest first
+//   CI_GUESTS (1)          guests one run may spread its lane units over (phase 1 of
+//                          a deploy, or a check-only run); deployments stay on one guest
+//   CI_MAX_GUESTS          guests held at once across runs, the org's cap in guests
+//                          (default MAX_CONCURRENT x CI_GUESTS)
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -35,6 +39,7 @@ import { matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResu
 import { SandboxJournal } from './lifecycle.ts';
 import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
 import { ConcurrencyGroups, type GroupRun } from './groups.ts';
+import { GuestBudget } from './guests.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -51,6 +56,10 @@ const POLL_MS = Number(process.env.POLL_MS ?? 30_000);
 const opt = (k: string) => (process.env[k] ? Number(process.env[k]) : undefined);
 const SIZE = { cpu: opt('CI_CPU'), ramMb: opt('CI_RAM_MB'), diskGb: opt('CI_DISK_GB') };
 const LANES = Math.max(1, Math.floor(opt('CI_LANES') ?? 2));
+const GUESTS = Math.max(1, Math.floor(opt('CI_GUESTS') ?? 1));
+// Admission counts guests, not runs (guests.ts): a run takes one guest to
+// start and each additional guest only if the budget has room right then.
+const MAX_GUESTS = Math.max(1, Math.floor(opt('CI_MAX_GUESTS') ?? MAX_CONCURRENT * GUESTS));
 // A pending status from before this process started belongs to a run a
 // restart abandoned: nothing will ever finish it.
 const PROCESS_START = Date.now();
@@ -178,10 +187,13 @@ const queue: Array<() => Promise<void>> = [];
 let running = 0;
 const inFlight = new Set<string>(); // sha + workflow + job + leg: no double-scheduling within a process
 
+// A returned guest may let a queued run start.
+const guestBudget = new GuestBudget(MAX_GUESTS, () => pump());
+
 function pump() {
-  while (running < MAX_CONCURRENT && queue.length) {
+  while (running < MAX_CONCURRENT && queue.length && guestBudget.tryAcquire()) {
     running++;
-    void queue.shift()!().finally(() => { running--; pump(); });
+    void queue.shift()!().finally(() => { running--; guestBudget.release(); });
   }
 }
 
@@ -338,6 +350,7 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets, ...(r.ev.name !== 'pull_request' && PUBLIC_URL && process.env.CI_DISPATCH_TOKEN ? { PLATINUM_CI_TOKEN: process.env.CI_DISPATCH_TOKEN } : {}) },
       vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}), ...(reused ? { [TESTS_RECEIPT_VAR]: reused.id } : {}) },
       size: runSize(p.unit.workflows, SIZE), signal, journal, lanes: LANES, jobSeconds, testsFirst,
+      guests: GUESTS, guestBudget,
       onProgress: progress => {
         // From here the run deploys: a newer push no longer replaces it (groups.ts).
         if (progress.stage === 'deploy') r.onDeploy?.();
@@ -345,6 +358,8 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       },
     });
     const secs = Math.round((Date.now() - t0) / 1000);
+    // Which guest ran which units, when phase 1 used more than one.
+    if (res.guests?.length) { r.receipt.guests = res.guests; ledger.save(r.receipt); }
     r.collect(res.jobs);
     recordSeconds(res.seconds);
     const legName = p.unit.matrix ? ` ${JSON.stringify(p.unit.matrix)}` : '';
@@ -513,12 +528,12 @@ const server = Bun.serve({
       const id = active?.id ?? await schedule({ name: 'workflow_dispatch' }, sha, `refs/heads/${ref}`, { inputs, ref: `refs/heads/${ref}`, repository: { full_name: REPO } }, environment, wf.path);
       return id ? Response.json({ queued: true, sha, id }) : new Response('run was not queued\n', { status: 409 });
     }
-    if (url.pathname === '/health') return Response.json({ running, queued: queue.length });
+    if (url.pathname === '/health') return Response.json({ running, queued: queue.length, guests: guestBudget.inUse });
     return new Response('not found\n', { status: 404 });
   },
 });
 
-log('platinum-ci up', { repo: REPO, branches: BRANCHES, maxConcurrent: MAX_CONCURRENT, api: pt.apiUrl });
+log('platinum-ci up', { repo: REPO, branches: BRANCHES, maxConcurrent: MAX_CONCURRENT, guests: GUESTS, maxGuests: MAX_GUESTS, api: pt.apiUrl });
 while (!shutdown.signal.aborted) {
   try { await journal.recover(pt); }
   catch (e) {

@@ -16,6 +16,8 @@ export interface RunReceipt {
   testsPassed?: boolean;
   /** This run did NOT execute the suite: it deployed on the receipt of that earlier run. */
   testsReceipt?: string;
+  /** Which guest ran which units, when phase 1 used more than one (CI_GUESTS). */
+  guests?: Array<{ sandboxId?: string; units: string[]; fallback?: true }>;
 }
 
 // ─── test once per SHA ─────────────────────────────────────────────────────

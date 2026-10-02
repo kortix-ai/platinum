@@ -101,6 +101,36 @@ of workflow YAML live outside the checkout, preserving clean SHA build stamps.
 `PT_BUILD_DOCKER_NETWORK=host` gives the deployment builder network access in the
 guest without changing the default network on other build machines.
 
+## Several guests per run (CI_GUESTS)
+
+`CI_GUESTS` (default 1, today's single guest) lets one run spread its lane
+units over up to that many guests: phase 1 of a deploy (the suite and every
+independent check) and check-only runs (PRs, a push that deploys nothing).
+Deployments never fan out: phase 2 runs on the first guest after every leg
+from every guest passed, and the receipt (`suiteProven`) is judged on all of
+them together, so a red leg on any guest deploys nothing.
+
+Planning (`lanes.ts planGuests`): service-backed jobs first, longest first,
+each onto the guest with the least service work, so no guest runs two of them
+while another has none. Every other job then goes, longest first, onto the
+guest whose estimated finish grows least (measured `job-seconds.json`). Each
+guest runs its share in `CI_LANES` lanes, exactly as a single guest does.
+
+`CI_MAX_GUESTS` (default `MAX_CONCURRENT x CI_GUESTS`) caps guests held at once
+across runs (`guests.ts`): a run takes one guest to start and each additional
+guest only if the budget has room right then, never waiting, so runs cannot
+deadlock on each other's tokens. Set it to the org's cap (Platinum CI on prod:
+14 boxes, 192 GB) divided by the guest size. A run that gets fewer guests than
+it wanted plans for the ones it got.
+
+Every guest has the run's lifecycle: created from the same spec (tagged
+`guest=<n>`), journal-tracked, deleted on completion, never stopped or
+snapshotted. A create refused for capacity (503 no capacity, 429
+`pool_exceeded` or too many starts in flight) backs off and retries; an
+additional guest that gets no capacity within 2 minutes, or fails to boot,
+hands its share back to the first guest, which runs it after its own. The
+run's ledger row records which guest ran which units (`guests`).
+
 ## Test once per SHA
 
 A promotion fast-forwards staging or prod to the byte-identical commit main
