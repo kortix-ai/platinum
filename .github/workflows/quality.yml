@@ -12,6 +12,10 @@ on:
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
   push:
     branches: [main]
+  # api-coverage runs nightly on main instead of on every push (see its job).
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch: {}
 
 concurrency:
   group: quality-${{ github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test' && github.run_id || 'checks' }}
@@ -77,7 +81,18 @@ jobs:
           bun run typecheck
 
   api-coverage:
-    if: *pr_checks
+    # Informational, not a gate: MIN_COVERAGE is 0, a failing test file only
+    # warns, and the job is continue-on-error. On a push it gated nothing yet
+    # cost the main pipeline ~460-490 s of its database lane (2026-10-02:
+    # 493 s of a 662 s quality run), re-running every apps/api test file just
+    # for this report. It runs where the report is read: on ready pull
+    # requests (the sticky comment), nightly on main (the lcov artifact) and
+    # on demand.
+    if: >-
+      github.event_name != 'push' && (
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ready-for-test') &&
+       github.event.action != 'unlabeled' && (github.event.action != 'labeled' || github.event.label.name == 'ready-for-test')))
     runs-on: ubuntu-latest
     continue-on-error: true # informational; ratchet via MIN_COVERAGE below
     permissions:
