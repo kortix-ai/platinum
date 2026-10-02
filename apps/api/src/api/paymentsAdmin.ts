@@ -203,7 +203,7 @@ export const paymentsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try {
         const acct = await getAccount(res.org_id);
         if (acct.autoTopupEnabled && acct.autoTopupSuspendedAt == null) {
-          await suspendAutoTopup(res.org_id, `refund issued by admin: ${body.reason}`.slice(0, 400));
+          await suspendAutoTopup(res.org_id, `admin: refund issued: ${body.reason}`.slice(0, 400));
           autoTopupSuspended = true;
         }
       } catch (e: any) {
@@ -290,7 +290,7 @@ export const paymentsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!acct.autoTopupEnabled) {
       return c.json({ error: 'auto top-up is not enabled for this org', code: 'not_enabled' }, 409);
     }
-    await suspendAutoTopup(orgId, body.reason);
+    await suspendAutoTopup(orgId, `admin: ${body.reason}`.slice(0, 400));
     (c as any).set('audited', true);
     await auditRaw({
       orgId, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,

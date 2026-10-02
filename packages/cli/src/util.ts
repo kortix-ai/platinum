@@ -45,6 +45,7 @@ export function validatePorcelainResourceArgs(args: Record<string, unknown>): vo
 }
 
 export function fail(e: unknown): never {
+  if ((e as NodeJS.ErrnoException)?.code === 'EPIPE') process.exit(0);   // the pipe reader left; nothing to report
   if (e instanceof CliError) {
     process.stderr.write(paint.red('✗ ') + e.message + '\n');
     if (e.hint) process.stderr.write('  ' + paint.dim('→ ' + e.hint) + '\n');

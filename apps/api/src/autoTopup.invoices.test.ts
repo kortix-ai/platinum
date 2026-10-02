@@ -89,6 +89,8 @@ mock.module('./db/client', () => {
       if (r.sql.includes(h.match)) return typeof h.rows === 'function' ? h.rows(r) : h.rows;
     }
     if (r.sql.includes('FOR UPDATE') && r.sql.includes('credit_accounts')) return lockedAccountRows();
+    // An in-flight attempt moving to requires_action, as a real UPDATE … RETURNING reports it.
+    if (r.sql.includes("SET state = 'requires_action'")) return [{ id: 'moved' }];
     return [];
   };
   return {

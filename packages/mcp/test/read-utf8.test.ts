@@ -55,6 +55,26 @@ describe('T4 fs_read UTF-8 window', () => {
     await close();
   });
 
+  it('T4.1b following next_offset always moves forward, even when limit is smaller than a character', async () => {
+    const { client, close } = await connectFixture(FIX);
+    for (let limit = 1; limit <= 4; limit++) {
+      for (let from = 0; from < TOTAL; from++) {
+        const label = `from=${from} limit=${limit}`;
+        let offset: number | null = from;
+        let got = '';
+        for (let calls = 0; offset !== null; calls++) {
+          expect(calls, label).toBeLessThan(TOTAL);
+          const sc = (await callTool(client, 'fs_read', { sandbox_id: S, path: '/f', offset, limit })).structuredContent!;
+          if (sc.next_offset !== null) expect(sc.next_offset as number, label).toBeGreaterThan(offset);
+          got += sc.content as string;
+          offset = sc.next_offset as number | null;
+        }
+        if ((FIX[from] & 0xc0) !== 0x80) expect(got, label).toBe(dec(FIX.subarray(from)));
+      }
+    }
+    await close();
+  });
+
   it('T4.2 offset mid-character → startAdjusted marker, content resumes at the next char', async () => {
     const { client, close } = await connectFixture(FIX);
     const res = await callTool(client, 'fs_read', { sandbox_id: S, path: '/f', offset: 2, limit: 11 }); // byte 2 = é's tail

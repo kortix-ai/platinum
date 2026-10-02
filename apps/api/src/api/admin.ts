@@ -29,7 +29,7 @@ import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverv
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatio, cpuAllocRatio } from '../scheduler';
-import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -47,6 +47,16 @@ import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBac
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
+
+// Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
+// billing.trial_credit_usd). Everything else billing-shaped is either a code
+// constant or a row that billing.mode owns, and is refused here by name rather
+// than failing as "unknown key" so the caller learns where it went.
+function notOperatorKey(key: string): string {
+  if (isBillingPolicyKey(key)) return `${key} is a billing constant set in code (apps/api/src/config.ts BILLING_POLICY), not a runtime setting`;
+  if (REGISTRY[key]) return `${key} is owned by code and cannot be set directly${key === K.BILLING_ENFORCED || key === K.BILLING_WRITE_MODE ? `; use ${K.BILLING_MODE}` : ''}`;
+  return `unknown config key: ${key}`;
+}
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and
@@ -938,6 +948,21 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        WHERE ${eligible} AND COALESCE(ca.balance_micros, 0) <= 0
     `)) as any[];
 
+    // What else switches on with billing.mode=live: auto top-ups that would
+    // charge on the next sweep (setBillingMode pauses exactly these), and promo
+    // campaigns that become redeemable.
+    const [goLive] = (await db.execute(sql`
+      SELECT (SELECT COUNT(*) FROM credit_accounts
+               WHERE auto_topup_enabled AND auto_topup_suspended_at IS NULL
+                 AND auto_topup_payment_method_id IS NOT NULL
+                 AND auto_topup_threshold_micros IS NOT NULL
+                 AND balance_micros < auto_topup_threshold_micros)::int AS topups_paused,
+             (SELECT COUNT(*) FROM billing_promotions
+               WHERE enabled AND disabled_at IS NULL
+                 AND now() >= starts_at AND now() < ends_at
+                 AND redemption_count < max_redemptions)::int AS promotions_open
+    `)) as any[];
+
     const blockedRows = (await db.execute(sql`
       SELECT ${cols}
       ${from}
@@ -980,6 +1005,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       generated_at: new Date().toISOString(),
       enforcement: {
         flag_on: cfgBool(K.BILLING_ENFORCED),
+        mode: cfgString(K.BILLING_MODE),
         allowlist_scoped: scoped,
         allowlist_size: allow.length,
         allowlist_invalid_entries: Array.isArray(rawAllow) ? rawAllow.length - allow.length : 0,
@@ -991,6 +1017,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         running_sandboxes: Number(counts?.running_sandboxes ?? 0),
         already_negative: Number(counts?.already_negative ?? 0),
         no_credit_account: Number(counts?.no_credit_account ?? 0),
+        topups_paused: Number(goLive?.topups_paused ?? 0),
+        promotions_open: Number(goLive?.promotions_open ?? 0),
       },
       limit,
       would_block: blockedRows.map(shape),
@@ -2296,16 +2324,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!body || !('value' in body)) {
       return c.json({ error: 'body must be {"value": <number|boolean|string>}' }, 400);
     }
+    if (!isOperatorKey(key)) return c.json({ error: notOperatorKey(key) }, 400);
     const auth = c.get('auth');
     try {
-      const { old, value } = await setConfig(key, body.value, auth?.apiKeyId ?? auth?.role ?? 'admin');
+      const by = auth?.apiKeyId ?? auth?.role ?? 'admin';
+      // billing.mode moves several rows at once; the audit row records all of it.
+      const change = key === K.BILLING_MODE ? await setBillingMode(body.value, by) : null;
+      const { old, value } = change ?? await setConfig(key, body.value, by);
       await auditRaw({
         orgId: null, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.set', resourceType: 'config', resourceId: key,
         actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-        metadata: { old, new: value, actor_role: auth?.role ?? 'unknown' },
+        metadata: {
+          old, new: value, actor_role: auth?.role ?? 'unknown',
+          ...(change ? { write_mode: change.writeMode, projected: change.projected, topups_suspended: change.topupsSuspended } : {}),
+        },
       }, { sync: true });
-      return c.json({ ok: true, key, old, value });
+      return c.json({ ok: true, key, old, value, ...(change ? { write_mode: change.writeMode, topups_suspended: change.topupsSuspended } : {}) });
     } catch (e: any) {
       return c.json({ error: e?.message ?? 'invalid value' }, 400);
     }
@@ -2351,6 +2386,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (key === K.ORG_OVERRIDES) {
       return c.json({ error: 'limits.org_overrides cannot be reset as a whole; use PATCH /internal/admin/org-overrides/:orgId so organization grants and unrelated fields survive' }, 409);
     }
+    if (!isOperatorKey(key)) return c.json({ error: notOperatorKey(key) }, 400);
     const auth = c.get('auth');
     try {
       await resetConfig(key, auth?.apiKeyId ?? auth?.role ?? 'admin');

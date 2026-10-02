@@ -107,6 +107,10 @@ type VolMount struct {
 	// head), or fails with generation_gone when there is none.
 	Reopen   bool      `json:"reopen,omitempty"`
 	Fallback *VolMount `json:"fallback,omitempty"`
+	// View: a read-only mount of a drive-mode volume. Its device is writable
+	// (the guest shows it read-only), so head's changes can be written into
+	// it file by file; nothing written there is ever committed.
+	View bool `json:"view,omitempty"`
 	// Root marks the sandbox's root disk: host-agent boots the guest from
 	// this device (vda) instead of a template copy, and the guest never
 	// mounts it through the volume verbs (the kernel mounts it as /).
@@ -188,6 +192,9 @@ type GuestMountReq struct {
 	Serial    string `json:"serial"`
 	MountPath string `json:"mountPath"`
 	ReadOnly  bool   `json:"readOnly"`
+	// View: mount a read-only view of a writable device (guest cap
+	// vol1.roview; an older agent mounts it in place).
+	View bool `json:"view,omitempty"`
 }
 
 // Control plane requests and responses (section 6 of the volumes contract).
@@ -381,6 +388,16 @@ type AdoptEntry struct {
 	Vid     string `json:"vid"`
 	Size    int64  `json:"size"`
 	MtimeMs int64  `json:"mtimeMs"`
+	// Ino, when known, must match too: the sync gives a copy head's mtime,
+	// so size and mtime alone could also describe a file the guest wrote
+	// over it and dated back (a restore, rsync -t).
+	Ino uint64 `json:"ino,omitempty"`
+	// Dir: a directory the sync made, matched by Ino alone.
+	Dir bool `json:"dir,omitempty"`
+	// Pending: recorded before the sync made the directory or link, so a
+	// host agent killed in between leaves the copy recorded. It matches by
+	// type (and a link's size) until the record with the inode replaces it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold

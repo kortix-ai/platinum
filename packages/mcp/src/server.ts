@@ -103,6 +103,28 @@ type ToolResult = {
 
 const text = (t: string): TextContent => ({ type: 'text', text: t });
 
+/** How a mount stays in step with other writers, for each sync mode. Tool
+ *  descriptions reuse it so none of them claims one mode's behaviour for both. */
+const VOLUME_SYNC_NOTE =
+  "How a mount stays in step depends on the volume's sync_mode. drive (the default): the mount syncs on its own, "
+  + "committing every few seconds and taking in other sandboxes' commits within seconds, even under a running program; "
+  + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name). '
+  + 'git: the mount changes only when you pull (sandbox_volume_pull); its writes are committed every few seconds '
+  + 'and on sandbox_volume_commit, and a file two writers changed keeps the last commit (last writer wins).';
+
+/** No volume is mounted at the path a sandbox_volume_* call named. */
+class MountMissing extends Error {
+  constructor(sandboxId: string, path: string, mounted: string[]) {
+    super(`No volume is mounted at ${path} in sandbox ${sandboxId} (the sandbox exists). `
+      + (mounted.length ? `Its mounts: ${mounted.join(', ')}.` : 'It has no volume mounts.'));
+  }
+}
+
+/** Bytes of one volume_read window. */
+const VOLUME_READ_MAX = MAX_TEXT_BYTES;
+/** volume_write's content cap, in UTF-8 bytes (not characters). */
+const VOLUME_WRITE_MAX = 1_048_576;
+
 function errResult(e: unknown, ctx?: { sandboxId?: string }): ToolResult {
   return { content: [text(`Error: ${toolErrorMessage(e, ctx)}`)], isError: true };
 }
@@ -589,7 +611,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           },
         };
       }
-      // utf8: RANGED read of [offset, offset+limit) PLUS 3 bytes of lookahead. The
+      // utf8: RANGED read of [offset, offset+limit) PLUS 6 bytes of lookahead (up
+      // to 3 skipped when the offset lands mid-character, 3 to finish the last). The
       // lookahead lets utf8Window tell a limit-split (a multibyte char straddling
       // `limit`, with more file after it) from true EOF (the file itself ends
       // mid-sequence): a real split leaves bytes past `limit` in the window so `end`
@@ -598,7 +621,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       // U+FFFD) and paging by next_offset stays byte-exact; the ONLY place a
       // replacement char survives is a file that itself ends mid-sequence.
       const { id: ranOn, value } = await withRecovery(id, wasExplicit, false, notes,
-        (sbx) => sbx.files.readRange(path, { offset, length: limit + 3 }));
+        (sbx) => sbx.files.readRange(path, { offset, length: limit + 6 }));
       const { data, totalBytes: total } = value;
       // utf8Window operates on the LOCAL window (data starts at file byte `offset`);
       // map its [start, end) back to FILE coordinates for the markers/next_offset.
@@ -998,15 +1021,16 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         }),
       ).refine((o) => Object.keys(o).length <= 8, 'at most 8 mounts').optional().describe(
         'Volumes to mount before boot, keyed by guest mount path, e.g. {"/data": {"volume": "data"}}. '
-        + 'Each mount is a private working copy: writes become visible to others after a commit '
-        + "(automatic every few seconds, or sandbox_volume_commit), and the mount sees others' commits "
-        + 'after sandbox_volume_pull.'),
+        + VOLUME_SYNC_NOTE),
     },
     outputSchema: {
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
       template: z.string(), auto_stop_minutes: z.number().int(), region: z.string().nullable(),
       secrets: z.array(z.object({ alias: z.string(), state: z.string() })).optional()
         .describe('Only when secrets were attached: what landed, and whether the datapath carries it yet.'),
+      mounts: z.array(z.object({
+        mount_path: z.string(), volume: z.string(), read_only: z.boolean(), subdir: z.string(), state: z.string(),
+      })).optional().describe('Only when volumes were requested: each mount and its state.'),
     },
     // Not destructive (creates, doesn't mutate/destroy) but spends money and
     // provisions real infra reachable beyond this process.
@@ -1048,8 +1072,18 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           .then((s) => s.secrets.map((x) => ({ alias: x.alias, state: x.state })))
           .catch(() => undefined);
       }
+      // Mounts are read back the same way: best effort, the box exists either way.
+      let mounts: Array<{ mount_path: string; volume: string; read_only: boolean; subdir: string; state: string }> | undefined;
+      if (a.volumes && Object.keys(a.volumes).length) {
+        mounts = await new Sandbox(client, sbx.id).volumes.list()
+          .then((ms) => ms.map((m) => ({ mount_path: m.mount_path, volume: m.volume_name || m.volume_id, read_only: !!m.read_only, subdir: m.subdir || '/', state: m.state })))
+          .catch(() => undefined);
+      }
       const lines = [`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}`,
         `[${lifecycle}]`];
+      if (mounts?.length) {
+        lines.push(`[volumes: ${mounts.map((m) => `${m.volume}${m.subdir !== '/' ? `:${m.subdir}` : ''} at ${m.mount_path}${m.read_only ? ' (ro)' : ''} ${m.state}`).join(', ')}]`);
+      }
       if (attached?.length) {
         lines.push(`[secrets: ${attached.map((x) => `${x.alias}=${x.state}`).join(', ')} — the guest holds none of them; `
           + `'arming' means the host has not leased them yet, retry the request rather than reconfiguring]`);
@@ -1060,6 +1094,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           sandbox_id: sbx.id, name: st.name ?? null, state: st.state, type: a.type,
           template: a.template, auto_stop_minutes: a.auto_stop_minutes, region,
           ...(attached ? { secrets: attached } : {}),
+          ...(mounts ? { mounts } : {}),
         },
       };
     } catch (e) {
@@ -1784,8 +1819,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // writable with no sandbox running. Under --confine-sandbox none of them are
   // registered (they reach storage outside the confined box); the two
   // sandbox_volume_* tools stay, since they only touch the confined box's own
-  // mounts. Bulk bytes are deliberately not an MCP concern: volume_read is
-  // capped at 1 MiB of text, and large data moves with `pt vol cp`.
+  // mounts. Bulk bytes are deliberately not an MCP concern: volume_read pages
+  // through a file 50 KB at a time, and large data moves with `pt vol cp`.
   const canVolumeRegister = (p: Permission) => enabled(p) && !confined;
   const volumeRef = z.string().min(1).max(63).describe('Volume name or id (vol_…), from volume_list.');
   const volPath = z.string().min(1).max(4096).regex(/^\//, 'absolute path').describe('Absolute path inside the volume, e.g. /data/a.txt.');
@@ -1812,7 +1847,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   };
   const openVol = (v: string): Promise<Volume> => client.volumes.get(v);
   const volLine = (v: Volume) =>
-    `${v.name.padEnd(24)} ${v.id}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
+    `${v.name.padEnd(24)} ${v.id}  ${v.syncMode}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
 
   if (canVolumeRegister('read')) server.registerTool('volume_list', {
     title: 'List volumes',
@@ -1822,7 +1857,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: { limit: z.number().int().min(1).max(200).default(50) },
     outputSchema: {
       volumes: z.array(z.object({
-        id: z.string(), name: z.string(), head_commit_id: z.string().nullable(),
+        id: z.string(), name: z.string(), head_commit_id: z.string().nullable(), sync_mode: z.string(),
         file_count: z.number().nullable(), logical_bytes: z.number().nullable(), live_mounts: z.number().nullable(),
       })),
       next_cursor: z.string().nullable(),
@@ -1832,7 +1867,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     try {
       const page = await client.volumes.list({ limit });
       const volumes = page.volumes.map((v) => ({
-        id: v.id, name: v.name, head_commit_id: v.headCommitId ?? null,
+        id: v.id, name: v.name, head_commit_id: v.headCommitId ?? null, sync_mode: v.syncMode,
         file_count: v.fileCount ?? null, logical_bytes: v.logicalBytes ?? null, live_mounts: v.liveMounts ?? null,
       }));
       const lines = page.volumes.map(volLine);
@@ -1843,14 +1878,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume',
-    description: 'Create an empty named volume. Fails with volume_exists if the name is taken.',
-    inputSchema: { name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -') },
-    outputSchema: { id: z.string(), name: z.string() },
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. ' + VOLUME_SYNC_NOTE,
+    inputSchema: {
+      name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('drive (default): mounts sync on their own. git: mounts change only on commit and pull.'),
+    },
+    outputSchema: { id: z.string(), name: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name }) => {
+  }, async ({ name, sync_mode }) => {
     try {
-      const v = await client.volumes.create(name);
-      return { content: [text(`created volume ${v.name} (${v.id})`)], structuredContent: { id: v.id, name: v.name } };
+      const v = await client.volumes.create(name, sync_mode ? { syncMode: sync_mode } : undefined);
+      return { content: [text(`created volume ${v.name} (${v.id}, ${v.syncMode} mode)`)], structuredContent: { id: v.id, name: v.name, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
   });
 
@@ -1864,35 +1902,56 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume, missing_ok }) => {
     try {
-      await client.volumes.delete(volume, { missingOk: missing_ok });
+      await client.volumes.delete(volume);
       return { content: [text(`deleted volume ${volume}`)], structuredContent: { volume, deleted: true } };
-    } catch (e) { return errResult(e); }
+    } catch (e) {
+      // missing_ok makes a missing volume a success, but not a deletion.
+      if (missing_ok && e instanceof PlatinumError && e.code === 'volume_not_found') {
+        return { content: [text(`volume ${volume} does not exist; nothing was deleted`)], structuredContent: { volume, deleted: false } };
+      }
+      return errResult(e);
+    }
   });
 
   if (canVolumeRegister('read')) server.registerTool('volume_ls', {
     title: 'List volume files',
-    description: 'List a directory in a volume (no sandbox needed). `at` reads an older commit or tag.',
+    description:
+      'List a directory in a volume (no sandbox needed), one page at a time. `at` reads an older commit or tag. '
+      + 'When next_cursor is set, call again with cursor=next_cursor and at=commit_id to read the rest of the same version.',
     inputSchema: {
       volume: volumeRef,
       path: volPath.default('/'),
       recursive: z.boolean().default(false),
       at: refSchema.optional(),
+      limit: z.number().int().min(1).max(1000).default(500).describe('Entries per page.'),
+      cursor: z.string().min(1).max(4096).optional().describe('next_cursor from the previous page.'),
     },
     outputSchema: {
       entries: z.array(z.object({ path: z.string(), type: z.string(), size: z.number(), mtime: z.number() })),
-      shown: z.number().int(), total: z.number().int(),
+      next_cursor: z.string().nullable(), commit_id: z.string(),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ volume, path, recursive, at }) => {
+  }, async ({ volume, path, recursive, at, limit, cursor }) => {
     try {
       const v = await openVol(volume);
-      const all = await v.files.list(path, { recursive, at });
-      const capped = capList(all, 500);
-      const lines = capped.items.map((e) => `${e.type === 'dir' ? 'd' : e.type === 'symlink' ? 'l' : '-'} ${String(e.type === 'dir' ? '' : e.size).padStart(12)}  ${e.path}`);
-      if (capped.truncated) lines.unshift(`[showing 500 of ${capped.total} entries — list a narrower path]`);
+      const page = await v.files.listPage(path, { recursive, at, limit, cursor });
+      const line = (e: { type: string; size: number; path: string }) =>
+        `${e.type === 'dir' ? 'd' : e.type === 'symlink' ? 'l' : e.type === 'file' ? '-' : '?'} ${String(e.type === 'dir' ? '' : e.size).padStart(12)}  ${e.path}`;
+      // Stay inside the text budget. The cursor is the last path shown, so a
+      // page cut short here resumes exactly where it stopped.
+      const entries: typeof page.entries = [];
+      const lines: string[] = [];
+      let bytes = 0;
+      for (const e of page.entries) {
+        const l = line(e);
+        if (entries.length && bytes + l.length + 1 > MAX_TEXT_BYTES) break;
+        entries.push(e); lines.push(l); bytes += l.length + 1;
+      }
+      const nextCursor = entries.length < page.entries.length ? entries[entries.length - 1].path : page.nextCursor;
+      if (nextCursor) lines.push(`[more entries: call volume_ls again with cursor="${nextCursor}" and at="${page.commitId}"]`);
       return {
-        content: [text(lines.length ? lines.join('\n') : `(empty: ${volume}:${path})`)],
-        structuredContent: { entries: capped.items, shown: capped.items.length, total: capped.total },
+        content: [text(entries.length ? lines.join('\n') : `(empty: ${volume}:${path})`)],
+        structuredContent: { entries, next_cursor: nextCursor, commit_id: page.commitId },
       };
     } catch (e) { return errResult(e); }
   });
@@ -1900,29 +1959,67 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (canVolumeRegister('read')) server.registerTool('volume_read', {
     title: 'Read volume file',
     description:
-      'Read a UTF-8 text file from a volume (no sandbox needed). Refuses files over 1 MiB and binary '
-      + 'files — move those with `pt vol cp NAME:/path ./local`. `at` reads an older commit or tag.',
-    inputSchema: { volume: volumeRef, path: volPath, at: refSchema.optional() },
-    outputSchema: { path: z.string(), size: z.number(), content: z.string(), commit_id: z.string().nullable() },
+      `Read a file from a volume (no sandbox needed), at most ${VOLUME_READ_MAX} bytes per call from \`offset\`; `
+      + 'when next_offset is set, call again with offset=next_offset to read on. UTF-8 text comes back as text; '
+      + 'anything else (NUL bytes, invalid UTF-8) comes back base64-encoded with encoding: "base64". '
+      + '`at` reads an older commit or tag. Move large files with `pt vol cp NAME:/path ./local`.',
+    inputSchema: {
+      volume: volumeRef, path: volPath, at: refSchema.optional(),
+      offset: z.number().int().min(0).default(0).describe('Byte offset to start at.'),
+      length: z.number().int().min(1).max(VOLUME_READ_MAX).default(VOLUME_READ_MAX).describe('Bytes to read.'),
+    },
+    outputSchema: {
+      path: z.string(), size: z.number(), offset: z.number(), next_offset: z.number().nullable(),
+      encoding: z.enum(['utf-8', 'base64']), content: z.string(), commit_id: z.string().nullable(),
+    },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ volume, path, at }) => {
+  }, async ({ volume, path, at, offset, length }) => {
     try {
       const v = await openVol(volume);
       const st = await v.files.stat(path, { at });
       if (st.type !== 'file') return errText(`${volume}:${path} is a ${st.type}, not a file — use volume_ls for directories.`);
-      if (st.size > 1_048_576) {
-        return errText(`${volume}:${path} is ${st.size} bytes; volume_read returns at most 1 MiB of text. `
-          + `Copy it out with \`pt vol cp ${volume}:${path} ./\`, or mount the volume and read a slice with run_command.`);
+      // Every window reads the commit the stat saw, so size and bytes agree.
+      const pin = st.commit_id ?? at;
+      const start = Math.min(offset, st.size);
+      // 6 extra bytes: up to 3 of a character the offset lands inside (skipped),
+      // and up to 3 more to finish the window's last character.
+      const want = Math.min(length + 6, st.size - start);
+      const buf = want > 0 ? await v.files.readBytes(path, { at: pin, range: { offset: start, length: want } }) : new Uint8Array(0);
+      // Text when the window is NUL-free UTF-8 (a character split by the window
+      // edge is left for the neighbouring window, and one wider than `length`
+      // is taken whole); base64 otherwise. Only the window itself is judged,
+      // never the lookahead past it.
+      const w = utf8Window(buf, 0, length);
+      let content = '';
+      let binary = start === 0 && w.startAdjusted;
+      if (!binary) {
+        const win = buf.subarray(w.start, w.end);
+        binary = win.includes(0);
+        if (!binary) {
+          try { content = new TextDecoder('utf-8', { fatal: true }).decode(win); } catch { binary = true; }
+        }
       }
-      // Read the commit the stat saw, so size check and bytes agree.
-      const bytes = await v.files.readBytes(path, { at: st.commit_id ?? at });
-      let content: string;
-      try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-      catch { return errText(`${volume}:${path} is not UTF-8 text (binary). Copy it out with \`pt vol cp ${volume}:${path} ./\`.`); }
-      const capped = capBytes(content, MAX_TEXT_BYTES);
+      let body: Uint8Array; let from: number; let end: number;
+      if (binary) {
+        body = buf.subarray(0, Math.min(length, buf.length));
+        from = start;
+        end = start + body.length;
+        content = Buffer.from(body).toString('base64');
+      } else {
+        body = buf.subarray(w.start, w.end);
+        from = start + w.start;
+        end = start + w.end;
+      }
+      const next = end < st.size ? end : null;
+      const lines = [content];
+      if (binary) lines.unshift(`[binary: ${body.length} bytes from offset ${from}, base64-encoded]`);
+      else if (from !== offset && from < st.size) lines.unshift(`[offset ${offset} was mid-character; text starts at byte ${from}]`);
+      if (next !== null) lines.push(`\n[${st.size - end} more bytes: call volume_read with offset=${next}]`);
       return {
-        content: [text(capped.text + truncationNote(capped, 'mount the volume and read a slice with run_command'))],
-        structuredContent: { path, size: st.size, content: capped.text, commit_id: st.commit_id ?? null },
+        content: [text(lines.join('\n'))],
+        structuredContent: {
+          path, size: st.size, offset: from, next_offset: next, encoding: binary ? 'base64' : 'utf-8', content, commit_id: st.commit_id ?? null,
+        },
       };
     } catch (e) { return errResult(e); }
   });
@@ -1931,17 +2028,30 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Write volume file',
     description:
       'Write a text file into a volume as one commit (no sandbox needed). Missing parent directories are '
-      + 'created. Running sandboxes see it after their next pull. overwrite=false refuses an existing path.',
+      + "created. Mounted sandboxes take it in on their own in a drive-mode volume, and after their next pull in a "
+      + 'git-mode one. overwrite=false refuses an existing path; overwrite=true replaces a file, and never a directory '
+      + "(write to a path inside it instead).",
     inputSchema: {
       volume: volumeRef, path: volPath,
-      content: z.string().max(1_048_576).describe('UTF-8 text, at most 1 MiB.'),
+      content: z.string().max(VOLUME_WRITE_MAX).describe('UTF-8 text, at most 1 MiB once encoded.'),
       overwrite: z.boolean().default(true),
     },
     outputSchema: { path: z.string(), size: z.number(), ...commitShape },
     annotations: { destructiveHint: true, idempotentHint: true },
   }, async ({ volume, path, content, overwrite }) => {
+    if (path.endsWith('/')) return errText(`${path} ends in "/": volume_write needs a file path (e.g. ${path}notes.txt).`);
+    const size = new TextEncoder().encode(content).byteLength;
+    if (size > VOLUME_WRITE_MAX) {
+      return errText(`content is ${size} bytes as UTF-8; volume_write takes at most ${VOLUME_WRITE_MAX}. `
+        + `Split it, or copy the file in with \`pt vol cp ./file ${volume}:${path}\`.`);
+    }
     try {
       const v = await openVol(volume);
+      // A directory at the path would be replaced by the file: refuse that outright.
+      if (overwrite) {
+        const st = await v.files.stat(path).catch(() => null);
+        if (st?.type === 'dir') return errText(`${volume}:${path} is a directory; write to a path inside it (e.g. ${path}/notes.txt).`);
+      }
       const r = await v.files.write(path, content, { overwrite });
       return { content: [text(commitLines(`wrote ${volume}:${path} (${r.size} bytes)`, r).join('\n'))], structuredContent: { path, size: r.size, ...commitOut(r) } };
     } catch (e) { return errResult(e); }
@@ -2009,7 +2119,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Restore volume version',
     description:
       "Make an earlier commit or tag the volume's head again. This is a NEW commit — the replaced head stays "
-      + 'in history, so a restore can itself be undone. Mounted sandboxes see it after sandbox_volume_pull.',
+      + 'in history, so a restore can itself be undone. Mounted sandboxes take it in on their own in a drive-mode '
+      + 'volume, and after sandbox_volume_pull in a git-mode one.',
     inputSchema: { volume: volumeRef, ref: refSchema },
     outputSchema: { volume: z.string(), head_commit_id: z.string(), restored: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
@@ -2043,8 +2154,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   const mountHandle = async (sandboxId: string, mountPath: string) => {
     const sbx = new Sandbox(client, sandboxId);
     const want = mountPath.replace(/\/+$/, '') || '/';
-    const m = (await sbx.volumes.list()).find((x) => x.mount_path === want);
-    return sbx.volumes.get(m?.id ?? mountPath);
+    const all = await sbx.volumes.list();
+    const m = all.find((x) => x.mount_path === want);
+    if (!m) throw new MountMissing(sandboxId, want, all.map((x) => x.mount_path));
+    return sbx.volumes.get(m.id);
   };
 
   if (enabled('write')) server.registerTool('sandbox_volume_commit', {
@@ -2052,8 +2165,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     description:
       "Commit a mounted volume's changes now and wait until they are durable. Mounts also commit on their "
       + 'own every few seconds and when the sandbox stops; call this when another sandbox must see the '
-      + 'writes right away. If someone else committed meanwhile, changes merge per file (last writer wins) '
-      + 'and the result lists what was replaced.',
+      + 'writes right away. If someone else committed meanwhile, changes merge per file: in a git-mode volume the '
+      + 'last writer wins and the result lists what was replaced; a drive-mode volume keeps both versions of a file '
+      + 'two writers changed.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id. Omit to use the default sandbox.'),
       mount_path: mountPathSchema,
@@ -2070,14 +2184,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         content: [text([...notes.map((n) => `[${n}]`), ...commitLines(`committed ${mount_path}`, r)].join('\n'))],
         structuredContent: { sandbox_id: id, mount_path, ...commitOut(r) },
       };
-    } catch (e) { return toolError(e, id); }
+    } catch (e) { return e instanceof MountMissing ? errText(e.message) : toolError(e, id); }
   });
 
   if (enabled('write')) server.registerTool('sandbox_volume_pull', {
     title: 'Pull latest into a sandbox volume mount',
     description:
       "Commit the mount's pending changes, then switch it to the volume's latest head so the sandbox sees "
-      + 'what others committed. Fails with volume_busy (listing the processes) while any process holds a '
+      + 'what others committed (a drive-mode mount also does this on its own every few seconds). Fails with volume_busy (listing the processes) while any process holds a '
       + 'file open or has its working directory on the mount — stop them or cd out, then retry.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id. Omit to use the default sandbox.'),
@@ -2098,7 +2212,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         content: [text(lines.join('\n'))],
         structuredContent: { sandbox_id: id, mount_path, mounted_commit_id: r.mounted_commit_id, generation: r.generation },
       };
-    } catch (e) { return toolError(e, id); }
+    } catch (e) { return e instanceof MountMissing ? errText(e.message) : toolError(e, id); }
   });
 
   return server;

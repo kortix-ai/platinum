@@ -21,7 +21,7 @@
 // NODE_ENV, and no off switch to misconfigure.
 
 import { rateCheck, rateLimitIp, noteRateDenial } from './rateLimit';
-import { isDashboardOrigin } from './dashboardOrigins';
+import { dashboardCorsHeaders } from './dashboardOrigins';
 import { brakeShed, spreadRetryAfterSeconds } from './sheddingBrake';
 
 // Exact path. Compared with ===, never a prefix, so no other route can be
@@ -87,12 +87,7 @@ function denied(req: Request, retryAfterS: number, reason: string): Response {
     // spreadRetryAfterSeconds in sheddingBrake.ts.
     'retry-after': String(spreadRetryAfterSeconds(retryAfterS)),
   };
-  const origin = req.headers.get('origin') ?? '';
-  if (origin && isDashboardOrigin(origin)) {
-    headers['access-control-allow-origin'] = origin;
-    headers['vary'] = 'Origin';
-    headers['access-control-allow-credentials'] = 'true';
-  }
+  Object.assign(headers, dashboardCorsHeaders(req.headers.get('origin')));
   return new Response(JSON.stringify({
     error: 'too many verification emails requested, try again shortly',
     code: 'rate_limited',

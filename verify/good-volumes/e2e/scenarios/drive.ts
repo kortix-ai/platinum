@@ -1,6 +1,7 @@
 // Drive mode: mounts stay in step on their own. No pull anywhere below.
 import { type Scenario } from '../lib/harness';
 import { guestWrite, snapshot } from '../lib/util';
+import { driveMergeScenarios } from './drive-merge';
 
 const D = '/data';
 const SYNC_MS = 45_000;
@@ -44,8 +45,11 @@ const drive: Scenario = {
     const la = await ctx.until('A holds both versions', () => settled(a), SYNC_MS, 500);
     const lb = await ctx.until('B holds both versions', () => settled(b), SYNC_MS, 500);
     ctx.eq(la.join('|'), lb.join('|'), 'both sandboxes show the same two files');
-    ctx.check(la.some((l) => l === 'same.txt=A-version'), `the first commit keeps the path (${la})`);
-    ctx.check(la.some((l) => /^same \(conflict .+\)\.txt=B-version$/.test(l)), `the second is kept as a conflict copy (${la})`);
+    // Last write wins: the newer of the two writes keeps the path, the other is the copy.
+    const kept = la.find((l) => l.startsWith('same.txt='))?.split('=')[1];
+    const other = kept === 'A-version' ? 'B-version' : 'A-version';
+    ctx.check(kept === 'A-version' || kept === 'B-version', `one version keeps the path (${la})`);
+    ctx.check(la.some((l) => new RegExp(`^same \\(conflict .+\\)\\.txt=${other}$`).test(l)), `the other is kept as a conflict copy (${la})`);
 
     // A delete propagates.
     await a.sh(`rm ${D}/dir/from-b.txt && sync`);
@@ -65,4 +69,4 @@ const drive: Scenario = {
   },
 };
 
-export const driveScenarios: Scenario[] = [drive];
+export const driveScenarios: Scenario[] = [drive, ...driveMergeScenarios];

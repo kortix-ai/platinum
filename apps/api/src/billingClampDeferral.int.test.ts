@@ -21,17 +21,11 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { sampleUptime, MAX_SAMPLE_SECS } from './billing';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 
-// Written as a literal and set through a tolerant helper so this file still
-// LOADS against a build that predates the knob: the point of a regression test
-// is that its ASSERTIONS fail on the old behaviour, not that it cannot be
-// compiled against it.
 const MAX_ARREARS_KEY = 'billing.max_arrears_secs';
 async function setArrears(secs: number): Promise<void> {
-  try { await setConfig(MAX_ARREARS_KEY as any, secs, 'billingClampDeferral.int'); }
-  catch { /* key not in the registry on the baseline build */ }
-  await loadConfig();
+  __setPolicyForTest(K.MAX_ARREARS_SECS, secs);
 }
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -83,9 +77,10 @@ beforeAll(async () => {
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingClampDeferral.int');
-  await setConfig(K.CPU_PRICE, 9, 'billingClampDeferral.int');
-  await setConfig(K.RAM_PRICE, 3, 'billingClampDeferral.int');
+  __setPolicyForTest(K.CPU_PRICE, 9);
+  __setPolicyForTest(K.RAM_PRICE, 3);
   await setConfig(K.BILL_STORAGE, false, 'billingClampDeferral.int');
   await pg`DELETE FROM app_config WHERE key = ${K.BILLING_RESUME_AT}`;
   await loadConfig();
@@ -104,6 +99,7 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await cleanupOrg(pg, ORG);
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
+  __resetPolicyForTest();
   for (const row of configSnapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
