@@ -5255,10 +5255,17 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // loosely and group by RECOVERY, since that is the only thing the copy has to
   // get right. Authentication is the odd one out: it needs the customer back
   // on-session, which a background sweep can never be.
+  // A hold (an operator's pause, or a chargeback) is not the customer's to
+  // lift: the server refuses the re-enable, so the card offers no button.
+  const onHold     = /^(admin|dispute):/.test(suspended);
   const needsAuth  = /authenticat|requires?_action|3ds|sca/i.test(suspended);
   const cardIssue  = /declin|card_error|insufficient|expired|incorrect|card (missing|removed|unavailable|gone)|not be set up|no saved card/i.test(suspended);
   const cappedOut  = /cap|attempt|cooldown/i.test(suspended);
-  const suspendedFix = needsAuth
+  const suspendedFix = onHold
+    ? (suspended.startsWith('dispute:')
+        ? 'A payment on this account was disputed, so automatic top-ups are on hold. Contact support to turn them back on.'
+        : 'Automatic top-ups are on hold for this account. Contact support to turn them back on.')
+    : needsAuth
     ? 'Your bank wants the card authenticated, which a background charge can never do. Add the card again under Payment methods (Stripe authenticates it as you add it), then turn auto top-up back on.'
     : cardIssue
       ? 'The card could not be charged, so we stopped retrying it. Add a working card under Payment methods, make it the default, then turn auto top-up back on.'
@@ -5569,7 +5576,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       // Both actions, always. The copy tells a card-problem customer to fix
       // the card THEN turn auto top-up back on; offering only the card link
       // left no way back short of deactivating and activating again.
-      h('div', { className: 'flex flex-wrap gap-2 mt-2.5' },
+      !onHold && h('div', { className: 'flex flex-wrap gap-2 mt-2.5' },
         (needsAuth || cardIssue) && h('button', { type: 'button', onClick: focusCards, className: 'btn-secondary' }, 'Go to payment methods'),
         h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-secondary' },
           atBusy ? 'saving…' : 'Turn auto top-up back on'),

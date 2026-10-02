@@ -122,11 +122,15 @@ function volumeErrorMessage(e: unknown): string | null {
       return `Volume is busy — it is mounted by a sandbox. Detach it or delete that sandbox first. ${e.message}`;
     }
     case 'path_exists':
-      return `Path already exists — pass overwrite: true to replace it. ${e.message}`;
+      return `Something already exists at the destination. Check it with volume_ls before choosing: `
+        + `overwrite: true REPLACES it, and if it is a directory the whole directory and everything in it `
+        + `is replaced. To put the source inside a directory, name the full destination path (dir/name). ${e.message}`;
     case 'not_a_directory':
+      return `Not a directory: that path, or one of its parents, is a file. Check the parent with volume_ls. ${e.message}`;
     case 'not_a_file':
+      return `Not a file: that path is a directory or a symlink. List it with volume_ls. ${e.message}`;
     case 'directory_not_empty':
-      return `${e.code.replace(/_/g, ' ')}: ${e.message} — check the path with volume_ls (a non-empty directory needs recursive: true).`;
+      return `The directory is not empty: pass recursive: true to remove it and everything in it. ${e.message}`;
     case 'read_only_mount':
       return `That mount is read-only, so it has nothing to commit. ${e.message}`;
     case 'quota_exceeded':
@@ -138,9 +142,27 @@ function volumeErrorMessage(e: unknown): string | null {
     case 'commit_failed':
       return `Commit failed after automatic retries; it is safe to call again in a few seconds — the changes `
         + `stay on the mount. ${e.message}`;
+    case 'commit_not_found':
+      return `Commit or tag not found in this volume. A ref is a commit id (vc_…), a tag, or head: list them with volume_history. ${e.message}`;
+    case 'tag_not_found':
+      return `Tag not found in this volume. List versions with volume_history. ${e.message}`;
+    case 'mount_not_found':
+      return `No volume is mounted at that path in this sandbox (the sandbox exists). Check the mount path you gave at sandbox_create. ${e.message}`;
     case 'path_not_found':
       if (/\/v1\/volumes\//.test(e.message)) return `Path not found in the volume — check it with volume_ls. ${e.message}`;
       return null;
+  }
+  // A plain 404 on a volume route is about the thing the route names: a commit
+  // or tag, a tag, or a mount. The sandbox itself answers sandbox_not_found.
+  if (e.status === 404 && /\/volumes\b/.test(e.message)) {
+    const detail = String(body.error ?? body.message ?? '');
+    if (/^commit\b/i.test(detail)) {
+      return `Commit or tag not found in this volume. A ref is a commit id (vc_…), a tag, or head: list them with volume_history. ${e.message}`;
+    }
+    if (/^tag\b/i.test(detail)) return `Tag not found in this volume. List versions with volume_history. ${e.message}`;
+    if (/^mount\b/i.test(detail)) {
+      return `No volume is mounted at that path in this sandbox (the sandbox exists). Check the mount path you gave at sandbox_create. ${e.message}`;
+    }
   }
   return null;
 }

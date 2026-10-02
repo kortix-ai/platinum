@@ -25,7 +25,7 @@ import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
-import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
+import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
 import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
@@ -1025,6 +1025,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // An operator's or a chargeback's HOLD is not the customer's to lift: turning
+    // auto top-up back on here used to clear it, and the next sweep charged.
+    if (body.enabled && acct.autoTopupSuspendedAt && isAutoTopupHold(acct.autoTopupSuspendedReason)) {
+      return err(c, 409, 'auto_topup_on_hold', String(acct.autoTopupSuspendedReason).startsWith('dispute:')
+        ? 'A payment on this account was disputed, so automatic top-ups are on hold. Contact support to turn them back on.'
+        : 'Automatic top-ups are on hold for this account. Contact support to turn them back on.');
+    }
     await setAutoTopup(auth.orgId, body.enabled, thresholdMicros, amountMicros);
     // An explicit enable is the customer saying "I fixed it" — clear the circuit
     // breaker and release any attempt stuck in requires_action, which would
@@ -1095,59 +1102,75 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       usage_limit_usd: z.number().positive().max(MAX_LIMIT_USD).nullable().optional(),
       usage_alert_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
     }).parse(await c.req.json());
-    // `undefined` means "leave unchanged"; `null` means "clear". Read current
-    // values so a PUT touching only one field doesn't wipe the other.
+    // `undefined` means "leave unchanged"; `null` means "clear". The unchanged
+    // field is read from the row UNDER the lock below: read before it, a
+    // limit-only PUT racing an alert-only PUT wrote the other field back from a
+    // stale copy and one of the two changes vanished (reproduced 40/40).
     const cur = await getUsageLimits(auth.orgId);
-    const limitMicros = body.usage_limit_usd === undefined
-      ? cur.usageLimitMicros
-      : (body.usage_limit_usd === null ? null : Math.round(body.usage_limit_usd * 1_000_000));
-    let alertMicros = body.usage_alert_usd === undefined
-      ? cur.usageAlertMicros
-      : (body.usage_alert_usd === null ? null : Math.round(body.usage_alert_usd * 1_000_000));
-    // The soft alert has to sit BELOW the hard limit or it is dead config: the
-    // spend gate 402s every spend-increasing request once spend reaches the hard
-    // limit, so spend can never climb to an alert at or above it and the one
-    // informational alert email never fires. (The 50/80/90/100%-of-limit
-    // threshold emails are a separate mechanism and still fire — this is only
-    // about the soft alert.) A cleared limit (null) means no limit, so there is
-    // no invariant to hold.
-    let alertClamped = false;
-    if (limitMicros != null && alertMicros != null && alertMicros >= limitMicros) {
-      if (body.usage_alert_usd !== undefined) {
-        // The caller named this alert in THIS request: refuse, rather than
-        // accept a value that can never do anything and say nothing about it.
-        return err(c, 400, 'bad_request',
-          `usage_alert_usd ($${(alertMicros / 1_000_000).toFixed(2)}) must be below usage_limit_usd ` +
-          `($${(limitMicros / 1_000_000).toFixed(2)}) — spend-increasing requests are blocked at the hard ` +
-          'limit, so an alert at or above it can never fire');
+    const resolveLimits = (stored: { limit: number | null; alert: number | null }) => {
+      const limitMicros = body.usage_limit_usd === undefined
+        ? stored.limit
+        : (body.usage_limit_usd === null ? null : Math.round(body.usage_limit_usd * 1_000_000));
+      let alertMicros = body.usage_alert_usd === undefined
+        ? stored.alert
+        : (body.usage_alert_usd === null ? null : Math.round(body.usage_alert_usd * 1_000_000));
+      // The soft alert has to sit BELOW the hard limit or it is dead config: the
+      // spend gate 402s every spend-increasing request once spend reaches the hard
+      // limit, so spend can never climb to an alert at or above it and the one
+      // informational alert email never fires. (The 50/80/90/100%-of-limit
+      // threshold emails are a separate mechanism and still fire — this is only
+      // about the soft alert.) A cleared limit (null) means no limit, so there is
+      // no invariant to hold.
+      let alertClamped = false;
+      if (limitMicros != null && alertMicros != null && alertMicros >= limitMicros) {
+        if (body.usage_alert_usd !== undefined) {
+          // The caller named this alert in THIS request: refuse, rather than
+          // accept a value that can never do anything and say nothing about it.
+          return { error: 
+            `usage_alert_usd ($${(alertMicros / 1_000_000).toFixed(2)}) must be below usage_limit_usd ` +
+            `($${(limitMicros / 1_000_000).toFixed(2)}) — spend-increasing requests are blocked at the hard ` +
+            'limit, so an alert at or above it can never fire' };
+        }
+        // The caller changed only the limit; the offending alert is the STORED one
+        // they never mentioned (a limit moved either way can leave it stranded).
+        // Failing the limit change over it would block the more important edit, so
+        // clamp instead. 90% of the new limit is the highest
+        // of the existing 50/80/90/100% threshold steps that is still strictly
+        // below the limit, so the alert keeps firing ahead of the block and lands
+        // where the customer already gets a warning.
+        alertMicros = Math.floor(limitMicros * 0.9);
+        alertClamped = true;
       }
-      // The caller changed only the limit; the offending alert is the STORED one
-      // they never mentioned (a limit moved either way can leave it stranded).
-      // Failing the limit change over it would block the more important edit, so
-      // clamp instead. 90% of the new limit is the highest
-      // of the existing 50/80/90/100% threshold steps that is still strictly
-      // below the limit, so the alert keeps firing ahead of the block and lands
-      // where the customer already gets a warning.
-      alertMicros = Math.floor(limitMicros * 0.9);
-      alertClamped = true;
-    }
+      return { limitMicros, alertMicros, alertClamped };
+    };
     // Per-member caps are allocated against this org cap. Don't let the org cap
     // drop below what's already handed out — that would silently violate the
     // Σ(member caps) ≤ org cap invariant the per-user endpoint enforces.
     // Same advisory lock the per-member endpoint takes, so lowering the org cap
     // and allocating against it are mutually exclusive rather than interleaved.
-    const conflict = await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'spend-caps:' + auth.orgId}))`);
-      if (limitMicros != null) {
+      const [row] = await tx.execute(sql`
+        SELECT usage_limit_micros, usage_alert_micros FROM credit_accounts WHERE org_id = ${auth.orgId}
+      `) as any[];
+      const r = resolveLimits({
+        // A stored 0 means "no limit" (effectiveHardLimit), inlined like below.
+        limit: Number(row?.usage_limit_micros) > 0 ? Number(row.usage_limit_micros) : null,
+        alert: row?.usage_alert_micros == null ? null : Number(row.usage_alert_micros),
+      });
+      if ('error' in r) return { error: r.error as string };
+      if (r.limitMicros != null) {
         const allocated = await sumUserLimitMicros(auth.orgId, tx as any);
-        if (allocated > limitMicros) {
-          return `org limit below allocated per-member caps — $${(allocated / 1_000_000).toFixed(2)} is already allocated; raise members' caps down first`;
+        if (allocated > r.limitMicros) {
+          return { error: `org limit below allocated per-member caps — $${(allocated / 1_000_000).toFixed(2)} is already allocated; raise members' caps down first` };
         }
       }
-      await setUsageLimits(auth.orgId, limitMicros, alertMicros, tx as any);
-      return null;
+      await setUsageLimits(auth.orgId, r.limitMicros, r.alertMicros, tx as any);
+      return r;
     });
-    if (conflict) return err(c, 400, 'bad_request', conflict);
+    if ('error' in outcome) return err(c, 400, 'bad_request', String(outcome.error));
+    const { limitMicros, alertMicros, alertClamped } = outcome;
+
     // Refresh the gate outside the transaction, for the same reason as above.
     await refreshOrgOverLimit(auth.orgId);
     // Named action: "who changed this org's spend limit, and to what" is a

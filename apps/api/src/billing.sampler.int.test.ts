@@ -134,3 +134,21 @@ dbTest('a stopped sandbox bills no compute while flags.bill_storage is off', asy
   await sampleUptime();
   expect(await uptimeRows(id)).toBe(0);
 });
+
+dbTest('the sub-second remainder of a cycle is carried into the next cycle, not dropped', async () => {
+  // 60.7 s since the watermark: this cycle bills floor = 60 s. The compute
+  // watermark must advance by exactly those 60 s, leaving the 0.7 s to be billed
+  // later; jumping to the sample instant dropped it every cycle (~0.45% of all
+  // metered compute, measured).
+  const id = await seed({ anchorSecsAgo: 60.7 });
+  const [before] = await pg!`SELECT billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  await sampleUptime();
+  const [after] = await pg!`SELECT billed_through FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  const billed = await cpuSecs(id);
+  const advancedMs = new Date(after.billed_through).getTime() - new Date(before.billed_through).getTime();
+  expect(billed % CPU).toBe(0);
+  // Exactly the billed seconds (+1 ms when the stored anchor had a truncated
+  // sub-millisecond, which settledThroughMs rounds past on purpose).
+  expect(advancedMs).toBeGreaterThanOrEqual((billed / CPU) * 1000);
+  expect(advancedMs).toBeLessThanOrEqual((billed / CPU) * 1000 + 1);
+});

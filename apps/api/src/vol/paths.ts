@@ -29,9 +29,18 @@ export function validVolumeName(name: unknown): name is string {
   return !lower.startsWith('vol_') && !lower.startsWith('tmp-') && lower !== 'limits';
 }
 
+/**
+ * A tag name. Refs resolve as `head` (any case), then a commit id, then a
+ * tag, so a tag spelled like either of the first two could never be read
+ * back: `head` in any case and the commit-id prefix `vc_` are refused.
+ */
 export function validTagName(name: unknown): name is string {
-  return typeof name === 'string' && TAG_RE.test(name) && name !== 'head';
+  if (typeof name !== 'string' || !TAG_RE.test(name)) return false;
+  const lower = name.toLowerCase();
+  return lower !== 'head' && !lower.startsWith('vc_');
 }
+
+export const TAG_NAME_RULE = 'tag must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$, must not be "head" in any case, and must not start with vc_ (the commit-id prefix)';
 
 const MAX_COMPONENT = 255;
 const MAX_PATH = 4096;

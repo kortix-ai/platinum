@@ -495,3 +495,82 @@ func TestL1JoinerRefetchesAfterSharedFailure(t *testing.T) {
 		t.Fatalf("demand read after a failed shared readahead: %v", err)
 	}
 }
+
+// A read-only view takes a catch-up's writes but is never committed. After a
+// stop that saved the guest's memory its overlay is kept (only it can back
+// the resume); any other close, or a discard of the kept one, drops it.
+func TestReadOnlyViewKeepsItsOverlayOnlyForAResume(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		m := newTestMount(t, 4*BlockSize)
+		m.st.ReadOnly, m.st.LocalWrites = true, true
+		m.startLoop()
+		if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.writeAt(context.Background(), []byte("from head"), 2*UnitSize); err != nil {
+			t.Fatalf("a view refused a write: %v", err)
+		}
+		if _, err := m.Commit(context.Background(), nil, CommitOpts{Reason: "api"}); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("commit of a view = %v, want read_only_mount", err)
+		}
+		if err := m.Close(context.Background(), CloseOpts{KeepView: keep}); err != nil {
+			t.Fatal(err)
+		}
+		_, statErr := os.Stat(filepath.Join(m.dir, "state.json"))
+		if !keep {
+			if statErr == nil {
+				t.Fatal("a view closed without a resume kept its overlay")
+			}
+			continue
+		}
+		if st := readState(t, m.dir); statErr != nil || !st.Closed || !st.Synced || !st.LocalWrites {
+			t.Fatalf("kept view state: %+v (%v)", st, statErr)
+		}
+		// The resume reloads it with its overlay and a writable device.
+		got, err := m.d.load(m.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 9)
+		if err := got.readAt(context.Background(), buf, 2*UnitSize); err != nil || string(buf) != "from head" {
+			t.Fatalf("kept overlay: %q %v", buf, err)
+		}
+		if !got.st.writable() || got.ls.Load().active == nil {
+			t.Fatal("a reloaded view has no writable layer")
+		}
+		got.closeFiles()
+		// Its sandbox is gone: the discard drops what was kept.
+		if err := m.Close(context.Background(), CloseOpts{Discard: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(m.dir, "state.json")); err == nil {
+			t.Fatal("a discarded kept view is still on disk")
+		}
+	}
+}
+
+// A view's catch-up says what it moves toward before it writes, durably, so
+// one that stops part way (even with the host-agent) is retraced by the
+// next; the one that finishes clears it.
+func TestReadOnlyViewRemembersAnUnfinishedCatchUp(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.ReadOnly, m.st.LocalWrites = true, true
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+		t.Fatal(err)
+	}
+	b, c := CommitRef{CommitID: "vc_b"}, CommitRef{CommitID: "vc_c"}
+	for _, ref := range []CommitRef{b, b} {
+		if err := m.AddToward(ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readState(t, m.dir).Toward; len(got) != 1 || got[0].CommitID != "vc_b" || len(m.Info().Toward) != 1 {
+		t.Fatalf("toward on disk: %+v", got)
+	}
+	if err := m.SetMounted(c); err != nil {
+		t.Fatal(err)
+	}
+	if st := readState(t, m.dir); len(st.Toward) != 0 || st.MountedCommit.CommitID != "vc_c" {
+		t.Fatalf("after the catch-up: %+v", st)
+	}
+}

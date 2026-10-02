@@ -1,0 +1,85 @@
+name: Deploy Cache Nodes
+run-name: cache-roll:${{ inputs.roll_token }}:${{ inputs.node_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Cache environment
+        type: choice
+        options: [Development, Staging, Production]
+        default: Development
+        required: true
+      node_id:
+        description: Registered cache-node ID (blank rolls all configured cache nodes)
+        required: false
+      roll_token:
+        description: Control-plane correlation token (leave blank for manual runs)
+        required: false
+
+permissions:
+  contents: read
+concurrency:
+  group: deploy-cache-nodes-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  roll:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate release lane and resolve protected targets
+        id: targets
+        env:
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+          DEPLOY_REF: ${{ github.ref }}
+          CACHE_NODES: ${{ vars.CACHE_NODES }}
+          CACHE_NODE_ID: ${{ inputs.node_id }}
+        run: bash infra/scripts/resolve-cache-deploy-targets.sh >> "$GITHUB_OUTPUT"
+      - name: Configure authenticated SSH
+        env:
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.CACHE_KNOWN_HOSTS }}
+          TARGETS: ${{ steps.targets.outputs.targets }}
+        run: |
+          set -euo pipefail
+          [ -n "$DEPLOY_KEY" ] && [ -n "$KNOWN_HOSTS" ] || {
+            echo '::error::CP_DEPLOY_SSH_KEY and protected CACHE_KNOWN_HOSTS are required'; exit 1;
+          }
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<'SSH'
+          Host *
+            User ubuntu
+            IdentityFile ~/.ssh/deploy
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 15
+          SSH
+          chmod 600 ~/.ssh/deploy ~/.ssh/known_hosts ~/.ssh/config
+          for target in $TARGETS; do
+            ssh-keygen -F "$target" -f ~/.ssh/known_hosts >/dev/null || {
+              echo "::error::No protected SSH host-key pin for $target"; exit 1;
+            }
+            ssh "$target" true
+          done
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: hosts/host-agent/go.mod
+          cache-dependency-path: hosts/host-agent/go.sum
+      - name: Build and test cache agent
+        working-directory: hosts/host-agent
+        run: |
+          go test ./internal/regionalcache ./cmd/cache-agent
+          mkdir -p ../../dist
+          version="git:$(git rev-parse --short=12 HEAD)"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=$version" -o ../../dist/cache-agent ./cmd/cache-agent
+      - name: Roll cache nodes and verify readiness
+        env:
+          PT_CACHE_NODE_FLEET: ${{ steps.targets.outputs.targets }}
+        run: bash infra/deploy-cache-nodes.sh

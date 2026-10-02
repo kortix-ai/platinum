@@ -1217,6 +1217,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// held through the pause and snapshot, so the memory image and the final
 	// commit are the same point in time.
 	volPause := volQuiesceForPause(sandboxID)
+	defer volPause.release()
 	// I/O QUIESCE GATE (2026-09-17, sbx_01M2KN2… on prod ams-3; the full account
 	// is in stop_quiesce.go). Freeze the guest's root filesystem so the pause
 	// finds its block queue empty: a request in flight at snapshot time is a
@@ -1907,7 +1908,13 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			volAbortBoot(sandboxID)
 			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
 		}
-		volAfterBoot(context.Background(), sandboxID)
+		if refused := volAfterBoot(context.Background(), sandboxID, volBootFailStart); refused != nil && refused.mountFailed {
+			// Never run with an empty directory where a volume should be; the
+			// mounts are parked for the next start.
+			stopVMKeepDisk(sandboxID)
+			refused.closeDisks()
+			return "", fmt.Errorf("disk-only resume: %w", refused.CodedError)
+		}
 		_ = os.Remove(src)
 		// (Cold boot = fully-resident memory. startVM already reset the ondemand
 		// provenance for us — it owns that invariant for every cold-boot path.)
@@ -2104,6 +2111,14 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// ready inside the CP's window — start it inline now that the guest is up,
 	// same as restoreClone/restoreVM do. guestSyncClock corrects the frozen
 	// wall clock the restore leaves behind. Both best-effort.
+	// Before anything thaws: a volume the image should have mounted and does
+	// not must not leave the guest writing into its root disk in its place.
+	// The stop-snap stays for a retried /start, and the mounts are parked.
+	if err := volEnsureMountedAfterRestore(sandboxID, snapDir); err != nil {
+		stopVMKeepDisk(sandboxID)
+		volCloseAll(sandboxID, false)
+		return "", fmt.Errorf("resume: %w", err)
+	}
 	if meta.FsFrozen {
 		// The snapshot was taken with the root fs frozen (stop_quiesce.go). Thaw
 		// before anything that could write; the guest's own watchdog is the

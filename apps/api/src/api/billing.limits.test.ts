@@ -24,7 +24,15 @@ mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([]); } };
   // Σ(member caps) reads through the transaction executor; no rows == $0
   // allocated, so that check never interferes with the alert-vs-limit one.
-  const tx: any = { execute: async () => [] };
+  // The route re-reads the stored thresholds under its lock; answer that read
+  // from the same `stored` the getUsageLimits fake below serves.
+  const tx: any = {
+    execute: async (q: any) => {
+      if (!JSON.stringify(q).includes('usage_limit_micros')) return [];
+      const cur = (globalThis as any).__limitsStored();
+      return [{ usage_limit_micros: cur.usageLimitMicros, usage_alert_micros: cur.usageAlertMicros }];
+    },
+  };
   return {
     db: { select: () => chain, execute: async () => [], transaction: async (fn: any) => fn(tx) },
     sql: (s: any) => s, url: '',
@@ -32,6 +40,7 @@ mock.module('../db/client', () => {
 });
 
 mock.module('../credits', () => ({
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
   getAccount: async () => ({ balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null }),
   getLedger: async () => [],
   setAutoTopup: async () => {},
@@ -60,6 +69,7 @@ mock.module('../billing', () => ({
 let stored: { usageLimitMicros: number | null; usageAlertMicros: number | null } =
   { usageLimitMicros: null, usageAlertMicros: null };
 let writes: { limit: number | null; alert: number | null }[] = [];
+(globalThis as any).__limitsStored = () => stored;
 
 mock.module('../spendLimits', () => ({
   // the routes refresh the gate AFTER their transaction commits

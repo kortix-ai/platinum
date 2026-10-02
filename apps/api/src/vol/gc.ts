@@ -22,7 +22,7 @@ import { captureMessage } from '../observability';
 import { VolConflict, type CommitRecord } from './commits';
 import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
-import { notifyVol, subimageKey } from './events';
+import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, markHostMountsLost } from './mounts';
 import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
 import { eachLimit, sweepSharded, SweepAbort, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
@@ -503,6 +503,16 @@ export async function runReapers(): Promise<void> {
   await step('intents-of-deleted-volumes', () => db.execute(sql`
     UPDATE volume_commit_intents i SET state = 'expired', finished_at = now()
       FROM volumes v WHERE v.id = i.volume_id AND i.state = 'active' AND v.deleted_at IS NOT NULL`));
+  // A merge job of a deleted volume never runs (the dispatcher skips the
+  // volume), and a parked one kept paging and pinning its side commit. Both
+  // end as superseded: nothing of a deleted volume is at risk any more.
+  await step('merge-jobs-of-deleted-volumes', () => db.execute(sql`
+    UPDATE volume_merge_jobs j
+       SET state = 'failed', superseded_at = now(), finished_at = COALESCE(j.finished_at, now()),
+           error = CASE j.state WHEN 'pending' THEN 'the volume was deleted before this merge ran' ELSE j.error END
+      FROM volumes v
+     WHERE v.id = j.volume_id AND v.deleted_at IS NOT NULL
+       AND (j.state = 'pending' OR (j.state = 'failed' AND j.superseded_at IS NULL))`));
   await step('temp-volumes', reapTemporaryVolumes);
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`
@@ -522,11 +532,36 @@ export async function runReapers(): Promise<void> {
          AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
     `);
   });
+  await step('stuck-mount-commands', settleStuckMountCommands);
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);
   await step('commit-json', () => flushPendingCommitJson());
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
+}
+
+/**
+ * A mount left 'unmounting' or 'pulling' by a command that ended without
+ * telling it: the command reaper failed it past its visibility timeout (an
+ * agent restart, a host that went quiet), and nothing else moves the row.
+ * It stayed in that state for good, counted toward the sandbox's mount cap,
+ * and blocked the volume's delete. The device is still attached as far as
+ * anyone knows, so it goes back to mounted; a detach keeps its commandId, so
+ * the host's late 'unmounted' report (or the next stop's) still ends it.
+ */
+async function settleStuckMountCommands(): Promise<void> {
+  const rows = await db.execute(sql`
+    UPDATE volume_mounts m SET state = 'mounted', updated_at = now(),
+           error = CASE m.state WHEN 'unmounting' THEN 'the detach did not finish; detach again' ELSE 'the pull did not finish; pull again' END
+     WHERE m.unmounted_at IS NULL AND m.state IN ('unmounting', 'pulling')
+       AND m.updated_at < now() - interval '2 minutes'
+       AND NOT EXISTS (
+         SELECT 1 FROM host_commands c
+          WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull')
+            AND c.status IN ('pending', 'in_progress') AND c.payload->>'mountId' = m.id)
+    RETURNING m.id
+  `) as Array<{ id: string }>;
+  for (const r of rows) notifyVol(mountKey(r.id));
 }
 
 async function reapTemporaryVolumes(): Promise<void> {

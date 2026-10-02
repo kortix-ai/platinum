@@ -320,3 +320,51 @@ describe('percent-encoding cannot split the gate from Hono’s router', () => {
     expect(suspiciousScopePath('/v1/sandboxes/sbx_A/%74erminal')).toBe(true);
   });
 });
+
+// ── Mount-by-path: the one encoded segment the gate admits ──────────────────
+
+describe('a volume mount addressed by its encoded guest path', () => {
+  test('admits exactly /v1/sandboxes/<id>/volumes/%2F<path>[/commit|/pull]', () => {
+    for (const p of [
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata',
+      '/v1/sandboxes/sbx_01KY/volumes/%2fdata',
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fmnt%2Fmodels',
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata/commit',
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata/pull',
+    ]) expect(suspiciousScopePath(p)).toBe(false);
+  });
+  test('refuses every other encoded shape', () => {
+    for (const p of [
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata/%74erminal',   // a second encoded segment
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata/exec',         // an unknown suffix
+      '/v1/sandboxes/sbx%5F01KY/volumes/%2Fdata',            // encoded id
+      '/v1/sandboxes/sbx_01KY/%76olumes/%2Fdata',            // encoded literal
+      '/v1/sandboxes/sbx_01KY/volumes/data%2F',              // not an absolute path
+      '/v1/sandboxes/sbx_01KY/volumes/%2F%2525',             // double encoding
+      '/v1/sandboxes/sbx_01KY/volumes/%2F..%2Fetc',          // dot segment inside
+      '/v1/sandboxes/sbx_01KY/volumes/%2F%E0%A4%A',          // malformed escape
+    ]) expect(suspiciousScopePath(p)).toBe(true);
+  });
+  test('the router reaches the mount handler the gate graded, with the decoded path', async () => {
+    const app = new Hono();
+    const graded: string[] = [];
+    app.use('/v1/*', async (c: any, next: any) => {
+      const path = new URL(c.req.url).pathname;
+      if (suspiciousScopePath(path)) return c.text('REFUSED', 400);
+      const { resource, action } = requiredScope(c.req.method, path);
+      graded.push(`${resource}:${action}`);
+      return next();
+    });
+    app.get('/v1/sandboxes/:id/terminal', (c) => c.text('TERMINAL'));
+    app.post('/v1/sandboxes/:id/volumes/:mount/commit', (c) => c.text(`COMMIT ${c.req.param('mount')}`));
+    app.get('/v1/sandboxes/:id/volumes/:mount', (c) => c.text(`MOUNT ${c.req.param('mount')}`));
+    app.all('*', (c) => c.text('NOTFOUND', 404));
+    let res = await app.request('http://x/v1/sandboxes/sbx_A/volumes/%2Fdata%2Fx', { method: 'GET' });
+    expect(await res.text()).toBe('MOUNT /data/x');
+    res = await app.request('http://x/v1/sandboxes/sbx_A/volumes/%2Fdata/commit', { method: 'POST' });
+    expect(await res.text()).toBe('COMMIT /data');
+    res = await app.request('http://x/v1/sandboxes/sbx_A/volumes/%2Fterminal', { method: 'GET' });
+    expect(await res.text()).toBe('MOUNT /terminal');
+    expect(graded).toEqual(['sandboxes:read', 'sandboxes:write', 'sandboxes:read']);
+  });
+});
