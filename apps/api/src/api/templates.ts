@@ -1,15 +1,18 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { pinnableHostId } from '../templateHostPin';
-import { templates, snapshots } from '../db/schema';
+import { hosts, templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
 import {
   normalizeToPublicRegion,
   resolveRegionToDatacenters,
   publicRegionForDatacenter,
+  isPublicRegion,
+  regionKeys,
 } from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
@@ -25,6 +28,7 @@ import { requestTemplateMaterialization } from '../templatePrewarm';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
+import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -157,7 +161,7 @@ export async function pickHealthyBuildHost(
 async function pickBuildHost(
   auth: AuthCtx,
   args: { name: string; version: string; image: string; sizeMb: number; region?: string },
-  c?: import('hono').Context, body?: unknown,
+  c?: Context, body?: unknown,
 ): Promise<{ id: string; region: string | null } | Response> {
   if (c) {
     const regional = await regionalCreate(c, body, args.region, true);
@@ -1257,6 +1261,65 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, 202);
   })
 
+  // Prepare regional object-store residency, not a VM or a host-local rootfs.
+  // template_regions belongs to the TARGET CP; a home-DB ready row is not proof.
+  .post('/:id/prepare', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl || tpl.state === 'deprecated' || !ownsTemplate(auth, tpl)) {
+      return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
+    }
+    const parsed = z.object({ region: z.string().min(1) }).strict()
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'body must contain a public region', code: 'bad_request' }, 400);
+    }
+    const body = parsed.data;
+    if (!isPublicRegion(body.region)) {
+      return c.json({ error: 'unknown public region', code: 'bad_request', valid_regions: regionKeys() }, 400);
+    }
+    if (tpl.state !== 'ready') {
+      return c.json({ error: 'template must be ready before preparation', code: 'template_not_ready' }, 409);
+    }
+    if (!tpl.manifestS3Key) {
+      return c.json({ error: 'template has no portable CAS rootfs', code: 'template_not_chunked' }, 409);
+    }
+
+    // Recheck the existing create-region grant before reads, queueing or forwarding.
+    // The target re-authenticates the original credential and checks ownership again.
+    const regional = await regionalCreate(c, body, body.region);
+    if (regional) return regional;
+    const residency = await residencyFor(tpl, body.region);
+    if (residency.resident) {
+      return c.json({ template_id: id, region: body.region, state: 'ready', status: 'ready' }, 200);
+    }
+    const status = requestResidency(tpl, residency);
+    if (status === 'unavailable') {
+      return c.json({
+        error: 'template cannot be copied to the requested region',
+        code: 'template_prepare_unavailable',
+        template_id: id,
+        region: body.region,
+      }, 503);
+    }
+    const retryAfterMs = status === 'cooling_down' && residency.updatedAt
+      ? Math.max(1000, Date.parse(residency.updatedAt) + FAILED_RETRY_MS - Date.now())
+      : 15_000;
+    await audit(c, 'template.prepare_requested', {
+      resourceType: 'template', resourceId: id,
+      metadata: { region: body.region, state: residency.state, status },
+    });
+    c.header('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+    return c.json({
+      template_id: id,
+      region: body.region,
+      state: residency.state,
+      status,
+      retry_after_ms: retryAfterMs,
+    }, 202);
+  })
+
   // Materialize one exact, ready CAS template before its first sandbox boot.
   // The host assembles only the immutable rootfs. This route starts no VM and
   // consumes no running-sandbox quota.
@@ -1538,8 +1601,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reaper (different directory tree), so drop them explicitly.
     const dropSnapshots = async (tplIds: string[]) => {
       if (!tplIds.length) return;
-      const { hosts } = await import('../db/schema');
-      const { enqueueHostCommand } = await import('../hostCommandPolicy');
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`);
       for (const h of ready as any[]) {
         for (const t of tplIds) {
@@ -1601,8 +1662,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         console.log(`[templates] delete ${id}: rootfs dir ${dir} still owned by live template ${sharers[0].id} — not evicted`);
         return;
       }
-      const { hosts } = await import('../db/schema');
-      const { enqueueHostCommand } = await import('../hostCommandPolicy');
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`) as any[];
       for (const h of ready) {
         await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.evict', payload: { name: dir } });

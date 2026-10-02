@@ -868,6 +868,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/templates/{id}/prepare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1TemplatesIdPrepare"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/files/copy": {
         parameters: {
             query?: never;
@@ -1343,6 +1359,25 @@ export interface components {
         ApiError: {
             error: string;
             code: string;
+        };
+        /** @description The exact CAS template is resident in the requested public region. No VM is started. */
+        TemplatePreparationReady: {
+            template_id: string;
+            region: string;
+            /** @enum {string} */
+            state: "ready";
+            /** @enum {string} */
+            status: "ready";
+        };
+        /** @description Not ready. Poll prepare after retry_after_ms; queued never means resident. */
+        TemplatePreparationPending: {
+            template_id: string;
+            region: string;
+            /** @enum {string} */
+            state: "absent" | "replicating" | "failed";
+            /** @enum {string} */
+            status: "queued" | "copying" | "cooling_down";
+            retry_after_ms: number;
         };
         TemplateMaterialization: {
             template_id: string;
@@ -4355,6 +4390,96 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TemplateMaterialization"];
+                };
+            };
+        };
+    };
+    postV1TemplatesIdPrepare: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Public region key, e.g. us-east. Datacenter codes are not accepted. */
+                    region: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplatePreparationReady"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplatePreparationPending"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };

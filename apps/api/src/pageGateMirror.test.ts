@@ -117,6 +117,21 @@ const MIRRORS: Array<{
     host: 'isVolumeSubjectGone',
     incident: '2026-10-02 — a drive sync for a sandbox deleted a minute after create paged "mount is not live"',
   },
+  {
+    cp: 'isRequeuedMergeConflict',
+    host: 'isDeferredNotFailed',
+    incident: '2026-10-02 11:39 — a merge that lost the race for head paged from the CP; the host had stopped paging it in #1382',
+  },
+  {
+    cp: 'isBenignCommandFailure',
+    host: 'isVolumeBusyRefusal',
+    incident: '2026-09-25 — a pull refused by the tenant\'s own open files paged (the volume_busy arm)',
+  },
+  {
+    cp: 'isBenignCommandFailure',
+    host: 'isTemplateVolumeRefusal',
+    incident: '2026-09-25 — a volume on a pre-volume template paged twice (the template_lacks_volume_support arm)',
+  },
 ];
 
 /** Every predicate the CP actually uses to downgrade a failure below 'error'. */
@@ -164,6 +179,36 @@ describe('the CP and the host agree about what pages', () => {
       (m) => m.host && !GO_MAIN_CODE.includes(`!${m.host}(`),
     );
     expect(unwired.map((m) => m.host).join(', ') || 'none').toBe('none');
+  });
+
+  test('every host page-gate predicate is in the register', () => {
+    // The other direction. #1382 taught the host to stop paging a merge that
+    // lost the race for head; the CP kept paging it from captureHostEvent,
+    // because nothing asked the CP side to follow.
+    const at = GO_MAIN_CODE.indexOf(`!${MIRRORS[0].host}(`);
+    expect(at).toBeGreaterThan(-1);
+    const gate = GO_MAIN_CODE.slice(at).split('{')[0];
+    const registered = new Set(MIRRORS.map((m) => m.host));
+    const unregistered = [...gate.matchAll(/!(is[A-Za-z]+)\(/g)]
+      .map((m) => m[1]).filter((n) => !registered.has(n));
+    expect(unregistered.join(', ') || 'none').toBe('none');
+  });
+
+  test('every deferral the host recognises, the CP recognises by the same text', () => {
+    // isDeferredNotFailed matches on literal text; each literal must be what the
+    // CP's mirror matches too, or one side pages for the other's deferral.
+    const fn = /func isDeferredNotFailed\([^)]*\) bool \{([\s\S]*?)\n\}/.exec(GO_PKG);
+    expect(fn).not.toBeNull();
+    const literals = [...fn![1].matchAll(/strings\.Contains\(errMsg, "([^"]+)"\)/g)].map((m) => m[1]);
+    expect(literals.length).toBeGreaterThanOrEqual(2);
+    const missing = literals.filter((l) => !CP_RETRY.includes(l));
+    expect(missing.join(', ') || 'none').toBe('none');
+  });
+
+  test('the merge conflict text is the text completeMerge throws', () => {
+    const commits = readFileSync(join(import.meta.dir, 'vol/commits.ts'), 'utf8');
+    const text = /MERGE_REQUEUED_CONFLICT = '([^']+)'/.exec(CP_RETRY)![1];
+    expect(commits).toContain(`'${text}'`);
   });
 
   test('any unmirrored judgement carries a written reason', () => {

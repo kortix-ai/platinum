@@ -56,6 +56,7 @@ const suites: Suite[] = [
   { id: "cli", tier: "offline", cwd: "packages/cli", command: ["bun", "test"], description: "Real CLI subprocess contracts" },
   { id: "mcp", tier: "offline", cwd: "packages/mcp", command: ["bun", "test"], description: "MCP protocol, confinement, and tool contracts" },
   { id: "api-integration", tier: "integration", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API behavior against migrated PostgreSQL" },
+  { id: "template-prepare", tier: "integration", cwd: "apps/api", command: ["bun", "test", "src/api/templates.prepare.int.test.ts"], description: "Tenant-authorized target-region preparation over real HTTP and separate PostgreSQL schemas, using fixture object-store transport without VM creation" },
   { id: "sdk-live", tier: "development", command: ["bash", "verify/sdk-parity.sh"], description: "Cross-SDK surface parity; live lifecycle remains env-gated" },
   { id: "rest-live", tier: "development", command: ["bash", "verify/feature-matrix-e2e.sh"], description: "Development sandbox data-plane lifecycle" },
   { id: "deep-live", tier: "development", command: ["bash", "verify/e2e-deep.sh"], description: "Development races, boundaries, and orphan checks" },
@@ -140,10 +141,14 @@ const flows: Flow[] = [
   {
     id: "region-serves-itself",
     journey: "A second region serves its own traffic, with one endpoint over the whole fleet",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "regional-discovery", "regional-clients", "sdk-ts", "sdk-py", "cli", "mcp", "replication-health", "replication-health-live", "region-live"],
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "template-prepare", "regional-discovery", "regional-clients", "sdk-ts", "sdk-py", "cli", "mcp", "replication-health", "replication-health-live", "region-live"],
     edgeCases: [
       "an image the region has never seen must build there",
       "a template whose chunks live elsewhere is refused with the reason, or booted because it was replicated — never placed and then failed at materialize",
+      "preparation checks the target region's residency, never a home-region ready row",
+      "foreign, deleted, inaccessible global templates and revoked regional grants cannot enqueue or inherit readiness",
+      "queued, copying, cooling-down and unavailable image preparation never certify ready or create a VM",
+      "concurrent control planes share one copy claim; delayed attempts cannot overwrite progress, failure, or readiness",
       "?regions=all merges every region and NAMES any that did not answer",
       "enabled organizations see unified default lists; EU-only lists make no peer request",
       "global offsets apply once after merge; local Date rows and peer JSON rows share chronological ordering",
@@ -215,10 +220,11 @@ const flows: Flow[] = [
   },
   {
     id: "templates",
-    journey: "Build, derive, inspect, cancel, qualify, and delete templates",
-    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "host-reliability", "reliability-live", "build-cap-live", "sdk-ts", "sdk-py", "rest-live"],
-    edgeCases: ["name collision", "cancel race", "host cordoned mid-build", "build fencing", "oversized context", "rootfs exceeds org size cap without retry", "ENOSPC hidden behind a long Podman RUN wrapper", "global scope", "delete while in use"],
+    journey: "Build, derive, inspect, cancel, qualify, prepare by region, and delete templates",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "template-prepare", "host-reliability", "reliability-live", "build-cap-live", "sdk-ts", "sdk-py", "rest-live"],
+    edgeCases: ["name collision", "cancel race", "host cordoned mid-build", "build fencing", "oversized context", "rootfs exceeds org size cap without retry", "ENOSPC hidden behind a long Podman RUN wrapper", "global scope", "delete while in use", "exact target-region readiness without VM creation", "foreign/deleted template concealment", "revoked regional access", "copy deduplication and failure cooldown"],
     recorder: dashboard("Templates"),
+    gap: "Regional preparation is REST-only. template-prepare proves real HTTP forwarding and isolated regional SQL stores with fixture object storage; live cross-region proof shares the region-serves-itself prerequisites, not the Templates dashboard recorder.",
   },
   {
     id: "volumes",

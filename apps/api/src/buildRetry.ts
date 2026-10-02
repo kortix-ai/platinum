@@ -452,6 +452,20 @@ export function isDeferredDeleteFailure(op?: string | null, errorMessage?: strin
     && /deferred: another command is still executing/i.test(errorMessage ?? '');
 }
 
+/**
+ * A gateway merge that lost the race for head. completeMerge (vol/commits.ts)
+ * answers 409 only after it has requeued the jobs and dispatched them again,
+ * so the failure is an optimistic retry already under way, not a fault. A
+ * merge that never lands is vol_merge_backlog's to report. Severity-only, like
+ * isDeferredDeleteFailure; the host's mirror is the merge arm of
+ * isDeferredNotFailed. pageGateMirror.test.ts pins this text in all three
+ * places (here, the throw, and the host), so a reworded 409 cannot page again.
+ */
+export const MERGE_REQUEUED_CONFLICT = 'the head moved while the merge ran; the jobs were requeued';
+export function isRequeuedMergeConflict(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'volume.gateway.merge' && (errorMessage ?? '').includes(MERGE_REQUEUED_CONFLICT);
+}
+
 // What a template's build_logs column must contain after a build COMPLETES.
 //
 // `templates` has no error_message column, so build_logs is the ONLY channel the
