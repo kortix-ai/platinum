@@ -2127,21 +2127,7 @@ func hydrateSecretLeases(ctx context.Context) {
 // validate the two together. The regular heartbeat loop starts later and owns
 // all expensive telemetry and stale-jail cleanup.
 func publishSecretsCapability() error {
-	vmsMu.Lock()
-	owned := make([]string, 0, len(vms))
-	seen := make(map[string]struct{}, len(vms))
-	for id := range vms {
-		owned = append(owned, id)
-		seen[id] = struct{}{}
-	}
-	vmsMu.Unlock()
-	for _, id := range pendingIDs() {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		owned = append(owned, id)
-	}
-	sort.Strings(owned)
+	owned, _ := ownedSandboxSnapshot()
 
 	var resp struct {
 		SecretsEpochs          map[string]int64 `json:"secretsEpochs"`

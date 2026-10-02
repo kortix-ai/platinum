@@ -91,6 +91,12 @@ type req struct {
 	Serial    string `json:"serial,omitempty"`
 	MountPath string `json:"mount_path,omitempty"`
 	ReadOnly  bool   `json:"read_only,omitempty"`
+	// View (vol_mount, read_only): mount the disk writable at a private path
+	// and show it read-only at mount_path (cap vol1.roview, see vol.go).
+	View bool `json:"view,omitempty"`
+	// vol_apply: file changes applied under Root, a view path, in order.
+	Root string       `json:"root,omitempty"`
+	Ops  []volApplyOp `json:"ops,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -182,6 +188,10 @@ type resp struct {
 	// vol_* verbs. omitempty like everything added after the first release.
 	Holders []holder `json:"holders,omitempty"`
 	Device  string   `json:"device,omitempty"`
+	// vol_mount in view mode: the private writable path behind the mount.
+	ViewPath string `json:"view_path,omitempty"`
+	// vol_apply: one entry per op, "" for done, else why it failed.
+	Results []string `json:"results,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -206,6 +216,9 @@ type diskStats struct {
 }
 
 func main() {
+	// The initramfs /init of a platform boot (platformboot.go). It never
+	// returns: it hands the boot to the root disk's own init.
+	maybeRunPlatformBoot()
 	// `--version` and exit, before ANY side effect. agent_upgrade proves a
 	// staged binary can actually run by executing it with this flag inside a
 	// live guest — see verifyStagedAgent — so the flag must be answered by a
@@ -480,6 +493,8 @@ func handle(c net.Conn) {
 			out = doVolFreeze(r)
 		case "vol_thaw":
 			out = doVolThaw(r)
+		case "vol_apply":
+			out = doVolApply(r)
 		default:
 			out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}

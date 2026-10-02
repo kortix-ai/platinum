@@ -57,6 +57,16 @@ export async function scheduleDriveSync(volumeId: string): Promise<number> {
   }
 }
 
+/** One mount, after a sync that stopped part way. Never throws. */
+export async function scheduleMountSync(mountId: string): Promise<number> {
+  try {
+    return await enqueueStale(sql`m.id = ${mountId}`);
+  } catch (e: any) {
+    console.warn(`[vol] drive sync for mount ${mountId}: ${e?.message ?? e}`);
+    return 0;
+  }
+}
+
 /** Every drive mount that is behind its head. */
 export function reconcileDriveSync(): Promise<number> {
   return enqueueStale(sql`true`);

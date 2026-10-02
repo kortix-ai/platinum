@@ -33,6 +33,10 @@ import {
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
 
+// Thrown by the signup gate as an APIError, not a plain Error: better-auth
+// replaces a plain Error from a user.create hook with a bare "Failed to create
+// user", so the visitor never learned why they were refused.
+const SIGNUP_RESTRICTED = 'Signups are currently restricted. Contact the team if you need access.';
 const isProd = process.env.PT_PRODUCTION === '1';
 
 // Resolved baseURL: api.platinum.dev in prod, localhost:3000 in dev. Used by
@@ -409,13 +413,13 @@ export const auth = betterAuth({
           // disableSignUp is set to false — this hook is the sole gate.
           const mode = (process.env.PT_SIGNUP_MODE ?? 'open').toLowerCase();
           if (mode === 'closed' || mode === 'invite-only') {
-            throw new Error(`Signups are currently restricted. Contact the team if you need access.`);
+            throw new APIError('FORBIDDEN', { message: SIGNUP_RESTRICTED });
           }
 
           // Open mode — optional email-domain allowlist (comma-separated).
           const allowed = list(process.env.PT_SIGNUP_DOMAIN_ALLOWLIST);
           if (allowed.length && !allowed.includes(email.split('@')[1] ?? '')) {
-            throw new Error(`Signups are currently restricted. Contact the team if you need access.`);
+            throw new APIError('FORBIDDEN', { message: SIGNUP_RESTRICTED });
           }
           return { data: user };
         },

@@ -2259,6 +2259,14 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   return alerts;
 }
 
+// PT_SOURCE_VERSION reaches this unit through /etc/platinum.env, which the
+// deploy stamps on every roll. A CP the deploy has never touched has no stamp,
+// and "unstamped" in the release is exactly the signal an operator needs then.
+export function alertCronRelease(sourceVersion: string | undefined): string {
+  const v = sourceVersion?.trim();
+  return `alert-cron+${v || 'unstamped'}`;
+}
+
 // The alerting cannot see the DB for a config reason. Same failure class as the
 // DB being down, so it gets the same alert, and it must never be masked by a
 // webhook error.
@@ -2313,7 +2321,13 @@ async function main() {
     process.exit(2);
   }
   // Init here (not at import) so the DSN is read after the env file is loaded.
-  initObservability({ release: 'alert-cron' });
+  // The release carries the deployed build. It used to be the bare constant
+  // 'alert-cron', so an alert could not say which code raised it. PROD
+  // 2026-09-27: us-cp was not yet in CP_HOSTS, so it was still running a
+  // pre-#1256 checkout, and it paged queue_backlog on an archive throttle that
+  // main already ignores. The event looked like a live queue fault, and nothing
+  // in it pointed at the stale box.
+  initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
   try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }

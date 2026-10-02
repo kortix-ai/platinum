@@ -1668,6 +1668,29 @@ async function runCasChunkGcInner(
     return { ...base, reason: `live-manifest query failed (abort): ${e?.message ?? e}`, ms: Date.now() - t0 };
   }
   if (manifests.length === 0) {
+    // Zero live manifests has two completely different meanings, and until now
+    // both raised the same alarm.
+    //
+    //   the live-set query is broken   → every chunk in the store would
+    //                                    classify as an orphan. Catastrophic,
+    //                                    and exactly what this guard is for.
+    //   the environment is empty       → nothing has ever built a chunked
+    //                                    template here. Zero is the TRUTH, and
+    //                                    there is nothing to reclaim.
+    //
+    // The store tells them apart: no manifests AND no chunks is the second one.
+    // A fresh dev or staging namespace sits there permanently, so alerting on it
+    // produced a daily page about a system with nothing in it — noise that
+    // teaches people to ignore this alert, which is the one alert that must not
+    // be ignored.
+    //
+    // The refusal to sweep is UNCHANGED in both cases. Only the reporting
+    // differs. If the LIST fails we cannot tell the two apart, so we keep the
+    // loud reason — not knowing is not a reason to relax.
+    const emptyChunkStore = await chunkStoreIsEmpty(cfg);
+    if (emptyChunkStore === true) {
+      return { ...base, reason: EMPTY_NAMESPACE_REASON, ms: Date.now() - t0 };
+    }
     return { ...base, reason: 'live set empty (0 manifests) — refusing to sweep', ms: Date.now() - t0 };
   }
 
@@ -1788,7 +1811,16 @@ async function runCasChunkGcInner(
   relive.seal();
   const revalidate = async () => {
     const now = await liveManifestKeys();
-    let added = 0;
+    // READ everything first, APPLY it in one synchronous block. relive is read
+    // concurrently — the trash purge's shard workers look SHAs up while one of
+    // them revalidates — and ShaPrefixSet refuses has() between add() and
+    // seal(). Adding as each manifest arrived left it unsealed across the
+    // awaits: prod 2026-09-30 13:16, a worker's lookup hit that window and the
+    // purge stopped fail-closed. With no await between the first add() and
+    // seal(), no other task can observe the set half-built. ingestedAt moves in
+    // the same block, so a revalidation that fails part way records nothing and
+    // the next one re-reads every manifest it did not finish.
+    const fresh: Array<{ key: string; publishedAt: number | null; shas: string[] }> = [];
     for (const m of now) {
       if (m.bucket && m.bucket !== cfg.bucket) continue;
       if (!isNewReference(m, ingestedAt)) continue;
@@ -1796,13 +1828,13 @@ async function runCasChunkGcInner(
       if (memoryStop) throw new Error(memoryStop);
       const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
       if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
-      for (const sha of chunks) if (typeof sha === 'string') { relive.add(sha); added++; }
-      ingestedAt.set(m.key, m.publishedAt);
+      fresh.push({ key: m.key, publishedAt: m.publishedAt, shas: chunks.filter((x: unknown): x is string => typeof x === 'string') });
     }
-    if (added) {
-      relive.seal();
-      console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
-    }
+    let added = 0;
+    for (const f of fresh) { for (const sha of f.shas) relive.add(sha); added += f.shas.length; }
+    if (added) relive.seal();
+    for (const f of fresh) ingestedAt.set(f.key, f.publishedAt);
+    if (added) console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
     return relive;
   };
   // 2b) TRASH PURGE, BEFORE the chunk pass. Same live set, same revalidation,
@@ -2260,10 +2292,37 @@ export function startCasChunkGc(): void {
   reschedule();
 }
 
-// Losing to the lease is the ONE abort that is working as designed: another CP
-// holds the sweep and is running it right now. Everything else means this fleet
-// is not reclaiming, and wants a human.
-const BENIGN_ABORT = /another cas sweep is already running/;
+/**
+ * A namespace with no manifests AND no chunks. Nothing to reclaim, nothing
+ * wrong — a control plane that has never built a chunked template. Exported so
+ * the abort reporter and its test agree on one string rather than two regexes.
+ */
+export const EMPTY_NAMESPACE_REASON =
+  'nothing to sweep: no live manifests and no chunks in the store (empty namespace)';
+
+/**
+ * True when the configured chunk store holds no objects, false when it holds
+ * some, null when we could not tell (the LIST failed).
+ *
+ * Null is deliberately not false: a namespace we cannot read is not a namespace
+ * we can call empty, and the caller keeps the loud reason on null.
+ */
+async function chunkStoreIsEmpty(cfg: S3Cfg): Promise<boolean | null> {
+  const chunkPrefix = cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/';
+  try {
+    const page: any = await makeClient(cfg).list({ prefix: chunkPrefix, maxKeys: 1 });
+    return (page?.contents ?? []).length === 0;
+  } catch {
+    return null;
+  }
+}
+
+// Aborts that are the system working, not a capability to page someone about.
+// Losing the lease means another CP holds the sweep and is running it right
+// now; an empty namespace means there is nothing to run it on.
+const BENIGN_ABORT = new RegExp(
+  `another cas sweep is already running|${EMPTY_NAMESPACE_REASON.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+);
 
 /**
  * One scheduled sweep, reported exactly as the in-process tick reports it.

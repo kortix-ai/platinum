@@ -3,7 +3,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { bumpRequests, flushRequestUsage, pendingRequests } from './requestMeter';
-import { setConfig, loadConfig, K } from './config';
+import { setConfig, loadConfig, K, __setPolicyForTest, __resetPolicyForTest } from './config';
 import { getSandboxUsage, getOrgUsageSeries } from './billing';
 
 // A REQUEST IS BILLED ONCE. Counted at the proxy, flushed by the sampler as a
@@ -23,11 +23,11 @@ beforeAll(async () => {
   orgId = await makeOrg(pg); templateId = await makeTemplate(pg);
   sbxId = await makeSandbox(pg, { orgId, templateId }, { runtime: 'cell', state: 'running' });
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.int');
-  await setConfig(K.REQUESTS_PRICE, 7, 'requestMeter.int');
+  __setPolicyForTest(K.REQUESTS_PRICE, 7);
 });
 afterAll(async () => {
   if (!pg) return;
-  await setConfig(K.REQUESTS_PRICE, 0, 'requestMeter.int');
+  __resetPolicyForTest();
   await pg`DELETE FROM billing_events WHERE sandbox_id = ${sbxId}`;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${sbxId}`;
   await pg`DELETE FROM sandboxes WHERE org_id = ${orgId}`;

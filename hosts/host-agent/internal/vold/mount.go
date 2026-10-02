@@ -75,7 +75,22 @@ type mountState struct {
 	// Synced is set when a closed mount's overlays were made durable: they
 	// survive a host reboot and keep retrying their commit after it.
 	Synced bool `json:"synced,omitempty"`
+	// LocalWrites: a read-only mount shown through a guest view (VolMount.View).
+	// Its device takes writes into an overlay that is never committed: a
+	// drive-mode catch-up writes head's files through it. MountedCommit is
+	// then the commit whose files the view shows.
+	LocalWrites bool `json:"localWrites,omitempty"`
+	// Toward are the commits a view's catch-up began writing and did not
+	// finish (it failed part way, or the host-agent stopped under it): the
+	// view shows MountedCommit's files except where one of these changed
+	// them, which may be at that commit's version. The next catch-up
+	// rewrites those paths too. A finished catch-up clears them.
+	Toward []CommitRef `json:"toward,omitempty"`
 }
+
+// writable reports whether the device takes writes: every read/write mount,
+// and a read-only view (its writes stay on this host).
+func (s *mountState) writable() bool { return !s.ReadOnly || s.LocalWrites }
 
 // pendingJob is one queued side commit of the mount.
 type pendingJob struct {
@@ -145,6 +160,13 @@ type Mount struct {
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
 	holdUntil atomic.Int64
+	// holdMu guards holds, the live hold of each holder (unix nanos until;
+	// holdUntil is their max), and holdSeq, which counts each holder's calls
+	// so a hold that waited out a commit renews itself only if that holder
+	// did not release (or hold again) meanwhile.
+	holdMu  sync.Mutex
+	holds   map[string]int64
+	holdSeq map[string]uint64
 
 	flushCh  chan struct{}
 	commitCh chan *commitWaiter
@@ -186,6 +208,41 @@ func (m *Mount) SandboxID() string { return m.st.SandboxID }
 
 // ReadOnly reports whether the mount is read-only.
 func (m *Mount) ReadOnly() bool { return m.st.ReadOnly }
+
+// SetMounted records the commit whose files a read-only view now shows.
+func (m *Mount) SetMounted(ref CommitRef) error {
+	if !m.st.LocalWrites {
+		return ErrReadOnly
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	m.st.MountedCommit, m.st.Toward = ref, nil
+	return m.saveStateLocked()
+}
+
+// maxToward bounds mountState.Toward (the host swaps the view's disk long
+// before, unless something holds the view open all along).
+const maxToward = 64
+
+// AddToward records, before a view's catch-up writes anything, the commit
+// it moves toward (mountState.Toward).
+func (m *Mount) AddToward(ref CommitRef) error {
+	if !m.st.LocalWrites {
+		return ErrReadOnly
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	for _, t := range m.st.Toward {
+		if t.CommitID == ref.CommitID {
+			return nil
+		}
+	}
+	if len(m.st.Toward) >= maxToward {
+		return fmt.Errorf("vold: %d catch-ups of this view did not finish; it needs a disk swap", len(m.st.Toward))
+	}
+	m.st.Toward = append(m.st.Toward, ref)
+	return m.saveStateLocked()
+}
 
 // MountPath is the guest mount path.
 func (m *Mount) MountPath() string { return m.st.MountPath }
@@ -641,6 +698,52 @@ func (m *Mount) Adopt(entries []AdoptEntry) {
 	for _, e := range entries {
 		m.adopt[e.Path] = e
 	}
+	m.saveAdoptLocked()
+}
+
+// adoptFile holds a mount generation's adoption records on disk: a host
+// agent killed between a sync's copies and the commit that indexes them
+// would otherwise come back without them, and that commit would carry every
+// copy as the mount's own change (bringing back what other mounts removed).
+const adoptFile = "adopt.json"
+
+// saveAdoptLocked writes the records (callers hold adoptMu).
+func (m *Mount) saveAdoptLocked() {
+	if m.dir == "" {
+		return
+	}
+	p := filepath.Join(m.dir, adoptFile)
+	if len(m.adopt) == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	out := make([]AdoptEntry, 0, len(m.adopt))
+	for _, e := range m.adopt {
+		out = append(out, e)
+	}
+	b, err := json.Marshal(out)
+	if err == nil {
+		err = writeFile(p, b)
+	}
+	if err != nil {
+		log.Printf("[vold] %s: save adoption records: %v", m.key(), err)
+	}
+}
+
+// loadAdopt reads the records an earlier host agent left for this generation.
+func (m *Mount) loadAdopt() []AdoptEntry {
+	if m.dir == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(m.dir, adoptFile))
+	if err != nil {
+		return nil
+	}
+	var out []AdoptEntry
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
 }
 
 func (m *Mount) adoptSnapshot() []AdoptEntry {
@@ -670,18 +773,133 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 			delete(m.adopt, p)
 		}
 	}
+	m.saveAdoptLocked()
 }
+
+// adoptStash keeps the adoption records a mount generation still held when
+// it retired, for the next open of the same generation. A stop that froze a
+// drive sync's rename batch leaves the batch to finish once the memory image
+// resumes, on the generation reopened as a new Mount: without its records
+// those copies read as the mount's own writes and come back as conflict
+// copies.
+var adoptStash sync.Map // "<daemon>|<mount key>" -> adoptStashed
+
+type adoptStashed struct {
+	at      time.Time
+	entries []AdoptEntry
+}
+
+// adoptStashFor bounds how long a retired generation's records wait.
+const adoptStashFor = time.Hour
+
+func (m *Mount) adoptStashKey() string { return fmt.Sprintf("%p|%s", m.d, m.key()) }
+
+// stashAdopt keeps what a retiring mount still has to adopt.
+func (m *Mount) stashAdopt() {
+	now := time.Now()
+	adoptStash.Range(func(k, v any) bool {
+		if now.Sub(v.(adoptStashed).at) > adoptStashFor {
+			adoptStash.Delete(k)
+		}
+		return true
+	})
+	if e := m.adoptSnapshot(); len(e) > 0 {
+		adoptStash.Store(m.adoptStashKey(), adoptStashed{at: now, entries: e})
+	}
+}
+
+// takeAdoptStash gives a reopened generation the records it had.
+func (m *Mount) takeAdoptStash() {
+	if v, ok := adoptStash.LoadAndDelete(m.adoptStashKey()); ok && time.Since(v.(adoptStashed).at) <= adoptStashFor {
+		m.Adopt(v.(adoptStashed).entries)
+	} else if e := m.loadAdopt(); len(e) > 0 {
+		log.Printf("[vold] %s: %d adoption records from an earlier process", m.key(), len(e))
+		m.Adopt(e)
+	}
+}
+
+// stopDevice stops a mount's ublk device (STOP_DEV then DEL_DEV, which can
+// take seconds); a test models a slow one.
+var stopDevice = func(d *ublk.Device) error { return d.Stop() }
 
 // MaxHold bounds a commit hold, whatever the caller asks.
 const MaxHold = 60 * time.Second
 
-// Hold keeps commits from starting for d (0 ends a hold).
-func (m *Mount) Hold(d time.Duration) {
+// Hold keeps commits from starting for d (0 ends a hold), as the unnamed holder.
+func (m *Mount) Hold(d time.Duration) { m.HoldFor("", d) }
+
+// HoldFor keeps commits from starting for d on behalf of holder; 0 ends that
+// holder's hold only. Commits wait while any holder's hold lasts: a drive-mode
+// sync finishing inside a discarding detach must not release the detach's
+// hold (its flush would then commit the writes being discarded), nor a busy
+// detach giving up end a sync's hold mid-write.
+//
+// A new hold returns once no commit is in flight: the sync that asked for it
+// compares the mount's base with the commit it diffed from, and a background
+// commit still uploading would land after that check with the guest's newest
+// writes, which the sync then also moves aside (two conflict copies of one
+// write). The hold counts from when that commit ends, so a commit slower than
+// the hold does not use it up. Renewing a live hold does not wait: an explicit
+// commit running under it would otherwise delay the renewer (and the release).
+func (m *Mount) HoldFor(holder string, d time.Duration) {
+	m.holdMu.Lock()
+	if m.holdSeq == nil {
+		m.holdSeq = map[string]uint64{}
+	}
+	m.holdSeq[holder]++
+	seq := m.holdSeq[holder]
 	if d <= 0 {
-		m.holdUntil.Store(0)
+		delete(m.holds, holder)
+		m.storeHoldUntilLocked()
+		m.holdMu.Unlock()
 		return
 	}
-	m.holdUntil.Store(time.Now().Add(min(d, MaxHold)).UnixNano())
+	d = min(d, MaxHold)
+	renew := m.holds[holder] > time.Now().UnixNano()
+	m.setHoldLocked(holder, d) // no cadence commit starts meanwhile
+	m.holdMu.Unlock()
+	if renew {
+		return
+	}
+	m.commitMu.Lock()
+	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
+	m.holdMu.Lock()
+	if m.holdSeq[holder] == seq {
+		m.setHoldLocked(holder, d)
+	}
+	m.holdMu.Unlock()
+}
+
+func (m *Mount) setHoldLocked(holder string, d time.Duration) {
+	if m.holds == nil {
+		m.holds = map[string]int64{}
+	}
+	m.holds[holder] = time.Now().Add(d).UnixNano()
+	m.storeHoldUntilLocked()
+}
+
+// storeHoldUntilLocked drops lapsed holds and publishes the latest end.
+func (m *Mount) storeHoldUntilLocked() {
+	now := time.Now().UnixNano()
+	var until int64
+	for h, u := range m.holds {
+		if u <= now {
+			delete(m.holds, h)
+			continue
+		}
+		until = max(until, u)
+	}
+	m.holdUntil.Store(until)
+}
+
+// cadenceCommit reports a commit the background cadence started, not a
+// caller: one a hold keeps from running.
+func (o CommitOpts) cadenceCommit() bool {
+	switch o.Reason {
+	case "background", "flush", "retry", "pending":
+		return true
+	}
+	return false
 }
 
 func (m *Mount) held(now time.Time) bool {

@@ -144,6 +144,7 @@ func (v *GrantVerifier) Verify(token string) (GrantClaims, error) {
 //	POST uploads                     PlanReq
 //	PUT  uploads/<id>/blocks/<sha>
 //	POST uploads/<id>/commit         UploadCommitReq
+//	DELETE uploads/<id>
 //
 // The org and volume come from the grant. JSON is camelCase like every
 // host payload; the CP maps it onto the public snake_case shapes.
@@ -344,8 +345,17 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if org, vol, err = g.authorize(r, org, vol, "write"); err != nil {
 				break
 			}
-			if err = g.UploadBlock(ctx, org, vol, parts[0], parts[2], r.Body); err == nil {
+			if err = g.UploadBlock(ctx, org, vol, parts[0], parts[2], r.Header.Get("X-Pt-Block-Codec"), r.Body); err == nil {
 				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		case r.Method == http.MethodDelete && len(parts) == 1:
+			if org, vol, err = g.authorize(r, org, vol, "write"); err != nil {
+				break
+			}
+			var res *UploadCancelResult
+			if res, err = g.UploadCancel(parts[0], org, vol); err == nil {
+				writeJSON(w, 200, res)
 				return
 			}
 		case r.Method == http.MethodPost && len(parts) == 2 && parts[1] == "commit":
@@ -381,9 +391,26 @@ func decodeBodyMax(r *http.Request, v any, max int64) error {
 		if lr.N <= 0 {
 			return apiErr(413, "payload_too_large", fmt.Sprintf("the request body is over %d bytes", max), nil)
 		}
-		return badRequest("bad JSON body: " + err.Error())
+		return badRequest("bad JSON body: " + jsonErrText(err))
 	}
 	return nil
+}
+
+// jsonErrText describes a decode failure by the JSON field it hit, never by
+// the Go type behind it (the raw error names internal struct fields).
+func jsonErrText(err error) string {
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) {
+		if te.Field != "" {
+			return fmt.Sprintf("%s: a JSON %s is the wrong type or out of range", te.Field, te.Value)
+		}
+		return fmt.Sprintf("a JSON %s is the wrong type or out of range", te.Value)
+	}
+	var se *json.SyntaxError
+	if errors.As(err, &se) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return "not valid JSON"
+	}
+	return "not a valid request"
 }
 
 // serveRead answers a (possibly ranged) content read.
@@ -404,7 +431,7 @@ func (g *Gateway) serveRead(w http.ResponseWriter, r *http.Request, org, vol str
 		o, l, ok := parseRange(rh, size)
 		if !ok {
 			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(size, 10))
-			return apiErr(416, "bad_request", "range not satisfiable", nil)
+			return apiErr(416, "range_not_satisfiable", "range not satisfiable", map[string]any{"size": size})
 		}
 		off, n = o, l
 		status = http.StatusPartialContent
@@ -416,8 +443,11 @@ func (g *Gateway) serveRead(w http.ResponseWriter, r *http.Request, org, vol str
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.WriteHeader(status)
 	if err := g.Read(ctx, org, img, e, off, n, w); err != nil {
-		// Headers are gone; the short body is the signal.
-		g.cfg.Logf("[volgw] read %s/%s %s: %v", org, vol, p, err)
+		// The 200 and its Content-Length are gone: abort the connection
+		// (HTTP/2: reset the stream) so the reader sees a failed body, not
+		// one that merely ended.
+		g.cfg.Logf("[volgw] read %s/%s %s: aborting the response: %v", org, vol, p, err)
+		panic(http.ErrAbortHandler)
 	}
 	return nil
 }

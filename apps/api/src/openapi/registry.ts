@@ -328,6 +328,7 @@ export const COMPONENTS: Record<string, JSON> = {
       base_commit_id: { type: ['string', 'null'] }, mounted_commit_id: { type: ['string', 'null'] },
       last_commit_id: { type: ['string', 'null'] }, last_commit_at: { type: ['string', 'null'] },
       dirty_bytes: { type: 'integer' }, unflushed: { type: 'boolean' },
+      error: { type: ['string', 'null'], description: 'Why the mount could not last catch up, commit or pull; null when the last attempt worked.' },
       created_at: { type: 'string' },
     },
     required: ['id', 'sandbox_id', 'volume_id', 'mount_path', 'read_only', 'state'],
@@ -1107,11 +1108,39 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{v}/files/upload': {
     '200': {
       type: 'object',
-      properties: { upload_id: { type: 'string' }, missing: { type: 'array', items: { type: 'string' } }, expires_at: { type: 'string' } },
+      properties: {
+        upload_id: { type: 'string' }, missing: { type: 'array', items: { type: 'string' } }, expires_at: { type: 'string' },
+        reserved_bytes: { type: 'integer', description: 'Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends.' },
+        codecs: { type: 'array', items: { type: 'string' }, description: 'Block encodings accepted besides raw (send with x-pt-block-codec).' },
+      },
       required: ['upload_id', 'missing', 'expires_at'],
     },
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { '204': { type: 'null' } },
+  'GET /v1/volumes/{v}/files/upload': {
+    '200': {
+      type: 'object',
+      properties: {
+        uploads: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { upload_id: { type: 'string' }, created_at: { type: 'string' }, expires_at: { type: 'string' }, reserved_bytes: { type: 'integer' } },
+            required: ['upload_id', 'created_at', 'expires_at', 'reserved_bytes'],
+          },
+        },
+      },
+      required: ['uploads'],
+    },
+  },
+  'DELETE /v1/volumes/{v}/files/upload/{uploadId}': {
+    '200': {
+      type: 'object',
+      properties: { upload_id: { type: 'string' }, cancelled: { type: 'boolean' }, staged_bytes: { oneOf: [{ type: 'integer' }, { type: 'null' }] } },
+      required: ['upload_id', 'cancelled'],
+    },
+    '404': ref('ApiError'), '409': ref('ApiError'),
+  },
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     '200': { allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' } } }] },
   },

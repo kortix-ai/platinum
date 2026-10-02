@@ -131,6 +131,7 @@ class AsyncPlatinum:
                       data: Optional[Dict[str, Any]] = None,
                       headers: Optional[Dict[str, str]] = None,
                       raw: bool = False,
+                      raw_response: bool = False,
                       timeout: Optional[float] = None) -> Any:
         """Async twin of Platinum.request — same semantics and error mapping."""
         kwargs: dict[str, Any] = {}
@@ -169,6 +170,8 @@ class AsyncPlatinum:
         except PlatinumError as e:
             _attach_idempotency_key(e, headers)
             raise
+        if raw_response:
+            return r
         if raw:
             return r.content
         try:

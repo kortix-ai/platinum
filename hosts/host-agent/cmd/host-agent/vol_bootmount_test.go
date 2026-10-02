@@ -1,0 +1,138 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+)
+
+// fakeBootGuest stands in for the guest agent and the CP during a boot's
+// mounts: mount answers come from fail (per mount path, per attempt), and
+// every report is recorded.
+type fakeBootGuest struct {
+	mu       sync.Mutex
+	fail     map[string][]error
+	attempts map[string]int
+	reports  map[string]vold.MountReport
+}
+
+func withFakeBootGuest(t *testing.T, fail map[string][]error) *fakeBootGuest {
+	t.Helper()
+	g := &fakeBootGuest{fail: fail, attempts: map[string]int{}, reports: map[string]vold.MountReport{}}
+	oldMount, oldReport, oldSupport, oldDelays := volGuestMountFn, volReportFn, volGuestSupportFn, volMountRetryDelays
+	volGuestMountFn = func(_ context.Context, _ string, req vold.GuestMountReq) (string, error) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		n := g.attempts[req.MountPath]
+		g.attempts[req.MountPath]++
+		if errs := g.fail[req.MountPath]; n < len(errs) && errs[n] != nil {
+			return "", errs[n]
+		}
+		return "/dev/vdb", nil
+	}
+	volReportFn = func(_ context.Context, mountID string, r vold.MountReport) error {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.reports[mountID] = r
+		return nil
+	}
+	volGuestSupportFn = func(context.Context, string, bool) (bool, []string, error) {
+		return true, []string{vold.GuestCap}, nil
+	}
+	volMountRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() {
+		volGuestMountFn, volReportFn, volGuestSupportFn, volMountRetryDelays = oldMount, oldReport, oldSupport, oldDelays
+	})
+	return g
+}
+
+func stageBootDisks(sandboxID string, paths ...string) {
+	disks := make([]volBootDisk, 0, len(paths))
+	for i, p := range paths {
+		disks = append(disks, volBootDisk{
+			Mount:  vold.VolMount{MountID: "vm_" + p[1:], MountPath: p, Generation: 1, Commit: vold.CommitRef{CommitID: "vc_1"}},
+			Device: vold.Device{Serial: "ptvol" + string(rune('a'+i)), CHID: "d" + string(rune('a'+i))},
+		})
+	}
+	volBootMu.Lock()
+	volBootDisks[sandboxID] = disks
+	volBootMu.Unlock()
+}
+
+// A boot whose volume cannot be mounted in the guest must never go on with
+// an empty directory in its place: the boot is refused, every mount of it is
+// reported in the boot's fail state, and a failure that may pass is retried.
+func TestVolAfterBootRefusesABootWhoseMountFails(t *testing.T) {
+	ebadmsg := errors.New("guest vol_mount: mount_failed mount /dev/vdb on /d: bad message")
+
+	t.Run("create fails and ends every mount", func(t *testing.T) {
+		g := withFakeBootGuest(t, map[string][]error{"/d": {ebadmsg, ebadmsg, ebadmsg}})
+		stageBootDisks("sbx_a", "/d", "/e")
+		refused := volAfterBoot(context.Background(), "sbx_a", volBootFailCreate)
+		if refused == nil || !refused.mountFailed || refused.Code != volMountFailed {
+			t.Fatalf("refused = %+v, want a mount failure", refused)
+		}
+		if g.attempts["/d"] != 1+len(volMountRetryDelays) {
+			t.Fatalf("attempts at /d = %d, want %d", g.attempts["/d"], 1+len(volMountRetryDelays))
+		}
+		for _, id := range []string{"vm_d", "vm_e"} {
+			if r := g.reports[id]; r.State != "failed" {
+				t.Fatalf("report %s = %+v, want failed", id, r)
+			}
+		}
+		if g.reports["vm_d"].Code != volMountFailed {
+			t.Fatalf("failing mount's report code = %q", g.reports["vm_d"].Code)
+		}
+	})
+
+	t.Run("a refused mount path is not retried and names its code", func(t *testing.T) {
+		inUse := &vold.CodedError{Code: "mount_path_in_use", Msg: "/tmp is already a mount point (tmpfs)"}
+		g := withFakeBootGuest(t, map[string][]error{"/tmp": {inUse, inUse, inUse}})
+		stageBootDisks("sbx_b", "/tmp")
+		refused := volAfterBoot(context.Background(), "sbx_b", volBootFailStart)
+		if refused == nil || !refused.mountFailed || refused.Code != "mount_path_in_use" {
+			t.Fatalf("refused = %+v, want mount_path_in_use", refused)
+		}
+		if g.attempts["/tmp"] != 1 {
+			t.Fatalf("attempts = %d, want 1", g.attempts["/tmp"])
+		}
+		if r := g.reports["vm_tmp"]; r.State != "unmounted" || r.Code != "mount_path_in_use" {
+			t.Fatalf("start report = %+v, want unmounted (parked for the next start)", r)
+		}
+	})
+
+	t.Run("a failure that passes on retry mounts", func(t *testing.T) {
+		g := withFakeBootGuest(t, map[string][]error{"/d": {errors.New("guest vol_mount: device_not_found no disk")}})
+		stageBootDisks("sbx_c", "/d")
+		if refused := volAfterBoot(context.Background(), "sbx_c", volBootFailCreate); refused != nil {
+			t.Fatalf("refused = %+v, want the retry to mount", refused)
+		}
+		if r := g.reports["vm_d"]; r.State != "mounted" || r.Serial == "" {
+			t.Fatalf("report = %+v, want mounted", r)
+		}
+	})
+
+	t.Run("a boot already reported running reports the failure as it is", func(t *testing.T) {
+		g := withFakeBootGuest(t, map[string][]error{"/d": {ebadmsg, ebadmsg, ebadmsg}})
+		stageBootDisks("sbx_d", "/d")
+		if refused := volAfterBoot(context.Background(), "sbx_d", volBootGoesOn); refused != nil {
+			t.Fatalf("refused = %+v, want none", refused)
+		}
+		if r := g.reports["vm_d"]; r.State != "unmounted" {
+			t.Fatalf("report = %+v, want unmounted", r)
+		}
+	})
+}
+
+// The startup remount never asks the guest to mount its root filesystem.
+func TestVolGuestDataMountExcludesTheRoot(t *testing.T) {
+	for p, want := range map[string]bool{"/": false, "//": false, "": false, "d": false, "/d": true, "/home/u/data": true} {
+		if got := volGuestDataMount(p); got != want {
+			t.Errorf("volGuestDataMount(%q) = %v, want %v", p, got, want)
+		}
+	}
+}

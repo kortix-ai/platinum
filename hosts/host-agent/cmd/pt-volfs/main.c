@@ -1281,6 +1281,8 @@ static blk64_t aligned_goal(uint64_t nblk, uint32_t phase, blk64_t hint)
 #define JBD2_FLAG_ESCAPE 1
 #define JBD2_FLAG_SAME_UUID 2
 #define JBD2_FLAG_LAST_TAG 8
+#define JBD2_SB_SIZE 1024    /* sizeof(journal_superblock_t) */
+#define JBD2_SB_CSUM_OFF 0xFC /* s_checksum */
 
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static void put_be32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
@@ -1539,6 +1541,14 @@ static errcode_t replay_journal(uint32_t *replayed)
 	/* Mark the log empty: s_sequence = next, s_start = 0. */
 	put_be32(sb + 24, end_seq);
 	put_be32(sb + 28, 0);
+	/*
+	 * A checksummed journal's superblock carries a crc32c of itself: left
+	 * stale, the kernel refuses the journal and the mount fails EBADMSG.
+	 */
+	if (j.incompat & (JBD2_INCOMPAT_CSUM_V2 | JBD2_INCOMPAT_CSUM_V3)) {
+		put_be32(sb + JBD2_SB_CSUM_OFF, 0);
+		put_be32(sb + JBD2_SB_CSUM_OFF, ext2fs_crc32c_le(~0U, sb, JBD2_SB_SIZE));
+	}
 	err = io_channel_write_blk64(fs->io, j.map[0], 1, sb);
 	if (err)
 		goto out;

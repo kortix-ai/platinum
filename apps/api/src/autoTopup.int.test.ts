@@ -231,12 +231,18 @@ dbTest('the daily cap is an ABSOLUTE bound on money, applied against real succee
   expect(stripeState.piCreate[0].args.amount).toBe(50_000);
 
   // Cap now fully consumed by a real 'succeeded' row. Past cooldown, the next
-  // sweep must SUSPEND rather than charge a cent more.
+  // sweep must not charge a cent more — and must not suspend either: the cap is
+  // a pause that lifts itself as the rolling window moves.
   await pg!`UPDATE topup_attempts SET created_at = now() - interval '90 minutes' WHERE org_id = ${ORG}`;
   await sweepAutoTopups();
   expect(stripeState.piCreate).toHaveLength(1);
-  const [acct] = (await pg!`SELECT auto_topup_suspended_reason FROM credit_accounts WHERE org_id = ${ORG}`) as any[];
-  expect(acct.auto_topup_suspended_reason).toBe('daily cap exceeded');
+  const [acct] = (await pg!`SELECT auto_topup_suspended_at FROM credit_accounts WHERE org_id = ${ORG}`) as any[];
+  expect(acct.auto_topup_suspended_at).toBeNull();
+
+  // Once that charge ages out of the 24h window, charging resumes with no action.
+  await pg!`UPDATE topup_attempts SET created_at = now() - interval '25 hours' WHERE org_id = ${ORG}`;
+  await sweepAutoTopups();
+  expect(stripeState.piCreate).toHaveLength(2);
 });
 
 dbTest('the granted credit equals the charge EXACTLY, in one ledger row keyed on the attempt', async () => {

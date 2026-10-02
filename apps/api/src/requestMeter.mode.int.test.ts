@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import type postgres from 'postgres';
-import { K, setConfig, loadConfig } from './config';
+import { K, setConfig, loadConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 import { bumpRequests, flushRequestUsage, pendingRequests, reserveRequest } from './requestMeter';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeCreditAccount, makeOrg, makeSandbox, makeTemplate } from './test/factories';
@@ -20,11 +20,11 @@ beforeAll(async () => {
   await makeCreditAccount(pg, org, 1_000_000);
   await setConfig(K.BILLING_ENFORCED, false, 'requestMeter.mode.int');
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.mode.int');
-  await setConfig(K.REQUESTS_PRICE, 17, 'requestMeter.mode.int');
+  __setPolicyForTest(K.REQUESTS_PRICE, 17);
 });
 afterAll(async () => {
   if (!pg) return;
-  await setConfig(K.REQUESTS_PRICE, 0, 'requestMeter.mode.int');
+  __resetPolicyForTest();
   await pg`DELETE FROM sandboxes WHERE id = ${sandbox}`;
   await pg`DELETE FROM templates WHERE id = ${template}`;
   await cleanupOrg(pg, org);
@@ -51,7 +51,7 @@ async function forceMode(mode: string) {
 
 dbTest('capture freezes price and event mode; a later mode/price change affects only later requests', async () => {
   bumpRequests(sandbox, org);
-  await setConfig(K.REQUESTS_PRICE, 99, 'requestMeter.mode.int');
+  __setPolicyForTest(K.REQUESTS_PRICE, 99);
   await forceMode('accumulators');
   expect(await flushRequestUsage()).toEqual([{ sandboxId: sandbox, quantity: 1 }]);
   bumpRequests(sandbox, org);
@@ -66,7 +66,7 @@ dbTest('capture freezes price and event mode; a later mode/price change affects 
 
 dbTest('disabled mode admits no new work, settles previously served work, and drops reservations crossing into disabled', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.mode.int');
-  await setConfig(K.REQUESTS_PRICE, 23, 'requestMeter.mode.int');
+  __setPolicyForTest(K.REQUESTS_PRICE, 23);
   bumpRequests(sandbox, org); // served before disable: frozen and still due
   const crossing = reserveRequest(sandbox, org);
   await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'requestMeter.mode.int');
@@ -88,7 +88,7 @@ dbTest('disabled mode admits no new work, settles previously served work, and dr
 
 dbTest('enforcement and allowlist are frozen at capture, while internal traffic remains exempt through retry/flush', async () => {
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'requestMeter.mode.int');
-  await setConfig(K.REQUESTS_PRICE, 5, 'requestMeter.mode.int');
+  __setPolicyForTest(K.REQUESTS_PRICE, 5);
   await setConfig(K.BILLING_ENFORCED, true, 'requestMeter.mode.int');
   await setConfig(K.ENFORCE_ORG_ALLOWLIST, [org], 'requestMeter.mode.int');
   bumpRequests(sandbox, org); // capture an enforced policy

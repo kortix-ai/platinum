@@ -30,11 +30,12 @@
 // injectable flag/mode dependency — they read flags.tier_auto_upgrade /
 // billing.tier_upgrade_mode / billing.tier_reclaim / billing.tier_eligibility_started_at
 // / billing.grant_email_verified_usd / billing.grant_card_linked_usd /
-// limits.org_overrides straight out of the live config cache. Proving the
-// enforce path for real therefore requires actually flipping those keys in
-// app_config and reloading — there is no seam to inject them instead. This
-// suite snapshots every key it touches before the first test and restores the
-// EXACT prior row (or deletes it back to "no row", i.e. default) in afterAll,
+// limits.org_overrides straight out of the live config cache. The mode, reclaim
+// and grant keys are code constants (config.ts BILLING_POLICY), so setCfg
+// overrides them through __setPolicyForTest; the rest are real app_config rows
+// that must be flipped for real. This suite snapshots every ROW it touches
+// before the first test and restores the EXACT prior row (or deletes it back
+// to "no row", i.e. default) in afterAll, clears every policy override there,
 // and it only ever mutates its own freshly-created test orgs' entry inside
 // limits.org_overrides (merged in, never a blind overwrite of the whole blob).
 // Still: if this runs against a shared dev database that has a live
@@ -51,7 +52,7 @@ import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg } from './test/factories';
 import { evaluateOrg, evaluateOrgDetailed, grantEmailMilestone, grantCardMilestone, getTierStatus } from './tierUpgrade';
-import { loadConfig, setConfig, resetConfig, cfgJson, K } from './config';
+import { loadConfig, setConfig, resetConfig, cfgJson, K, isBillingPolicyKey, __setPolicyForTest, __resetPolicyForTest } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const ORGS: string[] = [];
@@ -66,15 +67,14 @@ const PAST_CUTOFF = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
 // ── config snapshot / restore (see the SAFETY NOTE above) ───────────────────
 
 const TOUCHED_KEYS = [
-  K.TIER_AUTO_UPGRADE, K.TIER_UPGRADE_MODE, K.TIER_RECLAIM,
-  K.TIER_ELIGIBILITY_STARTED_AT,
-  K.GRANT_EMAIL_VERIFIED_USD, K.GRANT_CARD_LINKED_USD,
+  K.TIER_AUTO_UPGRADE, K.TIER_ELIGIBILITY_STARTED_AT,
   K.ORG_OVERRIDES, K.TIERS,
 ] as const;
 const originalRows = new Map<string, { hadRow: boolean; value: unknown }>();
 
 async function setCfg(key: string, value: unknown): Promise<void> {
-  await setConfig(key, value, 'tierUpgrade.int.test');
+  if (isBillingPolicyKey(key)) __setPolicyForTest(key, value as any);
+  else await setConfig(key, value, 'tierUpgrade.int.test');
 }
 
 // Merge a single org's entry into the LIVE limits.org_overrides map — never a
@@ -165,6 +165,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  __resetPolicyForTest();
   if (!pg) return;
   for (const [key, snap] of originalRows) {
     if (snap.hadRow) await setConfig(key, snap.value, 'tierUpgrade.int.test.restore');
