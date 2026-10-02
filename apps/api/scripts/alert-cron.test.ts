@@ -106,6 +106,20 @@ describe('evaluate', () => {
     expect(q).toContain('COALESCE');
   });
 
+  // us-east, 2026-10-02: app_config is a GLOBAL table, read-only on a regional
+  // database, so every state write the cron made there failed with 42501 once
+  // the US cron read its own database. Its state is per-region: region_state.
+  test('alert-cron never writes app_config; its own state lives in region_state', () => {
+    const src = readFileSync(new URL('./alert-cron.ts', import.meta.url), 'utf8')
+      .replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(src).not.toMatch(/INSERT\s+INTO\s+app_config/i);
+    expect(src).not.toMatch(/UPDATE\s+app_config\b/i);
+    expect(src).not.toMatch(/DELETE\s+FROM\s+app_config/i);
+    for (const key of ['alert.fleet_breach_streak', 'alert.build_failed_watermark', 'alert.disk_anchor', 'alert.last_delivered']) {
+      expect(src).not.toMatch(new RegExp(`FROM\\s+app_config\\s+WHERE\\s+key\\s*=\\s*'${key.replace(/\./g, '\\.')}'`));
+    }
+  });
+
   test('failed_commands only fires at/above the threshold', () => {
     expect(evaluate({ ...zero, failedCommands: 4 }, cfg)).toHaveLength(0); // below 5
     expect(evaluate({ ...zero, failedCommands: 5 }, cfg)).toHaveLength(1); // at 5
@@ -387,6 +401,9 @@ const CHECK_KEYS = [
   'heavyStalledHosts',
   'casGcStuckHosts',
 ] as const;
+// adoptLegacyAlertState: the one-time copy of the home region's app_config
+// alert state into region_state. Bookkeeping, not a check, and order-free.
+const isAdoption = (q: string) => q.startsWith('WITH marker AS');
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
   const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
@@ -394,7 +411,11 @@ function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
     // builder. Not modelling the second form makes every query that uses it
     // reject, which reads as a DB failure the test never intended.
     if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
-    calls.push(strings.join('?').replace(/\s+/g, ' ').trim());
+    const q = strings.join('?').replace(/\s+/g, ' ').trim();
+    // run() adopts the home region's legacy alert state before gather(); that
+    // bookkeeping statement is not a scripted check (see isAdoption).
+    if (isAdoption(q)) return Promise.resolve([]);
+    calls.push(q);
     const o = calls.length <= script.length ? script[calls.length - 1] : fallback;
     if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
     if (o === 'empty') return Promise.resolve([]);
@@ -432,6 +453,7 @@ function makeKeyedSql(opts: { probes?: Outcome[]; checks?: Record<string, Outcom
     // whole check array fails for a reason that has nothing to do with the test.
     if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
     const q = strings.join('?').replace(/\s+/g, ' ').trim();
+    if (isAdoption(q)) return Promise.resolve([]);
     calls.push(q);
     if (q === 'select 1') return serve(probes[probeN++] ?? 'ok');
     const key = CHECK_KEYS[checkN++];

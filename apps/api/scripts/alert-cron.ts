@@ -793,7 +793,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
         WHERE state = 'failed'
           AND created_at > now() - (${cfg.buildWindowMin}::int * interval '1 minute')
           AND created_at > COALESCE(
-                (SELECT (value->>'ts')::timestamptz FROM app_config
+                (SELECT (value->>'ts')::timestamptz FROM region_state
                   WHERE key = 'alert.build_failed_watermark'), '-infinity'::timestamptz)
           -- A failure INSIDE a tenant RUN step is the tenant's own command
           -- exiting non-zero. That is not an incident, it is Tuesday, and it
@@ -946,7 +946,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       ), anchor AS (
         SELECT (value->>'used')::numeric AS used,
                (value->>'ts')::timestamptz AS ts
-          FROM app_config WHERE key = 'alert.disk_anchor'
+          FROM region_state WHERE key = 'alert.disk_anchor'
       )
       SELECT CASE
                WHEN cur.used IS NULL THEN 'Infinity'
@@ -969,7 +969,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['diskTrendDetail', sql`
       WITH anchor AS (
         SELECT (value->>'used')::numeric AS used, (value->>'ts')::timestamptz AS ts
-          FROM app_config WHERE key = 'alert.disk_anchor'
+          FROM region_state WHERE key = 'alert.disk_anchor'
       ), per_host AS (
         SELECT h.public_ip,
                round(100 * (1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::numeric
@@ -1531,18 +1531,67 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, keys: checks.map((c) => c[0]) };
 }
 
-// The fleet-capacity breach streak, persisted in app_config so it survives the
+// Where alert-cron keeps its own bookkeeping, and why it moved.
+//
+// Every region runs this cron against its own database. app_config is a GLOBAL
+// table (db/ownership.ts): written only in the home region and replicated
+// read-only everywhere else, so on us-east every write below failed with
+// "permission denied for table app_config" (2026-10-02, the first day the US
+// cron read its own database). The streak, the build watermark, the disk
+// anchor and the re-notify state all describe THIS region's fleet, so they live
+// in region_state, the regional key/value table.
+//
+// The home region already had all four in app_config. adoptLegacyAlertState
+// copies them across exactly once (the marker row and the copy are one
+// statement), so the switch neither re-pages what is firing nor restarts the
+// 6-hour disk-trend anchor. A regional control plane never adopts: its
+// app_config is the home region's state, not its own.
+export const ALERT_STATE_KEYS = [
+  'alert.fleet_breach_streak',
+  'alert.build_failed_watermark',
+  'alert.disk_anchor',
+  'alert.last_delivered',
+] as const;
+export const ALERT_STATE_ADOPTED_KEY = 'alert.state_adopted';
+
+export async function adoptLegacyAlertState(sql: postgres.Sql, home: boolean): Promise<string[]> {
+  if (!home) return [];
+  try {
+    const rows = await sql`
+      WITH marker AS (
+        INSERT INTO region_state (key, value, updated_by)
+        VALUES (${ALERT_STATE_ADOPTED_KEY}, jsonb_build_object('at', now()), 'alert-cron')
+        ON CONFLICT (key) DO NOTHING
+        RETURNING 1
+      )
+      INSERT INTO region_state (key, value, updated_by)
+      SELECT key, value, 'alert-cron'
+        FROM app_config
+       WHERE key IN ${sql(ALERT_STATE_KEYS as unknown as string[])}
+         AND EXISTS (SELECT 1 FROM marker)
+      ON CONFLICT (key) DO NOTHING
+      RETURNING key`;
+    return (rows as unknown as Array<{ key: string }>).map((r) => r.key);
+  } catch (e) {
+    // Never throws: without adoption the state starts fresh, which costs at most
+    // one repeated page and a 6h disk-trend gap, never a silent alert.
+    console.error('[alert-cron] could not adopt the legacy alert state:', (e as Error)?.message ?? e);
+    return [];
+  }
+}
+
+// The fleet-capacity breach streak, persisted in region_state so it survives the
 // stateless 2-min cron runs (and any future second CP). One upsert computes the
 // new streak atomically: breached → +1, recovered → 0. On a state failure we
 // return the tick threshold (fail toward alerting): a broken state row must
 // degrade to the pre-persistence behavior, never to silence.
 export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg: Config): Promise<number> {
   try {
-    const rows = await sql`INSERT INTO app_config (key, value, updated_by)
+    const rows = await sql`INSERT INTO region_state (key, value, updated_by)
       VALUES ('alert.fleet_breach_streak', jsonb_build_object('streak', ${breached ? 1 : 0}::int), 'alert-cron')
       ON CONFLICT (key) DO UPDATE
         SET value = jsonb_build_object('streak',
-              CASE WHEN ${breached} THEN COALESCE((app_config.value->>'streak')::int, 0) + 1 ELSE 0 END),
+              CASE WHEN ${breached} THEN COALESCE((region_state.value->>'streak')::int, 0) + 1 ELSE 0 END),
             updated_at = now(), updated_by = 'alert-cron'
       RETURNING (value->>'streak')::int AS n`;
     const n = (rows as any)?.[0]?.n;
@@ -1989,6 +2038,8 @@ export interface RunDeps {
   host?: () => string;
   /** Region label for the payload; defaults to alertRegion() of the process env. */
   region?: string | null;
+  /** Whether this run reads the home region's database; defaults to alertRegion().home. */
+  home?: boolean;
   // Injected only so the tests do not have to wait out the real retry backoff.
   sleep?: (ms: number) => Promise<void>;
 }
@@ -2052,7 +2103,7 @@ async function announceBuildFailures(sql: postgres.Sql, alerts: Alert[], cfg: Co
 export async function markBuildFailuresAnnounced(sql: postgres.Sql, windowMin: number): Promise<boolean> {
   try {
     const rows = await sql`
-      INSERT INTO app_config (key, value, updated_by)
+      INSERT INTO region_state (key, value, updated_by)
       SELECT 'alert.build_failed_watermark', jsonb_build_object('ts', max(created_at)), 'alert-cron'
         FROM templates
        WHERE state = 'failed'
@@ -2070,7 +2121,7 @@ export async function markBuildFailuresAnnounced(sql: postgres.Sql, windowMin: n
 
 /** Roll the disk anchor forward once it has been used for a rate.
  *
- *  The anchor is one fixed-size app_config row, not a samples table: a disk
+ *  The anchor is one fixed-size region_state row, not a samples table: a disk
  *  time series does not exist anywhere (host_events holds discrete events), and
  *  a growing samples table would become its own retention incident — which is
  *  exactly how billing_events reached 999 MB.
@@ -2084,7 +2135,7 @@ export async function markBuildFailuresAnnounced(sql: postgres.Sql, windowMin: n
 export async function rollDiskAnchor(sql: postgres.Sql): Promise<boolean> {
   try {
     const rows = await sql`
-      INSERT INTO app_config (key, value, updated_by)
+      INSERT INTO region_state (key, value, updated_by)
       SELECT 'alert.disk_anchor',
              jsonb_build_object('ts', now(), 'used',
                SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
@@ -2097,7 +2148,7 @@ export async function rollDiskAnchor(sql: postgres.Sql): Promise<boolean> {
       HAVING SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric) > 0
       ON CONFLICT (key) DO UPDATE
         SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'
-      WHERE (app_config.value->>'ts')::timestamptz
+      WHERE (region_state.value->>'ts')::timestamptz
               < now() - (${DISK_ANCHOR_MIN_H}::int * interval '1 hour')
       RETURNING 1 AS n`;
     return rows.length > 0;
@@ -2172,9 +2223,9 @@ export function decideDeliveries(
   return { send, next };
 }
 
-async function loadDeliveryState(sql: postgres.Sql): Promise<Record<string, { at: number; count: number }>> {
+export async function loadDeliveryState(sql: postgres.Sql): Promise<Record<string, { at: number; count: number }>> {
   try {
-    const rows = await sql`SELECT value FROM app_config WHERE key = 'alert.last_delivered'`;
+    const rows = await sql`SELECT value FROM region_state WHERE key = 'alert.last_delivered'`;
     const v = (rows as any)?.[0]?.value;
     return v && typeof v === 'object' ? v : {};
   } catch (e) {
@@ -2183,9 +2234,9 @@ async function loadDeliveryState(sql: postgres.Sql): Promise<Record<string, { at
   }
 }
 
-async function saveDeliveryState(sql: postgres.Sql, state: Record<string, { at: number; count: number }>): Promise<void> {
+export async function saveDeliveryState(sql: postgres.Sql, state: Record<string, { at: number; count: number }>): Promise<void> {
   try {
-    await sql`INSERT INTO app_config (key, value, updated_by)
+    await sql`INSERT INTO region_state (key, value, updated_by)
       VALUES ('alert.last_delivered', ${sql.json(state as any)}, 'alert-cron')
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
   } catch (e) {
@@ -2206,6 +2257,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
+    const adopted = await adoptLegacyAlertState(sql, deps.home ?? alertRegion().home);
+    if (adopted.length) console.log(`[alert-cron] adopted legacy alert state from app_config: ${adopted.join(', ')}`);
     const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail } = await gather(sql, cfg);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep

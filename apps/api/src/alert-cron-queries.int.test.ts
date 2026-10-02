@@ -316,7 +316,7 @@ dbTest('THE 14:05 INCIDENT: a tenant\'s broken Dockerfile does NOT page us', asy
     }
   } finally {
     await pg!`DELETE FROM templates WHERE id IN (${theirs}, ${ours})`;
-    await pg!`DELETE FROM app_config WHERE key = 'alert.build_failed_watermark'`;
+    await pg!`DELETE FROM region_state WHERE key = 'alert.build_failed_watermark'`;
   }
 });
 
@@ -354,7 +354,7 @@ dbTest('THE 14:01 INCIDENT: three failed builds page once, not every tick', asyn
     expect(g2.metrics.failedBuilds, 'a new failure is new information').toBeGreaterThan(0);
   } finally {
     for (const id of tpls) await pg!`DELETE FROM templates WHERE id = ${id}`;
-    await pg!`DELETE FROM app_config WHERE key = 'alert.build_failed_watermark'`;
+    await pg!`DELETE FROM region_state WHERE key = 'alert.build_failed_watermark'`;
   }
 });
 
