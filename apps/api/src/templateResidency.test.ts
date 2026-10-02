@@ -80,7 +80,7 @@ const realCpRegion = await import('./cpRegion');
 mock.module('./cpRegion', () => ({ ...realCpRegion, PT_REGION: 'us-east', isHomeRegion: () => false }));
 
 // Static imports would bind real dependencies before these transport fixtures.
-const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS } = await import('./templateResidency');
+const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS, copyConcurrency, DEFAULT_COPY_CONCURRENCY } = await import('./templateResidency');
 
 /** In-memory object store with the surface replicateTemplate uses. */
 function memStore(initial: Record<string, string> = {}) {
@@ -202,7 +202,7 @@ describe('the copy', () => {
     const target = memStore({ 'prod/chunks/c2/c2': 'BBBB' });          // shared with another template
     const r = await replicateTemplate(TPL, 'us-east', { source, target });
     if (r.status !== 'copied') throw new Error(`unexpected copy result: ${r.status}`);
-    expect(r.chunksTotal).toBe(3); expect(r.chunksCopied).toBe(2); expect(r.chunksSkipped).toBe(1);
+    expect(r.chunksTotal).toBe(3); expect(r.manifestEntries).toBe(3); expect(r.chunksCopied).toBe(2); expect(r.chunksSkipped).toBe(1);
     expect(r.objectsCopied).toBe(2);                                  // meta.json + manifest
     expect(r.bytesCopied).toBe(8 + '{"cpu":2}'.length + manifest.length);
     expect(target.writes.at(-1)).toBe('prod/templates/tpl_1/manifest.json');
@@ -244,6 +244,70 @@ describe('the copy', () => {
     expect(slept).toEqual([500, 1000]);                               // backoff between the tries
   });
 
+  test('a chunk the manifest repeats is checked and copied ONCE, and the totals count distinct chunks', async () => {
+    // A sparse disk image repeats its zero chunk across every empty slice:
+    // a 20,480-entry Kortix manifest holds ~6,600 distinct chunks.
+    const repeated = JSON.stringify({ version: 1, chunkSize: 4, totalSize: 24, chunkCount: 6, hashAlgo: 'sha256', chunks: ['c1', 'c1', 'c2', 'c1', 'c3', 'c1'] });
+    const source = memStore({ ...sourceObjects, 'prod/templates/tpl_1/manifest.json': repeated });
+    const target = memStore({ 'prod/chunks/c3/c3': 'CCCC' });
+    const exists: string[] = [];
+    const reads: string[] = [];
+    const counted = {
+      ...target,
+      file(key: string) { const f = target.file(key); return { ...f, exists: async () => { exists.push(key); return f.exists(); } }; },
+    };
+    const countedSource = {
+      ...source,
+      file(key: string) { const f = source.file(key); return { ...f, arrayBuffer: async () => { reads.push(key); return f.arrayBuffer(); } }; },
+    };
+    const r = await replicateTemplate(TPL, 'us-east', { source: countedSource, target: counted });
+    if (r.status !== 'copied') throw new Error(`unexpected copy result: ${r.status}`);
+    expect(exists.filter((k) => k.startsWith('prod/chunks/')).sort()).toEqual(['prod/chunks/c1/c1', 'prod/chunks/c2/c2', 'prod/chunks/c3/c3']);
+    expect(target.writes.filter((k) => k === 'prod/chunks/c1/c1')).toHaveLength(1);
+    expect(reads.filter((k) => k === 'prod/chunks/c1/c1')).toHaveLength(1);
+    expect(r.manifestEntries).toBe(6);
+    expect(r.chunksTotal).toBe(3);
+    expect(r.chunksCopied).toBe(2); expect(r.chunksSkipped).toBe(1);
+    expect(r.chunksCopied + r.chunksSkipped).toBe(r.chunksTotal);
+    const row = table.get('tpl_1:us-east')!;
+    expect(row.state).toBe('ready');
+    expect(row.chunks_total).toBe(3);                                  // progress is measured against what is actually copied
+  });
+
+  test('copies run in parallel up to the configured width, and the width is clamped', async () => {
+    const many = Array.from({ length: 80 }, (_, i) => `d${String(i).padStart(2, '0')}`);
+    const objects: Record<string, string> = {
+      'prod/templates/tpl_1/manifest.json': JSON.stringify({ version: 1, chunks: many }),
+    };
+    for (const c of many) objects[`prod/chunks/${c.slice(0, 2)}/${c}`] = 'DDDD';
+    async function widest(env: string | undefined): Promise<number> {
+      table.clear();
+      if (env === undefined) delete process.env.PT_RESIDENCY_COPY_CONCURRENCY; else process.env.PT_RESIDENCY_COPY_CONCURRENCY = env;
+      const target = memStore();
+      let inFlight = 0, peak = 0;
+      const slow = {
+        ...target,
+        file(key: string) {
+          const f = target.file(key);
+          return { ...f, exists: async () => { inFlight++; peak = Math.max(peak, inFlight); await Bun.sleep(2); inFlight--; return f.exists(); } };
+        },
+      };
+      const r = await replicateTemplate(TPL, 'us-east', { source: memStore(objects), target: slow });
+      expect(r.status).toBe('copied');
+      return peak;
+    }
+    try {
+      expect(await widest(undefined)).toBe(DEFAULT_COPY_CONCURRENCY);
+      expect(DEFAULT_COPY_CONCURRENCY).toBe(32);
+      expect(await widest('4')).toBe(4);
+      expect(await widest('1000')).toBe(64);
+    } finally {
+      delete process.env.PT_RESIDENCY_COPY_CONCURRENCY;
+    }
+    expect([copyConcurrency('0'), copyConcurrency('-3'), copyConcurrency('banana'), copyConcurrency(''), copyConcurrency(' 16 ')])
+      .toEqual([1, 1, DEFAULT_COPY_CONCURRENCY, DEFAULT_COPY_CONCURRENCY, 16]);
+  });
+
   test('refuses to copy a template into its own home bucket, and into a region with no bucket', async () => {
     await expect(replicateTemplate(TPL, 'eu-west', { source: memStore(), target: memStore() })).rejects.toThrow('already lives');
     regionMap['us-east'] = { label: 'US', datacenters: ['us-east'] };
@@ -267,7 +331,7 @@ describe('requestResidency (auto-residency)', () => {
       copies.push(`${tpl.id}:${region}`);
       await gate;
       if (result === 'fail') throw new Error('store said no');
-      return { status: 'copied' as const, templateId: tpl.id, region, bucket: 'platinum-prod-us', manifestKey: 'm', chunksTotal: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
+      return { status: 'copied' as const, templateId: tpl.id, region, bucket: 'platinum-prod-us', manifestKey: 'm', chunksTotal: 1, manifestEntries: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
     };
     return { copies, replicate, release };
   }
@@ -287,7 +351,7 @@ describe('requestResidency (auto-residency)', () => {
       inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
       await new Promise((res) => setTimeout(res, 5));
       order.push(tpl.id); inFlight--;
-      return { status: 'copied' as const, templateId: tpl.id, region, bucket: 'b', manifestKey: 'm', chunksTotal: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
+      return { status: 'copied' as const, templateId: tpl.id, region, bucket: 'b', manifestKey: 'm', chunksTotal: 1, manifestEntries: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
     };
     for (const id of ['tpl_a', 'tpl_b', 'tpl_c']) {
       expect(requestResidency({ ...TPL2, id }, refused(), { now: NOW, replicate, canCopy: yes })).toBe('queued');

@@ -57,7 +57,7 @@ A customer and an operator both expect one place to look. Three different things
 
 | the question | how it is answered |
 |---|---|
-| "act on this sandbox" | one endpoint. `/v1/sandboxes/:id/*` is forwarded server-side to the owning region with the caller's own credential (`crossRegionProxy.ts`). WebSocket upgrades are not tunnelled and fail with a clear cross-region error. |
+| "act on this sandbox" | one endpoint. `/v1/sandboxes/:id/*` is forwarded server-side to the owning region with the caller's own credential (`crossRegionProxy.ts`). The owner is found by a caller-authenticated discovery, and its LOCATION is remembered for 30 s, so later calls cost one trip instead of two; every remembered delivery is still re-authenticated by the owner, and a 401/403/404 falls back to the caller's own discovery. Clients that care about latency use the sandbox's `api_url` and skip the hop entirely. WebSocket upgrades are not tunnelled and fail with a clear cross-region error. |
 | "list everything" | `?regions=all` fans out to the other regions in parallel and merges, newest first (`regionFanout.ts`). Opt-in, so the default shape stays the SDK contract. |
 | "which regions answered" | always reported. A region that times out or errors is named in `regions.unavailable`; a fleet view that silently drops a region looks exactly like a region with nothing in it. |
 | "how much capacity" | per region by nature — hosts are physical. `?regions=all` on the admin host list merges them. |

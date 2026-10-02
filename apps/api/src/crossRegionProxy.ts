@@ -35,7 +35,7 @@
 // via the api_url it was given (regions.ts apiOriginForRegion), which is why
 // that field ships first.
 
-import type { Context } from 'hono';
+import type { Context, Next } from 'hono';
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { sandboxes, hosts } from './db/schema';
@@ -52,7 +52,9 @@ const HOP_BY_HOP = new Set([
 
 export type ProxyDecision =
   | { kind: 'local' }
-  | { kind: 'proxy'; origin: string; region: string }
+  | { kind: 'proxy'; origin: string; region: string;
+      /** The owner came from memory, not from this caller's discovery: deliver it with forwardRemembered(). */
+      remembered?: true }
   | { kind: 'loop'; region: string }
   | { kind: 'unavailable' }
   | { kind: 'ambiguous' };
@@ -62,14 +64,16 @@ export type ProxyDecision =
  *
  * Local rows and single-region deployments stay local. With regional routing
  * enabled, a missing local row is checked on peers using the caller's identity.
- * Only an exact, authorized ownership response can select a remote mutation.
+ * Only an exact, authorized ownership response can select a remote mutation:
+ * this caller's own, or a recent one remembered by LOCATION only, which the
+ * owner re-authenticates and forwardRemembered() re-checks on every use.
  */
 // sandbox → the datacenter of the host that runs it, remembered briefly.
 //
 // This decision runs in FRONT of every /v1/sandboxes/:id/* request on a
 // multi-region control plane. Remember local index results briefly to avoid a
 // database round trip on every operation. A sandbox never changes region
-// (migration.ts refuses it). Peer authorization results are NOT cached here:
+// (migration.ts refuses it). Peer answers are not cached HERE (see ownerOf):
 //   - placed sandbox → its host's region, held PLACED_TTL_MS;
 //   - unplaced (pending, no host yet) → null, held UNPLACED_TTL_MS, because the
 //     next call is likely the one right after placement.
@@ -78,6 +82,56 @@ const PLACED_TTL_MS = 30_000;
 const UNPLACED_TTL_MS = 1_000;
 const REGION_CACHE_CAP = 10_000;
 const regionOf = new Map<string, { region: string | null; exists: boolean; expires: number }>();
+
+// sandbox → the peer control plane that PROVED it owns it, remembered briefly.
+//
+// Regional rows are not replicated, so a sandbox that lives in another region
+// has no row here and every call for it used to pay two trips to the owner:
+// the discovery GET, then the forwarded request. Measured 2026-10-02: one
+// Kortix Dev session in us-east sent 35 calls to the EU control plane and the
+// US control plane served 70 of them; a GET of a US sandbox through
+// api.platinum.dev took 329 ms from New York against 26 ms sent to its owner.
+//
+// What is remembered is WHERE the sandbox lives, never WHO may touch it. The
+// owner re-authenticates every forwarded request with the caller's own
+// credential, so no authorization verdict is reused across callers. Only a
+// verified discovery is remembered: a 200 that named this sandbox and the
+// peer's own region. Absent, unavailable and ambiguous answers never are.
+// A remembered route is still checked on every use: when the owner answers
+// 401/403/404, forwardRemembered() drops the entry and lets this caller's own
+// discovery decide, exactly as if nothing had been remembered.
+let ownerTtlMs = PLACED_TTL_MS;
+const ownerOf = new Map<string, { region: string; origin: string; expires: number }>();
+/**
+ * A remembered route may need to deliver the request a second time (to a
+ * re-discovered owner) or hand it to the local handler untouched, so its body
+ * is held in memory. Bodies above this, or streamed without a length, take the
+ * per-call discovery path instead.
+ */
+const REMEMBERED_BODY_MAX = 1024 * 1024;
+
+function rememberOwner(sandboxId: string, region: string, origin: string): void {
+  if (ownerOf.size >= REGION_CACHE_CAP) {
+    const now = Date.now();
+    for (const [k, v] of ownerOf) { if (v.expires < now) ownerOf.delete(k); if (ownerOf.size < REGION_CACHE_CAP / 2) break; }
+    if (ownerOf.size >= REGION_CACHE_CAP) ownerOf.clear();
+  }
+  ownerOf.set(sandboxId, { region, origin, expires: Date.now() + ownerTtlMs });
+}
+
+function rememberedOwner(sandboxId: string): { region: string; origin: string } | null {
+  const hit = ownerOf.get(sandboxId);
+  if (!hit) return null;
+  if (hit.expires <= Date.now()) { ownerOf.delete(sandboxId); return null; }
+  return hit;
+}
+
+/** Whether this request's body can be held for a second delivery (see REMEMBERED_BODY_MAX). */
+function bodyIsHoldable(req: Request): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.body === null) return true;
+  const length = Number(req.headers.get('content-length') ?? NaN);
+  return Number.isFinite(length) && length >= 0 && length <= REMEMBERED_BODY_MAX;
+}
 
 async function hostRegionOf(sandboxId: string): Promise<{ region: string | null; exists: boolean }> {
   const hit = regionOf.get(sandboxId);
@@ -101,7 +155,10 @@ async function hostRegionOf(sandboxId: string): Promise<{ region: string | null;
 }
 
 /** Test-only. */
-export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); }
+export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); ownerOf.clear(); ownerTtlMs = PLACED_TTL_MS; }
+
+/** Test-only: shorten how long a discovered owner is remembered. */
+export function __setRememberedOwnerTtlForTests(ms: number): void { ownerTtlMs = ms; }
 
 export async function decideProxy(sandboxId: string, alreadyProxied: boolean, request?: Request): Promise<ProxyDecision> {
   const dcs = myDatacenters();
@@ -111,13 +168,11 @@ export async function decideProxy(sandboxId: string, alreadyProxied: boolean, re
   if (!exists && !alreadyProxied && request && process.env.PT_REGIONAL_API === '1') {
     // Regional sandbox rows are NOT replicated. An absent local row is not
     // proof of a fleet-wide 404. Discover via a bounded, caller-authenticated
-    // GET before forwarding the original mutation to exactly one owner.
-    const here = new URL(request.url).origin;
-    const seen = new Set([here]);
-    const peers = listRegions().filter(r => !r.datacenters.some(dc => dcs.includes(dc)))
-      .map(r => ({ region: r.key, origin: apiOriginForRegion(r.key) }))
-      .filter(p => { if (seen.has(p.origin)) return false; seen.add(p.origin); return true; });
-    return discoverSandboxProxy(sandboxId, request, peers);
+    // GET before forwarding the original mutation to exactly one owner, unless
+    // a recent discovery already proved where it lives.
+    const known = rememberedOwner(sandboxId);
+    if (known && bodyIsHoldable(request)) return { kind: 'proxy', origin: known.origin, region: known.region, remembered: true };
+    return discoverOwner(sandboxId, request, dcs);
   }
   if (!hostRegion) return { kind: 'local' };     // local unplaced or unknown at the final hop
   if (dcs.includes(hostRegion)) return { kind: 'local' };
@@ -134,9 +189,22 @@ export async function decideProxy(sandboxId: string, alreadyProxied: boolean, re
   return { kind: 'proxy', origin: apiOriginForRegion(pub), region: pub };
 }
 
-/** Read-only ownership discovery; never fan out the caller's mutation or cache
- * an authorization verdict across callers. Sandbox write scopes imply read.
- * Each peer re-authenticates the original bearer/cookie and enforces ownership.
+/** Ask every peer region, as this caller, and remember a verified owner's location. */
+async function discoverOwner(sandboxId: string, request: Request, dcs: string[]): Promise<ProxyDecision> {
+  const here = new URL(request.url).origin;
+  const seen = new Set([here]);
+  const peers = listRegions().filter(r => !r.datacenters.some(dc => dcs.includes(dc)))
+    .map(r => ({ region: r.key, origin: apiOriginForRegion(r.key) }))
+    .filter(p => { if (seen.has(p.origin)) return false; seen.add(p.origin); return true; });
+  const decision = await discoverSandboxProxy(sandboxId, request, peers);
+  if (decision.kind === 'proxy') rememberOwner(sandboxId, decision.region, decision.origin);
+  return decision;
+}
+
+/** Read-only ownership discovery; never fan out the caller's mutation. Sandbox
+ * write scopes imply read. Each peer re-authenticates the original
+ * bearer/cookie and enforces ownership. The caller (discoverOwner) may remember
+ * WHERE a verified owner lives; nothing about the caller's authority is kept.
  */
 export async function discoverSandboxProxy(
   sandboxId: string, request: Request,
@@ -237,7 +305,11 @@ export async function forwardCreateToRegion(c: Context, origin: string, body: un
   return new Response(upstream.body, { status: upstream.status, headers: out });
 }
 
-export async function forwardToRegion(c: Context, origin: string, signal?: AbortSignal): Promise<Response> {
+export async function forwardToRegion(
+  c: Context, origin: string, signal?: AbortSignal,
+  /** A body already read into memory (forwardRemembered), sent instead of streaming the original. */
+  held?: { body: ArrayBuffer | undefined },
+): Promise<Response> {
   const src = c.req.raw;
   const url = new URL(src.url);
   const target = `${origin}${url.pathname}${url.search}`;
@@ -251,7 +323,7 @@ export async function forwardToRegion(c: Context, origin: string, signal?: Abort
     headers,
     signal,
     // GET/HEAD must not carry a body; everything else streams through.
-    body: src.method === 'GET' || src.method === 'HEAD' ? undefined : src.body,
+    body: src.method === 'GET' || src.method === 'HEAD' ? undefined : held ? held.body : src.body,
     redirect: 'manual',
     decompress: false,
     // Required to stream a request body rather than buffering it.
@@ -264,4 +336,74 @@ export async function forwardToRegion(c: Context, origin: string, signal?: Abort
   // So an operator reading a response can tell it travelled.
   out.set('x-pt-served-by', origin);
   return new Response(upstream.body, { status: upstream.status, headers: out });
+}
+
+/** Owner answers that a remembered route must re-check with the caller's own discovery. */
+const OWNERSHIP_MISS = new Set([401, 403, 404]);
+
+function regionRefusal(c: Context, d: Extract<ProxyDecision, { kind: 'unavailable' | 'ambiguous' | 'loop' }>, id: string): Response {
+  if (d.kind === 'loop') {
+    // Second hop and we still do not own it — a stale region map or a mis-tagged
+    // host. Bouncing it back would loop two control planes until one fell over.
+    return c.json({
+      error: `sandbox ${id} routed here as region '${d.region}', which this control plane does not serve`,
+      code: 'cross_region_loop',
+    }, 502);
+  }
+  return c.json({
+    error: d.kind === 'unavailable' ? 'sandbox region could not be reached' : 'sandbox has ambiguous regional ownership',
+    code: d.kind === 'unavailable' ? 'region_unavailable' : 'cross_region_ambiguous',
+  }, d.kind === 'unavailable' ? 503 : 502);
+}
+
+/**
+ * Deliver a request along a REMEMBERED route, then make sure memory did not
+ * change the answer.
+ *
+ * The owner re-authenticates the caller, so a successful answer is final. A
+ * 401/403/404 may mean this caller has no business with the sandbox, or that it
+ * is gone. Either way the entry is dropped and this caller's own discovery
+ * decides, which is what would have happened with nothing remembered:
+ *   - the same owner again: the refusal was the owner's real answer, return it;
+ *   - a different owner: deliver the held request there, once;
+ *   - no owner for this caller: the local handler answers, as for any miss,
+ *     with the original request body untouched (only a clone was read).
+ */
+async function forwardRemembered(c: Context, id: string, d: Extract<ProxyDecision, { kind: 'proxy' }>, next: Next): Promise<Response | void> {
+  const src = c.req.raw;
+  const held = { body: src.method === 'GET' || src.method === 'HEAD' || src.body === null ? undefined : await src.clone().arrayBuffer() };
+  let first: Response;
+  try {
+    first = await forwardToRegion(c, d.origin, undefined, held);
+  } catch {
+    ownerOf.delete(id);
+    return regionRefusal(c, { kind: 'unavailable' }, id);
+  }
+  if (!OWNERSHIP_MISS.has(first.status)) return first;
+  ownerOf.delete(id);
+  const again = await discoverOwner(id, src, myDatacenters() ?? []);
+  if (again.kind === 'proxy' && again.origin === d.origin) return first;
+  await first.body?.cancel();
+  if (again.kind === 'proxy') return forwardToRegion(c, again.origin, undefined, held);
+  if (again.kind === 'local') return next();
+  return regionRefusal(c, again, id);
+}
+
+/**
+ * Cross-region routing for /v1/sandboxes/:id/*. Sits in FRONT of the sandbox
+ * routes so a request that landed on the wrong control plane is forwarded
+ * before any handler tries to dial a host it is not allowed to reach
+ * (invmAgent.ts refuses cross-region dials by design). No-op in a
+ * single-region fleet: decideProxy() returns 'local' whenever myDatacenters()
+ * is null.
+ */
+export async function sandboxRegionRouter(c: Context, next: Next): Promise<Response | void> {
+  const id = c.req.param('id');
+  if (!id || !id.startsWith('sbx_')) return next();
+  if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
+  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1', c.req.raw);
+  if (d.kind === 'local') return next();
+  if (d.kind !== 'proxy') return regionRefusal(c, d, id);
+  if (d.remembered) return forwardRemembered(c, id, d, next);
+  return forwardToRegion(c, d.origin);
 }

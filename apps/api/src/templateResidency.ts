@@ -188,10 +188,27 @@ export function pickStores(homeBucket: string, targetBucket: string): { source: 
 type ReplicateIdentity = { templateId: string; region: string; bucket: string; manifestKey: string };
 export type ReplicateResult =
   | (ReplicateIdentity & { status: 'copied';
-      chunksTotal: number; chunksCopied: number; chunksSkipped: number; objectsCopied: number; bytesCopied: number; ms: number })
+      /** Distinct chunks the manifest references — what the copy checks and moves. */
+      chunksTotal: number;
+      /** Entries in the manifest, duplicates included (a sparse disk repeats its zero chunk). */
+      manifestEntries: number;
+      chunksCopied: number; chunksSkipped: number; objectsCopied: number; bytesCopied: number; ms: number })
   | (ReplicateIdentity & { status: 'already_ready' | 'not_claimed' | 'superseded' });
 
-const CONCURRENCY = 8;
+/**
+ * Chunks copied in parallel. The copy is latency-bound, not bandwidth-bound:
+ * measured from the US control plane on 2026-10-02, a GET of an EU chunk takes
+ * ~250 ms and a HEAD on the US bucket ~13 ms, so 8 workers spent most of a
+ * Kortix image's 150-255 s waiting. 32 workers took the target HEAD rate from
+ * 592 to ~2,000 req/s. PT_RESIDENCY_COPY_CONCURRENCY tunes it, clamped to 1..64.
+ */
+export const DEFAULT_COPY_CONCURRENCY = 32;
+const MAX_COPY_CONCURRENCY = 64;
+export function copyConcurrency(raw: string | undefined = process.env.PT_RESIDENCY_COPY_CONCURRENCY): number {
+  const n = Number.parseInt((raw ?? '').trim(), 10);
+  if (!Number.isFinite(n)) return DEFAULT_COPY_CONCURRENCY;
+  return Math.min(MAX_COPY_CONCURRENCY, Math.max(1, n));
+}
 const PROGRESS_EVERY = 64;
 /**
  * Tries per object before the copy gives up. One transient store error used to
@@ -273,7 +290,7 @@ export async function replicateTemplate(
   const superseded = (): ReplicateResult => ({ ...identity, status: 'superseded' });
   const ownershipLost = new Error('replication attempt superseded');
 
-  let chunksCopied = 0, chunksSkipped = 0, objectsCopied = 0, bytesCopied = 0, chunksTotal = 0;
+  let chunksCopied = 0, chunksSkipped = 0, objectsCopied = 0, bytesCopied = 0, chunksTotal = 0, manifestEntries = 0;
   const progress = async () => {
     const rows = await db.execute(sql`
       UPDATE template_regions SET chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, updated_at = clock_timestamp()
@@ -291,12 +308,18 @@ export async function replicateTemplate(
     const manifest = JSON.parse(manifestText) as { chunks?: unknown };
     const chunks = Array.isArray(manifest.chunks) ? manifest.chunks.filter((c): c is string => typeof c === 'string') : [];
     if (!chunks.length) throw new Error(`manifest ${manifestKey} lists no chunks`);
-    chunksTotal = chunks.length;
+    // A manifest lists one entry per chunk-sized slice of the disk, so a chunk
+    // shared by many slices (every zeroed region of a sparse image) repeats.
+    // A 20 GiB Kortix image is 20,480 entries but ~6,600 distinct chunks: walk
+    // the distinct keys, or the copy HEADs the same object thousands of times
+    // and two workers can race to copy one missing chunk twice.
+    manifestEntries = chunks.length;
+    const keys = [...new Set(chunkKeysFor(manifestKey, chunks))];
+    chunksTotal = keys.length;
     await progress();
 
     // 1. Chunks first, manifest last: a manifest that names chunks the target
     //    does not yet hold must never be visible there.
-    const keys = chunkKeysFor(manifestKey, chunks);
     let next = 0;
     const worker = async () => {
       for (;;) {
@@ -310,7 +333,7 @@ export async function replicateTemplate(
         if ((chunksCopied + chunksSkipped) % PROGRESS_EVERY === 0) await progress();
       }
     };
-    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, keys.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(copyConcurrency(), keys.length) }, worker));
 
     // 2. Everything else in the template directory (sidecars, metadata), then
     //    the manifest itself as the last object written.
@@ -338,7 +361,7 @@ export async function replicateTemplate(
        RETURNING template_id
     `) as Array<{ template_id: string }>;
     if (!completed.length) return superseded();
-    return { ...identity, status: 'copied', chunksTotal, chunksCopied, chunksSkipped, objectsCopied, bytesCopied, ms: Date.now() - t0 };
+    return { ...identity, status: 'copied', chunksTotal, manifestEntries, chunksCopied, chunksSkipped, objectsCopied, bytesCopied, ms: Date.now() - t0 };
   } catch (e: unknown) {
     if (e === ownershipLost) return superseded();
     const msg = (e instanceof Error ? e.message : String(e)).slice(0, 2000);
@@ -428,7 +451,7 @@ function drain(replicate: Replicate): void {
       try {
         const r = await replicate(tpl, region);
         if (r.status === 'copied') {
-          console.log(`[residency] ${tpl.id} → ${region}: ready in ${r.ms}ms (${r.chunksCopied} chunks copied, ${r.chunksSkipped} already there, ${r.bytesCopied} bytes)`);
+          console.log(`[residency] ${tpl.id} → ${region}: ready in ${r.ms}ms (${r.chunksCopied} chunks copied, ${r.chunksSkipped} already there, of ${r.chunksTotal} distinct in ${r.manifestEntries} manifest entries; ${r.bytesCopied} bytes)`);
         } else {
           console.log(`[residency] ${tpl.id} → ${region}: ${r.status}`);
         }
