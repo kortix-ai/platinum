@@ -4966,7 +4966,8 @@ func handle(ctx context.Context, c hostCommand) {
 		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
 			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) &&
 			!isGuestIPConflictRefusal(errMsg) && !isDataDiskHeadroomDeferral(c.Op, errMsg) &&
-			!isTransientCasGcAbort(c.Op, errMsg) && !isTemplateVolumeRefusal(result) && !isVolumeBusyRefusal(result) {
+			!isTransientCasGcAbort(c.Op, errMsg) && !isTemplateVolumeRefusal(result) && !isVolumeBusyRefusal(result) &&
+			!isVolumeSubjectGone(c.Op, result) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
 				if suppressed > 0 {
