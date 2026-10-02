@@ -229,6 +229,10 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	// committed: no freeze at all. Otherwise the freeze below has little
 	// left to write back.
 	var tSync time.Duration
+	// From the guest sync on, the FLUSHes the guest sends are this commit's
+	// own write-back (see Mount.freezing).
+	m.freezing.Store(true)
+	defer m.freezing.Store(false)
 	if gs, ok := g.(GuestSyncer); ok && m.guestHas(GuestSyncCap) {
 		ts := time.Now()
 		serr := gs.Sync(ctx, m.st.SandboxID, m.device.Serial)
