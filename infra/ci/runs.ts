@@ -12,6 +12,46 @@ export interface RunReceipt {
   conclusion?: 'success' | 'failure' | 'cancelled' | 'abandoned';
   createdAt: string;
   completedAt?: string;
+  /** This run executed every leg of the blocking suite (tests.yml) on `sha` and each one passed. */
+  testsPassed?: boolean;
+  /** This run did NOT execute the suite: it deployed on the receipt of that earlier run. */
+  testsReceipt?: string;
+}
+
+// ─── test once per SHA ─────────────────────────────────────────────────────
+//
+// A promotion is a fast-forward: staging and prod deploy the byte-identical
+// commit main already deployed. Re-running the blocking suite on each lane
+// re-proved nothing and cost ~18 of a deploy's ~22 minutes (2026-10-02: one
+// deploy-cp run was 1,323 s, of which the deploy itself was 166 s; api-int
+// 286 s, the Go race suite 270 s and api-unit 135 s ran on every lane). The
+// suite reads no lane configuration (tests.yml has no `environment:`), so a pass
+// on one lane is a pass on all of them.
+//
+// So the suite runs once per exact SHA. A deploy-cp run of a SHA that already
+// has a receipt skips its `tests` job through this variable; without one,
+// including on GitHub-hosted runners where it is never set, it runs as before.
+
+/** The workflow variable deploy-cp.yml reads to skip its `tests` job. Set only by the controller, from this ledger. */
+export const TESTS_RECEIPT_VAR = 'PT_TESTS_RECEIPT';
+
+/** Whether a run executes deploy-cp.yml, the one workflow that honours a receipt. */
+export const honoursTestsReceipt = (workflows: readonly string[]) => workflows.some(w => /(^|\/)deploy-cp\.ya?ml$/.test(w));
+
+/**
+ * The newest run that PROVED the blocking suite on exactly this commit, if any.
+ *
+ * Only `testsPassed: true` counts. That flag is written by this controller
+ * only when every leg of tests.yml reported success in that run, and never for
+ * a run that itself deployed on a receipt, so a receipt cannot vouch for a
+ * receipt. Rows written before the flag existed carry no proof and are not
+ * receipts: the first deploy after this change re-runs the suite once.
+ */
+export function testsReceiptFor(runs: readonly RunReceipt[], sha: string): RunReceipt | undefined {
+  if (!/^[0-9a-f]{40}$/.test(sha)) return;
+  return runs
+    .filter(r => r.sha === sha && r.status === 'completed' && r.conclusion === 'success' && r.testsPassed === true && !r.testsReceipt)
+    .sort((a, b) => (b.completedAt ?? '').localeCompare(a.completedAt ?? ''))[0];
 }
 
 export class RunLedger {

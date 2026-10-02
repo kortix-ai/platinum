@@ -9,7 +9,8 @@ poll between those actions (normally 30 seconds).
 
 Unlabelled PRs allocate no sandbox. Missing or failed PR checks do not block
 merging. The `main` ruleset still requires a PR and resolved review threads,
-and protects branch history. Deployment tests remain mandatory on every lane.
+and protects branch history. The blocking suite must pass on a SHA before that
+SHA deploys to any lane, once per exact SHA (see Test once per SHA).
 Workflow YAML remains the execution source of truth, including the same label
 gate for GitHub Actions. Changing unrelated labels does not restart checks.
 
@@ -75,6 +76,28 @@ Each job gets fresh service containers inside that same guest. Execution copies
 of workflow YAML live outside the checkout, preserving clean SHA build stamps.
 `PT_BUILD_DOCKER_NETWORK=host` gives the deployment builder network access in the
 guest without changing the default network on other build machines.
+
+## Test once per SHA
+
+A promotion fast-forwards staging or prod to the byte-identical commit main
+already deployed, and tests.yml reads no lane configuration, so re-running it on
+each lane proved nothing new. It cost ~18 of a deploy's ~22 minutes: on
+2026-10-02 one deploy-cp run took 1,323 s, of which the deploy was 166 s and the
+suite the rest (api-int 286 s, the Go race suite 270 s, api-unit 135 s, …).
+
+The ledger records `testsPassed: true` on a run only when every job and matrix
+leg of tests.yml reported success in it. When a deploy-cp unit of the same exact
+SHA starts, the controller sets `PT_TESTS_RECEIPT` to that run's id. deploy-cp
+then skips its `tests` job, its first deploy step refuses anything but a passed
+suite or a 32-hex receipt, and smoke runs as before. The commit status names the
+reused run. A run that deployed on a receipt never becomes one.
+
+The suite runs as before when there is no receipt: a SHA never tested, red or
+partial runs, runs recorded before this rule, and any GitHub-hosted run. Only the
+ledger supplies the variable: the controller drops `PT_TESTS_RECEIPT` from its
+config files, and it must never be a repository or environment variable. To
+force a re-test, push a new commit or move the receipt row out of
+`CI_DATA_DIR/runs`.
 
 ## Recovery
 

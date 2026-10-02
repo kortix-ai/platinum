@@ -103,7 +103,9 @@ Remove the label or convert to draft to cancel checks and reclaim the guest.
 Remove and re-add the label to retry the same commit.
 Wait one controller poll between removal and addition, normally 30 seconds.
 Unlabelled PRs allocate no sandbox, and PR results do not block merging.
-Deployment tests remain mandatory for all three lanes.
+The blocking suite must pass on a SHA before it deploys to any lane. It runs
+once per exact SHA: a promotion of a SHA main already tested deploys on that
+run's receipt (infra/ci/README.md, Test once per SHA).
 
 This execution path is independent of GitHub Actions billing.
 Each PR/commit run shares one guest.

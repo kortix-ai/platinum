@@ -59,7 +59,8 @@ feature branch -> pull request -> main -> staging -> prod
 
 `.github/workflows/deploy-cp.yml` is the control-plane deployment source of
 truth. It maps the branch to exactly one GitHub Environment, runs the blocking
-test suite, renders the matching encrypted profile, applies migrations, performs
+test suite (once per exact SHA; a promotion of an already-tested SHA reuses the
+Platinum CI receipt, see `infra/ci/README.md`), renders the matching encrypted profile, applies migrations, performs
 a blue-green rollout, proves the exact SHA on every node, and runs public plus
 authenticated smoke checks.
 

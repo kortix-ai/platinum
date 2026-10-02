@@ -29,9 +29,9 @@ import { randomBytes } from 'node:crypto';
 import { GitHub } from './github.ts';
 import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
-import { matrixLegs, matchesResult, runUnit, unitsFor, type Unit } from './run.ts';
+import { matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { RunLedger, dispatchEnvironment, dispatchInputs, runSize, type RunReceipt } from './runs.ts';
+import { RunLedger, TESTS_RECEIPT_VAR, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -88,8 +88,12 @@ function readEnvFile(name: string): Record<string, string> {
 }
 
 function configFor(environment: string | null) {
+  const vars = { ...readEnvFile('vars.env'), ...(environment ? readEnvFile(`${environment}.vars.env`) : {}) };
+  // Only the ledger may vouch for a SHA's tests (runPlanned). A receipt typed
+  // into a config file would skip the suite on every deploy.
+  delete vars[TESTS_RECEIPT_VAR];
   return {
-    vars: { ...readEnvFile('vars.env'), ...(environment ? readEnvFile(`${environment}.vars.env`) : {}) },
+    vars,
     secrets: { ...readEnvFile('secrets.env'), ...(environment ? readEnvFile(`${environment}.secrets.env`) : {}) },
   };
 }
@@ -263,7 +267,17 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
     ledger.save(receipt);
     const url = PUBLIC_URL ? `${PUBLIC_URL}/logs/${runId}` : undefined;
     const keys = planned.map(keyOf);
+    const results: JobResult[] = [];
     keys.forEach(k => inFlight.add(k));
+    const settle = (oks: boolean[]) => {
+      receipt.status = 'completed'; receipt.completedAt = new Date().toISOString();
+      receipt.conclusion = oks.every(Boolean) ? 'success' : run.abort.signal.aborted || cancelled?.aborted || shutdown.signal.aborted ? 'cancelled' : 'failure';
+      // A later deploy of this exact SHA may reuse this run's suite only if
+      // this run executed every leg of it and all of them passed.
+      const tests = wfs.find(w => /(^|\/)tests\.ya?ml$/.test(w.path))?.doc;
+      if (receipt.conclusion === 'success' && !receipt.testsReceipt && suiteProven(results, tests)) receipt.testsPassed = true;
+      ledger.save(receipt);
+    };
     for (const p of planned) for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Queued on Platinum', url);
 
     const conc = wf.doc.concurrency as string | { group?: string; 'cancel-in-progress'?: unknown } | undefined;
@@ -277,14 +291,16 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
       start: () => Promise.all(planned.map(p => new Promise<boolean>(resolve => {
         queue.push(async () => {
           receipt.status = 'running'; ledger.save(receipt);
-          resolve(await runPlanned(p, AbortSignal.any([run.abort.signal, shutdown.signal, ...(cancelled ? [cancelled] : [])]), { ev, sha, ref, payload, environment, wf, runId, url }));
+          const ok = await runPlanned(p, AbortSignal.any([run.abort.signal, shutdown.signal, ...(cancelled ? [cancelled] : [])]), { ev, sha, ref, payload, environment, wf, runId, url, receipt, collect: jobs => results.push(...jobs) });
+          // A one-unit run (every deployment and event bundle) records its
+          // verdict before its slot frees, so a promotion of this SHA queued
+          // behind it finds the receipt when it starts.
+          if (planned.length === 1) settle([ok]);
+          resolve(ok);
         });
         pump();
-      }))).then(results => {
-        receipt.status = 'completed'; receipt.completedAt = new Date().toISOString();
-        receipt.conclusion = results.every(Boolean) ? 'success' : run.abort.signal.aborted || cancelled?.aborted || shutdown.signal.aborted ? 'cancelled' : 'failure';
-        ledger.save(receipt);
-      }).finally(() => keys.forEach(k => inFlight.delete(k))),
+      }))).then(oks => { if (receipt.status !== 'completed') settle(oks); })
+        .finally(() => keys.forEach(k => inFlight.delete(k))),
       supersede: async () => {
         keys.forEach(k => inFlight.delete(k));
         for (const p of planned) for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'Cancelled: a newer run replaced it', url).catch(() => {});
@@ -298,7 +314,7 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
   }
 }
 
-async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha: string; ref: string; payload: Record<string, unknown>; environment: string | null; wf: Workflow; runId: string; url?: string }) {
+async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha: string; ref: string; payload: Record<string, unknown>; environment: string | null; wf: Workflow; runId: string; url?: string; receipt: RunReceipt; collect: (jobs: JobResult[]) => void }) {
   const { sha, wf, url } = r;
   const label = { sha: sha.slice(0, 8), workflow: wf.path, job: p.unit.job ?? '*', leg: p.unit.matrix };
   try {
@@ -306,16 +322,27 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       for (const c of p.contexts) await gh.setStatus(sha, c.context, 'error', 'Cancelled: a newer run replaced it', url);
       return false;
     }
-    for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', 'Running on Platinum', url);
+    // Looked up when the unit starts, not when it was queued: main's own run
+    // of this SHA may have finished while this one waited.
+    const reused = honoursTestsReceipt(p.unit.workflows ?? [p.unit.workflow]) ? testsReceiptFor(ledger.all(), sha) : undefined;
+    if (reused) {
+      r.receipt.testsReceipt = reused.id;
+      ledger.save(r.receipt);
+      log('tests receipt', { ...label, receipt: reused.id, ref: reused.ref });
+    }
+    const note = reused ? `; tests passed in run ${reused.id.slice(0, 8)}` : '';
+    for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', `Running on Platinum${note}`, url);
     const t0 = Date.now();
     const { vars, secrets } = configFor(r.environment);
     const res = await runUnit(pt, {
       repo: REPO, sha, ref: r.ref, event: r.ev.name, payload: r.payload, unit: p.unit, cloneToken: CLONE_TOKEN,
       secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets, ...(r.ev.name !== 'pull_request' && PUBLIC_URL && process.env.CI_DISPATCH_TOKEN ? { PLATINUM_CI_TOKEN: process.env.CI_DISPATCH_TOKEN } : {}) },
-      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}) }, size: runSize(p.unit.workflows, SIZE), signal, journal,
+      vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}), ...(reused ? { [TESTS_RECEIPT_VAR]: reused.id } : {}) },
+      size: runSize(p.unit.workflows, SIZE), signal, journal,
       onProgress: progress => log('progress', { ...label, ...progress }),
     });
     const secs = Math.round((Date.now() - t0) / 1000);
+    r.collect(res.jobs);
     const legName = p.unit.matrix ? ` ${JSON.stringify(p.unit.matrix)}` : '';
     writeFileSync(join(DATA_DIR, 'logs', `${r.runId}-${p.unit.job ?? 'all'}${p.unit.matrix ? '-' + Object.values(p.unit.matrix).join('-').replace(/[^\w.-]/g, '_') : ''}.txt`),
       `${wf.path} ${p.unit.job ?? '(all jobs)'}${legName} @ ${sha}\n${res.error ?? ''}\n\n${res.log}`);
@@ -330,7 +357,7 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       const state = res.cleanupError || res.cancelled ? 'error' : result === 'success' || result === 'skipped' ? 'success' : result ? 'failure' : 'error';
       const desc = res.cleanupError ? 'Cleanup failed; sandbox retained in retry ledger'
         : res.cancelled ? 'Cancelled: superseded, closed, or controller shutting down'
-        : state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${result} in ${secs}s on Platinum`;
+        : state === 'error' ? `Did not run: ${res.error ?? 'no result'}` : `${result} in ${secs}s on Platinum${note}`;
       await gh.setStatus(sha, c.context, state, desc, url);
     }
     log('finished', { ...label, ok: res.ok, secs, error: res.error });

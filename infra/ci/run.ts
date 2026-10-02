@@ -64,6 +64,28 @@ export function matrixLegs(job: Record<string, unknown>): Array<Record<string, u
   return legs;
 }
 
+/**
+ * Whether these act results prove the test workflow `tests` passed in full:
+ * every job and every matrix leg it defines reported success, and none of its
+ * jobs reported anything else. A job its `if:` skipped reports nothing, so a
+ * partial run (a PR gate, a disabled job) never counts.
+ *
+ * act names a called workflow's jobs `<caller job>/<workflow name>/<job name>`
+ * (deploy-cp's `tests/Tests/api-int`) and a standalone run's
+ * `<workflow name>/<job name>`; `job` is the job id and `matrix` the leg in both.
+ */
+export function suiteProven(results: readonly JobResult[], tests: { name?: string; jobs?: Record<string, Record<string, unknown>> } | undefined): boolean {
+  const workflowName = tests?.name;
+  const defs = Object.entries(tests?.jobs ?? {});
+  if (!workflowName || !defs.length) return false;
+  const ids = new Set(defs.map(([id]) => id));
+  const mine = results.filter(r => ids.has(r.job) && (r.name.startsWith(`${workflowName}/`) || r.name.includes(`/${workflowName}/`)));
+  if (mine.some(r => r.result !== 'success')) return false;
+  const sameLeg = (got: Record<string, unknown>, want: Record<string, unknown>) =>
+    Object.keys(got).length === Object.keys(want).length && Object.entries(want).every(([k, v]) => String(got[k]) === String(v));
+  return defs.every(([id, job]) => matrixLegs(job).every(leg => mine.some(r => r.job === id && sameLeg(r.matrix, leg))));
+}
+
 // Expand independent jobs for status reporting. The controller bundles these
 // plans into one allocation. Coupled workflows retain their dependency graph.
 //
