@@ -48,8 +48,6 @@ func isDeferredNotFailed(op, errMsg string) bool {
 	switch op {
 	case "sandbox.delete":
 		return strings.Contains(errMsg, "deferred: another command is still executing")
-	case "volume.sync":
-		return strings.Contains(errMsg, volSyncUnsettledMsg)
 	case "volume.gateway.merge":
 		// Optimistic: head moved under the merge and the CP requeued its jobs.
 		return strings.Contains(errMsg, "the head moved while the merge ran; the jobs were requeued")
@@ -136,4 +134,12 @@ func isTemplateVolumeRefusal(result any) bool {
 func isVolumeBusyRefusal(result any) bool {
 	r, ok := result.(map[string]any)
 	return ok && r["code"] == "volume_busy"
+}
+
+// isVolumeSubjectGone: a volume op whose mount or sandbox ended while it
+// waited (a stop, delete or detach got there first). The CP files it as
+// benign; the mount's close committed what it held, so nothing is lost.
+func isVolumeSubjectGone(op string, result any) bool {
+	r, ok := result.(map[string]any)
+	return ok && strings.HasPrefix(op, "volume.") && (r["code"] == "mount_gone" || r["code"] == "sandbox_not_running")
 }

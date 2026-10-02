@@ -375,10 +375,13 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // as a typed API error with the fix in it, and nothing on the host is wrong.
   // prod 2026-09-25: the first user test of the busy case paged cmd_failed.
   //
+  // mount_gone: the mount's sandbox stopped or was deleted, or the mount was
+  // detached, while the op waited; the close committed what it held.
+  //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.
   if (op.startsWith('volume.')
-    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running)\b/.test(msg)) return true;
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone)\b/.test(msg)) return true;
 
   // The same refusal at create time: a sandbox created WITH a volume on such a
   // template fails its create, and that one refusal was filed twice as paging
@@ -405,6 +408,22 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // the list, so the same race paged on one op and was silent on the other.
   if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy') return false;
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
+}
+
+/** Volume ops that act on a running sandbox's live mount. */
+export const VOL_OPS_ON_A_LIVE_MOUNT = new Set(['volume.sync', 'volume.pull', 'volume.commit', 'volume.mount']);
+
+/**
+ * A drive sync, pull, commit or hot attach whose sandbox was deleted or left
+ * 'running' before the host answered (`sandbox` is its row, null when gone).
+ * The stop or delete closed the mount and committed what it held, so the
+ * op's failure is the expected end of its sandbox, not an incident. Detach is
+ * not here: its failed final commit is data still on the host, which
+ * vol_unflushed reports. The host's mirror is isVolumeSubjectGone.
+ */
+export function isVolOpOfEndedSandbox(op: string | null | undefined, sandbox: { state: string; deletedAt: Date | null } | null | undefined): boolean {
+  if (!op || !VOL_OPS_ON_A_LIVE_MOUNT.has(op) || sandbox === undefined) return false;
+  return sandbox === null || sandbox.deletedAt != null || sandbox.state !== 'running';
 }
 
 /**
