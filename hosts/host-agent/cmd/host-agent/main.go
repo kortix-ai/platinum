@@ -5781,11 +5781,14 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 		return
 	}
 
-	// A root disk outlives its VM: commit what the device holds
+	// Its volumes outlive the VM: commit what each device holds
 	// (crash-consistent, the journal replayed) and close it before the
-	// failed-start lands, so the next start, on any host, boots all of it and
-	// no stale generation is left open behind it.
-	if volHasRootMount(sandboxID) {
+	// failed-start lands. Left open, a mount kept trying to freeze a guest
+	// that is gone (and then the next boot's guest, which has no such disk)
+	// for good, its last writes never landed, and a cold boot of the same
+	// sandbox opened a second generation next to it. A root disk is booted
+	// whole by the next start, on any host.
+	if len(volSandboxMounts(sandboxID)) > 0 {
 		volFinalCommitAndClose(sandboxID, false, false)
 	}
 
