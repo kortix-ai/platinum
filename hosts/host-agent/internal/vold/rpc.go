@@ -33,6 +33,11 @@ type MountInfo struct {
 	Mounted   CommitRef `json:"mountedCommit"`
 	Policy    Policy    `json:"policy"`
 	Orphan    bool      `json:"orphan,omitempty"`
+	// View: a read-only view whose device takes a catch-up's writes; Mounted
+	// is then the commit its files show.
+	View bool `json:"view,omitempty"`
+	// Toward: a view's unfinished catch-ups (mountState.Toward).
+	Toward []CommitRef `json:"toward,omitempty"`
 	// PendingJobIDs are the merge jobs of side commits not yet seen on head.
 	PendingJobIDs []string `json:"pendingJobIds,omitempty"`
 }
@@ -43,7 +48,8 @@ func (m *Mount) Info() MountInfo {
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
 	mi := MountInfo{MountStats: s, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID, MountPath: m.st.MountPath,
-		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan}
+		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan,
+		View: m.st.LocalWrites, Toward: append([]CommitRef(nil), m.st.Toward...)}
 	for _, j := range m.st.PendingJobs {
 		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
 	}
@@ -125,7 +131,10 @@ func decode(r *http.Request, v any) error {
 	if r.Body == nil {
 		return nil
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
+	if err == nil && len(b) > maxRequestBytes {
+		return fmt.Errorf("vold: request body over %d bytes", maxRequestBytes)
+	}
 	if err != nil {
 		return err
 	}
@@ -135,6 +144,9 @@ func decode(r *http.Request, v any) error {
 	return json.Unmarshal(b, v)
 }
 
+// maxRequestBytes bounds a request body.
+const maxRequestBytes = 8 << 20
+
 type genReq struct {
 	Gen     int        `json:"gen,omitempty"`
 	Opts    CommitOpts `json:"opts,omitempty"`
@@ -142,6 +154,18 @@ type genReq struct {
 	Orphan  bool       `json:"orphan,omitempty"`
 	// NoGuest ends a pause freeze without calling the guest: its VM is down.
 	NoGuest bool `json:"noGuest,omitempty"`
+	// Adopt (POST mounts/<id>/adopt): files a drive-mode sync copied in.
+	Adopt []AdoptEntry `json:"adopt,omitempty"`
+	// HoldMs (POST mounts/<id>/hold): hold commits this long, 0 releases.
+	HoldMs int64 `json:"holdMs,omitempty"`
+	// KeepView (close): keep a read-only view's overlay for a memory resume.
+	KeepView bool `json:"keepView,omitempty"`
+	// Ref (POST mounts/<id>/mounted): the commit a read-only view now shows,
+	// or with Toward, the one its catch-up is about to write.
+	Ref    *CommitRef `json:"ref,omitempty"`
+	Toward bool       `json:"toward,omitempty"`
+	// Holder names whose hold HoldMs sets or releases ("" is the unnamed one).
+	Holder string `json:"holder,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -319,6 +343,26 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 	case "thaw":
 		s.thaw(m.key(), !req.NoGuest)
 		writeJSON(w, 200, map[string]any{})
+	case "adopt":
+		m.Adopt(req.Adopt)
+		writeJSON(w, 200, map[string]any{})
+	case "hold":
+		m.HoldFor(req.Holder, time.Duration(req.HoldMs)*time.Millisecond)
+		writeJSON(w, 200, map[string]any{})
+	case "mounted":
+		if req.Ref == nil {
+			writeErr(w, fmt.Errorf("vold: mounted needs a ref"))
+			return
+		}
+		set := m.SetMounted
+		if req.Toward {
+			set = m.AddToward
+		}
+		if err := set(*req.Ref); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{})
 	case "flush":
 		res, err := m.AwaitFlushed(r.Context())
 		if err != nil {
@@ -331,7 +375,7 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		if req.Orphan {
 			m.Orphan()
 		}
-		err := m.Close(r.Context(), CloseOpts{Discard: req.Discard})
+		err := m.Close(r.Context(), CloseOpts{Discard: req.Discard, KeepView: req.KeepView})
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -504,6 +548,40 @@ func (c *Client) Freeze(ctx context.Context, id string, gen int) (frozen bool, e
 	return out.Frozen == nil || *out.Frozen, nil
 }
 
+// Hold keeps the mount's commits from starting for d (0 releases).
+func (c *Client) Hold(ctx context.Context, id string, gen int, d time.Duration) error {
+	return c.HoldAs(ctx, id, gen, "", d)
+}
+
+// HoldAs is Hold on behalf of holder: releasing it ends that holder's hold
+// only, and commits wait while any hold lasts.
+func (c *Client) HoldAs(ctx context.Context, id string, gen int, holder string, d time.Duration) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/hold", genReq{Gen: gen, HoldMs: d.Milliseconds(), Holder: holder}, nil)
+}
+
+// Adopt records files a drive-mode sync copied into the guest from head. A
+// big tree's records go in batches: one request carrying thousands of them
+// passed the daemon's body limit, arrived cut short, and failed every sync
+// of that tree.
+func (c *Client) Adopt(ctx context.Context, id string, gen int, entries []AdoptEntry) error {
+	for len(entries) > 0 {
+		n, size := 0, 0
+		for n < len(entries) && (n == 0 || size+len(entries[n].Path) < adoptBatchBytes) {
+			size += len(entries[n].Path) + 160
+			n++
+		}
+		if err := c.do(ctx, http.MethodPost, "mounts/"+id+"/adopt", genReq{Gen: gen, Adopt: entries[:n]}, nil); err != nil {
+			return err
+		}
+		entries = entries[n:]
+	}
+	return nil
+}
+
+// adoptBatchBytes bounds one adopt request (the daemon reads up to
+// maxRequestBytes).
+const adoptBatchBytes = 256 << 10
+
 // Thaw ends a pause freeze.
 func (c *Client) Thaw(ctx context.Context, id string, gen int) error {
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen}, nil)
@@ -525,6 +603,23 @@ func (c *Client) Close(ctx context.Context, id string, gen int, discard, orphan 
 // still held is released without calling the guest.
 func (c *Client) CloseStopped(ctx context.Context, id string, gen int, orphan bool) (bool, error) {
 	return c.close(ctx, genReq{Gen: gen, Orphan: orphan, NoGuest: true}, id)
+}
+
+// CloseStoppedForResume is CloseStopped after a stop that saved the guest's
+// memory: a read-only view keeps its overlay for the resume on this host.
+func (c *Client) CloseStoppedForResume(ctx context.Context, id string, gen int) (bool, error) {
+	return c.close(ctx, genReq{Gen: gen, NoGuest: true, KeepView: true}, id)
+}
+
+// SetMounted records the commit a read-only view now shows.
+func (c *Client) SetMounted(ctx context.Context, id string, gen int, ref CommitRef) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/mounted", genReq{Gen: gen, Ref: &ref}, nil)
+}
+
+// AddToward records the commit a read-only view's catch-up is about to
+// write (see MountInfo.Toward).
+func (c *Client) AddToward(ctx context.Context, id string, gen int, ref CommitRef) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/mounted", genReq{Gen: gen, Ref: &ref, Toward: true}, nil)
 }
 
 func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error) {

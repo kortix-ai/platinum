@@ -90,7 +90,19 @@ describe('request-sized allocation exclusions', () => {
     expect(await reason(id, { ...req, pinnedHostId: id })).toBeNull();
     await pg!`UPDATE hosts SET ram_allocated_mb = 386000 WHERE id = ${id}`;
     const rows = await placementExclusions(null, undefined, { ...req, pinnedHostId: id });
-    expect(rows).toEqual([{ host_id: id, reason: 'ram_allocation_limit' }]);
+    expect(rows).toEqual([{ host_id: id, reason: 'ram_allocation_limit', ram_allocated_mb: 386000, ram_limit_mb: 386303 }]);
+  });
+
+  dbTest('refusal retains the RAM counters even after host accounting recovers', async () => {
+    const id = await capacityHost();
+    await pg!`UPDATE hosts SET ram_allocated_mb = 307200 WHERE id = ${id}`;
+    const captured = (await placementExclusions('wsg-excl-dc', undefined, req)).find(r => r.host_id === id)!;
+    expect(captured.reason).toBe('ram_allocation_limit');
+    expect(captured.ram_allocated_mb).toBe(307200);
+    expect(captured.ram_limit_mb).toBeCloseTo(386303 * 0.8);
+    await pg!`UPDATE hosts SET ram_allocated_mb = 102400 WHERE id = ${id}`;
+    expect(await reason(id)).toBeNull();
+    expect(captured.ram_allocated_mb).toBe(307200);
   });
 
   dbTest('heartbeat diagnostics match the free and pinned placement windows', async () => {

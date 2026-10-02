@@ -221,6 +221,13 @@ const argv = process.argv.slice(2);
 const volCp = (argv[0] === 'vol' || argv[0] === 'volume') && argv[1] === 'cp';
 const rawArgs = hoistGlobalFlags(volCp ? argv.map((a) => (a === '-' ? STDIO_OPERAND : a)) : argv);
 updateCheck();   // non-blocking; notifies if a newer pt is out
+// A reader that exits early (`pt vol list -o json | head -1`) closes the pipe.
+// That is the reader's choice, not a failure: stop quietly instead of dumping
+// an EPIPE stack trace.
+process.stdout.on('error', (e: NodeJS.ErrnoException) => {
+  if (e?.code === 'EPIPE') process.exit(0);
+  throw e;
+});
 
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }

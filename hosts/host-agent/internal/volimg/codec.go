@@ -77,23 +77,28 @@ func decoder() *zstd.Decoder {
 }
 
 // Encode wraps raw bytes in the wire envelope used for blocks, maps and index
-// pages. It returns raw unchanged when compression is off or does not pay.
+// pages. It returns raw unchanged when compression is off or does not pay,
+// except for raw bytes that start with the envelope magic: stored bare, Decode
+// would take them for zstd, so they are always wrapped.
 func Encode(raw []byte) []byte {
-	if !compress || incompressible(raw) {
+	framed := hasEnvelope(raw)
+	if !framed && (!compress || incompressible(raw)) {
 		return raw
 	}
 	out := make([]byte, 0, len(envelope)+len(raw)/2)
 	out = append(out, envelope[:]...)
 	out = encoder().EncodeAll(raw, out)
-	if len(out) >= len(raw) && !bytes.Equal(raw[:min(4, len(raw))], envelope[:min(4, len(raw))]) {
+	if len(out) >= len(raw) && !framed {
 		return raw
 	}
 	return out
 }
 
+func hasEnvelope(b []byte) bool { return len(b) >= 4 && bytes.Equal(b[:4], envelope[:]) }
+
 // Decode reverses Encode. Callers verify the sha of the result.
 func Decode(blob []byte) ([]byte, error) {
-	if len(blob) >= 4 && bytes.Equal(blob[:4], envelope[:]) {
+	if hasEnvelope(blob) {
 		raw, err := decoder().DecodeAll(blob[4:], nil)
 		if err != nil {
 			return nil, fmt.Errorf("volimg: zstd decode: %w", err)

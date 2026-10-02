@@ -16,6 +16,7 @@ import { newCommitId, newIntentId, newMergeJobId } from './paths';
 import { commitJson, type CommitRef, type CommitRow } from './format';
 import { volS3, commitDir, putObject } from './s3';
 import { headKey, notifyVol, mountKey } from './events';
+import { scheduleDriveSync } from './driveSync';
 import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
 import { captureMessage } from '../observability';
@@ -59,8 +60,10 @@ export async function beginIntent(args: {
   volumeId: string; orgId: string; hostId: string; mountId?: string | null; commitId: string; baseCommitId?: string | null;
   /** Bytes reserved against the stored-bytes budget while the intent is open (file writes and upload plans). */
   pendingBytes?: number;
+  /** Lease length; default intentLeaseMs(). An upload plan's lapses with the plan on its gateway. */
+  leaseMs?: number;
 }, ex: Tx = db): Promise<{ intentId: string; leaseExpiresAt: Date }> {
-  const leaseExpiresAt = new Date(Date.now() + intentLeaseMs());
+  const leaseExpiresAt = new Date(Date.now() + (args.leaseMs ?? intentLeaseMs()));
   const [existing] = await ex.select().from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.commitId, args.commitId), eq(volumeCommitIntents.volumeId, args.volumeId))).limit(1);
   if (existing) {
@@ -91,6 +94,13 @@ export type SubmitArgs = {
   commitId: string;
   baseCommitId: string | null;
   intentId?: string | null;
+  /**
+   * The commit lands only while its intent is still active: an upload plan
+   * that was cancelled (or lapsed, and may have lost its staged blocks to the
+   * sweep) is refused. The check and the intent's end commit together, so a
+   * concurrent cancel and commit cannot both succeed.
+   */
+  requireActiveIntent?: boolean;
   mountId?: string | null;
   sandboxId?: string | null;
   subPath?: string;
@@ -140,6 +150,13 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
+    if (args.requireActiveIntent && args.intentId) {
+      const [it] = await tx.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents)
+        .where(eq(volumeCommitIntents.id, args.intentId)).limit(1).for('update');
+      if (it?.state !== 'active') {
+        throw new VolConflict(404, 'not_found', 'upload not found or expired: it was cancelled or has ended');
+      }
+    }
 
     const base = args.baseCommitId ? await commitById(args.baseCommitId, tx) : null;
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
@@ -211,6 +228,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(args.volumeId));
+  void scheduleDriveSync(args.volumeId);
   if (args.mountId) notifyVol(mountKey(args.mountId));
   if (result.outcome === 'queued') void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
   return result;
@@ -290,7 +308,7 @@ type JobAuthor = { kind: string; id: string | null; mountId?: string | null };
  */
 export async function dispatchMerge(volumeId: string): Promise<string | null> {
   const [volPeek] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
-  if (!volPeek || volPeek.driver !== 'vold') return null;
+  if (!volPeek || volPeek.driver !== 'vold' || volPeek.deletedAt) return null; // a deleted volume's jobs never merge
   // Nothing to send (or the FIFO head is backing off): skip the gateway pick.
   const [head] = await db.select({ notBefore: volumeMergeJobs.notBefore }).from(volumeMergeJobs)
     .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
@@ -325,7 +343,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   const parked: Array<{ jobId: string; error: string }> = [];
   const commandId = await db.transaction(async (tx: Tx) => {
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('update');
-    if (!vol || !vol.headCommitId) return null;
+    if (!vol || !vol.headCommitId || vol.deletedAt) return null; // a deleted volume's jobs end in the reaper
     const running = await tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
       .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1);
     if (running.length) return null;
@@ -349,6 +367,24 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const baseIds = [...new Set(sides.map((s: CommitRecord) => s.baseId).filter(Boolean))] as string[];
     const bases = baseIds.length ? await tx.select().from(volumeCommits).where(inArray(volumeCommits.id, baseIds)) : [];
     const baseById = new Map<string, CommitRecord>(bases.map((b: CommitRecord) => [b.id, b]));
+    // Drive mode: the head each writing mount last synced to. A mount's side
+    // commit can hold a SQLite database the sync gave it that a reader's
+    // connection then checkpointed; compared with this version, the gateway
+    // sees that no transaction was made and drops it.
+    const givenByMount = new Map<string, CommitRecord>();
+    if (vol.syncMode === 'drive') {
+      const mountIds = [...new Set(sides.map((s: CommitRecord) => s.mountId).filter(Boolean))] as string[];
+      const mounts = mountIds.length
+        ? await tx.select({ id: volumeMounts.id, mounted: volumeMounts.mountedCommitId }).from(volumeMounts).where(inArray(volumeMounts.id, mountIds))
+        : [];
+      const givenIds = [...new Set(mounts.map((m: any) => m.mounted).filter(Boolean))] as string[];
+      const given = givenIds.length ? await tx.select().from(volumeCommits).where(inArray(volumeCommits.id, givenIds)) : [];
+      const byId = new Map<string, CommitRecord>(given.map((c: CommitRecord) => [c.id, c]));
+      for (const m of mounts) {
+        const c = m.mounted ? byId.get(m.mounted) : undefined;
+        if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
+      }
+    }
     const payloadJobs: any[] = [];
     for (const j of jobs) {
       const side = byId.get(j.sideCommitId);
@@ -366,13 +402,15 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // second and later commits): its image is the derived subtree, not the
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
-      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author });
+      const given = side.mountId ? givenByMount.get(side.mountId) : undefined;
+      payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
+        ...(given && given.id !== base.id ? { given: refOf(given) } : {}) });
     }
     if (!payloadJobs.length) return null;
     const newId = newCommitId();
     const cmd = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.merge',
-      payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs },
+      payload: { volumeId, orgId: vol.orgId, head: refOf(head), newCommitId: newId, jobs: payloadJobs, allowUnchanged: true },
     }, tx);
     // Attempts are charged on failure, and only to the job at fault
     // (onMergeCommandFailed), never to every job that rode along.
@@ -415,6 +453,8 @@ export type MergeCompleteBody = {
   imageSha: string; indexSha: string; sizeBytes: number; logicalBytes: number; fileCount: number;
   jobs: Array<{ jobId: string; overwritten?: Array<{ path: string; reason: string }>; skipped?: Array<{ path: string; reason: string }> }>;
   stats?: Record<string, unknown>;
+  /** No job changed head: the refs are head's and no commit was written. */
+  unchanged?: boolean;
 };
 
 /**
@@ -442,6 +482,9 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       if (prior.volumeId !== volumeId || !prior.onHead) throw new VolConflict(409, 'conflict', 'merged commit id already used');
       return { headCommitId: vol.headCommitId!, seq: Number(prior.seq), moved: false };
     }
+    if (body.unchanged && jobs.every((j: any) => j.state === 'done' && j.commandId === body.commandId)) {
+      return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: false, unchanged: true }; // a rerun
+    }
     if (jobs.some((j: any) => j.commandId !== body.commandId || j.state !== 'running')) {
       throw new VolConflict(409, 'conflict', 'merge jobs are not running under this command');
     }
@@ -452,6 +495,26 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: true };
     }
     const now = new Date();
+    if (body.unchanged) {
+      // Nothing to fold in: the jobs are done on the head as it is, and head
+      // stays, so no drive mount is sent a sync (each would commit and merge
+      // again) for a change that is not there.
+      const [h] = await tx.select({ imageSha: volumeCommits.imageSha, indexSha: volumeCommits.indexSha }).from(volumeCommits)
+        .where(eq(volumeCommits.id, vol.headCommitId!)).limit(1);
+      if (!h || h.imageSha !== body.imageSha || h.indexSha !== body.indexSha) {
+        throw new VolConflict(400, 'bad_request', 'an unchanged merge must report the head it merged onto');
+      }
+      for (const j of body.jobs) {
+        const job = jobs.find((x: any) => x.id === j.jobId)!;
+        const overwritten = [...(j.overwritten ?? []), ...(j.skipped ?? [])];
+        await tx.update(volumeMergeJobs).set({ state: 'done', resultCommitId: vol.headCommitId, finishedAt: now, error: null })
+          .where(eq(volumeMergeJobs.id, j.jobId));
+        await tx.update(volumeCommits).set({
+          overwritten: overwritten.slice(0, OVERWRITTEN_CAP), overwrittenCount: overwritten.length, s3Written: false,
+        }).where(eq(volumeCommits.id, job.sideCommitId));
+      }
+      return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: false, unchanged: true };
+    }
     const seq = Number(vol.commitSeq) + 1;
     const ordered = [...jobs].sort((a: any, b: any) => Number(a.seq) - Number(b.seq));
     [written] = await tx.insert(volumeCommits).values({
@@ -477,6 +540,7 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(volumeId));
+  if (!('unchanged' in res && res.unchanged)) void scheduleDriveSync(volumeId);
   void dispatchMerge(volumeId).catch((e) => console.warn(`[vol] merge dispatch ${volumeId}: ${e?.message ?? e}`));
   if (res.moved) {
     throw new VolConflict(409, 'conflict', 'the head moved while the merge ran; the jobs were requeued', { head_commit_id: res.headCommitId });

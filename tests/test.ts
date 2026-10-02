@@ -45,6 +45,9 @@ type Suite = {
 
 const suites: Suite[] = [
   { id: "flow-contract", tier: "offline", command: ["bun", "tests/test.ts", "validate"], description: "Flow-map invariants and referenced-file checks" },
+  { id: "ci-lifecycle", tier: "offline", command: ["bun", "test", "infra/ci/lifecycle.test.ts", "infra/ci/controller.test.ts", "infra/ci/runs.test.ts", "infra/ci/dispatch.test.mjs", "infra/ci/lanes.test.ts"], description: "One-guest CI allocation, isolated execution lanes, cancellation, durable cleanup and exact-SHA deployment dispatch" },
+  { id: "ci-lifecycle-live", tier: "development", command: ["bun", "verify/ci-lifecycle-e2e.ts"], description: "QA-only lost create response, allocator SIGKILL recovery and cancellation with real sandbox deletion" },
+  { id: "ci-expiry", tier: "offline", command: ["python3", "-m", "unittest", "discover", "-s", "infra/ci", "-p", "*_test.py"], description: "Independent six-hour CI expiration, ownership fences and pagination-safe deletion" },
   { id: "api-unit", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API route, policy, and failure-unit suites" },
   { id: "edge", tier: "offline", cwd: "apps/edge", command: ["bun", "test"], description: "Preview token and proxy request contracts" },
   { id: "web-contract", tier: "offline", cwd: "apps/web", command: ["bun", "test", "test"], description: "Web discovery and date contracts" },
@@ -60,6 +63,7 @@ const suites: Suite[] = [
   { id: "build-cap-live", tier: "development", command: ["bun", "verify/incident-build-cap-e2e.ts"], description: "Real rootfs grow-to-fit cap refusal; requires temporary QA-only 256 MB cap fixture and command-count readback" },
   { id: "host-reliability", tier: "integration", cwd: "hosts/host-agent", command: ["go", "test", "./internal/s3", "./internal/cas", "./cmd/host-agent"], description: "Linux host storage, integrity gates, retry exhaustion and cancellation (also run by CI)" },
   { id: "lifecycle-races", tier: "integration", cwd: "apps/api", command: ["bash", "-lc", "bun test src/api/sandboxes.archive-claim.int.test.ts && bun test src/duplicate-guest-ip.int.test.ts && bun test src/api/sandboxes.start-ip-conflict.int.test.ts"], description: "Atomic archive admission, stale completion fences, IP-aware unarchive placement and duplicate-IP detection against real PostgreSQL" },
+  { id: "sandbox-env", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/sandboxEnvPatch.test.ts && bun test src/api/sandboxes.env.test.ts"], description: "Environment merge/removal, value non-disclosure, validation and storage policy" },
   { id: "archive-generation-live", tier: "development", command: ["bun", "verify/archive-generation-e2e.ts"], description: "QA-only repeated fresh archive generations, concurrent admission, start-during-upload, checksum proof and neighbour continuity" },
   { id: "client-surface-live", tier: "development", command: ["bun", "verify/client-surface-e2e.ts"], description: "QA-only real TS/Python sync+async, CLI and MCP stdio, binary/ranged files, managed processes/PTY, preview auth, secret injection and volumes" },
   { id: "secrets-live", tier: "development", command: ["bash", "verify/secrets-live-e2e.sh"], description: "Secret projection and plaintext non-disclosure" },
@@ -67,7 +71,7 @@ const suites: Suite[] = [
   { id: "region-live", tier: "development", command: ["bash", "verify/region-e2e.sh"], description: "A region serves its own traffic: in-region image build, residency refusal, fan-out listing, cross-region proxy, health gauges" },
   { id: "regional-discovery", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/crossRegionProxy.discovery.test.ts && bun test src/crossRegionProxy.compression.test.ts"], description: "Authenticated owner discovery, exactly one forwarded mutation and byte-correct compressed responses over real HTTP" },
   { id: "regional-clients", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/regionalSandboxList.test.ts && bun test src/regionalCreate.test.ts && bun test src/api/regionalCreate.routes.test.ts && bun test src/api/regionalTemplateMutation.test.ts && bun test src/inlineTemplateName.test.ts && bun test ../web/test/regional-runtime-origin.test.mjs"], description: "Unified regional lists, stable pagination, region admission before builds, isolated image caches, owner-routed template cleanup and sandbox-pinned browser terminals" },
-  { id: "admin-regions", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/adminRegionOverview.test.ts && bun test src/adminHostRegion.test.ts && bun test src/api/admin.regions.test.ts && bun test src/regionFanout.home.test.ts && bun test ../web/test/region-access-client.test.mjs"], description: "Regional fleet visibility, incomplete inventory, caller-authenticated host actions and additive organization grants" },
+  { id: "admin-regions", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/adminRegionOverview.test.ts src/adminRegionCapacity.test.ts src/adminCapacity.test.ts && bun test src/adminHostRegion.test.ts && bun test src/api/admin.regions.test.ts && bun test src/regionFanout.home.test.ts && bun test ../web/test/region-access-client.test.mjs ../web/test/datacenter-groups.test.mjs"], description: "Datacenter-grouped fleet and regional capacity, incomplete inventory, caller-authenticated host actions and additive organization grants" },
   { id: "api-origin", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "bun test src/regions.apiorigin.test.ts && bun test src/regions.apiorigin.override.test.ts"], description: "Sandbox API origins stay in the serving lane; explicit regional origins and peer derivation remain correct" },
   { id: "preview-revocation", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/sandboxProxy.revocation.test.ts"], description: "Gateway HTTP and WS reject revoked preview tokens even when host edges have no database access" },
   { id: "replication-health", tier: "offline", cwd: "apps/api", command: ["bun", "test", "src/replicationHealth.test.ts"], description: "Unknown positions, fresh keepalives with stalled flush, growing errors, idle streams and bounded failed scrapes" },
@@ -77,6 +81,13 @@ const suites: Suite[] = [
 ];
 
 const flows: Flow[] = [
+  {
+    id: "ci-ephemeral-jobs",
+    journey: "Run a CI job from a shared image and reclaim its sandbox on completion, failure, cancellation or controller restart",
+    surfaces: ["rest", "sdk-ts", "host"], suites: ["ci-lifecycle", "ci-lifecycle-live", "ci-expiry", "api-unit", "api-integration"],
+    edgeCases: ["unlabelled and draft PRs allocate nothing", "ready-for-test admits an existing head", "label removal and draft conversion cancel active checks", "re-adding the label retries the same SHA", "unrelated labels do not restart checks", "PR results are advisory; deployment tests remain mandatory", "create committed but its response was lost", "failed boot after idempotency key eviction", "definite admission refusal must not allocate during cleanup", "PR closed or superseded", "controller SIGTERM and SIGKILL", "delete retries exhausted must keep a red status and durable retry record", "ordinary sandboxes retain their backup default; CI disables periodic backups explicitly", "promotion leaves capacity for the deployment it waits for", "fresh job services and a clean checkout inside a shared guest"],
+    gap: "Public DELETE acknowledges a tombstone and queued host command, not physical teardown. Operator readback must prove deleted state, completed host deletion and absence of VM disks/processes/mounts. A permanently lost controller disk needs operator recovery; the 15-minute idle stop bounds compute but does not erase storage.",
+  },
   {
     id: "auth-session",
     journey: "Sign up, verify, sign in, recover a password, and sign out",
@@ -168,6 +179,13 @@ const flows: Flow[] = [
     recorder: dashboard("Sandboxes"),
   },
   {
+    id: "sandbox-env-update",
+    journey: "Update a sandbox's persisted environment through REST or the TypeScript SDK",
+    surfaces: ["rest", "sdk-ts"], suites: ["sandbox-env", "sdk-ts"],
+    edgeCases: ["null removes a key", "omitted keys survive rotation", "response never returns values", "invalid body or oversized merged result", "Cell-managed storage cannot be overridden"],
+    gap: "Cold-boot application and concurrent patches lack a live regression. Python, CLI, MCP and web have no dedicated env-update method.",
+  },
+  {
     id: "exec-code-terminal",
     journey: "Execute commands, run language snippets, and use an interactive terminal",
     surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "sdk-ts", "sdk-py", "mcp", "rest-live", "client-surface-live"],
@@ -241,7 +259,7 @@ const flows: Flow[] = [
     id: "billing",
     journey: "Inspect usage and credits, set spend limits, pay, refund, and auto-top-up",
     surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "cli"],
-    edgeCases: ["zero limit", "concurrent top-up", "duplicate webhook", "negative credits", "refund and dispute", "probation", "hard-limit race"],
+    edgeCases: ["zero limit", "concurrent top-up", "duplicate webhook", "negative credits", "refund and dispute", "probation", "hard-limit race", "scoped settlement ignores and preserves fleet rotation cursor"],
     recorder: dashboard("Billing"), gap: "Recorder is read-only; payment provider mutation needs fixtures.",
   },
   {
@@ -266,10 +284,10 @@ const flows: Flow[] = [
   {
     id: "admin-fleet",
     journey: "Inspect hosts, cordon, drain, migrate, recover, and audit operator actions",
-    surfaces: ["rest", "web", "host"], suites: ["api-unit", "api-integration", "admin-regions", "fleet-chaos"],
-    edgeCases: ["quarantined regional host visibility", "peer outage names incomplete inventory", "EU host action stays local", "foreign host mutation forwards once", "US opt-in preserves EU default and unrelated quotas", "stale heartbeat", "cordoned build host", "drain cancellation", "host reset", "duplicate guest IP", "all-guests-dead circuit breaker", "operator scope"],
-    recorder: [{ action: "goto", path: "/_admin#fleet/hosts", caption: "open regional fleet administration" }, { action: "expect", selector: "main", caption: "fleet state visible" }, { action: "goto", path: "/_admin#orgs/flags", caption: "inspect organization region access" }, { action: "expect", selector: "[aria-label^='Region access for']", caption: "EU default and opt-in region controls visible" }],
-    gap: "Recorder must use a dedicated admin fixture and remain read-only.",
+    surfaces: ["rest", "web", "host"], suites: ["api-unit", "api-integration", "admin-regions", "host-reliability", "fleet-chaos"],
+    edgeCases: ["internal datacenters grouped within public regions", "regional capacity totals and per-host memory gates", "historical rejections do not imply current capacity exhaustion", "bounded rejection counts show a lower bound", "per-host CPU/RAM allowance respects reserves and health", "rejections retain RAM counters after recovery", "snapshot chunks fetched only at the selected resume host", "idle warm snapshots expire without deprecating templates", "live sandboxes retain warm snapshots", "local orphan GC starts before emergency disk pressure", "warm snapshots appear in storage categories", "quarantined regional host visibility", "peer outage names incomplete inventory and capacity", "EU host action stays local", "foreign host mutation forwards once", "US opt-in preserves EU default and unrelated quotas", "stale heartbeat", "cordoned build host", "drain cancellation", "host reset", "duplicate guest IP", "all-guests-dead circuit breaker", "operator scope"],
+    recorder: [{ action: "goto", path: "/_admin#overview", caption: "open all-region capacity overview" }, { action: "expect", selector: "section[aria-label^='Datacenter']", caption: "datacenter capacity and host utilization visible" }, { action: "expect", selector: "[aria-label='Placement rejection history']", caption: "historical rejections remain distinct from current allocation headroom" }, { action: "goto", path: "/_admin#fleet/hosts", caption: "open regional fleet administration" }, { action: "expect", selector: "section[aria-label^='Datacenter']", caption: "fleet grouped by datacenter with capacity totals" }, { action: "goto", path: "/_admin#orgs/flags", caption: "inspect organization region access" }, { action: "expect", selector: "[aria-label^='Region access for']", caption: "EU default and opt-in region controls visible" }],
+    gap: "Recorder must use a dedicated admin fixture and remain read-only. Multi-region live capacity needs separate regional stores; Development has one. Storage category bytes are logical; warm snapshots must appear after a host heartbeat, and only filesystem totals prove physical reclamation.",
   },
   {
     id: "docs-status-landing",

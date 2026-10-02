@@ -4,7 +4,7 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts } from '../db/schema';
@@ -16,6 +16,7 @@ import { recordEmptyImage, splitOverwritten } from './service';
 import { headKey, mountKey, notifyVol, waitUntil } from './events';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
+import { scheduleMountSync } from './driveSync';
 
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
@@ -68,17 +69,28 @@ const MergeBody = z.object({
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   jobs: z.array(z.object({ jobId: z.string().min(1).max(64), overwritten: z.array(Report).max(1000).default([]), skipped: z.array(Report).max(1000).default([]) })).min(1).max(64),
   stats: z.record(z.unknown()).default({}),
+  unchanged: z.boolean().default(false),
 });
 
 type Authority = { kind: 'mount'; mount: typeof volumeMounts.$inferSelect; sandboxDeleted: boolean } | { kind: 'gateway' };
 
-/** The caller must own the mount (mountId given) or be the volume's gateway (no mountId). */
+/**
+ * The caller must own the mount (mountId given) or be the volume's gateway
+ * (no mountId). The host a sandbox just left also commits for its mounts:
+ * restore-from-backup and migrate re-point every mount at the new host when
+ * they place the sandbox, while the old VM still runs there with writes of
+ * its own. Its stale reap commits them before the kill; refused, they were
+ * lost, and the old generation retried against a 403 for good.
+ */
 async function authority(hostId: string, volumeId: string, mountId: string | null | undefined): Promise<Authority | null> {
   if (mountId) {
-    const [row] = await db.select({ m: volumeMounts, sbx: sandboxes.id, deletedAt: sandboxes.deletedAt }).from(volumeMounts)
-      .leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
-      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId))).limit(1);
-    return row ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
+    const [row] = await db.select({ m: volumeMounts, sbx: sandboxes.id, deletedAt: sandboxes.deletedAt, sbxHost: sandboxes.hostId, prevHost: sandboxes.prevHostId })
+      .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
+    if (!row) return null;
+    const owner = row.m.hostId === hostId;
+    const leftHost = !owner && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
+    return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
   }
   const [vol] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
   return vol?.gw === hostId ? { kind: 'gateway' } : null;
@@ -213,7 +225,16 @@ export async function hostGetMeta(hostId: string, kind: string, shaHex: string, 
  * mounts). With `afterJob`, first long-polls until that merge job leaves
  * pending and returns its outcome as a HostCommitResult.
  */
-export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string }): Promise<HostReply> {
+/** A merge of this mount's own commits that has not landed on head yet. */
+async function mountMergePending(mountId: string): Promise<boolean> {
+  const rows = await db.execute(sql`
+    SELECT 1 FROM volume_merge_jobs j JOIN volume_commits c ON c.id = j.side_commit_id
+     WHERE c.mount_id = ${mountId} AND j.state IN ('pending', 'running') LIMIT 1
+  `) as any[];
+  return rows.length > 0;
+}
+
+export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
   try {
     const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
     const deadline = Date.now() + waitMs;
@@ -246,6 +267,15 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
         }
       }
     }
+    if (q.settled === '1' || q.settled === 'true') {
+      // A drive-mode sync diffs the mount's last commit against head: head
+      // has to contain that commit first, or the mount's newest changes read
+      // as deleted by head. Wait for the mount's own merges to land.
+      // null keeps waiting: waitUntil returns any other value at once, so a
+      // bare `false` for "still pending" ended the wait on its first read.
+      const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true));
+      if (!settled) out.unsettled = true;
+    }
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, row.v.id)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
@@ -264,7 +294,12 @@ export async function hostReportMount(hostId: string, mountId: string, raw: unkn
   try {
     const b = ReportBody.parse(raw);
     const found = await reportMount(hostId, mountId, b);
-    return found ? ok({}) : deny('this host does not own that mount');
+    if (found) return ok({});
+    // The host the sandbox left closing the old generation: acknowledged, and
+    // not applied, since the row now describes the new host's generation.
+    const [m] = await db.select({ volumeId: volumeMounts.volumeId }).from(volumeMounts).where(eq(volumeMounts.id, mountId)).limit(1);
+    if (m && b.state !== 'mounted' && (await authority(hostId, m.volumeId, mountId))) return ok({ ignored: true });
+    return deny('this host does not own that mount');
   } catch (e) { return fail(e); }
 }
 
@@ -320,11 +355,11 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
     const evidence = cmd && caps ? capsEvidenceTemplate(cmd) : null;
     if (evidence && 'sandboxId' in evidence) await recordSandboxGuestCaps(evidence.sandboxId, caps);
     else if (evidence) await recordGuestCaps(evidence.templateId, caps);
-    // A create the host refused because its guest cannot mount volumes: the
-    // sandbox never runs, so its mounts end here instead of parking and
-    // pinning the volumes against delete.
-    if (cmd?.op === 'sandbox.create' && cmd.sandboxId && body.status === 'failed' && r.code === TEMPLATE_LACKS_VOL) {
-      const ended = await db.update(volumeMounts).set({ state: 'failed', error: TEMPLATE_LACKS_VOL, unmountedAt: new Date(), updatedAt: new Date() })
+    // A create the host refused because its guest cannot mount volumes, or
+    // could not mount one of them: the sandbox never runs, so its mounts end
+    // here instead of parking and pinning the volumes against delete.
+    if (cmd?.op === 'sandbox.create' && cmd.sandboxId && body.status === 'failed' && (r.code === TEMPLATE_LACKS_VOL || r.volumeMountFailed === true)) {
+      const ended = await db.update(volumeMounts).set({ state: 'failed', error: r.code === TEMPLATE_LACKS_VOL ? TEMPLATE_LACKS_VOL : String(r.code ?? 'volume_mount_failed'), unmountedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(volumeMounts.sandboxId, cmd.sandboxId), isNull(volumeMounts.unmountedAt))).returning({ id: volumeMounts.id });
       for (const m of ended) notifyVol(mountKey(m.id));
     }
@@ -356,12 +391,13 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else if (r.code === 'commit_failed') {
           // commandId remembers that a DETACH left it unflushed: once it drains,
-          // the mount ends instead of parking (mounts.ts unflushedByDetach).
+          // the mount ends instead of parking (mounts.ts detachRequested).
           await db.update(volumeMounts).set({ state: 'unflushed', commandId: cmd.id, error: body.errorMessage ?? 'final commit failed', updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else {
-          // Busy or refused: the device is still attached and serving.
-          await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })
+          // Busy or refused: the device is still attached and serving, and
+          // the detach is over (commandId no longer names it).
+          await db.update(volumeMounts).set({ state: 'mounted', commandId: null, error: body.errorMessage ?? r.code ?? null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'unmounting')));
         }
         notifyVol(mountKey(mountId));
@@ -371,17 +407,40 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mountId;
         if (!mountId) return;
         if (body.status === 'done') {
+          // The device changed whatever else did, but only a pull still in
+          // charge ends as mounted: a detach that came in meanwhile (the host
+          // runs it next) keeps unmounting, or its refusal finds nothing to
+          // settle and a later stop ends the mount instead of parking it.
           await db.update(volumeMounts).set({
-            state: 'mounted', mountedCommitId: r.mountedCommitId ?? undefined,
+            state: sql`CASE WHEN ${volumeMounts.state} = 'unmounting' THEN 'unmounting' ELSE 'mounted' END`,
+            mountedCommitId: r.mountedCommitId ?? undefined,
             ...(r.generation ? { generation: Number(r.generation) } : {}),
             deviceId: r.deviceId ?? undefined, serial: r.serial ?? undefined,
             // What the device now serves: the head as of the request, or the
             // mount's own commit when the pull committed and landed fast.
-            baseCommitId: r.mountedCommitId ?? p.head?.commitId ?? undefined, updatedAt: now,
+            baseCommitId: r.mountedCommitId ?? p.head?.commitId ?? undefined, error: null, updatedAt: now,
           }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         } else {
           await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pulling')));
+        }
+        notifyVol(mountKey(mountId));
+        return;
+      }
+      case 'volume.sync': {
+        // A drive-mode catch-up. The mount keeps its device and generation;
+        // what it now shows is the head it synced to.
+        const mountId = p.mountId;
+        if (!mountId) return;
+        if (body.status === 'done' && r.mountedCommitId) {
+          await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, error: null, updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+        } else if (body.status === 'done' && r.partial) {
+          // Out of budget part way (a big tree): the next one goes on now.
+          void scheduleMountSync(mountId);
+        } else if (body.status !== 'done') {
+          await db.update(volumeMounts).set({ error: body.errorMessage ?? r.code ?? 'sync failed', updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
         }
         notifyVol(mountKey(mountId));
         return;

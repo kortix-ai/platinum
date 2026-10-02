@@ -23,9 +23,12 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { isPublicRegion, listRegions, publicRegionForDatacenter } from '../regions';
-import { PT_HOME_REGION } from '../cpRegion';
+import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
 import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
+import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
+import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
+import { hostHealthGate, ramAllocRatio, cpuAllocRatio } from '../scheduler';
 import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
@@ -41,6 +44,8 @@ import { invalidateOrgSuspension } from '../orgSuspension';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
+import { reapArchiveTarballs } from '../archiveTarballReap';
+import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
 
 // How long an admin analytics aggregate stays servable. These endpoints read
@@ -232,6 +237,31 @@ function zodMessage(e: any): string {
 // restricted so it stays greppable in the ledger. Shared between the body
 // field (validated by zod at the route) and the `Idempotency-Key` header
 // (which zod never sees, since headers aren't part of the parsed body).
+type RedundantCopyReaper = (o: { dryRun: boolean; limit?: number }) => Promise<{
+  gate: { ok: true } | { ok: false; reason: string };
+  candidates: number; deleted: number; bytes: number; skipped: number; unresolved: number; failed: number;
+}>;
+
+/** Shared body of the two redundant-copy reap routes: admin only, dryRun defaults TRUE, audited. */
+async function reapRoute(c: any, kind: 'archive_tarballs' | 'archived_backups', reap: RedundantCopyReaper) {
+  const auth = c.get('auth');
+  if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+  const Body = z.object({ dryRun: z.boolean().default(true), limit: z.number().int().positive().max(1000).optional() });
+  let body: z.infer<typeof Body>;
+  try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+  catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+  let res: Awaited<ReturnType<RedundantCopyReaper>>;
+  try { res = await reap(body); }
+  catch (e: any) { return c.json({ error: e?.message ?? 'reap failed' }, 503); }
+  await auditRaw({
+    orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+    action: `admin.${kind}_reaped`, resourceType: 'sandbox', resourceId: null,
+    actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+    metadata: { dry_run: body.dryRun, ...res },
+  }, { sync: true });
+  return c.json({ dry_run: body.dryRun, ...res, tib: +(res.bytes / 1024 ** 4).toFixed(3) });
+}
+
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
 
 // One heap walk at a time per colour: two concurrent walks double an
@@ -1280,7 +1310,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // recommendation field is what the operator looks at first: 🟢 / 🟡 / 🔴 +
   // a short reason. Designed for a polled-every-5-s admin tab.
   .get('/capacity.json', async (c) => {
-    const [hostRows, statsRows, noCapRows, hourlyRows, poolRows] = await Promise.all([
+    const [hostRows, statsRows, noCapRows, hourlyRows, poolRows, peers] = await Promise.all([
       // Live hosts only — `lost` ones haven't heart-beated for >5 min and
       // shouldn't count toward capacity.
       // Health score: count of error-severity host_events in the last 5 min.
@@ -1291,7 +1321,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       db.execute(sql`
         SELECT h.id, h.region, h.zone, h.family, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
-               h.disk_total_gb, h.disk_allocated_gb,
+                h.disk_total_gb, h.disk_allocated_gb,
+                (h.state = 'ready' AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
+                  AND (${hostHealthGate()})) AS placement_healthy,
                (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
                -- Measured host memory pressure. NULL until the agent on that
                -- host rolls, and NULL must render as "n/a" rather than 0 — the
@@ -1317,12 +1349,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // No-capacity rejections in the last hour — emitted by /v1/sandboxes
       // when the scheduler returns no placement.
       db.execute(sql`
-        SELECT created_at, org_id, resource_id, ip
+        SELECT created_at, org_id, resource_id, ip,
+               metadata->'excluded_hosts' AS excluded_hosts
           FROM audit_events
          WHERE action = 'sandbox.create.no_capacity'
            AND created_at > NOW() - INTERVAL '1 hour'
-         ORDER BY created_at DESC
-         LIMIT 50
+         ORDER BY created_at DESC, id DESC
+         LIMIT 51
       `),
       // Hourly histogram of created sandboxes — last 24 h, includes the
       // current bucket. Excludes pool VMs (which would dwarf real activity).
@@ -1342,13 +1375,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND deleted_at IS NULL
            AND state = 'running'
       `),
+      wantsAllRegions(c) && process.env.PT_REGIONAL_API === '1' && fanoutPossible()
+        ? fanOut(c, pickRegionalCapacity) : Promise.resolve([]),
     ]);
 
     // Attach the PUBLIC region (eu-west) alongside the raw datacenter code
     // (fr-par / waw-3) so the admin shows "which region is this" at a glance —
     // the DC code alone wasn't obviously a region. family is the CPU-compat
     // group (e.g. intel-haswell-fr-par) now selected by the query above.
-    const hosts = (hostRows as any[]).map((h) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
+    const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
+    const std_cpu = parseInt(process.env.PT_STD_SANDBOX_CPU ?? '1');
+    const allowance = allocationHeadroom(hostRows as any[], ramAllocRatio(), cpuAllocRatio(), std_ram_mb, std_cpu);
+    const hosts = allowance.hosts.map((h: any) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
     const ram_total_mb       = hosts.reduce((a, h) => a + (h.ram_total_mb ?? 0), 0);
@@ -1386,40 +1424,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : null;
     const mem_used_pct_max = realMemVals.length ? Math.max(...realMemVals) : null;
 
-    // Headroom: how many more "standard" 256MB-1c sandboxes fit cluster-wide
-    // and per-host. Standard size is operator-tunable via env var.
-    const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
-    const std_cpu    = parseInt(process.env.PT_STD_SANDBOX_CPU   ?? '1');
-    const ramFree    = ram_total_mb - ram_allocated_mb;
-    const cpuFree    = cpu_total - cpu_allocated;
-    const headroom_std = Math.min(
-      std_ram_mb > 0 ? Math.floor(ramFree / std_ram_mb) : 0,
-      std_cpu    > 0 ? Math.floor(cpuFree / std_cpu)    : 0,
-    );
+    const headroom_std = allowance.headroom;
 
-    // Recommendation logic. Tunable thresholds, but a 50k-star repo isn't
-    // going to want this configured — defaults match what operators expect.
-    const noCapLastHour = (noCapRows as any[]).length;
-    const noCapLast5Min = (noCapRows as any[]).filter(r =>
-      Date.now() - new Date(r.created_at).getTime() < 5 * 60 * 1000).length;
-    const busiestRamPct = hosts.reduce((m, h) => Math.max(m,
-      h.ram_total_mb ? Math.round(100 * h.ram_allocated_mb / h.ram_total_mb) : 0), 0);
-    let action: 'ok' | 'consider' | 'buy_now' = 'ok';
-    let reason = 'cluster has room';
-    if (noCapLast5Min > 0 || ram_pct > 90 || (hosts_ready > 0 && hosts.every(h =>
-        h.ram_total_mb && (100 * h.ram_allocated_mb / h.ram_total_mb) > 85))) {
-      action = 'buy_now';
-      reason = noCapLast5Min > 0
-        ? `${noCapLast5Min} schedule rejection(s) in the last 5 min`
-        : `cluster RAM at ${ram_pct}% allocated, every host above 85%`;
-    } else if (ram_pct > 70 || busiestRamPct > 80 || noCapLastHour > 0) {
-      action = 'consider';
-      reason = noCapLastHour > 0
-        ? `${noCapLastHour} schedule rejection(s) in the last hour`
-        : `busiest host at ${busiestRamPct}%, cluster at ${ram_pct}% RAM`;
-    }
-
-    return c.json({
+    return c.json(mergeRegionalCapacity({
       now: new Date().toISOString(),
       // The agent build a host SHOULD be running: the source version this CP
       // serves from /install/source.tar.gz, stamped by deploy-bundle.sh.
@@ -1457,10 +1464,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         std_ram_mb, std_cpu,
       },
       hosts: camelizeAll(hosts),
-      recent_no_capacity: camelizeAll(noCapRows as any[]),
+      recent_no_capacity: camelizeAll((noCapRows as any[]).slice(0, 50)),
+      rejection_summary: rejectionSummary(noCapRows as any[]),
       hourly_created: (hourlyRows as any[]).map(r => ({ hour: r.hour, n: r.n })),
-      recommendation: { action, reason },
-    });
+      recommendation: allowance.recommendation,
+    }, peers, publicRegionForDatacenter(PT_REGION) ?? PT_HOME_REGION));
   })
 
   // Stuck / hung host-commands — anything `pending` or `in_progress` for too
@@ -2887,6 +2895,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, { sync: true });
     return c.json({ dry_run: body.dryRun, retention_days: ORPHAN_RETENTION_DAYS, ...res });
   })
+
+  // POST /internal/admin/archive-tarballs/reap   body: { dryRun?: true, limit?: 100 }
+  // POST /internal/admin/archived-backups/reap    body: { dryRun?: true, limit?: 100 }
+  // The operator's handle on the two redundant-copy reapers (archiveTarballReap.ts),
+  // which the hourly storage-reclaim loop also runs. dryRun defaults TRUE; each
+  // reaper's own flag and fleet gate still apply, so with the flag off this
+  // answers the refusal rather than a plan.
+  .post('/archive-tarballs/reap', async (c) => reapRoute(c, 'archive_tarballs', reapArchiveTarballs))
+  .post('/archived-backups/reap', async (c) => reapRoute(c, 'archived_backups', reapArchivedBackups))
 
   // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
   // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup

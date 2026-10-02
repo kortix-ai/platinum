@@ -23,6 +23,7 @@ import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
+import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 
 export type Severity = 'critical' | 'warning';
 
@@ -382,6 +383,8 @@ export interface Metrics {
   volFastAckLost: number;
   /** UP hosts with 3+ heavy ops in flight >10 min that finished none in that time: a wedged gate. */
   heavyStalledHosts: number;
+  /** Ready hosts whose cas.gc failed 3+ times in 12 h and succeeded none: the chunk GC is stuck, not blipping. */
+  casGcStuckHosts: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -852,9 +855,12 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // COALESCE(last_backup_at, created_at): a sandbox that has NEVER been backed
     // up is the worst case, not an excluded one, and its created_at is the right
     // clock for how long it has been unprotected. Exclusions mirror
-    // claimDueBackups exactly — interval 0 is an explicit opt-out and pool boxes
-    // are disposable — so this can never page about a sandbox the platform was
-    // never going to back up.
+    // claimDueBackups exactly — interval 0 is an explicit opt-out, pool boxes
+    // are disposable, and a runtime without snapshot support (cell, wasm) is
+    // never claimed — so this can never page about a sandbox the platform was
+    // never going to back up. Dev 2026-09-17→30: three running cells paged
+    // hourly for 13 days as "never backed up" because the runtime clause was
+    // missing here.
     //
     // THE CLOCK STARTS AT THE LATER OF THE LAST COPY AND THE LAST START, and
     // that GREATEST is the whole correction. What is at risk is WORK DONE SINCE
@@ -892,6 +898,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // the exact moment the deficit is being remedied.
     ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE state = 'running' AND deleted_at IS NULL
+          AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
           AND backup_interval_min > 0
           AND (metadata->>'pool') IS DISTINCT FROM 'true'
           AND GREATEST(COALESCE(last_backup_at, created_at),
@@ -1156,6 +1163,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                  AND c.finished_at > GREATEST(COALESCE(sandboxes.last_backup_at, sandboxes.created_at),
                                               COALESCE(sandboxes.started_at, sandboxes.created_at))) f ON true
        WHERE state = 'running' AND deleted_at IS NULL
+         AND runtime IN ${sql([...BACKUP_ELIGIBLE_RUNTIMES])}
          AND backup_interval_min > 0
          AND (metadata->>'pool') IS DISTINCT FROM 'true'
          AND GREATEST(COALESCE(last_backup_at, created_at),
@@ -1420,8 +1428,10 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['volMergeFailed', sql`SELECT count(*)::int AS n FROM volume_merge_jobs j
         WHERE j.state = 'failed' AND j.superseded_at IS NULL
           AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
-    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) AS n
-        FROM volume_merge_jobs WHERE state IN ('pending', 'running')`],
+    // A deleted volume's jobs never merge and nobody waits on them.
+    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(j.created_at))::int, 0) AS n
+        FROM volume_merge_jobs j WHERE j.state IN ('pending', 'running')
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
     ['volSweepStaleSec', sql`
       SELECT (CASE WHEN NOT EXISTS (SELECT 1 FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL
                                      AND created_at < now() - make_interval(hours => ${cfg.volSweepStaleHours}))
@@ -1458,10 +1468,25 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                 WHERE f.host_id = c.host_id AND f.finished_at > now() - interval '10 minutes'
                   AND f.op IN ('sandbox.create', 'sandbox.unarchive', 'sandbox.restore_from_backup', 'sandbox.fetch_snap', 'template.materialize'))
          GROUP BY c.host_id HAVING count(*) >= 3) w`],
+    // THE HOST CHUNK GC IS STUCK, not blipping. A cas.gc that aborts fail-closed
+    // on an S3 timeout is filed warn (isTransientCasGcAbort): nothing was deleted
+    // and the next run starts over. Prod 2026-09-27..30: once a night every host
+    // aborted twice around 00:15Z and succeeded half an hour later. What must
+    // still page is a host whose GC never gets through, because then nothing
+    // reclaims its cache and the disk walks to the pressure valve. cas.gc runs
+    // on every template delete, so a healthy host has successes in any 12 h
+    // that has failures; three failures and no success is not one stall.
+    ['casGcStuckHosts', sql`SELECT count(*)::int AS n FROM (
+        SELECT c.host_id FROM host_commands c JOIN hosts h ON h.id = c.host_id
+         WHERE c.op = 'cas.gc' AND h.state = 'ready'
+           AND c.finished_at > now() - interval '12 hours'
+         GROUP BY c.host_id
+        HAVING count(*) FILTER (WHERE c.status = 'failed') >= 3
+           AND count(*) FILTER (WHERE c.status = 'done') = 0) s`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1574,6 +1599,11 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.heavyStalledHosts} host(s) are UP with 3+ creates/unarchives/restores in flight >10m and finished NONE of them in that `
         + `window — the host-agent's heavy-ops gate is wedged, not slow (2026-09-26, #1290). SIGQUIT the agent for a goroutine dump before `
         + `restarting it. SELECT host_id, op, count(*), min(picked_at) FROM host_commands WHERE status = 'in_progress' GROUP BY 1, 2` });
+  if (m.casGcStuckHosts > 0)
+    alerts.push({ key: 'cas_gc_stuck', severity: 'warning', count: m.casGcStuckHosts,
+      message: `${m.casGcStuckHosts} host(s) have failed cas.gc 3+ times in 12h with no success: the local chunk cache is not being `
+        + `reclaimed (fail-closed, so nothing was deleted). SELECT host_id, status, left(error_message, 160), finished_at FROM host_commands `
+        + `WHERE op = 'cas.gc' AND finished_at > now() - interval '12 hours' ORDER BY finished_at DESC` });
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
@@ -2229,6 +2259,14 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   return alerts;
 }
 
+// PT_SOURCE_VERSION reaches this unit through /etc/platinum.env, which the
+// deploy stamps on every roll. A CP the deploy has never touched has no stamp,
+// and "unstamped" in the release is exactly the signal an operator needs then.
+export function alertCronRelease(sourceVersion: string | undefined): string {
+  const v = sourceVersion?.trim();
+  return `alert-cron+${v || 'unstamped'}`;
+}
+
 // The alerting cannot see the DB for a config reason. Same failure class as the
 // DB being down, so it gets the same alert, and it must never be masked by a
 // webhook error.
@@ -2283,7 +2321,13 @@ async function main() {
     process.exit(2);
   }
   // Init here (not at import) so the DSN is read after the env file is loaded.
-  initObservability({ release: 'alert-cron' });
+  // The release carries the deployed build. It used to be the bare constant
+  // 'alert-cron', so an alert could not say which code raised it. PROD
+  // 2026-09-27: us-cp was not yet in CP_HOSTS, so it was still running a
+  // pre-#1256 checkout, and it paged queue_backlog on an archive throttle that
+  // main already ignores. The event looked like a live queue fault, and nothing
+  // in it pointed at the stale box.
+  initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
   try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }

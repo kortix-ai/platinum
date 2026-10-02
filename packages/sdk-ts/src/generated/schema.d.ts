@@ -148,6 +148,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/upload/{uploadId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1VolumesVFilesUploadUploadId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/tags/{tag}": {
         parameters: {
             query?: never;
@@ -516,6 +532,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVFilesUpload"];
+        put?: never;
+        post: operations["postV1VolumesVFilesUpload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/mounts": {
         parameters: {
             query?: never;
@@ -578,6 +610,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/env": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["patchV1SandboxesIdEnv"];
         trace?: never;
     };
     "/v1/sandboxes/{id}/clone": {
@@ -852,22 +900,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/volumes/{v}/files/upload": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["postV1VolumesVFilesUpload"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/volumes/{v}/files/upload/{uploadId}/commit": {
         parameters: {
             query?: never;
@@ -1136,6 +1168,8 @@ export interface components {
             startedAt?: string | null;
             stoppedAt?: string | null;
             deletedAt?: string | null;
+            /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH. */
+            autoResume?: boolean;
             /** @description Present when Volumes are enabled for the org. */
             volume_mounts?: components["schemas"]["VolumeMount"][];
         };
@@ -1289,6 +1323,8 @@ export interface components {
             last_commit_at?: string | null;
             dirty_bytes?: number;
             unflushed?: boolean;
+            /** @description Why the mount could not last catch up, commit or pull; null when the last attempt worked. */
+            error?: string | null;
             created_at?: string;
         };
         VolumeTag: {
@@ -1521,6 +1557,8 @@ export interface operations {
                 "application/json": {
                     /** @description Display label; null/blank clears it. */
                     name?: string | null;
+                    /** @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. */
+                    auto_resume?: boolean;
                 };
             };
         };
@@ -2246,6 +2284,58 @@ export interface operations {
             };
         };
     };
+    deleteV1VolumesVFilesUploadUploadId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+                uploadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        upload_id: string;
+                        cancelled: boolean;
+                        staged_bytes?: number | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     putV1VolumesVTagsTag: {
         parameters: {
             query?: never;
@@ -2471,6 +2561,13 @@ export interface operations {
                     auto_stop_minutes?: number;
                     auto_archive_days?: number;
                     auto_delete_days?: number;
+                    /**
+                     * @description Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.
+                     * @default true
+                     */
+                    auto_resume?: boolean;
+                    /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
+                    backup_interval_min?: number;
                     metadata?: {
                         [key: string]: unknown;
                     };
@@ -3374,6 +3471,96 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVFilesUpload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        uploads: {
+                            upload_id: string;
+                            created_at: string;
+                            expires_at: string;
+                            reserved_bytes: number;
+                        }[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesVFilesUpload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @default false */
+                    overwrite?: boolean;
+                    files?: {
+                        path: string;
+                        size: number;
+                        mode?: number;
+                        /** @description Unix ms. */
+                        mtime?: number;
+                        /** @description sha256 of each 1 MiB chunk of the file, in order; the last may be short. */
+                        blocks: string[];
+                    }[];
+                    dirs?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        upload_id: string;
+                        missing: string[];
+                        expires_at: string;
+                        /** @description Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends. */
+                        reserved_bytes?: number;
+                        /** @description Block encodings accepted besides raw (send with x-pt-block-codec). */
+                        codecs?: string[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1VolumesVMounts: {
         parameters: {
             query?: never;
@@ -3484,6 +3671,42 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Worker"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1SandboxesIdEnv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Environment variables to MERGE into the sandbox. A null value removes that key; keys not mentioned are left untouched. Applies on the sandbox's next COLD BOOT — a running guest keeps the environment it was exec'd with. Values are never echoed back; the response returns key names only. */
+                    env: {
+                        [key: string]: string | null;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {
@@ -4200,56 +4423,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommitResult"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    postV1VolumesVFilesUpload: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                v: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    /** @default false */
-                    overwrite?: boolean;
-                    files?: {
-                        path: string;
-                        size: number;
-                        mode?: number;
-                        /** @description Unix ms. */
-                        mtime?: number;
-                        /** @description sha256 of each 1 MiB chunk of the file, in order; the last may be short. */
-                        blocks: string[];
-                    }[];
-                    dirs?: string[];
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        upload_id: string;
-                        missing: string[];
-                        expires_at: string;
-                    };
                 };
             };
             /** @description Unauthorized */

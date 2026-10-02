@@ -24,7 +24,7 @@ import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
 import { orgMutationCheck, orgMutationCounters } from './orgMutationLimit';
-import { isDashboardOrigin } from './dashboardOrigins';
+import { dashboardCors } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
   oauthProviderAuthServerMetadata,
@@ -81,6 +81,7 @@ import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { startStorageReclaimLoop } from './storageReclaim';
 import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K } from './config';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -1482,28 +1483,7 @@ app.get('/.well-known/mcp/server-card.json', (c) => c.json({
 // The sandbox-proxy (`/v1/sbx/*` host) is intentionally never in this list.
 // The list itself lives in dashboardOrigins.ts so the pre-auth gate — which
 // answers before Hono ever runs — can put the same headers on its 429.
-app.use('*', async (c: any, next: any) => {
-  const origin = c.req.header('origin');
-  if (origin && isDashboardOrigin(origin)) {
-    c.header('Access-Control-Allow-Origin', origin);
-    c.header('Vary', 'Origin');
-    c.header('Access-Control-Allow-Credentials', 'true');
-    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Pt-Block-Codec');
-    c.header('Access-Control-Max-Age', '86400');
-  }
-  // Only short-circuit OPTIONS for OUR routes (/v1/*, /internal/*, /dashboard,
-  // landing). For anything that's destined to be proxied to a sandbox preview
-  // — the URL we receive on the *.sbx.<dom> hostname — we MUST let the request
-  // flow through to proxySandboxRequest below, otherwise every browser CORS
-  // preflight from a user's app silently 204s and the real request never goes.
-  if (c.req.method === 'OPTIONS') {
-    const incomingHost = c.req.header('host') ?? '';
-    const isSandboxHost = matchProxyHost(incomingHost);
-    if (!isSandboxHost) return new Response(null, { status: 204 });
-  }
-  await next();
-});
+app.use('*', dashboardCors(matchProxyHost));
 
 // Auth middleware for /v1/* and /internal/*. Accepts session cookie OR API key
 // OR ADMIN_TOKEN. The /v1/auth/* endpoints are reachable without auth so the
@@ -3102,6 +3082,11 @@ globalLeader.runAsLeader(() => {
 // loop has to keep its own leadership check so a lost lease stops the scans
 // rather than leaving two processes asking the same question.
 startBoundarySentinel(() => globalLeader.isLeader());
+// The storage-reclaim loop: the only caller of the archive-tarball and
+// archived-backup reapers (archiveTarballReap.ts, storageReclaim.ts). Region-scoped like the
+// reconciler, with its own leadership check per pass for the same reason as
+// startBoundarySentinel. Each reaper's flag still gates it.
+startStorageReclaimLoop(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();

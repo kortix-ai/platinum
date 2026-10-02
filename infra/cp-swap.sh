@@ -124,6 +124,20 @@ if [ "${PT_ALLOW_SWEEP_INTERRUPT:-0}" != "1" ] && command -v psql >/dev/null 2>&
               round(EXTRACT(EPOCH FROM (now()-acquired_at))/60)||'m, expires '||
               to_char(expires_at,'HH24:MI:SS')
          FROM leader_lease WHERE scope='cas-sweep' AND expires_at > now()" 2>/dev/null || true)
+    holder=$(psql "$db" -X -t -A -c \
+      "SELECT holder FROM leader_lease WHERE scope='cas-sweep' AND expires_at > now()" 2>/dev/null || true)
+    # Only a sweep running INSIDE a control-plane colour on THIS box dies with
+    # the swap. Since 2026-09-29 the nightly sweep runs as its own unit
+    # (platinum-cas-gc.service) and survives a swap; refusing for it would
+    # block every deploy for the ~12 h the sweep runs. The holder is
+    # cas-sweep-<hostname>-<pid>-<hex>; look the pid up in its cgroup.
+    if [ -n "$held" ] && [ -n "$holder" ]; then
+      hpid=$(printf '%s' "$holder" | sed -nE "s/^cas-sweep-$(hostname)-([0-9]+)-[0-9a-f]+$/\1/p")
+      if [ -z "$hpid" ] || ! grep -q 'platinum-control-plane@' "/proc/$hpid/cgroup" 2>/dev/null; then
+        echo "▶ cp-swap: a cas-gc sweep holds the lease ($holder) but not in a CP colour on this box — the swap does not touch it, proceeding"
+        held=""
+      fi
+    fi
     if [ -n "$held" ]; then
       echo "✗ cp-swap: a cas-gc sweep is RUNNING and this swap would kill it."
       echo "    lease: acquired $held"

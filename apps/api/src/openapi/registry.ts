@@ -174,6 +174,7 @@ export const COMPONENTS: Record<string, JSON> = {
       startedAt: { type: ['string', 'null'] },
       stoppedAt: { type: ['string', 'null'] },
       deletedAt: { type: ['string', 'null'] },
+      autoResume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.' },
       volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },
     },
     required: ['id', 'name', 'state', 'cpu', 'ramMb', 'diskGb', 'createdAt'],
@@ -327,6 +328,7 @@ export const COMPONENTS: Record<string, JSON> = {
       base_commit_id: { type: ['string', 'null'] }, mounted_commit_id: { type: ['string', 'null'] },
       last_commit_id: { type: ['string', 'null'] }, last_commit_at: { type: ['string', 'null'] },
       dirty_bytes: { type: 'integer' }, unflushed: { type: 'boolean' },
+      error: { type: ['string', 'null'], description: 'Why the mount could not last catch up, commit or pull; null when the last attempt worked.' },
       created_at: { type: 'string' },
     },
     required: ['id', 'sandbox_id', 'volume_id', 'mount_path', 'read_only', 'state'],
@@ -538,6 +540,8 @@ const CreateRequest: JSON = {
     auto_stop_minutes: { type: 'integer', minimum: 0 },
     auto_archive_days: { type: 'integer', minimum: 0 },
     auto_delete_days: { type: 'integer', minimum: 0 },
+    auto_resume: { type: 'boolean', default: true, description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.' },
+    backup_interval_min: { type: 'integer', minimum: 0, maximum: 43200, description: 'Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60.' },
     metadata: { type: 'object', additionalProperties: true },
     expose: {
       type: 'array', maxItems: 8,
@@ -704,7 +708,23 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PATCH /v1/sandboxes/{id}': {
     type: 'object',
-    properties: { name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' } },
+    description: 'Fields that are absent are left unchanged. A body naming neither field clears the name.',
+    properties: {
+      name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
+      auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
+    },
+  },
+  'PATCH /v1/sandboxes/{id}/env': {
+    type: 'object',
+    required: ['env'],
+    properties: {
+      env: {
+        type: 'object',
+        additionalProperties: { type: ['string', 'null'] },
+        description:
+          "Environment variables to MERGE into the sandbox. A null value removes that key; keys not mentioned are left untouched. Applies on the sandbox's next COLD BOOT — a running guest keeps the environment it was exec'd with. Values are never echoed back; the response returns key names only.",
+      },
+    },
   },
   'POST /v1/sandboxes/{id}/run-code': {
     type: 'object',
@@ -1088,11 +1108,39 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/volumes/{v}/files/upload': {
     '200': {
       type: 'object',
-      properties: { upload_id: { type: 'string' }, missing: { type: 'array', items: { type: 'string' } }, expires_at: { type: 'string' } },
+      properties: {
+        upload_id: { type: 'string' }, missing: { type: 'array', items: { type: 'string' } }, expires_at: { type: 'string' },
+        reserved_bytes: { type: 'integer', description: 'Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends.' },
+        codecs: { type: 'array', items: { type: 'string' }, description: 'Block encodings accepted besides raw (send with x-pt-block-codec).' },
+      },
       required: ['upload_id', 'missing', 'expires_at'],
     },
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { '204': { type: 'null' } },
+  'GET /v1/volumes/{v}/files/upload': {
+    '200': {
+      type: 'object',
+      properties: {
+        uploads: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { upload_id: { type: 'string' }, created_at: { type: 'string' }, expires_at: { type: 'string' }, reserved_bytes: { type: 'integer' } },
+            required: ['upload_id', 'created_at', 'expires_at', 'reserved_bytes'],
+          },
+        },
+      },
+      required: ['uploads'],
+    },
+  },
+  'DELETE /v1/volumes/{v}/files/upload/{uploadId}': {
+    '200': {
+      type: 'object',
+      properties: { upload_id: { type: 'string' }, cancelled: { type: 'boolean' }, staged_bytes: { oneOf: [{ type: 'integer' }, { type: 'null' }] } },
+      required: ['upload_id', 'cancelled'],
+    },
+    '404': ref('ApiError'), '409': ref('ApiError'),
+  },
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
     '200': { allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' } } }] },
   },

@@ -215,7 +215,7 @@ export async function listArchiveReapCandidates(opts: { limit?: number; minAgeDa
  * by cas-gc's live set, while these four are per-sandbox and are what a missing
  * refs restore actually trips over first.
  */
-export async function refsResolve(client: any, c: ReapCandidate): Promise<{ ok: boolean; missing?: string }> {
+export async function refsResolve(client: any, c: { refs: ReapCandidate['refs'] }): Promise<{ ok: boolean; missing?: string }> {
   for (const key of [c.refs.descriptorKey, c.refs.rootfsKey, c.refs.memKey, c.refs.sidecarKey]) {
     // client.file(key).stat(), not client.stat(key) — the same call
     // casGC.statMtimeMs makes. The other spelling throws, which this function

@@ -54,8 +54,10 @@ type Policy struct {
 // VolCapability is the host's volume capability (heartbeat volV). 2 adds
 // inline commit metadata, the meta-flushed and blocks-flushed reports, GET
 // vol/meta fallbacks, intent-less commits, volume.flush_l2 and the guest
-// sync before a freeze.
-const VolCapability = 2
+// sync before a freeze. 3 adds volume.sync (drive mode) and adopted files.
+// 4: sandbox.restore commits and closes the old guest's mounts and boots
+// the restored guest with the volMounts it carries.
+const VolCapability = 4
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -105,6 +107,10 @@ type VolMount struct {
 	// head), or fails with generation_gone when there is none.
 	Reopen   bool      `json:"reopen,omitempty"`
 	Fallback *VolMount `json:"fallback,omitempty"`
+	// View: a read-only mount of a drive-mode volume. Its device is writable
+	// (the guest shows it read-only), so head's changes can be written into
+	// it file by file; nothing written there is ever committed.
+	View bool `json:"view,omitempty"`
 }
 
 // MountSpec is what Daemon.Open needs: the mount plus where its sandbox lives.
@@ -182,6 +188,9 @@ type GuestMountReq struct {
 	Serial    string `json:"serial"`
 	MountPath string `json:"mountPath"`
 	ReadOnly  bool   `json:"readOnly"`
+	// View: mount a read-only view of a writable device (guest cap
+	// vol1.roview; an older agent mounts it in place).
+	View bool `json:"view,omitempty"`
 }
 
 // Control plane requests and responses (section 6 of the volumes contract).
@@ -236,6 +245,9 @@ type HeadResp struct {
 	JobState  string        `json:"jobState,omitempty"`
 	JobResult *CommitResult `json:"jobResult,omitempty"`
 	JobError  string        `json:"jobError,omitempty"`
+	// Unsettled (settled heads only): a merge of the mount's own commits was
+	// still waiting when the wait ran out, so head may not contain them.
+	Unsettled bool `json:"unsettled,omitempty"`
 }
 
 type MountReport struct {
@@ -358,12 +370,39 @@ type IndexReq struct {
 	// NoUpload returns the new pages in IndexResult.Pages instead of storing
 	// them (and index.bin): the commit sends or uploads them itself.
 	NoUpload bool
+	// Adopt are files a drive-mode sync copied in from head (see AdoptEntry).
+	Adopt []AdoptEntry
+}
+
+// AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of
+// head's version. While the file still has the size and mtime the sync left
+// it with, a commit indexes it with head's vid (Vid, a ULID) instead of its
+// own: it is not this writer's change, so a merge never lets it replace a
+// newer version, and other mounts see nothing new to sync.
+type AdoptEntry struct {
+	Path    string `json:"path"`
+	Vid     string `json:"vid"`
+	Size    int64  `json:"size"`
+	MtimeMs int64  `json:"mtimeMs"`
+	// Ino, when known, must match too: the sync gives a copy head's mtime,
+	// so size and mtime alone could also describe a file the guest wrote
+	// over it and dated back (a restore, rsync -t).
+	Ino uint64 `json:"ino,omitempty"`
+	// Dir: a directory the sync made, matched by Ino alone.
+	Dir bool `json:"dir,omitempty"`
+	// Pending: recorded before the sync made the directory or link, so a
+	// host agent killed in between leaves the copy recorded. It matches by
+	// type (and a link's size) until the record with the inode replaces it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold
 // writes it to the commit directory and hashes it.
 type IndexResult struct {
-	Root []byte
+	// Adopted are the paths of IndexReq.Adopt this commit indexed, with
+	// head's vid or its own: either way they are settled.
+	Adopted []string
+	Root    []byte
 	// RootStored says the builder already stored Root as the commit's
 	// index.bin.
 	RootStored bool

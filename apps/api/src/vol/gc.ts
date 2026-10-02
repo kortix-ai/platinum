@@ -10,6 +10,7 @@
 // only if its LastModified did not move meanwhile (a writer's claim-on-dedup
 // refresh). Any list or read error aborts the org's sweep without deleting.
 
+import { reconcileDriveSync } from './driveSync';
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -21,8 +22,8 @@ import { captureMessage } from '../observability';
 import { VolConflict, type CommitRecord } from './commits';
 import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
-import { notifyVol, subimageKey } from './events';
-import { markHostMountsLost } from './mounts';
+import { mountKey, notifyVol, subimageKey } from './events';
+import { departingWaits, markHostMountsLost } from './mounts';
 import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
 import { eachLimit, sweepSharded, SweepAbort, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
@@ -502,6 +503,16 @@ export async function runReapers(): Promise<void> {
   await step('intents-of-deleted-volumes', () => db.execute(sql`
     UPDATE volume_commit_intents i SET state = 'expired', finished_at = now()
       FROM volumes v WHERE v.id = i.volume_id AND i.state = 'active' AND v.deleted_at IS NOT NULL`));
+  // A merge job of a deleted volume never runs (the dispatcher skips the
+  // volume), and a parked one kept paging and pinning its side commit. Both
+  // end as superseded: nothing of a deleted volume is at risk any more.
+  await step('merge-jobs-of-deleted-volumes', () => db.execute(sql`
+    UPDATE volume_merge_jobs j
+       SET state = 'failed', superseded_at = now(), finished_at = COALESCE(j.finished_at, now()),
+           error = CASE j.state WHEN 'pending' THEN 'the volume was deleted before this merge ran' ELSE j.error END
+      FROM volumes v
+     WHERE v.id = j.volume_id AND v.deleted_at IS NOT NULL
+       AND (j.state = 'pending' OR (j.state = 'failed' AND j.superseded_at IS NULL))`));
   await step('temp-volumes', reapTemporaryVolumes);
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`
@@ -521,10 +532,36 @@ export async function runReapers(): Promise<void> {
          AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
     `);
   });
+  await step('stuck-mount-commands', settleStuckMountCommands);
   await step('merge-fifo', reapMergeJobs);
+  await step('drive-sync', reconcileDriveSync);
   await step('commit-json', () => flushPendingCommitJson());
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
+}
+
+/**
+ * A mount left 'unmounting' or 'pulling' by a command that ended without
+ * telling it: the command reaper failed it past its visibility timeout (an
+ * agent restart, a host that went quiet), and nothing else moves the row.
+ * It stayed in that state for good, counted toward the sandbox's mount cap,
+ * and blocked the volume's delete. The device is still attached as far as
+ * anyone knows, so it goes back to mounted; a detach keeps its commandId, so
+ * the host's late 'unmounted' report (or the next stop's) still ends it.
+ */
+async function settleStuckMountCommands(): Promise<void> {
+  const rows = await db.execute(sql`
+    UPDATE volume_mounts m SET state = 'mounted', updated_at = now(),
+           error = CASE m.state WHEN 'unmounting' THEN 'the detach did not finish; detach again' ELSE 'the pull did not finish; pull again' END
+     WHERE m.unmounted_at IS NULL AND m.state IN ('unmounting', 'pulling')
+       AND m.updated_at < now() - interval '2 minutes'
+       AND NOT EXISTS (
+         SELECT 1 FROM host_commands c
+          WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull')
+            AND c.status IN ('pending', 'in_progress') AND c.payload->>'mountId' = m.id)
+    RETURNING m.id
+  `) as Array<{ id: string }>;
+  for (const r of rows) notifyVol(mountKey(r.id));
 }
 
 async function reapTemporaryVolumes(): Promise<void> {
@@ -727,9 +764,11 @@ export async function volumeMetricsLines(): Promise<string[]> {
       (SELECT count(*)::int FROM volume_mounts WHERE state = 'unflushed' AND unmounted_at IS NULL) AS unflushed,
       (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(updated_at))::int, 0) FROM volume_mounts
         WHERE state = 'unflushed' AND unmounted_at IS NULL) AS unflushed_oldest_s,
-      (SELECT count(*)::int FROM volume_merge_jobs WHERE state IN ('pending','running')) AS merge_backlog,
-      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) FROM volume_merge_jobs
-        WHERE state IN ('pending','running')) AS merge_oldest_s,
+      (SELECT count(*)::int FROM volume_merge_jobs j WHERE j.state IN ('pending','running')
+        AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_backlog,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(j.created_at))::int, 0) FROM volume_merge_jobs j
+        WHERE j.state IN ('pending','running')
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_oldest_s,
       (SELECT count(*)::int FROM volume_merge_jobs j WHERE j.state = 'failed' AND j.superseded_at IS NULL
         AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)) AS merge_failed,
       (SELECT count(*)::int FROM volume_commits WHERE s3_written = false AND created_at < now() - interval '10 minutes') AS json_lag,
@@ -745,6 +784,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
   const [sweep, retention] = await Promise.all([readLoop(SWEEP_STATE), readLoop(RETENTION_STATE)]);
   const age = (t?: number) => (t === undefined ? -1 : Math.max(0, Math.round((Date.now() - t) / 1000)));
   const g = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, `${name} ${v}`];
+  const counter = (name: string, help: string, v: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} counter`, `${name} ${v}`];
   return [
     ...g('aec_vol_volumes', 'Live v1 volumes', Number(r?.volumes ?? 0)),
     ...g('aec_vol_mounts_unflushed', 'Mounts whose final commit has not landed (the host keeps the overlay and retries)', Number(r?.unflushed ?? 0)),
@@ -761,5 +801,7 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...g('aec_vol_sweep_last_success_age_s', 'Seconds since the block sweep (billing and reclaim) last completed; -1 = never', age(sweep.lastSuccessAt)),
     ...g('aec_vol_sweep_aborted_orgs', 'Orgs whose last block sweep aborted (nothing reclaimed or billed for them)', Number(sweep.abortedCount ?? 0)),
     ...g('aec_vol_retention_last_success_age_s', 'Seconds since commit retention last completed; -1 = never', age(retention.lastSuccessAt)),
+    ...counter('aec_vol_mount_departing_waits_total', 'Mounts that waited for a departing writer\'s last commit to reach the head (this process)', departingWaits.waited),
+    ...counter('aec_vol_mount_departing_timeouts_total', 'Of those, mounts that went ahead at the wait bound with the writer still outstanding', departingWaits.timedOut),
   ];
 }

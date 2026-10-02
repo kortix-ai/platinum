@@ -44,7 +44,12 @@ mock.module('./s3', () => ({
     },
   }),
 }));
-const { runCasChunkGc, sweepInProgress, quarantineStopKind } = await import('./casGC');
+const { runCasChunkGc, sweepInProgress, quarantineStopKind, __setManifestFillConcurrency } = await import('./casGC');
+// These pin the admission check PER MANIFEST, so they run the fill one reader
+// at a time. With N readers the same check still runs before every read; up to
+// N reads can already be in flight when pressure appears (the concurrent case
+// below).
+__setManifestFillConcurrency(1);
 
 beforeEach(() => {
   gets = lists = releases = memoryReads = templateQueries = 0;
@@ -73,6 +78,20 @@ test('pressure after one manifest stops before the second, not after 100', async
   expect(lists).toBe(0);
   expect(memoryReads).toBe(2);
   expect(releases).toBe(1);
+});
+
+test('CONCURRENT fill: pressure still stops the sweep before any LIST, with at most N reads in flight', async () => {
+  __setManifestFillConcurrency(2);
+  try {
+    pressureAfterGets = 1;
+    const result = await runCasChunkGc({ dryRun: false });
+    expect(result.reason).toStartWith('memory guard:');
+    expect(gets).toBeLessThanOrEqual(2);
+    expect(lists).toBe(0);
+    expect(releases).toBe(1);
+  } finally {
+    __setManifestFillConcurrency(1);
+  }
 });
 
 test('healthy sweep still reads every manifest and completes classification', async () => {

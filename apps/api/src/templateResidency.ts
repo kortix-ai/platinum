@@ -38,7 +38,9 @@ export type TemplateLike = { id: string; manifestS3Key: string | null; manifestS
 
 export type Residency =
   | { resident: true; bucket: string | null }
-  | { resident: false; region: string; bucket: string; state: 'absent' | 'replicating' | 'failed'; error: string | null };
+  | { resident: false; region: string; bucket: string; state: 'absent' | 'replicating' | 'failed'; error: string | null;
+      /** When the copy's row last moved (progress is written every PROGRESS_EVERY chunks); null when absent. */
+      updatedAt: string | null };
 
 /**
  * Where the create path decides. `bucket` on the resident answer is what the
@@ -57,16 +59,17 @@ export async function residencyFor(tpl: TemplateLike, region: string | null | un
   if (home === regional) return { resident: true, bucket: home };  // placing at home
 
   const rows = await db.execute(sql`
-    SELECT bucket, state, error FROM template_regions
+    SELECT bucket, state, error, updated_at FROM template_regions
      WHERE template_id = ${tpl.id} AND region = ${region}
      LIMIT 1
-  `) as Array<{ bucket: string; state: string; error: string | null }>;
+  `) as Array<{ bucket: string; state: string; error: string | null; updated_at: string | Date | null }>;
   const row = rows[0];
   if (row?.state === 'ready') return { resident: true, bucket: row.bucket };
   return {
     resident: false, region, bucket: regional,
     state: row?.state === 'replicating' ? 'replicating' : row?.state === 'failed' ? 'failed' : 'absent',
     error: row?.error ?? null,
+    updatedAt: row?.updated_at == null ? null : new Date(row.updated_at).toISOString(),
   };
 }
 
@@ -187,6 +190,26 @@ export type ReplicateResult = {
 
 const CONCURRENCY = 8;
 const PROGRESS_EVERY = 64;
+/**
+ * Tries per object before the copy gives up. One transient store error used to
+ * abort the whole copy: prod 2026-09-29, a Kortix template died at chunk 6579
+ * of 20480 (4.9 GB, 455 s in) on Bun's S3 client "an unexpected error has
+ * occurred". A re-run resumes, but a 15 GB image should not need an operator
+ * (or a 2-minute cooldown) per blip.
+ */
+export const OBJECT_TRIES = 4;
+const RETRY_BASE_MS = 500;
+
+async function withRetries<T>(what: string, fn: () => Promise<T>, sleep: (ms: number) => Promise<void>): Promise<T> {
+  let last: unknown;
+  for (let attempt = 1; attempt <= OBJECT_TRIES; attempt++) {
+    try { return await fn(); } catch (e) {
+      last = e;
+      if (attempt < OBJECT_TRIES) await sleep(RETRY_BASE_MS * 2 ** (attempt - 1));
+    }
+  }
+  throw new Error(`${what} failed ${OBJECT_TRIES} times: ${String((last as any)?.message ?? last)}`);
+}
 
 /**
  * Copy one template into `region`'s bucket and record it. Idempotent: chunks
@@ -196,7 +219,9 @@ const PROGRESS_EVERY = 64;
 export async function replicateTemplate(
   tpl: TemplateLike, region: string,
   stores?: { source: ObjectStore; target: ObjectStore },
+  opts: { sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<ReplicateResult> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = Date.now();
   if (!tpl.manifestS3Key) throw new Error(`template ${tpl.id} has no manifest (legacy host-pinned template) — chunkify it first`);
   const targetBucket = bucketForRegion(region);
@@ -243,9 +268,9 @@ export async function replicateTemplate(
         const i = next++;
         if (i >= keys.length) return;
         const key = keys[i];
-        if (await target.file(key).exists()) { chunksSkipped++; continue; }
-        const body = await source.file(key).arrayBuffer();
-        await target.write(key, body);
+        if (await withRetries(`exists ${key}`, () => target.file(key).exists(), sleep)) { chunksSkipped++; continue; }
+        const body = await withRetries(`read ${key}`, () => source.file(key).arrayBuffer(), sleep);
+        await withRetries(`write ${key}`, () => target.write(key, body), sleep);
         chunksCopied++; bytesCopied += body.byteLength;
         if ((chunksCopied + chunksSkipped) % PROGRESS_EVERY === 0) await progress();
       }
@@ -263,11 +288,11 @@ export async function replicateTemplate(
       token = page.isTruncated ? page.nextContinuationToken : undefined;
     } while (token);
     for (const key of others) {
-      const body = await source.file(key).arrayBuffer();
-      await target.write(key, body);
+      const body = await withRetries(`read ${key}`, () => source.file(key).arrayBuffer(), sleep);
+      await withRetries(`write ${key}`, () => target.write(key, body), sleep);
       objectsCopied++; bytesCopied += body.byteLength;
     }
-    await target.write(manifestKey, manifestText);
+    await withRetries(`write ${manifestKey}`, () => target.write(manifestKey, manifestText), sleep);
     objectsCopied++; bytesCopied += manifestText.length;
 
     await db.execute(sql`
@@ -283,4 +308,94 @@ export async function replicateTemplate(
     `).catch(() => {});
     throw e;
   }
+}
+
+// ── Auto-residency ──────────────────────────────────────────────────────────
+//
+// A create in a region that does not hold its template used to stop at a 409
+// telling an operator to run the admin copy. A client that places by region —
+// Kortix's `us_region` flag — would then need that operator for every template
+// it ever builds, and Kortix builds one per commit. So the create path now asks
+// for the copy itself (requestResidency) and answers 409 `replicating` with a
+// retry hint; the copy runs here, in the background.
+//
+// One copy at a time per control plane, on purpose: two copies into the US
+// bucket at once were seen failing on 2026-09-29 ("an unexpected error has
+// occurred" from the store while another template's copy ran). A fresh
+// `replicating` row means another process is already on it — the admin
+// endpoint, or the other deploy colour — and is left alone. A row that stopped
+// moving (the process died mid-copy) or failed is retried; the copy resumes,
+// because chunks already in the target are skipped.
+
+/** A `replicating` row whose progress has not moved for this long is abandoned. */
+export const STALE_REPLICATING_MS = 10 * 60_000;
+/** A failed copy is retried by the next create after this long, not sooner. */
+export const FAILED_RETRY_MS = 2 * 60_000;
+
+export type AutoResidency =
+  | 'queued'        // this control plane copies it (queued, or copying right now)
+  | 'copying'       // another process is copying it, and making progress
+  | 'cooling_down'  // it failed a moment ago; the next create after FAILED_RETRY_MS retries
+  | 'unavailable';  // this control plane cannot copy it (legacy template, or it lacks one of the buckets)
+
+type Replicate = (tpl: TemplateLike, region: string) => Promise<ReplicateResult>;
+const pending: Array<{ tpl: TemplateLike; region: string }> = [];
+const pendingKeys = new Set<string>();
+let draining: Promise<void> | null = null;
+
+/** Can this control plane copy from `home` into `target`? Both must be configured here. */
+function canCopy(home: string | null, target: string): boolean {
+  if (!home || home === target) return false;
+  const buckets = [s3Cfg(), peerS3Cfg()].filter((c): c is S3Cfg => !!c).map((c) => c.bucket);
+  return buckets.includes(home) && buckets.includes(target);
+}
+
+/**
+ * Called by the create path with the residency it was refused on. Never awaits
+ * the copy. Returns what the caller should tell the client.
+ */
+export function requestResidency(
+  tpl: TemplateLike,
+  residency: Extract<Residency, { resident: false }>,
+  opts: { now?: number; replicate?: Replicate; canCopy?: (home: string | null, target: string) => boolean } = {},
+): AutoResidency {
+  if (!tpl.manifestS3Key) return 'unavailable';
+  const home = tpl.manifestS3Bucket ?? bucketForRegion(publicRegionForDatacenter(tpl.region)) ?? s3Cfg()?.bucket ?? null;
+  if (!(opts.canCopy ?? canCopy)(home, residency.bucket)) return 'unavailable';
+
+  const key = `${tpl.id}:${residency.region}`;
+  if (pendingKeys.has(key)) return 'queued';
+  const now = opts.now ?? Date.now();
+  const age = residency.updatedAt ? now - Date.parse(residency.updatedAt) : Infinity;
+  if (residency.state === 'replicating' && age < STALE_REPLICATING_MS) return 'copying';
+  if (residency.state === 'failed' && age < FAILED_RETRY_MS) return 'cooling_down';
+
+  pendingKeys.add(key);
+  pending.push({ tpl, region: residency.region });
+  drain(opts.replicate ?? replicateTemplate);
+  return 'queued';
+}
+
+function drain(replicate: Replicate): void {
+  if (draining) return;
+  draining = (async () => {
+    while (pending.length) {
+      const { tpl, region } = pending.shift()!;
+      try {
+        const r = await replicate(tpl, region);
+        console.log(`[residency] ${tpl.id} → ${region}: ready in ${r.ms}ms (${r.chunksCopied} chunks copied, ${r.chunksSkipped} already there, ${r.bytesCopied} bytes)`);
+      } catch (e: any) {
+        // replicateTemplate recorded `failed` with the reason; the next create
+        // after FAILED_RETRY_MS asks again and the copy resumes.
+        console.warn(`[residency] ${tpl.id} → ${region}: copy failed: ${String(e?.message ?? e).slice(0, 300)}`);
+      } finally {
+        pendingKeys.delete(`${tpl.id}:${region}`);
+      }
+    }
+  })().finally(() => { draining = null; });
+}
+
+/** Resolves when the background queue is empty. Tests only. */
+export function residencyQueueIdle(): Promise<void> {
+  return draining ?? Promise.resolve();
 }

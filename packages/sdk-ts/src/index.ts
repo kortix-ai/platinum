@@ -105,6 +105,12 @@ export interface SandboxSpec {
   auto_stop_minutes?:  number;
   auto_archive_days?:  number;
   auto_delete_days?:   number;
+  /** Whether an inbound request to an exposed port wakes the sandbox while it
+   *  is stopped or archived. Default true. false = only `start()`/`resume()`
+   *  bring it back — for callers that track the sandbox's state themselves. */
+  auto_resume?:        boolean;
+  /** Automatic recovery-backup interval in minutes. 0 disables; omitted = 60. */
+  backup_interval_min?: number;
   /** Parent sandbox. Omit for a top-level sandbox; set it and this sandbox is
    *  a child of that one, listable via `sandboxes.children(parentId)`. The
    *  parent must be live and in the same organization. */
@@ -613,6 +619,14 @@ function toSecretPage(raw: unknown): SecretPage {
   };
 }
 
+/** PATCH /v1/sandboxes/:id body. Fields left out are unchanged. */
+export interface SandboxUpdate {
+  /** Display label; null or '' clears it. */
+  name?: string | null;
+  /** Whether an inbound request to an exposed port wakes the sandbox while stopped. */
+  auto_resume?: boolean;
+}
+
 export interface SandboxState {
   id: string;
   /** Display label, or null when none was set (fall back to `id`). */
@@ -645,6 +659,9 @@ export interface SandboxState {
   autoStopMinutes?: number;
   autoArchiveDays?: number;
   autoDeleteDays?:  number;
+  /** Whether an inbound request to an exposed port wakes it while stopped. */
+  autoResume?: boolean;
+  backupIntervalMin?: number;
   lastActivityAt?:  string | null;
   createdAt: string;
   startedAt: string | null;
@@ -800,9 +817,10 @@ export {
   VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES,
 } from './volumes.js';
 export type {
-  VolumeData, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
+  VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
   VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
+  VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {
@@ -1094,6 +1112,11 @@ export class Platinum {
      *  Throws ConflictError(409) if another active sandbox already uses the name. */
     rename: async (id: string, name: string | null): Promise<SandboxState> =>
       this.request('PATCH', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`, { name }),
+    /** PATCH /v1/sandboxes/:id — change mutable fields by id. Fields left out
+     *  are unchanged. `auto_resume: false` stops inbound requests from waking
+     *  the sandbox while it is stopped; only start()/resume() bring it back. */
+    update: async (id: string, patch: SandboxUpdate): Promise<SandboxState> =>
+      this.request('PATCH', `/v1/sandboxes/${resourceIdSegment(id, 'sandbox id')}`, patch),
     /** Iterate ALL sandboxes (auto-pagination over list()):
      *    for await (const s of dn.sandboxes.iterate({ state: 'running' })) ...
      */
@@ -1451,6 +1474,27 @@ export class Sandbox {
     const s = await this.client.request<SandboxState>('PATCH', `/v1/sandboxes/${this.id}`, { name });
     this.name = s.name ?? null;
     return s;
+  }
+  /** Merge environment variables into this sandbox. A null value REMOVES that
+   *  key; keys you do not mention are left untouched.
+   *
+   *  APPLIES ON THE NEXT COLD BOOT, not immediately: a running guest keeps the
+   *  environment it was exec'd with, exactly like `docker run -e`. Call this,
+   *  then stop and start the sandbox, for the new value to take effect.
+   *
+   *  Use it to rotate a credential the sandbox holds. Without it a sandbox's
+   *  environment was fixed at create for its whole life, so a rotated token
+   *  could never reach the guest: every cold boot re-seeded /etc/pt-env from
+   *  the create-time values and the guest came back on the old secret.
+   *
+   *  Values are never echoed back — the response carries key names only. */
+  async setEnv(env: Record<string, string | null>): Promise<{ id: string; env_var_keys: string[]; applies: string; detail: string }> {
+    return this.client.request('PATCH', `/v1/sandboxes/${this.id}/env`, { env });
+  }
+  /** Whether an inbound request to an exposed port may wake this sandbox while
+   *  it is stopped or archived. Off = only start()/resume() bring it back. */
+  async setAutoResume(enabled: boolean): Promise<SandboxState> {
+    return this.client.request<SandboxState>('PATCH', `/v1/sandboxes/${this.id}`, { auto_resume: enabled });
   }
   async backup():   Promise<{ id: string; backup_state: string }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/backup`, {});

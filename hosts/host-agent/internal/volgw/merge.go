@@ -34,6 +34,13 @@ type MergeJob struct {
 	// the same sub_path mount (already re-rooted) or a full-volume commit.
 	BaseSide *bool           `json:"baseSide,omitempty"`
 	Author   json.RawMessage `json:"author,omitempty"`
+	// KeepBoth is the volume's drive mode: a file this job and a newer
+	// commit both changed is kept twice instead of overwritten.
+	KeepBoth bool `json:"keepBoth,omitempty"`
+	// Given (drive mode) is the head the job's mount last synced to: the
+	// versions the sync gave it, which its next commit's base does not hold
+	// yet. A SQLite database a reader checkpointed is compared with it too.
+	Given *volimg.CommitRef `json:"given,omitempty"`
 }
 
 // MergeReq is the volume.gateway.merge payload.
@@ -44,6 +51,9 @@ type MergeReq struct {
 	Head        volimg.CommitRef `json:"head"`
 	NewCommitID string           `json:"newCommitId"`
 	Jobs        []MergeJob       `json:"jobs"`
+	// AllowUnchanged: the CP takes a batch that changes nothing as
+	// Unchanged (head stays), so the gateway writes no commit for it.
+	AllowUnchanged bool `json:"allowUnchanged,omitempty"`
 }
 
 // JobResult is one job's report.
@@ -53,6 +63,8 @@ type JobResult struct {
 	Skipped          []volimg.Report `json:"skipped"`
 	OverwrittenCount int             `json:"overwrittenCount"`
 	SkippedCount     int             `json:"skippedCount"`
+	// actions is how many steps the job's plan took on head.
+	actions int
 }
 
 // MergeComplete is the /vol/merges/complete body and the command result.
@@ -68,6 +80,10 @@ type MergeComplete struct {
 	FileCount    int64          `json:"fileCount"`
 	Jobs         []JobResult    `json:"jobs"`
 	Stats        map[string]any `json:"stats"`
+	// Unchanged: no job changed head (a drive mount's side commit that held
+	// only what its sync gave it). The refs are head's, no commit was
+	// written, and head stays where it is.
+	Unchanged bool `json:"unchanged,omitempty"`
 }
 
 // MergeCompleteResp is the CP's answer.
@@ -112,15 +128,29 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	// which reads the head as earlier jobs left it, runs in FIFO order.
 	ins := g.loadJobs(ctx, s, r.Jobs, subs)
 	s.steps.mark("load")
+	given := map[string]*givenCommit{}
 	for i, job := range r.Jobs {
 		if ins[i].err != nil {
 			return nil, jobFailed(job.JobID, ins[i].err)
 		}
-		res, err := g.mergeJobSafe(ctx, s, view, job, subs[i], ins[i])
+		res, err := g.mergeJobSafe(ctx, s, view, job, subs[i], ins[i], given)
 		if err != nil {
 			return nil, jobFailed(job.JobID, err)
 		}
 		out.Jobs = append(out.Jobs, *res)
+	}
+	if r.AllowUnchanged && noActions(out.Jobs) {
+		// Moving head for nothing would send every other drive mount a sync,
+		// each of which commits and merges again.
+		out.Unchanged = true
+		out.ImageSha, out.IndexSha, out.SizeBytes = r.Head.ImageSha, r.Head.IndexSha, r.Head.SizeBytes
+		out.Stats = map[string]any{"jobs": len(r.Jobs), "duration_ms": time.Since(start).Milliseconds(), "unchanged": true}
+		if g.cfg.CP != nil {
+			if _, err := g.cfg.CP.CompleteMerge(ctx, *out); err != nil {
+				return nil, batchFailed(fmt.Errorf("volgw: merge complete: %w", err))
+			}
+		}
+		return out, nil
 	}
 	co, err := s.finish(volimg.CommitDir(r.OrgID, r.VolumeID, r.NewCommitID), true)
 	if err != nil {
@@ -172,8 +202,19 @@ func transientErr(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
 	}
+	// An error from the image itself (pt-volfs: a name taken, a checksum)
+	// is the job's, however it is wrapped. A bare errno satisfies net.Error,
+	// so without this every one of them read as an outage: never charged,
+	// the job at fault held the volume's FIFO forever.
+	var ve *volimg.VolfsError
+	if errors.As(err, &ve) {
+		return false
+	}
 	var ne net.Error
 	if errors.As(err, &ne) {
+		if errno, ok := ne.(syscall.Errno); ok {
+			return networkErrno(errno)
+		}
 		return true
 	}
 	var me minio.ErrorResponse
@@ -183,6 +224,16 @@ func transientErr(err error) bool {
 			return true
 		}
 		return me.StatusCode >= 500 || me.StatusCode == 429
+	}
+	return false
+}
+
+// networkErrno reports an errno that means the network or a peer went away.
+func networkErrno(e syscall.Errno) bool {
+	switch e {
+	case syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.ETIMEDOUT,
+		syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ENETDOWN, syscall.EPIPE:
+		return true
 	}
 	return false
 }
@@ -198,10 +249,14 @@ func logPanic(where string, err error) {
 // jobInput is what one merge job needs before it touches the head.
 type jobInput struct {
 	b, m    *volimg.Index
+	bImg    imageAt // where the content b's entries describe lives
 	sideMap *volimg.ImageMap
 	changes []volimg.Change
 	err     error
 }
+
+// imageAt names an image by its directory and, when known, its sha.
+type imageAt struct{ dir, sha string }
 
 // loadJobs loads every job's inputs concurrently: its base and side indexes
 // and side image in parallel, then the index pages the diff reads.
@@ -241,7 +296,7 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 	go func() {
 		defer wg.Done()
 		defer volimg.Catch(&bErr)
-		in.b, bErr = g.jobBaseIndex(ctx, s, job, sub)
+		in.b, in.bImg, bErr = g.jobBaseIndex(ctx, s, job, sub)
 	}()
 	go func() {
 		defer wg.Done()
@@ -324,24 +379,142 @@ func (g *Gateway) prefetchSideBlocks(ctx context.Context, org string, in jobInpu
 
 // mergeJobSafe is mergeJob with a bug it trips (the side image is guest
 // written) turned into that job's failure, never the host-agent's crash.
-func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (res *JobResult, err error) {
+func (g *Gateway) mergeJobSafe(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput, given map[string]*givenCommit) (res *JobResult, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			res, err = nil, fmt.Errorf("volgw: panic: %v", p)
 			logPanic("merge apply "+job.JobID, &volimg.PanicError{Value: p, Stack: debug.Stack()})
 		}
 	}()
-	return g.mergeJob(ctx, s, view, job, sub, in)
+	return g.mergeJob(ctx, s, view, job, sub, in, given)
 }
 
-func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput) (*JobResult, error) {
-	st := g.cfg.Store
-	b, m, sideMap := in.b, in.m, in.sideMap
-	plan, err := volimg.PlanJob(ctx, view, b, m, in.changes, sub)
+// givenCommit is a job's Given head, loaded once per batch (img on demand).
+type givenCommit struct {
+	idx *volimg.Index
+	img *volimg.Layered
+}
+
+// lazyTree is a volimg.Tree loaded on its first lookup.
+type lazyTree func() (volimg.Tree, error)
+
+func (t lazyTree) Lookup(ctx context.Context, p string) (*volimg.Entry, bool, error) {
+	tr, err := t()
+	if err != nil {
+		return nil, false, err
+	}
+	return tr.Lookup(ctx, p)
+}
+
+func (t lazyTree) Children(ctx context.Context, dir, after string, limit int) ([]volimg.Entry, error) {
+	tr, err := t()
 	if err != nil {
 		return nil, err
 	}
+	return tr.Children(ctx, dir, after, limit)
+}
+
+func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput, given map[string]*givenCommit) (*JobResult, error) {
+	st := g.cfg.Store
+	b, m, sideMap := in.b, in.m, in.sideMap
 	side := volimg.NewLayered(ctx, st, s.org, sideMap, 1)
+	var base *volimg.Layered
+	// The head the mount last synced to, loaded once per batch: its index
+	// on first use, its image only for a SQLite comparison.
+	loadGiven := func() (*givenCommit, error) {
+		if gc := given[job.Given.CommitID]; gc != nil {
+			return gc, nil
+		}
+		idx, err := volimg.LoadIndex(ctx, st, s.org, s.vol, *job.Given)
+		if err != nil {
+			return nil, fmt.Errorf("given index: %w", err)
+		}
+		gc := &givenCommit{idx: idx}
+		given[job.Given.CommitID] = gc
+		return gc, nil
+	}
+	var givenTree volimg.Tree
+	if job.KeepBoth && job.Given != nil {
+		givenTree = lazyTree(func() (volimg.Tree, error) {
+			gc, err := loadGiven()
+			if err != nil {
+				return nil, err
+			}
+			return gc.idx, nil
+		})
+	}
+	sameSQLite := func(ctx context.Context, be, me volimg.SQLiteEntries) (bool, error) {
+		if base == nil {
+			bm, err := volimg.LoadImageAt(volimg.WithVolume(ctx, s.vol), st, s.org, in.bImg.dir, in.bImg.sha)
+			if err != nil {
+				return false, fmt.Errorf("base image: %w", err)
+			}
+			base = volimg.NewLayered(ctx, st, s.org, bm, 1)
+		}
+		if same, err := sqliteSame(base, side, be, me); err != nil || same || job.Given == nil {
+			return same, err
+		}
+		// The version the mount's last sync gave it, from that head.
+		gc, err := loadGiven()
+		if err != nil {
+			return false, err
+		}
+		if gc.img == nil {
+			gm, err := volimg.LoadImage(ctx, st, s.org, s.vol, *job.Given)
+			if err != nil {
+				return false, fmt.Errorf("given image: %w", err)
+			}
+			gc.img = volimg.NewLayered(ctx, st, s.org, gm, 1)
+		}
+		ge := volimg.SQLiteEntries{Path: me.Path}
+		mem := volimg.SQLiteMembers(volimg.Join(sub, me.Path))
+		for i, dst := range []**volimg.Entry{&ge.DB, &ge.WAL, &ge.Journal} {
+			e, ok, err := gc.idx.Lookup(ctx, mem[i])
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				*dst = e
+			}
+		}
+		return sqliteSame(gc.img, side, ge, me)
+	}
+	sameBytes := func(ctx context.Context, a, b volimg.FileRef) (bool, error) {
+		if int64(a.E.Size) > maxSameBytesCompare {
+			return false, nil
+		}
+		// Head's version is read where the batch has it now: an earlier job
+		// of the batch may have written it, in the session's own image.
+		file := func(r volimg.FileRef) (*volimg.ImageFile, error) {
+			if r.Side {
+				return &volimg.ImageFile{Img: side, BlockSHA: sideMap.BlockSHA, Entry: r.E}, nil
+			}
+			e, err := s.fs.Stat(r.E.Path)
+			if err != nil || e.Type != volimg.TypeFile || e.Size != r.E.Size {
+				return nil, err
+			}
+			return &volimg.ImageFile{Img: s.img, Entry: e}, nil
+		}
+		fa, err := file(a)
+		if err != nil || fa == nil {
+			return false, nil
+		}
+		fb, err := file(b)
+		if err != nil || fb == nil {
+			return false, nil
+		}
+		return volimg.SameFileBytes(fa, fb)
+	}
+	var sameBytesOpt func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error)
+	if job.KeepBoth {
+		sameBytesOpt = sameBytes
+	}
+	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, volimg.PlanOpts{
+		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),
+		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameBytes: sameBytesOpt, Given: givenTree})
+	if err != nil {
+		return nil, err
+	}
 	blockSHA := func(i int64) (volimg.SHA, bool) {
 		sha, _ := sideMap.BlockSHA(i)
 		return sha, true // a hole shares as a hole
@@ -355,6 +528,15 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			s.removed[a.Path] = true
 			s.touch(a.Path, s.vid())
 			s.keepParent(a.Path)
+		case volimg.ActMove:
+			if err := s.fs.Rename(a.Path, a.Dst); err != nil {
+				return nil, fmt.Errorf("move %s: %w", a.Path, err)
+			}
+			s.removed[a.Path] = true
+			s.touch(a.Path, s.vid())
+			s.touch(a.Dst, a.Entry.Vid)
+			s.keepParent(a.Path)
+			s.keepParent(a.Dst)
 		case volimg.ActPut:
 			if err := s.putFromSide(a.Path, a.Entry, side, blockSHA); err != nil {
 				return nil, fmt.Errorf("put %s: %w", a.Path, err)
@@ -364,7 +546,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			s.keepParent(a.Path)
 		}
 	}
-	return &JobResult{JobID: job.JobID, Overwritten: nonNil(plan.Overwritten), Skipped: nonNil(plan.Skipped),
+	return &JobResult{JobID: job.JobID, actions: len(plan.Actions), Overwritten: nonNil(plan.Overwritten), Skipped: nonNil(plan.Skipped),
 		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount}, nil
 }
 
@@ -383,20 +565,26 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 // the chain before the mount's first derivation), and a side commit of the
 // mount shares most of its entries (same path, vid and inode) with the side
 // commit being merged, where a full-volume index matches one only by chance.
-func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, sub string) (*volimg.Index, error) {
+//
+// It also says where the content B's entries describe lives: the derived
+// image for a derived index, the base's own image otherwise (a re-rooted
+// index keeps the full image's extents).
+func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, sub string) (*volimg.Index, imageAt, error) {
 	st := g.cfg.Store
+	own := imageAt{volimg.RefDir(s.org, s.vol, job.Base), job.Base.ImageSha}
 	if sub == "" || job.Base.SubPath != "" || (job.BaseSide != nil && *job.BaseSide) {
-		return volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
+		x, err := volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
+		return x, own, err
 	}
 	dir := volimg.SubDir(s.org, s.vol, job.Base.CommitID, sub)
 	if x, err := volimg.LoadIndexAt(ctx, st, s.org, dir, ""); err == nil {
-		return x, nil
+		return x, imageAt{dir: dir}, nil
 	} else if !errors.Is(err, volimg.ErrNotFound) {
-		return nil, err
+		return nil, own, err
 	}
 	plain, err := volimg.LoadIndex(ctx, st, s.org, s.vol, job.Base)
 	if err != nil {
-		return nil, err
+		return nil, own, err
 	}
 	if job.BaseSide == nil {
 		// Only a CP that predates baseSide gets here; the heuristic can
@@ -404,13 +592,73 @@ func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, su
 		log.Printf("[volgw] merge job %s: no baseSide from the control plane; telling base %s apart by content", job.JobID, job.Base.CommitID)
 		side, err := g.looksLikeSideBase(ctx, s, job, sub, plain)
 		if err != nil {
-			return nil, err
+			return nil, own, err
 		}
 		if side {
-			return plain, nil
+			return plain, own, nil
 		}
 	}
-	return rerootIndex(ctx, st, s.org, plain, sub)
+	x, err := rerootIndex(ctx, st, s.org, plain, sub)
+	return x, own, err
+}
+
+// maxSQLiteCompare bounds the bytes one SQLite comparison reads. A bigger
+// database a mount changed is taken as written (last write wins decides it).
+const maxSQLiteCompare = 256 << 20
+
+// maxSameBytesCompare caps the file a merge reads twice to tell two
+// versions apart: a bigger one is kept as a conflict copy unread.
+const maxSameBytesCompare = 64 << 20
+
+// sqliteSame compares a job's version of a SQLite database with its base's
+// (volimg.SQLiteSame), reading B from base and M from the side image.
+func sqliteSame(base, side *volimg.Layered, b, m volimg.SQLiteEntries) (bool, error) {
+	var total int64
+	files := func(img *volimg.Layered, e volimg.SQLiteEntries) volimg.SQLiteFiles {
+		c := &cachedImage{img: img, blocks: map[int64][]byte{}}
+		f := func(x *volimg.Entry) volimg.SQLiteFile {
+			if x == nil || x.Type != volimg.TypeFile {
+				return nil
+			}
+			total += int64(x.Size)
+			return &volimg.ImageFile{Img: c, Entry: x}
+		}
+		return volimg.SQLiteFiles{DB: f(e.DB), WAL: f(e.WAL), Journal: f(e.Journal)}
+	}
+	bf, mf := files(base, b), files(side, m)
+	if total > maxSQLiteCompare {
+		return false, nil
+	}
+	return volimg.SQLiteSame(bf, mf)
+}
+
+// cachedImage reads an image through the last few whole blocks it read: a
+// database comparison reads a block's pages one at a time.
+type cachedImage struct {
+	img    *volimg.Layered
+	blocks map[int64][]byte
+	order  []int64
+}
+
+func (c *cachedImage) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
+	for n < len(p) {
+		i, bo := (off+int64(n))/volimg.BlockSize, (off+int64(n))%volimg.BlockSize
+		b, ok := c.blocks[i]
+		if !ok {
+			b = make([]byte, volimg.BlockSize)
+			if _, err := c.img.ReadAt(b, i*volimg.BlockSize); err != nil {
+				return n, err
+			}
+			c.blocks[i] = b
+			if c.order = append(c.order, i); len(c.order) > 16 {
+				delete(c.blocks, c.order[0])
+				c.order = c.order[1:]
+			}
+		}
+		n += copy(p[n:], b[bo:])
+	}
+	return n, nil
 }
 
 // looksLikeSideBase decides, from content, whether a base with no derived
@@ -526,4 +774,14 @@ func (s *session) putFromSide(p string, e *volimg.Entry, side *volimg.Layered, b
 		}
 	}
 	return nil
+}
+
+// noActions reports whether no job of a batch changed head.
+func noActions(jobs []JobResult) bool {
+	for _, j := range jobs {
+		if j.actions > 0 {
+			return false
+		}
+	}
+	return true
 }

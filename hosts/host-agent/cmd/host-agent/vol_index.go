@@ -143,6 +143,8 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	} else if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
 		return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
 	}
+	ops = volDropTransient(ops)
+	adopted := volAdoptOps(ops, r.Adopt)
 	sfs, err := fs.StatFS()
 	if err != nil {
 		return vold.IndexResult{}, err
@@ -151,7 +153,8 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}
-	res := vold.IndexResult{Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
+	_, lfErr := fs.Stat(volimg.LostFound)
+	res := vold.IndexResult{Adopted: adopted, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
 	if r.NoUpload {
 		// The commit sends the pages inline or uploads them in its own wave.
@@ -189,4 +192,71 @@ func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) e
 		return err
 	}
 	return fs.Close()
+}
+
+// volDropTransient keeps the temp file of an atomic replace (a drive sync's
+// staged copy, or the guest agent's own) out of the index. A commit can find
+// one on the device: a stop freezes the guest mid-write, and the hold a sync
+// takes lapses. Indexed, a fast commit made it head's for everyone. The
+// merge and the sync already skip these names; a delete stays, so one an
+// older commit indexed goes away.
+func volDropTransient(ops []volimg.EntryOp) []volimg.EntryOp {
+	out := ops[:0]
+	for _, op := range ops {
+		if !op.Del && op.Entry != nil && volimg.IsTransient(op.Entry.Path) {
+			continue
+		}
+		out = append(out, op)
+	}
+	return out
+}
+
+// volAdoptOps gives a file (or symlink) a drive-mode sync copied in from head that head
+// version's vid, while it is still exactly as the sync left it (same size,
+// same mtime to the millisecond, and the same inode when the sync knew it).
+// It returns every adopted path the ops
+// decided, adopted or not.
+func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
+	if len(adopt) == 0 {
+		return nil
+	}
+	byPath := make(map[string]vold.AdoptEntry, len(adopt))
+	for _, a := range adopt {
+		byPath[a.Path] = a
+	}
+	var settled []string
+	for _, op := range ops {
+		path := op.Path
+		if op.Entry != nil {
+			path = op.Entry.Path
+		}
+		a, ok := byPath[path]
+		if !ok {
+			continue
+		}
+		settled = append(settled, path)
+		e := op.Entry
+		switch {
+		case op.Del || e == nil:
+			continue
+		case a.Pending:
+			if a.Dir && e.Type != volimg.TypeDir || !a.Dir && (e.Type != volimg.TypeSymlink || int64(e.Size) != a.Size) {
+				continue
+			}
+		case a.Dir:
+			// A directory's times move with its children: the inode decides.
+			if e.Type != volimg.TypeDir || a.Ino == 0 || e.Ino != a.Ino {
+				continue
+			}
+		case (e.Type != volimg.TypeFile && e.Type != volimg.TypeSymlink) || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs ||
+			(a.Ino != 0 && e.Ino != a.Ino):
+			continue
+		}
+		vid, err := volimg.ParseULID(a.Vid)
+		if err != nil {
+			continue
+		}
+		e.Vid = vid
+	}
+	return settled
 }

@@ -29,6 +29,9 @@ const guestTmpMigrateTimeout = 60 * time.Second
 // restore and resume, like startGuestNetKeepalive, and once per running guest
 // when the host agent starts. Best-effort: a failure leaves the guest as it was.
 func migrateGuestTmp(sandboxID string) {
+	gate := guestGateFor(sandboxID)
+	gate.enter()
+	defer gate.leave()
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
 	if err != nil {
 		log.Printf("[host-agent] %s tmp-migrate dial: %v", sandboxID, err)

@@ -490,6 +490,10 @@
               "null"
             ]
           },
+          "autoResume": {
+            "type": "boolean",
+            "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH."
+          },
           "volume_mounts": {
             "type": "array",
             "items": {
@@ -1070,6 +1074,13 @@
           },
           "unflushed": {
             "type": "boolean"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the mount could not last catch up, commit or pull; null when the last attempt worked."
           },
           "created_at": {
             "type": "string"
@@ -1695,6 +1706,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Fields that are absent are left unchanged. A body naming neither field clears the name.",
                 "properties": {
                   "name": {
                     "type": [
@@ -1702,6 +1714,10 @@
                       "null"
                     ],
                     "description": "Display label; null/blank clears it."
+                  },
+                  "auto_resume": {
+                    "type": "boolean",
+                    "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived."
                   }
                 }
               }
@@ -2831,6 +2847,91 @@
         }
       }
     },
+    "/v1/volumes/{v}/files/upload/{uploadId}": {
+      "delete": {
+        "operationId": "deleteV1VolumesVFilesUploadUploadId",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "upload_id": {
+                      "type": "string"
+                    },
+                    "cancelled": {
+                      "type": "boolean"
+                    },
+                    "staged_bytes": {
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "upload_id",
+                    "cancelled"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/tags/{tag}": {
       "delete": {
         "operationId": "deleteV1VolumesVTagsTag",
@@ -3229,6 +3330,17 @@
                   "auto_delete_days": {
                     "type": "integer",
                     "minimum": 0
+                  },
+                  "auto_resume": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back."
+                  },
+                  "backup_interval_min": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 43200,
+                    "description": "Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60."
                   },
                   "metadata": {
                     "type": "object",
@@ -4770,6 +4882,190 @@
         }
       }
     },
+    "/v1/volumes/{v}/files/upload": {
+      "get": {
+        "operationId": "getV1VolumesVFilesUpload",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "uploads": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "upload_id": {
+                            "type": "string"
+                          },
+                          "created_at": {
+                            "type": "string"
+                          },
+                          "expires_at": {
+                            "type": "string"
+                          },
+                          "reserved_bytes": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "upload_id",
+                          "created_at",
+                          "expires_at",
+                          "reserved_bytes"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "uploads"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1VolumesVFilesUpload",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "overwrite": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "files": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "size": {
+                          "type": "integer"
+                        },
+                        "mode": {
+                          "type": "integer"
+                        },
+                        "mtime": {
+                          "type": "integer",
+                          "description": "Unix ms."
+                        },
+                        "blocks": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "sha256 of each 1 MiB chunk of the file, in order; the last may be short."
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "size",
+                        "blocks"
+                      ]
+                    }
+                  },
+                  "dirs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "upload_id": {
+                      "type": "string"
+                    },
+                    "missing": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "expires_at": {
+                      "type": "string"
+                    },
+                    "reserved_bytes": {
+                      "type": "integer",
+                      "description": "Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends."
+                    },
+                    "codecs": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Block encodings accepted besides raw (send with x-pt-block-codec)."
+                    }
+                  },
+                  "required": [
+                    "upload_id",
+                    "missing",
+                    "expires_at"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/mounts": {
       "get": {
         "operationId": "getV1VolumesVMounts",
@@ -4926,6 +5222,58 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/env": {
+      "patch": {
+        "operationId": "patchV1SandboxesIdEnv",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "env"
+                ],
+                "properties": {
+                  "env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "description": "Environment variables to MERGE into the sandbox. A null value removes that key; keys not mentioned are left untouched. Applies on the sandbox's next COLD BOOT — a running guest keeps the environment it was exec'd with. Values are never echoed back; the response returns key names only."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
@@ -6082,115 +6430,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CommitResult"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{v}/files/upload": {
-      "post": {
-        "operationId": "postV1VolumesVFilesUpload",
-        "parameters": [
-          {
-            "name": "v",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "overwrite": {
-                    "type": "boolean",
-                    "default": false
-                  },
-                  "files": {
-                    "type": "array",
-                    "maxItems": 10000,
-                    "items": {
-                      "type": "object",
-                      "properties": {
-                        "path": {
-                          "type": "string"
-                        },
-                        "size": {
-                          "type": "integer"
-                        },
-                        "mode": {
-                          "type": "integer"
-                        },
-                        "mtime": {
-                          "type": "integer",
-                          "description": "Unix ms."
-                        },
-                        "blocks": {
-                          "type": "array",
-                          "items": {
-                            "type": "string"
-                          },
-                          "description": "sha256 of each 1 MiB chunk of the file, in order; the last may be short."
-                        }
-                      },
-                      "required": [
-                        "path",
-                        "size",
-                        "blocks"
-                      ]
-                    }
-                  },
-                  "dirs": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "upload_id": {
-                      "type": "string"
-                    },
-                    "missing": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
-                    },
-                    "expires_at": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "upload_id",
-                    "missing",
-                    "expires_at"
-                  ]
                 }
               }
             }

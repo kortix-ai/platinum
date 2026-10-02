@@ -69,7 +69,16 @@ jobs:
           fi
           git merge --ff-only "$TARGET"
           git push origin HEAD:prod
+      - name: Deploy and verify prod on Platinum
+        if: vars.PLATINUM_CI_URL != ''
+        env:
+          PLATINUM_CI_URL: ${{ vars.PLATINUM_CI_URL }}
+          PLATINUM_CI_TOKEN: ${{ secrets.PLATINUM_CI_TOKEN }}
+        run: |
+          node infra/ci/dispatch.mjs --workflow deploy-cp.yml --ref prod \
+            --sha "$(git rev-parse HEAD)" --input "allow_sweep_interrupt=${{ inputs.allow_sweep_interrupt }}" --wait
       - name: Deploy and verify prod
+        if: vars.PLATINUM_CI_URL == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
