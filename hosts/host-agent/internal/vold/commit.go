@@ -1446,6 +1446,11 @@ func (m *Mount) loop() {
 			due, reason = true, "retry"
 		case pending && retryAt.IsZero():
 			due, reason = true, "pending"
+		case m.closed.Load() && realDirty:
+			// The VM is down and nothing else will write: what the device
+			// still holds is committed now, not at the cadence (a start
+			// elsewhere waits for it).
+			due, reason = true, "close"
 		case !flushAt.IsZero() && now.After(flushAt) && realDirty:
 			due, reason = true, "flush"
 		case realDirty && now.After(dirtySince.Add(bgEvery())) && now.After(lastStart.Add(minInterval())):
