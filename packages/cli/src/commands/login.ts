@@ -2,7 +2,8 @@
 // dashboard's /cli-auth page, which (once the user authorizes) mints a scoped
 // key and redirects it back to a localhost server we run for the duration. A
 // `state` nonce guards against CSRF. Falls back to browser-assisted paste when
-// there's no browser (--no-browser / no TTY / --token).
+// there's no browser (--no-browser / no TTY / --token). `--org` picks which of
+// your organizations the key belongs to (see login-org.ts).
 import { defineCommand } from 'citty';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -14,6 +15,7 @@ import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
 import { CliError, type Ctx } from '../context';
 import { paint } from '../output';
+import { cliAuthUrl, orgLabel, orgMatches } from '../login-org';
 
 function openBrowser(url: string): void {
   const [cmd, args] = process.platform === 'darwin'
@@ -25,7 +27,7 @@ function openBrowser(url: string): void {
 }
 
 // Spin a localhost server, open /cli-auth, resolve when the token comes back.
-function loopbackLogin(ctx: Ctx, dash: string): Promise<string> {
+function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
   const state = randomBytes(16).toString('hex');
   return new Promise<string>((resolve, reject) => {
     let settled = false;
@@ -50,7 +52,7 @@ function loopbackLogin(ctx: Ctx, dash: string): Promise<string> {
     server.listen(0, '127.0.0.1', () => {
       const port = (server.address() as { port: number }).port;
       const cb = `http://127.0.0.1:${port}/callback`;
-      const url = `${dash}/cli-auth?callback=${encodeURIComponent(cb)}&state=${state}&name=${encodeURIComponent(hostname())}`;
+      const url = cliAuthUrl(dash, cb, state, hostname(), org);
       note(ctx, `Opening ${paint.cyan(dash + '/cli-auth')} to authorize…`);
       note(ctx, paint.dim(`  if your browser didn't open, visit:\n  ${url}`));
       openBrowser(url);
@@ -66,15 +68,17 @@ export async function performLogin(ctx: Ctx, args: any) {
   const s = resolveSettings({ profile, apiUrl: args['api-url'], output: args.output });
   const dash = s.webUrl;   // dashboard origin (defaults from api url; over/ride with `pt config web`)
 
+  const wantedOrg = ((args.org as string | undefined) ?? '').trim();
   let token = (args.token as string | undefined)?.trim();
   if (!token) {
     const canBrowser = !ctx.noInput && !args['no-browser'] && !process.env.SSH_CONNECTION;
     if (canBrowser) {
-      token = await loopbackLogin(ctx, dash);
+      token = await loopbackLogin(ctx, dash, wantedOrg || undefined);
     } else {
       if (ctx.noInput) throw new CliError('no token provided', 'pass --token pt_live_…, or run in a TTY');
       const keysUrl = `${dash}/dashboard#apikeys`;
       note(ctx, `Create an API key at ${paint.cyan(keysUrl)}, then paste it below.`);
+      if (wantedOrg) note(ctx, paint.dim(`  the key must belong to org "${wantedOrg}": switch to it in the dashboard sidebar before creating the key`));
       openBrowser(keysUrl);
       token = (await ask('Paste your pt_live_ key: ')).trim();
     }
@@ -83,6 +87,12 @@ export async function performLogin(ctx: Ctx, args: any) {
 
   const me = await makeClient({ apiUrl: s.apiUrl, token }).get('/v1/auth/me')
     .catch(() => { throw new CliError('that key was rejected', 'copy it whole; check it is not revoked or expired'); });
+  // Checked BEFORE the key is stored: a key for another org is refused, not
+  // silently used. (`--token` keys are checked the same way.)
+  if (wantedOrg && !orgMatches(me, wantedOrg)) {
+    throw new CliError(`that key belongs to ${orgLabel(me)}, not "${wantedOrg}"; nothing was saved`,
+      'pick the org on the authorize page (or switch to it in the dashboard sidebar), then run `pt login --org` again');
+  }
   const credPath = setToken(profile, token);
   setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
   note(ctx, paint.green('✓') + ` logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`
@@ -96,6 +106,7 @@ export const loginCommand = defineCommand({
     ...GLOBAL_ARGS,
     token: { type: 'string', description: 'Use an existing pt_live_ key instead of the browser flow' },
     'no-browser': { type: 'boolean', description: 'Skip the browser; paste a key created in the dashboard' },
+    org: { type: 'string', description: 'Organization the key belongs to (id, slug or name); preselected on the authorize page' },
   },
   run: handler(performLogin, { auth: false }),
 });
