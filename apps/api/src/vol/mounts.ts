@@ -340,11 +340,14 @@ export type VolPolicy = {
 
 /**
  * A root disk is written all the time (the journal every 5 s, logs, package
- * caches), and every commit freezes "/". Its cadence is slower than a data
- * volume's, a guest fsync is gathered for a second instead of 25 ms, and a
- * guest writing hard is not frozen until it eases off (at most 30 s).
+ * caches), and every commit freezes "/" and uploads every 1 MiB block it
+ * touched, journal blocks included. Its cadence is slower than a data
+ * volume's: a guest fsync is gathered for a second instead of 25 ms, commits
+ * are at least vol.root_min_interval_ms apart (5 s: a guest that fsyncs all
+ * the time uploads about 1.5 MiB/s instead of 5), and a guest writing hard is
+ * not frozen until it eases off (at most 30 s).
  */
-export const ROOT_POLICY = { backgroundMs: 10_000, minIntervalMs: 1_000, flushDebounceMs: 1_000, syncBudgetMs: 2_000, maxDeferMs: 30_000 } as const;
+export const ROOT_POLICY = { backgroundMs: 10_000, minIntervalMs: 5_000, flushDebounceMs: 1_000, syncBudgetMs: 2_000, maxDeferMs: 30_000 } as const;
 
 /**
  * The operator's off switch for the fast commit path (inline metadata,
@@ -379,7 +382,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolic
   }
   if (root) {
     policy.backgroundMs = Math.max(policy.backgroundMs, ROOT_POLICY.backgroundMs);
-    policy.minIntervalMs = Math.max(policy.minIntervalMs, ROOT_POLICY.minIntervalMs);
+    policy.minIntervalMs = Math.max(policy.minIntervalMs, cfgNumber(K.VOL_ROOT_MIN_INTERVAL_MS) || ROOT_POLICY.minIntervalMs);
     policy.flushDebounceMs = ROOT_POLICY.flushDebounceMs;
     policy.syncBudgetMs = ROOT_POLICY.syncBudgetMs;
     policy.maxDeferMs = ROOT_POLICY.maxDeferMs;

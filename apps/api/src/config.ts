@@ -873,6 +873,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Edit to add a region or move a datacenter between regions — live, no deploy.
   // Default seeded from code (regionsDefault.ts); blanking to {} falls back to it.
   // Volumes v1 knobs. Tier-dependent caps live in the tier bundle (volLimits).
+  'vol.root_min_interval_ms': { type: 'number', default: 5000, min: 1000, max: 60000, category: 'volumes', description: 'A root-volume sandbox commits its root disk at most this often (policy.minIntervalMs of a root mount). The bound on what a host crash loses after a guest fsync, against S3 uploads: every commit uploads the 1 MiB blocks it touched, journal included, so a guest that fsyncs all the time uploads a few MiB per commit.' },
   'vol.background_commit_ms': { type: 'number', default: 5000, min: 1000, max: 600000, category: 'volumes', description: 'A dirty mount commits in the background at most this often (policy.backgroundMs in every mount payload).' },
   'vol.retention_commits':    { type: 'number', default: 50, min: 1, max: 100000, category: 'volumes', description: 'The newest N head-chain commits of a volume are always retained.' },
   'vol.retention_days':       { type: 'number', default: 7, min: 1, max: 3650, category: 'volumes', description: 'Head-chain commits younger than this are retained (thinned to one per 10 minutes once older than an hour); side commits younger than this are retained.' },
@@ -923,6 +924,7 @@ export const K = {
   VOLUME_PRICE:     'billing.volume_gib_hour_micros',
   VOLUME_SNAPSHOT_PRICE: 'billing.volume_snapshot_gib_hour_micros',
   VOL_BACKGROUND_COMMIT_MS: 'vol.background_commit_ms',
+  VOL_ROOT_MIN_INTERVAL_MS: 'vol.root_min_interval_ms',
   VOL_RETENTION_COMMITS: 'vol.retention_commits',
   VOL_RETENTION_DAYS: 'vol.retention_days',
   VOL_TEMP_TTL_S:   'vol.temp_ttl_s',
