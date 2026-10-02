@@ -35,7 +35,8 @@ import (
 //     next commit carries it, and the merge keeps the newer write at the
 //     path and the older one beside it. The sync itself never makes a
 //     conflict copy (it made a second copy of every conflict the merge
-//     had already kept).
+//     had already kept). A SQLite database left so, or held open, keeps
+//     the mount reported behind head, and the host syncs it again.
 //  5. Every file written is recorded with vold as a copy of head's version
 //     (Adopt), so the mount's next commit neither re-sends it as its own
 //     change nor lets it replace anything newer. Files go in chunks, each
@@ -102,10 +103,12 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	run := &volSyncRun{sandboxID: p.SandboxID, cancel: cancel}
 	volSyncRuns[p.MountID] = run
 	volSyncMu.Unlock()
+	behind := false
 	defer func() {
 		volSyncMu.Lock()
 		delete(volSyncRuns, p.MountID)
 		volSyncMu.Unlock()
+		volSyncFollowUp(p.SandboxID, p.MountID, behind)
 	}()
 	var res map[string]any
 	var err error
@@ -132,6 +135,7 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		log.Printf("[host-agent] %s: volume.sync %s: mount ended under the sync (%v); nothing to sync", p.SandboxID, p.MountID, err)
 		return map[string]any{"skipped": "mount_ended"}, nil
 	}
+	behind = err == nil && res["behind"] != nil
 	if errors.Is(err, errVolSyncUnsettled) {
 		// The mount's own commit is still merging. When it lands the head
 		// moves and the CP sends this mount another sync (and the minute
@@ -141,6 +145,62 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		return map[string]any{"deferred": "unsettled"}, nil
 	}
 	return res, err
+}
+
+// volSyncRetries is, per mount, the follow-up sync of one that left a SQLite
+// database behind. A reader that opens the database once a second holds it
+// only now and then, so a retry soon after finds it free; one that keeps it
+// open is retried ever less often, up to volSyncRetryMax.
+var (
+	volSyncRetryMu sync.Mutex
+	volSyncRetries = map[string]*volSyncRetry{}
+)
+
+type volSyncRetry struct {
+	delay time.Duration
+	timer *time.Timer
+}
+
+var (
+	volSyncRetryMin = 2 * time.Second
+	volSyncRetryMax = 30 * time.Second
+)
+
+// volSyncRetryRun runs a follow-up sync (a variable for tests).
+var volSyncRetryRun func(sandboxID, mountID string)
+
+func init() {
+	volSyncRetryRun = func(sandboxID, mountID string) {
+		payload, _ := json.Marshal(map[string]string{"sandboxId": sandboxID, "mountId": mountID})
+		_, _ = volCmdSync(context.Background(), payload)
+	}
+}
+
+// volSyncFollowUp schedules the mount's next sync when this one left a
+// database behind, backing off each time it still does, and drops the
+// schedule when a sync ends otherwise (at head, failed, or the mount ended:
+// a failure leaves the mount behind for the minute reconcile).
+func volSyncFollowUp(sandboxID, mountID string, behind bool) {
+	volSyncRetryMu.Lock()
+	defer volSyncRetryMu.Unlock()
+	r := volSyncRetries[mountID]
+	if r != nil {
+		r.timer.Stop()
+	}
+	if !behind {
+		delete(volSyncRetries, mountID)
+		return
+	}
+	if r == nil {
+		r = &volSyncRetry{delay: volSyncRetryMin}
+		volSyncRetries[mountID] = r
+	} else {
+		r.delay *= 2
+		if r.delay > volSyncRetryMax {
+			r.delay = volSyncRetryMax
+		}
+	}
+	r.timer = time.AfterFunc(r.delay, func() { volSyncRetryRun(sandboxID, mountID) })
 }
 
 // volCancelSyncs cancels the syncs running on a sandbox's mounts, for its
@@ -212,6 +272,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}()
 	steps := newVolSteps()
 	var applied, conflicts, kept int
+	behind := 0 // SQLite databases left at the guest's version
 	start, partial := time.Now(), false
 	defer func() {
 		more := ""
@@ -423,7 +484,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	if a, k, ad, err := g.applySQLite(ctx, famGone, locals, done, sqlSrc); err != nil {
 		return nil, err
 	} else {
-		applied, kept, adopt = applied+a, kept+k, append(adopt, ad...)
+		applied, kept, behind, adopt = applied+a, kept+k, behind+k, append(adopt, ad...)
 	}
 	// Files are removed and replaced by one guarded batch per sync (see
 	// volGuardedOps): each op re-checks the path right before it acts, so a
@@ -630,7 +691,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, sqlSrc); err != nil {
 		return nil, err
 	} else {
-		applied, kept, adopt = applied+a, kept+k, append(adopt, ad...)
+		applied, kept, behind, adopt = applied+a, kept+k, behind+k, append(adopt, ad...)
 	}
 	steps.mark("apply")
 
@@ -645,6 +706,17 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		// on from what this one applied.
 		delete(out, "mountedCommitId")
 		out["partial"], out["applied"], out["conflicts"] = true, applied, conflicts
+		return out, nil
+	}
+	if behind > 0 {
+		// A database still at the guest's version (held open, or changed
+		// since the commit) is not at head, and nothing else would bring it
+		// there: the guest's next commit of it can merge as a no-op (a
+		// reader's empty -wal adds nothing), so head need not move again.
+		// The mount stays reported behind and this host syncs it again
+		// (volSyncFollowUp); the minute reconcile backs that up.
+		delete(out, "mountedCommitId")
+		out["behind"], out["applied"], out["conflicts"] = behind, applied, conflicts
 		return out, nil
 	}
 	volReport(sandboxID, mountID, vold.MountReport{State: "mounted", Generation: mi.Generation, MountedCommitID: h.CommitID,

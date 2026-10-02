@@ -196,5 +196,51 @@ const rewriters: Scenario = {
   },
 };
 
+// A read-only connection leaves an empty -wal (and a -shm) behind: the
+// reader's mount then holds a change of its own to the database, which its
+// next commit merges into head as nothing. The sync that met it must not
+// call the mount caught up, or the reader keeps the old rows for good.
+const roReader: Scenario = {
+  id: 'dm05-drive-sqlite-ro-reader',
+  title: 'drive mode: a read-only SQLite reader polling a WAL database on another read/write mount reaches the writer\'s final rows',
+  tags: ['guest'],
+  async run(ctx) {
+    const v = await ctx.volume('st-ro-reader', 'drive');
+    const [w, r] = await Promise.all([
+      ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } } }),
+      ctx.sandbox({ host: 0, volumes: { [D]: { volume: v.name } } }),
+    ]);
+    await Promise.all([needPythonSqlite(w), needPythonSqlite(r)]);
+    const db = `${D}/ro.db`;
+    const count = `python3 -c "import sqlite3; print(sqlite3.connect('file:${db}?mode=ro', uri=True).execute('select count(*) from m').fetchone()[0])"`;
+    await guestWrite(r, '/tmp/r.py', `import sqlite3,time,os
+for k in range(40):
+    if os.path.exists('${db}'):
+        try:
+            c=sqlite3.connect('file:${db}?mode=ro',uri=True); c.execute('select count(*) from m').fetchone(); c.close()
+        except Exception: pass
+    time.sleep(1)
+`);
+    await guestWrite(w, '/tmp/w.py', `import sqlite3,time
+c=sqlite3.connect('${db}'); c.execute('PRAGMA journal_mode=wal'); c.execute('CREATE TABLE m(id INTEGER PRIMARY KEY, step INT, blob BLOB)'); c.commit()
+for i in range(30):
+    c.execute('INSERT INTO m(step,blob) VALUES(?,?)',(i,b'')); c.commit(); time.sleep(0.5)
+c.close()
+`);
+    await ctx.api.startProcess(r.id, 'python3 /tmp/r.py');
+    await w.sh('python3 /tmp/w.py', { timeoutMs: 60_000 });
+    await w.guestCommit(D);
+    await ctx.until('head holds the 30 rows', async () => (await headDb(ctx, v.id, 'ro.db'))?.rows === 30, SYNC_MS, 1000);
+    let seen = '';
+    await ctx.until('the reader\'s mount holds the 30 rows', async () => (seen = (await r.sh(count, { allowFail: true })).stdout.trim()) === '30', SYNC_MS, 2000)
+      .catch((e) => { throw new Error(`${e.message} (reader counts ${seen})`); });
+    await ctx.until('the reader\'s mount is reported at head', async () => {
+      const head = (await ctx.api.getVolume(v.id)).head_commit_id;
+      const m = (await ctx.api.sandboxMounts(r.id)).mounts.find((x) => x.mount_path === D);
+      return m?.mounted_commit_id === head;
+    }, SYNC_MS, 2000);
+  },
+};
+
 export const driveMergeScenarios: Scenario[] = [sqliteReader('dm01-drive-sqlite-reader', 'WAL'), lww, rewriters,
-  sqliteReader('dm04-drive-sqlite-reader-rollback', 'DELETE')];
+  sqliteReader('dm04-drive-sqlite-reader-rollback', 'DELETE'), roReader];

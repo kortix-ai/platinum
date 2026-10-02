@@ -48,7 +48,11 @@ import (
 // guest holds a member open. A connection open across the steps would go on
 // using the files it opened: its writes would land in an unlinked file, its
 // rollback journal or its checkpoint's WAL delete would reach the new
-// database by name. A database in use is left for a sync after it closes.
+// database by name. A database in use is left for a sync after it closes:
+// the sync does not report the mount at head and syncs it again soon
+// (volSyncFollowUp). Renaming over a database only readers hold is no safer
+// in WAL mode: they share the -shm index of the old WAL with whoever opens
+// the new file.
 //
 // Head's content is recorded with vold (Adopt) under volimg.SQLiteCanonVid:
 // the next commit of the mount does not send it as its own write, and the
@@ -452,7 +456,7 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		for j, a := range set.acts {
 			r := res[i][j]
 			if r.tag == "HELD" && j == 0 {
-				log.Printf("[host-agent] %s: sync: %s is open in the guest; it stays at the guest's version", g.sandboxID, set.key)
+				log.Printf("[host-agent] %s: sync: %s is open in the guest; it stays at the guest's version until a later sync", g.sandboxID, set.key)
 			}
 			if !r.done {
 				all = false
