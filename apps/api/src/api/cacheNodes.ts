@@ -128,8 +128,14 @@ const DATA_ROOT_FORBIDDEN_EXACT = new Set([
  * `/install/source.tar.gz` uses for host-agent/invm-agent: dropped at
  * `<repo root>/dist/` by deploy-bundle.sh, two levels above `apps/api`
  * (this process's cwd per the systemd unit).
+ *
+ * PT_CACHE_AGENT_BINARY overrides it. The integration suites stub the binary,
+ * and three of them sharing one repo-wide path raced when run side by side:
+ * one removed its stub while another was minting (503 "binary not ready").
  */
 export function cacheAgentBinaryPath(): string {
+  const override = process.env.PT_CACHE_AGENT_BINARY?.trim();
+  if (override) return override;
   const repoRoot = path.resolve(process.cwd(), '..', '..');
   return path.join(repoRoot, 'dist', 'cache-agent');
 }

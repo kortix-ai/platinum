@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Run `bun test` once PER FILE, several files at a time, then print every
+# file's output in file order.
+#
+#   find … | sort | scripts/test-files.sh <log-dir> [jobs]
+#
+# One process per file is load-bearing: bun's mock.module is process-global and
+# leaks across files in one run (see the api-unit job in tests.yml). Running
+# those processes side by side keeps that isolation and only stops them waiting
+# on each other.
+#
+# Output: one live `ok`/`FAIL` line per file as it finishes (a hung file stays
+# visible), then each file's full output in input order, so the log reads like
+# the serial run did. Exits 1 if any file failed or the list was empty.
+#
+# jobs: argument, else TEST_JOBS, else the CPU count.
+#
+# TEST_SLOT_DATABASE_URL (a URL containing the literal `{slot}`): every running
+#   file gets DATABASE_URL with `{slot}` replaced by a number 1..jobs that no
+#   other running file holds. The caller creates those databases first (api-int
+#   clones its migrated database once per slot), so concurrent files never see
+#   each other's rows, advisory locks or LISTEN channels.
+#
+# TEST_SERIAL_FILES (whitespace-separated paths): files whose subject is shared
+#   by every process on the machine, so no per-worker copy can isolate them (the
+#   kernel's port space, say). They run after the parallel batch, one at a time.
+set -uo pipefail
+
+logdir="${1:?usage: test-files.sh <log-dir> [jobs] < file-list}"
+jobs="${2:-${TEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}}"
+[ "$jobs" -ge 1 ] 2>/dev/null || jobs=1
+
+mkdir -p "$logdir/slots"
+list="$logdir/files.txt"
+grep -v '^[[:space:]]*$' > "$list" || true
+n=$(wc -l < "$list" | tr -d ' ')
+[ "$n" -gt 0 ] || { echo "::error::test-files.sh received no test files — a glob or rename slipped"; exit 1; }
+: > "$logdir/failed.txt"
+printf '%s\n' ${TEST_SERIAL_FILES:-} > "$logdir/serial.txt"
+grep -vxF -f "$logdir/serial.txt" "$list" > "$logdir/parallel.txt" || true
+grep -xF -f "$logdir/serial.txt" "$list" > "$logdir/serial-present.txt" || true
+
+# One file: claim a database slot if asked to, run it, keep its output in its
+# own log, record a failure. Exported so xargs' bash workers can call it.
+run_one() {
+  local dir="$1" jobs="$2" f="$3" slot="" t0
+  local log="$dir/$(printf %s "$f" | tr '/' '_').log"
+  if [ -n "${TEST_SLOT_DATABASE_URL:-}" ]; then
+    # At most $jobs files run at once, so a free slot exists; mkdir is the claim.
+    while [ -z "$slot" ]; do
+      for s in $(seq 1 "$jobs"); do
+        if mkdir "$dir/slots/$s" 2>/dev/null; then slot=$s; break; fi
+      done
+      [ -n "$slot" ] || sleep 0.1
+    done
+  fi
+  # Only a slotted run overrides DATABASE_URL: an unset one must stay unset
+  # (db/client.ts falls back on `??`, which an empty string would defeat).
+  [ -z "$slot" ] || export DATABASE_URL="${TEST_SLOT_DATABASE_URL//\{slot\}/$slot}"
+  t0=$(date +%s)
+  if bun test "$f" > "$log" 2>&1; then
+    echo "ok   $f ($(( $(date +%s) - t0 ))s)"
+  else
+    echo "FAIL $f ($(( $(date +%s) - t0 ))s)"
+    echo "$f" >> "$dir/failed.txt"
+  fi
+  [ -z "$slot" ] || rmdir "$dir/slots/$slot"
+}
+export -f run_one
+
+echo "running $n test file(s), $jobs at a time$([ -s "$logdir/serial-present.txt" ] && echo ", then $(wc -l < "$logdir/serial-present.txt" | tr -d ' ') alone")"
+start=$(date +%s)
+tr '\n' '\0' < "$logdir/parallel.txt" | xargs -0 -r -P "$jobs" -n1 bash -c 'run_one "$1" "$2" "$3"' _ "$logdir" "$jobs"
+while IFS= read -r f; do run_one "$logdir" 1 "$f"; done < "$logdir/serial-present.txt"
+
+echo "── full output, in file order ──"
+while IFS= read -r f; do
+  cat "$logdir/$(printf %s "$f" | tr '/' '_').log"
+done < "$list"
+
+failed=$(wc -l < "$logdir/failed.txt" | tr -d ' ')
+echo "── $n file(s) in $(( $(date +%s) - start ))s, $jobs at a time: $failed failed ──"
+if [ "$failed" -gt 0 ]; then
+  sort "$logdir/failed.txt" | sed 's/^/  FAIL /'
+  exit 1
+fi

@@ -18,8 +18,9 @@
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import {
   CACHE_NODE_MAX_CAPACITY_BYTES,
   cacheAgentBinaryPath,
@@ -38,6 +39,12 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 // hardware is touched). This suite runs from a checkout that has no real
 // build, so it stands a stub in for the duration and cleans up only what it
 // created — leaving a developer's real dist/cache-agent (if any) untouched.
+// This file's own stub, not the repo-wide dist/cache-agent: three suites
+// created and removed that one path, and run side by side one removed it while
+// another was minting (503 "cache-agent binary not ready").
+const AGENT_BIN_DIR = mkdtempSync(join(tmpdir(), 'pt-cache-agent-'));
+const PRIOR_AGENT_BIN_ENV = process.env.PT_CACHE_AGENT_BINARY;
+process.env.PT_CACHE_AGENT_BINARY = join(AGENT_BIN_DIR, 'cache-agent');
 const AGENT_BIN_PATH = cacheAgentBinaryPath();
 const AGENT_BIN_PREEXISTED = existsSync(AGENT_BIN_PATH);
 
@@ -108,7 +115,9 @@ beforeAll(async () => {
 afterAll(async () => {
   resetCacheTopologyForTest();
   __clearAuthCacheForTests();
-  if (!AGENT_BIN_PREEXISTED) { try { rmSync(AGENT_BIN_PATH); } catch {} }
+  rmSync(AGENT_BIN_DIR, { recursive: true, force: true });
+  if (PRIOR_AGENT_BIN_ENV === undefined) delete process.env.PT_CACHE_AGENT_BINARY;
+  else process.env.PT_CACHE_AGENT_BINARY = PRIOR_AGENT_BIN_ENV;
   if (pg) {
     // Teardown is idempotent so a failed intermediate assertion does not leak
     // rows into a developer's migrated test database.

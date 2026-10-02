@@ -124,15 +124,20 @@ jobs:
         # leaks across test files in a single run (a partial mock of ./config
         # or ./db/client in one file breaks real imports in the next). The
         # files are written hermetic; give each the isolation it assumes.
-        # pipefail keeps xargs' exit code failing the step through tee.
+        # scripts/test-files.sh runs those processes one per core instead of
+        # one at a time (4-vCPU guest: 136 s serial, 52 s), prints each file's
+        # output in file order, and fails on any failing file or an empty list.
+        # The cap keeps memory bounded on a larger guest. pipefail carries the
+        # script's exit code through tee.
         run: |
           set -o pipefail
           bun install
           # Guard: a glob/rename slip that matches ZERO files must red this
-          # BLOCKING lane, not pass vacuously (xargs -r would exit 0 on empty).
+          # BLOCKING lane, not pass vacuously.
           n=$(find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-unit matched no test files — a glob or rename slipped"; exit 1; }
-          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
+          jobs=$(nproc); [ "$jobs" -le 8 ] || jobs=8
+          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh "$RUNNER_TEMP/api-unit" "$jobs" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -188,6 +193,16 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover, not re-runnable
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
+          # One copy of the migrated database per test worker (see the test
+          # step). CREATE DATABASE … TEMPLATE copies the files, so it is exact
+          # and takes well under a second each. Four workers, whatever the core
+          # count: every test process opens a pool of up to 17 connections
+          # (db/client.ts: 8 + 8 control + 1 meter) and the service allows 100.
+          jobs=$(nproc); [ "$jobs" -le 4 ] || jobs=4
+          echo "API_INT_JOBS=$jobs" >> "$GITHUB_ENV"
+          for k in $(seq 1 "$jobs"); do
+            psql "${DATABASE_URL%/*}/postgres" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE platinum_test_w$k TEMPLATE platinum_test"
+          done
       - name: Start MinIO (a real S3 for the suites that write object storage)
         run: |
           # The step speaks plain S3 (SigV4 via curl) with the job's PT_INT_S3_*
@@ -213,7 +228,16 @@ jobs:
           # empty match so this BLOCKING lane can't pass vacuously.
           n=$(find src scripts -name '*.int.test.ts' | wc -l)
           [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
-          find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-int.log"
+          # Each running file gets its own database (platinum_test_w<slot>,
+          # cloned by the migrate step), so files run side by side without
+          # seeing each other's rows, advisory locks or LISTEN channels.
+          # selfHeal.reuseport asserts which process answers on a kernel port,
+          # and the port space is shared by every process on the machine, so it
+          # runs alone after the others.
+          find src scripts -name '*.int.test.ts' | sort | \
+            TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
+            TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
+            bash scripts/test-files.sh "$RUNNER_TEMP/api-int" "$API_INT_JOBS" 2>&1 | tee "$RUNNER_TEMP/api-int.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -432,9 +456,14 @@ jobs:
           # drags in cgo fails HERE, not at the health-gated host roll. The race
           # detector needs cgo, so only the build is static; the test run isn't.
           CGO_ENABLED=0 go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
-          # Bound package/compiler concurrency on the shared CI VM; retain the
-          # race detector and every package (vold's block tests are memory-heavy).
-          GOMAXPROCS=2 go test -race -p 2 ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          # Package/compiler concurrency follows the guest's cores, between 2
+          # and 4; the race detector and every package stay. Measured on a
+          # 4-vCPU / 8 GB Platinum guest (host-agent, -race, cold cache): -p 2
+          # 215 s, -p 4 141 s, and peak memory did not grow with -p (7.0 GB vs
+          # 5.6 GB: vold's block tests set it whatever the package count). Above
+          # 4 is unmeasured, so it stays capped there.
+          p=$(nproc); [ "$p" -ge 2 ] || p=2; [ "$p" -le 4 ] || p=4
+          GOMAXPROCS=$p go test -race -p "$p" ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above
