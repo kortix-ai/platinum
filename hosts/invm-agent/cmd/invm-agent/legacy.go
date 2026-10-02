@@ -487,6 +487,21 @@ func runLegacySwapChild(args []string) {
 // stays PID 1 and restarts /usr/local/bin/invm-agent within two seconds of it
 // dying. Anything else (a customised init, an agent someone restarted by
 // hand) will not, and the swap starts the agent itself.
+// pid1IsInitScript: PID 1 is a shell running an init script ("/bin/sh
+// /sbin/pt-init"), whatever that script now says on disk.
+func pid1IsInitScript() bool {
+	cmdline, err := os.ReadFile("/proc/1/cmdline")
+	if err != nil {
+		return false
+	}
+	for _, a := range bytes.Split(cmdline, []byte{0}) {
+		if p := string(a); strings.HasPrefix(p, "/") && strings.HasSuffix(p, "-init") {
+			return true
+		}
+	}
+	return false
+}
+
 func initRespawnsAgent(agentPid int) bool {
 	if ppidOf(agentPid) != 1 {
 		return false
@@ -511,8 +526,15 @@ func initRespawnsAgent(agentPid int) bool {
 
 func startAgentUnlessRespawned(ino uint64, respawns bool) {
 	wait := 200 * time.Millisecond
-	if respawns {
+	switch {
+	case respawns:
 		wait = 6 * time.Second
+	case pid1IsInitScript():
+		// The script on disk no longer reads like pt-init's loop, but PID 1
+		// runs the copy it read at boot, which may still respawn the agent
+		// (every 2 s). Starting one too early leaves two agents, the second
+		// retrying the vsock bind for good. Give it a full loop first.
+		wait = 3 * time.Second
 	}
 	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
