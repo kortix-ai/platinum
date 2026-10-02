@@ -129,6 +129,10 @@ func notADir(p string) *Error {
 	return apiErr(409, "not_a_directory", "a parent is not a directory", map[string]any{"path": "/" + p})
 }
 
+func isADir(p string) *Error {
+	return apiErr(409, "is_a_directory", "the destination is a directory; an overwrite never replaces a directory, remove it first", map[string]any{"path": "/" + p})
+}
+
 func notAFile(p string, t uint8) *Error {
 	return apiErr(409, "not_a_file", "not a regular file", map[string]any{"path": "/" + p, "type": typeName(t)})
 }
@@ -201,8 +205,12 @@ type session struct {
 	walks    map[string][16]byte // fs subtrees to re-list (moved or copied dirs)
 	parents  map[string]bool     // dirs whose mtime moves to now
 	keepVids map[string]bool     // dirs re-read for size only (merge)
-	started  time.Time
-	steps    stepTimer
+	// Paths an overwrite removed (a write, copy, move or upload), reported
+	// with the commit; the list is capped, the count is not.
+	overwritten      []volimg.Report
+	overwrittenCount int
+	started          time.Time
+	steps            stepTimer
 }
 
 // stepTimer times the steps of one gateway operation for its [perf] line.
@@ -323,6 +331,9 @@ type CommitOut struct {
 	LogicalBytes int64            `json:"logicalBytes"`
 	FileCount    int64            `json:"fileCount"`
 	Stats        map[string]any   `json:"stats"`
+	// Overwritten lists what an overwrite replaced (reason "replaced").
+	Overwritten      []volimg.Report `json:"overwritten,omitempty"`
+	OverwrittenCount int             `json:"overwrittenCount,omitempty"`
 }
 
 // finish re-reads every touched entry, flushes the fs, checks it, and
@@ -405,6 +416,7 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 	if err != nil {
 		return out, err
 	}
+	_, lfErr := s.fs.Stat(volimg.LostFound)
 	if err := s.fs.Close(); err != nil {
 		s.fs = nil
 		return out, fmt.Errorf("volgw: close: %w", err)
@@ -442,7 +454,8 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 	out.Base = s.base
 	out.BaseCommitID = s.base.CommitID
 	out.LogicalBytes = sf.UsedBytes()
-	out.FileCount = sf.Files()
+	out.FileCount = volimg.EntryFileCount(idx, lfErr == nil)
+	out.Overwritten, out.OverwrittenCount = s.overwritten, s.overwrittenCount
 	out.Stats = map[string]any{
 		"changed_paths":   changed,
 		"deleted_paths":   deleted,

@@ -77,6 +77,53 @@ describe('volume upload round-trips bytes', () => {
   }
 });
 
+// A slow or flaky link: every block fails once (a 503, then a dropped
+// connection) and the org's upload slots are full for the first plan. The
+// upload must still land every byte, sending each block until it sticks.
+test('an upload retries refused plans and failed blocks, one block at a time', async () => {
+  const gw = gateway();
+  const failedOnce = new Set<string>();
+  let refusedPlans = 0;
+  const flaky = (async (url: any, init?: any) => {
+    const p = new URL(String(url)).pathname;
+    if (p.endsWith('/files/upload') && init?.method === 'POST' && refusedPlans++ === 0) {
+      return new Response(JSON.stringify({ code: 'rate_limited', retryable: true }), { status: 429, headers: { 'retry-after': '1' } });
+    }
+    if (p.includes('/blocks/') && !failedOnce.has(p)) {
+      failedOnce.add(p);
+      if (failedOnce.size % 2) return json(503, { code: 'unavailable' });
+      throw new TypeError('socket hang up');
+    }
+    return gw.fetch(url, init);
+  }) as typeof fetch;
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: flaky });
+  const vol = await dn.volumes.get('data');
+  const want = cat([fill(MIB, 'a'), fill(MIB, 'b'), fill(10, 'c')]);
+  const r = await vol.files.upload((up) => { up.file(want, '/big'); });
+  expect(r.uploaded_blocks).toBe(3);
+  expect(gw.files.get('/big')).toEqual(want);
+  expect(refusedPlans).toBe(2);
+}, 30_000);
+
+// A failed upload gives its plan back instead of holding an org upload slot
+// (and its reserved bytes) until the plan lapses.
+test('a failed upload cancels its plan', async () => {
+  const gw = gateway();
+  const calls: string[] = [];
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (url: any, init?: any) => {
+    const p = new URL(String(url)).pathname;
+    calls.push(`${init?.method ?? 'GET'} ${p}`);
+    if (p.includes('/blocks/')) return json(400, { code: 'bad_request', error: 'hash mismatch' });
+    if (init?.method === 'DELETE') return json(200, { upload_id: 'vu_1', cancelled: true, staged_bytes: 0 });
+    return gw.fetch(url, init);
+  }) as typeof fetch });
+  const vol = await dn.volumes.get('data');
+  const e = await vol.files.upload((up) => { up.file(fill(10, 'x'), '/x'); }).catch((x) => x);
+  expect(e.status).toBe(400);
+  expect(calls).toContain(`DELETE /v1/volumes/${VOL.id}/files/upload/vu_1`);
+  expect(calls.filter((c) => c.includes('/blocks/')).length).toBe(1);
+});
+
 test('a directory upload never follows a symlink out of the tree', async () => {
   const gw = gateway();
   const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: gw.fetch });
@@ -133,4 +180,71 @@ describe('volume errors are typed', () => {
     expect(urls.length).toBe(4);
     expect(urls[0]).toBe('http://t/v1/sandboxes/sbx_1/volumes/%2Fdata/commit');
   }, 20_000);
+});
+
+describe('volume handle', () => {
+  /** A fake that answers files calls with a new head each time and pages listings. */
+  function fake() {
+    const calls: Array<{ method: string; path: string; query: URLSearchParams; body?: unknown }> = [];
+    let head = 1;
+    const fetch = (async (url: any, init?: any) => {
+      const u = new URL(String(url));
+      calls.push({ method: init?.method ?? 'GET', path: u.pathname, query: u.searchParams, body: init?.body });
+      if (u.pathname.endsWith('/files') && (init?.method ?? 'GET') === 'GET') {
+        const cursor = u.searchParams.get('cursor');
+        return json(200, cursor
+          ? { entries: [{ path: '/b', type: 'file', size: 1, mtime: 0 }], next_cursor: null, commit_id: `vc_${head}` }
+          : { entries: [{ path: '/a', type: 'file', size: 1, mtime: 0 }], next_cursor: 'c1', commit_id: `vc_${head}` });
+      }
+      if (u.pathname.includes('/files')) {
+        head++;
+        return json(200, { commit_id: `vc_${head}`, outcome: 'fast', head_commit_id: `vc_${head}`, overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 1 });
+      }
+      if (u.pathname.startsWith('/v1/volumes/vol_') && u.pathname.endsWith('X')) return json(404, { code: 'volume_not_found', error: 'volume not found' });
+      return json(200, VOL);
+    }) as typeof fetch;
+    return { dn: new Platinum({ token: 't', apiUrl: 'http://t', fetch }), calls, bump: () => head++ };
+  }
+
+  test('write accepts text and bytes only', async () => {
+    const { dn, calls } = fake();
+    const vol = await dn.volumes.get('data');
+    for (const bad of [5, {}, null, [1, 2]]) {
+      await expect(vol.files.write('/x', bad as any)).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
+    await vol.files.write('/s', new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('hi')); c.close(); } }));
+    expect(new TextDecoder().decode(calls.at(-1)!.body as Uint8Array)).toBe('hi');
+  });
+
+  test('headCommitId follows write, copy, move and remove', async () => {
+    const { dn } = fake();
+    const vol = await dn.volumes.get('data');
+    await vol.files.write('/a', 'x');
+    expect(vol.headCommitId).toBe('vc_2');
+    await vol.files.copy('/a', '/b');
+    await vol.files.move('/b', '/c');
+    await vol.files.remove('/c');
+    expect(vol.headCommitId).toBe('vc_5');
+  });
+
+  test('later list pages read the commit the first page saw', async () => {
+    const { dn, calls, bump } = fake();
+    const vol = await dn.volumes.get('data');
+    bump();
+    const got = await vol.files.list('/');
+    expect(got.map((e) => e.path)).toEqual(['/a', '/b']);
+    const pages = calls.filter((c) => c.path.endsWith('/files'));
+    expect(pages[0].query.get('at')).toBeNull();
+    expect(pages[1].query.get('at')).toBe('vc_2');
+  });
+
+  test('open by id never creates, and a handle serializes', async () => {
+    const { dn, calls } = fake();
+    const e = await dn.volumes.open(`vol_${'0'.repeat(25)}X`).catch((x) => x);
+    expect(e.code).toBe('volume_not_found');
+    expect(calls.at(-1)!.method).toBe('GET');
+    const vol = await dn.volumes.get('data');
+    expect(JSON.parse(JSON.stringify(vol))).toEqual(VOL);
+  });
 });

@@ -256,7 +256,8 @@ export function looksBinary(bytes: Uint8Array): boolean {
 
 export type UploadItem = { file: Blob & { lastModified?: number }; path: string };
 export type HashedItem = UploadItem & { blocks: string[] };
-export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number };
+/** `bytes` counts file bytes sent; `wire`, what went over the network after compression. */
+export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number; wire?: number };
 
 const hex = (buf: ArrayBuffer) => Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
 
@@ -268,6 +269,30 @@ export async function hashChunks(file: Blob): Promise<string[]> {
     out.push(hex(await crypto.subtle.digest('SHA-256', buf)));
   }
   return out;
+}
+
+// Reads the bytes first: Bun's stream() of a sliced Blob runs past the slice's end.
+async function deflate(b: Blob): Promise<Blob> {
+  const src = new Response(await b.arrayBuffer()).body!;
+  return new Response(src.pipeThrough(new CompressionStream('deflate-raw' as CompressionFormat))).blob();
+}
+
+/**
+ * The block as a raw DEFLATE stream when that saves at least 10%, else null.
+ * A 64 KiB sample from the middle is tried first, so media, archives and
+ * model weights cost one small compression per block, not a whole one.
+ */
+export async function deflateIfSmaller(chunk: Blob): Promise<Blob | null> {
+  if (chunk.size < 4096 || typeof CompressionStream === 'undefined') return null;
+  try {
+    const at = Math.max(0, Math.floor(chunk.size / 2) - (32 << 10));
+    const sample = chunk.slice(at, at + (64 << 10));
+    if ((await deflate(sample)).size > sample.size * 0.9) return null;
+    const packed = await deflate(chunk);
+    return packed.size <= chunk.size * 0.9 ? packed : null;
+  } catch {
+    return null; // a browser without deflate-raw sends raw
+  }
 }
 
 /** Splits hashed files into plans the server accepts (≤10k files, ≤1M blocks each). */
@@ -319,28 +344,38 @@ export async function uploadPlan(
   const where = new Map<string, { file: Blob; index: number }>();
   for (const it of items) it.blocks.forEach((sha, index) => { if (!where.has(sha)) where.set(sha, { file: it.file, index }); });
   const missing: string[] = Array.from(new Set<string>(plan?.missing || [])).filter(sha => where.has(sha));
-  let done = 0, bytes = 0;
+  let done = 0, bytes = 0, wire = 0;
   // Each block holds its slot for a whole round trip to durable storage, so
   // the width, not the link, set the speed at 6. 16 matches the SDKs.
+  // The link, not the server, is the limit for most uploads: a block that
+  // deflates well goes compressed when the plan's gateway accepts it.
+  const codec = Array.isArray(plan?.codecs) && plan.codecs.includes('deflate-raw') ? 'deflate-raw' : null;
   const putBlocks = (shas: string[]) => pool(shas, VOL_UPLOAD_WIDTH, async (sha) => {
     const loc = where.get(sha)!;
     const chunk = loc.file.slice(loc.index * VOL_BLOCK_SIZE, Math.min(loc.file.size, (loc.index + 1) * VOL_BLOCK_SIZE));
+    let body: Blob = chunk, packed = codec ? await deflateIfSmaller(chunk) : null;
     // A block PUT is idempotent (content-addressed), so a dropped connection
     // or a busy proxy/gateway is retried instead of failing the whole upload.
     for (let attempt = 0; ; attempt++) {
+      body = packed ?? chunk;
       try {
-        await api.put(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/blocks/${sha}`), chunk,
-          { quiet: true, headers: { 'content-type': 'application/octet-stream' } });
+        await api.put(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/blocks/${sha}`), body, {
+          quiet: true,
+          headers: { 'content-type': 'application/octet-stream', ...(packed ? { 'x-pt-block-codec': codec } : {}) },
+        });
         break;
       } catch (e: any) {
+        // A control plane mid-deploy may predate the codec and forward the
+        // compressed bytes as raw: send that block raw instead.
+        if (packed && e?.status === 400) { packed = null; continue; }
         const transient = e instanceof TypeError || [429, 502, 503, 504].includes(e?.status);
         if (!transient || attempt >= 3) throw e;
         const after = Number(e?.body?.retry_after ?? e?.body?.retryAfterSeconds);
         await new Promise(r => setTimeout(r, after > 0 ? after * 1000 : 500 * 2 ** attempt));
       }
     }
-    done++; bytes += chunk.size;
-    onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
+    done++; bytes += chunk.size; wire += body.size;
+    onProgress?.({ phase: 'uploading', done, total: missing.length, bytes, wire });
   });
   onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
   await putBlocks(missing);

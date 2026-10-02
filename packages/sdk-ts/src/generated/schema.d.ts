@@ -148,6 +148,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/upload/{uploadId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1VolumesVFilesUploadUploadId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/tags/{tag}": {
         parameters: {
             query?: never;
@@ -516,6 +532,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVFilesUpload"];
+        put?: never;
+        post: operations["postV1VolumesVFilesUpload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/mounts": {
         parameters: {
             query?: never;
@@ -862,22 +894,6 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1VolumesVFilesMove"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/volumes/{v}/files/upload": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["postV1VolumesVFilesUpload"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1307,6 +1323,8 @@ export interface components {
             last_commit_at?: string | null;
             dirty_bytes?: number;
             unflushed?: boolean;
+            /** @description Why the mount could not last catch up, commit or pull; null when the last attempt worked. */
+            error?: string | null;
             created_at?: string;
         };
         VolumeTag: {
@@ -2263,6 +2281,58 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    deleteV1VolumesVFilesUploadUploadId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+                uploadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        upload_id: string;
+                        cancelled: boolean;
+                        staged_bytes?: number | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -3401,6 +3471,96 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVFilesUpload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        uploads: {
+                            upload_id: string;
+                            created_at: string;
+                            expires_at: string;
+                            reserved_bytes: number;
+                        }[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesVFilesUpload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @default false */
+                    overwrite?: boolean;
+                    files?: {
+                        path: string;
+                        size: number;
+                        mode?: number;
+                        /** @description Unix ms. */
+                        mtime?: number;
+                        /** @description sha256 of each 1 MiB chunk of the file, in order; the last may be short. */
+                        blocks: string[];
+                    }[];
+                    dirs?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        upload_id: string;
+                        missing: string[];
+                        expires_at: string;
+                        /** @description Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends. */
+                        reserved_bytes?: number;
+                        /** @description Block encodings accepted besides raw (send with x-pt-block-codec). */
+                        codecs?: string[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1VolumesVMounts: {
         parameters: {
             query?: never;
@@ -4263,56 +4423,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CommitResult"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    postV1VolumesVFilesUpload: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                v: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    /** @default false */
-                    overwrite?: boolean;
-                    files?: {
-                        path: string;
-                        size: number;
-                        mode?: number;
-                        /** @description Unix ms. */
-                        mtime?: number;
-                        /** @description sha256 of each 1 MiB chunk of the file, in order; the last may be short. */
-                        blocks: string[];
-                    }[];
-                    dirs?: string[];
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        upload_id: string;
-                        missing: string[];
-                        expires_at: string;
-                    };
                 };
             };
             /** @description Unauthorized */

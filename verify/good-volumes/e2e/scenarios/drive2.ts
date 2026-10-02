@@ -3,6 +3,7 @@
 import { type Scenario, type Sandbox } from '../lib/harness';
 import { hostctl } from '../lib/hostctl';
 import { guestWrite, snapshot } from '../lib/util';
+import { drive3Scenarios } from './drive3';
 
 const SYNC_MS = 60_000;
 const cat = (s: Sandbox, p: string) => s.out(`cat ${p} 2>/dev/null || true`);
@@ -79,4 +80,4 @@ const stopStart: Scenario = {
   },
 };
 
-export const drive2Scenarios: Scenario[] = [subdirRo, agentKill, stopStart];
+export const drive2Scenarios: Scenario[] = [subdirRo, agentKill, stopStart, ...drive3Scenarios];

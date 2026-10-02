@@ -48,7 +48,19 @@ export class Http {
     let body: BodyInit | undefined = r.raw;
     if (r.body !== undefined) { body = JSON.stringify(r.body); headers['content-type'] = 'application/json'; }
     // timeout:false turns off Bun's own 5 min fetch cap; the signal is the limit.
-    return fetch(url, { method, headers, body, signal: AbortSignal.timeout(r.timeoutMs ?? 120_000), timeout: false } as RequestInit);
+    const once = () => fetch(url, { method, headers, body, signal: AbortSignal.timeout(r.timeoutMs ?? 120_000), timeout: false } as RequestInit);
+    // The rig is reached through a tunnel that a loaded laptop can drop for a
+    // moment. A read is retried; a write only when it never got out.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await once();
+      } catch (e) {
+        const msg = String(e);
+        const notSent = /Unable to connect|ECONNREFUSED|ConnectionRefused/i.test(msg);
+        if (attempt >= 6 || !(notSent || (method === 'GET' && /socket connection was closed|ECONNRESET/i.test(msg)))) throw e;
+        await Bun.sleep(2000 * attempt);
+      }
+    }
   }
 
   async json<T = any>(method: string, path: string, r: Req = {}): Promise<T> {
@@ -115,10 +127,16 @@ export class Api {
       { query: { path, overwrite: o.overwrite ?? true, mode: o.mode }, raw: data as BodyInit, headers: { 'content-type': 'application/octet-stream' } });
   }
   uploadPlan(v: string, plan: { overwrite?: boolean; files: { path: string; size: number; mode?: number; mtime?: number; blocks: string[] }[]; dirs?: string[] }) {
-    return this.http.json<{ upload_id: string; missing: string[]; expires_at: string }>('POST', `/v1/volumes/${enc(v)}/files/upload`, { body: plan });
+    return this.http.json<{ upload_id: string; missing: string[]; expires_at: string; reserved_bytes?: number }>('POST', `/v1/volumes/${enc(v)}/files/upload`, { body: plan });
   }
   uploadBlock(v: string, uploadId: string, sha: string, data: Uint8Array) {
     return this.http.json('PUT', `/v1/volumes/${enc(v)}/files/upload/${uploadId}/blocks/${sha}`, { raw: data as BodyInit, headers: { 'content-type': 'application/octet-stream' } });
+  }
+  listUploads(v: string) {
+    return this.http.json<{ uploads: { upload_id: string; created_at: string; expires_at: string; reserved_bytes: number }[] }>('GET', `/v1/volumes/${enc(v)}/files/upload`);
+  }
+  cancelUpload(v: string, uploadId: string) {
+    return this.http.json<{ upload_id: string; cancelled: boolean; staged_bytes: number | null }>('DELETE', `/v1/volumes/${enc(v)}/files/upload/${uploadId}`);
   }
   uploadCommit(v: string, uploadId: string) { return this.http.json<CommitResult & { files: number }>('POST', `/v1/volumes/${enc(v)}/files/upload/${uploadId}/commit`, { body: {} }); }
   copy(v: string, src: string, dst: string, o: { recursive?: boolean; overwrite?: boolean } = {}) {

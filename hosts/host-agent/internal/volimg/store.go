@@ -462,6 +462,11 @@ func (s *S3Store) getVerified(ctx context.Context, key string, want SHA) ([]byte
 			if derr == nil && Sum(raw) == want {
 				return raw, nil
 			}
+			// A block written before Encode wrapped magic-prefixed bytes
+			// is stored bare; it is still those bytes.
+			if Sum(blob) == want {
+				return blob, nil
+			}
 			err = fmt.Errorf("volimg: %s failed verification", key)
 		}
 		if errors.Is(err, ErrNotFound) || ctx.Err() != nil {

@@ -172,7 +172,30 @@ export function pathToResource(path: string): ResourceKey | null {
 // this reason. Nothing legitimate is lost: every /v1 path segment is an opaque
 // id (`sbx_`/`tpl_`/`vol_` + ULID) or a fixed literal, and user-controlled text
 // (file paths, names, globs) travels in the query string or the body.
+//
+// ONE exception, because it is a documented URL form: a volume mount addressed
+// by its absolute guest path, URL-encoded as one segment
+// (`/v1/sandboxes/<id>/volumes/%2Fdata[/commit|/pull]`). Refusing it made
+// every mount-by-path call 400 for every scoped key. It is admitted only in
+// exactly that shape, and it cannot split the gate from the router: the id
+// and every literal segment carry no `%`; the encoded segment starts with
+// `%2F`, which Hono's decodeURI pass leaves encoded, so the router matches
+// the same segment count to the same `/:id/volumes/:mount` handler; a path
+// ending in that segment (or /commit, /pull) matches no per-route override
+// (`/terminal` needs a literal `/`); and a mount path may not itself contain
+// `%` (validateGuestMountPath), so a second decoding layer is refused.
+const MOUNT_BY_PATH = /^\/v1\/sandboxes\/[A-Za-z0-9_-]+\/volumes\/(%2[Ff][A-Za-z0-9._~!*'()%-]*)(?:\/(?:commit|pull))?$/;
+
+export function encodedMountPathOk(path: string): boolean {
+  const m = MOUNT_BY_PATH.exec(path);
+  if (!m) return false;
+  let decoded: string;
+  try { decoded = decodeURIComponent(m[1]!); } catch { return false; }
+  return !decoded.includes('%') && !decoded.split('/').some((s) => s === '.' || s === '..');
+}
+
 export function suspiciousScopePath(path: string): boolean {
+  if (encodedMountPathOk(path)) return false;
   return path.includes('%') || path.split('/').some((s) => s === '.' || s === '..');
 }
 
