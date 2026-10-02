@@ -6,7 +6,7 @@
 // was GREEN, because every one of them is a LEVEL: fullHosts at a percentage,
 // diskCritical at 92%. A level tells you on the day it is already too late.
 //
-// This measures the DERIVATIVE against an anchor sample in app_config. There is
+// This measures the DERIVATIVE against an anchor sample in region_state. There is
 // no disk time series anywhere — host_events holds discrete events only — and a
 // fixed-size anchor row is chosen over a samples table on purpose, so the fix
 // for a capacity problem cannot become its own retention problem (billing_events
@@ -42,7 +42,7 @@ beforeAll(async () => { if (DB_READY) pg = intPg(); });
 
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM app_config WHERE key = 'alert.disk_anchor'`;
+  await pg`DELETE FROM region_state WHERE key = 'alert.disk_anchor'`;
   if (HOSTS.length) await pg`DELETE FROM hosts WHERE id = ANY(${HOSTS})`;
   await pg.end();
 });
@@ -62,7 +62,7 @@ async function fleet(usedTiB: number, totalTiB = 6.78): Promise<void> {
 
 /** Plant an anchor of a given age and usage, bypassing the roll's age guard. */
 async function anchor(usedTiB: number, ageHours: number): Promise<void> {
-  await pg!`INSERT INTO app_config (key, value, updated_by)
+  await pg!`INSERT INTO region_state (key, value, updated_by)
             VALUES ('alert.disk_anchor',
                     jsonb_build_object('ts', (now() - (${ageHours}::float * interval '1 hour')),
                                        'used', ${Math.round(usedTiB * TiB)}::bigint),
@@ -74,7 +74,7 @@ const days = async () => (await gather(pg!, readConfig({}))).metrics.diskDaysToV
 
 dbTest('with no anchor at all the trend is UNKNOWN, not zero', async () => {
   // The first tick a CP ever runs. Infinity, never a page.
-  await pg!`DELETE FROM app_config WHERE key = 'alert.disk_anchor'`;
+  await pg!`DELETE FROM region_state WHERE key = 'alert.disk_anchor'`;
   await fleet(4.0);
   expect(await days()).toBe(Number.POSITIVE_INFINITY);
 });
@@ -151,7 +151,7 @@ dbTest('an all-zero metrics object never pages — 0 is the "nothing measured" s
 dbTest('the anchor rolls only once it is old enough, and writes one when absent', async () => {
   // It has to be written on the very first tick or no slope is ever computable,
   // and it must NOT be rewritten every 2 minutes or the window never opens.
-  await pg!`DELETE FROM app_config WHERE key = 'alert.disk_anchor'`;
+  await pg!`DELETE FROM region_state WHERE key = 'alert.disk_anchor'`;
   await fleet(4.0);
   expect(await rollDiskAnchor(pg!), 'absent anchor must be created').toBe(true);
 
