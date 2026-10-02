@@ -3,6 +3,7 @@
 import { ulid } from 'ulid';
 import { sql } from 'drizzle-orm';
 import { url } from './db/client';
+import { GLOBAL_DB_IS_SEPARATE } from './db/global';
 import { RequestSettlementDatabase } from './requestSettlementDb';
 import { billingEvents } from './db/schema';
 import { billingSinks, cfgNumber, cfgBool, cfgJson, configLoaded, K } from './config';
@@ -162,7 +163,20 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
     if (Number(claim.quantity) !== b.from) throw new Error('request receipt sequence mismatch');
     // A confirmed replay needs no live organization. Advancing usage does;
     // keep deletion from racing financial settlement after this check.
-    const [org] = await tx.execute(sql`SELECT id FROM bauth_organization
+    //
+    // Only where bauth_organization is writable. On a regional control plane
+    // (GLOBAL_DB_IS_SEPARATE) it is a logical-replication copy whose UPDATE
+    // grant scripts/regional-grants.ts revokes, and Postgres refuses every row
+    // lock without UPDATE: us-east 2026-10-02, each settlement failed 42501 and
+    // US request usage piled up unbilled for hours. A lock on a copy could not
+    // hold back a change made in the home database anyway. The plain read keeps
+    // the existence check; what the lock guarded stays guarded: the product
+    // never deletes an organization row (beforeDeleteOrganization archives it
+    // and throws), and the money this receipt owes is applied in the global
+    // database by the settlement outbox, not in this transaction.
+    const [org] = await tx.execute(GLOBAL_DB_IS_SEPARATE
+      ? sql`SELECT id FROM bauth_organization WHERE id = ${b.org_id}`
+      : sql`SELECT id FROM bauth_organization
       WHERE id = ${b.org_id} FOR KEY SHARE`) as any[];
     if (!org) throw new Error('request settlement organization missing');
     const delta = b.quantity - b.from;
