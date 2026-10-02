@@ -460,6 +460,9 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
              < ${BACKUP_INFLIGHT_PER_HOST}
          AND deleted_at IS NULL
          AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+         -- A sandbox whose root disk is a volume has no rootfs to back up: its
+         -- volume commits continuously and is the off-host copy.
+         AND NOT EXISTS (SELECT 1 FROM volume_mounts rm WHERE rm.sandbox_id = s.id AND rm.mount_path = '/' AND rm.unmounted_at IS NULL)
          AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
          AND (CASE WHEN last_backup_at IS NULL
                    THEN created_at     < NOW() - make_interval(mins => ${FIRST_BACKUP_AFTER_MIN})
