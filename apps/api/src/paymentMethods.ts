@@ -159,6 +159,34 @@ async function detachAtStripe(stripePaymentMethodId: string): Promise<boolean> {
  * adds could both see that as true, so the winner clears everyone else's flag
  * immediately after — last writer wins, exactly one default survives.
  */
+/**
+ * Card mutations for one org run one at a time. Set-default, remove and add
+ * each read a card and then wrote from that read; racing a set-default against
+ * a remove of the same card left live cards with NO default (reproduced 3 of 8),
+ * and two first cards added at once could do the same.
+ */
+async function withCardLock<T>(orgId: string, fn: (tx: any) => Promise<T>): Promise<T> {
+  return db.transaction(async (tx: any) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`payment-methods:${orgId}`}))`);
+    return fn(tx);
+  });
+}
+
+/** Exactly one live card is the default whenever the org has any: none → the
+ *  newest becomes default, several → the newest default is kept. */
+async function healDefault(tx: any, orgId: string): Promise<void> {
+  await tx.execute(sql`
+    UPDATE billing_payment_methods
+       SET is_default = (id = (
+         SELECT id FROM billing_payment_methods
+          WHERE org_id = ${orgId} AND detached_at IS NULL
+          ORDER BY is_default DESC, created_at DESC LIMIT 1))
+     WHERE org_id = ${orgId} AND detached_at IS NULL
+       AND (SELECT count(*) FROM billing_payment_methods
+             WHERE org_id = ${orgId} AND detached_at IS NULL AND is_default) <> 1
+  `);
+}
+
 export async function recordPaymentMethod(args: {
   orgId: string;
   stripePaymentMethodId: string;
@@ -235,13 +263,9 @@ export async function recordPaymentMethod(args: {
   const card = toCard(rows[0]);
   void grantCardMilestone(card.orgId);   // one-time card-linked bonus (new event)
   void maybeEvaluateOrg(card.orgId);      // a saved card may unlock the next tier
-  if (card.isDefault) {
-    await db.execute(sql`
-      UPDATE billing_payment_methods SET is_default = false
-       WHERE org_id = ${card.orgId} AND id <> ${card.id} AND is_default
-    `);
-  }
-  return card;
+  await withCardLock(card.orgId, (tx) => healDefault(tx, card.orgId));
+  const fresh = await getPaymentMethod(card.orgId, card.id);
+  return fresh ?? card;
 }
 
 /**
@@ -253,15 +277,23 @@ export async function recordPaymentMethod(args: {
  * demoted. Returns null when the id is not a live card of this org.
  */
 export async function setDefaultPaymentMethod(orgId: string, cardId: string): Promise<SavedCard | null> {
-  const card = await getPaymentMethod(orgId, cardId);
-  if (!card || card.detachedAt) return null;
-
-  await db.execute(sql`
-    UPDATE billing_payment_methods
-       SET is_default = (id = ${cardId})
-     WHERE org_id = ${orgId} AND detached_at IS NULL
-  `);
-  await setAutoTopupPaymentMethod(orgId, cardId);
+  // Liveness is decided under the lock: a remove that won the race means there
+  // is no card left to make default, not a default pointing at a removed card.
+  const card = await withCardLock(orgId, async (tx) => {
+    const [row] = await tx.execute(sql`
+      SELECT ${COLS} FROM billing_payment_methods
+       WHERE id = ${cardId} AND org_id = ${orgId} AND detached_at IS NULL
+    `) as any[];
+    if (!row || row.detached_at) return null;
+    await tx.execute(sql`
+      UPDATE billing_payment_methods
+         SET is_default = (id = ${cardId})
+       WHERE org_id = ${orgId} AND detached_at IS NULL
+    `);
+    await setAutoTopupPaymentMethod(orgId, cardId);
+    return toCard(row);
+  });
+  if (!card) return null;
 
   // Keep Stripe's own default in step so anything created outside this codebase
   // (a dashboard-issued invoice) charges the same card. Best-effort.
@@ -355,6 +387,20 @@ export async function claimCardFromSetupSession(session: any): Promise<{
       return { card: null, alreadyOnFile: false };
     }
     const fingerprint = typeof pm === 'object' ? (pm?.card?.fingerprint ?? null) : null;
+    // A replayed OLD session (a bookmarked return link, a resent webhook) hands
+    // back a method Stripe has since detached: a later re-add of the same card
+    // collapsed onto a newer handle, or the card was removed. Recording it
+    // repointed the live row at a dead method, detached the one it really uses,
+    // or revived a removed card. Stripe says which customer a method belongs
+    // to; one no longer attached to this customer is never recorded.
+    if (pm && typeof pm === 'object' && 'customer' in pm) {
+      const pmCustomer = typeof pm.customer === 'string' ? pm.customer : (pm.customer?.id ?? null);
+      if (pmCustomer !== customerId) {
+        const live = await findLiveByFingerprint(orgId, fingerprint);
+        console.log(`[payment-methods] setup session ${session.id}: ${pmId} is no longer attached — not recording (replay)`);
+        return { card: live, alreadyOnFile: !!live };
+      }
+    }
     // Measure first: after saveAndMaybeFund the twin IS this card's row.
     const twin = await findLiveByFingerprint(orgId, fingerprint);
     // ...but a twin carrying THIS SAME pm_ id is not a card the org already had.
@@ -613,11 +659,17 @@ export async function detachPaymentMethod(orgId: string, card: SavedCard): Promi
     }
   }
 
-  await db.execute(sql`
-    UPDATE billing_payment_methods
-       SET detached_at = COALESCE(detached_at, now()), is_default = false
-     WHERE id = ${card.id} AND org_id = ${orgId}
-  `);
+  // Mark it gone and restore a default in one serialized step. Whether it WAS
+  // the default is decided here, under the lock, not from the caller's copy:
+  // that copy predates a set-default racing this remove.
+  await withCardLock(orgId, async (tx) => {
+    await tx.execute(sql`
+      UPDATE billing_payment_methods
+         SET detached_at = COALESCE(detached_at, now()), is_default = false
+       WHERE id = ${card.id} AND org_id = ${orgId}
+    `);
+    await healDefault(tx, orgId);
+  });
 
   const acct = await getAccount(orgId);
   let autoTopupDisabled = false;
@@ -633,19 +685,6 @@ export async function detachPaymentMethod(orgId: string, card: SavedCard): Promi
     } else {
       reason = 'this card was selected for auto top-up; auto top-up now has no card';
     }
-  }
-
-  // Promote a remaining card to default so the org is never left with cards but
-  // no default (the UI reads is_default to pre-select).
-  if (card.isDefault) {
-    await db.execute(sql`
-      UPDATE billing_payment_methods SET is_default = true
-       WHERE id = (
-         SELECT id FROM billing_payment_methods
-          WHERE org_id = ${orgId} AND detached_at IS NULL
-          ORDER BY created_at DESC LIMIT 1
-       )
-    `);
   }
 
   await billingAudit({

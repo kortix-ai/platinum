@@ -26,7 +26,7 @@ import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } fro
 import { db } from './db/client';
 import { readBillingHealth, resetBillingHealthCache } from './billingHealth';
 import { sampleUptime } from './billing';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 import type { GateFlags } from './billingGate';
 import { gather, readConfig, evaluate } from '../scripts/alert-cron';
 
@@ -107,10 +107,11 @@ beforeAll(async () => {
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSamplerBudget.int');
-  await setConfig(K.CPU_PRICE, 9, 'billingSamplerBudget.int');
-  await setConfig(K.RAM_PRICE, 3, 'billingSamplerBudget.int');
-  await setConfig(K.STORAGE_PRICE, 90, 'billingSamplerBudget.int');
+  __setPolicyForTest(K.CPU_PRICE, 9);
+  __setPolicyForTest(K.RAM_PRICE, 3);
+  __setPolicyForTest(K.STORAGE_PRICE, 90);
   await setConfig(K.BILL_STORAGE, true, 'billingSamplerBudget.int');
   await pg`DELETE FROM app_config WHERE key = ${K.BILLING_RESUME_AT}`;
   await loadConfig();
@@ -147,6 +148,7 @@ afterAll(async () => {
               WHERE sandbox_id IN ${pg(quiesced)}`;
   }
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
+  __resetPolicyForTest();
   for (const row of configSnapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;

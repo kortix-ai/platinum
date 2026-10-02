@@ -461,13 +461,28 @@ export async function setAutoTopupPaymentMethod(orgId: string, paymentMethodId: 
  * PaymentIntents and card-issuer velocity flags.
  */
 export async function suspendAutoTopup(orgId: string, reason: string): Promise<void> {
+  // A HOLD is never downgraded: a decline arriving after an operator (or a
+  // chargeback) paused the org must not rewrite the reason into one the
+  // customer can clear by re-enabling.
   await db.execute(sql`
     UPDATE credit_accounts
        SET auto_topup_suspended_at = COALESCE(auto_topup_suspended_at, now()),
-           auto_topup_suspended_reason = ${reason},
+           auto_topup_suspended_reason = CASE
+             WHEN (auto_topup_suspended_reason LIKE 'admin:%' OR auto_topup_suspended_reason LIKE 'dispute:%')
+              AND NOT (${reason} LIKE 'admin:%' OR ${reason} LIKE 'dispute:%')
+             THEN auto_topup_suspended_reason ELSE ${reason} END,
            updated_at = now()
      WHERE org_id = ${orgId}
   `);
+}
+
+/**
+ * A HOLD is a pause an operator or a chargeback put on the org, as opposed to a
+ * card failure the customer can fix by re-enabling. Only an operator lifts it
+ * (POST /internal/admin/orgs/:id/auto-topup/resume).
+ */
+export function isAutoTopupHold(reason: string | null | undefined): boolean {
+  return typeof reason === 'string' && (reason.startsWith('admin:') || reason.startsWith('dispute:'));
 }
 
 /** Re-arm after the customer fixes the card or completes authentication. */

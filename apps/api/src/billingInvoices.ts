@@ -253,13 +253,19 @@ export async function upsertInvoice(
       -- the one a human can audit; a later event whose metadata says otherwise is
       -- a red flag, not an instruction.
       number            = COALESCE(EXCLUDED.number, billing_invoices.number),
+      -- Stripe's lifecycle only moves forward. paid and void are final; an
+      -- uncollectible invoice can still be paid later. A stale or reordered event
+      -- used to turn a PAID invoice into uncollectible (reproduced).
       status            = CASE
-                            WHEN billing_invoices.status IN ('paid', 'void', 'uncollectible')
-                             AND EXCLUDED.status IN ('draft', 'open')
-                            THEN billing_invoices.status
+                            WHEN billing_invoices.status IN ('paid', 'void') THEN billing_invoices.status
+                            WHEN billing_invoices.status = 'uncollectible' AND EXCLUDED.status <> 'paid'
+                              THEN billing_invoices.status
                             ELSE EXCLUDED.status
                           END,
-      amount_due_cents  = EXCLUDED.amount_due_cents,
+      -- A settled invoice's amount is what was paid; a stale event must not
+      -- rewrite it.
+      amount_due_cents  = CASE WHEN billing_invoices.status IN ('paid', 'void')
+                            THEN billing_invoices.amount_due_cents ELSE EXCLUDED.amount_due_cents END,
       -- Monotonic: a redelivered pre-payment event reports 0 paid, and that must
       -- not erase the settled figure a later event already recorded.
       amount_paid_cents = GREATEST(billing_invoices.amount_paid_cents, EXCLUDED.amount_paid_cents),

@@ -14,6 +14,13 @@ import (
 // every L2 hit twice during a resume burst.
 func DecodeVerifyEncodedChunk(wantSHA string, encoded []byte) ([]byte, error) {
 	raw, err := decodeChunk(encoded)
+	if err != nil || (len(raw) > 0 && len(raw) <= ChunkSize && hexSHA(raw) != wantSHA) {
+		// A raw chunk that starts with the v2 magic, stored bare before
+		// producers wrapped such chunks, is still those bytes.
+		if len(encoded) <= ChunkSize && hexSHA(encoded) == wantSHA {
+			return encoded, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -34,4 +41,9 @@ func DecodeVerifyEncodedChunk(wantSHA string, encoded []byte) ([]byte, error) {
 func VerifyEncodedChunk(wantSHA string, encoded []byte) error {
 	_, err := DecodeVerifyEncodedChunk(wantSHA, encoded)
 	return err
+}
+
+func hexSHA(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }

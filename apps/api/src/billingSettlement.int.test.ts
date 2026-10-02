@@ -32,7 +32,7 @@ import { finalizeInterval } from './billingFinalize';
 import { shipKeys } from './billingSettlementShip';
 import { applyCreditAdjustment } from './credits';
 import { sampleUptime } from './billing';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 import { closeDeletedWatermarks } from './reconciler';
 import type { GateFlags } from './billingGate';
 
@@ -122,10 +122,11 @@ beforeAll(async () => {
   // Clear these before setting events: an inherited compact boundary can
   // correctly refuse a mode write until this process has observed it.
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSettlement.int');
-  await setConfig(K.CPU_PRICE, 10, 'billingSettlement.int');
-  await setConfig(K.RAM_PRICE, 4, 'billingSettlement.int');
-  await setConfig(K.STORAGE_PRICE, 90, 'billingSettlement.int');
+  __setPolicyForTest(K.CPU_PRICE, 10);
+  __setPolicyForTest(K.RAM_PRICE, 4);
+  __setPolicyForTest(K.STORAGE_PRICE, 90);
   await setConfig(K.BILL_STORAGE, false, 'billingSettlement.int');
   // A disabled predecessor stamps an epoch when setConfig resumes events. This
   // suite asserts ordinary events-mode settlement, so remove that test-only

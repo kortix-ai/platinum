@@ -10,7 +10,7 @@
 // Multi-CP HA caveat: each CP keeps its own buckets, so the effective
 // global rate is N × the configured rate. Document if/when HA lands.
 
-import { isDashboardOrigin } from './dashboardOrigins';
+import { dashboardCorsHeaders } from './dashboardOrigins';
 // sheddingBrake is a leaf (it imports nothing), so this cannot close a cycle.
 import { spreadRetryAfterSeconds } from './sheddingBrake';
 
@@ -319,12 +319,7 @@ function deniedResponse(req: Request): Response {
   // Mirror the dashboard CORS headers. ensureErrorCode / the Hono CORS
   // middleware never run for this response, so without this a browser sees an
   // opaque network error instead of a 429 it can surface.
-  const origin = req.headers.get('origin') ?? '';
-  if (origin && isDashboardOrigin(origin)) {
-    headers['access-control-allow-origin'] = origin;
-    headers['vary'] = 'Origin';
-    headers['access-control-allow-credentials'] = 'true';
-  }
+  Object.assign(headers, dashboardCorsHeaders(req.headers.get('origin')));
   return new Response(JSON.stringify({ error: 'rate limited', code: 'rate_limited' }), { status: 429, headers });
 }
 

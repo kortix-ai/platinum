@@ -102,9 +102,13 @@ dbTest('a late finalized event cannot walk a PAID invoice back to open', async (
   // Stripe redelivering an OLDER event after a newer one.
   await upsertInvoice({ id, status: 'open', amount_due: 2000, amount_paid: 0, customer: 'cus_x', created: 1_760_000_000, metadata: {} },
     { orgId: orgA, source: 'purchase' });
-  const rows = await pg`SELECT status, amount_paid_cents FROM billing_invoices WHERE id = ${id}`;
+  // …nor to uncollectible, nor rewrite what was paid.
+  await upsertInvoice({ id, status: 'uncollectible', amount_due: 9999, amount_paid: 0, customer: 'cus_x', created: 1_760_000_000, metadata: {} },
+    { orgId: orgA, source: 'purchase' });
+  const rows = await pg`SELECT status, amount_paid_cents, amount_due_cents FROM billing_invoices WHERE id = ${id}`;
   expect(rows[0].status).toBe('paid');
   expect(Number(rows[0].amount_paid_cents)).toBe(2000);
+  expect(Number(rows[0].amount_due_cents)).toBe(2000);
 });
 
 dbTest('getInvoice refuses to hand an invoice to another org', async () => {

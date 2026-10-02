@@ -47,6 +47,14 @@ interface CfgDef {
    * the code default is used — fail-safe, same as an out-of-bounds number).
    */
   validate?: (v: unknown) => string | null;
+  /**
+   * Owned by code, never by an operator. The row exists because SQL (fence and
+   * volume-billing triggers) or an older build in a blue-green overlap reads it,
+   * so it keeps its key, its validator and its cache entry. It is absent from the
+   * admin config listing and the admin API refuses to write it: setBillingMode,
+   * the cutover and the tier engine are its only writers.
+   */
+  internal?: boolean;
 }
 
 // ── shape validators ───────────────────────────────────────────────────────
@@ -330,6 +338,14 @@ function validateCompactReadFrom(v: unknown): string | null {
 
 import { resolveMeteringSource, validateMeteringSource, type MeteringSource } from './openmeter/meteringSource';
 
+export const BILLING_MODES = ['off', 'shadow', 'live'] as const;
+export type BillingMode = typeof BILLING_MODES[number];
+function validateBillingMode(v: unknown): string | null {
+  return (BILLING_MODES as readonly string[]).includes(String(v))
+    ? null
+    : `must be one of ${BILLING_MODES.join(' | ')}, got ${JSON.stringify(v)}`;
+}
+
 const BILLING_WRITE_MODES = ['disabled', 'events', 'dual', 'accumulators'] as const;
 function validateBillingWriteMode(v: unknown): string | null {
   return (BILLING_WRITE_MODES as readonly string[]).includes(String(v))
@@ -337,37 +353,118 @@ function validateBillingWriteMode(v: unknown): string | null {
     : `must be one of ${BILLING_WRITE_MODES.join(' | ')}, got ${JSON.stringify(v)}`;
 }
 
+// ── BILLING POLICY: values the code owns, not the operator ─────────────────
+//
+// Billing used to be ~50 runtime keys. Every one of them was a way for prod to
+// drift from what the code and the website say: metered prices diverged from
+// the published ones, a volume price "reset to default" re-priced volumes at $0,
+// and the auto top-up cap fell back to 500 in code against 2000 in the registry.
+//
+// The operator surface is now three knobs (billing.mode, flags.tier_auto_upgrade,
+// billing.trial_credit_usd). Everything below is a constant: it ships with a
+// deploy, it is the same on every process, and a stored app_config row for one
+// of these keys is ignored (loadConfig skips keys that are not in REGISTRY).
+//
+// Readers keep calling cfgNumber/cfgBool/cfgJson with the same K.* keys, so no
+// money path changed shape — effective() answers from this table instead of the
+// cache. A function value is DERIVED from the live mode on every read.
+//
+// Prices are ONE THIRD UNDER the AI-sandbox market reference ($0.0504/vCPU-hr =
+// 14 µ$/s, $0.0162/GiB-hr = 4.5 µ$/s, $0.000108/GiB-hr = 108 µ$/GB-h), rounded to
+// whole µ$ because every emit path rounds:
+//   cpu 9 µ$/vCPU-s    = $0.0324/vCPU-hr
+//   ram 3 µ$/GiB-s     = $0.0108/GiB-hr
+//   storage 72 µ$/GB-h = $0.0526/GB-month
+// apps/web quotes these same numbers (economics.tsx, faq.tsx, page.tsx JSON-LD);
+// config.policy.test.ts fails the build if the two disagree. A price change is a
+// deploy: settlement reads the price at settle time, an open segment closes on a
+// price change, and rows already written keep the price stamped on them.
+//
+// Requests are metered at 0: a cell runtime request is free until priced here.
+type PolicyValue = number | boolean | string | object;
+const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
+  'pricing.cpu_second_micros': 9,
+  'pricing.ram_gib_second_micros': 3,
+  'pricing.storage_gb_hour_micros': 72,
+  'pricing.requests_micros': 0,
+  // Finance panel model only; never billed.
+  'pricing.competitor_reference': { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 },
+  'pricing.platinum_target_factor': 0.67,
+  'pricing.infra_cost_per_host_hour_usd': 1.0,
+  // The only legal value while the external export is observe-only.
+  'billing.metering_source': 'native',
+  // Settlement mechanics. See billing.ts settlementChunks and billingMeter.ts.
+  'billing.settle_orgs_per_tx': 16,
+  'billing.settle_lock_timeout_ms': 2000,
+  'billing.max_arrears_secs': 86400,
+  'billing.spend_limit_stale_policy': 'open',
+  // Enforcement. Grace is customer-facing (GET /v1/billing/account).
+  'billing.negative_grace_minutes': 60,
+  'billing.low_balance_warn_usd': 5,
+  // Purchases.
+  'billing.credit_packs': [
+    { id: 'starter', usd: 10 },
+    { id: 'pro',     usd: 50 },
+    { id: 'scale',   usd: 200 },
+  ],
+  'billing.custom_amount': { enabled: true, min_usd: 5, max_usd: 1000 },
+  'billing.order_ttl_hours': 72,
+  'flags.purchase_invoices': true,
+  'flags.topup_invoices': false,
+  // Auto top-up rails. The daily cap stays >= the max amount, or an org that
+  // configures the max can never top up at all.
+  'billing.auto_topup_min_amount_usd': 5,
+  'billing.auto_topup_max_amount_usd': 2000,
+  'billing.auto_topup_daily_cap_usd': 2000,
+  'billing.auto_topup_max_attempts_per_day': 6,
+  'billing.auto_topup_min_gap_usd': 10,
+  'billing.auto_topup_cooldown_minutes': 15,
+  // Money moves only while billing is live: no card is charged and no promo
+  // credit is redeemable for usage nobody is charged for.
+  'flags.auto_topup': () => billingMode() === 'live',
+  'flags.promotions': () => billingMode() === 'live',
+  // Automatic tiers. flags.tier_auto_upgrade is the switch; these are the rules.
+  // Reclaim stays on: off is the pay-then-refund-and-keep-the-tier hole.
+  'billing.tier_upgrade_mode': 'enforce',
+  'billing.tier_reclaim': true,
+  'billing.tier_ladder': [
+    { tier: 'free', rank: 0, requires: {} },
+    { tier: 't1',   rank: 1, requires: { emailVerified: true } },
+    { tier: 't2',   rank: 2, requires: { emailVerified: true, savedCard: true, cashPaidCents: 2500,   window: 'cumulative' } },
+    { tier: 't3',   rank: 3, requires: { cashPaidCents: 50000,  window: 'cumulative' } },
+    { tier: 't4',   rank: 4, requires: { cashPaidCents: 200000, window: 'rolling30d' } },
+  ],
+  'billing.grant_email_verified_usd': 0,
+  'billing.grant_card_linked_usd': 0,
+};
+
+/**
+ * Rows the billing mode PROJECTS, beyond the two it switches.
+ *
+ * These stay rows (not BILLING_POLICY constants) because something other than
+ * this process's cache reads them: the volume-billing trigger snapshots them
+ * into volume_billing_config_epochs (migration 0108), the enrolment SQL reads
+ * flags.bill_volumes from that snapshot, and the accumulators readiness gate and
+ * alert-cron read flags.bill_storage straight from app_config. Metering on means
+ * everything the code can meter is metered: compute, disk (running and stopped),
+ * volumes and volume snapshots.
+ */
+const PROJECTED_POLICY: Record<string, PolicyValue> = {
+  'flags.bill_storage': true,
+  'flags.bill_volumes': true,
+  'billing.enforce_org_allowlist': [],
+  'billing.volume_gib_hour_micros': 82,
+  'billing.volume_snapshot_gib_hour_micros': 55,
+};
+
+/**
+ * Bumped whenever PROJECTED_POLICY changes. A build only re-projects when its
+ * version is >= the stored one, so an older colour restarting during a
+ * blue-green overlap can never put its stale prices back.
+ */
+export const BILLING_POLICY_VERSION = 1;
+
 export const REGISTRY: Record<string, CfgDef> = {
-  // ── pricing (per-unit, micro-dollars) — read by billing.ts at emit time.
-  // Changing these is NOT retroactive: rows already billed keep their price.
-  // Defaults set ONE THIRD UNDER the AI-sandbox market reference (Daytona/E2B:
-  // $0.0504/vCPU-hr = 14 µ$/s, $0.0162/GiB-hr = 4.5 µ$/s, $0.000108/GiB-hr =
-  // 108 µ$/GB-h), rounded to whole µ$ (see the validators below):
-  //   cpu 9 µ$/vCPU-s    = $0.0324/vCPU-hr  (−36%)
-  //   ram 3 µ$/GiB-s     = $0.0108/GiB-hr   (−33%)
-  //   storage 72 µ$/GB-h = $0.0526/GB-month (−33%)
-  // The public site (apps/web: economics.tsx, faq.tsx, page.tsx JSON-LD) quotes
-  // these same numbers — change both together.
-  // NOTE the integer validators: the emit paths round these, so a fractional
-  // rate silently bills FREE. min stays 0 (a free resource is a valid policy).
-  'pricing.cpu_second_micros':       { type: 'number', default: 9, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
-  'pricing.ram_gib_second_micros':   { type: 'number', default: 3,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
-  'pricing.storage_gb_hour_micros':  { type: 'number', default: 72, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
-  // Per REQUEST, not per second — the unit a cell runtime is billed in. A
-  // hibernated cell burns no CPU and no RAM, so cpu/ram/storage all meter it at
-  // zero while it serves traffic; this is the only unit that charges for what it
-  // actually does. Default 0 so enabling the path bills NOTHING until an
-  // operator sets a price deliberately: a default that silently started charging
-  // every org on deploy is not a default, it is an incident.
-  'pricing.requests_micros':         { type: 'number', default: 0,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per request served by a cell runtime (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per request') },
-  // ── competitor benchmark + profitability model (admin Finance panel). These do
-  // NOT change live billing — they drive the read-only pricing/margin view.
-  // Reference rates seeded from a representative market competitor (2026):
-  // $0.0504/vCPU-hr=14µ$/s, $0.0162/GiB-hr=4.5µ$/s, $0.000108/GiB-hr=108µ$/GB-h.
-  // Modeled Platinum "target" price = competitor reference × factor.
-  'pricing.competitor_reference':         { type: 'json',   default: { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 }, category: 'pricing', description: 'Competitor reference rates in the same µ$ units — the benchmark the Finance panel prices against. Display/model only, never billed.' },
-  'pricing.platinum_target_factor':       { type: 'number', default: 0.67, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of the competitor reference (0.67 = a third cheaper). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
-  'pricing.infra_cost_per_host_hour_usd': { type: 'number', default: 1.0, min: 0, max: 1000, category: 'pricing', description: 'Fallback infra cost per host-hour (USD) for the profitability P&L when a host has no price_per_hour_cents set. Set real per-host cost via admin host pricing to override.' },
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
   'overcommit.host_cpu_refuse_pct': { type: 'number', default: parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85'), min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured cpu_used_pct exceeds this' },
@@ -514,12 +611,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.archive_tarball_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the archive-tarball reaper DELETE prod/archives/<id>.tar.zst for archived sandboxes that carry complete, current snap_refs. OFF is a hard stop, not a dry run — the reaper returns without listing. Deletion is IRREVERSIBLE: the bucket has no lifecycle rule and versioning was never enabled, so the tarball is the only copy unless the refs restore. Every host must advertise unarchiveRefsV >= the CP constant first; the reaper refuses the whole fleet otherwise. Turn on only after reading a dryRun plan. Coupled to chunks-trash retention — see archiveTarballReap.ts.' },
   'flags.archived_backup_reap_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the storage-reclaim loop DELETE prod/backups/<id>.tar.zst for ARCHIVED sandboxes that carry complete, current snap_refs which resolve in S3. The backup is the third copy of an archived box (tarball and CAS refs are the other two) and no automatic path reads it; only an explicit restore-from-backup would, and that is a cold boot from an older rootfs. Measured 2026-09-29: 52.2 TiB. Deletion is IRREVERSIBLE (no lifecycle, no versioning). Same fleet gate as flags.archive_tarball_reap_enabled. A row without refs keeps its backup.' },
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
-  'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter and charge for Volumes. v1 volumes bill their unique stored bytes, sampled daily by the block sweep. Rates default to 0, so ON alone meters without charging; flags.billing_enforced separately controls whether credits are deducted. Enrollment starts now and never back-bills.' },
+  'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, sampled daily by the block sweep). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
-  'flags.promotions': { type: 'boolean', default: false, category: 'flags', description: 'Promo-code redemption (/v1/billing/promotions/redeem). OFF = redemption is closed (404) though admins may still create campaigns. A promo grants FIXED prepaid wallet credit, once per org, within the campaign window.' },
   // The `cell` runtime (celld durable objects). OFF by default, and the default
   // is the point: `cell` is status:'available' in the registry and every host
   // with PT_S3_* advertises the `isolate` runner, so without this flag a deploy
@@ -596,7 +692,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // milestone credits (billing.grant_*_usd) are granted once each. Upgrades-only:
   // the engine never lowers a tier. Internal orgs and orgs on a manual/non-ladder
   // tier (pro/enterprise/explicit numbers) are never touched.
-  'flags.tier_auto_upgrade': { type: 'boolean', default: false, category: 'flags', description: 'Automatic tier upgrades + milestone credit grants. OFF = a TRUE KILL SWITCH: the evaluator never runs (no tier changes, no milestone grants, no upgrade CTAs) AND previously-granted auto-tiers are no longer applied — every org reverts to its manual/base limits, so flipping off is a clean rollback. ON = orgs auto-advance free→t1→t2→t3→t4 on email-verify / card-on-file / real cash paid (billing.tier_ladder), reconciling DOWN if a clawback revokes cash (billing.tier_reclaim), and one-time email-verify/card-link credits (billing.grant_*_usd) are granted. Internal + manual-tier (pro/enterprise/explicit) orgs are exempt.' },
+  'flags.tier_auto_upgrade': { type: 'boolean', default: false, category: 'billing', description: 'Automatic tiers. ON = orgs move free→t1→t2→t3→t4 as they verify email, save a card and pay real cash, and move back down if a refund or chargeback revokes the cash. The first switch-on stamps the cash cutoff, so money paid before it never promotes anyone. OFF = a true kill switch: no evaluation, and every auto tier stops applying, so orgs fall back to their manual/base limits. Internal orgs and manually tiered orgs are never touched.' },
   // Vendor-compatibility endpoints — let an unmodified third-party sandbox SDK
   // talk to Platinum by pointing it at us. OFF by default → the compat routes
   // 404 and no compat code runs. Each vendor gates independently. See
@@ -609,7 +705,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // compute), matching a running+standby storage model. Until it's
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
-  'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Whether usage is metered at all, and where it is recorded. disabled = NO metering: the 60s sampler is not scheduled, no watermark moves, no credit is debited, no spend-limit scan runs, and no row is written. Correct while billing is not live — a per-minute accounting loop for usage nobody is charged for is pure cost. events = the per-minute billing_events rows only. dual = rows AND accumulators, so the two can be reconciled. accumulators = accumulators only; the per-minute rows stop but metering continues. ONE value rather than several booleans on purpose: independently mutable flags can combine into states that advance the watermark past seconds recorded nowhere. Re-enabling records a global resume epoch; each next settlement floors its interval there, so disabled time is never retro-billed.' },
+  'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Whether usage is metered at all, and where it is recorded. disabled = NO metering: the 60s sampler is not scheduled, no watermark moves, no credit is debited, no spend-limit scan runs, and no row is written. Correct while billing is not live — a per-minute accounting loop for usage nobody is charged for is pure cost. events = the per-minute billing_events rows only. dual = rows AND accumulators, so the two can be reconciled. accumulators = accumulators only; the per-minute rows stop but metering continues. ONE value rather than several booleans on purpose: independently mutable flags can combine into states that advance the watermark past seconds recorded nowhere. Re-enabling records a global resume epoch; each next settlement floors its interval there, so disabled time is never retro-billed.', internal: true },
   // THE ONE SWITCH: which system meters and bills.
   //
   // Separate from billing.write_mode, which chooses where NATIVE accounting
@@ -618,13 +714,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   // so `openmeter` is refused at write time with the reason rather than accepted
   // and then ignored. See openmeter/meteringSource.ts for what has to exist
   // before that changes.
-  'billing.metering_source': { type: 'string', default: 'native', category: 'billing', validate: validateMeteringSource, description: 'Which system is authoritative for metering and billing. native = Platinum meters, prices, debits and enforces, and any external export is observe-only. openmeter is refused while the integration cannot be authoritative; the refusal names what is missing.' },
   // Written only by the write-mode transition.  Every watermark writer floors
   // its own anchor at this instant, which lets a resume be atomic without
   // locking the entire fleet of watermark rows in an admin transaction.
-  'billing.resume_at': { type: 'string', default: '', category: 'billing', validate: validateEligibilityStartedAt, description: 'Internal metering-resume epoch. Do not edit directly.' },
-  'billing.compact_read_from': { type: 'string', default: '', category: 'billing', validate: validateCompactReadFrom, description: 'THE COVERAGE BOUNDARY between the per-minute billing_events rows and the compact usage segments. Empty (the default) = the segments are read by nobody and every usage reader behaves exactly as it did before, which is what makes deploying the compact writer a no-op until an operator deliberately cuts over. Once set to an instant C, raw uptime rows count only where ts < C and segments count only where settled_through >= C, so every settlement is counted exactly once by exactly one side. NOT settable through the ordinary config path: setting it without atomically closing every open segment and bumping open_ver would leave in-flight settlements folding pre-C seconds into a post-C segment, which double-counts. Use the cutover action, which does all three in one transaction.' },
-  'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
+  'billing.resume_at': { type: 'string', default: '', category: 'billing', validate: validateEligibilityStartedAt, description: 'Internal metering-resume epoch. Do not edit directly.', internal: true },
+  'billing.compact_read_from': { type: 'string', default: '', category: 'billing', validate: validateCompactReadFrom, description: 'THE COVERAGE BOUNDARY between the per-minute billing_events rows and the compact usage segments. Empty (the default) = the segments are read by nobody and every usage reader behaves exactly as it did before, which is what makes deploying the compact writer a no-op until an operator deliberately cuts over. Once set to an instant C, raw uptime rows count only where ts < C and segments count only where settled_through >= C, so every settlement is counted exactly once by exactly one side. NOT settable through the ordinary config path: setting it without atomically closing every open segment and bumping open_ver would leave in-flight settlements folding pre-C seconds into a post-C segment, which double-counts. Use the cutover action, which does all three in one transaction.', internal: true },
+  'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk per GiB-hour, running and stopped. Projected from billing.mode: always on.', internal: true },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
   // mechanism: a JSON map {"<orgId>":{"inflight":M}} — an org present here gets
@@ -743,25 +838,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // platform-forensics rows with no org_id are exempt and kept indefinitely).
   'limits.audit_max_rows':     { type: 'number', default: 10000, min: 100, max: 10_000_000, category: 'limits', description: 'Max audit-log rows kept per org — the reconciler trims each org to its most-recent N. Per-org override via limits.org_overrides[orgId].auditMaxRows or its tier. Platform-forensics rows (no org_id) are exempt.' },
   'limits.audit_max_age_days': { type: 'number', default: parseInt(process.env.PT_AUDIT_RETENTION_DAYS ?? '90'), min: 1, max: 3650, category: 'limits', description: 'Max age (days) of an org’s audit-log rows before the reconciler purges them. Per-org override via limits.org_overrides[orgId].auditMaxAgeDays or its tier.' },
-  // ── prepaid credits / Stripe billing ───────────────────────────────────
-  // OFF by default: when on, the 60s usage sampler DEBITS each org's credit
-  // balance (billing.ts) AND POST /v1/sandboxes is refused with 402 once an
-  // org's balance hits zero. OFF == today's behavior exactly: usage events are
-  // still written, but no balance is touched and creation is never gated. Flip
-  // on deliberately once orgs have funded balances. Admins are exempt.
-  'flags.billing_enforced': { type: 'boolean', default: false, category: 'flags', description: 'Prepaid-credit enforcement. ON = the 60s sampler debits balances, create/start/resume/restore/clone/fork 402 at balance <= 0 (billingGate.ts), and the reconciler stops running sandboxes once a balance has been negative longer than billing.negative_grace_minutes. OFF = metering only (legacy). Admins and internal orgs (bauth_organization.metadata.internal=true) are exempt; billing.enforce_org_allowlist scopes a pilot rollout. Fund trial credits (billing.trial_credit_usd) BEFORE flipping so new signups are not blocked at $0. ROLLBACK NOTE: builds older than the enforcement commit refuse to boot while this flag is true — flip it off before rolling back, or set PT_BILLING_ENFORCEMENT_OVERRIDE=i-know-what-im-doing in the old build\'s env.' },
-  // Purchasable credit packs shown in the dashboard. usd is the price charged
-  // via Stripe Checkout; the org receives usd × (1 + bonus_pct/100) of credit
-  // (bonus_pct is a volume discount, optional). Edited live via the admin config.
-  'billing.credit_packs':   { type: 'json',   default: [
-    { id: 'starter', usd: 10 },
-    { id: 'pro',     usd: 50 },
-    { id: 'scale',   usd: 200 },
-  ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N}]. Credited 1:1. (Optional bonus_pct per pack is supported but off by default — set it only if you want a volume discount.) Validated: unique non-empty id, finite usd > 0, bonus_pct finite in [0,100].', validate: validateCreditPacks },
-  // Custom "enter any amount" top-up alongside the fixed packs. enabled=false
-  // hides it; min/max bound what a buyer may enter (no bonus on custom amounts).
-  'billing.custom_amount':  { type: 'json',   default: { enabled: true, min_usd: 5, max_usd: 1000 },
-    category: 'billing', description: 'Custom credit top-up: {"enabled":bool,"min_usd":N,"max_usd":M}. Lets buyers enter any amount in [min,max]; credited 1:1 (no bonus).', validate: validateCustomAmount },
+  // ── billing: the operator knobs ─────────────────────────────────────────
+  // billing.mode is the one billing switch. It is DERIVED from the rows it
+  // projects (see billingMode / setBillingMode), so it can never disagree with
+  // what the sampler, the gate and the SQL triggers actually read.
+  'billing.mode': { type: 'string', default: 'shadow', category: 'billing', validate: validateBillingMode, description: 'off = nothing is metered. shadow = everything is metered (compute, disk while running and stopped, volumes, volume snapshots, requests) and no balance is touched. live = balances are debited, spend-increasing requests 402 at $0, running sandboxes are stopped (never deleted) after 60 minutes negative, and auto top-up and promo codes are on. Admins and internal orgs are always exempt.' },
   // One-time signup grant so a fresh org can evaluate before paying. Granted
   // ONLY by the signup personal-org hook (auth/index.ts user.create.after) —
   // deliberately NEVER on POST /v1/auth/orgs, which would let one account farm
@@ -770,147 +851,19 @@ export const REGISTRY: Record<string, CfgDef> = {
   // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
   // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
   'billing.trial_credit_usd': { type: 'number', default: 10, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
-  // ── milestone credit grants + tier-upgrade engine (tierUpgrade.ts) ─────────
-  // One-time bonus credit for reaching a milestone (the Daytona-style "free money
-  // on the way in"). Bonus → recorded with NULL cash, so it NEVER counts toward
-  // the cash-based tier rungs. Granted once per org (idempotency key
-  // milestone:<name>:<orgId>) and only while flags.tier_auto_upgrade is on.
-  // 0 = that milestone grants nothing. Signup's grant stays on trial_credit_usd.
-  'billing.grant_email_verified_usd': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time bonus credit (USD) the first time an org owner verifies their email. Bonus (records no cash, so it cannot climb a paid tier). 0 = disabled. Only while flags.tier_auto_upgrade is on.' },
-  'billing.grant_card_linked_usd':    { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time bonus credit (USD) the first time an org saves a payment card. Bonus (records no cash). 0 = disabled. Only while flags.tier_auto_upgrade is on.' },
-  // enforce = the evaluator mutates limits.org_overrides. observe = it only logs
-  // the decision to billing_tier_grants (a dry-run). Anything != 'observe' is
-  // treated as enforce (default-safe).
-  'billing.tier_upgrade_mode': { type: 'string', default: 'enforce', category: 'billing', description: 'How auto tier-upgrades apply: "enforce" (default) changes the org\'s limits; "observe" only records the decision to billing_tier_grants without changing limits (dry-run). Ignored while flags.tier_auto_upgrade is off.', validate: validateTierMode },
-  // Reconcile-to-qualification vs strict upgrades-only. true (default, SECURE) =
-  // an org is always set to the highest rung it CURRENTLY qualifies for, so a
-  // refund / chargeback / card-removal that revokes a condition re-qualifies its
-  // AUTO tier back down (never below the free floor, never a manual tier). false =
-  // literal upgrades-only: a tier, once earned, is never lowered even if the cash
-  // that bought it is clawed back — simpler, but a pay-then-refund keeps the tier
-  // for free, so only set false if you accept that.
-  'billing.tier_reclaim': { type: 'boolean', default: true, category: 'billing', description: 'true (default) = auto tiers reconcile to current qualification (a clawback / removed card can lower an AUTO tier, never below free, never a manual tier). false = upgrades-only (earned tiers never lowered — but pay-then-refund keeps the tier for free). Ignored while flags.tier_auto_upgrade is off.' },
-  // Rollout cutoff for PAID qualification. Automatic tiers deliberately do NOT count
-  // historical spend: only cash paid at/after this timestamp counts toward the paid
-  // rungs (t2+). "" = no cutoff (count all cash — dev/test only). Set it to the
-  // rollout instant in prod so existing orgs stay on their current limits until they
-  // pay NEW money. Milestone bonuses are likewise only granted on new post-rollout
-  // events, never for legacy verified-email / old-card state.
-  'billing.tier_eligibility_started_at': { type: 'string', default: '', category: 'billing', description: 'ISO-8601 timestamp: only credit_ledger cash rows created at/after this count toward paid tier qualification (t2+). "" = no cutoff (all cash counts — use only in dev). Set to the rollout instant so historical purchases never auto-promote existing orgs. Ignored while flags.tier_auto_upgrade is off.', validate: validateEligibilityStartedAt },
-  // The upgrade ladder. rank orders the rungs (higher = better); tier names a key
-  // in limits.tiers. requires: emailVerified (owner), savedCard (card on file),
-  // cashPaidCents (net REAL cash in cents), window 'cumulative' (all-time) |
-  // 'rolling30d'. An org gets the highest rank whose requires are ALL met.
-  'billing.tier_ladder': { type: 'json', default: [
-    { tier: 'free', rank: 0, requires: {} },
-    { tier: 't1',   rank: 1, requires: { emailVerified: true } },
-    { tier: 't2',   rank: 2, requires: { emailVerified: true, savedCard: true, cashPaidCents: 2500,   window: 'cumulative' } },
-    { tier: 't3',   rank: 3, requires: { cashPaidCents: 50000,  window: 'cumulative' } },
-    { tier: 't4',   rank: 4, requires: { cashPaidCents: 200000, window: 'rolling30d' } },
-  ], category: 'billing', description: 'Automatic tier-upgrade ladder: [{tier,rank,requires:{emailVerified?,savedCard?,cashPaidCents?,window?}}]. tier must be a key in limits.tiers (a rung with no bundle is safely skipped). An org receives the highest rank whose requires are all satisfied (net real cash only — promo/bonus never counts). window: cumulative | rolling30d. Ignored while flags.tier_auto_upgrade is off. Validated: unique tiers, unique integer ranks, non-negative cash, valid window.', validate: validateTierLadder },
-  // Dashboard warning threshold. The banner is only shown when enforcement is
-  // on — with it off a "low credits" warning would threaten consequences that
-  // don't exist.
-  'billing.low_balance_warn_usd': { type: 'number', default: 5, min: 0, max: 10000, category: 'billing', description: 'Dashboard shows the low-credit warning banner when an org balance falls below this (USD). Only shown while flags.billing_enforced is on. 0 = warn only once the balance is exhausted.' },
-  // How long a balance may sit below zero before the reconciler stops the
-  // org's running sandboxes (stop, never delete — disk is kept and the boxes
-  // restart after a top-up). The grace exists because debits land on a 60s
-  // sampling cadence: a box legitimately runs a little past $0.
-  // BOUNDED (0..10080 = 7 days): the reaper's grace window. Unbounded, a typo
-  // could park it far enough out that no negative org is ever stopped.
-  // HOW FAR BEHIND A SANDBOX MAY FALL BEFORE THE EXCESS IS WRITTEN OFF.
-  //
-  // The sampler bills at most MAX_SAMPLE_SECS (900) per sandbox per cycle, and
-  // the watermark now advances only to the instant actually billed, so a backlog
-  // DRAINS at roughly 15x wall-clock instead of being forgiven. That is the right
-  // default — the alternative destroyed 9.5% of revenue under ordinary peak load
-  // — but an unbounded catch-up is its own hazard: a fleet that stopped settling
-  // for a month would eventually present one customer with a month of arrears in
-  // a single invoice, for usage they were never charged for as it happened.
-  //
-  // So the catch-up is bounded. Anything older than this is skipped: the
-  // watermark jumps over it, the seconds are NOT billed, and every one of them is
-  // counted into platinum_billing_forgiven_secs_total and logged with the sandbox
-  // id. The loss is explicit and alarmed rather than silent and structural, which
-  // is the whole difference from the behaviour this replaces.
-  //
-  // 24h is deliberately far outside normal operation: at a 15x drain rate a
-  // sandbox only reaches it if settlement has been broken for over a day, at
-  // which point billing a day-and-a-half lump is a decision somebody should make
-  // knowingly. 0 disables the write-off entirely (unbounded catch-up).
-  // WHAT AN EXPIRED SPEND-LIMIT VERDICT MEANS. See spendGatePolicy.ts for the
-  // full argument; in short, the gate caches a per-org verdict for 10 minutes
-  // and then discards it, which means a sweep that stops completing silently
-  // stops enforcing every limit it was computing. 'open' is the shipped
-  // behaviour and stays the default; 'last_known' keeps serving the last
-  // computed verdict instead, so an org already found over its limit is not
-  // un-blocked by the evaluator falling behind.
-  // HOW LONG ONE SETTLEMENT MAY PIN AN ORG'S WALLET ROW.
-  //
-  // The sampler debits every org in a batch inside one transaction, so the first
-  // org's credit_accounts row is locked until COMMIT: measured 679 ms at 500
-  // orgs and 942 ms at 1,000. Live request settlement runs with
-  // lock_timeout = '500ms', so past that it dies 55P03 and rolls back, and its
-  // backlog lives in process memory. At production's 13.75 ms round trip the
-  // crossover is ~18 orgs, because each debit is three statements and each pays
-  // the RTT — hence the default of 16.
-  //
-  // Lower = shorter lock hold, more commits. 0 = one transaction per batch, the
-  // behaviour before this knob existed.
-  'billing.settle_orgs_per_tx': { type: 'number', default: 16, min: 0, max: 100000, category: 'billing', description: 'Maximum organizations one uptime-settlement transaction may debit, and therefore how long it pins the first one\'s credit_accounts row. Bounds the window in which live request settlement (lock_timeout 500ms) is evicted. 0 = no chunking (one transaction per batch).' },
-  // How long a settlement waits for a row lock before giving up on its chunk.
-  // Without a bound the sampler blocks indefinitely behind any other writer of
-  // the same row while HOLDING everything it has already locked, so one stuck
-  // row freezes the batch. 2s is far above the ~20ms a healthy chunk needs and
-  // far below the cycle.
-  'billing.settle_lock_timeout_ms': { type: 'number', default: 2000, min: 100, max: 30000, category: 'billing', description: 'Milliseconds one uptime-settlement transaction waits for a row lock before deferring that chunk to the next cycle (55P03). Bounds how long a single contended row can freeze the sampler.' },
-  'billing.spend_limit_stale_policy': { type: 'string', default: 'open', category: 'billing', description: "What the spend-limit gate answers once a cached verdict is older than 10 minutes: 'open' (discard it, block nobody — the shipped behaviour) or 'last_known' (keep serving the last verdict, so an org already found OVER its limit stays blocked). Never invents a block: an org the evaluator never found over is never blocked under either setting.", validate: (v: unknown) => (v === 'open' || v === 'last_known') ? null : "must be 'open' or 'last_known'" },
-  'billing.max_arrears_secs': { type: 'number', default: 86400, min: 0, max: 2592000, category: 'billing', description: 'Seconds of unsettled usage a sandbox may accumulate before the excess is WRITTEN OFF instead of billed. Bounds how large a catch-up invoice can get after a settlement outage. Every forgiven second is counted in platinum_billing_forgiven_secs_total and logged. 0 = never write off (unbounded catch-up).' },
-  'billing.negative_grace_minutes': { type: 'number', default: 60, min: 0, max: 10080, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
-  // Pilot-rollout scope for enforcement. Non-empty = ONLY these org ids are
-  // enforced (gated + debited + reaped); everyone else stays metering-only.
-  // Empty [] = enforcement applies to all orgs. Lets real-money enforcement
-  // roll out org-by-org instead of a cluster-wide flip.
-  'billing.volume_gib_hour_micros':          { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored Volume GiB-hour. v1 volumes meter unique stored bytes; legacy rows meter provisioned capacity.', validate: validateMicrosPrice('per GiB-hour') },
-  'billing.volume_snapshot_gib_hour_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored legacy Volume snapshot GiB-hour.', validate: validateMicrosPrice('per GiB-hour') },
-  'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.', validate: validateOrgIdList },
-  // ── auto top-up (autoTopup.ts) ───────────────────────────────────────────
-  // Master kill switch for the off-session recharge sweep. DEFAULT OFF, and that
-  // is deliberate: credit_accounts.auto_topup_enabled rows already exist in
-  // production from the period when the setting was stored but inert, so flipping
-  // this on immediately starts charging cards that those orgs opted into under a
-  // UI that never charged them. Announce, then enable.
-  'flags.auto_topup': { type: 'boolean', default: false, category: 'flags', description: 'Off-session auto top-up sweep. ON = orgs with auto_topup_enabled, a saved card and a balance below their threshold are charged automatically (top-up-to-target). OFF = settings are stored but never acted on. WARNING: orgs opted in while the feature was inert — announce before enabling.' },
-  'billing.auto_topup_min_amount_usd': { type: 'number', default: 5, min: 1, max: 100000, category: 'billing', description: 'Smallest auto top-up amount a customer may configure (USD).' },
-  'billing.auto_topup_max_amount_usd': { type: 'number', default: 2000, min: 1, max: 100000, category: 'billing', description: 'Largest auto top-up amount a customer may configure (USD).' },
-  // Runaway guards. Even with top-up-to-target semantics and the one-in-flight DB
-  // index, a pathological usage spike could legitimately re-trigger repeatedly;
-  // these bound the blast radius in money and in attempts per day.
-  'billing.auto_topup_daily_cap_usd': { type: 'number', default: 2000, min: 0, max: 1000000, category: 'billing', description: 'Maximum total auto top-up charged to one org in a rolling 24h. 0 = no cap. Charges are CLAMPED to the remaining headroom; auto top-up is suspended only once the headroom cannot fund a minimum top-up. Keep this >= billing.auto_topup_max_amount_usd, or an org configuring the max amount can never top up at all.' },
-  'billing.auto_topup_max_attempts_per_day': { type: 'number', default: 6, min: 1, max: 100, category: 'billing', description: 'Maximum auto top-up ATTEMPTS (successful or not) per org in a rolling 24h.' },
-  // The customer sets a threshold and a TARGET ("bring my balance to $Y"), not an
-  // amount to add. This is the minimum distance between them: too small a gap
-  // means the balance re-crosses the threshold almost immediately and the org
-  // churns through attempts and card-issuer velocity limits for pennies.
-  'billing.auto_topup_min_gap_usd': { type: 'number', default: 10, min: 1, max: 100000, category: 'billing', description: 'Minimum difference between the auto top-up threshold and the target balance (USD). The target must be at least this much higher than the threshold.' },
-  'billing.auto_topup_cooldown_minutes': { type: 'number', default: 15, min: 1, max: 1440, category: 'billing', description: 'Minimum minutes between auto top-up attempts for one org, measured from the last attempt regardless of outcome.' },
-  // How long an unpaid Checkout quote (billing_orders row) stays claimable before
-  // it is marked expired. Stripe sessions themselves expire at 24h; the extra
-  // margin covers the async-settlement rails.
-  'billing.order_ttl_hours': { type: 'number', default: 72, min: 1, max: 720, category: 'billing', description: 'Hours an unpaid purchase quote stays valid before being marked expired.' },
-  // ── invoices (billingInvoices.ts) ────────────────────────────────────────
-  // Ask Stripe to issue a real, numbered invoice (PDF + hosted page) for every
-  // credit purchase. Purely a document: the grant still comes from the frozen
-  // quote in billing_orders, and the invoice.* webhook events never move money.
-  // ON by default — a customer who paid is entitled to the paperwork.
-  'flags.purchase_invoices': { type: 'boolean', default: true, category: 'flags', description: 'Issue a Stripe invoice (numbered, PDF + hosted page) for each credit purchase. OFF = Checkout collects payment with no invoice document; grants are unaffected either way.' },
-  // Charge auto top-ups THROUGH an invoice (create → finalize → pay) instead of a
-  // bare off-session PaymentIntent, so an automatic recharge produces the same
-  // paperwork a manual purchase does. DEFAULT OFF: this is the live money path,
-  // and the invoice route is three Stripe calls where the PaymentIntent route is
-  // one. Each attempt records which route charged it (topup_attempts.charge_mode),
-  // so flipping this cannot confuse the reaper about an attempt already in flight.
-  'flags.topup_invoices': { type: 'boolean', default: false, category: 'flags', description: 'Charge auto top-ups via a Stripe invoice (create → finalize → pay) so each recharge gets a numbered PDF. OFF = the off-session PaymentIntent path. Only affects attempts started after the flip; in-flight attempts settle on the route that created them.' },
+  // ── billing: rows owned by code (internal) ─────────────────────────────
+  // Projected by setBillingMode. Kept as rows because SQL reads them; see
+  // PROJECTED_POLICY. Never listed by the admin API and never writable through it.
+  'flags.billing_enforced': { type: 'boolean', default: false, category: 'flags', description: 'Prepaid-credit enforcement, projected from billing.mode (true only in live). ON = the 60s sampler debits balances, create/start/resume/restore/clone/fork 402 at balance <= 0 (billingGate.ts), and the reconciler stops running sandboxes once a balance has been negative longer than the grace window. OFF = metering only (legacy). Admins and internal orgs (bauth_organization.metadata.internal=true) are exempt;', internal: true },
+  'billing.volume_gib_hour_micros':          { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored Volume GiB-hour. Projected from PROJECTED_POLICY; read by volume billing through its epoch snapshot.', validate: validateMicrosPrice('per GiB-hour'), internal: true },
+  'billing.volume_snapshot_gib_hour_micros': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'µ$ per stored legacy Volume snapshot GiB-hour. Projected from PROJECTED_POLICY.', validate: validateMicrosPrice('per GiB-hour'), internal: true },
+  'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Legacy pilot scope for enforcement. Projected from billing.mode as [] (every org except admins and internal orgs).', validate: validateOrgIdList, internal: true },
+  // Rollout cutoff for PAID qualification: only cash paid at/after it counts
+  // toward the paid rungs (t2+), so turning auto tiers on never promotes an org
+  // for money it paid before. "" = no cutoff (dev/test only).
+  'billing.tier_eligibility_started_at': { type: 'string', default: '', category: 'billing', description: 'ISO-8601 timestamp: only credit_ledger cash rows created at/after this count toward paid tier qualification (t2+). "" = no cutoff (all cash counts — use only in dev). Stamped automatically the first time flags.tier_auto_upgrade is turned on, so historical purchases never auto-promote existing orgs. Ignored while flags.tier_auto_upgrade is off.', validate: validateEligibilityStartedAt, internal: true },
+  // Which BILLING_POLICY_VERSION last wrote the projected rows. See syncBillingPolicyRows.
+  'billing.policy_version': { type: 'number', default: 0, min: 0, max: 1e9, category: 'billing', description: 'Internal: the policy version that last projected the billing rows.', internal: true },
   // ── placement / regions ──────────────────────────────────────────────────
   // The public↔datacenter map used both for scheduling and for the region a user
   // picks. Users only ever see/select the PUBLIC region; a host self-reports a raw
@@ -1025,6 +978,8 @@ export const K = {
   MAX_RETENTION_DAYS: 'limits.max_retention_days',
   AUDIT_MAX_ROWS:     'limits.audit_max_rows',
   AUDIT_MAX_AGE_DAYS: 'limits.audit_max_age_days',
+  BILLING_MODE:     'billing.mode',
+  BILLING_POLICY_VERSION: 'billing.policy_version',
   BILLING_ENFORCED: 'flags.billing_enforced',
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
@@ -1263,7 +1218,23 @@ export function configLoaded(): boolean { return everLoaded; }
 /** Test seam: drive the never-loaded state without a database. */
 export function __setConfigLoadedForTest(v: boolean): void { everLoaded = v; }
 
+// Test seam for BILLING_POLICY: tests that exercise a rail (a zero arrears
+// window, a one-org settlement chunk) override the constant for the process.
+const policyOverrides = new Map<string, PolicyValue>();
+export function __setPolicyForTest(key: string, value: PolicyValue): void {
+  if (!(key in BILLING_POLICY)) throw new Error(`not a billing policy key: ${key}`);
+  policyOverrides.set(key, value);
+}
+export function __resetPolicyForTest(): void { policyOverrides.clear(); }
+
+/** Is this key a code-owned billing constant (not a stored config row)? */
+export function isBillingPolicyKey(key: string): boolean { return key in BILLING_POLICY; }
+
 function effective(key: string): number | boolean | string | object {
+  if (policyOverrides.has(key)) return policyOverrides.get(key)!;
+  const policy = BILLING_POLICY[key];
+  if (policy !== undefined) return typeof policy === 'function' ? policy() : policy;
+  if (key === K.BILLING_MODE) return billingMode();
   const def = REGISTRY[key];
   if (!def) throw new Error(`config: unknown key '${key}' (not in REGISTRY)`); // programmer error; keys are constants
   return cache.has(key) ? (cache.get(key) as any) : def.default;
@@ -1598,18 +1569,30 @@ export function orgMaxApps(orgId: string): number {
 }
 
 // For the admin GET — every key with its effective value, default, and source.
+// Internal keys are absent: they are owned by code, not operators. billing.mode
+// is derived from the rows it projects, so its source is 'derived' and it has
+// no override to reset.
 export function effectiveConfig() {
-  return Object.entries(REGISTRY).map(([key, def]) => ({
-    key,
-    category: def.category,
-    type: def.type,
-    description: def.description,
-    default: def.default,
-    value: cache.has(key) ? cache.get(key) : def.default,
-    source: cache.has(key) ? 'db' : 'default',
-    ...(def.min !== undefined ? { min: def.min } : {}),
-    ...(def.max !== undefined ? { max: def.max } : {}),
-  }));
+  return Object.entries(REGISTRY).filter(([, def]) => !def.internal).map(([key, def]) => {
+    const derived = key === K.BILLING_MODE;
+    return {
+      key,
+      category: def.category,
+      type: def.type,
+      description: def.description,
+      default: def.default,
+      value: derived ? billingMode() : cache.has(key) ? cache.get(key) : def.default,
+      source: derived ? 'derived' : cache.has(key) ? 'db' : 'default',
+      ...(def.min !== undefined ? { min: def.min } : {}),
+      ...(def.max !== undefined ? { max: def.max } : {}),
+    };
+  });
+}
+
+/** May an operator write this key through the admin API? */
+export function isOperatorKey(key: string): boolean {
+  const def = REGISTRY[key];
+  return !!def && !def.internal;
 }
 
 export type OrgOverridePatch = {
@@ -2027,6 +2010,10 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   if (!def) throw new Error(`unknown config key: ${key}`);
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
+  if (key === K.BILLING_MODE) {
+    const r = await setBillingMode(value as BillingMode, updatedBy);
+    return { old: r.old, value: r.value };
+  }
   refuseFreeformCutover(key, updatedBy);
   refuseCrossRegionPairedEdit(key);
   let old = cache.has(key) ? cache.get(key) : def.default;
@@ -2056,6 +2043,16 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
         old = now.mode;
         reanchored = await reanchorIfMeteringResumes(tx, key, now.mode, value, updatedBy);
       }
+      await tx.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
+    });
+  } else if (key === K.TIER_AUTO_UPGRADE && value === true) {
+    // The cash cutoff is stamped by the switch itself, in the same transaction,
+    // so turning auto tiers on can never promote an org for money it paid
+    // before. See stampTierEligibilityOnce for why it is stamped only once.
+    await dbGlobal.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${K.TIER_ELIGIBILITY_STARTED_AT}))`);
+      await stampTierEligibilityOnce(tx, updatedBy);
       await tx.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
         .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
     });
@@ -2158,6 +2155,9 @@ export async function mergeJsonConfig(
 export async function resetConfig(key: string, _updatedBy: string): Promise<void> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
+  if (key === K.BILLING_MODE) {
+    throw new Error(`${K.BILLING_MODE} has no override to reset: it is derived from the rows it sets. Choose off, shadow or live.`);
+  }
   refuseCrossRegionPairedEdit(key);
   // A RESET IS A WRITE. It was not going through either refusal, so
   // `DELETE /internal/admin/config/billing.compact_read_from` -- the ordinary
@@ -2197,6 +2197,247 @@ export async function resetConfig(key: string, _updatedBy: string): Promise<void
     `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
   await loadConfig();
   cache.delete(key);   // the override is gone; the writer must read the default now
+}
+
+// ── billing.mode: the one billing switch ─────────────────────────────────
+//
+// off    = write_mode 'disabled', enforcement off.
+// shadow = metering on, enforcement off: everything is metered, nothing debited.
+// live   = metering on, enforcement on.
+//
+// The mode is READ from the rows it writes rather than stored beside them, so
+// it cannot disagree with what the sampler, the gate, the reaper and the SQL
+// triggers act on. Every row it touches keeps its old key on purpose: the fence
+// and volume-billing triggers read them in SQL, and an older colour of a
+// blue-green deploy reads flags.billing_enforced, so an old process sees the
+// same enforcement as a new one instead of silently running unenforced.
+
+/** The billing mode in effect, derived from the projected rows. */
+export function billingMode(): BillingMode {
+  if (cfgBool(K.BILLING_ENFORCED)) return 'live';
+  return String(cfgString(K.BILLING_WRITE_MODE)) === 'disabled' ? 'off' : 'shadow';
+}
+
+type Ex = { execute: (q: any) => Promise<any> };
+
+/** Same jsonb text a reader sees through `value #>> '{}'`. */
+const rowText = (v: unknown) => (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v);
+const unquote = (raw: unknown) => {
+  const t = String(raw ?? '').trim();
+  return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1) : t;
+};
+
+async function upsertRow(tx: Ex, key: string, value: unknown, updatedBy: string): Promise<void> {
+  await tx.execute(sql`
+    INSERT INTO app_config (key, value, updated_by, updated_at)
+    VALUES (${key}, ${JSON.stringify(value)}::jsonb, ${updatedBy}, now())
+    ON CONFLICT (key) DO UPDATE
+      SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`);
+}
+
+/**
+ * Bring PROJECTED_POLICY's rows to this build's values, writing only the ones
+ * that differ (each write records a volume-billing epoch, so a no-op write is
+ * not free). An absent row counts as its registry default. Returns the keys
+ * written. Skips everything when a NEWER build has already projected.
+ */
+async function projectPolicyRows(tx: Ex, updatedBy: string): Promise<string[]> {
+  const keys = [...Object.keys(PROJECTED_POLICY), K.BILLING_POLICY_VERSION];
+  const rows = await tx.execute(sql`
+    SELECT key, value #>> '{}' AS txt FROM app_config WHERE key = ANY(${'{' + keys.join(',') + '}'}::text[])
+  `) as Array<{ key: string; txt: string | null }>;
+  const stored = new Map(rows.map((r) => [r.key, unquote(r.txt)]));
+  const storedVersion = Number(stored.get(K.BILLING_POLICY_VERSION) ?? 0);
+  if (Number.isFinite(storedVersion) && storedVersion > BILLING_POLICY_VERSION) return [];
+  const written: string[] = [];
+  for (const [key, want] of Object.entries(PROJECTED_POLICY)) {
+    const have = stored.has(key) ? stored.get(key)! : rowText(REGISTRY[key].default);
+    if (have === rowText(want)) continue;
+    await upsertRow(tx, key, want, updatedBy);
+    written.push(key);
+  }
+  if (storedVersion !== BILLING_POLICY_VERSION) await upsertRow(tx, K.BILLING_POLICY_VERSION, BILLING_POLICY_VERSION, updatedBy);
+  return written;
+}
+
+/**
+ * Which write mode metering resumes into when leaving 'off'.
+ *
+ * Before a cutover there are no segment readers, so 'events'. After one,
+ * 'accumulators' if the full readiness gate passes right now, else 'dual' —
+ * which is always readable — and promoteMeteringIfReady moves it on once the
+ * segment writers have been seen again. The attempt runs in a savepoint so a
+ * refusal leaves the transaction usable.
+ */
+async function resumeWriteMode(tx: Ex, now: BoundaryNow): Promise<BillingWriteMode> {
+  if (now.text === '') return 'events';
+  await tx.execute(sql`SAVEPOINT pt_mode_resume`);
+  try {
+    await refuseUnreadableWriteMode(K.BILLING_WRITE_MODE, 'accumulators', now, tx);
+    await tx.execute(sql`RELEASE SAVEPOINT pt_mode_resume`);
+    return 'accumulators';
+  } catch {
+    await tx.execute(sql`ROLLBACK TO SAVEPOINT pt_mode_resume`);
+    return 'dual';
+  }
+}
+
+export const GO_LIVE_TOPUP_REASON = 'billing went live: re-enable auto top-up to confirm';
+
+export type BillingModeChange = {
+  old: BillingMode; value: BillingMode; writeMode: BillingWriteMode;
+  projected: string[]; topupsSuspended: number;
+};
+
+/**
+ * Set the billing mode. One transaction under the billing-config lock: the
+ * write-mode transition goes through the same refusals and resume re-anchor as
+ * before, the projected rows follow, then enforcement.
+ *
+ * GOING LIVE PAUSES THE AUTO TOP-UPS THAT WOULD CHARGE AT ONCE. Customers could
+ * save a card and a threshold while charging was inert, and a balance already
+ * under that threshold would be charged on the very next sweep. Those accounts
+ * are suspended with a reason the customer sees; one click re-arms them.
+ */
+export async function setBillingMode(target: BillingMode, updatedBy: string): Promise<BillingModeChange> {
+  const bad = validateBillingMode(target);
+  if (bad) throw new Error(`invalid value for ${K.BILLING_MODE}: ${bad}`);
+  refuseCrossRegionPairedEdit(K.BILLING_WRITE_MODE);
+  let change!: BillingModeChange;
+  let reanchored: string | null = null;
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '30s'`);
+    const now = (await lockBillingConfig(tx))!;
+    const [e] = await tx.execute(sql`
+      SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.BILLING_ENFORCED}
+    `) as Array<{ txt: string | null }>;
+    const wasLive = unquote(e?.txt) === 'true';
+    const old: BillingMode = wasLive ? 'live' : now.mode === 'disabled' ? 'off' : 'shadow';
+
+    const from = now.mode as BillingWriteMode;
+    let writeMode: BillingWriteMode = from;
+    if (target === 'off') writeMode = 'disabled';
+    else if (from === 'disabled') writeMode = await resumeWriteMode(tx, now);
+    if (writeMode !== from) {
+      // 'accumulators' was just proven by resumeWriteMode in this transaction.
+      if (writeMode !== 'accumulators') await refuseUnreadableWriteMode(K.BILLING_WRITE_MODE, writeMode, now, tx);
+      reanchored = await reanchorIfMeteringResumes(tx, K.BILLING_WRITE_MODE, from, writeMode, updatedBy);
+      await upsertRow(tx, K.BILLING_WRITE_MODE, writeMode, updatedBy);
+    }
+
+    const projected = await projectPolicyRows(tx, updatedBy);
+
+    const live = target === 'live';
+    // Written only on a change: the reaper anchors its grace clock on this
+    // row's updated_at, so going live starts every org's grace fresh.
+    if (live !== wasLive) await upsertRow(tx, K.BILLING_ENFORCED, live, updatedBy);
+
+    let topupsSuspended = 0;
+    if (live && !wasLive) {
+      const r = await tx.execute(sql`
+        UPDATE credit_accounts
+           SET auto_topup_suspended_at = now(),
+               auto_topup_suspended_reason = ${GO_LIVE_TOPUP_REASON},
+               updated_at = now()
+         WHERE auto_topup_enabled
+           AND auto_topup_suspended_at IS NULL
+           AND auto_topup_payment_method_id IS NOT NULL
+           AND auto_topup_threshold_micros IS NOT NULL
+           AND balance_micros < auto_topup_threshold_micros
+        RETURNING org_id
+      `) as unknown[];
+      topupsSuspended = r.length;
+    }
+    change = { old, value: target, writeMode, projected, topupsSuspended };
+  });
+  if (reanchored != null) console.log(`[billing] metering resumed into '${change.writeMode}': ` +
+    `recorded lazy resume epoch ${reanchored}; the disabled period is not billed`);
+  console.log(`[billing] mode ${change.old} -> ${change.value} by ${updatedBy}` +
+    (change.projected.length ? `; projected ${change.projected.join(', ')}` : '') +
+    (change.topupsSuspended ? `; paused ${change.topupsSuspended} auto top-up(s) that would have charged at once` : ''));
+  await loadConfig();
+  return change;
+}
+
+/**
+ * Boot: bring the projected rows to this build's policy (e.g. a new volume
+ * price ships with a deploy). Home region only — app_config is global and the
+ * lock is the billing-config lock. Never throws: a failure leaves the rows as
+ * they were, which is what the previous build was already running on.
+ */
+export async function syncBillingPolicyRows(): Promise<void> {
+  if (GLOBAL_DB_IS_SEPARATE && !isHomeRegion()) return;
+  try {
+    let written: string[] = [];
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+      await lockBillingConfig(tx);
+      written = await projectPolicyRows(tx, `billing.policy:v${BILLING_POLICY_VERSION}`);
+    });
+    if (written.length) {
+      console.log(`[billing] policy v${BILLING_POLICY_VERSION}: projected ${written.join(', ')}`);
+      await loadConfig();
+    }
+  } catch (e: any) {
+    console.warn(`[billing] policy sync failed (${e?.message ?? e}); rows unchanged`);
+  }
+}
+
+/**
+ * Move metering from 'dual' to 'accumulators' once that is provably safe.
+ *
+ * 'dual' is a transition, not a destination: it is where metering resumes when
+ * the segment writers have not been seen recently, and it costs a second write
+ * per settlement. With no operator knob for the write mode any more, this is
+ * what finishes the transition. It is the same refusal an operator's write went
+ * through, under the same lock, so it promotes exactly when a manual switch
+ * would have been accepted and never otherwise.
+ */
+export async function promoteMeteringIfReady(): Promise<boolean> {
+  if (cfgString(K.BILLING_WRITE_MODE) !== 'dual' || cfgString(K.COMPACT_READ_FROM).trim() === '') return false;
+  if (GLOBAL_DB_IS_SEPARATE && !isHomeRegion()) return false;
+  let promoted = false;
+  try {
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL lock_timeout = '2s'`);
+      await tx.execute(sql`SET LOCAL statement_timeout = '30s'`);
+      const now = (await lockBillingConfig(tx))!;
+      if (now.mode !== 'dual' || now.text === '') return;
+      await refuseUnreadableWriteMode(K.BILLING_WRITE_MODE, 'accumulators', now, tx);
+      await upsertRow(tx, K.BILLING_WRITE_MODE, 'accumulators', 'billing.mode:promote');
+      promoted = true;
+    });
+  } catch {
+    return false;   // not ready yet; the next cycle asks again
+  }
+  if (promoted) {
+    console.log("[billing] metering promoted 'dual' -> 'accumulators' (readiness gate passed)");
+    await loadConfig();
+  }
+  return promoted;
+}
+
+/**
+ * Stamp the paid-tier cash cutoff the first time auto tiers are turned on.
+ *
+ * ONCE, and only on a ladder that has never run: with reclaim on, re-stamping on
+ * a later re-enable would stop counting the cash every existing paid tier rests
+ * on and move those orgs back down. So the stamp is written only while the row
+ * is empty AND billing_tier_grants holds no decision at all.
+ */
+async function stampTierEligibilityOnce(tx: Ex, updatedBy: string): Promise<void> {
+  await tx.execute(sql`
+    INSERT INTO app_config (key, value, updated_by, updated_at)
+    SELECT ${K.TIER_ELIGIBILITY_STARTED_AT},
+           to_jsonb(to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+           ${updatedBy}, now()
+     WHERE NOT EXISTS (SELECT 1 FROM app_config
+                        WHERE key = ${K.TIER_ELIGIBILITY_STARTED_AT}
+                          AND btrim(btrim(coalesce(value #>> '{}', ''), '"')) <> '')
+       AND NOT EXISTS (SELECT 1 FROM billing_tier_grants)
+    ON CONFLICT (key) DO UPDATE
+      SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at`);
 }
 
 // ── the billing write mode, as a snapshot ──────────────────────────────────

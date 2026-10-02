@@ -1428,10 +1428,19 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['volMergeFailed', sql`SELECT count(*)::int AS n FROM volume_merge_jobs j
         WHERE j.state = 'failed' AND j.superseded_at IS NULL
           AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
-    // A deleted volume's jobs never merge and nobody waits on them.
-    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(j.created_at))::int, 0) AS n
-        FROM volume_merge_jobs j WHERE j.state IN ('pending', 'running')
-          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
+    // How long a volume's merge FIFO has gone without progress: since its
+    // oldest waiting job was queued or its last job merged, whichever is
+    // later. A busy volume that keeps merging (a job requeued because head
+    // moved, a batch behind another) is not stuck; a FIFO head that fails
+    // and backs off, or no gateway at all, stops every merge and still
+    // counts. A deleted volume's jobs never merge and nobody waits on them.
+    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(max(EXTRACT(EPOCH FROM now() - GREATEST(w.oldest, d.last_done)))::int, 0) AS n
+        FROM (SELECT j.volume_id, min(j.created_at) AS oldest FROM volume_merge_jobs j
+               WHERE j.state IN ('pending', 'running')
+                 AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)
+               GROUP BY j.volume_id) w
+        LEFT JOIN LATERAL (SELECT max(f.finished_at) AS last_done FROM volume_merge_jobs f
+               WHERE f.volume_id = w.volume_id AND f.state = 'done' AND f.finished_at > w.oldest) d ON true`],
     ['volSweepStaleSec', sql`
       SELECT (CASE WHEN NOT EXISTS (SELECT 1 FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL
                                      AND created_at < now() - make_interval(hours => ${cfg.volSweepStaleHours}))
@@ -1818,7 +1827,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `files overwrite newer versions of the same paths)` });
   if (m.volMergeBacklogAgeSec > cfg.volMergeBacklogMin * 60)
     alerts.push({ key: 'vol_merge_backlog', severity: 'warning', count: Math.round(m.volMergeBacklogAgeSec / 60),
-      message: `a volume merge job has waited ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
+      message: `a volume's merges have made no progress for ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
         + `A lost gateway host is reassigned within a minute, so this is a batch failing and backing off (volume_merge_jobs.error) or no healthy vol-capable host` });
   if (m.volSweepStaleSec > cfg.volSweepStaleHours * 3600)
     alerts.push({ key: 'vol_sweep_stale', severity: 'warning', count: Math.round(m.volSweepStaleSec / 3600),
@@ -2259,6 +2268,14 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   return alerts;
 }
 
+// PT_SOURCE_VERSION reaches this unit through /etc/platinum.env, which the
+// deploy stamps on every roll. A CP the deploy has never touched has no stamp,
+// and "unstamped" in the release is exactly the signal an operator needs then.
+export function alertCronRelease(sourceVersion: string | undefined): string {
+  const v = sourceVersion?.trim();
+  return `alert-cron+${v || 'unstamped'}`;
+}
+
 // The alerting cannot see the DB for a config reason. Same failure class as the
 // DB being down, so it gets the same alert, and it must never be masked by a
 // webhook error.
@@ -2313,7 +2330,13 @@ async function main() {
     process.exit(2);
   }
   // Init here (not at import) so the DSN is read after the env file is loaded.
-  initObservability({ release: 'alert-cron' });
+  // The release carries the deployed build. It used to be the bare constant
+  // 'alert-cron', so an alert could not say which code raised it. PROD
+  // 2026-09-27: us-cp was not yet in CP_HOSTS, so it was still running a
+  // pre-#1256 checkout, and it paged queue_backlog on an archive throttle that
+  // main already ignores. The event looked like a live queue fault, and nothing
+  // in it pointed at the stale box.
+  initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
   try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
