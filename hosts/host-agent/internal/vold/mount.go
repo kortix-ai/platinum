@@ -178,7 +178,13 @@ type Mount struct {
 	// Mount. This one's reports are stale from then on (an "unmounted" from
 	// its drain would park the live mount the reopen just reported).
 	reopened atomic.Bool
-	lastThaw atomic.Int64 // unix nanos
+	// fenced: the control plane refused this generation's commits for good
+	// (a root disk started elsewhere). It commits nothing more.
+	fenced   atomic.Bool
+	// deferSince: when cadence commits started being put off for a guest
+	// writing hard (Policy.SyncBudgetMs). Under commitMu.
+	deferSince time.Time
+	lastThaw   atomic.Int64 // unix nanos
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
 	// lastAlert throttles this mount's unflushed alert (unix nanos).

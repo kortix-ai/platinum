@@ -49,6 +49,12 @@ type Policy struct {
 	WriteBehind bool `json:"writeBehind,omitempty"`
 	// FlushDebounceMs overrides the host's guest-FLUSH debounce when set.
 	FlushDebounceMs int64 `json:"flushDebounceMs,omitempty"`
+	// SyncBudgetMs (a root disk's policy): a cadence commit whose guest sync
+	// took longer than this found a guest writing hard. Freezing it then
+	// would stall its writers behind everything still dirty, so the commit
+	// is put off, for at most MaxDeferMs; explicit commits never wait.
+	SyncBudgetMs int64 `json:"syncBudgetMs,omitempty"`
+	MaxDeferMs   int64 `json:"maxDeferMs,omitempty"`
 }
 
 // VolCapability is the host's volume capability (heartbeat volV). 2 adds
@@ -203,6 +209,9 @@ type IntentReq struct {
 	MountID      string `json:"mountId,omitempty"`
 	CommitID     string `json:"commitId"`
 	BaseCommitID string `json:"baseCommitId"`
+	// Generation is the mount generation this host holds. The control plane
+	// fences a root volume's commits on it.
+	Generation int `json:"generation,omitempty"`
 }
 
 type Intent struct {
@@ -217,6 +226,7 @@ type CommitReq struct {
 	IntentID     string      `json:"intentId"`
 	BaseCommitID string      `json:"baseCommitId"`
 	SubPath      string      `json:"subPath,omitempty"`
+	Generation   int         `json:"generation,omitempty"`
 	ImageSha     string      `json:"imageSha"`
 	IndexSha     string      `json:"indexSha"`
 	SizeBytes    int64       `json:"sizeBytes"`
@@ -449,6 +459,7 @@ var (
 	ErrReadOnly       = coded("read_only_mount", "the mount is read-only")
 	ErrNotFound       = errors.New("vold: mount not found")
 	ErrGenerationGone = coded("generation_gone", "the unflushed generation to reopen is no longer on this host")
+	ErrFenced         = coded("mount_fenced", "this generation of the mount is no longer its writer: the sandbox was started elsewhere")
 	ErrClosed         = errors.New("vold: mount closed")
 	ErrNoIndexer      = errors.New("vold: no index builder configured")
 	ErrStoreDisabled  = errors.New("vold: object storage is not configured")
