@@ -503,6 +503,16 @@ export async function runReapers(): Promise<void> {
   await step('intents-of-deleted-volumes', () => db.execute(sql`
     UPDATE volume_commit_intents i SET state = 'expired', finished_at = now()
       FROM volumes v WHERE v.id = i.volume_id AND i.state = 'active' AND v.deleted_at IS NOT NULL`));
+  // A merge job of a deleted volume never runs (the dispatcher skips the
+  // volume), and a parked one kept paging and pinning its side commit. Both
+  // end as superseded: nothing of a deleted volume is at risk any more.
+  await step('merge-jobs-of-deleted-volumes', () => db.execute(sql`
+    UPDATE volume_merge_jobs j
+       SET state = 'failed', superseded_at = now(), finished_at = COALESCE(j.finished_at, now()),
+           error = CASE j.state WHEN 'pending' THEN 'the volume was deleted before this merge ran' ELSE j.error END
+      FROM volumes v
+     WHERE v.id = j.volume_id AND v.deleted_at IS NOT NULL
+       AND (j.state = 'pending' OR (j.state = 'failed' AND j.superseded_at IS NULL))`));
   await step('temp-volumes', reapTemporaryVolumes);
   await step('lost-hosts', async () => {
     const lost = await db.execute(sql`

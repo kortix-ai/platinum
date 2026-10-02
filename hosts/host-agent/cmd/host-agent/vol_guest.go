@@ -15,6 +15,11 @@ import (
 type volGuest struct{}
 
 type volGuestReq struct {
+	// vol_mount of a read-only view, and vol_apply under it.
+	View bool         `json:"view,omitempty"`
+	Root string       `json:"root,omitempty"`
+	Ops  []volApplyOp `json:"ops,omitempty"`
+
 	Op              string `json:"op"`
 	Serial          string `json:"serial,omitempty"`
 	MountPath       string `json:"mount_path,omitempty"`
@@ -25,7 +30,34 @@ type volGuestReq struct {
 	SHA256 string `json:"sha256,omitempty"`
 }
 
+// volApplyOp is one file change vol_apply makes under a view path (see the
+// in-VM agent's vol.go): rm, mkdir, symlink, rename a staged file over path,
+// or sqlite: bring a SQLite database and its sidecars to a staged version.
+type volApplyOp struct {
+	Op      string `json:"op"`
+	Path    string `json:"path"`
+	From    string `json:"from,omitempty"`
+	Target  string `json:"target,omitempty"`
+	Mode    uint32 `json:"mode,omitempty"`
+	UID     int    `json:"uid,omitempty"`
+	GID     int    `json:"gid,omitempty"`
+	MtimeNs int64  `json:"mtime_ns,omitempty"`
+
+	// sqlite only (see the in-VM agent's volApplySQLite).
+	Old     string  `json:"old,omitempty"`
+	Sides   []int64 `json:"sides,omitempty"`
+	Plain   bool    `json:"plain,omitempty"`
+	Exact   bool    `json:"exact,omitempty"`
+	Wal     string  `json:"wal,omitempty"`
+	Journal string  `json:"journal,omitempty"`
+}
+
 type volGuestResp struct {
+	// ViewPath: the private path behind a read-only view (vol_mount).
+	ViewPath string `json:"view_path,omitempty"`
+	// Results: one per vol_apply op, "" when it was done.
+	Results []string `json:"results,omitempty"`
+
 	OK      bool          `json:"ok"`
 	Error   string        `json:"error,omitempty"`
 	Stderr  string        `json:"stderr,omitempty"`
@@ -113,7 +145,7 @@ func (volGuest) Thaw(ctx context.Context, sandboxID, serial string) error {
 }
 
 func (volGuest) Mount(ctx context.Context, sandboxID string, m vold.GuestMountReq) (string, error) {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly}, 20*time.Second)
+	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly, View: m.View}, 20*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -156,4 +188,40 @@ func (volGuest) Sync(ctx context.Context, sandboxID, serial string) error {
 		return volGuestErr("vol_sync", r)
 	}
 	return nil
+}
+
+// MountView is Mount that also returns the view path when the guest shows
+// the mount as a read-only view ("" when it mounted the disk in place: a view
+// was not asked for, or the guest's agent predates views).
+func (volGuest) MountView(ctx context.Context, sandboxID string, m vold.GuestMountReq) (dev, view string, err error) {
+	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly, View: m.View}, 20*time.Second)
+	if err != nil {
+		return "", "", err
+	}
+	if !r.OK {
+		return "", "", volGuestErr("vol_mount", r)
+	}
+	return r.Device, r.ViewPath, nil
+}
+
+// Apply runs file changes under a view path, in order. It returns one result
+// per op: "" when done, else the guest's reason.
+func (volGuest) Apply(ctx context.Context, sandboxID, root string, ops []volApplyOp) ([]string, error) {
+	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_apply", Root: root, Ops: ops}, 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if !r.OK {
+		return nil, volGuestErr("vol_apply", r)
+	}
+	if len(r.Results) != len(ops) {
+		return nil, fmt.Errorf("guest vol_apply: %d results for %d ops", len(r.Results), len(ops))
+	}
+	return r.Results, nil
+}
+
+// volGuestMountReq is the guest mount of a mount on its device: a read-only
+// drive-mode mount is a view when its device takes writes.
+func volGuestMountReq(mountPath string, readOnly, view bool, d vold.Device) vold.GuestMountReq {
+	return vold.GuestMountReq{Serial: d.Serial, MountPath: mountPath, ReadOnly: readOnly, View: readOnly && view && !d.ReadOnly}
 }

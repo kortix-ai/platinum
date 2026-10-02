@@ -32,6 +32,7 @@ The harness reads `../.rig.env` (CP port, API key, admin token, org, S3) and `..
 | c14 | 15.14 | commit.json for every commit, and the S3 head rule equals the API head |
 | rw-* | design Test plan | model store, checkpoint+resume across hosts, shared dataset, 4-agent swarm, SQLite |
 | rt-* | red-team findings | poisoned merge job in a batch, S3 blip during merges, restore/fork/tag of swept commits, crafted dirents, pause with a failed freeze, clean reboot with an unflushed mount (`GV_CHAOS_REBOOT=1`), stale and gone generations, a template without volume support. Some read or simulate rows in the rig database (`GV_DB_URL`) |
+| tt01 | drive-mode torture | 6-10 sandboxes on both hosts share one drive volume (RW, RO, subdir) under file churn, hot files, SQLite writers and readers, git repos, a 20k-file tree and a large file, then deliberate conflicts; audits convergence, each writer's folder against its own model, conflict copies, SQLite integrity, git fsck and sync latency (`GV_TT_SANDBOXES`, `GV_TT_SECS`, `GV_TT_CHAOS`, `GV_TT_GIT`; see `scenarios/torture.ts`) |
 
 Concurrency bars (API mix 50 to 500 VUs, commit storm, mount storm) are in `../k6`.
 
