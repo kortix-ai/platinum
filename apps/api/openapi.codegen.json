@@ -2847,6 +2847,91 @@
         }
       }
     },
+    "/v1/volumes/{v}/files/upload/{uploadId}": {
+      "delete": {
+        "operationId": "deleteV1VolumesVFilesUploadUploadId",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "uploadId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "upload_id": {
+                      "type": "string"
+                    },
+                    "cancelled": {
+                      "type": "boolean"
+                    },
+                    "staged_bytes": {
+                      "oneOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "upload_id",
+                    "cancelled"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/tags/{tag}": {
       "delete": {
         "operationId": "deleteV1VolumesVTagsTag",
@@ -4797,6 +4882,183 @@
         }
       }
     },
+    "/v1/volumes/{v}/files/upload": {
+      "get": {
+        "operationId": "getV1VolumesVFilesUpload",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "uploads": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "upload_id": {
+                            "type": "string"
+                          },
+                          "created_at": {
+                            "type": "string"
+                          },
+                          "expires_at": {
+                            "type": "string"
+                          },
+                          "reserved_bytes": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "upload_id",
+                          "created_at",
+                          "expires_at",
+                          "reserved_bytes"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "uploads"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1VolumesVFilesUpload",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "overwrite": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "files": {
+                    "type": "array",
+                    "maxItems": 10000,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "size": {
+                          "type": "integer"
+                        },
+                        "mode": {
+                          "type": "integer"
+                        },
+                        "mtime": {
+                          "type": "integer",
+                          "description": "Unix ms."
+                        },
+                        "blocks": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "sha256 of each 1 MiB chunk of the file, in order; the last may be short."
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "size",
+                        "blocks"
+                      ]
+                    }
+                  },
+                  "dirs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "upload_id": {
+                      "type": "string"
+                    },
+                    "missing": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "expires_at": {
+                      "type": "string"
+                    },
+                    "reserved_bytes": {
+                      "type": "integer",
+                      "description": "Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends."
+                    }
+                  },
+                  "required": [
+                    "upload_id",
+                    "missing",
+                    "expires_at"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/mounts": {
       "get": {
         "operationId": "getV1VolumesVMounts",
@@ -6161,115 +6423,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CommitResult"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized"
-          }
-        }
-      }
-    },
-    "/v1/volumes/{v}/files/upload": {
-      "post": {
-        "operationId": "postV1VolumesVFilesUpload",
-        "parameters": [
-          {
-            "name": "v",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "overwrite": {
-                    "type": "boolean",
-                    "default": false
-                  },
-                  "files": {
-                    "type": "array",
-                    "maxItems": 10000,
-                    "items": {
-                      "type": "object",
-                      "properties": {
-                        "path": {
-                          "type": "string"
-                        },
-                        "size": {
-                          "type": "integer"
-                        },
-                        "mode": {
-                          "type": "integer"
-                        },
-                        "mtime": {
-                          "type": "integer",
-                          "description": "Unix ms."
-                        },
-                        "blocks": {
-                          "type": "array",
-                          "items": {
-                            "type": "string"
-                          },
-                          "description": "sha256 of each 1 MiB chunk of the file, in order; the last may be short."
-                        }
-                      },
-                      "required": [
-                        "path",
-                        "size",
-                        "blocks"
-                      ]
-                    }
-                  },
-                  "dirs": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "upload_id": {
-                      "type": "string"
-                    },
-                    "missing": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
-                    },
-                    "expires_at": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "upload_id",
-                    "missing",
-                    "expires_at"
-                  ]
                 }
               }
             }

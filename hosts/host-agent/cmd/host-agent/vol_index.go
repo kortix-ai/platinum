@@ -153,7 +153,8 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}
-	res := vold.IndexResult{Adopted: adopted, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: sfs.Files(),
+	_, lfErr := fs.Stat(volimg.LostFound)
+	res := vold.IndexResult{Adopted: adopted, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
 	if r.NoUpload {
 		// The commit sends the pages inline or uploads them in its own wave.

@@ -41,6 +41,7 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('volume.unmount', 'volume_busy: there are open files preventing the operation')).toBe(true);
     expect(isBenignCommandFailure('volume.commit', 'read_only_mount: mount is read-only')).toBe(true);
     expect(isBenignCommandFailure('volume.mount', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
+    expect(isBenignCommandFailure('sandbox.create', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
   });
 
   // ── everything below MUST still page ──────────────────────────────────────
@@ -49,6 +50,7 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('volume.commit', 'commit_failed: upload blocks: s3 503')).toBe(false);
     expect(isBenignCommandFailure('volume.pull', 'commit_failed: head moved and merge failed')).toBe(false);
     expect(isBenignCommandFailure('sandbox.create', 'volume_busy: there are open files preventing the operation')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.start', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(false);
   });
 
   test('a real backup failure is NOT silenced', () => {

@@ -127,10 +127,16 @@ export class Api {
       { query: { path, overwrite: o.overwrite ?? true, mode: o.mode }, raw: data as BodyInit, headers: { 'content-type': 'application/octet-stream' } });
   }
   uploadPlan(v: string, plan: { overwrite?: boolean; files: { path: string; size: number; mode?: number; mtime?: number; blocks: string[] }[]; dirs?: string[] }) {
-    return this.http.json<{ upload_id: string; missing: string[]; expires_at: string }>('POST', `/v1/volumes/${enc(v)}/files/upload`, { body: plan });
+    return this.http.json<{ upload_id: string; missing: string[]; expires_at: string; reserved_bytes?: number }>('POST', `/v1/volumes/${enc(v)}/files/upload`, { body: plan });
   }
   uploadBlock(v: string, uploadId: string, sha: string, data: Uint8Array) {
     return this.http.json('PUT', `/v1/volumes/${enc(v)}/files/upload/${uploadId}/blocks/${sha}`, { raw: data as BodyInit, headers: { 'content-type': 'application/octet-stream' } });
+  }
+  listUploads(v: string) {
+    return this.http.json<{ uploads: { upload_id: string; created_at: string; expires_at: string; reserved_bytes: number }[] }>('GET', `/v1/volumes/${enc(v)}/files/upload`);
+  }
+  cancelUpload(v: string, uploadId: string) {
+    return this.http.json<{ upload_id: string; cancelled: boolean; staged_bytes: number | null }>('DELETE', `/v1/volumes/${enc(v)}/files/upload/${uploadId}`);
   }
   uploadCommit(v: string, uploadId: string) { return this.http.json<CommitResult & { files: number }>('POST', `/v1/volumes/${enc(v)}/files/upload/${uploadId}/commit`, { body: {} }); }
   copy(v: string, src: string, dst: string, o: { recursive?: boolean; overwrite?: boolean } = {}) {

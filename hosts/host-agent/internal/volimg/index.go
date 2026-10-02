@@ -605,3 +605,21 @@ func writeInoPages(ctx context.Context, base *Index, ops []inoOp) ([]InoPageRef,
 	}
 	return out, uploads, nil
 }
+
+// LostFound is mkfs's directory at the root of every volume image. It stays
+// on the image (the guest's fsck needs it) but is not the volume's content:
+// the files API hides it and file counts leave it out.
+const LostFound = "lost+found"
+
+// EntryFileCount is a commit's file count: the paths of its index, as a
+// listing shows them, less the root and lost+found. The in-use inode count
+// statfs reports is not that: it counts a hard link once, and a guest kernel
+// and pt-volfs update the superblock's free-inode count at different points,
+// so identical trees committed by a mount and by the gateway differed.
+func EntryFileCount(x *Index, hasLostFound bool) int64 {
+	n := int64(x.Root.EntryCount) - 1
+	if hasLostFound {
+		n--
+	}
+	return max(n, 0)
+}

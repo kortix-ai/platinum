@@ -402,3 +402,40 @@ func TestEncodedChunkCacheFallbackLoggingIsRateLimited(t *testing.T) {
 		t.Fatalf("suppressed=%d, want 1", got)
 	}
 }
+
+func TestFetchChunkStalledS3GetIsAbandonedAndRetried(t *testing.T) {
+	withChunkCache(t, t.TempDir())
+	raw := bytes.Repeat([]byte("stalled-then-served"), 1024)
+	sha := testChunk(raw)
+	m := newL2TestMaterializer(&fakeEncodedChunkCache{getErr: ErrEncodedChunkCacheMiss}, 10*time.Millisecond)
+	var budgets []time.Duration
+	m.getChunkBlob = func(ctx context.Context, _, _ string) ([]byte, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("chunk GET has no per-attempt deadline")
+		}
+		budgets = append(budgets, time.Until(deadline))
+		if len(budgets) == 1 {
+			// A stalled connection: nothing comes back until the deadline.
+			return nil, context.DeadlineExceeded
+		}
+		return encodeChunk(raw), nil
+	}
+
+	got, source, err := m.fetchChunk(context.Background(), "home-bucket", sha, len(raw), "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source != ChunkSourceS3 || !bytes.Equal(got, raw) {
+		t.Fatalf("got source=%v len=%d, want S3 len=%d", source, len(got), len(raw))
+	}
+	if len(budgets) != 2 {
+		t.Fatalf("S3 GETs = %d, want 2", len(budgets))
+	}
+	if budgets[0] > chunkGetTimeout(0) || budgets[0] < chunkGetTimeout(0)-time.Second {
+		t.Fatalf("first attempt budget = %v, want ~%v", budgets[0], chunkGetTimeout(0))
+	}
+	if budgets[1] <= budgets[0] {
+		t.Fatalf("retry budget %v did not grow past first %v", budgets[1], budgets[0])
+	}
+}

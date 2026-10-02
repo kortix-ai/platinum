@@ -12,7 +12,7 @@ import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, vol
 import { cfgNumber, K, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { COMMIT_ID_RE, VOLUME_ID_RE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
+import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, validVolumeName, validTagName } from './paths';
 import { tagsJson, type CommitRef } from './format';
 import { volS3, volStorageFingerprint, commitDir, platformEmptyDir, tagsKey, copyObject, putObject, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
@@ -45,7 +45,9 @@ export async function resolveVolume(orgId: string, v: string, ex: Tx = db, forUp
 
 /** `head`, a commit id of this volume, or a tag name. Purged commits are gone. */
 export async function resolveRef(vol: VolumeRecord, ref: string | undefined | null, ex: Tx = db): Promise<CommitRecord | null> {
-  const r = !ref || ref === 'head' ? vol.headCommitId : ref;
+  // `head` in any case: a tag may not be spelled like it (validTagName), so
+  // `HEAD` can never mean a stale tag in one place and the head in another.
+  const r = !ref || ref.toLowerCase() === 'head' ? vol.headCommitId : ref;
   if (!r) return null;
   let id = r;
   if (!COMMIT_ID_RE.test(r)) {
@@ -315,12 +317,31 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
   return row;
 }
 
-export async function renameVolume(vol: VolumeRecord, name: string): Promise<VolumeRecord> {
-  if (vol.temporary) throw new VolConflict(400, 'bad_request', 'a temporary volume cannot be renamed');
-  if (!validVolumeName(name)) throw new VolConflict(400, 'bad_request', 'invalid volume name');
+/**
+ * PATCH: a rename and a sync_mode change as one update. Every field is
+ * validated before anything is written, so a request that is refused (a bad
+ * or taken name, a temporary volume) changes nothing, not half of itself.
+ */
+export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean }> {
+  let syncMode: SyncMode | undefined;
+  if (patch.syncMode !== undefined) {
+    if (patch.syncMode !== 'drive' && patch.syncMode !== 'git') throw new VolConflict(400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    syncMode = patch.syncMode;
+  }
+  let name: string | undefined;
+  if (patch.name !== undefined && patch.name !== vol.name) {
+    if (vol.temporary) throw new VolConflict(400, 'bad_request', 'a temporary volume cannot be renamed');
+    if (!validVolumeName(patch.name)) throw new VolConflict(400, 'bad_request', 'invalid volume name');
+    name = patch.name;
+  }
+  const syncModeChanged = syncMode !== undefined && syncMode !== vol.syncMode;
+  if (name === undefined && !syncModeChanged) return { row: vol, renamed: false, syncModeChanged: false };
   try {
-    const [row] = await db.update(volumes).set({ name, updatedAt: new Date() }).where(eq(volumes.id, vol.id)).returning();
-    return row;
+    const [row] = await db.update(volumes).set({
+      ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), updatedAt: new Date(),
+    }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).returning();
+    if (!row) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+    return { row, renamed: name !== undefined, syncModeChanged };
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
@@ -345,6 +366,9 @@ export async function deleteVolume(vol: VolumeRecord): Promise<{ ok: true } | { 
 // ── list / history / tags ─────────────────────────────────────────────────
 
 export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean }) {
+  // The cursor is a volume id; anything else used to page past nothing and
+  // answer an empty list as if the org had no volumes.
+  if (opts.before && !VOLUME_ID_RE.test(opts.before)) throw new VolConflict(400, 'bad_request', 'before must be a volume id (the next_cursor of a previous page)');
   const rows = await db.select().from(volumes).where(and(
     eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
     opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
@@ -359,6 +383,15 @@ export async function listVolumes(orgId: string, opts: { limit: number; before?:
 }
 
 export async function history(vol: VolumeRecord, opts: { limit: number; before?: string | null; includeSide: boolean }) {
+  // The cursor names a commit of this volume. One that does not exist made
+  // the row comparison NULL and the page empty, which read as "no history".
+  if (opts.before) {
+    const bad = () => new VolConflict(400, 'bad_request', 'before must be a commit id of this volume (the next_cursor of a previous page)', { before: opts.before });
+    if (!COMMIT_ID_RE.test(opts.before)) throw bad();
+    const [c] = await db.select({ id: volumeCommits.id }).from(volumeCommits)
+      .where(and(eq(volumeCommits.id, opts.before), eq(volumeCommits.volumeId, vol.id))).limit(1);
+    if (!c) throw bad();
+  }
   const rows = await db.select().from(volumeCommits).where(and(
     eq(volumeCommits.volumeId, vol.id),
     opts.includeSide ? sql`true` : eq(volumeCommits.onHead, true),
@@ -390,18 +423,24 @@ async function rewriteTagsJson(vol: VolumeRecord): Promise<void> {
 export const serializeTag = (t: typeof volumeTags.$inferSelect) => ({ name: t.name, commit_id: t.commitId, created_at: iso(t.createdAt) });
 
 export async function putTag(vol: VolumeRecord, name: string, commit: CommitRecord) {
-  if (!validTagName(name)) throw new VolConflict(400, 'bad_request', 'tag must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and not be "head"');
+  if (!validTagName(name)) throw new VolConflict(400, 'bad_request', TAG_NAME_RULE, { tag: name });
   // Each tag pins its commit's blocks forever, and tags.json is rewritten
   // whole on every change: bounded per volume. Moving an existing tag is free.
+  // The count and the insert run under one per-volume lock: checked apart,
+  // concurrent new tags each saw room for themselves and the cap was passed.
   const max = Math.max(1, cfgNumber(K.VOL_MAX_TAGS) || 100);
-  const [{ n }] = await db.execute(sql`
-    SELECT count(*)::int AS n FROM volume_tags WHERE volume_id = ${vol.id} AND name <> ${name}
-  `) as any[];
-  if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max });
-  const now = new Date();
-  const [row] = await db.insert(volumeTags).values({ volumeId: vol.id, name, commitId: commit.id, createdAt: now })
-    .onConflictDoUpdate({ target: [volumeTags.volumeId, volumeTags.name], set: { commitId: commit.id, createdAt: now } })
-    .returning();
+  const row = await db.transaction(async (tx: Tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`voltags:${vol.id}`}))`);
+    const [{ n }] = await tx.execute(sql`
+      SELECT count(*)::int AS n FROM volume_tags WHERE volume_id = ${vol.id} AND name <> ${name}
+    `) as any[];
+    if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max });
+    const now = new Date();
+    const [r] = await tx.insert(volumeTags).values({ volumeId: vol.id, name, commitId: commit.id, createdAt: now })
+      .onConflictDoUpdate({ target: [volumeTags.volumeId, volumeTags.name], set: { commitId: commit.id, createdAt: now } })
+      .returning();
+    return r;
+  });
   // A tag retains its commit; one that had expired but not yet been purged comes back.
   if (commit.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(eq(volumeCommits.id, commit.id));
   await rewriteTagsJson(vol);
@@ -456,7 +495,9 @@ export async function restorableCommit(vol: VolumeRecord, c: CommitRecord): Prom
  * Bytes reserved by open file writes and upload plans, and by upload plans
  * that ended without a commit in the last 48 h: their blocks were staged in
  * the org's namespace before any commit existed and stay there until the
- * sweep reclaims them. A plan that did commit is counted by its commit.
+ * sweep reclaims them. A plan that did commit is counted by its commit. A
+ * plan reserves only the blocks the store lacked when it was planned, and a
+ * cancelled or refused one only what it really stored (vol/files.ts).
  */
 const PENDING_RESERVED = sql`pending_bytes > 0 AND (
       (state = 'active' AND lease_expires_at > now())
@@ -519,7 +560,7 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
  * fits. Returns the open intent.
  */
 export async function reserveStoredBytes(vol: VolumeRecord, adding: number, intent: {
-  hostId: string; commitId: string; baseCommitId: string;
+  hostId: string; commitId: string; baseCommitId: string; leaseMs?: number;
 }): Promise<{ intentId: string }> {
   const { beginIntent } = await import('./commits');
   return db.transaction(async (tx: Tx) => {

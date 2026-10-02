@@ -16,6 +16,7 @@ import { scopeAllows } from '../scopes';
 import { notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
 import { VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
+import { boolField } from './validate';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -54,13 +55,13 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
       if (typeof volume !== 'string' || !volume) throw new VolPathError('volumes[].volume_id is required');
       const mode = e.mode ?? 'rw';
       if (mode !== 'rw' && mode !== 'ro') throw new VolPathError('volumes[].mode must be "rw" or "ro"');
-      specs.push({ mountPath: e.mount_path, volume, readOnly: mode === 'ro' || e.read_only === true, subdir: e.subpath ?? e.subdir ?? '' });
+      specs.push({ mountPath: e.mount_path, volume, readOnly: mode === 'ro' || boolField(e.read_only, 'volumes[].read_only'), subdir: e.subpath ?? e.subdir ?? '' });
     }
   } else if (typeof raw === 'object') {
     for (const [mountPath, e] of Object.entries(raw as Record<string, any>)) {
       const v = typeof e === 'string' ? { volume: e } : e;
       if (!v || typeof v !== 'object' || typeof v.volume !== 'string' || !v.volume) throw new VolPathError(`volumes["${mountPath}"].volume is required`);
-      specs.push({ mountPath, volume: v.volume, readOnly: v.read_only === true, subdir: v.subdir ?? '' });
+      specs.push({ mountPath, volume: v.volume, readOnly: boolField(v.read_only, `volumes["${mountPath}"].read_only`), subdir: v.subdir ?? '' });
     }
   } else {
     throw new VolPathError('volumes must be an object keyed by mount path');
