@@ -21,6 +21,7 @@ package main
 // or "swap" (swap when the guest is idle, exec otherwise).
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -250,7 +251,7 @@ func lastOutputLine(s string) string {
 // volExecCall runs one vol_* verb through the old agent's exec.
 func volExecCall(ctx context.Context, sandboxID string, r volGuestReq, timeout time.Duration) (volGuestResp, error) {
 	var out volGuestResp
-	if r.Op == "vol_freeze" || r.Op == "vol_thaw" || r.Op == "vol_unmount" {
+	if r.Op == "vol_freeze" || r.Op == "vol_thaw" || r.Op == "vol_unmount" || r.Op == "fs_freeze" || r.Op == "fs_thaw" {
 		// Not across an agent upgrade of the same guest.
 		mu := platformUpgradeLock(sandboxID)
 		mu.Lock()
@@ -260,7 +261,17 @@ func volExecCall(ctx context.Context, sandboxID string, r volGuestReq, timeout t
 	if err != nil {
 		return out, err
 	}
-	line, err := legacyRun(ctx, sandboxID, []string{"--vol-exec", string(b)}, timeout)
+	arg := string(b)
+	if len(b) > volExecArgMax {
+		// Past what one argument may carry: the request goes in a file the
+		// staged agent reads and removes.
+		p := fmt.Sprintf("%s%s.json", volExecReqPrefix, strings.ToLower(randomToken(12)))
+		if err := guestWriteFile(ctx, sandboxID, p, 0o600, bytes.NewReader(b), int64(len(b))); err != nil {
+			return out, fmt.Errorf("guest %s through exec: write the request: %w", r.Op, err)
+		}
+		arg = "@" + p
+	}
+	line, err := legacyRun(ctx, sandboxID, []string{"--vol-exec", arg}, timeout)
 	if err != nil {
 		return out, err
 	}
@@ -268,12 +279,51 @@ func volExecCall(ctx context.Context, sandboxID string, r volGuestReq, timeout t
 		return out, fmt.Errorf("guest %s through exec: unreadable reply %q", r.Op, truncate(line, 200))
 	}
 	switch {
-	case r.Op == "vol_freeze" && out.OK:
+	case (r.Op == "vol_freeze" || r.Op == "fs_freeze") && out.OK:
 		legacyFrozenAdd(sandboxID, 1)
-	case r.Op == "vol_thaw" && out.OK, r.Op == "vol_unmount" && out.OK:
+	case r.Op == "vol_thaw" && out.OK, r.Op == "vol_unmount" && out.OK, r.Op == "fs_thaw" && out.OK:
 		legacyFrozenAdd(sandboxID, -1)
 	}
 	return out, nil
+}
+
+// volExecArgMax is the largest request passed as the argument itself; Linux
+// refuses a single argument over 128 KiB (MAX_ARG_STRLEN).
+const volExecArgMax = 64 << 10
+
+// volExecReqPrefix is where a bigger request is left for the staged agent
+// (invm-agent legacy.go accepts nothing else).
+const volExecReqPrefix = "/tmp/.pt-vol-req-"
+
+// guestFsFreezeOp sends fs_freeze or fs_thaw (the root filesystem's freeze,
+// for a backup or a stop snapshot) and, when the guest's agent predates it,
+// runs it through exec, so those guests are quiesced like any other.
+func guestFsFreezeOp(sandboxID string, payload map[string]any, timeout time.Duration) error {
+	err := guestSendRaw(sandboxID, payload, timeout)
+	if err == nil || !strings.Contains(err.Error(), "unknown op") || !legacyVolEnabled() {
+		return err
+	}
+	op, _ := payload["op"].(string)
+	req := volGuestReq{Op: op}
+	if ms, ok := payload["freeze_timeout_ms"].(int64); ok {
+		req.FreezeTimeoutMs = int(ms)
+	} else if ms, ok := payload["freeze_timeout_ms"].(int); ok {
+		req.FreezeTimeoutMs = ms
+	}
+	// Staging the agent the first time is a 7 MB write; the hold starts in
+	// the guest only once it freezes.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+15*time.Second)
+	defer cancel()
+	r, xerr := volExecCall(ctx, sandboxID, req, timeout+10*time.Second)
+	if xerr != nil {
+		return fmt.Errorf("%v; through exec: %w", err, xerr)
+	}
+	if !r.OK {
+		// Keeps the resident agent's answer in front: a stop treats a guest
+		// that cannot freeze this way like one without fs_freeze (it syncs).
+		return fmt.Errorf("%v; through exec: %s", err, strings.TrimSpace(r.Error+" "+r.Stderr))
+	}
+	return nil
 }
 
 func truncate(s string, n int) string {

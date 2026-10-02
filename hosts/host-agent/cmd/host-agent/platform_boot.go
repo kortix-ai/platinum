@@ -201,8 +201,14 @@ func ensureGuestAgentAfterBoot(ctx context.Context, sandboxID string) (bool, []s
 	return ensureGuestAgent(ctx, sandboxID, time.Second, true, false, false)
 }
 
+// Seams for tests of ensureGuestAgent's decisions.
+var (
+	ensureGuestProbe = volGuestSupport
+	ensureGuestMove  = moveToHostAgent
+)
+
 func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Duration, onlyIfIdle, refuseIfBusy, allowSwap bool) (bool, []string, error) {
-	ok, caps, err := volGuestSupport(ctx, sandboxID)
+	ok, caps, err := ensureGuestProbe(ctx, sandboxID)
 	if err != nil || ok {
 		return ok, caps, err
 	}
@@ -210,7 +216,7 @@ func ensureGuestAgent(ctx context.Context, sandboxID string, idleWait time.Durat
 		// With the exec path to fall back on, an upgrade never cuts a
 		// request that is open in the guest: a busy guest mounts through
 		// exec now and is upgraded after a later boot or resume.
-		moved, movedCaps, merr := moveToHostAgent(ctx, sandboxID, idleWait, onlyIfIdle || refuseIfBusy || legacyVolEnabled(), allowSwap)
+		moved, movedCaps, merr := ensureGuestMove(ctx, sandboxID, idleWait, onlyIfIdle || refuseIfBusy || legacyVolEnabled(), allowSwap)
 		if moved {
 			return true, movedCaps, nil
 		}

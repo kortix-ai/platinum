@@ -374,7 +374,7 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 // Owner and times are set by prepStaged, for the whole chunk at once.
 func (g volGuestFS) stageAt(ctx context.Context, tmp string, e *volimg.Entry, body func(io.Writer) error) error {
 	timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
-	r, err := g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	r, err := g.call(ctx, volGuestFileReq{Op: g.stageOp(), Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
 	if err != nil {
 		return err
 	}

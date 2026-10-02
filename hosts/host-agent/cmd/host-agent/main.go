@@ -3559,7 +3559,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// starts later than this, so held < freezeHoldMs proves the watchdog
 			// had not fired. The other direction would be a guess.
 			tFreeze = time.Now()
-			if ferr := guestSendRaw(p.SandboxID, map[string]any{
+			if ferr := guestFsFreezeOp(p.SandboxID, map[string]any{
 				"op": "fs_freeze", "freeze_timeout_ms": freezeHoldMs,
 			}, 5*time.Second); ferr != nil {
 				// Old guests answer "unknown op" and land here, which is the
@@ -3586,7 +3586,7 @@ func handle(ctx context.Context, c hostCommand) {
 			freezeExpired = freezeHeldMs >= freezeHoldMs
 			// Unconditional, and before the error checks below: a guest left
 			// frozen cannot write, and the watchdog is a backstop, not a plan.
-			if terr := guestSendRaw(p.SandboxID, map[string]any{"op": "fs_thaw"}, 5*time.Second); terr != nil {
+			if terr := guestFsFreezeOp(p.SandboxID, map[string]any{"op": "fs_thaw"}, 5*time.Second); terr != nil {
 				log.Printf("[backup] %s: fs_thaw FAILED (%v) — the guest's own %dms watchdog is now the "+
 					"only thing that will unblock its writes", p.SandboxID, terr, freezeHoldMs)
 			}

@@ -230,7 +230,7 @@ func (volGuest) Sync(ctx context.Context, sandboxID, serial string) error {
 // the mount as a read-only view ("" when it mounted the disk in place: a view
 // was not asked for, or the guest's agent predates views).
 func (volGuest) MountView(ctx context.Context, sandboxID string, m vold.GuestMountReq) (dev, view string, err error) {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly, View: m.View}, 20*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly, View: m.View}, 20*time.Second)
 	if err != nil {
 		return "", "", err
 	}
@@ -243,7 +243,7 @@ func (volGuest) MountView(ctx context.Context, sandboxID string, m vold.GuestMou
 // Apply runs file changes under a view path, in order. It returns one result
 // per op: "" when done, else the guest's reason.
 func (volGuest) Apply(ctx context.Context, sandboxID, root string, ops []volApplyOp) ([]string, error) {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_apply", Root: root, Ops: ops}, 60*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_apply", Root: root, Ops: ops}, 60*time.Second)
 	if err != nil {
 		return nil, err
 	}

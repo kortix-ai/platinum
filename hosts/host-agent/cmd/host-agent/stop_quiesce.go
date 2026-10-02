@@ -72,7 +72,7 @@ func classifyStopFreeze(err error) stopQuiesce {
 
 func freezeGuestForStopSnapshot(sandboxID string) (stopQuiesce, error) {
 	return freezeGuestForStopSnapshotWith(
-		func(payload map[string]any) error { return guestSendRaw(sandboxID, payload, stopFreezeRPCTimeout) },
+		func(payload map[string]any) error { return guestFsFreezeOp(sandboxID, payload, stopFreezeRPCTimeout) },
 		func() { _, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, stopFreezeRPCTimeout) },
 		time.Sleep,
 	)
@@ -99,5 +99,5 @@ func freezeGuestForStopSnapshotWith(send func(map[string]any) error, sync func()
 }
 
 func thawGuestFS(sandboxID string) error {
-	return guestSendRaw(sandboxID, map[string]any{"op": "fs_thaw"}, 5*time.Second)
+	return guestFsFreezeOp(sandboxID, map[string]any{"op": "fs_thaw"}, 5*time.Second)
 }

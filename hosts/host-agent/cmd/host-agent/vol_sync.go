@@ -303,9 +303,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	// 3/4. Apply: deletes deepest first, then writes shallowest first.
 
 	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
-	if caps, cerr := (volGuest{}).nativeCaps(ctx, sandboxID); cerr == nil && !slices.Contains(caps, vold.GuestCap) {
-		g.noReplace = true
-	}
+	g.noReplace = volGuestNoReplace(ctx, sandboxID)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
 	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes)
@@ -782,7 +780,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		}
 		return x, nil
 	}
-	gfs := volGuestFS{sandboxID: sandboxID, root: view}
+	gfs := volGuestFS{sandboxID: sandboxID, root: view, noReplace: volGuestNoReplace(ctx, sandboxID)}
 	var staged []string
 	dropStaged := func() {
 		if len(staged) == 0 {
@@ -801,7 +799,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		n++
 		tmp := volimg.Join(volimg.ParentOf(p), fmt.Sprintf(".pt-repl.view%x-%d.tmp", time.Now().UnixNano(), n))
 		timeout := 30*time.Second + time.Duration(size/(8<<20))*time.Second
-		r, err := gfs.call(ctx, volGuestFileReq{Op: "replace_file", Path: gfs.abs(tmp), Size: size, Mode: e.Mode & 0o7777}, body, timeout)
+		r, err := gfs.call(ctx, volGuestFileReq{Op: gfs.stageOp(), Path: gfs.abs(tmp), Size: size, Mode: e.Mode & 0o7777}, body, timeout)
 		if err == nil && !r.OK {
 			err = fmt.Errorf("guest write %s: %s", p, r.Error)
 		}
@@ -1354,6 +1352,23 @@ func (g volGuestFS) writeFile(ctx context.Context, p string, e *volimg.Entry, bo
 	return vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs}, nil
 }
 
+// stageOp writes a staged temp copy: replace_file, or write_file on an agent
+// that predates it (a temp name nothing reads until it is renamed into place,
+// so a plain write is enough).
+func (g volGuestFS) stageOp() string {
+	if g.noReplace {
+		return "write_file"
+	}
+	return "replace_file"
+}
+
+// volGuestNoReplace: the guest's own agent lacks replace_file (it predates
+// volumes; vol_legacy.go serves its volume verbs).
+func volGuestNoReplace(ctx context.Context, sandboxID string) bool {
+	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
+	return err == nil && !slices.Contains(caps, vold.GuestCap)
+}
+
 // replaceFile puts content at p so that no reader sees a partial file: the
 // agent's replace_file, or on an agent that predates it, write_file to a temp
 // name beside p and a rename by the staged agent (vol_legacy.go).
@@ -1461,13 +1476,7 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 	timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
 	var r volGuestFileResp
 	var err error
-	if g.noReplace {
-		// A temp name nothing else reads until the guarded rename: a plain
-		// write is enough.
-		r, err = g.call(ctx, volGuestFileReq{Op: "write_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
-	} else {
-		r, err = g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
-	}
+	r, err = g.call(ctx, volGuestFileReq{Op: g.stageOp(), Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
 	if err != nil {
 		return "", err
 	}
