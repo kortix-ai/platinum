@@ -1205,20 +1205,33 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
     : await schedule({ ...shape, region: normalizeToPublicRegion(sbx.region) ?? undefined,
         excludeHostIds: move && sbx.hostId ? [sbx.hostId] : null, preferHostId: move ? null : sbx.hostId });
   if (!placement) return giveBack(503, { error: 'no capacity to start this sandbox right now', code: 'capacity', state: sbx.state });
+  // A stop answers once the VM is down; the device's close (and the last
+  // commit) reaches the control plane a moment later. A start right behind
+  // the stop waits for it rather than send the caller away.
+  const closeBy = Date.now() + 15_000;
   try {
-    await db.transaction(async (tx: any) => {
-      await rootVol.repointRootMount(tx, id, placement.hostId);
-      await tx.update(sandboxes).set({
-        state: 'provisioning', prevHostId: sbx.hostId, hostId: placement.hostId, vsockCid: placement.vsockCid,
-        internalIp: null, errorMessage: null, lifecycleClaimedAt: new Date(),
-      }).where(eq(sandboxes.id, id));
-      await enqueueHostCommand({
-        hostId: placement.hostId, sandboxId: id, op: 'sandbox.create',
-        payload: { sandboxId: id, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
-          vsockCid: placement.vsockCid, kernelPath: tplRow.kernelPath, rootfsPath: tplRow.rootfsPath, templateId: tplRow.id,
-          envVars: sbx.envVars ?? {}, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
-      }, tx);
-    });
+    for (;;) {
+      try {
+        await db.transaction(async (tx: any) => {
+          await rootVol.repointRootMount(tx, id, placement.hostId);
+          await tx.update(sandboxes).set({
+            state: 'provisioning', prevHostId: sbx.hostId, hostId: placement.hostId, vsockCid: placement.vsockCid,
+            internalIp: null, errorMessage: null, lifecycleClaimedAt: new Date(),
+          }).where(eq(sandboxes.id, id));
+          await enqueueHostCommand({
+            hostId: placement.hostId, sandboxId: id, op: 'sandbox.create',
+            payload: { sandboxId: id, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+              vsockCid: placement.vsockCid, kernelPath: tplRow.kernelPath, rootfsPath: tplRow.rootfsPath, templateId: tplRow.id,
+              envVars: sbx.envVars ?? {}, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
+          }, tx);
+        });
+        break;
+      } catch (e: any) {
+        const closing = e instanceof VolConflict && (e.code === 'root_volume_busy' || e.code === 'root_volume_flushing');
+        if (!closing || Date.now() > closeBy) throw e;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
   } catch (e: any) {
     await releaseCapacity(placement.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
     if (e instanceof VolConflict) return giveBack(e.status as 409 | 503, { error: e.message, code: e.code, ...(e.extra ?? {}) });
