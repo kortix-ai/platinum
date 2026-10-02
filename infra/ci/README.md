@@ -69,7 +69,23 @@ job. Matrix legs stay sequential within each lane. Coupled workflows and
 deployments retain act's dependency graph and sequential executor. Size the
 guest for the lanes: each lane is a full job (the Go race suite alone wants
 several cores), so raise `CI_CPU` with `CI_LANES`. Individual test cases never allocate VMs. Build the shared template once with
-`template.ts`; runs never build or save templates. `runUnit` captures the log,
+`template.ts`; runs never build or save templates.
+
+The template is warm. Every executor HOME the controller uses (`/root` and
+`/work/ci/lanes/0..15/home`) has the exact Go and Python builds that
+`actions/setup-go` and `actions/setup-python` resolve in its act tool cache,
+so those steps are cache hits. Go is one shared read-only GOROOT; Python is a
+hard-linked copy per executor with its console-script shebangs rewritten,
+because jobs pip-install into it. `$GOROOT/go.env` pins `GOMODCACHE` to
+`/opt/ci-cache/go-mod` (a dependency's directory is part of its compile cache
+key) and each HOME's `~/.cache/go-build` is a symlink to `/opt/ci-cache/go-build`,
+warmed with the race and static standard library and module dependencies of
+`hosts/*`. The template pins Go's cache trim so an old image keeps its cache.
+Caches are content-keyed: an image warmed at an older commit is never wrong,
+only less warm. Bump `WARM_GENERATION` (or a pin) and rebuild the template
+before deploying the controller that imports the new `TEMPLATE_NAME`.
+
+`runUnit` captures the log,
 then directly deletes the sandbox. It does not stop, archive, or
 snapshot it first. Docker containers, tool downloads, the checkout and scratch
 artifacts live on that disposable guest disk. The controller keeps job logs and
