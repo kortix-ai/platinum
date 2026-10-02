@@ -16,7 +16,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -3581,6 +3581,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || isSelfHealingCaptureRefusal(origCmd.op, body.errorMessage)
         || isDataDiskHeadroomDeferral(origCmd.op, body.errorMessage)
         || isTransientCasGcAbort(origCmd.op, body.errorMessage)
+        || isRequeuedMergeConflict(origCmd.op, body.errorMessage)
         || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs))
         || isVolOpOfEndedSandbox(origCmd.op, await volOpSandbox(origCmd.op, origCmd.sandboxId));
       const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
