@@ -74,7 +74,7 @@ const u = (job: string, opts: { services?: boolean; workflow?: string; matrix?: 
   services: opts.services ? [{ image: 'postgres:16', env: {} }] : [], timeoutMinutes: 10,
 });
 
-test('service-backed jobs stay together on lane 0; the rest spread longest first over N-1 lanes', () => {
+test('service-backed jobs stay together on lane 0; the rest spread longest first, lane 0 only when least loaded', () => {
   const secs: Record<string, number> = { 'api-int': 286, go: 270, 'api-unit': 135, 'api-coverage': 459, edge: 31, cli: 22, sdk: 24, typecheck: 44 };
   const units = [u('api-int', { services: true }), u('api-coverage', { services: true }), u('edge'), u('go'), u('cli'), u('api-unit'), u('sdk'), u('typecheck')];
   const lanes = planLanes(units, 4, x => secs[x.job!]);
@@ -97,7 +97,8 @@ test('lane count is configurable; 2 keeps today\'s split and 1 runs everything i
 test('measured seconds decide placement; unmeasured units weigh the same', () => {
   const units = [u('short'), u('long'), u('mid'), u('new')];
   const secs: Record<string, number> = { short: 10, long: 300, mid: 120 };
-  expect(planLanes(units, 3, x => secs[x.job!]).map(l => l.map(x => x.job))).toEqual([['long'], ['mid', 'new', 'short']]);
+  // No service work: lane 0 is an ordinary lane.
+  expect(planLanes(units, 3, x => secs[x.job!]).map(l => l.map(x => x.job))).toEqual([['long'], ['mid'], ['new', 'short']]);
   expect(unitKey('Tests', 'go', { module: 'hosts/host-agent' })).toBe('Tests|go|{"module":"hosts/host-agent"}');
   expect(unitKey('Tests', 'go', { b: 2, a: 1 })).toBe(unitKey('Tests', 'go', { a: '1', b: '2' }));
 });
@@ -115,4 +116,28 @@ test('the coordinator reads workflows from and logs to the directories it is giv
   expect(cmd).toContain('--artifact-server-port 34569');
   expect(cmd).toContain('wait "$p2" || result=1');
   expect(cmd).toContain('cat /work/ci/p1-lane-*.log >/work/ci/p1.log');
+});
+
+test('lane 0 takes checks once its service work is done, so it is never idle while another lane is the floor', () => {
+  // Today's main pipeline shape after api-coverage left push: the database
+  // jobs are short, the non-service checks are long.
+  const secs: Record<string, number> = { 'api-int': 267, 'route-coverage': 15, 'shadow-db': 40, go: 302, 'api-unit': 118, sdk: 77, guards: 69, web: 49, typecheck: 46 };
+  const units = [u('api-int', { services: true }), u('route-coverage', { services: true }), u('shadow-db', { services: true }),
+    u('go'), u('api-unit'), u('sdk'), u('guards'), u('web'), u('typecheck')];
+  const lanes = planLanes(units, 2, x => secs[x.job!]);
+  // Service jobs still run first and together on lane 0.
+  expect(lanes[0].slice(0, 3).map(x => x.job)).toEqual(['api-int', 'route-coverage', 'shadow-db']);
+  const load = (l: typeof units) => l.reduce((n, x) => n + secs[x.job!], 0);
+  const total = units.reduce((n, x) => n + secs[x.job!], 0);
+  // Balanced: the floor is within one job of half the work, not every check on lane 1.
+  expect(Math.max(...lanes.map(load))).toBeLessThanOrEqual(Math.ceil(total / 2) + 118);
+  expect(load(lanes[1])).toBeLessThan(total - load(units.filter(x => x.services.length)));
+});
+
+test('a lane-0 check never runs between two service jobs', () => {
+  const units = [u('db1', { services: true }), u('a'), u('db2', { services: true }), u('b'), u('c')];
+  const lanes = planLanes(units, 2, x => ({ db1: 10, db2: 10, a: 100, b: 50, c: 40 } as Record<string, number>)[x.job!]);
+  const first = lanes[0].map(x => x.job);
+  expect(first.slice(0, 2)).toEqual(['db1', 'db2']);
+  expect(first.slice(2).every(j => !j.startsWith('db'))).toBe(true);
 });

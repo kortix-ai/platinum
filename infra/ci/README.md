@@ -59,14 +59,17 @@ persist in `CI_DATA_DIR/runs`, logs in `CI_DATA_DIR/logs`.
 
 Each PR/commit check run uses one fresh sandbox from `TEMPLATE_NAME`. Independent
 checks run as executor lanes inside that guest (`CI_LANES`, default 2): every
-service-backed job runs sequentially on lane 0, because each one's injected setup
-removes every service container first; the other jobs are spread over the
-remaining lanes longest first, by the durations the controller measured on
+service-backed job runs sequentially on lane 0, first, because each one's
+injected setup removes every service container; the other jobs are spread over
+all lanes longest first (lane 0 counts its service work as load, and takes a
+check only when it is genuinely the least loaded), by the durations the controller measured on
 earlier runs (`CI_DATA_DIR/job-seconds.json`, from act's own timestamps; equal
 weights until measured). Each lane owns its HOME, action/tool caches and
 artifact listener, preventing setup actions from replacing tools used by another
-job. Matrix legs stay sequential within each lane. Coupled workflows and
-deployments retain act's dependency graph and sequential executor. Size the
+job. Matrix legs stay sequential within each lane. A push or dispatch whose
+bundle deploys nothing (quality + secret-scan) uses lanes exactly like PR checks.
+Coupled workflows and deployments retain act's dependency graph and sequential
+executor. Size the
 guest for the lanes: each lane is a full job (the Go race suite alone wants
 several cores), so raise `CI_CPU` with `CI_LANES`. Individual test cases never allocate VMs. Build the shared template once with
 `template.ts`; runs never build or save templates.
@@ -143,8 +146,23 @@ promotion of the SHA reuses it as before. deploy-hosts.yml honours the receipt
 like deploy-cp.yml (same `if:` on `tests`, same guard step before any host), so
 staging and prod host rolls of a promoted SHA no longer re-run the suite either.
 
-Wall time of a main push becomes roughly the slowest lane (lane 0: the service
-jobs) plus the deploy (~166 s for the control plane).
+Wall time of a main push becomes roughly the slowest lane plus the deploy
+(~166 s for the control plane).
+
+## A newer push replaces an older push that is still checking
+
+Runs share GitHub-style concurrency groups (`groups.ts`): one run per group at
+a time, the rest waiting in arrival order. A newer run replaces a waiting push,
+and PR checks (cancel-in-progress) stop the running one. On top of that, a newer
+push STOPS the running push pipeline of the same branch while that pipeline is
+still in its checks: it has not reported stage `deploy` (run.ts reports it
+before phase 2, or before a deploying single executor starts). The newer
+pipeline covers the older commit's workflows, because it diffs against the
+last push that actually ran. A run that has begun deploying always finishes,
+and a dispatch is never stopped or replaced by a push: an operator or a
+promotion waits on that exact run. Measured 2026-10-02: 5046755d's
+quality-only pipeline ran 13.4 min while d1153acd, pushed a minute later,
+waited behind it.
 
 ## One deployment per promotion
 

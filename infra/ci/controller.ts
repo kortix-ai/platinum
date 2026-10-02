@@ -34,6 +34,7 @@ import { evaluate, interpolate } from './expr.ts';
 import { matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
 import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { ConcurrencyGroups, type GroupRun } from './groups.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -185,39 +186,11 @@ function pump() {
 }
 
 // One triggered workflow on one commit. Its units only enter the sandbox
-// queue once its concurrency group lets it start.
-type Run = {
-  group: string | null;
-  cancelInProgress: boolean;
-  abort: AbortController;
-  start: () => Promise<void>; // resolves when every unit has finished
-  supersede: () => Promise<void>; // report never-started units as cancelled
-};
+// queue once its concurrency group lets it start (groups.ts).
+type Run = GroupRun;
 
-// GitHub's concurrency rules: one run per group at a time and at most one
-// waiting; a newer run replaces the waiting one, and with cancel-in-progress
-// it also stops the running one. This is what keeps two rolls of the same
-// fleet from ever overlapping.
-const groups = new Map<string, { running?: Run; pending?: Run }>();
-
-function admit(run: Run) {
-  if (!run.group) { void run.start(); return; }
-  const g = groups.get(run.group) ?? {};
-  groups.set(run.group, g);
-  if (g.running) {
-    if (g.pending) void g.pending.supersede();
-    g.pending = run;
-    if (run.cancelInProgress) g.running.abort.abort();
-    return;
-  }
-  g.running = run;
-  void run.start().finally(() => {
-    g.running = undefined;
-    const next = g.pending;
-    g.pending = undefined;
-    if (next) admit(next); else groups.delete(run.group!);
-  });
-}
+const groups = new ConcurrencyGroups((msg, fields) => log(msg, fields));
+const admit = (run: Run) => groups.admit(run);
 
 function exprContext(ev: CiEvent, ref: string, wf: Workflow, payload: Record<string, unknown>) {
   const inputs = (payload.inputs ?? {}) as Record<string, unknown>;
@@ -304,14 +277,17 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
     const groupSrc = typeof conc === 'string' ? conc : conc?.group;
     const ctx = exprContext(ev, ref, wf, payload);
     const cancelSrc = typeof conc === 'object' ? conc['cancel-in-progress'] : false;
+    let deploying = false; // set once run.ts reports stage `deploy`
     const run: Run = {
+      event: ev.name,
+      deploying: () => deploying,
       group: groupSrc ? `${REPO}|${interpolate(groupSrc, ctx)}` : null,
       cancelInProgress: typeof cancelSrc === 'string' ? Boolean(evaluate(cancelSrc.replace(/^\$\{\{|\}\}$/g, ''), ctx)) : cancelSrc === true,
       abort: new AbortController(),
       start: () => Promise.all(planned.map(p => new Promise<boolean>(resolve => {
         queue.push(async () => {
           receipt.status = 'running'; ledger.save(receipt);
-          const ok = await runPlanned(p, AbortSignal.any([run.abort.signal, shutdown.signal, ...(cancelled ? [cancelled] : [])]), { ev, sha, ref, payload, environment, wf, runId, url, receipt, collect: jobs => results.push(...jobs) });
+          const ok = await runPlanned(p, AbortSignal.any([run.abort.signal, shutdown.signal, ...(cancelled ? [cancelled] : [])]), { ev, sha, ref, payload, environment, wf, runId, url, receipt, collect: jobs => results.push(...jobs), onDeploy: () => { deploying = true; } });
           // A one-unit run (every deployment and event bundle) records its
           // verdict before its slot frees, so a promotion of this SHA queued
           // behind it finds the receipt when it starts.
@@ -334,7 +310,7 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
   }
 }
 
-async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha: string; ref: string; payload: Record<string, unknown>; environment: string | null; wf: Workflow; runId: string; url?: string; receipt: RunReceipt; collect: (jobs: JobResult[]) => void }) {
+async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha: string; ref: string; payload: Record<string, unknown>; environment: string | null; wf: Workflow; runId: string; url?: string; receipt: RunReceipt; collect: (jobs: JobResult[]) => void; onDeploy?: () => void }) {
   const { sha, wf, url } = r;
   const label = { sha: sha.slice(0, 8), workflow: wf.path, job: p.unit.job ?? '*', leg: p.unit.matrix };
   try {
@@ -362,7 +338,11 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets, ...(r.ev.name !== 'pull_request' && PUBLIC_URL && process.env.CI_DISPATCH_TOKEN ? { PLATINUM_CI_TOKEN: process.env.CI_DISPATCH_TOKEN } : {}) },
       vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}), ...(reused ? { [TESTS_RECEIPT_VAR]: reused.id } : {}) },
       size: runSize(p.unit.workflows, SIZE), signal, journal, lanes: LANES, jobSeconds, testsFirst,
-      onProgress: progress => log('progress', { ...label, ...progress }),
+      onProgress: progress => {
+        // From here the run deploys: a newer push no longer replaces it (groups.ts).
+        if (progress.stage === 'deploy') r.onDeploy?.();
+        log('progress', { ...label, ...progress });
+      },
     });
     const secs = Math.round((Date.now() - t0) / 1000);
     r.collect(res.jobs);

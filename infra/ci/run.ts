@@ -7,7 +7,7 @@ import { Platinum, type Sandbox } from '../../packages/sdk-ts/src/index.ts';
 import { TEMPLATE_NAME } from './template.ts';
 import { SandboxJournal, type Lease } from './lifecycle.ts';
 import { checkLanes, laneCommand, planLanes, unitKey } from './lanes.ts';
-import { planPhases, type WorkflowDoc } from './phases.ts';
+import { deploysAny, planPhases, type WorkflowDoc } from './phases.ts';
 import { TESTS_RECEIPT_VAR } from './runs.ts';
 
 export interface Unit {
@@ -332,6 +332,7 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
     const nameOf = new Map<string, string>(); // workflow path -> its `name:` (act prefixes job names with it)
     const secondsOf = (u: Unit) => input.jobSeconds?.[unitKey(nameOf.get(u.workflow) ?? u.workflow, u.job ?? '*', u.matrix)];
     let phases: ReturnType<typeof planPhases> = null;
+    let deploying = false; // the bundle contains a deployment (a job with a GitHub Environment)
     let phaseOne: Unit[][] | null = null;
     let testsDoc: any;
     if (input.unit.workflows) {
@@ -345,7 +346,10 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
       // and checks first (lanes), then its deployments with their dependency
       // graph, secrets, SSH home and single executor (phases.ts). Anything else
       // keeps the single executor.
-      if (input.event === 'pull_request' && !input.unit.job) lanes = checkLanes(docs, laneCount, secondsOf);
+      // A bundle that deploys nothing (PR checks, a push of quality and
+      // secret-scan only) is checks: lanes, exactly as for a pull request.
+      deploying = deploysAny(docs);
+      if (!input.unit.job && (input.event === 'pull_request' || !deploying)) lanes = checkLanes(docs, laneCount, secondsOf);
       else if (input.testsFirst && !input.vars[TESTS_RECEIPT_VAR]) phases = planPhases(docs);
       const prepare = async (path: string, selected: boolean) => {
         if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) throw new Error('Invalid reusable workflow path');
@@ -402,7 +406,7 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
     const execute = async (cmd: string) => {
       signal.throwIfAborted();
       const proc = await guest.process.start({ cmd: ['bash', '-c', cmd] });
-      if (!checksStarted) { checksStarted = true; progress('checks'); }
+      if (!checksStarted) { checksStarted = true; if (stage !== 'deploy') progress('checks'); }
       let info = await proc.info();
       for (let misses = 0; info.running && !signal.aborted;) {
         try {
@@ -437,6 +441,11 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
         // Phase 2: the deployments, in order, each on THIS run's receipt. The
         // first one that fails stops the rest (deploy-hosts verifies the
         // control plane deploy-cp just rolled).
+        // Reported BEFORE phase 2 touches anything: from here a newer push no
+        // longer replaces this run (groups.ts), and a replacement that was
+        // decided earlier has already aborted `signal`.
+        progress('deploy');
+        signal.throwIfAborted();
         await sbx.files.write('/work/ci/vars.env', dotenv({ ...input.vars, [TESTS_RECEIPT_VAR]: input.testsFirst!.receiptId }), { signal });
         logPaths = phases.deploys.map((_, i) => `/work/ci/p2-${i}.log`);
         const two = await execute(`cd /work/repo || exit 1
@@ -461,6 +470,9 @@ exit "$result"`);
         ...Object.entries(input.unit.matrix ?? {}).map(([k, v]) => `--matrix ${sh(`${k}:${v}`)}`),
       ].join(' ');
       if (lanes) logPaths = lanes.map((_, i) => `/work/ci/lane-${i}.log`);
+      // A deploying bundle run by one executor (a promotion on its receipt)
+      // may deploy from its first job: it is never replaced once started.
+      if (deploying && !lanes) { progress('deploy'); signal.throwIfAborted(); }
       const info = await execute(lanes ? laneCommand(lanes, input.event) : `cd /work/repo && chmod 600 /work/ci/*.env && \
 ${home} \
 ACT_HOST_NO_PTY=1 exec ${act(workflowPath, jobArg, '/work/ci/act.log')}`);
@@ -473,7 +485,7 @@ ACT_HOST_NO_PTY=1 exec ${act(workflowPath, jobArg, '/work/ci/act.log')}`);
   } catch (e) {
     result.error = input.signal?.aborted ? 'cancelled' : timeout.signal.aborted || Date.now() >= deadline ? 'CI deadline exceeded' : `${stage}: ${String(e).slice(0, 1000)}`;
     result.cancelled = !!input.signal?.aborted;
-    if (sbx && stage === 'checks') {
+    if (sbx && (stage === 'checks' || stage === 'deploy')) {
       try {
         const raw = (await Promise.all(logPaths.map(async path => {
           try { return new TextDecoder().decode(await sbx!.files.read(path, { timeoutMs: 10_000 })); }

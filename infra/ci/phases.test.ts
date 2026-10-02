@@ -189,3 +189,51 @@ case "$wf" in *deploy-cp*) exit 1;; esac
   expect(await proc.exited).toBe(1);
   expect(readFileSync(join(dir, 'ci', 'ran'), 'utf8').trim().split('\n')).toEqual([`${dir}/ci/workflows/deploy-cp.yml`]);
 });
+
+// ─── the `deploy` stage: from it on, a newer push no longer replaces the run ──
+
+test('a deploying run reports `deploy` only after a green suite, before phase 2 starts', async () => {
+  const r = phaseRig();
+  const stages: string[] = [];
+  let startsAtDeploy = -1;
+  await runUnit(r.pt, { ...r.input, onProgress: p => { stages.push(p.stage); if (p.stage === 'deploy') startsAtDeploy = r.starts.length; } });
+  expect(stages.indexOf('checks')).toBeGreaterThanOrEqual(0);
+  expect(stages.indexOf('deploy')).toBeGreaterThan(stages.indexOf('checks'));
+  expect(startsAtDeploy).toBe(1); // phase 1 ran, phase 2 had not started
+  expect(r.starts).toHaveLength(2);
+});
+
+test('a red suite never reports `deploy`', async () => {
+  const r = phaseRig({ red: true });
+  const stages: string[] = [];
+  await runUnit(r.pt, { ...r.input, onProgress: p => stages.push(p.stage) });
+  expect(stages).not.toContain('deploy');
+});
+
+test('a promotion on a receipt reports `deploy` before its single executor starts', async () => {
+  const r = phaseRig({ vars: { PT_TESTS_RECEIPT: '1'.repeat(32) } });
+  let startsAtDeploy = -1;
+  await runUnit(r.pt, { ...r.input, onProgress: p => { if (p.stage === 'deploy') startsAtDeploy = r.starts.length; } });
+  expect(startsAtDeploy).toBe(0);
+  expect(r.starts).toHaveLength(1);
+});
+
+test('a run stopped during checks never starts its deployment', async () => {
+  const r = phaseRig();
+  const stop = new AbortController();
+  const out = await runUnit(r.pt, { ...r.input, signal: stop.signal, onProgress: p => { if (p.stage === 'checks') stop.abort(); } });
+  expect(out.cancelled).toBe(true);
+  expect(r.starts).toHaveLength(1);
+  expect(r.starts[0]).not.toContain('/work/ci/p2-');
+});
+
+test('a push bundle that deploys nothing runs its checks in lanes and never reports `deploy`', async () => {
+  const r = phaseRig({ workflows: [W('tests'), W('secret-scan')] });
+  const stages: string[] = [];
+  await runUnit(r.pt, { ...r.input, onProgress: p => stages.push(p.stage) });
+  expect(r.starts).toHaveLength(1);
+  expect(r.starts[0]).toContain('/work/ci/lanes/');
+  expect(r.starts[0]).toContain("-j 'gitleaks'");
+  expect(r.starts[0]).not.toContain('--concurrent-jobs 1');
+  expect(stages).not.toContain('deploy');
+});

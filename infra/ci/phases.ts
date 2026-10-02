@@ -20,6 +20,8 @@ export type WorkflowDoc = { path: string; doc: { name?: string; jobs?: Record<st
 const jobsOf = (w: WorkflowDoc) => Object.values(w.doc.jobs ?? {});
 const coupled = (w: WorkflowDoc) => jobsOf(w).some(j => j.needs || typeof j.uses === 'string');
 const deploys = (w: WorkflowDoc) => jobsOf(w).some(j => j.environment !== undefined);
+/** Whether any of these workflows deploys (a job bound to a GitHub Environment). */
+export const deploysAny = (ws: WorkflowDoc[]) => ws.some(deploys);
 // deploy-cp rolls the control plane that deploy-hosts verifies before it
 // mutates a host, so it goes first.
 const DEPLOY_ORDER = [/(^|\/)deploy-cp\.ya?ml$/, /(^|\/)deploy-hosts\.ya?ml$/];
