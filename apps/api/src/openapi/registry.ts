@@ -355,6 +355,29 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['error', 'code'],
   },
+  TemplatePreparationReady: {
+    type: 'object',
+    description: 'The exact CAS template is resident in the requested public region. No VM is started.',
+    properties: {
+      template_id: { type: 'string' },
+      region: { type: 'string' },
+      state: { type: 'string', enum: ['ready'] },
+      status: { type: 'string', enum: ['ready'] },
+    },
+    required: ['template_id', 'region', 'state', 'status'],
+  },
+  TemplatePreparationPending: {
+    type: 'object',
+    description: 'Not ready. Poll prepare after retry_after_ms; queued never means resident.',
+    properties: {
+      template_id: { type: 'string' },
+      region: { type: 'string' },
+      state: { type: 'string', enum: ['absent', 'replicating', 'failed'] },
+      status: { type: 'string', enum: ['queued', 'copying', 'cooling_down'] },
+      retry_after_ms: { type: 'integer', minimum: 1 },
+    },
+    required: ['template_id', 'region', 'state', 'status', 'retry_after_ms'],
+  },
   TemplateMaterialization: {
     type: 'object',
     properties: {
@@ -589,6 +612,13 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object', properties: { version: { type: 'string', description: '16 hex, from POST …/versions' } }, required: ['version'],
   },
   'POST /v1/sandboxes': CreateRequest,
+  'POST /v1/templates/{id}/prepare': {
+    type: 'object',
+    description: 'Prepare one exact, owned ready CAS template in a public region authorized for the organization.',
+    properties: { region: { type: 'string', minLength: 1, description: 'Public region key, e.g. us-east. Datacenter codes are not accepted.' } },
+    required: ['region'],
+    additionalProperties: false,
+  },
   // ── Volumes v1 ──
   'POST /v1/volumes': {
     type: 'object',
@@ -1047,6 +1077,15 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/templates': { '200': { type: 'array', items: ref('TemplateInfo') } },
+  'POST /v1/templates/{id}/prepare': {
+    '200': ref('TemplatePreparationReady'),
+    '202': ref('TemplatePreparationPending'),
+    '400': ref('ApiError'),
+    '403': ref('ApiError'),
+    '404': ref('ApiError'),
+    '409': ref('ApiError'),
+    '503': ref('ApiError'),
+  },
   'POST /v1/templates/{id}/materialize': {
     '200': ref('TemplateMaterialization'),
     '202': ref('TemplateMaterialization'),

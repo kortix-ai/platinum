@@ -129,6 +129,9 @@ func volDiskSpecs(sandboxID string, queues int) []string {
 	}
 	out := make([]string, 0, len(disks))
 	for _, d := range disks {
+		if d.Mount.Root {
+			continue // the root disk is vda (startVM)
+		}
 		if err := volEnsureNode(d.Device); err != nil {
 			log.Printf("[host-agent] %s: volume node %s: %v", sandboxID, d.Device.NodePath, err)
 		}
@@ -361,6 +364,9 @@ func volAfterBoot(ctx context.Context, sandboxID, failState string) *volBootRefu
 	errs := make([]error, len(disks))
 	var refused *volBootRefused
 	for i, d := range disks {
+		if d.Mount.Root {
+			continue // the kernel mounted the root disk as /
+		}
 		_, err := volGuestMount(ctx, sandboxID, volGuestMountReq(d.Mount.MountPath, d.Mount.ReadOnly, d.Mount.View, d.Device))
 		steps.mark("guestMount")
 		errs[i] = err
@@ -693,6 +699,9 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if volIsRootMount(mi) {
+		return nil, errRootVolumeFixed
+	}
 	commit := !mi.ReadOnly && (p.Commit == nil || *p.Commit)
 	discard := p.Commit != nil && !*p.Commit
 	apiSock, err := volChAPISock(p.SandboxID)
@@ -864,6 +873,9 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	}
 	if mi.SandboxID != sandboxID || mi.Closed {
 		return nil, errVolMountGone
+	}
+	if volIsRootMount(mi) {
+		return nil, errRootVolumeFixed
 	}
 	g := volGuest{}
 	steps.mark("lookup")

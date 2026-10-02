@@ -21,6 +21,21 @@ import { scheduleMountSync } from './driveSync';
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
 const deny = (msg: string): HostReply => ({ status: 403, body: { error: msg, code: 'forbidden' } });
+const fencedReply = (why: string): HostReply => ({ status: 409, body: { error: `this root disk generation is no longer the writer: ${why}`, code: 'mount_fenced' } });
+
+/**
+ * A host that lost a root disk's mount (the sandbox was started on another
+ * host) is told its generation is fenced, not merely forbidden: a 403 keeps
+ * vold retrying the commit for good, a fence ends that generation.
+ */
+async function denyMount(hostId: string, volumeId: string, mountId: string | null | undefined, msg: string): Promise<HostReply> {
+  if (mountId) {
+    const [m] = await db.select({ mountPath: volumeMounts.mountPath, hostId: volumeMounts.hostId }).from(volumeMounts)
+      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
+    if (m?.mountPath === '/' && m.hostId !== hostId) return fencedReply('the sandbox was started on another host');
+  }
+  return deny(msg);
+}
 const fail = (e: unknown): HostReply => {
   if (e instanceof VolConflict) return { status: e.status, body: { error: e.message, code: e.code, ...e.extra } };
   if (e instanceof MetaRejected) return { status: 400, body: { error: e.message, code: 'bad_request' } };
@@ -32,6 +47,8 @@ const sha = z.string().regex(/^[0-9a-f]{64}$/);
 const IntentBody = z.object({
   volumeId: z.string().min(1).max(64), mountId: z.string().max(64).nullish(), commitId: z.string().regex(/^vc_[0-9A-HJKMNP-TV-Z]{26}$/),
   baseCommitId: z.string().max(64).nullish(),
+  // The mount generation the host holds: a root volume's commits are fenced on it.
+  generation: z.number().int().positive().nullish(),
 });
 const CommitBody = IntentBody.extend({
   intentId: z.string().max(64).nullish(), subPath: z.string().max(4096).optional(),
@@ -89,7 +106,9 @@ async function authority(hostId: string, volumeId: string, mountId: string | nul
       .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
     if (!row) return null;
     const owner = row.m.hostId === hostId;
-    const leftHost = !owner && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
+    // A root disk has no departing writer: the host the sandbox left is fenced
+    // (commits.ts assertRootWriter), never let through.
+    const leftHost = !owner && row.m.mountPath !== '/' && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
     return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
   }
   const [vol] = await db.select({ gw: volumes.gatewayHostId }).from(volumes).where(eq(volumes.id, volumeId)).limit(1);
@@ -100,11 +119,14 @@ export async function hostBeginIntent(hostId: string, raw: unknown): Promise<Hos
   try {
     const b = IntentBody.parse(raw);
     const auth = await authority(hostId, b.volumeId, b.mountId);
-    if (!auth) return deny('this host does not own that mount or volume');
+    if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
     const [vol] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
     // A deleted volume takes no commit, and an open intent on it would hold
     // back the org's block sweep for as long as the host keeps retrying.
     if (!vol || vol.deletedAt) return { status: 404, body: { error: 'volume was deleted', code: 'volume_not_found' } };
+    if (auth.kind === 'mount' && auth.mount.mountPath === '/' && (b.generation == null || Number(b.generation) !== Number(auth.mount.generation))) {
+      return { status: 409, body: { error: `this root disk generation is no longer the writer: generation ${b.generation ?? 'unknown'} is not ${auth.mount.generation}`, code: 'mount_fenced' } };
+    }
     const r = await beginIntent({ volumeId: b.volumeId, orgId: vol!.orgId, hostId, mountId: b.mountId ?? null, commitId: b.commitId, baseCommitId: b.baseCommitId ?? null });
     return ok({ intentId: r.intentId, leaseExpiresAt: r.leaseExpiresAt.toISOString() });
   } catch (e) { return fail(e); }
@@ -122,7 +144,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
   try {
     const b = CommitBody.parse(raw);
     const auth = await authority(hostId, b.volumeId, b.mountId);
-    if (!auth) return deny('this host does not own that mount or volume');
+    if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
     if (auth.kind === 'mount' && auth.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
     const subPath = auth.kind === 'mount' ? auth.mount.subPath : (b.subPath ?? '');
     const meta = verifyInlineMeta(b.meta, b);
@@ -134,6 +156,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' : 'side',
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
+      generation: b.generation ?? null,
     });
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
@@ -464,6 +487,13 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         if (body.status === 'done' && r.imageSha && r.indexSha && Number(p.sizeGiB) > 0) {
           const [h] = await db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, cmd.hostId)).limit(1);
           if (h?.fp) await recordEmptyImage(h.fp, Number(p.sizeGiB), r.imageSha, r.indexSha, cmd.hostId);
+        }
+        return;
+      case 'volume.gateway.mkrootfs':
+        if (body.status === 'done' && r.imageSha && r.indexSha && p.key) {
+          const [h] = await db.select({ fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, cmd.hostId)).limit(1);
+          const { recordRootSeed } = await import('./rootVolume');
+          if (h?.fp) await recordRootSeed(h.fp, String(p.key), r, cmd.hostId, typeof p.templateId === 'string' ? p.templateId : null);
         }
         return;
       default:

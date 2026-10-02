@@ -167,7 +167,7 @@ function requireS3(): VolS3 {
 }
 
 /** Byte-copy a commit's image.json and index.bin into a new commit dir, in parallel. */
-async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
+export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
   await Promise.all([
     copyObject(s3, `${srcDir}image.json`, `${dstDir}image.json`),
     copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`),
@@ -175,11 +175,12 @@ async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string): Promi
 }
 
 /** The volume-count limit, under the per-org advisory lock (contract section 12). */
-async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
+export async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
   const max = volLimits(orgId).volMaxCount;
   const [{ n }] = await tx.execute(sql`
     SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
+       AND mount_path IS DISTINCT FROM '/'
   `) as any[];
   if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `organization has reached its ${max} volume limit`, { limit: 'volumes', max });
 }
@@ -260,7 +261,7 @@ export async function createVolume(orgId: string, opts: {
 }
 
 /** A new volume whose head is a byte copy of `at` in `src`: blocks are shared, nothing is uploaded. */
-export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author): Promise<VolumeRecord> {
+export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean } = {}): Promise<VolumeRecord> {
   if (!validVolumeName(name)) throw new VolConflict(400, 'bad_request', 'invalid volume name');
   const s3 = requireS3();
   const id = newVolumeId();
@@ -273,12 +274,13 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   let row: VolumeRecord;
   try {
     row = await db.transaction(async (tx: Tx) => {
-      await assertCountQuota(tx, src.orgId);
+      // The root disk of a forked sandbox belongs to that sandbox (rootVolume.ts): not counted.
+      if (!opts.root) await assertCountQuota(tx, src.orgId);
       const now = new Date();
       const gib = Math.ceil(Number(at.sizeBytes) / GIB);
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: null, syncMode: src.syncMode ?? 'git',
+        sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: 1, updatedAt: now,
       }).returning();
@@ -306,6 +308,7 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
   const row = await db.transaction(async (tx: Tx) => {
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+    await (await import('./rootVolume')).assertRootRestorable(tx, vol.id);
     return appendHead(tx, locked, {
       id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
       authorKind: author.kind, authorId: author.id, baseId: to.id,
@@ -349,10 +352,19 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
 }
 
 /** Soft delete. Refused while any mount pins the volume; blocks are reclaimed by the sweep after 48 h. */
-export async function deleteVolume(vol: VolumeRecord): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
+export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolean } = {}): Promise<{ ok: true } | { busy: Array<typeof volumeMounts.$inferSelect> }> {
   return db.transaction(async (tx: Tx) => {
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) return { ok: true } as const;
+    if (!opts.ownerReap) {
+      // A sandbox boots from it: deleting it would leave that sandbox with no
+      // disk to start. The sandbox's delete takes a volume it owns with it.
+      const [root] = await tx.select({ sandboxId: volumeMounts.sandboxId }).from(volumeMounts)
+        .where(and(eq(volumeMounts.volumeId, vol.id), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt))).limit(1);
+      if (root) {
+        throw new VolConflict(409, 'root_volume_in_use', `volume ${locked.name} is the root disk of sandbox ${root.sandboxId}; delete the sandbox instead`, { sandbox_id: root.sandboxId });
+      }
+    }
     const busy = await tx.select().from(volumeMounts)
       .where(and(eq(volumeMounts.volumeId, vol.id), inArray(volumeMounts.state, [...BUSY_MOUNT_STATES])));
     if (busy.length) return { busy };
@@ -542,7 +554,8 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   const orgCap = l.volMaxCount * l.volMaxGiB * GIB * factor;
   const [o] = await ex.execute(sql`
     SELECT (SELECT COALESCE(sum(unique_bytes), 0)::bigint FROM volumes
-             WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL) AS b,
+             WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL
+               AND mount_path IS DISTINCT FROM '/') AS b,
            (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
              WHERE org_id = ${vol.orgId} AND volume_id <> ${vol.id} AND ${PENDING_RESERVED}) AS p
   `) as any[];

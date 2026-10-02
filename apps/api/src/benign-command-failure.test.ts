@@ -16,7 +16,7 @@
 // down what it must NEVER silence.
 
 import { test, expect, describe } from 'bun:test';
-import { isBenignCommandFailure, isDeferredDeleteFailure, isVanishedJailResume, isVolOpOfEndedSandbox } from './buildRetry';
+import { isBenignCommandFailure, isDeferredDeleteFailure, isRequeuedMergeConflict, isVanishedJailResume, isVolOpOfEndedSandbox } from './buildRetry';
 
 describe('benign command failures', () => {
   test('the prod message is classified benign', () => {
@@ -205,5 +205,21 @@ describe('a volume op whose sandbox ended', () => {
     expect(isVolOpOfEndedSandbox('volume.unmount', { state: 'stopped', deletedAt: null })).toBe(false);
     expect(isVolOpOfEndedSandbox('volume.sync', undefined)).toBe(false);
     expect(isBenignCommandFailure('volume.sync', 'commit_failed: s3: put block: 503')).toBe(false);
+  });
+});
+
+describe('a merge that lost the race for head', () => {
+  // prod 2026-10-02 11:39, verbatim: the CP had already requeued the jobs.
+  const paged = 'volgw: merge complete: status=409 body={"error":"the head moved while the merge ran; the jobs were requeued","code":"conflict","details":{"head_commit_id":"c_1"}}';
+
+  test('is a deferral, not a page', () => {
+    expect(isRequeuedMergeConflict('volume.gateway.merge', paged)).toBe(true);
+  });
+
+  test('every other merge failure still pages', () => {
+    expect(isRequeuedMergeConflict('volume.gateway.merge', 'volgw: merge complete: status=500 body={"error":"internal"}')).toBe(false);
+    expect(isRequeuedMergeConflict('volume.gateway.merge', 'volgw: merge: chunk sha mismatch')).toBe(false);
+    expect(isRequeuedMergeConflict('volume.gateway.merge', null)).toBe(false);
+    expect(isRequeuedMergeConflict('volume.sync', paged)).toBe(false);
   });
 });

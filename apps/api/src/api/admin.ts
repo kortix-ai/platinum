@@ -9,7 +9,7 @@ import { Hono } from 'hono';
 import { writeHeapSnapshot, heapSnapshotDir } from '../memoryWatch';
 import { hostname } from 'node:os';
 import { db } from '../db/client';
-import { hostCommands, hosts, sandboxes } from '../db/schema';
+import { hostCommands, hosts, sandboxes, templates } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -22,7 +22,8 @@ import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
-import { isPublicRegion, listRegions, publicRegionForDatacenter } from '../regions';
+import { isPublicRegion, listRegions, publicRegionForDatacenter, regionKeys, bucketForRegion } from '../regions';
+import { replicateTemplate } from '../templateResidency';
 import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
 import { fanOut, fanoutPossible, wantsAllRegions } from '../regionFanout';
 import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverview';
@@ -2502,10 +2503,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/templates/:id/replicate', async (c) => {
     const id = c.req.param('id');
     const region = (c.req.query('region') ?? '').trim();
-    const { templates } = await import('../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const { isPublicRegion, regionKeys, bucketForRegion } = await import('../regions');
-    const { replicateTemplate } = await import('../templateResidency');
     if (!region || !isPublicRegion(region)) {
       return c.json({ error: `region must be one of ${regionKeys().join(', ')}`, code: 'bad_request' }, 400);
     }
@@ -2517,12 +2514,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (tpl.state !== 'ready') return c.json({ error: `template not ready (state=${tpl.state})` }, 409);
     if (!tpl.manifestS3Key)    return c.json({ error: 'template is not chunked — POST .../chunkify first', code: 'template_not_chunked' }, 409);
     try {
-      const r = await replicateTemplate({ id: tpl.id, manifestS3Key: tpl.manifestS3Key, manifestS3Bucket: tpl.manifestS3Bucket ?? null }, region);
+      const r = await replicateTemplate({ id: tpl.id, manifestS3Key: tpl.manifestS3Key, manifestS3Bucket: tpl.manifestS3Bucket ?? null, region: tpl.region }, region);
+      if (r.status === 'already_ready') return c.json({ ok: true, ...r });
+      if (r.status !== 'copied') {
+        return c.json({ ok: false, ...r, code: 'replicate_not_completed' }, 409);
+      }
       await audit(c, 'template.replicated', { resourceType: 'template', resourceId: tpl.id,
         metadata: { region, bucket: r.bucket, chunksCopied: r.chunksCopied, chunksSkipped: r.chunksSkipped, bytesCopied: r.bytesCopied, ms: r.ms } });
       return c.json({ ok: true, ...r });
-    } catch (e: any) {
-      const msg = String(e?.message ?? e);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
       const status = /cannot copy|already lives|no bucket configured|has no home bucket/.test(msg) ? 400 : 500;
       return c.json({ ok: false, error: msg, code: 'replicate_failed' }, status);
     }

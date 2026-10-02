@@ -58,7 +58,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, billingSinks, orgMayUseRegion, volLimits, volV1Enabled } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, billingSinks, orgMayUseRegion, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -114,7 +114,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
-import { claimAndEnqueueSandboxArchive } from '../sandboxArchiveAdmission';
+import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -435,6 +435,9 @@ const CreateBody = z.object({
   // without the storage it asked for.
   volume_ids: z.array(z.unknown()).max(32).default([]),
   volumes: z.union([z.array(z.unknown()).max(32), z.record(z.unknown())]).optional(),
+  // Boot from a volume instead of a copy of the template: true makes one from
+  // the template, {"volume": name} boots an existing one (vol/rootVolume.ts).
+  root_volume: z.union([z.boolean(), z.object({ volume: z.union([z.string().min(1), z.literal(true)]), delete_with_sandbox: z.boolean().optional() })]).optional(),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
   // (never make that transition). Omitted fields fall back to the defaults in the
@@ -1171,6 +1174,132 @@ export async function startWhenRestored(
   if (res.status >= 400 && res.status !== 409) {
     console.warn(`[start-after-restore] ${id}: /${route} answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
   }
+}
+
+/**
+ * /start and /resume of a sandbox whose root disk is a volume (the caller
+ * already claimed the row). Nothing of it is on its last host: the start is a
+ * cold boot of the volume's head, placed like a create (?host= pins the host,
+ * ?move=1 avoids the last one). The mount moves to the next generation in the
+ * same transaction that queues the boot, which fences any late commit of the
+ * last one (vol/commits.ts assertRootWriter).
+ */
+async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect,
+  o: { minSecretPolicyV: number; volNeeds: any; waitSince: number; route: 'start' | 'resume' }) {
+  const id = sbx.id;
+  const rootVol = await import('../vol/rootVolume');
+  const giveBack = async (status: 409 | 503, body: Record<string, unknown>) => {
+    const back = sbx.state === 'failed-start' || sbx.state === 'archived' ? sbx.state : 'stopped';
+    await db.update(sandboxes).set({ state: back }).where(eq(sandboxes.id, id));
+    invalidateSbx(id);
+    return c.json(body, status);
+  };
+  const [tplRow] = sbx.templateId ? await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1) : [];
+  if (!tplRow) return giveBack(409, { error: 'the sandbox template is gone; its kernel cannot be resolved', code: 'conflict' });
+  const pin = c.req.query('host') || null;
+  const move = c.req.query('move') === '1';
+  const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...o.volNeeds,
+    capacityReconcileExcludeSandboxId: id };
+  // A start is placed like a create, so a burst can find every host briefly
+  // over a health gate (cpu, load) that a plain start on its own host never
+  // meets. It retries for a few seconds, and falls back to its last host's
+  // own capacity check, before it answers 503.
+  const placeBy = Date.now() + 10_000;
+  let placement: Awaited<ReturnType<typeof schedule>> = null;
+  for (;;) {
+    placement = pin
+      ? await scheduleOnHost(pin, { ...shape, runtime: sbx.runtime })
+      : await schedule({ ...shape, runtime: sbx.runtime, region: normalizeToPublicRegion(sbx.region) ?? undefined,
+          excludeHostIds: move && sbx.hostId ? [sbx.hostId] : null, preferHostId: move ? null : sbx.hostId });
+    if (!placement && !pin && !move && sbx.hostId) placement = await scheduleOnHost(sbx.hostId, { ...shape, runtime: sbx.runtime });
+    if (placement || Date.now() > placeBy) break;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  if (!placement) return giveBack(503, { error: 'no capacity to start this sandbox right now', code: 'capacity', state: sbx.state, retry_after: 5 });
+  // A stop answers once the VM is down; the device's close (and the last
+  // commit) reaches the control plane a moment later. A start right behind
+  // the stop waits for it rather than send the caller away.
+  const closeBy = Date.now() + 15_000;
+  try {
+    for (;;) {
+      try {
+        await db.transaction(async (tx: any) => {
+          await rootVol.repointRootMount(tx, id, placement.hostId);
+          await tx.update(sandboxes).set({
+            state: 'provisioning', prevHostId: sbx.hostId, hostId: placement.hostId, vsockCid: placement.vsockCid,
+            internalIp: null, errorMessage: null, lifecycleClaimedAt: new Date(),
+          }).where(eq(sandboxes.id, id));
+          await enqueueHostCommand({
+            hostId: placement.hostId, sandboxId: id, op: 'sandbox.create',
+            payload: { sandboxId: id, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+              vsockCid: placement.vsockCid, kernelPath: tplRow.kernelPath, rootfsPath: tplRow.rootfsPath, templateId: tplRow.id,
+              envVars: sbx.envVars ?? {}, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined },
+          }, tx);
+        });
+        break;
+      } catch (e: any) {
+        const closing = e instanceof VolConflict && (e.code === 'root_volume_busy' || e.code === 'root_volume_flushing');
+        if (!closing || Date.now() > closeBy) throw e;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+  } catch (e: any) {
+    await releaseCapacity(placement.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+    if (e instanceof VolConflict) return giveBack(e.status as 409 | 503, { error: e.message, code: e.code, ...(e.extra ?? {}) });
+    console.warn(`[start] ${id}: root-volume start: ${e?.message ?? e}`);
+    return giveBack(503, { error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: sbx.state });
+  }
+  invalidateSbx(id);
+  wakeHost(placement.hostId);
+  await audit(auth, o.route === 'start' ? 'sandbox.start' : 'sandbox.resume', id, c);
+  const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: o.waitSince });
+  return c.json({ id, state: finalState, host_id: placement.hostId });
+}
+
+/**
+ * Clone or fork of a sandbox whose root disk is a volume: no memory image is
+ * involved. A running source commits its root disk first, the head is forked
+ * (metadata only, blocks shared) and a new sandbox boots the fork, which it
+ * owns. Created through the create route itself, so every admission rule of a
+ * create applies.
+ */
+async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect, via: 'clone' | 'fork') {
+  const rootVol = await import('../vol/rootVolume');
+  const m = await rootVol.sandboxRootMount(sbx.id);
+  if (!m) return err(c, 409, 'conflict', 'sandbox has no root volume');
+  if (sbx.state === 'running' && sbx.hostId && m.state === 'mounted') {
+    const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
+    wakeHost(sbx.hostId);
+    const cmd = await waitForCommand(cmdId, 120_000);
+    if (!cmd || cmd.status !== 'done') {
+      return err(c, 503, 'commit_failed', `the source sandbox's root disk could not be saved before the ${via}; retry`, { retryable: true, command_id: cmdId });
+    }
+  } else if (!['stopped', 'archived', 'failed-start', 'running'].includes(sbx.state)) {
+    return err(c, 409, 'sandbox_busy', `the sandbox is ${sbx.state}; ${via} it once it is running or stopped`, { state: sbx.state });
+  }
+  const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId } : { kind: 'user' as const, id: auth.userId ?? null };
+  let fork;
+  try {
+    fork = await rootVol.forkRootVolume(sbx.id, author);
+  } catch (e: any) {
+    if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
+    throw e;
+  }
+  const body: Record<string, unknown> = {
+    template: sbx.templateId, cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb,
+    root_volume: { volume: fork.id, delete_with_sandbox: true },
+    metadata: { [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
+  };
+  if (sbx.region) body.region = sbx.region;
+  const qs = c.req.query('wait_for_state') ? `?wait_for_state=${encodeURIComponent(c.req.query('wait_for_state'))}` : '';
+  const res = await asCaller(auth).request(`/v1/sandboxes${qs}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const out = await res.json().catch(() => ({})) as Record<string, unknown>;
+  if (res.status >= 300) {
+    // The fork belongs to no sandbox: the root-volume reaper removes it.
+    return c.json(out, res.status);
+  }
+  await audit(auth, via === 'clone' ? 'sandbox.clone' : 'sandbox.fork', String(out.id ?? ''), c);
+  return c.json({ ...out, [via === 'clone' ? 'cloned_from' : 'forked_from']: sbx.id, root_volume_id: fork.id }, 201);
 }
 
 /** This router behind the given caller's auth, for a request made on its behalf. */
@@ -2730,6 +2859,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         throw e;
       }
     }
+    if (raw.root_volume) {
+      if (!rootVolumeEnabled(auth.orgId)) return err(c, 404, 'not_found', 'root volumes are not enabled for this organization');
+      if (mountSpecs.some((m) => m.mountPath === '/')) return err(c, 400, 'bad_request', 'root_volume and a volume mounted at / cannot be combined');
+      try {
+        const { parseRootVolumeOpt, prepareRootMount } = await import('../vol/rootVolume');
+        const opt = parseRootVolumeOpt(raw.root_volume)!;
+        const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId } : { kind: 'user' as const, id: auth.userId ?? null };
+        preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
+        // Placement goes where the volume's blocks are warm, like any mount.
+        mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
+      } catch (e: any) {
+        if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
+        throw e;
+      }
+    }
 
     type SpawnOutcome =
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
@@ -3214,6 +3358,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Volume mount rows, placed on this host. enqueueHostCommand reads them
       // back (same transaction) into the sandbox.create payload's volMounts.
       if (preparedMounts.length) await insertMountRows(tx, sbxId, auth.orgId, placement.hostId, preparedMounts);
+      if (preparedMounts.length) await (await import('../vol/rootVolume')).assertSingleWriter(tx, preparedMounts, sbxId);
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
       // The EFFECTIVE policy, not the tenant's: the transform rules and domains
@@ -4980,6 +5125,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!commandId) return c.json({ error: 'archive already in progress or placement changed', code: 'in_progress' }, 409);
     invalidateSbx(id);
     await audit(auth, 'sandbox.archive', id, c);
+    // A root-volume sandbox keeps nothing on its host: archived at once.
+    if (commandId === ROOT_VOLUME_ARCHIVED) return c.json({ id, state: 'archived' });
     return c.json({ id, state: 'archiving' });
   })
   // Note: unarchive is implicit on POST /:id/start when state=archived (below).
@@ -4997,6 +5144,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox must be running to back up', state: sbx.state }, 409);
+    {
+      // A root-volume sandbox has no rootfs backup: its root disk is a volume
+      // that commits continuously. A backup request is an explicit commit.
+      const rm = await (await import('../vol/rootVolume')).sandboxRootMount(id);
+      if (rm) {
+        if (rm.state !== 'mounted' || !sbx.hostId) return c.json({ error: 'the root disk is not attached yet', code: 'sandbox_not_running', state: sbx.state }, 409);
+        const cmdId = await enqueueHostCommand({ hostId: sbx.hostId, sandboxId: id, op: 'volume.commit', payload: { sandboxId: id, mountId: rm.id, reason: 'api' } });
+        wakeHost(sbx.hostId);
+        await audit(auth, 'sandbox.backup', id, c);
+        return c.json({ id, backup_state: 'pending', root_volume: true, command_id: cmdId });
+      }
+    }
     // Atomic claim — the previous "read-then-write" was a race: two clients
     // POSTing /backup at the same time could both see backupState=null on
     // their read, both write 'pending', and both queue a hostCommand. The
@@ -5070,6 +5229,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // destroyed on top of a completed backup.
     const undelete = isRecoverableTombstone(sbx);
     if (!sbx || (sbx.deletedAt && !undelete)) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+      return err(c, 409, 'root_volume', 'restore-from-backup is not available for a sandbox whose root disk is a volume: start it instead; it boots the last saved state of its root disk on any host');
+    }
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
@@ -5276,6 +5438,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!body?.target_host_id) return c.json({ error: 'target_host_id required' }, 400);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+      return err(c, 409, 'root_volume', 'migrate is not available for a sandbox whose root disk is a volume: stop it and start it with ?host=<target>; a start boots its root disk on any host');
+    }
     try {
       const r = await migrateSandbox(id, { targetHostId: body.target_host_id, keepStopped: body.keep_stopped });
       await audit(auth, 'sandbox.migrate', id, c);
@@ -5365,6 +5530,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
+
+    // A sandbox whose root disk is a volume keeps nothing on its last host:
+    // its start is a cold boot of the volume's head, placed like a create.
+    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+      return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'start' });
+    }
 
     // If the sandbox's bytes live in S3 and no live LOCAL snapshot is trustworthy,
     // queue an unarchive first; chain start after.
@@ -5917,6 +6088,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const pv = await poolViolation(db, auth.orgId, newCpu, newRam, newDisk, id);
       if (pv) return err(c, 429, 'pool_exceeded', `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, this resize needs ${pv.adding} more`, { resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap });
     }
+    // A root-volume sandbox holds nothing on a host while stopped and every
+    // start is a cold boot: cpu and ram take effect at the next start. Its
+    // disk is the volume, which cannot grow yet.
+    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+      if (newDisk !== sbx.diskGb) {
+        return err(c, 409, 'root_volume', 'disk_gb cannot change for a sandbox whose root disk is a volume yet; fork it into a new sandbox with a larger disk_gb');
+      }
+      const upd = await db.execute(sqlExpr`
+        UPDATE ${sandboxes} SET cpu = ${newCpu}, ram_mb = ${newRam}
+         WHERE id = ${id} AND state IN ('stopped','failed-start','archived') AND deleted_at IS NULL RETURNING id`);
+      if (!(upd as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped (concurrent start?)');
+      invalidateSbx(id);
+      await audit(auth, 'sandbox.resize', id, c);
+      return c.json({ id, state: sbx.state, cpu: newCpu, ram_mb: newRam, disk_gb: newDisk, applies_at: 'next_start' });
+    }
     // Atomically claim stopped|failed-start → starting so a concurrent /start or
     // /resize can't both reserve capacity + boot (same race the /start claim guards).
     const claimed = await db.execute(sqlExpr`
@@ -6034,6 +6220,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     };
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+      return err(c, 409, 'root_volume', 'a memory snapshot is not available for a sandbox whose root disk is a volume: fork it (POST /fork) or fork its root volume');
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const snapId = `snap_${ulid()}`;
@@ -6149,6 +6338,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+      return err(c, 409, 'root_volume', 'restore from a memory snapshot is not available for a sandbox whose root disk is a volume: restore its root volume to an earlier commit (POST /v1/volumes/:v/restore) while it is stopped');
+    }
     // Prepaid-credit gate — /restore boots the VM from a snapshot even when
     // stopped (seventh spawn path; audit found it ungated — a broke org could
     // restart what the reaper stopped). Same shape as /start/resume: gate on
@@ -6272,6 +6464,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Same spawn budget as POST / — a clone mints a new billed VM.
     const throttledClone = await spawnThrottled(c, auth);
     if (throttledClone) return throttledClone;
+    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) return forkRootVolumeSandbox(c, auth, sbx, 'clone');
 
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
@@ -6370,6 +6563,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+      const gate = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+      if (gate === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
+      if (gate === 'org_suspended') return suspendedResponse(c, auth.orgId);
+      if (gate === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+      return forkRootVolumeSandbox(c, auth, sbx, 'fork');
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
     // A deleted organization must not be told it is short of credits: that
@@ -6673,6 +6873,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
+    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+      return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'resume' });
+    }
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the
       // scheduler when the archive lives in S3, fall back to the original

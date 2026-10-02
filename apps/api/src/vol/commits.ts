@@ -121,7 +121,35 @@ export type SubmitArgs = {
   /** The L2 node of each pending block (same order), when the host names them. */
   pendingNodes?: string[];
   hostId?: string | null;
+  /** The mount generation the writing host holds (root volumes are fenced on it). */
+  generation?: number | null;
 };
+
+/**
+ * A root volume (some sandbox boots from it: a mount at "/" that has not
+ * ended) has exactly one writer: that mount, on the host it is placed on, in
+ * its current generation. Anything else is refused, never merged: a host cut
+ * off from the control plane while the sandbox was started elsewhere (the
+ * start moved the mount to the next generation) would otherwise land its
+ * late commits on a head another host booted, file by file. And the writer
+ * itself only ever moves the head forward: a root filesystem is not merged.
+ * Runs under the volume row lock, which the start's re-point takes too, so a
+ * commit is either before the re-point (and the new boot sees it) or fenced.
+ */
+export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: string | null }, args: Pick<SubmitArgs, 'mountId' | 'hostId' | 'generation' | 'baseCommitId' | 'subPath'>): Promise<void> {
+  const [root] = await tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation })
+    .from(volumeMounts)
+    .where(and(eq(volumeMounts.volumeId, vol.id), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt))).limit(1);
+  if (!root) return;
+  if (!args.mountId || args.mountId !== root.id) {
+    throw new VolConflict(409, 'root_volume_in_use', 'this volume is the root disk of a sandbox; only that sandbox writes to it');
+  }
+  const fenced = (why: string) => new VolConflict(409, 'mount_fenced', `this root disk generation is no longer the writer: ${why}`,
+    { mountGeneration: root.generation });
+  if (!args.hostId || args.hostId !== root.hostId) throw fenced('the sandbox was started on another host');
+  if (args.generation == null || Number(args.generation) !== Number(root.generation)) throw fenced(`generation ${args.generation ?? 'unknown'} is not ${root.generation}`);
+  if ((args.subPath ?? '') !== '' || args.baseCommitId !== vol.headCommitId) throw fenced('its base is not the head');
+}
 
 export type SubmitResult = { outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string };
 
@@ -150,6 +178,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
+    await assertRootWriter(tx, vol, args);
     if (args.requireActiveIntent && args.intentId) {
       const [it] = await tx.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents)
         .where(eq(volumeCommitIntents.id, args.intentId)).limit(1).for('update');

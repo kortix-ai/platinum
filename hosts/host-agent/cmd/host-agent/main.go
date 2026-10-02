@@ -4187,7 +4187,12 @@ func handle(ctx context.Context, c hostCommand) {
 		// and a failed stop that leaves the box running just gets its lease back
 		// on the next reconcile tick (≤15 s) — the fail-closed direction.
 		zeroizeSandbox(p.SandboxID, "sandbox.stop")
-		if err := pauseAndSave(p.SandboxID, c.ID); err != nil {
+		stop := func() error { return pauseAndSave(p.SandboxID, c.ID) }
+		rootVol := volHasRootMount(p.SandboxID)
+		if rootVol {
+			stop = func() error { return stopRootVolume(p.SandboxID) }
+		}
+		if err := stop(); err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op
 				// success. Report 'stopped' (the desired end state) and DON'T fail the
@@ -4224,6 +4229,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// FAILED would leave a running cell with no storage identity at all.
 			releaseCellS3Identity(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "snapCaptureToken": c.ID}
+			if rootVol {
+				// No memory image: nothing for a capture token to name.
+				delete(stateUpdate, "snapCaptureToken")
+			}
 		}
 
 	case "sandbox.start":
@@ -5037,7 +5046,14 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if _, err := os.Stat(kernelPath); err != nil {
 		return "", fmt.Errorf("template kernel %s missing on this host (not built here): %w", kernelPath, err)
 	}
-	if _, err := os.Stat(rootfsPath); err != nil {
+	// A root volume boots from its device: no template copy, no resize.
+	rootDev, rootVol := volRootDisk(sandboxID)
+	if rootVol {
+		if err := volEnsureNode(rootDev); err != nil {
+			return "", fmt.Errorf("root volume node: %w", err)
+		}
+		rootfsPath, diskGb = rootDev.NodePath, 0
+	} else if _, err := os.Stat(rootfsPath); err != nil {
 		return "", fmt.Errorf("template rootfs %s missing on this host (not built here): %w", rootfsPath, err)
 	}
 
@@ -5048,6 +5064,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	overlayPath := filepath.Join(jailDir, "rootfs.ext4")
+	if rootVol {
+		overlayPath = rootfsPath
+	}
 	// Stale unix sockets from a kill -9'd CH would make the new CH fail
 	// with EADDRINUSE before it loads the kernel. Belt-and-braces — same
 	// fix that lives in restoreVM. Caught the wave-7 host-loss recovery
@@ -5359,6 +5378,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
 	}
 	diskArgs := []string{diskSpec(overlayPath)}
+	if rootVol {
+		diskArgs = []string{volDiskSpec(rootDev, blkQueues)}
+	}
 	// Volume disks follow the rootfs (and the guest finds them by serial, not
 	// by vd letter). Only a cold boot that opened them carries any.
 	diskArgs = append(diskArgs, volDiskSpecs(sandboxID, blkQueues)...)
@@ -5758,6 +5780,17 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	if retrying {
 		log.Printf("[host-agent] %s CH death during boot-retry — suppressing failed-start publish (handler will finalize)", sandboxID)
 		return
+	}
+
+	// Its volumes outlive the VM: commit what each device holds
+	// (crash-consistent, the journal replayed) and close it before the
+	// failed-start lands. Left open, a mount kept trying to freeze a guest
+	// that is gone (and then the next boot's guest, which has no such disk)
+	// for good, its last writes never landed, and a cold boot of the same
+	// sandbox opened a second generation next to it. A root disk is booted
+	// whole by the next start, on any host.
+	if len(volSandboxMounts(sandboxID)) > 0 {
+		volFinalCommitAndClose(sandboxID, false, false)
 	}
 
 	// Best-effort capacity release via commands/complete. No commandId to

@@ -178,6 +178,16 @@ type Mount struct {
 	// Mount. This one's reports are stale from then on (an "unmounted" from
 	// its drain would park the live mount the reopen just reported).
 	reopened atomic.Bool
+	// fenced: the control plane refused this generation's commits for good
+	// (a root disk started elsewhere). It commits nothing more.
+	fenced atomic.Bool
+	// deferSince: when cadence commits started being put off for a guest
+	// writing hard (Policy.SyncBudgetMs). Under commitMu.
+	deferSince time.Time
+	// freezing: a commit's freeze holds the guest filesystem. The FLUSH the
+	// freeze itself sends is the commit's own write-back, already in the
+	// epoch it takes; it must not schedule the next commit.
+	freezing atomic.Bool
 	lastThaw atomic.Int64 // unix nanos
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
@@ -369,7 +379,14 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 		m.flushes.Add(1)
 		// The volume's durability is the S3 commit: a host crash loses the
 		// VM anyway, and a server crash keeps the page cache. So a flush is
-		// acknowledged at once and schedules a commit.
+		// acknowledged at once and schedules a commit, unless it is the
+		// write-back of a commit's own freeze: that one would only schedule
+		// the next commit, and a guest writing a little all the time then
+		// committed (and uploaded its journal blocks) at the minimum interval
+		// for good.
+		if m.freezing.Load() {
+			return 0
+		}
 		select {
 		case m.flushCh <- struct{}{}:
 		default:

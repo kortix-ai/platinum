@@ -1148,6 +1148,75 @@
           "code"
         ]
       },
+      "TemplatePreparationReady": {
+        "type": "object",
+        "description": "The exact CAS template is resident in the requested public region. No VM is started.",
+        "properties": {
+          "template_id": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "ready"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ready"
+            ]
+          }
+        },
+        "required": [
+          "template_id",
+          "region",
+          "state",
+          "status"
+        ]
+      },
+      "TemplatePreparationPending": {
+        "type": "object",
+        "description": "Not ready. Poll prepare after retry_after_ms; queued never means resident.",
+        "properties": {
+          "template_id": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "absent",
+              "replicating",
+              "failed"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "copying",
+              "cooling_down"
+            ]
+          },
+          "retry_after_ms": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "template_id",
+          "region",
+          "state",
+          "status",
+          "retry_after_ms"
+        ]
+      },
       "TemplateMaterialization": {
         "type": "object",
         "properties": {
@@ -6312,6 +6381,122 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TemplateMaterialization"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/templates/{id}/prepare": {
+      "post": {
+        "operationId": "postV1TemplatesIdPrepare",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Prepare one exact, owned ready CAS template in a public region authorized for the organization.",
+                "properties": {
+                  "region": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Public region key, e.g. us-east. Datacenter codes are not accepted."
+                  }
+                },
+                "required": [
+                  "region"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplatePreparationReady"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplatePreparationPending"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }

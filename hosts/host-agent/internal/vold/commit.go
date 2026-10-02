@@ -229,6 +229,10 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	// committed: no freeze at all. Otherwise the freeze below has little
 	// left to write back.
 	var tSync time.Duration
+	// From the guest sync on, the FLUSHes the guest sends are this commit's
+	// own write-back (see Mount.freezing).
+	m.freezing.Store(true)
+	defer m.freezing.Store(false)
 	if gs, ok := g.(GuestSyncer); ok && m.guestHas(GuestSyncCap) {
 		ts := time.Now()
 		serr := gs.Sync(ctx, m.st.SandboxID, m.device.Serial)
@@ -236,9 +240,13 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		if serr != nil {
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
 		} else if m.activeClean(true) {
+			m.deferSince = time.Time{}
+			return nil, 0, nil
+		} else if m.deferCommit(o, tSync) {
 			return nil, 0, nil
 		}
 	}
+	m.deferSince = time.Time{}
 	t0 := time.Now()
 	if err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, CommitFreezeHold); err != nil {
 		if m.activeClean(true) {
@@ -271,6 +279,33 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		e.sync = tSync
 	}
 	return e, pause, err
+}
+
+// deferCommit decides whether a cadence commit is put off because the guest
+// is writing hard: its sync took longer than the policy's budget. A freeze
+// now would hold every writer while the filesystem writes back what the sync
+// could not keep up with. The data stays in the active epoch and the next
+// cadence tries again; after MaxDeferMs of this the commit goes ahead anyway,
+// which bounds how much a crash of the host can lose. Callers hold commitMu.
+func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration) bool {
+	budget := time.Duration(m.st.Policy.SyncBudgetMs) * time.Millisecond
+	if budget <= 0 || o.explicit() || tSync <= budget {
+		return false
+	}
+	now := time.Now()
+	if m.deferSince.IsZero() {
+		m.deferSince = now
+	}
+	maxDefer := time.Duration(m.st.Policy.MaxDeferMs) * time.Millisecond
+	if maxDefer <= 0 {
+		maxDefer = 30 * time.Second
+	}
+	if now.Sub(m.deferSince) >= maxDefer {
+		log.Printf("[vold] %s guest still writing hard (sync %s); committed %s late", m.key(), tSync.Round(time.Millisecond), now.Sub(m.deferSince).Round(time.Second))
+		return false
+	}
+	log.Printf("[vold] %s guest writing hard (sync %s > %s); commit put off", m.key(), tSync.Round(time.Millisecond), budget)
+	return true
 }
 
 // guestHas reports whether the guest's cached capabilities include c (after
@@ -404,7 +439,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	// wave of its own, and the intent is lazy.
 	inline := st.Policy.InlineMeta && metaCP != nil
 	intent := &commitIntent{done: make(chan struct{})}
-	intentReq := IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, BaseCommitID: st.BaseCommitID}
+	intentReq := IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, BaseCommitID: st.BaseCommitID, Generation: st.Generation}
 	if !inline {
 		// The intent is taken while the blocks hash and upload; only the
 		// head CAS waits for it.
@@ -610,7 +645,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		_ = writeFile(filepath.Join(m.d.cfg.DataDir, "maps", sum(b).String()), b)
 	}
 	req := CommitReq{
-		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID,
+		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
 		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
 	}
@@ -1112,13 +1147,13 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 			return "", fmt.Errorf("resubmit %s: write %s: %w", failed.CommitID, name, err)
 		}
 	}
-	in, err := cp.BeginIntent(ctx, IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: newID, BaseCommitID: failed.BaseID})
+	in, err := cp.BeginIntent(ctx, IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: newID, BaseCommitID: failed.BaseID, Generation: st.Generation})
 	if err != nil {
 		return "", fmt.Errorf("resubmit %s: begin intent: %w", failed.CommitID, err)
 	}
 	resp, err := cp.SubmitCommit(ctx, CommitReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: newID, IntentID: in.IntentID,
 		BaseCommitID: failed.BaseID, SubPath: st.SubPath, ImageSha: ref.ImageSha, IndexSha: ref.IndexSha, SizeBytes: ref.SizeBytes,
-		LogicalBytes: st.LastLogical, FileCount: st.LastFiles})
+		LogicalBytes: st.LastLogical, FileCount: st.LastFiles, Generation: st.Generation})
 	if err != nil {
 		return "", fmt.Errorf("resubmit %s: submit: %w", failed.CommitID, err)
 	}
@@ -1379,13 +1414,25 @@ func (m *Mount) loop() {
 			m.d.retire(m)
 			return
 		}
+		if m.fenced.Load() {
+			for _, w := range waiters {
+				w.done <- commitOutcome{err: ErrFenced}
+			}
+			waiters = nil
+			if m.closed.Load() {
+				m.closeStop()
+				m.d.retire(m)
+				return
+			}
+			continue
+		}
 		due := false
 		reason := "background"
 		o := CommitOpts{NoFreeze: m.closed.Load()}
 		switch {
 		case m.held(now):
 			// A sync is writing into the guest; the waiters keep.
-		case len(waiters) > 0 && now.After(lastStart.Add(minInterval())):
+		case len(waiters) > 0 && (now.After(lastStart.Add(minInterval())) || anyFinal(waiters)):
 			due, reason = true, waiters[0].opts.Reason
 			for _, w := range waiters {
 				if w.opts.explicit() {
@@ -1399,6 +1446,11 @@ func (m *Mount) loop() {
 			due, reason = true, "retry"
 		case pending && retryAt.IsZero():
 			due, reason = true, "pending"
+		case m.closed.Load() && realDirty:
+			// The VM is down and nothing else will write: what the device
+			// still holds is committed now, not at the cadence (a start
+			// elsewhere waits for it).
+			due, reason = true, "close"
 		case !flushAt.IsZero() && now.After(flushAt) && realDirty:
 			due, reason = true, "flush"
 		case realDirty && now.After(dirtySince.Add(bgEvery())) && now.After(lastStart.Add(minInterval())):
@@ -1469,6 +1521,23 @@ func (m *Mount) loop() {
 			m.d.retire(m)
 			return
 		}
+		if err != nil && mountFenced(err) {
+			// The control plane moved this mount to another generation (a
+			// root disk started on another host while this one was cut
+			// off). Nothing this generation holds can ever land: stop
+			// committing. Once the device is closed (the stale reap kills
+			// the VM and closes it) the overlays go.
+			if m.fenced.CompareAndSwap(false, true) {
+				st := m.snapshotState()
+				m.d.alert("vold.mount_fenced", fmt.Errorf("mount %s generation %d of volume %s was fenced; its unsaved writes are dropped: %w", st.MountID, st.Generation, st.VolumeID, err),
+					map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+			}
+			if m.closed.Load() {
+				m.closeStop()
+				m.d.retire(m)
+				return
+			}
+		}
 		if err != nil && m.closed.Load() && volumeGone(err) {
 			// The control plane deleted the volume: this closed mount's data
 			// has nowhere to land, ever. Retrying kept its overlays on disk,
@@ -1489,6 +1558,26 @@ func (m *Mount) loop() {
 func volumeGone(err error) bool {
 	return strings.Contains(err.Error(), `"volume_not_found"`)
 }
+
+// anyFinal: a stop or a detach is waiting. The minimum interval paces the
+// cadence and the API; it never holds up a sandbox's stop.
+func anyFinal(ws []*commitWaiter) bool {
+	for _, w := range ws {
+		if w.opts.Reason == "final" {
+			return true
+		}
+	}
+	return false
+}
+
+// mountFenced reports a control plane answer that this generation of a root
+// volume's mount is no longer its writer (409 mount_fenced).
+func mountFenced(err error) bool {
+	return err != nil && strings.Contains(err.Error(), `"mount_fenced"`)
+}
+
+// Fenced reports whether the control plane fenced this mount generation.
+func (m *Mount) Fenced() bool { return m.fenced.Load() }
 
 // explicit reports whether a caller asked for this commit (API, helper, pull,
 // final) rather than the cadence noticing dirty data.

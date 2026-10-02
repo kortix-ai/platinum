@@ -26,10 +26,12 @@
 // rewriting, and a chunk already present in the target (shared with another
 // template) is skipped, which is most of them once a few templates are over.
 import { db } from './db/client';
-import { sql, type SQL } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
 import { bucketForRegion, publicRegionForDatacenter, datacenterBuckets } from './regions';
 import { PT_REGION } from './cpRegion';
-import { s3Cfg, makeClient, type S3Cfg } from './s3';
+import { s3Cfg, makeClient } from './s3';
+import type { S3Cfg } from './s3';
 
 export type TemplateLike = { id: string; manifestS3Key: string | null; manifestS3Bucket: string | null
   /** The datacenter/region that built it; resolves the home bucket for rows that predate manifestS3Bucket. */
@@ -183,10 +185,11 @@ export function pickStores(homeBucket: string, targetBucket: string): { source: 
   return { source: makeClient(src), target: makeClient(dst) };
 }
 
-export type ReplicateResult = {
-  templateId: string; region: string; bucket: string; manifestKey: string;
-  chunksTotal: number; chunksCopied: number; chunksSkipped: number; objectsCopied: number; bytesCopied: number; ms: number;
-};
+type ReplicateIdentity = { templateId: string; region: string; bucket: string; manifestKey: string };
+export type ReplicateResult =
+  | (ReplicateIdentity & { status: 'copied';
+      chunksTotal: number; chunksCopied: number; chunksSkipped: number; objectsCopied: number; bytesCopied: number; ms: number })
+  | (ReplicateIdentity & { status: 'already_ready' | 'not_claimed' | 'superseded' });
 
 const CONCURRENCY = 8;
 const PROGRESS_EVERY = 64;
@@ -208,13 +211,13 @@ async function withRetries<T>(what: string, fn: () => Promise<T>, sleep: (ms: nu
       if (attempt < OBJECT_TRIES) await sleep(RETRY_BASE_MS * 2 ** (attempt - 1));
     }
   }
-  throw new Error(`${what} failed ${OBJECT_TRIES} times: ${String((last as any)?.message ?? last)}`);
+  throw new Error(`${what} failed ${OBJECT_TRIES} times: ${last instanceof Error ? last.message : String(last)}`);
 }
 
 /**
- * Copy one template into `region`'s bucket and record it. Idempotent: chunks
- * already present in the target are skipped, a re-run after a failure resumes.
- * Throws after recording `failed` so an operator sees why in template_regions.
+ * Copy one template into `region`'s bucket after atomically claiming its row.
+ * Existing chunks are skipped; stale copies and cooled-down failures can resume.
+ * Only the exact started_at owner may publish progress, ready, or failed.
  */
 export async function replicateTemplate(
   tpl: TemplateLike, region: string,
@@ -233,25 +236,57 @@ export async function replicateTemplate(
   if (!home) throw new Error(`template ${tpl.id} has no home bucket and PT_S3_BUCKET is unset`);
   if (home === targetBucket) throw new Error(`template ${tpl.id} already lives in ${targetBucket}; nothing to copy`);
   const manifestKey = tpl.manifestS3Key;
-  const { source, target } = stores ?? pickStores(home, targetBucket);
-
-  await db.execute(sql`
+  const identity = { templateId: tpl.id, region, bucket: targetBucket, manifestKey };
+  // Recheck at execution, not when the request entered the local queue. One
+  // statement arbitrates across CP processes without holding a copy transaction
+  // or relying on session locks (the DB may use a transaction pooler).
+  const claims = await db.execute(sql`
     INSERT INTO template_regions (template_id, region, bucket, manifest_key, state, chunks_total, chunks_copied, bytes_copied, error, started_at, updated_at)
-    VALUES (${tpl.id}, ${region}, ${targetBucket}, ${manifestKey}, 'replicating', NULL, 0, 0, NULL, now(), now())
+    VALUES (${tpl.id}, ${region}, ${targetBucket}, ${manifestKey}, 'replicating', NULL, 0, 0, NULL, clock_timestamp(), clock_timestamp())
     ON CONFLICT (template_id, region) DO UPDATE
-      SET state = 'replicating', bucket = EXCLUDED.bucket, manifest_key = EXCLUDED.manifest_key,
-          chunks_copied = 0, bytes_copied = 0, error = NULL, started_at = now(), updated_at = now()
-  `);
+      SET state = 'replicating', chunks_total = NULL,
+          chunks_copied = 0, bytes_copied = 0, error = NULL,
+          started_at = GREATEST(EXCLUDED.started_at, template_regions.started_at + interval '1 microsecond'),
+          updated_at = clock_timestamp()
+      WHERE template_regions.bucket = EXCLUDED.bucket
+        AND template_regions.manifest_key = EXCLUDED.manifest_key
+        AND (
+          (template_regions.state = 'replicating' AND template_regions.updated_at <= clock_timestamp() - ${STALE_REPLICATING_MS} * interval '1 millisecond')
+          OR (template_regions.state = 'failed' AND template_regions.updated_at <= clock_timestamp() - ${FAILED_RETRY_MS} * interval '1 millisecond')
+        )
+    RETURNING started_at::text AS attempt
+  `) as Array<{ attempt: string }>;
+  if (!claims[0]) {
+    // A rejected claim may be an idempotent request, but only this exact copy
+    // can certify readiness. Contention and identity mismatches remain distinct
+    // from completion; the winning path needs no extra query.
+    const ready = await db.execute(sql`
+      SELECT template_id FROM template_regions
+       WHERE template_id = ${tpl.id} AND region = ${region}
+         AND state = 'ready' AND bucket = ${targetBucket} AND manifest_key = ${manifestKey}
+       LIMIT 1
+    `) as Array<{ template_id: string }>;
+    return { ...identity, status: ready.length ? 'already_ready' : 'not_claimed' };
+  }
+  // Keep Postgres microsecond precision; converting to Date would lose the fence.
+  const attempt = claims[0].attempt;
+  const superseded = (): ReplicateResult => ({ ...identity, status: 'superseded' });
+  const ownershipLost = new Error('replication attempt superseded');
 
   let chunksCopied = 0, chunksSkipped = 0, objectsCopied = 0, bytesCopied = 0, chunksTotal = 0;
   const progress = async () => {
-    await db.execute(sql`
-      UPDATE template_regions SET chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, updated_at = now()
+    const rows = await db.execute(sql`
+      UPDATE template_regions SET chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, updated_at = clock_timestamp()
        WHERE template_id = ${tpl.id} AND region = ${region}
-    `);
+         AND state = 'replicating' AND started_at = ${attempt}::timestamptz
+         AND bucket = ${targetBucket} AND manifest_key = ${manifestKey}
+       RETURNING template_id
+    `) as Array<{ template_id: string }>;
+    if (!rows.length) throw ownershipLost;
   };
 
   try {
+    const { source, target } = stores ?? pickStores(home, targetBucket);
     const manifestText = await source.file(manifestKey).text();
     const manifest = JSON.parse(manifestText) as { chunks?: unknown };
     const chunks = Array.isArray(manifest.chunks) ? manifest.chunks.filter((c): c is string => typeof c === 'string') : [];
@@ -295,17 +330,26 @@ export async function replicateTemplate(
     await withRetries(`write ${manifestKey}`, () => target.write(manifestKey, manifestText), sleep);
     objectsCopied++; bytesCopied += manifestText.length;
 
-    await db.execute(sql`
-      UPDATE template_regions SET state = 'ready', chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, error = NULL, updated_at = now()
+    const completed = await db.execute(sql`
+      UPDATE template_regions SET state = 'ready', chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, error = NULL, updated_at = clock_timestamp()
        WHERE template_id = ${tpl.id} AND region = ${region}
-    `);
-    return { templateId: tpl.id, region, bucket: targetBucket, manifestKey, chunksTotal, chunksCopied, chunksSkipped, objectsCopied, bytesCopied, ms: Date.now() - t0 };
-  } catch (e: any) {
-    const msg = String(e?.message ?? e).slice(0, 2000);
-    await db.execute(sql`
-      UPDATE template_regions SET state = 'failed', chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, error = ${msg}, updated_at = now()
+         AND state = 'replicating' AND started_at = ${attempt}::timestamptz
+         AND bucket = ${targetBucket} AND manifest_key = ${manifestKey}
+       RETURNING template_id
+    `) as Array<{ template_id: string }>;
+    if (!completed.length) return superseded();
+    return { ...identity, status: 'copied', chunksTotal, chunksCopied, chunksSkipped, objectsCopied, bytesCopied, ms: Date.now() - t0 };
+  } catch (e: unknown) {
+    if (e === ownershipLost) return superseded();
+    const msg = (e instanceof Error ? e.message : String(e)).slice(0, 2000);
+    const failed = await db.execute(sql`
+      UPDATE template_regions SET state = 'failed', chunks_total = ${chunksTotal}, chunks_copied = ${chunksCopied}, bytes_copied = ${bytesCopied}, error = ${msg}, updated_at = clock_timestamp()
        WHERE template_id = ${tpl.id} AND region = ${region}
-    `).catch(() => {});
+         AND state = 'replicating' AND started_at = ${attempt}::timestamptz
+         AND bucket = ${targetBucket} AND manifest_key = ${manifestKey}
+       RETURNING template_id
+    `).catch(() => null) as Array<{ template_id: string }> | null;
+    if (failed !== null && !failed.length) return superseded();
     throw e;
   }
 }
@@ -383,11 +427,15 @@ function drain(replicate: Replicate): void {
       const { tpl, region } = pending.shift()!;
       try {
         const r = await replicate(tpl, region);
-        console.log(`[residency] ${tpl.id} → ${region}: ready in ${r.ms}ms (${r.chunksCopied} chunks copied, ${r.chunksSkipped} already there, ${r.bytesCopied} bytes)`);
-      } catch (e: any) {
+        if (r.status === 'copied') {
+          console.log(`[residency] ${tpl.id} → ${region}: ready in ${r.ms}ms (${r.chunksCopied} chunks copied, ${r.chunksSkipped} already there, ${r.bytesCopied} bytes)`);
+        } else {
+          console.log(`[residency] ${tpl.id} → ${region}: ${r.status}`);
+        }
+      } catch (e: unknown) {
         // replicateTemplate recorded `failed` with the reason; the next create
         // after FAILED_RETRY_MS asks again and the copy resumes.
-        console.warn(`[residency] ${tpl.id} → ${region}: copy failed: ${String(e?.message ?? e).slice(0, 300)}`);
+        console.warn(`[residency] ${tpl.id} → ${region}: copy failed: ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}`);
       } finally {
         pendingKeys.delete(`${tpl.id}:${region}`);
       }

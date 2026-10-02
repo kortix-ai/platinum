@@ -224,6 +224,8 @@ func volStartup(ctx context.Context) {
 	}
 	seen := map[string]bool{}
 	var remount []vold.MountInfo
+	chProcs, chOK := scanCHProcs()
+	deadVMs := map[string]bool{}
 	for _, m := range volAllMounts() {
 		if m.Closed {
 			continue
@@ -232,6 +234,16 @@ func volStartup(ctx context.Context) {
 		_, running := vms[m.SandboxID]
 		vmsMu.Unlock()
 		if !running {
+			// A mount whose VM died while the agent was down: nothing will
+			// ever freeze it again, and its commits would fail on the
+			// freeze for good. It is closed crash-consistently like the
+			// mounts of a VM that dies under a running agent
+			// (releaseDeadVM): its last writes land if it is still the
+			// writer, and a root disk's are fenced if the sandbox has been
+			// started elsewhere since.
+			if chOK && !isPendingRecovery(m.SandboxID) && chProcs[filepath.Join(jailDirFor(m.SandboxID), "api.sock")] == 0 {
+				deadVMs[m.SandboxID] = true
+			}
 			continue
 		}
 		remount = append(remount, m)
@@ -239,6 +251,10 @@ func volStartup(ctx context.Context) {
 			seen[m.SandboxID] = true
 			volEnsureHelperListener(m.SandboxID)
 		}
+	}
+	for id := range deadVMs {
+		log.Printf("[host-agent] %s: volumes of a VM that died while the agent was down: closing them crash-consistently", id)
+		go volFinalCommitAndClose(id, false, false)
 	}
 	// A host agent that died inside a pull (between its guest unmount and
 	// remount) left that guest without the volume, writing into an empty

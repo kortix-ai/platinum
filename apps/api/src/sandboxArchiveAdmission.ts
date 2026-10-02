@@ -19,6 +19,15 @@ export async function claimAndEnqueueSandboxArchive(
       eq(sandboxes.state, 'stopped'), isNull(sandboxes.deletedAt), args.extraWhere,
     )).returning({ id: sandboxes.id });
     if (!claimed.length) return null;
+    // A sandbox whose root disk is a volume keeps nothing on its host once
+    // stopped: there is nothing to upload, and archived is only a state.
+    const [root] = await tx.execute(sql`
+      SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
+    `) as any[];
+    if (root) {
+      await tx.update(sandboxes).set({ state: 'archived', lifecycleClaimedAt: null }).where(eq(sandboxes.id, args.sandboxId));
+      return ROOT_VOLUME_ARCHIVED;
+    }
     // Keep the size-aware upload deadline and runtime payload from the shared
     // enqueue path. An INSERT failure rolls back the claim as well.
     return enqueueHostCommand({
@@ -26,6 +35,9 @@ export async function claimAndEnqueueSandboxArchive(
       payload: { sandboxId: args.sandboxId },
     }, tx);
   });
-  if (commandId) wakeHost(args.hostId);
+  if (commandId && commandId !== ROOT_VOLUME_ARCHIVED) wakeHost(args.hostId);
   return commandId;
 }
+
+/** What claimAndEnqueueSandboxArchive returns for a root-volume sandbox: archived at once, no host command. */
+export const ROOT_VOLUME_ARCHIVED = 'root-volume-archived';

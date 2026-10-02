@@ -532,6 +532,8 @@ export async function runReapers(): Promise<void> {
          AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
     `);
   });
+  await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
+  await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
   await step('merge-fifo', reapMergeJobs);
   await step('drive-sync', reconcileDriveSync);

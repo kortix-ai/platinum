@@ -47,7 +47,34 @@ When the template is `ready`, create sandboxes with `"template": "py3-data"`. Se
 
 ## Prepare the first boot
 
-Use exact-template materialization after a build when first-boot latency matters.
+For another region, prepare the exact ready template before creating sandboxes:
+
+```curl
+curl -X POST "$PT_API_URL/v1/templates/tpl_01K…/prepare" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"region":"us-east"}'
+```
+
+The target region's control plane verifies its own image residency. A home-region
+copy is not proof that another region is ready. `200` returns
+`{ "template_id": "...", "region": "us-east", "state": "ready", "status": "ready" }`.
+`202` means the copy is queued, copying, or cooling down after failure; poll the
+same request using `retry_after_ms`. Repeated requests reuse the existing copy
+queue. `503 template_prepare_unavailable` means that region cannot prepare the
+image; it must not be treated as ready.
+Copies claim the target region's shared SQL row atomically. A concurrent control
+plane cannot start a second copy or reset a ready copy, and delayed attempts
+cannot overwrite the current attempt's progress, success, or failure.
+
+Preparation requires ownership, template-write permission, regional access, and a
+ready chunked template. Foreign, tenant-inaccessible global, missing, and deleted
+templates return `404`; unsupported regions or invalid bodies return `400`.
+Preparation copies image data only: no VM starts and no running-sandbox quota is
+consumed. It does not certify host capacity or guest-runtime readiness.
+
+Use exact-template materialization after regional preparation when host-side
+first-boot latency matters.
 This assembles the immutable rootfs on one eligible host. It does not start a VM
 or consume running-sandbox quota.
 

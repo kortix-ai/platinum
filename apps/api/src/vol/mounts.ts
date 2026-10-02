@@ -174,6 +174,10 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     await waitForDepartingWriters(vol, settleBy - Date.now());
     vol = (await resolveVolume(orgId, s.volume)) ?? vol;
     if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
+    const [rootUse] = await db.execute(sql`
+      SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
+    `) as any[];
+    if (rootUse) throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     if (s.subdir) {
       const { ensureDir } = await import('./files');
       vol = await ensureDir(vol, s.subdir);
@@ -317,6 +321,8 @@ export type VolMount = {
    * head file by file instead of swapping its disk.
    */
   view?: boolean;
+  /** The sandbox boots from this volume (vol/rootVolume.ts). */
+  root?: boolean;
 };
 
 export function s3PrefixFor(orgId: string): string {
@@ -328,7 +334,20 @@ export type VolPolicy = {
   backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean;
   /** Only to hosts with vol_v >= VOL_V_INLINE_META; older hosts keep today's commit path. */
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
+  /** A root disk's cadence commits wait while the guest writes hard (vold deferCommit). */
+  syncBudgetMs?: number; maxDeferMs?: number;
 };
+
+/**
+ * A root disk is written all the time (the journal every 5 s, logs, package
+ * caches), and every commit freezes "/" and uploads every 1 MiB block it
+ * touched, journal blocks included. Its cadence is slower than a data
+ * volume's: a guest fsync is gathered for a second instead of 25 ms, commits
+ * are at least vol.root_min_interval_ms apart (5 s: a guest that fsyncs all
+ * the time uploads about 1.5 MiB/s instead of 5), and a guest writing hard is
+ * not frozen until it eases off (at most 30 s).
+ */
+export const ROOT_POLICY = { backgroundMs: 10_000, minIntervalMs: 5_000, flushDebounceMs: 1_000, syncBudgetMs: 2_000, maxDeferMs: 30_000 } as const;
 
 /**
  * The operator's off switch for the fast commit path (inline metadata,
@@ -346,7 +365,7 @@ export const VOL_FLUSH_DEBOUNCE_MS = 25;
  * simply how commits work on a host that has it; nothing turns it on or off
  * but the host's own capability. Fast ack stays the one operator flag.
  */
-export function mountPolicy(orgId: string, hostVolV = 0): VolPolicy {
+export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolicy {
   const l2 = cfgBool(K.VOL_L2_ENABLED);
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
@@ -361,6 +380,13 @@ export function mountPolicy(orgId: string, hostVolV = 0): VolPolicy {
     policy.writeBehind = true;
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
+  if (root) {
+    policy.backgroundMs = Math.max(policy.backgroundMs, ROOT_POLICY.backgroundMs);
+    policy.minIntervalMs = Math.max(policy.minIntervalMs, cfgNumber(K.VOL_ROOT_MIN_INTERVAL_MS) || ROOT_POLICY.minIntervalMs);
+    policy.flushDebounceMs = ROOT_POLICY.flushDebounceMs;
+    policy.syncBudgetMs = ROOT_POLICY.syncBudgetMs;
+    policy.maxDeferMs = ROOT_POLICY.maxDeferMs;
+  }
   return policy;
 }
 
@@ -368,8 +394,9 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
   return {
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
-    s3Prefix: s3PrefixFor(row.orgId), policy: mountPolicy(row.orgId, hostVolV),
+    s3Prefix: s3PrefixFor(row.orgId), policy: mountPolicy(row.orgId, hostVolV, row.mountPath === '/'),
     ...(row.readOnly && syncMode === 'drive' ? { view: true } : {}),
+    ...(row.mountPath === '/' ? { root: true } : {}),
   };
 }
 

@@ -334,7 +334,48 @@ class ApiError(BaseModel):
     code: str
 
 
+class State2(Enum):
+    ready = 'ready'
+
+
 class Status(Enum):
+    ready = 'ready'
+
+
+class TemplatePreparationReady(BaseModel):
+    """
+    The exact CAS template is resident in the requested public region. No VM is started.
+    """
+    template_id: str
+    region: str
+    state: State2
+    status: Status
+
+
+class State3(Enum):
+    absent = 'absent'
+    replicating = 'replicating'
+    failed = 'failed'
+
+
+class Status1(Enum):
+    queued = 'queued'
+    copying = 'copying'
+    cooling_down = 'cooling_down'
+
+
+class TemplatePreparationPending(BaseModel):
+    """
+    Not ready. Poll prepare after retry_after_ms; queued never means resident.
+    """
+    template_id: str
+    region: str
+    state: State3
+    status: Status1
+    retry_after_ms: conint(ge=1)
+
+
+class Status2(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -343,7 +384,7 @@ class Status(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status
+    status: Status2
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -374,7 +415,7 @@ class Health(BaseModel):
     ts: str
 
 
-class State2(Enum):
+class State4(Enum):
     resuming = 'resuming'
 
 
@@ -382,14 +423,14 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State2
+    state: State4
 
 
 class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State2
+    state: State4
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
 
@@ -439,7 +480,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State4(Enum):
+class State6(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -458,10 +499,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State4 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State6 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State5(Enum):
+class State7(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -494,7 +535,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State5 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State7 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

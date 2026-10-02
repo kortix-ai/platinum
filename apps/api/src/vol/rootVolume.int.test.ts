@@ -1,0 +1,232 @@
+// Root volumes, against a real schema: a root disk has one writer, fenced on
+// its host and generation (a host that was cut off while the sandbox started
+// elsewhere can never land a commit on the head the new host booted), and a
+// root volume a sandbox owns goes with it without ever counting against the
+// org's volume limit.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { newCommitId, newMountId, newVolumeId } from './paths';
+
+const pg = intPg();
+let orgId = '';
+let hostA = '';
+let hostB = '';
+let templateId = '';
+const vols: string[] = [];
+const sandboxesMade: string[] = [];
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+const FP = 'b'.repeat(64);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  orgId = await makeOrg(pg);
+  hostA = await makeHost(pg, { state: 'ready' });
+  hostB = await makeHost(pg, { state: 'ready' });
+  for (const h of [hostA, hostB]) {
+    await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${h}`;
+  }
+  templateId = await makeTemplate(pg, {});
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  for (const v of vols) {
+    await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volumes WHERE id = ${v}`;
+  }
+  for (const s of sandboxesMade) {
+    await pg`DELETE FROM host_commands WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${s}`;
+  }
+  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  for (const h of [hostA, hostB]) await pg`DELETE FROM hosts WHERE id = ${h}`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+/** A volume with one init commit as its head; `root` makes it a root-volume marker row. */
+async function volume(opts: { root?: boolean; attachedTo?: string | null; createdAgo?: string } = {}): Promise<{ id: string; head: string }> {
+  const id = newVolumeId();
+  const head = newCommitId();
+  vols.push(id);
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
+             gateway_host_id, vol_format, commit_seq, mount_path, attached_to, created_at)
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostA}, 1, 1,
+             ${opts.root ? '/' : null}, ${opts.attachedTo ?? null}, now() - ${opts.createdAgo ?? '0 seconds'}::interval)`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${id}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
+  return { id, head };
+}
+
+/** A sandbox booting from volume `vid` on `host`, its root mount in `state` at `generation`. */
+async function rootSandbox(vid: string, head: string, host: string, state = 'mounted', generation = 1, sbxState = 'running') {
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId: host }, { state: sbxState });
+  sandboxesMade.push(sbx);
+  const mount = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation,
+             base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${vid}, ${orgId}, ${sbx}, ${host}, '/', '', false, ${generation}, ${head}, ${head}, ${state})`;
+  return { sbx, mount };
+}
+
+const commitArgs = (vid: string, base: string, extra: Record<string, unknown>) => ({
+  volumeId: vid, commitId: newCommitId(), baseCommitId: base, imageSha: sha(String(Math.floor(Math.random() * 9) + 1)),
+  indexSha: sha('a'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const, ...extra,
+});
+
+dbTest('only the root mount, on its host, in its generation, moving the head forward, may commit', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume({ root: true });
+  const { mount } = await rootSandbox(v.id, v.head, hostA, 'mounted', 2);
+  const code = async (p: Promise<unknown>) => p.then(() => 'ok', (e: any) => e?.code ?? String(e));
+
+  // The writer itself.
+  const first = await submitCommit(commitArgs(v.id, v.head, { mountId: mount, hostId: hostA, generation: 2 }));
+  expect(first.outcome).toBe('fast');
+  // An older generation of the same mount, on the same host (restarted agent of a past session).
+  expect(await code(submitCommit(commitArgs(v.id, first.commitId, { mountId: mount, hostId: hostA, generation: 1 })))).toBe('mount_fenced');
+  // The right generation from another host (a commit routed by the host the sandbox left).
+  expect(await code(submitCommit(commitArgs(v.id, first.commitId, { mountId: mount, hostId: hostB, generation: 2 })))).toBe('mount_fenced');
+  // No generation at all (a host build that predates the fence).
+  expect(await code(submitCommit(commitArgs(v.id, first.commitId, { mountId: mount, hostId: hostA })))).toBe('mount_fenced');
+  // A stale base: a root filesystem is never merged.
+  expect(await code(submitCommit(commitArgs(v.id, v.head, { mountId: mount, hostId: hostA, generation: 2 })))).toBe('mount_fenced');
+  // Anyone else: the gateway (file API) or another mount.
+  expect(await code(submitCommit(commitArgs(v.id, first.commitId, { hostId: hostA })))).toBe('root_volume_in_use');
+  expect(await code(submitCommit(commitArgs(v.id, first.commitId, { mountId: newMountId(), hostId: hostA, generation: 2 })))).toBe('root_volume_in_use');
+  const [{ head_commit_id }] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+  expect(head_commit_id).toBe(first.commitId);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE volume_id = ${v.id}`;
+  expect(n).toBe(0);
+});
+
+dbTest('the host a root-volume sandbox left gets no authority over its mount', async () => {
+  const { hostSubmitCommit, hostBeginIntent } = await import('./hostApi');
+  const v = await volume({ root: true });
+  const { sbx, mount } = await rootSandbox(v.id, v.head, hostB, 'pending', 2, 'provisioning');
+  await pg`UPDATE sandboxes SET prev_host_id = ${hostA} WHERE id = ${sbx}`;
+  const body = { volumeId: v.id, mountId: mount, commitId: newCommitId(), baseCommitId: v.head, imageSha: sha('7'), indexSha: sha('a'), sizeBytes: 1073741824, generation: 1 };
+  // Fenced, not forbidden: a 403 would keep the old host retrying for good.
+  for (const r of [await hostSubmitCommit(hostA, body), await hostBeginIntent(hostA, body)]) {
+    expect([r.status, r.body.code]).toEqual([409, 'mount_fenced']);
+  }
+  // The new host with the old generation is fenced at the intent already.
+  const r = await hostBeginIntent(hostB, body);
+  expect([r.status, r.body.code]).toEqual([409, 'mount_fenced']);
+  const ok = await hostBeginIntent(hostB, { ...body, generation: 2 });
+  expect(ok.status).toBe(200);
+});
+
+dbTest('a commit racing the start that re-points the root mount is either booted or fenced, never lost or merged', async () => {
+  const { submitCommit } = await import('./commits');
+  const { repointRootMount } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  for (let i = 0; i < 12; i++) {
+    const v = await volume({ root: true });
+    // The last session's device is closed (parked); its host still sends one late commit.
+    const { sbx, mount } = await rootSandbox(v.id, v.head, hostA, 'parked', 1, 'starting');
+    const late = commitArgs(v.id, v.head, { mountId: mount, hostId: hostA, generation: 1 });
+    const [c, s] = await Promise.allSettled([
+      submitCommit(late),
+      db.transaction(async (tx: any) => repointRootMount(tx, sbx, hostB)),
+    ]);
+    expect(s.status).toBe('fulfilled');
+    const [m] = await pg`SELECT generation, host_id, base_commit_id, mounted_commit_id FROM volume_mounts WHERE id = ${mount}`;
+    const [vol] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${v.id}`;
+    expect([m!.generation, m!.host_id]).toEqual([2, hostB]);
+    if (c.status === 'fulfilled') {
+      // Landed first: the new generation boots it.
+      expect(vol!.head_commit_id).toBe(late.commitId);
+      expect(m!.mounted_commit_id).toBe(late.commitId);
+    } else {
+      expect((c.reason as any).code).toBe('mount_fenced');
+      expect(vol!.head_commit_id).toBe(v.head);
+      expect(m!.mounted_commit_id).toBe(v.head);
+    }
+  }
+});
+
+dbTest('a start does not re-point a root disk that is still held or still draining', async () => {
+  const { repointRootMount } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  for (const [state, code] of [['mounted', 'root_volume_busy'], ['unflushed', 'root_volume_flushing'], ['unmounting', 'root_volume_busy']] as const) {
+    const v = await volume({ root: true });
+    const { sbx } = await rootSandbox(v.id, v.head, hostA, state, 1, 'starting');
+    const r = await db.transaction(async (tx: any) => repointRootMount(tx, sbx, hostB)).then(() => 'ok', (e: any) => e.code);
+    expect(r).toBe(code);
+  }
+  // A host that was declared lost: its mount is lost, and the start may go elsewhere.
+  const v = await volume({ root: true });
+  const { sbx } = await rootSandbox(v.id, v.head, hostA, 'lost', 1, 'failed-start');
+  await db.transaction(async (tx: any) => repointRootMount(tx, sbx, hostB));
+  const [m] = await pg`SELECT generation, host_id, state FROM volume_mounts WHERE sandbox_id = ${sbx}`;
+  expect([m!.generation, m!.host_id, m!.state]).toEqual([2, hostB, 'pending']);
+});
+
+dbTest('a root volume a sandbox owns is outside the volume limit, cannot be deleted under it, and goes with it', async () => {
+  const { assertCountQuota, deleteVolume } = await import('./service');
+  const { reapRootVolumes } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  // Plenty of owned root volumes do not count.
+  const owned: Array<{ id: string; head: string; sbx: string }> = [];
+  for (let i = 0; i < 4; i++) {
+    const v = await volume({ root: true });
+    const { sbx } = await rootSandbox(v.id, v.head, hostA, 'parked', 1, 'stopped');
+    await pg`UPDATE volumes SET attached_to = ${sbx} WHERE id = ${v.id}`;
+    owned.push({ ...v, sbx });
+  }
+  // Four of them in an org whose tier allows 3 volumes: the limit does not see them.
+  const [{ n: userVols }] = await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/'`;
+  expect(userVols).toBe(0);
+  await db.transaction(async (tx: any) => assertCountQuota(tx, orgId));
+
+  // A user delete of a volume a sandbox boots from is refused, owned or not.
+  const [vol0] = await pg`SELECT * FROM volumes WHERE id = ${owned[0]!.id}`;
+  const refused = await deleteVolume({ ...(vol0 as any), id: owned[0]!.id, orgId, name: vol0!.name }).then(() => 'ok', (e: any) => e.code);
+  expect(refused).toBe('root_volume_in_use');
+
+  // The sandbox is deleted: its mount ends (onSandboxState) and the reaper removes the volume.
+  const { onSandboxState } = await import('./mounts');
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${owned[0]!.sbx}`;
+  await onSandboxState(owned[0]!.sbx, 'deleted');
+  // An orphan a failed create left (never handed to a sandbox), and a fresh one that may still be.
+  const orphan = await volume({ root: true, createdAgo: '20 minutes' });
+  const fresh = await volume({ root: true });
+  // A plain user volume nobody mounts is never touched.
+  const plain = await volume();
+  await reapRootVolumes();
+  const rows = await pg`SELECT id, deleted_at FROM volumes WHERE id IN (${owned[0]!.id}, ${owned[1]!.id}, ${orphan.id}, ${fresh.id}, ${plain.id})`;
+  const del = new Map(rows.map((r: any) => [r.id, r.deleted_at !== null]));
+  expect(del.get(owned[0]!.id)).toBe(true);
+  expect(del.get(orphan.id)).toBe(true);
+  expect(del.get(owned[1]!.id)).toBe(false);
+  expect(del.get(fresh.id)).toBe(false);
+  expect(del.get(plain.id)).toBe(false);
+});
+
+dbTest('a root volume restore waits for its sandbox to stop', async () => {
+  const { assertRootRestorable } = await import('./rootVolume');
+  const { db } = await import('../db/client');
+  const run = await volume({ root: true });
+  await rootSandbox(run.id, run.head, hostA, 'mounted', 1, 'running');
+  const stopped = await volume({ root: true });
+  await rootSandbox(stopped.id, stopped.head, hostA, 'parked', 1, 'stopped');
+  const r1 = await db.transaction(async (tx: any) => assertRootRestorable(tx, run.id)).then(() => 'ok', (e: any) => e.code);
+  const r2 = await db.transaction(async (tx: any) => assertRootRestorable(tx, stopped.id)).then(() => 'ok', (e: any) => e.code);
+  expect([r1, r2]).toEqual(['root_volume_in_use', 'ok']);
+});
+
+dbTest('a root disk mount gets the root commit policy', async () => {
+  const { mountPolicy, ROOT_POLICY } = await import('./mounts');
+  const p = mountPolicy(orgId, 4, true);
+  expect(p.backgroundMs).toBeGreaterThanOrEqual(ROOT_POLICY.backgroundMs);
+  expect(p.minIntervalMs).toBeGreaterThanOrEqual(ROOT_POLICY.minIntervalMs);
+  expect([p.flushDebounceMs, p.syncBudgetMs, p.maxDeferMs]).toEqual([ROOT_POLICY.flushDebounceMs, ROOT_POLICY.syncBudgetMs, ROOT_POLICY.maxDeferMs]);
+  expect(mountPolicy(orgId, 4, false).syncBudgetMs).toBeUndefined();
+});

@@ -16,7 +16,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -3581,6 +3581,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || isSelfHealingCaptureRefusal(origCmd.op, body.errorMessage)
         || isDataDiskHeadroomDeferral(origCmd.op, body.errorMessage)
         || isTransientCasGcAbort(origCmd.op, body.errorMessage)
+        || isRequeuedMergeConflict(origCmd.op, body.errorMessage)
         || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs))
         || isVolOpOfEndedSandbox(origCmd.op, await volOpSandbox(origCmd.op, origCmd.sandboxId));
       const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
@@ -3930,6 +3931,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // its existing warm snapshot stale — forks would keep serving the OLD
           // rootfs (caught live 2026-06-10: a fixed template's forks still ran
           // the broken build). Drop the snapshot on every host and re-capture.
+          // Root volumes: build this template's seeds now, so the first
+          // root_volume create boots without waiting for one.
+          if (isDone && t) {
+            void import('../vol/rootVolume').then((m) => m.buildRootSeedsForTemplate(t.id)).catch((e: any) =>
+              console.warn(`[rootvol] seeds for ${t.id}: ${e?.message ?? e}`));
+          }
           if (isDone && t?.capture === 'stateful') {
             const { invalidateStatefulSnapshot } = await import('../seedBaker');
             void invalidateStatefulSnapshot(t.id).catch((e: any) =>

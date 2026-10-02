@@ -8,62 +8,79 @@
 // resumes after a failure, and records what happened.
 
 import { test, expect, describe, mock, beforeEach } from 'bun:test';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
+import type { Residency } from './templateResidency';
 
 // ── mocks ────────────────────────────────────────────────────────────────────
 let regionMap: Record<string, { label: string; datacenters: string[]; bucket?: string }> = {};
 const realConfig = await import('./config');
 mock.module('./config', () => ({
   ...realConfig,
-  cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : (realConfig.cfgJson as any)(key)),
+  cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : realConfig.cfgJson<unknown>(key)),
 }));
 
-type Row = Record<string, unknown>;
-const table = new Map<string, Row>();           // template_regions keyed by `${templateId}:${region}`
+type Row = {
+  bucket: string; state: string; manifestKey?: string; error?: string | null;
+  updated_at?: string; started_at?: string;
+  chunks_total?: number; chunks_copied?: number; bytes_copied?: number;
+};
+const table = new Map<string, Row>();
 const statements: string[] = [];
+const dialect = new PgDialect();
+let attemptSequence = 0;
 mock.module('./db/client', () => ({
   db: {
-    execute: async (q: any) => {
-      const text: string = (q?.queryChunks ?? []).map((c: any) => (typeof c === 'string' ? '?' : (c?.value?.join?.('') ?? ''))).join('');
-      const params: unknown[] = (q?.queryChunks ?? []).filter((c: any) => typeof c !== 'object' || Array.isArray(c) === false && !('value' in (c ?? {})));
+    execute: async (q: SQL) => {
+      const { sql: text, params: vals } = dialect.sqlToQuery(q);
       statements.push(text.trim().split(/\s+/).slice(0, 2).join(' '));
-      const vals = (q?.queryChunks ?? []).filter((c: any) => typeof c === 'string' || typeof c === 'number' || c === null);
       if (/^\s*SELECT bucket, state, error, updated_at FROM template_regions/.test(text)) {
-        const [templateId, region] = vals as string[];
+        const [templateId, region] = vals as [string, string];
         const r = table.get(`${templateId}:${region}`);
         return r ? [{ bucket: r.bucket, state: r.state, error: r.error ?? null, updated_at: r.updated_at ?? null }] : [];
       }
+      if (/^\s*SELECT template_id FROM template_regions/.test(text)) {
+        const [templateId, region, bucket, manifestKey] = vals as [string, string, string, string];
+        const r = table.get(`${templateId}:${region}`);
+        return r?.state === 'ready' && r.bucket === bucket && r.manifestKey === manifestKey ? [{ template_id: templateId }] : [];
+      }
       if (/^\s*INSERT INTO template_regions/.test(text)) {
-        const [templateId, region, bucket, manifestKey] = vals as string[];
-        table.set(`${templateId}:${region}`, { templateId, region, bucket, manifestKey, state: 'replicating', chunks_copied: 0, bytes_copied: 0, error: null });
-        return [];
+        const [templateId, region, bucket, manifestKey, staleMs, retryMs] = vals as [string, string, string, string, number, number];
+        const key = `${templateId}:${region}`;
+        const old = table.get(key);
+        if (old) {
+          const age = old.updated_at ? Date.now() - Date.parse(old.updated_at) : 0;
+          const eligible = (old.state === 'replicating' && age >= staleMs) || (old.state === 'failed' && age >= retryMs);
+          if (old.bucket !== bucket || old.manifestKey !== manifestKey || !eligible) return [];
+        }
+        const attempt = new Date(Date.now() + ++attemptSequence).toISOString();
+        table.set(key, { bucket, manifestKey, state: 'replicating', chunks_copied: 0, bytes_copied: 0, error: null, started_at: attempt, updated_at: new Date().toISOString() });
+        return [{ attempt }];
       }
-      if (/^\s*UPDATE template_regions SET state = 'ready'/.test(text)) {
-        const [chunksTotal, chunksCopied, bytesCopied, templateId, region] = vals as any[];
-        const r = table.get(`${templateId}:${region}`)!; Object.assign(r, { state: 'ready', chunks_total: chunksTotal, chunks_copied: chunksCopied, bytes_copied: bytesCopied, error: null });
-        return [];
+      if (/^\s*UPDATE template_regions SET/.test(text)) {
+        const failure = text.includes("state = 'failed'");
+        const ready = text.includes("state = 'ready'");
+        const [chunksTotal, chunksCopied, bytesCopied] = vals as [number, number, number];
+        const offset = failure ? 4 : 3;
+        const [templateId, region, attempt, bucket, manifestKey] = vals.slice(offset) as [string, string, string, string, string];
+        const r = table.get(`${templateId}:${region}`);
+        if (!r || r.state !== 'replicating' || r.started_at !== attempt || r.bucket !== bucket || r.manifestKey !== manifestKey) return [];
+        Object.assign(r, { chunks_total: chunksTotal, chunks_copied: chunksCopied, bytes_copied: bytesCopied, updated_at: new Date().toISOString() });
+        if (failure || ready) Object.assign(r, { state: failure ? 'failed' : 'ready', error: failure ? vals[3] : null });
+        return [{ template_id: templateId }];
       }
-      if (/^\s*UPDATE template_regions SET state = 'failed'/.test(text)) {
-        const [chunksTotal, chunksCopied, bytesCopied, error, templateId, region] = vals as any[];
-        const r = table.get(`${templateId}:${region}`)!; Object.assign(r, { state: 'failed', chunks_total: chunksTotal, chunks_copied: chunksCopied, bytes_copied: bytesCopied, error });
-        return [];
-      }
-      if (/^\s*UPDATE template_regions SET chunks_total/.test(text)) return [];   // progress
-      void params;
       throw new Error(`unexpected statement: ${text}`);
     },
   },
   sql: {}, url: '',
 }));
 
-// The SQL twin reads THIS control plane's region from the leaf module. Pin it
-// to us-east so the predicate is built for a regional control plane.
+// Exercise the regional control plane's local and peer bucket resolution.
 const realCpRegion = await import('./cpRegion');
 mock.module('./cpRegion', () => ({ ...realCpRegion, PT_REGION: 'us-east', isHomeRegion: () => false }));
 
-const { residencyFor, residencySql, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS } = await import('./templateResidency');
-const { PgDialect } = await import('drizzle-orm/pg-core');
-const { sql } = await import('drizzle-orm');
-const render = (q: any) => new PgDialect().sqlToQuery(q);
+// Static imports would bind real dependencies before these transport fixtures.
+const { residencyFor, chunkKeysFor, templateDirOf, replicateTemplate, requestResidency, residencyQueueIdle, STALE_REPLICATING_MS, FAILED_RETRY_MS } = await import('./templateResidency');
 
 /** In-memory object store with the surface replicateTemplate uses. */
 function memStore(initial: Record<string, string> = {}) {
@@ -136,9 +153,13 @@ describe('with buckets declared', () => {
 
   test('elsewhere mid-copy: refused as replicating; after failure: refused with the error', async () => {
     table.set('tpl_1:us-east', { bucket: 'platinum-prod-us', state: 'replicating', error: null });
-    expect((await residencyFor(TPL, 'us-east') as any).state).toBe('replicating');
+    const copying = await residencyFor(TPL, 'us-east');
+    expect(copying.resident).toBe(false);
+    if (copying.resident) throw new Error('expected nonresident copy');
+    expect(copying.state).toBe('replicating');
     table.set('tpl_1:us-east', { bucket: 'platinum-prod-us', state: 'failed', error: 'chunk prod/chunks/abc is missing in the source bucket' });
-    const d = await residencyFor(TPL, 'us-east') as any;
+    const d = await residencyFor(TPL, 'us-east');
+    if (d.resident) throw new Error('expected failed nonresident copy');
     expect(d.state).toBe('failed');
     expect(d.error).toContain('prod/chunks/abc');
   });
@@ -180,6 +201,7 @@ describe('the copy', () => {
     const source = memStore(sourceObjects);
     const target = memStore({ 'prod/chunks/c2/c2': 'BBBB' });          // shared with another template
     const r = await replicateTemplate(TPL, 'us-east', { source, target });
+    if (r.status !== 'copied') throw new Error(`unexpected copy result: ${r.status}`);
     expect(r.chunksTotal).toBe(3); expect(r.chunksCopied).toBe(2); expect(r.chunksSkipped).toBe(1);
     expect(r.objectsCopied).toBe(2);                                  // meta.json + manifest
     expect(r.bytesCopied).toBe(8 + '{"cpu":2}'.length + manifest.length);
@@ -202,7 +224,9 @@ describe('the copy', () => {
     expect((await residencyFor(TPL, 'us-east')).resident).toBe(false);
 
     target.failNextWriteOf('prod/chunks/c3/c3', 0);                    // the store recovered
+    row.updated_at = new Date(Date.now() - FAILED_RETRY_MS - 1000).toISOString();
     const again = await replicateTemplate(TPL, 'us-east', { source, target }, { sleep: async () => {} });
+    if (again.status !== 'copied') throw new Error(`unexpected copy result: ${again.status}`);
     expect(again.chunksSkipped).toBe(2);                              // c1, c2 survived the first attempt
     expect(again.chunksCopied).toBe(1);
     expect(table.get('tpl_1:us-east')!.state).toBe('ready');
@@ -214,6 +238,7 @@ describe('the copy', () => {
     target.failNextWriteOf('prod/chunks/c2/c2', 2);                   // fails twice, then succeeds
     const slept: number[] = [];
     const r = await replicateTemplate(TPL, 'us-east', { source, target }, { sleep: async (ms) => { slept.push(ms); } });
+    if (r.status !== 'copied') throw new Error(`unexpected copy result: ${r.status}`);
     expect(r.chunksCopied).toBe(3);
     expect(table.get('tpl_1:us-east')!.state).toBe('ready');
     expect(slept).toEqual([500, 1000]);                               // backoff between the tries
@@ -226,37 +251,11 @@ describe('the copy', () => {
   });
 });
 
-describe('the SQL twin (catalogue scans: prewarm, on-demand materialize)', () => {
-  test('inert while no region declares a bucket: the predicate is `true` and the bucket is the column', () => {
-    regionMap = { 'eu-west': { label: 'EU', datacenters: ['eu-west'] }, 'us-east': { label: 'US', datacenters: ['us-east'] } };
-    const r = residencySql(sql`t`);
-    expect(render(r.resident).sql).toBe('true');
-    expect(render(r.bucket).sql).toBe('t.manifest_s3_bucket');
-  });
-
-  test('on a regional control plane: resident = legacy OR home bucket is ours OR a ready copy exists; bucket prefers the copy', () => {
-    const r = residencySql(sql`t`);
-    const pred = render(r.resident);
-    // The three arms, in the order residencyFor() decides them.
-    expect(pred.sql).toMatch(/^\(t\.manifest_s3_key IS NULL OR COALESCE\(t\.manifest_s3_bucket, CASE t\.region .* END, \$\d+::text\) = \$\d+ OR \(SELECT tr\.bucket FROM template_regions tr/s);
-    expect(pred.sql).toContain("tr.region = $");
-    expect(pred.sql).toContain("tr.state = 'ready'");
-    // Home is resolved through the SAME region→bucket map as residencyFor():
-    // every datacenter of every region with a bucket gets an arm.
-    expect(pred.params).toEqual(expect.arrayContaining(['eu-west', 'nl-ams', 'platinum-production', 'us-east', 'platinum-prod-us']));
-    // The comparison target is THIS region's bucket, the last param before the copy lookup's region.
-    const regionalIdx = pred.params.lastIndexOf('platinum-prod-us');
-    expect(pred.params[regionalIdx + 1]).toBe('us-east');
-    const bucket = render(r.bucket);
-    expect(bucket.sql).toMatch(/^COALESCE\(\(SELECT tr\.bucket FROM template_regions tr\s.*\), t\.manifest_s3_bucket\)$/s);
-  });
-});
-
 // ── Auto-residency: the create path asks for the copy itself ─────────────────
 describe('requestResidency (auto-residency)', () => {
   const NOW = Date.parse('2026-09-29T18:00:00Z');
-  const refused = (over: Record<string, unknown> = {}) =>
-    ({ resident: false, region: 'us-east', bucket: 'platinum-prod-us', state: 'absent', error: null, updatedAt: null, ...over }) as any;
+  const refused = (over: Partial<Extract<Residency, { resident: false }>> = {}): Extract<Residency, { resident: false }> =>
+    ({ resident: false, region: 'us-east', bucket: 'platinum-prod-us', state: 'absent', error: null, updatedAt: null, ...over });
   const yes = () => true;
   const TPL2 = { ...TPL, region: 'eu-west' };
 
@@ -268,7 +267,7 @@ describe('requestResidency (auto-residency)', () => {
       copies.push(`${tpl.id}:${region}`);
       await gate;
       if (result === 'fail') throw new Error('store said no');
-      return { templateId: tpl.id, region, bucket: 'platinum-prod-us', manifestKey: 'm', chunksTotal: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
+      return { status: 'copied' as const, templateId: tpl.id, region, bucket: 'platinum-prod-us', manifestKey: 'm', chunksTotal: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
     };
     return { copies, replicate, release };
   }
@@ -288,7 +287,7 @@ describe('requestResidency (auto-residency)', () => {
       inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
       await new Promise((res) => setTimeout(res, 5));
       order.push(tpl.id); inFlight--;
-      return { templateId: tpl.id, region, bucket: 'b', manifestKey: 'm', chunksTotal: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
+      return { status: 'copied' as const, templateId: tpl.id, region, bucket: 'b', manifestKey: 'm', chunksTotal: 1, chunksCopied: 1, chunksSkipped: 0, objectsCopied: 1, bytesCopied: 1, ms: 1 };
     };
     for (const id of ['tpl_a', 'tpl_b', 'tpl_c']) {
       expect(requestResidency({ ...TPL2, id }, refused(), { now: NOW, replicate, canCopy: yes })).toBe('queued');

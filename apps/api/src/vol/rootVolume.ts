@@ -1,0 +1,393 @@
+// Root volumes: a sandbox whose root disk is a volume (create option
+// `root_volume`). The volume starts as a metadata-only copy of a per-template
+// seed image (built once per template build and disk size by a gateway host,
+// its blocks under _platform and shared by every root volume of that
+// template), the guest boots from it as /dev/vda, background commits keep it in
+// S3 while it runs, a stop is a final commit and a teardown, and a start boots
+// its head on any host. Off unless flags.vol_root_volume_enabled (or the org's
+// rootVolume override) is on and a create asks for it.
+//
+// One writer, enforced in three places: the create refuses a second mount of a
+// root volume, the start re-points the mount to the next generation only once
+// the last one has closed, and every commit is fenced on the mount's host and
+// generation (commits.ts assertRootWriter), so a host that was cut off cannot
+// land anything on a head another host booted.
+//
+// A volume made by `root_volume: true` belongs to its sandbox: it is marked
+// (mount_path '/', attached_to = the sandbox), does not count against the
+// org's volume limit, and is deleted once its sandbox is.
+
+import { createHash } from 'node:crypto';
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { db } from '../db/client';
+import { regionState, templates, volumes, volumeMounts } from '../db/schema';
+import { enqueueHostCommand } from '../hostCommandPolicy';
+import { cfgBool, K } from '../config';
+import { volS3, volStorageFingerprint, volRoot, commitDir, deleteObject } from './s3';
+import { pickGatewayHost } from './gateway';
+import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
+import { BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, resolveVolume, type Author } from './service';
+import { newCommitId, newVolumeId } from './paths';
+import type { CommitRef } from './format';
+import type { PreparedMount } from './mounts';
+
+type Tx = any;
+const GIB = 1024 ** 3;
+
+/** The mount path that marks a sandbox's root disk. */
+export const ROOT_MOUNT_PATH = '/';
+
+/** How long a create waits for a seed that is being built before it answers 503. */
+const SEED_WAIT_MS = 60_000;
+
+export type RootVolumeOpt = true | { volume: string; deleteWithSandbox?: boolean };
+
+/**
+ * Parse the create option: `true` (a new volume from the template, deleted
+ * with the sandbox) or `{ volume, delete_with_sandbox? }` (boot an existing
+ * volume; it outlives the sandbox unless delete_with_sandbox).
+ */
+export function parseRootVolumeOpt(v: unknown): RootVolumeOpt | null {
+  if (v === undefined || v === null || v === false) return null;
+  if (v === true) return true;
+  if (typeof v === 'object' && (v as any).volume === true) return true;
+  if (typeof v === 'object' && typeof (v as any).volume === 'string' && (v as any).volume) {
+    return { volume: (v as any).volume, deleteWithSandbox: (v as any).delete_with_sandbox === true };
+  }
+  throw new VolConflict(400, 'bad_request', 'root_volume must be true or {"volume": "<name or id>"}');
+}
+
+type TemplateLike = {
+  id: string; rootfsPath: string; contentHash?: string | null; hostId?: string | null; manifestS3Key?: string | null;
+  manifestS3Bucket?: string | null; manifestSha256?: string | null; totalSizeBytes?: number | null; defaultDiskGb?: number | null;
+};
+
+/**
+ * The seed's name: one per template build and disk size. Every field that
+ * changes when the template's bytes change is in it (a rebuild in place gets
+ * a new manifest), so a stale seed is never reused.
+ */
+export function rootSeedKey(tpl: TemplateLike, sizeGiB: number): string {
+  const h = createHash('sha256').update([tpl.id, tpl.rootfsPath, tpl.contentHash ?? '', tpl.manifestS3Key ?? '',
+    String(tpl.totalSizeBytes ?? ''), tpl.manifestSha256 ?? ''].join('|')).digest('hex').slice(0, 12);
+  return `${tpl.id.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120)}-${h}-${sizeGiB}`;
+}
+
+const SEED_PREFIX = 'vol.rootfs.';
+const seedStateKey = (fp: string, key: string) => `${SEED_PREFIX}${fp}.${key}`;
+
+export async function rootSeed(fp: string, key: string, sizeGiB: number): Promise<CommitRef | null> {
+  const [row] = await db.select().from(regionState).where(eq(regionState.key, seedStateKey(fp, key))).limit(1);
+  const v = row?.value as any;
+  if (!v?.imageSha || !v?.indexSha) return null;
+  return { commitId: '', imageSha: v.imageSha, indexSha: v.indexSha, sizeBytes: Number(v.sizeBytes) || sizeGiB * GIB };
+}
+
+/** volume.gateway.mkrootfs completion. */
+export async function recordRootSeed(fp: string, key: string, r: Record<string, unknown>, hostId: string, templateId?: string | null): Promise<void> {
+  const value = { ...r, hostId, templateId: templateId ?? null, at: new Date().toISOString() };
+  await db.insert(regionState).values({ key: seedStateKey(fp, key), value, updatedBy: hostId })
+    .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: hostId, updatedAt: new Date() } });
+}
+
+/** Queue the seed's build (one in flight per key), on the template's host when it can serve. */
+async function ensureRootSeed(fp: string, key: string, tpl: TemplateLike, sizeGiB: number): Promise<void> {
+  const inflight = await db.execute(sql`
+    SELECT 1 FROM host_commands c
+     WHERE c.op = 'volume.gateway.mkrootfs' AND c.status IN ('pending', 'in_progress') AND c.payload->>'key' = ${key}
+     LIMIT 1
+  `) as any[];
+  if (inflight.length) return;
+  let hostId: string | null = null;
+  if (tpl.hostId) {
+    const ok = await db.execute(sql`
+      SELECT 1 FROM hosts WHERE id = ${tpl.hostId} AND state = 'ready' AND vol_config_fingerprint = ${fp}
+         AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+    `) as any[];
+    if (ok.length) hostId = tpl.hostId;
+  }
+  if (!hostId) hostId = (await pickGatewayHost(fp))?.id ?? null;
+  if (!hostId) throw new VolConflict(503, 'unavailable', 'no volume-capable host can build the root volume image; retry shortly', { retry_after: 5 });
+  await enqueueHostCommand({
+    hostId, sandboxId: null, op: 'volume.gateway.mkrootfs',
+    payload: { key, source: tpl.rootfsPath, sizeGiB, templateId: tpl.id, manifestS3Key: tpl.manifestS3Key ?? '',
+      manifestS3Bucket: tpl.manifestS3Bucket ?? '', totalSizeBytes: Number(tpl.totalSizeBytes ?? 0) },
+  });
+}
+
+/** The seed, waiting up to `waitMs` for a build in flight (or one this call starts). */
+async function awaitRootSeed(fp: string, key: string, tpl: TemplateLike, sizeGiB: number, waitMs: number): Promise<CommitRef | null> {
+  let seed = await rootSeed(fp, key, sizeGiB);
+  if (seed) return seed;
+  await ensureRootSeed(fp, key, tpl, sizeGiB);
+  const until = Date.now() + waitMs;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 500));
+    seed = await rootSeed(fp, key, sizeGiB);
+    if (seed) return seed;
+    // A build that failed is queued again (maxAttempts covers the transient ones).
+    if (Date.now() + 500 < until) await ensureRootSeed(fp, key, tpl, sizeGiB).catch(() => {});
+  }
+  return null;
+}
+
+/** The disk sizes a template's seeds are built for ahead of the first create. */
+export function seedSizesFor(tpl: TemplateLike): number[] {
+  const sizes = new Set<number>([Math.max(1, Number(tpl.defaultDiskGb ?? 0) || 2)]);
+  for (const s of (process.env.PT_ROOT_SEED_SIZES_GB ?? '10').split(',')) {
+    const n = Number(s.trim());
+    if (Number.isInteger(n) && n >= 1 && n <= 100 && n >= Number(tpl.defaultDiskGb ?? 0)) sizes.add(n);
+  }
+  return [...sizes];
+}
+
+/**
+ * A template build finished: queue its root-volume seeds now, so the first
+ * root_volume create does not wait for one. Only while the feature is on
+ * globally (an org override alone builds lazily, on its first create).
+ */
+export async function buildRootSeedsForTemplate(templateId: string): Promise<void> {
+  if (!cfgBool(K.VOL_ROOT_VOLUME)) return;
+  const s3 = volS3();
+  if (!s3) return;
+  const fp = volStorageFingerprint(s3.cfg);
+  const [tpl] = await db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
+  if (!tpl || tpl.state !== 'ready') return;
+  for (const size of seedSizesFor(tpl as any)) {
+    const key = rootSeedKey(tpl as any, size);
+    if (await rootSeed(fp, key, size)) continue;
+    await ensureRootSeed(fp, key, tpl as any, size).catch((e) => console.warn(`[rootvol] seed ${key}: ${e?.message ?? e}`));
+  }
+}
+
+/**
+ * A new volume whose head is a byte copy of the template's seed image:
+ * metadata only, every block shared with the seed. Waits for a seed being
+ * built; 503 (retry) only when that takes longer than SEED_WAIT_MS.
+ */
+export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB: number, author: Author): Promise<VolumeRecord> {
+  const s3 = volS3();
+  if (!s3) throw new VolConflict(503, 'unavailable', 'object storage is not configured on this control plane');
+  const fp = volStorageFingerprint(s3.cfg);
+  const key = rootSeedKey(tpl, sizeGiB);
+  const seed = await awaitRootSeed(fp, key, tpl, sizeGiB, SEED_WAIT_MS);
+  if (!seed) {
+    throw new VolConflict(503, 'unavailable', 'the root volume image for this template is being prepared; retry shortly', { retry_after: 5 });
+  }
+  const gw = await pickGatewayHost(fp);
+  const id = newVolumeId();
+  const commitId = newCommitId();
+  await copyCommitFiles(s3, `${volRoot(s3.cfg)}_platform/rootfs/${key}/`, commitDir(s3.cfg, orgId, id, commitId));
+  let init: any = null;
+  const row = await db.transaction(async (tx: Tx) => {
+    const now = new Date();
+    // No volume-count check: a root volume belongs to its sandbox (the
+    // sandbox limit bounds it) and goes when the sandbox goes.
+    const [v] = await tx.insert(volumes).values({
+      id, orgId, name: `root-${id.slice(-20).toLowerCase()}`, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
+      sizeGb: Math.ceil(seed.sizeBytes / GIB), maxBytes: seed.sizeBytes, backingType: 'local_nvme', mountPath: ROOT_MOUNT_PATH,
+      // A root filesystem is never synced into from head: one writer, explicit pulls only.
+      syncMode: 'git',
+      storageConfigFingerprint: fp, region: gw?.region ?? null, gatewayHostId: gw?.id ?? null,
+      temporary: false, volFormat: 1, updatedAt: now,
+    }).returning();
+    init = await appendHead(tx, v, {
+      id: commitId, kind: 'init', ref: { ...seed, commitId }, logicalBytes: 0, fileCount: 0,
+      authorKind: author.kind, authorId: author.id, baseId: null,
+    });
+    const [fresh] = await tx.select().from(volumes).where(eq(volumes.id, id)).limit(1);
+    return fresh;
+  });
+  if (init) void writeCommitJson(init);
+  return row;
+}
+
+/** Live (or parked) mounts of a volume: a root volume has exactly one writer, ever. */
+async function volumeMountCount(volumeId: string, ex: Tx = db): Promise<number> {
+  const [r] = await ex.execute(sql`
+    SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL
+  `) as any[];
+  return Number(r?.n ?? 0);
+}
+
+export type PreparedRootMount = PreparedMount & { ownedRoot: boolean };
+
+/** The prepared root mount of a create: a new volume from the template, or an existing volume nobody mounts. */
+export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: TemplateLike, diskGb: number, author: Author): Promise<PreparedRootMount> {
+  let vol: VolumeRecord | null;
+  let owned = false;
+  if (opt === true) {
+    vol = await createRootVolume(orgId, tpl, Math.max(1, diskGb), author);
+    owned = true;
+  } else {
+    vol = await resolveVolume(orgId, opt.volume);
+    if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${opt.volume} not found`, { volume: opt.volume });
+    if (await volumeMountCount(vol.id)) {
+      throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is mounted by another sandbox; a root volume has one writer`);
+    }
+    owned = !!opt.deleteWithSandbox;
+  }
+  const head = vol.headCommitId ? await commitById(vol.headCommitId) : null;
+  if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`);
+  return { vol, mountPath: ROOT_MOUNT_PATH, readOnly: false, subPath: '', commit: refOf(head), baseCommitId: head.id, ownedRoot: owned };
+}
+
+/**
+ * Inside the create transaction, after the rows are in: refuse when the
+ * volume now has a second mount (two creates raced for one root volume), and
+ * refuse a plain mount of a volume some sandbox boots from. Then hand the
+ * volumes made for this sandbox to it.
+ */
+export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sandboxId?: string): Promise<void> {
+  for (const p of prepared) {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${p.vol.id}`}))`);
+    const rows = await tx.execute(sql`
+      SELECT mount_path FROM volume_mounts WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL
+    `) as Array<{ mount_path: string }>;
+    const hasRoot = rows.some((r) => r.mount_path === ROOT_MOUNT_PATH);
+    if (hasRoot && rows.length > 1) {
+      throw new VolConflict(409, 'root_volume_in_use', `volume ${p.vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
+    }
+    if (sandboxId && (p as PreparedRootMount).ownedRoot) {
+      await tx.update(volumes).set({ attachedTo: sandboxId, mountPath: ROOT_MOUNT_PATH, updatedAt: new Date() }).where(eq(volumes.id, p.vol.id));
+    }
+  }
+}
+
+/** The root mount row of a sandbox, if it boots from a volume. */
+export async function sandboxRootMount(sandboxId: string, ex: Tx = db) {
+  const [row] = await ex.select().from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), eq(volumeMounts.mountPath, ROOT_MOUNT_PATH), isNull(volumeMounts.unmountedAt))).limit(1);
+  return row && row.mountPath === ROOT_MOUNT_PATH ? row : null;
+}
+
+/** Does this sandbox boot from a volume? */
+export async function isRootSandbox(sandboxId: string, ex: Tx = db): Promise<boolean> {
+  const rows = await ex.execute(sql`
+    SELECT 1 FROM volume_mounts WHERE sandbox_id = ${sandboxId} AND mount_path = '/' AND unmounted_at IS NULL LIMIT 1
+  `) as any[];
+  return rows.length > 0;
+}
+
+/** The refusal for a lifecycle operation that has no meaning for a root-volume sandbox. */
+export function rootVolumeRefusal(op: string, hint: string): VolConflict {
+  return new VolConflict(409, 'root_volume', `${op} is not available for a sandbox whose root disk is a volume: ${hint}`);
+}
+
+/**
+ * Point a stopped sandbox's root mount at its volume's head on `hostId` (next
+ * generation), for the sandbox.create that boots it there. Refused while the
+ * last session's final commit is still draining on the old host: its overlay
+ * holds data the head does not have yet. Takes the volume row lock first, the
+ * lock every commit takes: a commit of the old generation either lands before
+ * this (and the boot reads it) or is fenced after it.
+ */
+export async function repointRootMount(tx: Tx, sandboxId: string, hostId: string): Promise<void> {
+  const pre = await sandboxRootMount(sandboxId, tx);
+  if (!pre) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
+  const [vol] = await tx.select().from(volumes).where(eq(volumes.id, pre.volumeId)).limit(1).for('update');
+  const [row] = await tx.select().from(volumeMounts).where(eq(volumeMounts.id, pre.id)).limit(1).for('update');
+  if (!row || row.unmountedAt) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
+  if (row.state === 'unflushed') {
+    throw new VolConflict(409, 'root_volume_flushing', 'the last session of this sandbox is still being saved; retry shortly', { retry_after: 5 });
+  }
+  // Still attached to a device on its last host (the close has not been
+  // reported yet): a second generation must never be opened next to it.
+  if (['mounted', 'pending', 'pulling', 'unmounting'].includes(row.state)) {
+    throw new VolConflict(409, 'root_volume_busy', 'the last session of this sandbox still holds its root disk; retry shortly', { retry_after: 5 });
+  }
+  if (!vol || vol.deletedAt) throw new VolConflict(409, 'root_volume_deleted', 'the root volume of this sandbox was deleted');
+  if (!vol.headCommitId) throw new VolConflict(503, 'unavailable', 'root volume has no head');
+  await tx.update(volumeMounts).set({
+    state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: vol.headCommitId,
+    mountedCommitId: vol.headCommitId, error: null, updatedAt: new Date(),
+  }).where(eq(volumeMounts.id, row.id));
+}
+
+/**
+ * The volume restore of a root volume is only for a stopped sandbox: the
+ * next start boots the restored head. While it runs the head belongs to it.
+ */
+export async function assertRootRestorable(tx: Tx, volumeId: string): Promise<void> {
+  const [m] = await tx.select({ state: volumeMounts.state }).from(volumeMounts)
+    .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.mountPath, ROOT_MOUNT_PATH), isNull(volumeMounts.unmountedAt))).limit(1);
+  if (m && (BUSY_MOUNT_STATES as readonly string[]).includes(m.state) && m.state !== 'parked') {
+    throw new VolConflict(409, 'root_volume_in_use', 'this volume is the root disk of a running sandbox; stop the sandbox, restore, then start it');
+  }
+}
+
+/**
+ * A new root volume for a fork or clone of a root-volume sandbox: a fork of
+ * the source's head, owned by the sandbox it is about to boot. The caller
+ * commits a running source first.
+ */
+export async function forkRootVolume(sandboxId: string, author: Author): Promise<VolumeRecord> {
+  const m = await sandboxRootMount(sandboxId);
+  if (!m) throw new VolConflict(409, 'conflict', 'sandbox has no root volume');
+  const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
+  if (!vol || vol.deletedAt) throw new VolConflict(409, 'root_volume_deleted', 'the root volume of this sandbox was deleted');
+  const head: CommitRecord | null = vol.headCommitId ? await commitById(vol.headCommitId) : null;
+  if (!head) throw new VolConflict(503, 'unavailable', 'root volume has no head');
+  return forkVolume(vol as VolumeRecord, head, `root-${newVolumeId().slice(-20).toLowerCase()}`, author, { root: true });
+}
+
+// ── garbage collection ────────────────────────────────────────────────────
+
+/**
+ * Root volumes that belong to a sandbox (attached_to, mount_path '/') whose
+ * sandbox is gone, and ones a create made but never handed to a sandbox (the
+ * create failed after the volume was made). Deleted like a user delete: never
+ * while a mount still holds them.
+ */
+export async function reapRootVolumes(): Promise<number> {
+  const rows = await db.execute(sql`
+    SELECT v.* FROM volumes v
+      LEFT JOIN sandboxes s ON s.id = v.attached_to
+     WHERE v.driver = 'vold' AND v.deleted_at IS NULL AND v.mount_path = '/'
+       AND (s.deleted_at IS NOT NULL
+            OR (v.attached_to IS NULL AND v.created_at < now() - interval '15 minutes'))
+       AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL)
+     LIMIT 200
+  `) as any[];
+  let n = 0;
+  for (const r of rows) {
+    const [vol] = await db.select().from(volumes).where(eq(volumes.id, r.id)).limit(1);
+    if (!vol) continue;
+    const res = await deleteVolume(vol as VolumeRecord, { ownerReap: true }).catch((e) => { console.warn(`[rootvol] reap ${r.id}: ${e?.message ?? e}`); return null; });
+    if (res && 'ok' in res) n++;
+  }
+  return n;
+}
+
+/**
+ * Seeds no root volume can be made from any more: their template is gone,
+ * failed or deprecated, or was rebuilt (the key moved on). The region_state
+ * row and the seed's image.json and index.bin go; its blocks stay under
+ * _platform (root volumes made from it still read them; _platform is never
+ * swept).
+ */
+export async function reapRootSeeds(): Promise<number> {
+  const s3 = volS3();
+  if (!s3) return 0;
+  const fp = volStorageFingerprint(s3.cfg);
+  const prefix = `${SEED_PREFIX}${fp}.`;
+  const rows = await db.select().from(regionState).where(sql`${regionState.key} LIKE ${prefix + '%'}`).limit(1000);
+  let n = 0;
+  for (const row of rows) {
+    const key = row.key.slice(prefix.length);
+    const m = key.match(/-(\d+)$/);
+    const v = row.value as any;
+    const templateId: string | null = v?.templateId ?? null;
+    if (!templateId || !m) continue; // a seed from before templateId was recorded: left alone
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
+    const live = tpl && tpl.state === 'ready' && rootSeedKey(tpl as any, Number(m[1])) === key;
+    if (live) continue;
+    const at = Date.parse(v?.at ?? '');
+    if (Number.isFinite(at) && Date.now() - at < 3_600_000) continue; // a just-built seed of a template mid-update
+    await db.delete(regionState).where(eq(regionState.key, row.key));
+    const dir = `${volRoot(s3.cfg)}_platform/rootfs/${key}/`;
+    await Promise.all([deleteObject(s3, `${dir}image.json`), deleteObject(s3, `${dir}index.bin`)]).catch(() => {});
+    n++;
+  }
+  return n;
+}
