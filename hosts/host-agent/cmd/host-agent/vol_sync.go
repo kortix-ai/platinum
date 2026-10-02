@@ -124,12 +124,21 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 			break
 		}
 	}
-	if err != nil && volMountGone(p.MountID) {
-		// The sandbox stopped or was deleted while this sync waited or ran:
-		// its close committed what the mount held and ended it (or left it
-		// flushing), and the next start mounts at head. Nothing is behind.
+	if err != nil && (errors.Is(err, errVolMountGone) || volMountEnded(p.SandboxID, p.MountID, 0)) {
+		// The sandbox stopped or was deleted, or the mount was detached or
+		// moved to another generation, while this sync waited or ran: the
+		// close committed what the mount held, and whatever serves the
+		// volume next mounts at head. Nothing is behind and nothing failed.
 		log.Printf("[host-agent] %s: volume.sync %s: mount ended under the sync (%v); nothing to sync", p.SandboxID, p.MountID, err)
 		return map[string]any{"skipped": "mount_ended"}, nil
+	}
+	if errors.Is(err, errVolSyncUnsettled) {
+		// The mount's own commit is still merging. When it lands the head
+		// moves and the CP sends this mount another sync (and the minute
+		// reconcile backs that up). A merge that never lands is reported by
+		// the merge alerts, not here.
+		log.Printf("[host-agent] %s: volume.sync %s: %s", p.SandboxID, p.MountID, volSyncUnsettledMsg)
+		return map[string]any{"deferred": "unsettled"}, nil
 	}
 	return res, err
 }
@@ -150,9 +159,11 @@ func volCancelSyncs(sandboxID string) bool {
 	return found
 }
 
-// volMountGone reports whether vold no longer serves the mount to a VM:
-// forgotten (a clean close retires it at once) or closed and flushing.
-func volMountGone(mountID string) bool {
+// volMountEnded reports whether the mount no longer serves this sandbox's
+// running VM: vold forgot it (a clean close retires it at once) or holds it
+// closed and flushing, it belongs to another sandbox, the sandbox is not
+// running on this host, or (gen > 0) it moved on from generation gen.
+func volMountEnded(sandboxID, mountID string, gen int) bool {
 	c := volClient()
 	if c == nil {
 		return false
@@ -160,21 +171,45 @@ func volMountGone(mountID string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	mi, err := c.Mount(ctx, mountID, 0)
-	return errors.Is(err, vold.ErrNotFound) || (err == nil && mi.Closed)
+	if errors.Is(err, vold.ErrNotFound) || errors.Is(err, vold.ErrClosed) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	return mi.Closed || mi.SandboxID != sandboxID || (gen > 0 && mi.Generation != gen) || !volSandboxRunning(sandboxID)
 }
 
-// volSyncUnsettledMsg is the retryable give-up of a sync whose mount's own
-// commit is still merging; buildfault.go keeps it from paging.
+// volSandboxRunning reports whether the sandbox's VM is on this host.
+func volSandboxRunning(sandboxID string) bool {
+	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	_, ok := vms[sandboxID]
+	return ok
+}
+
+// volSyncUnsettledMsg is the give-up of a sync whose mount's own commit is
+// still merging: a deferral the next head move retries, never a failure.
 const volSyncUnsettledMsg = "sync: this mount's last commit is still merging; retrying"
+
+var errVolSyncUnsettled = &vold.CodedError{Code: "commit_failed", Msg: volSyncUnsettledMsg, Retryable: true}
 
 // volSyncTimeout bounds one sync end to end: a sync that cannot finish
 // (a merge that does not land, a guest that does not answer) gives up and
 // the next head move or the minute reconcile tries again.
 const volSyncTimeout = 4 * time.Minute
 
-func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, error) {
+func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, err error) {
 	ctx, cancel := context.WithTimeout(ctx, volSyncTimeout)
 	defer cancel()
+	gen := 0 // the generation this sync works on, once read
+	defer func() {
+		// A failure of a mount that ended under the sync (closed by a stop,
+		// a delete or a detach, or swapped to a new generation) is not one.
+		if err != nil && !errors.Is(err, errVolMountGone) && !errors.Is(err, errVolSyncUnsettled) && volMountEnded(sandboxID, mountID, gen) {
+			err = fmt.Errorf("%w (%v)", errVolMountGone, err)
+		}
+	}()
 	steps := newVolSteps()
 	var applied, conflicts, kept int
 	start, partial := time.Now(), false
@@ -191,12 +226,16 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return nil, errVolUnavailable
 	}
 	mi, err := c.Mount(ctx, mountID, 0)
+	if errors.Is(err, vold.ErrNotFound) {
+		return nil, errVolMountGone
+	}
 	if err != nil {
 		return nil, err
 	}
 	if mi.SandboxID != sandboxID || mi.Closed {
-		return nil, fmt.Errorf("mount %s is not live on %s", mountID, sandboxID)
+		return nil, fmt.Errorf("%w: mount %s is not live on %s", errVolMountGone, mountID, sandboxID)
 	}
+	gen = mi.Generation
 	if mi.ReadOnly {
 		// Nothing to push. A read-only view catches up file by file under the
 		// guest's feet; a mount shown in place can only swap its disk.
@@ -209,8 +248,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	if mi, err = c.Mount(ctx, mountID, 0); err != nil {
 		return nil, err
 	}
-	if mi.SandboxID != sandboxID || mi.Closed || mi.ReadOnly {
-		return nil, fmt.Errorf("mount %s is not live on %s", mountID, sandboxID)
+	if mi.SandboxID != sandboxID || mi.Closed || mi.ReadOnly || mi.Generation != gen {
+		return nil, fmt.Errorf("%w: mount %s is not live on %s", errVolMountGone, mountID, sandboxID)
 	}
 	volSyncLeftovers(ctx, c, sandboxID, mi)
 
@@ -246,7 +285,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	if now, err := c.Mount(ctx, mountID, 0); err != nil {
 		return nil, err
 	} else if now.Generation != mi.Generation || now.Closed {
-		return nil, fmt.Errorf("mount %s changed under the sync", mountID)
+		return nil, fmt.Errorf("%w: mount %s changed under the sync", errVolMountGone, mountID)
 	} else if now.BaseRef.CommitID != "" && now.BaseRef.CommitID != m.CommitID {
 		m = now.BaseRef
 	}
@@ -259,7 +298,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 		return nil, fmt.Errorf("sync: head: %v", err)
 	}
 	if hr.Unsettled {
-		return nil, &vold.CodedError{Code: "commit_failed", Msg: volSyncUnsettledMsg, Retryable: true}
+		return nil, errVolSyncUnsettled
 	}
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}

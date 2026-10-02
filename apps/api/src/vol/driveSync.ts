@@ -26,6 +26,10 @@ async function enqueueStale(where: ReturnType<typeof sql>): Promise<number> {
     SELECT m.id, m.sandbox_id, m.host_id FROM volume_mounts m
       JOIN volumes v ON v.id = m.volume_id
       JOIN hosts h ON h.id = m.host_id
+      -- Only a running sandbox's mount: one stopping, stopped or deleted is
+      -- closed by that transition, which commits what it holds, and its next
+      -- start mounts at head.
+      JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
      WHERE ${where}
        AND m.unmounted_at IS NULL AND m.state = 'mounted'
        AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
