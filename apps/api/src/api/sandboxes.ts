@@ -1200,11 +1200,22 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   const move = c.req.query('move') === '1';
   const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...o.volNeeds,
     runtime: sbx.runtime, capacityReconcileExcludeSandboxId: id };
-  const placement = pin
-    ? await scheduleOnHost(pin, shape)
-    : await schedule({ ...shape, region: normalizeToPublicRegion(sbx.region) ?? undefined,
-        excludeHostIds: move && sbx.hostId ? [sbx.hostId] : null, preferHostId: move ? null : sbx.hostId });
-  if (!placement) return giveBack(503, { error: 'no capacity to start this sandbox right now', code: 'capacity', state: sbx.state });
+  // A start is placed like a create, so a burst can find every host briefly
+  // over a health gate (cpu, load) that a plain start on its own host never
+  // meets. It retries for a few seconds, and falls back to its last host's
+  // own capacity check, before it answers 503.
+  const placeBy = Date.now() + 10_000;
+  let placement: Awaited<ReturnType<typeof schedule>> = null;
+  for (;;) {
+    placement = pin
+      ? await scheduleOnHost(pin, shape)
+      : await schedule({ ...shape, region: normalizeToPublicRegion(sbx.region) ?? undefined,
+          excludeHostIds: move && sbx.hostId ? [sbx.hostId] : null, preferHostId: move ? null : sbx.hostId });
+    if (!placement && !pin && !move && sbx.hostId) placement = await scheduleOnHost(sbx.hostId, shape);
+    if (placement || Date.now() > placeBy) break;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  if (!placement) return giveBack(503, { error: 'no capacity to start this sandbox right now', code: 'capacity', state: sbx.state, retry_after: 5 });
   // A stop answers once the VM is down; the device's close (and the last
   // commit) reaches the control plane a moment later. A start right behind
   // the stop waits for it rather than send the caller away.
