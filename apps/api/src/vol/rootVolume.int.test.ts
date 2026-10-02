@@ -112,8 +112,10 @@ dbTest('the host a root-volume sandbox left gets no authority over its mount', a
   const { sbx, mount } = await rootSandbox(v.id, v.head, hostB, 'pending', 2, 'provisioning');
   await pg`UPDATE sandboxes SET prev_host_id = ${hostA} WHERE id = ${sbx}`;
   const body = { volumeId: v.id, mountId: mount, commitId: newCommitId(), baseCommitId: v.head, imageSha: sha('7'), indexSha: sha('a'), sizeBytes: 1073741824, generation: 1 };
-  expect((await hostSubmitCommit(hostA, body)).status).toBe(403);
-  expect((await hostBeginIntent(hostA, body)).status).toBe(403);
+  // Fenced, not forbidden: a 403 would keep the old host retrying for good.
+  for (const r of [await hostSubmitCommit(hostA, body), await hostBeginIntent(hostA, body)]) {
+    expect([r.status, r.body.code]).toEqual([409, 'mount_fenced']);
+  }
   // The new host with the old generation is fenced at the intent already.
   const r = await hostBeginIntent(hostB, body);
   expect([r.status, r.body.code]).toEqual([409, 'mount_fenced']);

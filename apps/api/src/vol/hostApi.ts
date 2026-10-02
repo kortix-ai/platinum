@@ -21,6 +21,21 @@ import { scheduleMountSync } from './driveSync';
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
 const deny = (msg: string): HostReply => ({ status: 403, body: { error: msg, code: 'forbidden' } });
+const fencedReply = (why: string): HostReply => ({ status: 409, body: { error: `this root disk generation is no longer the writer: ${why}`, code: 'mount_fenced' } });
+
+/**
+ * A host that lost a root disk's mount (the sandbox was started on another
+ * host) is told its generation is fenced, not merely forbidden: a 403 keeps
+ * vold retrying the commit for good, a fence ends that generation.
+ */
+async function denyMount(hostId: string, volumeId: string, mountId: string | null | undefined, msg: string): Promise<HostReply> {
+  if (mountId) {
+    const [m] = await db.select({ mountPath: volumeMounts.mountPath, hostId: volumeMounts.hostId }).from(volumeMounts)
+      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
+    if (m?.mountPath === '/' && m.hostId !== hostId) return fencedReply('the sandbox was started on another host');
+  }
+  return deny(msg);
+}
 const fail = (e: unknown): HostReply => {
   if (e instanceof VolConflict) return { status: e.status, body: { error: e.message, code: e.code, ...e.extra } };
   if (e instanceof MetaRejected) return { status: 400, body: { error: e.message, code: 'bad_request' } };
@@ -104,7 +119,7 @@ export async function hostBeginIntent(hostId: string, raw: unknown): Promise<Hos
   try {
     const b = IntentBody.parse(raw);
     const auth = await authority(hostId, b.volumeId, b.mountId);
-    if (!auth) return deny('this host does not own that mount or volume');
+    if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
     const [vol] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, b.volumeId)).limit(1);
     // A deleted volume takes no commit, and an open intent on it would hold
     // back the org's block sweep for as long as the host keeps retrying.
@@ -129,7 +144,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
   try {
     const b = CommitBody.parse(raw);
     const auth = await authority(hostId, b.volumeId, b.mountId);
-    if (!auth) return deny('this host does not own that mount or volume');
+    if (!auth) return denyMount(hostId, b.volumeId, b.mountId, 'this host does not own that mount or volume');
     if (auth.kind === 'mount' && auth.mount.readOnly) return { status: 409, body: { error: 'the mount is read-only', code: 'read_only_mount' } };
     const subPath = auth.kind === 'mount' ? auth.mount.subPath : (b.subPath ?? '');
     const meta = verifyInlineMeta(b.meta, b);
