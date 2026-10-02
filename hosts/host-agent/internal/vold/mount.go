@@ -180,7 +180,7 @@ type Mount struct {
 	reopened atomic.Bool
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
-	fenced   atomic.Bool
+	fenced atomic.Bool
 	// deferSince: when cadence commits started being put off for a guest
 	// writing hard (Policy.SyncBudgetMs). Under commitMu.
 	deferSince time.Time
