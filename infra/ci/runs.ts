@@ -90,6 +90,49 @@ export function dispatchCovering(runs: readonly RunReceipt[], q: { sha: string; 
     && (r.status !== 'completed' || r.conclusion === 'success'));
 }
 
+// ─── a superseded push leaves no hole ──────────────────────────────────────
+//
+// A push picks its workflows from the files it changed. Diffing against the
+// previous head is wrong when that head's pipeline never ran: two quick pushes
+// to main (2026-10-02: 09a03abe api + tests.yml, then ad706896 template.ts
+// only) cancelled the first pipeline, and the second, diffed against the
+// first, selected only quality + secret-scan. deploy-cp, which only the first
+// commit triggered, silently never ran, so Dev never got that code. Same with
+// 1f80d781 → 9f72f4a4 earlier that day.
+//
+// So a push diffs against the newest push on its branch whose pipeline ran to
+// a verdict. Its changes then include every commit whose own pipeline was
+// cancelled, superseded or abandoned, and each completed pipeline covers
+// everything since the previous one.
+
+/**
+ * The newest commit on `ref` whose push pipeline ran to a verdict (success or
+ * failure). Cancelled and abandoned runs ran nothing, so they never count.
+ * Dispatches never count either: they run one chosen workflow, not the push's
+ * set. Undefined = no such run, and the caller must run the full pipeline.
+ */
+export function settledPushBase(runs: readonly RunReceipt[], ref: string): string | undefined {
+  return runs
+    .filter(r => r.ref === ref && r.event === 'push' && r.status === 'completed' && (r.conclusion === 'success' || r.conclusion === 'failure'))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]?.sha;
+}
+
+/**
+ * The files a push of `head` to `ref` changed since the last pipeline that ran.
+ * `changed: null` (no settled base, or the compare failed or was truncated)
+ * means unknown: every workflow the branch triggers runs, never fewer.
+ */
+export async function pushChanges(
+  runs: readonly RunReceipt[], ref: string, head: string,
+  compare: (base: string, head: string) => Promise<string[] | null>,
+): Promise<{ base?: string; changed: string[] | null }> {
+  const base = settledPushBase(runs, ref);
+  if (!base) return { changed: null };
+  // This exact commit already ran to a verdict: nothing new to run for it.
+  if (base === head) return { base, changed: [] };
+  return { base, changed: await compare(base, head).catch(() => null) };
+}
+
 export class RunLedger {
   constructor(private dir: string) { mkdirSync(dir, { recursive: true, mode: 0o700 }); }
   save(run: RunReceipt) {

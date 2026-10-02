@@ -2,7 +2,8 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RunLedger, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { RunLedger, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, settledPushBase, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { workflowTriggered } from './triggers.ts';
 
 test('dispatch cannot borrow another release lane’s credentials', () => {
   expect(dispatchEnvironment('main', 'development')).toBe('Development');
@@ -106,4 +107,70 @@ test('a push leaves a workflow to the dispatch that runs or deployed it, never t
   }
   expect(dispatchCovering([dispatched({})], { ...q, workflow: '.github/workflows/secret-scan.yml' })).toBeUndefined();
   expect(dispatchCovering([run({})], q)).toBeUndefined(); // another push is not a dispatch
+});
+
+// ─── a superseded push leaves no hole ──────────────────────────────────────
+
+const deployCpOn = { push: { branches: ['main', 'staging', 'prod'], paths: ['apps/api/**', 'packages/**', '.github/workflows/deploy-cp.yml'] }, workflow_dispatch: {} };
+const qualityOn = { push: { branches: ['main'] } };
+const push = (sha: string, conclusion: RunReceipt['conclusion'], createdAt: string, extra: Partial<RunReceipt> = {}): RunReceipt =>
+  ({ id: createdAt.replace(/\D/g, '').padEnd(32, '0').slice(0, 32), sha, ref: 'refs/heads/main', event: 'push', workflows: ['event-checks'], status: 'completed', conclusion, createdAt, completedAt: createdAt, ...extra });
+const A0 = '0'.repeat(40), A1 = '1'.repeat(40), A2 = '2'.repeat(40);
+// What GitHub's compare returns for each base...head on this toy history:
+// A1 changed the API and tests, A2 only the CI template.
+const history: Record<string, string[]> = {
+  [`${A0}...${A1}`]: ['apps/api/src/api/cacheNodes.ts', '.github/workflows/tests.yml'],
+  [`${A1}...${A2}`]: ['infra/ci/template.ts'],
+  [`${A0}...${A2}`]: ['apps/api/src/api/cacheNodes.ts', '.github/workflows/tests.yml', 'infra/ci/template.ts'],
+};
+const compare = async (b: string, h: string) => history[`${b}...${h}`] ?? null;
+const triggers = (changed: string[] | null) => ({
+  deployCp: workflowTriggered(deployCpOn, { name: 'push', branch: 'main', changed }),
+  quality: workflowTriggered(qualityOn, { name: 'push', branch: 'main', changed }),
+});
+
+test('two quick pushes: the surviving pipeline still runs what the cancelled one would have', async () => {
+  // A0 ran. A1's pipeline (api change → deploy-cp) was superseded by A2 (template only).
+  const runs = [push(A0, 'success', '2026-10-02T17:00:00Z'), push(A1, 'cancelled', '2026-10-02T17:53:04Z')];
+  const r = await pushChanges(runs, 'refs/heads/main', A2, compare);
+  expect(r.base).toBe(A0);
+  expect(r.changed).toEqual(history[`${A0}...${A2}`]);
+  expect(triggers(r.changed)).toEqual({ deployCp: true, quality: true });
+  // The old behaviour, diffing against the previous head, is exactly the bug:
+  expect(triggers(history[`${A1}...${A2}`])).toEqual({ deployCp: false, quality: true });
+});
+
+test('abandoned, running and dispatched runs are not a base; a failed pipeline is', async () => {
+  const runs = [
+    push(A0, 'failure', '2026-10-02T17:00:00Z'),
+    push(A1, 'abandoned', '2026-10-02T17:10:00Z'),
+    { ...push(A1, undefined, '2026-10-02T17:20:00Z'), status: 'running' as const },
+    push(A1, 'success', '2026-10-02T17:30:00Z', { event: 'workflow_dispatch', workflows: ['.github/workflows/deploy-cp.yml'] }),
+    push(A1, 'success', '2026-10-02T17:40:00Z', { ref: 'refs/heads/staging' }),
+  ];
+  expect(settledPushBase(runs, 'refs/heads/main')).toBe(A0);
+  expect(settledPushBase(runs, 'refs/heads/staging')).toBe(A1);
+  expect(settledPushBase(runs, 'refs/heads/prod')).toBeUndefined();
+});
+
+test('no settled base, or a failed compare, runs the full pipeline: never fewer', async () => {
+  const none = await pushChanges([], 'refs/heads/main', A2, compare);
+  expect(none).toEqual({ changed: null });
+  expect(triggers(none.changed)).toEqual({ deployCp: true, quality: true });
+  const unreachable = await pushChanges([push(A0, 'success', '2026-10-02T17:00:00Z')], 'refs/heads/main', A2, async () => { throw new Error('404'); });
+  expect(unreachable).toEqual({ base: A0, changed: null });
+  expect(triggers(unreachable.changed).deployCp).toBe(true);
+});
+
+test('a normal single push still diffs against the previous pipeline only', async () => {
+  const runs = [push(A1, 'success', '2026-10-02T17:00:00Z')];
+  const r = await pushChanges(runs, 'refs/heads/main', A2, compare);
+  expect(r).toEqual({ base: A1, changed: ['infra/ci/template.ts'] });
+  expect(triggers(r.changed)).toEqual({ deployCp: false, quality: true });
+});
+
+test('a head whose own pipeline already ran to a verdict schedules nothing new', async () => {
+  const r = await pushChanges([push(A2, 'success', '2026-10-02T17:00:00Z')], 'refs/heads/main', A2, compare);
+  expect(r).toEqual({ base: A2, changed: [] });
+  expect(triggers(r.changed)).toEqual({ deployCp: false, quality: true });
 });

@@ -33,7 +33,7 @@ import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
 import { matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, pushChanges, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -414,7 +414,12 @@ async function pollBranches() {
     if (!seen) { state.branches[branch] = sha; saveState(); continue; }
     if (seen === sha && !(firstBranchPass && state.before[branch])) continue;
     const before = seen === sha ? state.before[branch] : seen;
-    const changed = await gh.changedFiles(before, sha).catch(() => null);
+    // Workflows come from the changes since the last pipeline that RAN on this
+    // branch, not since the previous head: a cancelled or superseded push must
+    // not drop the workflows only its commit triggered (runs.ts pushChanges).
+    // `before` in the payload stays the previous head, as GitHub sends it.
+    const { base, changed } = await pushChanges(ledger.all(), `refs/heads/${branch}`, sha, (b, h) => gh.changedFiles(b, h));
+    if (base !== before) log('push base', { branch, sha: sha.slice(0, 8), before: before?.slice(0, 8) ?? null, base: base?.slice(0, 8) ?? null, changed: changed?.length ?? 'unknown' });
     await schedule({ name: 'push', branch, changed }, sha, `refs/heads/${branch}`,
       { ref: `refs/heads/${branch}`, before, after: sha, repository: { full_name: REPO } },
       BRANCH_ENV[branch] ?? null);
