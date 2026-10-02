@@ -50,6 +50,16 @@ test('deploy-cp skips only its tests on a receipt, and still refuses red tests',
   expect(guard.run).toContain('^[0-9a-f]{32}$');
 });
 
+test('deploy-hosts honours the same receipt and refuses to roll on red or unproven tests', () => {
+  const doc = Bun.YAML.parse(readFileSync(new URL('../../.github/workflows/deploy-hosts.yml', import.meta.url), 'utf8')) as any;
+  const squash = (s: string) => String(s).replace(/\s+/g, ' ').trim();
+  expect(squash(doc.jobs.tests.if)).toBe("${{ vars.PT_TESTS_RECEIPT == '' }}");
+  expect(squash(doc.jobs.roll.if)).toBe("${{ !cancelled() && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && vars.PT_TESTS_RECEIPT != '')) }}");
+  const guard = doc.jobs.roll.steps.find((s: any) => s.name === 'Blocking suite for this SHA');
+  expect(doc.jobs.roll.steps.indexOf(guard)).toBe(1); // right after checkout, before SSH or any host
+  expect(guard.run).toContain('^[0-9a-f]{32}$');
+});
+
 // ─── the controller end to end ─────────────────────────────────────────────
 
 const SHA = 'c'.repeat(40);

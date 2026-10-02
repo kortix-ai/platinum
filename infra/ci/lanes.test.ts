@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { checkLanes, laneCommand } from './lanes.ts';
+import { checkLanes, laneCommand, planLanes, unitKey } from './lanes.ts';
 import { serialWorkflow } from './run.ts';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -65,4 +65,54 @@ echo "$job"
     const log = await Bun.file(join(dir, 'ci', 'act.log')).text();
     expect(log.trim().split('\n').sort()).toEqual(['after-db', 'after-failure', 'db', 'fail']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ─── N lanes ───────────────────────────────────────────────────────────────
+
+const u = (job: string, opts: { services?: boolean; workflow?: string; matrix?: Record<string, unknown> } = {}) => ({
+  workflow: opts.workflow ?? '.github/workflows/tests.yml', job, ...(opts.matrix ? { matrix: opts.matrix } : {}),
+  services: opts.services ? [{ image: 'postgres:16', env: {} }] : [], timeoutMinutes: 10,
+});
+
+test('service-backed jobs stay together on lane 0; the rest spread longest first over N-1 lanes', () => {
+  const secs: Record<string, number> = { 'api-int': 286, go: 270, 'api-unit': 135, 'api-coverage': 459, edge: 31, cli: 22, sdk: 24, typecheck: 44 };
+  const units = [u('api-int', { services: true }), u('api-coverage', { services: true }), u('edge'), u('go'), u('cli'), u('api-unit'), u('sdk'), u('typecheck')];
+  const lanes = planLanes(units, 4, x => secs[x.job!]);
+  expect(lanes[0].map(x => x.job)).toEqual(['api-int', 'api-coverage']);
+  // Longest-processing-time first onto the least-loaded lane.
+  expect(lanes.slice(1).map(l => l.map(x => x.job))).toEqual([['go'], ['api-unit'], ['typecheck', 'edge', 'sdk', 'cli']]);
+  const load = (l: typeof units) => l.reduce((n, x) => n + secs[x.job!], 0);
+  expect(Math.max(...lanes.slice(1).map(load))).toBe(270); // the longest single job bounds it
+});
+
+test('lane count is configurable; 2 keeps today\'s split and 1 runs everything in order', () => {
+  const units = [u('db', { services: true }), u('a'), u('b')];
+  expect(planLanes(units, 2).map(l => l.map(x => x.job))).toEqual([['db'], ['a', 'b']]);
+  expect(planLanes(units, 1).map(l => l.map(x => x.job))).toEqual([['db', 'a', 'b']]);
+  // Empty lanes are dropped; with no service job the first lane is a plain one.
+  expect(planLanes([u('a'), u('b')], 6).map(l => l.map(x => x.job))).toEqual([['a'], ['b']]);
+  expect(planLanes([], 4)).toEqual([]);
+});
+
+test('measured seconds decide placement; unmeasured units weigh the same', () => {
+  const units = [u('short'), u('long'), u('mid'), u('new')];
+  const secs: Record<string, number> = { short: 10, long: 300, mid: 120 };
+  expect(planLanes(units, 3, x => secs[x.job!]).map(l => l.map(x => x.job))).toEqual([['long'], ['mid', 'new', 'short']]);
+  expect(unitKey('Tests', 'go', { module: 'hosts/host-agent' })).toBe('Tests|go|{"module":"hosts/host-agent"}');
+  expect(unitKey('Tests', 'go', { b: 2, a: 1 })).toBe(unitKey('Tests', 'go', { a: '1', b: '2' }));
+});
+
+test('checkLanes plans N lanes and keeps coupled workflows on act', () => {
+  const wf = { path: '.github/workflows/q.yml', doc: { jobs: { a: {}, b: {}, c: {}, db: { services: { pg: { image: 'postgres:16' } } } } } };
+  expect(checkLanes([wf], 3)!.map(l => l.map(x => x.job))).toEqual([['db'], ['a', 'c'], ['b']]);
+  expect(checkLanes([{ path: 'd.yml', doc: { jobs: { t: { uses: './.github/workflows/tests.yml' } } } }], 8)).toBeNull();
+});
+
+test('the coordinator reads workflows from and logs to the directories it is given', () => {
+  const cmd = laneCommand([[u('a')], [u('b')], [u('c')]], 'push', { dir: '/work/ci/p1', logs: '/work/ci/p1-lane', combined: '/work/ci/p1.log' });
+  expect(cmd).toContain("-W '/work/ci/p1/tests.yml' -j 'a'");
+  expect(cmd).toContain('>>/work/ci/p1-lane-2.log');
+  expect(cmd).toContain('--artifact-server-port 34569');
+  expect(cmd).toContain('wait "$p2" || result=1');
+  expect(cmd).toContain('cat /work/ci/p1-lane-*.log >/work/ci/p1.log');
 });

@@ -22,6 +22,8 @@
 //   CI_BRANCHES (main,staging,prod), MAX_CONCURRENT (4), POLL_MS (30000)
 //   CI_PULLS               only these PR numbers (comma list), for a canary
 //   CI_CPU / CI_RAM_MB / CI_DISK_GB   sandbox size (template defaults otherwise)
+//   CI_LANES (2)           executor lanes per guest: lane 0 serializes service-backed
+//                          jobs, the rest share the other lanes, longest first
 import { Platinum } from '../../packages/sdk-ts/src/index.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -31,7 +33,7 @@ import { workflowTriggered, type CiEvent } from './triggers.ts';
 import { evaluate, interpolate } from './expr.ts';
 import { matrixLegs, matchesResult, runUnit, suiteProven, unitsFor, type JobResult, type Unit } from './run.ts';
 import { SandboxJournal } from './lifecycle.ts';
-import { RunLedger, TESTS_RECEIPT_VAR, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { RunLedger, TESTS_RECEIPT_VAR, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
 
 const need = (k: string) => { const v = process.env[k]; if (!v) throw new Error(`${k} is required`); return v; };
 const REPO = need('GH_REPO');
@@ -47,6 +49,7 @@ const ONLY_PULLS = process.env.CI_PULLS ? new Set(process.env.CI_PULLS.split(','
 const POLL_MS = Number(process.env.POLL_MS ?? 30_000);
 const opt = (k: string) => (process.env[k] ? Number(process.env[k]) : undefined);
 const SIZE = { cpu: opt('CI_CPU'), ramMb: opt('CI_RAM_MB'), diskGb: opt('CI_DISK_GB') };
+const LANES = Math.max(1, Math.floor(opt('CI_LANES') ?? 2));
 // A pending status from before this process started belongs to a run a
 // restart abandoned: nothing will ever finish it.
 const PROCESS_START = Date.now();
@@ -58,6 +61,16 @@ const log = (msg: string, extra: Record<string, unknown> = {}) =>
   console.log(JSON.stringify({ t: new Date().toISOString(), msg, ...extra }));
 const journal = new SandboxJournal(join(DATA_DIR, 'sandboxes'));
 const ledger = new RunLedger(join(DATA_DIR, 'runs'));
+// Measured lane-unit durations (lanes.ts unitKey -> seconds), so the next run
+// puts its longest jobs on separate lanes. Advisory only: losing it just
+// falls back to equal weights.
+const SECONDS_FILE = join(DATA_DIR, 'job-seconds.json');
+const jobSeconds: Record<string, number> = (() => { try { return JSON.parse(readFileSync(SECONDS_FILE, 'utf8')); } catch { return {}; } })();
+function recordSeconds(measured: Record<string, number> | undefined) {
+  if (!measured) return;
+  for (const [k, v] of Object.entries(measured)) jobSeconds[k] = jobSeconds[k] ? Math.round((jobSeconds[k] + v) / 2) : v;
+  try { writeFileSync(SECONDS_FILE + '.tmp', JSON.stringify(jobSeconds)); renameSync(SECONDS_FILE + '.tmp', SECONDS_FILE); } catch { /* advisory */ }
+}
 const interruptedPulls = new Set(ledger.all().filter(r => r.status !== 'completed' && r.ref.startsWith('refs/pull/')).map(r => `${r.ref}|${r.sha}`));
 ledger.abandon();
 const shutdown = new AbortController();
@@ -220,7 +233,14 @@ async function schedule(ev: CiEvent, sha: string, ref: string, payload: Record<s
   // All PR checks share one guest and checkout. Keep individual commit statuses
   // while act runs the selected workflow files in isolated lanes. A retried bundle
   // reruns the complete event, so no check is silently inherited from another run.
-  const selected = wfs.filter(wf => onlyWorkflow ? wf.path === onlyWorkflow || wf.path.endsWith(`/${onlyWorkflow}`) : workflowTriggered(wf.doc.on, ev));
+  let selected = wfs.filter(wf => onlyWorkflow ? wf.path === onlyWorkflow || wf.path.endsWith(`/${onlyWorkflow}`) : workflowTriggered(wf.doc.on, ev));
+  if (ev.name === 'push') {
+    // A promotion's own dispatch of this SHA already deploys it (runs.ts).
+    const runs = ledger.all();
+    const covered = selected.flatMap(wf => { const by = dispatchCovering(runs, { sha, ref, workflow: wf.path }); return by ? [{ wf, by }] : []; });
+    for (const { wf, by } of covered) log('covered by dispatch', { sha: sha.slice(0, 8), workflow: wf.path, run: by.id });
+    selected = selected.filter(wf => !covered.some(c => c.wf === wf));
+  }
   const bundle = selected.length ? {
     path: selected.length === 1 ? selected[0].path : 'event-checks',
     doc: { name: 'Platinum run', concurrency: ev.name === 'pull_request'
@@ -330,6 +350,9 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       ledger.save(r.receipt);
       log('tests receipt', { ...label, receipt: reused.id, ref: reused.ref });
     }
+    // No receipt: a deploying bundle proves the suite first, in lanes, and
+    // then deploys on this run's own receipt (phases.ts).
+    const testsFirst = !reused && p.unit.workflows && honoursTestsReceipt(p.unit.workflows) ? { receiptId: r.runId } : undefined;
     const note = reused ? `; tests passed in run ${reused.id.slice(0, 8)}` : '';
     for (const c of p.contexts) await gh.setStatus(sha, c.context, 'pending', `Running on Platinum${note}`, url);
     const t0 = Date.now();
@@ -338,11 +361,12 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
       repo: REPO, sha, ref: r.ref, event: r.ev.name, payload: r.payload, unit: p.unit, cloneToken: CLONE_TOKEN,
       secrets: { GITHUB_TOKEN: CLONE_TOKEN, ...secrets, ...(r.ev.name !== 'pull_request' && PUBLIC_URL && process.env.CI_DISPATCH_TOKEN ? { PLATINUM_CI_TOKEN: process.env.CI_DISPATCH_TOKEN } : {}) },
       vars: { ...vars, ...(PUBLIC_URL ? { PLATINUM_CI_URL: PUBLIC_URL } : {}), ...(reused ? { [TESTS_RECEIPT_VAR]: reused.id } : {}) },
-      size: runSize(p.unit.workflows, SIZE), signal, journal,
+      size: runSize(p.unit.workflows, SIZE), signal, journal, lanes: LANES, jobSeconds, testsFirst,
       onProgress: progress => log('progress', { ...label, ...progress }),
     });
     const secs = Math.round((Date.now() - t0) / 1000);
     r.collect(res.jobs);
+    recordSeconds(res.seconds);
     const legName = p.unit.matrix ? ` ${JSON.stringify(p.unit.matrix)}` : '';
     writeFileSync(join(DATA_DIR, 'logs', `${r.runId}-${p.unit.job ?? 'all'}${p.unit.matrix ? '-' + Object.values(p.unit.matrix).join('-').replace(/[^\w.-]/g, '_') : ''}.txt`),
       `${wf.path} ${p.unit.job ?? '(all jobs)'}${legName} @ ${sha}\n${res.error ?? ''}\n\n${res.log}`);
@@ -497,7 +521,10 @@ const server = Bun.serve({
         inputs = dispatchInputs(wf.doc.on, body.inputs ?? {});
         environment = dispatchEnvironment(ref, inputs.environment);
       } catch (e) { return new Response(String(e) + '\n', { status: 400 }); }
-      const active = ledger.all().find(r => r.sha === sha && r.ref === `refs/heads/${ref}` && r.event === 'workflow_dispatch' && JSON.stringify(r.inputs) === JSON.stringify(inputs) && r.workflows.includes(wf.path) && r.status !== 'completed');
+      let defaults: Record<string, unknown> | undefined;
+      try { defaults = dispatchInputs(wf.doc.on, {}); } catch { /* required inputs: a push never means the same */ }
+      const active = joinableRun(ledger.all(), { sha, ref: `refs/heads/${ref}`, workflow: wf.path, inputs, defaults });
+      if (active) log('dispatch joined', { sha: sha.slice(0, 8), workflow: wf.path, run: active.id, event: active.event });
       const id = active?.id ?? await schedule({ name: 'workflow_dispatch' }, sha, `refs/heads/${ref}`, { inputs, ref: `refs/heads/${ref}`, repository: { full_name: REPO } }, environment, wf.path);
       return id ? Response.json({ queued: true, sha, id }) : new Response('run was not queued\n', { status: 409 });
     }

@@ -58,12 +58,17 @@ persist in `CI_DATA_DIR/runs`, logs in `CI_DATA_DIR/logs`.
 ## One guest per run
 
 Each PR/commit check run uses one fresh sandbox from `TEMPLATE_NAME`. Independent
-PR checks use two executor lanes inside that guest: service-backed jobs run
-sequentially in one lane, other jobs in the second. Each lane owns its HOME,
-action/tool caches and artifact listener, preventing setup actions from replacing
-tools used by another job. Matrix legs stay sequential within each lane.
-Coupled workflows and deployments retain act's dependency graph and sequential
-executor. Individual test cases never allocate VMs. Build the shared template once with
+checks run as executor lanes inside that guest (`CI_LANES`, default 2): every
+service-backed job runs sequentially on lane 0, because each one's injected setup
+removes every service container first; the other jobs are spread over the
+remaining lanes longest first, by the durations the controller measured on
+earlier runs (`CI_DATA_DIR/job-seconds.json`, from act's own timestamps; equal
+weights until measured). Each lane owns its HOME, action/tool caches and
+artifact listener, preventing setup actions from replacing tools used by another
+job. Matrix legs stay sequential within each lane. Coupled workflows and
+deployments retain act's dependency graph and sequential executor. Size the
+guest for the lanes: each lane is a full job (the Go race suite alone wants
+several cores), so raise `CI_CPU` with `CI_LANES`. Individual test cases never allocate VMs. Build the shared template once with
 `template.ts`; runs never build or save templates. `runUnit` captures the log,
 then directly deletes the sandbox. It does not stop, archive, or
 snapshot it first. Docker containers, tool downloads, the checkout and scratch
@@ -98,6 +103,46 @@ ledger supplies the variable: the controller drops `PT_TESTS_RECEIPT` from its
 config files, and it must never be a repository or environment variable. To
 force a re-test, push a new commit or move the receipt row out of
 `CI_DATA_DIR/runs`.
+
+## Tests first, then deploy
+
+Without a receipt, a run that would execute deploy-cp or deploy-hosts no longer
+hands act the whole coupled bundle (that ran every job, the suite included, one
+after another: ~1,300-1,900 s per main push). `phases.ts` splits it:
+
+1. **Checks.** tests.yml and every independent check in the bundle (uncoupled,
+   no GitHub Environment) run as lane units in parallel. tests.yml runs through
+   `act <event> -j <job>`; act plans a named job regardless of the workflow's
+   triggers (pinned act 0.2.89, checked 2026-10-02), and its jobs' `if:` passes
+   on any non-PR event exactly as when deploy-cp calls it.
+2. **Deploy.** Only when every job and matrix leg of tests.yml passed (the same
+   `suiteProven` rule as a receipt), the deployment workflows run one after
+   another on the account home, deploy-cp before deploy-hosts, each with
+   `PT_TESTS_RECEIPT` set to THIS run, so their own `tests` job is skipped. The
+   first one that fails stops the rest.
+
+A red, partial or interrupted suite deploys nothing and the run is red. The run
+still records `testsPassed` only when the whole run succeeded, so a later
+promotion of the SHA reuses it as before. deploy-hosts.yml honours the receipt
+like deploy-cp.yml (same `if:` on `tests`, same guard step before any host), so
+staging and prod host rolls of a promoted SHA no longer re-run the suite either.
+
+Wall time of a main push becomes roughly the slowest lane (lane 0: the service
+jobs) plus the deploy (~166 s for the control plane).
+
+## One deployment per promotion
+
+A promotion fast-forwards the lane branch and also dispatches deploy-cp for that
+SHA, so both the branch push and the dispatch used to deploy the same commit
+(2026-10-02: two ~22-minute deploy-cp runs per lane). Now:
+
+- `POST /dispatch` joins a queued or running run of the same workflow, ref and
+  SHA: an identical dispatch, or the push's run when the dispatch asked for only
+  the workflow's defaults. `dispatch.mjs --wait` follows the joined run and still
+  verifies its ref, SHA and conclusion. A completed run is never joined, so an
+  explicit redeploy or retry always runs.
+- A branch push leaves a workflow to a dispatch of the same SHA and ref that is
+  queued, running or already succeeded; a failed dispatch covers nothing.
 
 ## Recovery
 

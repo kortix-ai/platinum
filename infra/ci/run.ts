@@ -6,7 +6,9 @@
 import { Platinum, type Sandbox } from '../../packages/sdk-ts/src/index.ts';
 import { TEMPLATE_NAME } from './template.ts';
 import { SandboxJournal, type Lease } from './lifecycle.ts';
-import { checkLanes, laneCommand } from './lanes.ts';
+import { checkLanes, laneCommand, planLanes, unitKey } from './lanes.ts';
+import { planPhases, type WorkflowDoc } from './phases.ts';
+import { TESTS_RECEIPT_VAR } from './runs.ts';
 
 export interface Unit {
   workflow: string; // path in the repo, e.g. .github/workflows/tests.yml
@@ -34,12 +36,19 @@ export interface RunInput {
   signal?: AbortSignal; // cancel: stop the job and delete its sandbox
   journal?: SandboxJournal; // controller-owned persistent create/delete ledger
   requireNoBackups?: boolean; // defaults true; explicit bootstrap of the API opt-out only
+  lanes?: number; // executor lanes per guest (CI_LANES); 2 when unset
+  jobSeconds?: Record<string, number>; // measured unit durations (unitKey), to balance lanes
+  // A bundle that deploys runs its suite first and deploys on THIS receipt id
+  // (the controller's run id) once every leg passed. Omitted: one executor, as before.
+  testsFirst?: { receiptId: string };
   onProgress?: (event: { stage: string; sandboxId?: string; elapsedMs: number }) => void;
 }
 
 export interface JobResult { job: string; name: string; matrix: Record<string, unknown>; result: 'success' | 'failure' | 'skipped' | 'cancelled' }
 
-export interface RunOutput { ok: boolean; jobs: JobResult[]; log: string; error?: string; cancelled?: boolean; cleanupError?: string; sandboxId?: string }
+export interface RunOutput { ok: boolean; jobs: JobResult[]; log: string; error?: string; cancelled?: boolean; cleanupError?: string; sandboxId?: string;
+  /** Wall seconds of each lane unit that ran, by unitKey: the next run balances its lanes on these. */
+  seconds?: Record<string, number> }
 
 export function matchesResult(result: JobResult, job: string, workflowName: string, name: string, matrix: Record<string, unknown>): boolean {
   if (result.job !== job) return false;
@@ -177,6 +186,30 @@ export function parseResults(log: string): JobResult[] {
   return out;
 }
 
+/**
+ * Wall seconds each unit took, from the timestamps act --json puts on every
+ * line (first to last line of that job and leg). Units are matched like
+ * statuses are: job id, workflow name prefix and matrix leg.
+ */
+export function jobSeconds(log: string, units: Array<{ unit: Unit; workflowName: string }>): Record<string, number> {
+  const lines: Array<{ jobID: string; job: string; matrix: Record<string, unknown>; t: number }> = [];
+  for (const line of log.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const o = JSON.parse(line);
+      const t = Date.parse(o.time);
+      if (typeof o.jobID === 'string' && typeof o.job === 'string' && Number.isFinite(t)) lines.push({ jobID: o.jobID, job: o.job.trim(), matrix: o.matrix ?? {}, t });
+    } catch { /* not an act line */ }
+  }
+  const out: Record<string, number> = {};
+  for (const { unit, workflowName } of units) {
+    if (!unit.job) continue;
+    const ts = lines.filter(l => matchesResult({ job: l.jobID, name: l.job, matrix: l.matrix, result: 'success' }, unit.job!, workflowName, '', unit.matrix ?? {})).map(l => l.t);
+    if (ts.length) out[unitKey(workflowName, unit.job, unit.matrix)] = Math.max(1, Math.round((Math.max(...ts) - Math.min(...ts)) / 1000));
+  }
+  return out;
+}
+
 export function serialWorkflow(doc: any, parallelLanes = false): string {
   for (const job of Object.values(doc.jobs ?? {}) as any[]) {
     if (typeof job.uses === 'string' && job.uses.startsWith('./')) {
@@ -231,6 +264,9 @@ export async function runUnit(pt: Platinum, input: RunInput): Promise<RunOutput>
   const started = Date.now();
   let stage = 'allocate';
   let lanes: Unit[][] | null = null;
+  let logPaths = ['/work/ci/act.log']; // what a failure mid-checks can still read
+  let done: JobResult[] = []; // a finished phase 1, kept when phase 2 fails
+  let doneLog = '';
   const progress = (next: string) => { stage = next; input.onProgress?.({ stage, sandboxId: sbx?.id, elapsedMs: Date.now() - started }); };
   try {
     signal.throwIfAborted();
@@ -292,16 +328,25 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
     await startDocker(sbx, input.unit.workflows ? [] : input.unit.services, signal);
     progress('workflows');
     let workflowPath = input.unit.workflow;
+    const laneCount = input.lanes ?? 2;
+    const nameOf = new Map<string, string>(); // workflow path -> its `name:` (act prefixes job names with it)
+    const secondsOf = (u: Unit) => input.jobSeconds?.[unitKey(nameOf.get(u.workflow) ?? u.workflow, u.job ?? '*', u.matrix)];
+    let phases: ReturnType<typeof planPhases> = null;
+    let phaseOne: Unit[][] | null = null;
+    let testsDoc: any;
     if (input.unit.workflows) {
       if (!input.unit.workflows.length || input.unit.workflows.some(path => !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path))) throw new Error('Invalid CI workflow bundle');
       const guest = sbx;
       const prepared = new Map<string, string>();
-      const docs = await Promise.all(input.unit.workflows.map(async path => ({ path,
-        doc: Bun.YAML.parse(new TextDecoder().decode(await guest.files.read(`/work/repo/${path}`, { signal }))) as any,
-      })));
-      // Only independent PR checks use two lanes. Deployments retain their full
-      // dependency graph, secrets, SSH home and single executor.
-      if (input.event === 'pull_request' && !input.unit.job) lanes = checkLanes(docs);
+      const read = async (path: string) => Bun.YAML.parse(new TextDecoder().decode(await guest.files.read(`/work/repo/${path}`, { signal }))) as any;
+      const docs: WorkflowDoc[] = await Promise.all(input.unit.workflows.map(async path => ({ path, doc: await read(path) })));
+      for (const d of docs) nameOf.set(d.path, d.doc.name ?? d.path);
+      // Independent PR checks use lanes. A bundle that deploys runs its suite
+      // and checks first (lanes), then its deployments with their dependency
+      // graph, secrets, SSH home and single executor (phases.ts). Anything else
+      // keeps the single executor.
+      if (input.event === 'pull_request' && !input.unit.job) lanes = checkLanes(docs, laneCount, secondsOf);
+      else if (input.testsFirst && !input.vars[TESTS_RECEIPT_VAR]) phases = planPhases(docs);
       const prepare = async (path: string, selected: boolean) => {
         if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) throw new Error('Invalid reusable workflow path');
         const existing = prepared.get(path);
@@ -309,7 +354,7 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
           if (selected) await guest.files.write(`/work/ci/workflows/${path.split('/').at(-1)}`, existing, { signal });
           return;
         }
-        const doc = Bun.YAML.parse(new TextDecoder().decode(await guest.files.read(`/work/repo/${path}`, { signal }))) as any;
+        const doc = await read(path);
         const dependencies = Object.values(doc.jobs ?? {}).flatMap(raw => {
           const job = raw as { uses?: string };
           return job.uses?.startsWith('./') ? [job.uses.slice(2)] : [];
@@ -320,64 +365,123 @@ git log -1 --format='%h %s'`, { timeoutMs: 280_000, signal });
         await guest.files.write(`/work/ci/calls/${path.split('/').at(-1)}`, serialized, { signal });
         for (const dependency of dependencies) await prepare(dependency, false);
       };
-      for (const path of input.unit.workflows) await prepare(path, true);
+      if (phases) {
+        // Phase 1 runs the suite and the checks as lane units from their own
+        // directory, serialized for lanes (only service jobs reset services).
+        const checks: WorkflowDoc[] = await Promise.all(phases.checks.map(async path => ({ path, doc: await read(path) })));
+        for (const d of checks) nameOf.set(d.path, d.doc.name ?? d.path);
+        testsDoc = checks.find(d => d.path === phases!.tests)!.doc;
+        phaseOne = planLanes(checks.flatMap(d => unitsFor(d.path, d.doc)), laneCount, secondsOf);
+        for (const d of checks) await guest.files.write(`/work/ci/p1/${d.path.split('/').at(-1)}`, serialWorkflow(structuredClone(d.doc), true), { signal });
+        for (const path of phases.deploys) await prepare(path, true);
+      } else {
+        for (const path of input.unit.workflows) await prepare(path, true);
+      }
       workflowPath = '/work/ci/workflows';
     }
 
     await sbx.files.write('/work/ci/secrets.env', dotenv(input.secrets), { signal });
     await sbx.files.write('/work/ci/vars.env', dotenv(input.vars), { signal });
     await sbx.files.write('/work/ci/event.json', JSON.stringify(input.payload), { signal });
-    const jobArg = [
-      // A whole-workflow unit runs its jobs one at a time: on a hosted runner
-      // each job has its own services and tool cache, and here they share one
-      // sandbox.
-      input.unit.job ? `-j ${sh(input.unit.job)}` : '--concurrent-jobs 1',
-      ...Object.entries(input.unit.matrix ?? {}).map(([k, v]) => `--matrix ${sh(`${k}:${v}`)}`),
-    ].join(' ');
     // ACT_HOST_NO_PTY: steps get an empty stdin, as on hosted runners (see
     // template.ts).
     // The guest exec environment defaults HOME to /. OpenSSH resolves its
     // config through passwd instead, so tools must agree on the account home.
-    const cmd = lanes ? laneCommand(lanes, input.event) : `cd /work/repo && chmod 600 /work/ci/*.env && \
-HOME="$(getent passwd "$(id -u)" | cut -d: -f6)" \
-ACT_HOST_NO_PTY=1 exec act ${sh(input.event)} -W ${sh(workflowPath)} ${jobArg} -e /work/ci/event.json \
+    const home = 'HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"';
+    const act = (target: string, args: string, log: string) => `act ${sh(input.event)} -W ${sh(target)} ${args} -e /work/ci/event.json \
   --secret-file /work/ci/secrets.env --var-file /work/ci/vars.env \
   --env PT_BUILD_DOCKER_NETWORK=host \
-  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > /work/ci/act.log 2>&1`;
-    signal.throwIfAborted();
-    const proc = await sbx.process.start({ cmd: ['bash', '-c', cmd] });
-    progress('checks');
-    // A poll that fails (a slow control plane, a network blip) says nothing
-    // about the job; only a streak of them does.
-    let info = await proc.info();
-    for (let misses = 0; info.running && !signal.aborted;) {
-      try {
-        info = await proc.info({ waitMs: 10_000 });
-        misses = 0;
-      } catch (e) {
-        if (++misses >= 10) throw e;
-        await pause(5_000, signal);
+  -P ubuntu-latest=-self-hosted --artifact-server-path /work/artifacts --json </dev/null > ${log} 2>&1`;
+    const guest = sbx;
+    const readLog = async (path: string) => new TextDecoder().decode(await guest.files.read(path));
+    const green = (exit: number | null | undefined, jobs: JobResult[]) => exit === 0 && jobs.length > 0 && jobs.every(j => j.result === 'success' || j.result === 'skipped');
+    let checksStarted = false;
+    // Start one coordinator process and wait for it. A poll that fails (a slow
+    // control plane, a network blip) says nothing about the job; only a streak
+    // of them does.
+    const execute = async (cmd: string) => {
+      signal.throwIfAborted();
+      const proc = await guest.process.start({ cmd: ['bash', '-c', cmd] });
+      if (!checksStarted) { checksStarted = true; progress('checks'); }
+      let info = await proc.info();
+      for (let misses = 0; info.running && !signal.aborted;) {
+        try {
+          info = await proc.info({ waitMs: 10_000 });
+          misses = 0;
+        } catch (e) {
+          if (++misses >= 10) throw e;
+          await pause(5_000, signal);
+        }
       }
-    }
-    if (info.running) await proc.kill().catch(() => {});
-    signal.throwIfAborted();
+      if (info.running) await proc.kill().catch(() => {});
+      signal.throwIfAborted();
+      return info;
+    };
 
-    const raw = new TextDecoder().decode(await sbx.files.read('/work/ci/act.log'));
-    const jobs = parseResults(raw);
-    const log = renderLog(raw);
-    const ok = info.exit_code === 0 && jobs.length > 0 && jobs.every(j => j.result === 'success' || j.result === 'skipped');
-    result = { ok, jobs, log, error: ok ? undefined : `act exited ${info.exit_code}` };
+    if (phases && phaseOne) {
+      logPaths = phaseOne.map((_, i) => `/work/ci/p1-lane-${i}.log`);
+      const one = await execute(laneCommand(phaseOne, input.event, { dir: '/work/ci/p1', logs: '/work/ci/p1-lane', combined: '/work/ci/p1.log' }));
+      const raw1 = await readLog('/work/ci/p1.log');
+      done = parseResults(raw1);
+      doneLog = renderLog(raw1);
+      const seconds = jobSeconds(raw1, phaseOne.flat().map(unit => ({ unit, workflowName: nameOf.get(unit.workflow) ?? unit.workflow })));
+      const checksGreen = green(one.exit_code, done);
+      if (!checksGreen || !suiteProven(done, testsDoc)) {
+        // Red tests = no deploy. A green phase that did not run every leg of
+        // the suite (a skipped job) proves nothing either.
+        result = { ok: false, jobs: done, log: doneLog, seconds,
+          error: checksGreen ? 'blocking suite not proven in full: nothing deployed' : `suite or checks failed (act exited ${one.exit_code}): nothing deployed` };
+      } else if (!phases.deploys.length) {
+        result = { ok: true, jobs: done, log: doneLog, seconds };
+      } else {
+        // Phase 2: the deployments, in order, each on THIS run's receipt. The
+        // first one that fails stops the rest (deploy-hosts verifies the
+        // control plane deploy-cp just rolled).
+        await sbx.files.write('/work/ci/vars.env', dotenv({ ...input.vars, [TESTS_RECEIPT_VAR]: input.testsFirst!.receiptId }), { signal });
+        logPaths = phases.deploys.map((_, i) => `/work/ci/p2-${i}.log`);
+        const two = await execute(`cd /work/repo || exit 1
+chmod 600 /work/ci/*.env || exit 1
+export ${home} ACT_HOST_NO_PTY=1
+result=0
+${phases.deploys.map((path, i) => `if [ "$result" = 0 ]; then ${act(`/work/ci/workflows/${path.split('/').at(-1)}`, '--concurrent-jobs 1', `/work/ci/p2-${i}.log`)} || result=1; fi`).join('\n')}
+cat /work/ci/p2-*.log >/work/ci/p2.log 2>/dev/null
+exit "$result"`);
+        const raw2 = await readLog('/work/ci/p2.log');
+        const deployed = parseResults(raw2);
+        const ok = green(two.exit_code, deployed);
+        result = { ok, jobs: [...done, ...deployed], log: `${doneLog}\n${renderLog(raw2)}`, seconds,
+          error: ok ? undefined : `deploy phase: act exited ${two.exit_code}` };
+      }
+    } else {
+      const jobArg = [
+        // A whole-workflow unit runs its jobs one at a time: on a hosted runner
+        // each job has its own services and tool cache, and here they share one
+        // sandbox.
+        input.unit.job ? `-j ${sh(input.unit.job)}` : '--concurrent-jobs 1',
+        ...Object.entries(input.unit.matrix ?? {}).map(([k, v]) => `--matrix ${sh(`${k}:${v}`)}`),
+      ].join(' ');
+      if (lanes) logPaths = lanes.map((_, i) => `/work/ci/lane-${i}.log`);
+      const info = await execute(lanes ? laneCommand(lanes, input.event) : `cd /work/repo && chmod 600 /work/ci/*.env && \
+${home} \
+ACT_HOST_NO_PTY=1 exec ${act(workflowPath, jobArg, '/work/ci/act.log')}`);
+      const raw = await readLog('/work/ci/act.log');
+      const jobs = parseResults(raw);
+      const ok = green(info.exit_code, jobs);
+      result = { ok, jobs, log: renderLog(raw), error: ok ? undefined : `act exited ${info.exit_code}`,
+        ...(lanes ? { seconds: jobSeconds(raw, lanes.flat().map(unit => ({ unit, workflowName: nameOf.get(unit.workflow) ?? unit.workflow }))) } : {}) };
+    }
   } catch (e) {
     result.error = input.signal?.aborted ? 'cancelled' : timeout.signal.aborted || Date.now() >= deadline ? 'CI deadline exceeded' : `${stage}: ${String(e).slice(0, 1000)}`;
     result.cancelled = !!input.signal?.aborted;
     if (sbx && stage === 'checks') {
       try {
-        const paths = lanes ? lanes.map((_, i) => `/work/ci/lane-${i}.log`) : ['/work/ci/act.log'];
-        const raw = (await Promise.all(paths.map(async path => {
+        const raw = (await Promise.all(logPaths.map(async path => {
           try { return new TextDecoder().decode(await sbx!.files.read(path, { timeoutMs: 10_000 })); }
           catch { return ''; }
         }))).join('\n');
-        result.jobs = parseResults(raw); result.log = renderLog(raw);
+        // A finished phase 1 stays on the record when phase 2 is interrupted.
+        result.jobs = [...done, ...parseResults(raw)];
+        result.log = [doneLog, renderLog(raw)].filter(Boolean).join('\n');
       } catch { /* the original error remains authoritative */ }
     }
   } finally {

@@ -35,8 +35,12 @@ export interface RunReceipt {
 /** The workflow variable deploy-cp.yml reads to skip its `tests` job. Set only by the controller, from this ledger. */
 export const TESTS_RECEIPT_VAR = 'PT_TESTS_RECEIPT';
 
-/** Whether a run executes deploy-cp.yml, the one workflow that honours a receipt. */
-export const honoursTestsReceipt = (workflows: readonly string[]) => workflows.some(w => /(^|\/)deploy-cp\.ya?ml$/.test(w));
+/**
+ * Whether a run executes a workflow that honours a receipt: deploy-cp.yml and
+ * deploy-hosts.yml, the two that gate a deployment on a `tests` job calling
+ * tests.yml. Both skip that job when PT_TESTS_RECEIPT is set.
+ */
+export const honoursTestsReceipt = (workflows: readonly string[]) => workflows.some(w => /(^|\/)deploy-(cp|hosts)\.ya?ml$/.test(w));
 
 /**
  * The newest run that PROVED the blocking suite on exactly this commit, if any.
@@ -52,6 +56,38 @@ export function testsReceiptFor(runs: readonly RunReceipt[], sha: string): RunRe
   return runs
     .filter(r => r.sha === sha && r.status === 'completed' && r.conclusion === 'success' && r.testsPassed === true && !r.testsReceipt)
     .sort((a, b) => (b.completedAt ?? '').localeCompare(a.completedAt ?? ''))[0];
+}
+
+// ─── one deployment per promotion ──────────────────────────────────────────
+//
+// A promotion fast-forwards the lane branch AND dispatches deploy-cp for that
+// SHA (promote-*.yml), so the branch push and the dispatch each scheduled a
+// full deploy-cp of the same commit (2026-10-02: 8eeda632 + 46184e5d on
+// staging, 0e34673c + 34fc5b9e on prod, ~22 min each). Whichever arrives
+// second now joins the first.
+
+const canonical = (o: Record<string, unknown> | undefined) => JSON.stringify(Object.entries(o ?? {}).sort(([a], [b]) => a.localeCompare(b)));
+
+/**
+ * A queued or running run a dispatch of (workflow, ref, sha) can join instead
+ * of scheduling a duplicate: an identical dispatch, or the branch push's run,
+ * which only means the same thing when the dispatch asked for nothing but the
+ * workflow's defaults. A completed run never joins: a retry must run again.
+ */
+export function joinableRun(runs: readonly RunReceipt[], q: { sha: string; ref: string; workflow: string; inputs: Record<string, unknown>; defaults?: Record<string, unknown> }): RunReceipt | undefined {
+  return runs.find(r => r.sha === q.sha && r.ref === q.ref && r.status !== 'completed' && r.workflows.includes(q.workflow) && (
+    (r.event === 'workflow_dispatch' && canonical(r.inputs) === canonical(q.inputs))
+    || (r.event === 'push' && q.defaults !== undefined && canonical(q.inputs) === canonical(q.defaults))));
+}
+
+/**
+ * The dispatch that already runs (or ran successfully) `workflow` for this
+ * exact push, if any: the push then leaves that workflow to it. A failed or
+ * cancelled dispatch covers nothing, so the push still runs it.
+ */
+export function dispatchCovering(runs: readonly RunReceipt[], q: { sha: string; ref: string; workflow: string }): RunReceipt | undefined {
+  return runs.find(r => r.sha === q.sha && r.ref === q.ref && r.event === 'workflow_dispatch' && r.workflows.includes(q.workflow)
+    && (r.status !== 'completed' || r.conclusion === 'success'));
 }
 
 export class RunLedger {

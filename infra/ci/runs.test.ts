@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RunLedger, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
+import { RunLedger, dispatchCovering, dispatchEnvironment, dispatchInputs, honoursTestsReceipt, joinableRun, runSize, testsReceiptFor, type RunReceipt } from './runs.ts';
 
 test('dispatch cannot borrow another release lane’s credentials', () => {
   expect(dispatchEnvironment('main', 'development')).toBe('Development');
@@ -64,9 +64,46 @@ test('a receipt is a completed, successful run that proved the suite on exactly 
   expect(testsReceiptFor([legacy], sha)).toBeUndefined();
 });
 
-test('only deploy-cp honours a receipt; every other workflow always runs its own jobs', () => {
+test('only the two suite-gated deployments honour a receipt; every other workflow runs its own jobs', () => {
   expect(honoursTestsReceipt(['.github/workflows/deploy-cp.yml'])).toBe(true);
   expect(honoursTestsReceipt(['.github/workflows/quality.yml', '.github/workflows/deploy-cp.yml'])).toBe(true);
+  expect(honoursTestsReceipt(['.github/workflows/deploy-hosts.yml'])).toBe(true);
   expect(honoursTestsReceipt(['.github/workflows/tests.yml'])).toBe(false);
-  expect(honoursTestsReceipt(['.github/workflows/deploy-hosts.yml', '.github/workflows/nightly.yml'])).toBe(false);
+  expect(honoursTestsReceipt(['.github/workflows/nightly.yml', '.github/workflows/deploy-cache-nodes.yml'])).toBe(false);
+});
+
+// ─── one deployment per promotion ──────────────────────────────────────────
+
+const PROMOTED = 'd'.repeat(40);
+const run = (over: Partial<RunReceipt>): RunReceipt => ({ id: 'e'.repeat(32), sha: PROMOTED, ref: 'refs/heads/staging', event: 'push',
+  inputs: {}, workflows: ['.github/workflows/deploy-cp.yml', '.github/workflows/secret-scan.yml'], status: 'queued', createdAt: '2026-10-02T16:33:00Z', ...over });
+const ask = { sha: PROMOTED, ref: 'refs/heads/staging', workflow: '.github/workflows/deploy-cp.yml', inputs: { allow_sweep_interrupt: false }, defaults: { allow_sweep_interrupt: false } };
+
+test('a promotion dispatch joins the queued or running push deploy of its SHA', () => {
+  expect(joinableRun([run({})], ask)?.id).toBe('e'.repeat(32));
+  expect(joinableRun([run({ status: 'running' })], ask)?.id).toBe('e'.repeat(32));
+  // An identical dispatch is joined too, whatever its key order.
+  expect(joinableRun([run({ event: 'workflow_dispatch', inputs: { allow_sweep_interrupt: false } })], { ...ask, inputs: { allow_sweep_interrupt: false } })).toBeDefined();
+});
+
+test('a dispatch never joins a finished run, another SHA or lane, or a push when it asked for non-defaults', () => {
+  expect(joinableRun([run({ status: 'completed', conclusion: 'failure' })], ask)).toBeUndefined();
+  expect(joinableRun([run({ status: 'completed', conclusion: 'success' })], ask)).toBeUndefined(); // a redeploy must run
+  expect(joinableRun([run({ sha: 'f'.repeat(40) })], ask)).toBeUndefined();
+  expect(joinableRun([run({ ref: 'refs/heads/prod' })], ask)).toBeUndefined();
+  expect(joinableRun([run({ workflows: ['.github/workflows/secret-scan.yml'] })], ask)).toBeUndefined();
+  expect(joinableRun([run({})], { ...ask, inputs: { allow_sweep_interrupt: true } })).toBeUndefined();
+  expect(joinableRun([run({})], { ...ask, defaults: undefined })).toBeUndefined();
+});
+
+test('a push leaves a workflow to the dispatch that runs or deployed it, never to a failed one', () => {
+  const dispatched = (over: Partial<RunReceipt>) => run({ event: 'workflow_dispatch', workflows: ['.github/workflows/deploy-cp.yml'], ...over });
+  const q = { sha: PROMOTED, ref: 'refs/heads/staging', workflow: '.github/workflows/deploy-cp.yml' };
+  expect(dispatchCovering([dispatched({})], q)).toBeDefined();
+  expect(dispatchCovering([dispatched({ status: 'completed', conclusion: 'success' })], q)).toBeDefined();
+  for (const conclusion of ['failure', 'cancelled', 'abandoned'] as const) {
+    expect(dispatchCovering([dispatched({ status: 'completed', conclusion })], q)).toBeUndefined();
+  }
+  expect(dispatchCovering([dispatched({})], { ...q, workflow: '.github/workflows/secret-scan.yml' })).toBeUndefined();
+  expect(dispatchCovering([run({})], q)).toBeUndefined(); // another push is not a dispatch
 });
