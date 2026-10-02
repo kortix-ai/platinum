@@ -66,8 +66,9 @@ func maybeRunLegacyEntry() {
 func runVolExec(args []string, stdout io.Writer) int {
 	var r req
 	var out resp
-	if len(args) != 1 || json.Unmarshal([]byte(args[0]), &r) != nil {
-		out = volFail(volErrBadRequest, "usage: --vol-exec <json request>")
+	body, berr := volExecRequestBody(args)
+	if berr != nil || json.Unmarshal(body, &r) != nil {
+		out = volFail(volErrBadRequest, "usage: --vol-exec <json request> | @<request file>")
 	} else {
 		switch r.Op {
 		case "vol_mount":
@@ -84,6 +85,12 @@ func runVolExec(args []string, stdout io.Writer) int {
 			out = doVolThaw(r)
 		case "vol_rename":
 			out = volExecRename(r)
+		case "vol_apply":
+			out = doVolApply(r)
+		case "fs_freeze":
+			out = volExecFsFreeze(r)
+		case "fs_thaw":
+			out = volExecFsThaw()
 		case "agent_info":
 			out = resp{OK: true, AgentVersion: agentVersion, ImageSHA256: currentAgentImageSHA256()}
 		default:
@@ -93,6 +100,31 @@ func runVolExec(args []string, stdout io.Writer) int {
 	b, _ := json.Marshal(out)
 	fmt.Fprintf(stdout, "%s\n", b)
 	return 0
+}
+
+// volExecReqPrefix names the files a host leaves a request in when it is too
+// big for one argument (Linux caps a single argv string at 128 KiB): beside
+// the staged agent in /tmp, which the host already writes to.
+const volExecReqPrefix = "/tmp/.pt-vol-req-"
+
+// volExecRequestBody is the request of a --vol-exec: the argument itself, or
+// with "@path" the contents of a request file the host wrote, which is
+// removed once read.
+func volExecRequestBody(args []string) ([]byte, error) {
+	if len(args) != 1 {
+		return nil, fmt.Errorf("one argument")
+	}
+	a := args[0]
+	if !strings.HasPrefix(a, "@") {
+		return []byte(a), nil
+	}
+	p := a[1:]
+	if filepath.Clean(p) != p || !strings.HasPrefix(p, volExecReqPrefix) || strings.Contains(p[len(volExecReqPrefix):], "/") {
+		return nil, fmt.Errorf("request file must be %s*", volExecReqPrefix)
+	}
+	b, err := os.ReadFile(p)
+	_ = os.Remove(p)
+	return b, err
 }
 
 // volExecRename lands a file the host wrote to a temp name beside its target
@@ -124,6 +156,9 @@ func volExecRename(r req) resp {
 // root disk can be frozen itself (a backup), and a watchdog must never block
 // on it.
 func volLegacyStateDir() string {
+	if volLegacyStateDirOverride != "" {
+		return volLegacyStateDirOverride
+	}
 	for _, d := range []string{"/dev/shm", "/run"} {
 		var st unix.Statfs_t
 		if unix.Statfs(d, &st) == nil && st.Type == unix.TMPFS_MAGIC {
@@ -133,8 +168,108 @@ func volLegacyStateDir() string {
 	return "/tmp/.pt-vol"
 }
 
+// volLegacyStateDirOverride is for tests.
+var volLegacyStateDirOverride string
+
 func volLegacyTokenPath(serial string) string {
 	return filepath.Join(volLegacyStateDir(), "freeze-"+serial)
+}
+
+// volRootFreezeKey is the token name of a --vol-exec freeze of the root
+// filesystem (fs_freeze, the backup's and the stop snapshot's), which has no
+// serial.
+const volRootFreezeKey = "root"
+
+// volLegacyArm writes a fresh token for key and returns it, refusing while an
+// earlier one is outstanding (that freeze keeps its own watchdog).
+func volLegacyArm(key string) (string, resp, bool) {
+	dir := volLegacyStateDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", volFail(volErrFreezeFailed, "state dir: "+err.Error()), false
+	}
+	tokPath := volLegacyTokenPath(key)
+	if _, err := os.Stat(tokPath); err == nil {
+		return "", volFail(volErrFreezeFailed, "already frozen"), false
+	}
+	tok := randomHex(12)
+	if err := writeFileSync(tokPath, []byte(tok)); err != nil {
+		return "", volFail(volErrFreezeFailed, "token: "+err.Error()), false
+	}
+	return tok, resp{}, true
+}
+
+// volLegacyClaim is a watchdog's check when its hold is up: it may thaw only
+// if its own token is still there, and takes it so nothing else does.
+func volLegacyClaim(key, tok string) bool {
+	tokPath := volLegacyTokenPath(key)
+	b, err := os.ReadFile(tokPath)
+	if err != nil || string(b) != tok {
+		return false // thawed, or a later freeze owns the slot
+	}
+	return os.Remove(tokPath) == nil
+}
+
+// volLegacyStartWatchdog starts the detached process that thaws key's freeze
+// after hold unless its token is gone by then.
+func volLegacyStartWatchdog(key, tok string, hold time.Duration) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	wd := exec.Command(self, "--vol-exec-watchdog", key, tok, strconv.FormatInt(hold.Milliseconds(), 10))
+	wd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := wd.Start(); err != nil {
+		return err
+	}
+	_ = wd.Process.Release()
+	return nil
+}
+
+// volLegacyRootDisarm retires the watchdog of a --vol-exec freeze of the root
+// filesystem and reports whether there was one: the resident fs_thaw then
+// thaws it although it did not make it.
+func volLegacyRootDisarm() bool {
+	return os.Remove(volLegacyTokenPath(volRootFreezeKey)) == nil
+}
+
+// volExecFsFreeze is fs_freeze for an agent that predates it: the root
+// filesystem frozen, with the same detached watchdog as a volume's.
+func volExecFsFreeze(r req) resp {
+	hold := time.Duration(r.FreezeTimeoutMs) * time.Millisecond
+	if hold <= 0 || hold > freezeMaxHold {
+		hold = freezeMaxHold
+	}
+	f, err := os.Open(freezeTarget)
+	if err != nil {
+		return resp{OK: false, Error: fmt.Sprintf("open %s: %v", freezeTarget, err)}
+	}
+	defer f.Close()
+	tok, fail, ok := volLegacyArm(volRootFreezeKey)
+	if !ok {
+		return resp{OK: false, Error: "filesystem " + fail.Stderr}
+	}
+	if err := volLegacyStartWatchdog(volRootFreezeKey, tok, hold); err != nil {
+		_ = os.Remove(volLegacyTokenPath(volRootFreezeKey))
+		return resp{OK: false, Error: "watchdog: " + err.Error()}
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(fiFreeze), uintptr(unsafe.Pointer(new(int)))); errno != 0 {
+		_ = os.Remove(volLegacyTokenPath(volRootFreezeKey))
+		if errno == syscall.EBUSY {
+			return resp{OK: false, Error: "filesystem already frozen"}
+		}
+		return resp{OK: false, Error: fmt.Sprintf("FIFREEZE %s: %v", freezeTarget, errno)}
+	}
+	return resp{OK: true}
+}
+
+// volExecFsThaw thaws the root filesystem. Like the resident fs_thaw it is
+// idempotent: a filesystem that is not frozen answers EINVAL, which is fine.
+func volExecFsThaw() resp {
+	_ = volLegacyRootDisarm()
+	if err := thawPath(freezeTarget); err != nil {
+		return resp{OK: false, Error: err.Error()}
+	}
+	return resp{OK: true}
 }
 
 // volLegacyDisarm retires the watchdog of a --vol-exec freeze of serial, if
@@ -157,14 +292,6 @@ func volExecFreeze(r req) resp {
 	if !ok {
 		return fail
 	}
-	self, err := os.Executable()
-	if err != nil {
-		return volFail(volErrFreezeFailed, "own path: "+err.Error())
-	}
-	dir := volLegacyStateDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return volFail(volErrFreezeFailed, "state dir: "+err.Error())
-	}
 	f, err := os.Open(mp)
 	if err != nil {
 		return volFail(volErrFreezeFailed, "open "+mp+": "+err.Error())
@@ -175,22 +302,15 @@ func volExecFreeze(r req) resp {
 	}
 	// Arm the watchdog before freezing: a freeze without one is the state that
 	// must never exist, and a watchdog without a freeze thaws nothing.
-	tok := randomHex(12)
+	tok, fail, ok := volLegacyArm(r.Serial)
+	if !ok {
+		return fail
+	}
 	tokPath := volLegacyTokenPath(r.Serial)
-	if _, err := os.Stat(tokPath); err == nil {
-		// An outstanding freeze keeps its own watchdog.
-		return volFail(volErrFreezeFailed, "already frozen")
-	}
-	if err := writeFileSync(tokPath, []byte(tok)); err != nil {
-		return volFail(volErrFreezeFailed, "token: "+err.Error())
-	}
-	wd := exec.Command(self, "--vol-exec-watchdog", r.Serial, tok, strconv.FormatInt(hold.Milliseconds(), 10))
-	wd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := wd.Start(); err != nil {
+	if err := volLegacyStartWatchdog(r.Serial, tok, hold); err != nil {
 		_ = os.Remove(tokPath)
 		return volFail(volErrFreezeFailed, "watchdog: "+err.Error())
 	}
-	_ = wd.Process.Release()
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(fiFreeze), uintptr(unsafe.Pointer(new(int)))); errno != 0 {
 		_ = os.Remove(tokPath)
 		if errno == syscall.EBUSY {
@@ -202,7 +322,7 @@ func volExecFreeze(r req) resp {
 }
 
 func runVolExecWatchdog(args []string) {
-	if len(args) != 3 || !isVolSerial(args[0]) {
+	if len(args) != 3 || !(isVolSerial(args[0]) || args[0] == volRootFreezeKey) {
 		return
 	}
 	ms, err := strconv.ParseInt(args[2], 10, 64)
@@ -210,15 +330,15 @@ func runVolExecWatchdog(args []string) {
 		return
 	}
 	time.Sleep(time.Duration(ms) * time.Millisecond)
-	tokPath := volLegacyTokenPath(args[0])
-	b, err := os.ReadFile(tokPath)
-	if err != nil || string(b) != args[1] {
+	if !volLegacyClaim(args[0], args[1]) {
 		return // thawed, or a later freeze owns the slot
 	}
-	_ = os.Remove(tokPath)
-	mp, _, ok := volMountPointForSerial(args[0])
-	if !ok {
-		return
+	mp := freezeTarget
+	if args[0] != volRootFreezeKey {
+		var ok bool
+		if mp, _, ok = volMountPointForSerial(args[0]); !ok {
+			return
+		}
 	}
 	if err := thawPath(mp); err != nil {
 		kmsg("pt-vol: watchdog thaw of %s at %s failed: %v", args[0], mp, err)

@@ -89,6 +89,11 @@ func doFsFreeze(r req) resp {
 		// freeze that is actually held.
 		return resp{OK: false, Error: "filesystem already frozen"}
 	}
+	if _, err := os.Stat(volLegacyTokenPath(volRootFreezeKey)); err == nil {
+		// Frozen through --vol-exec (legacy.go) before this agent took over;
+		// that freeze keeps its own watchdog.
+		return resp{OK: false, Error: "filesystem already frozen"}
+	}
 
 	f, err := os.Open(freezeTarget)
 	if err != nil {
@@ -128,6 +133,13 @@ func doFsFreeze(r req) resp {
 func doFsThaw() resp {
 	freezeMu.Lock()
 	defer freezeMu.Unlock()
+	if freezeFile == nil && volLegacyRootDisarm() {
+		// Frozen through --vol-exec before this agent took over.
+		if err := thawPath(freezeTarget); err != nil {
+			return resp{OK: false, Error: err.Error()}
+		}
+		return resp{OK: true}
+	}
 	if freezeFile == nil {
 		// Idempotent: a thaw with nothing to thaw is the state the caller wanted.
 		// The watchdog may have got there first, and that must not read as failure.
