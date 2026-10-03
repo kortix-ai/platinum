@@ -113,3 +113,32 @@ dbTest('append is idempotent, a race is contested, and a reader gets only the ot
   const moved = (await hostReadDriveLog(hostId, c, { after: '4' })).body.entries as any[];
   expect(moved.map((e) => [e.seq, e.op, e.path, e.srcPath, e.srcBaseVid])).toEqual([[5, 'mv', 'x/g.txt', 'x/f.txt', 'v1'], [7, 'put', 'y/z', undefined, undefined]]);
 });
+
+dbTest('a reader following its cursor gets every entry appended while it reads', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
+  const a = await mount();
+  const c = await mount();
+  const N = 60;
+  const appended: number[] = [];
+  let after = Number((await pg`SELECT coalesce(max(seq), 0)::int AS s FROM volume_drive_log WHERE volume_id = ${volumeId}`)[0].s);
+  const writer = (async () => {
+    for (let i = 0; i < N; i++) {
+      const cm = await commit(`r${i}`);
+      const r = await hostAppendDriveLog(hostId, a, { commit: cm, entries: [{ path: `race/f${i}`, op: 'put', vid: `rv${i}`, baseVid: '', size: 1 }] });
+      appended.push(...(r.body.seqs as number[]));
+    }
+  })();
+  const seen = new Set<number>();
+  let done = false;
+  void writer.then(() => { done = true; });
+  for (let round = 0; ; round++) {
+    const wasDone = done;
+    const r = await hostReadDriveLog(hostId, c, { after: String(after), limit: '7' });
+    for (const e of r.body.entries as any[]) if (e.mountId === a && String(e.path).startsWith('race/')) seen.add(e.seq);
+    after = r.body.last as number;
+    if (wasDone && !r.body.more && (r.body.entries as any[]).length === 0) break;
+    expect(round).toBeLessThan(10_000);
+  }
+  await writer;
+  expect([...seen].sort((x, y) => x - y)).toEqual([...appended].sort((x, y) => x - y));
+});

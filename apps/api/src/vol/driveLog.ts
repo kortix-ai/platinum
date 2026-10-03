@@ -325,13 +325,15 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   if (!Number.isSafeInteger(after) || after < 0) return bad('after must be a non-negative integer');
   const limit = Math.max(1, Math.min(DRIVE_LOG_MAX_ENTRIES, Number(q.limit ?? DRIVE_LOG_READ_DEFAULT) || DRIVE_LOG_READ_DEFAULT));
   const volumeId = row.v.id;
-  // The page is cut over every row, served or not, so `last` never skips a
-  // row the page did not reach.
+  // The page is cut over every row, served or not, and `last` is the last
+  // row this one query saw: a row appended after it (a later seq) is the next
+  // read's. Reading the newest seq separately skipped a row appended between
+  // the two reads.
   const page = await db.select().from(volumeDriveLog)
     .where(and(eq(volumeDriveLog.volumeId, volumeId), sql`${volumeDriveLog.seq} > ${after}`))
     .orderBy(volumeDriveLog.seq).limit(limit);
   const more = page.length === limit;
-  const last = more ? Number(page[page.length - 1].seq) : Math.max(after, await maxSeq(volumeId));
+  const last = page.length ? Number(page[page.length - 1].seq) : after;
   const entries = page.filter((r: typeof volumeDriveLog.$inferSelect) => !r.contested && r.mountId !== mountId).map((r: typeof volumeDriveLog.$inferSelect) => ({
     seq: Number(r.seq), path: r.path, op: r.op, vid: r.vid, baseVid: r.baseVid, size: Number(r.fileSize), mountId: r.mountId,
     ...(r.op === 'mv' ? { srcPath: r.srcPath, srcBaseVid: r.srcBaseVid } : {}),
