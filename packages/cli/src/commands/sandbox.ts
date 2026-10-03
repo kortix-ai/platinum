@@ -137,6 +137,8 @@ export function publicSandbox(s: any): Record<string, unknown> {
     parent_id: pick('parentId', 'parent_id'),
     forked_from_id: pick('forkedFromId', 'forked_from_id'),
     error: pick('errorMessage', 'error_message'),
+    backup_state: pick('backupState', 'backup_state'),
+    last_backup_at: pick('lastBackupAt', 'last_backup_at'),
     created_at: pick('createdAt', 'created_at'),
     started_at: pick('startedAt', 'started_at'),
     stopped_at: pick('stoppedAt', 'stopped_at'),
