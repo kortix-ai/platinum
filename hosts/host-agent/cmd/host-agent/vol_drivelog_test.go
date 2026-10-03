@@ -31,9 +31,8 @@ func logDir(p string, vid [16]byte) *volimg.Entry {
 }
 
 // The log carries only what replays safely file by file: the commit's own
-// plain files under directories its base had. A sync's adopted copy, a new
-// directory's files, a removed tree, a type change and a SQLite database go
-// through the merge.
+// plain files, and the new folders they are in. A sync's adopted copy, a
+// removed tree, a type change and a SQLite database go through the merge.
 func TestVolLogChangesKeepsOnlyOrdinaryFiles(t *testing.T) {
 	const commit = "vc_01M3WG3BS070W35862W6HM9S96"
 	own := volimg.VidOf(commit)
@@ -51,8 +50,8 @@ func TestVolLogChangesKeepsOnlyOrdinaryFiles(t *testing.T) {
 		{Del: true, Path: "d/gone"},                   // delete: logged
 		{Entry: logFile("d/adopted", head)},           // a sync's copy: not
 		{Entry: logFile("d/.pt-repl.sync1.tmp", own)}, // transient: not
-		{Entry: logDir("fresh", own)},                 // new directory: not
-		{Entry: logFile("fresh/x", own)},              // ... nor its files
+		{Entry: logDir("fresh", own)},                 // new directory: logged
+		{Entry: logFile("fresh/x", own)},              // ... and its files
 		{Del: true, Path: "tree/a"},                   // a removed tree's file: not
 		{Del: true, Path: "tree"},                     // the tree: not
 		{Entry: logDir("was-file", own)},              // type change: not
@@ -71,6 +70,8 @@ func TestVolLogChangesKeepsOnlyOrdinaryFiles(t *testing.T) {
 		{"d/edit", "put", volimg.VidString(own), volimg.VidString(old)},
 		{"d/gone", "del", "", volimg.VidString(old)},
 		{"d/new", "put", volimg.VidString(own), ""},
+		{"fresh", "mkdir", volimg.VidString(own), ""},
+		{"fresh/x", "put", volimg.VidString(own), ""},
 		{"top", "put", volimg.VidString(own), ""},
 	}
 	if len(got) != len(want) {
@@ -148,5 +149,82 @@ func TestVolLogFoldChains(t *testing.T) {
 	}
 	if z := got[2]; z.Op != "del" || z.base != "Q1" {
 		t.Errorf("z = %+v", z)
+	}
+}
+
+func inoFile(p string, vid [16]byte, ino uint64, size uint64) *volimg.Entry {
+	return &volimg.Entry{Path: p, Type: volimg.TypeFile, Mode: 0o100644, Size: size, MtimeNs: 1e18 + int64(ino), Ino: ino, Igen: 7, Vid: vid, Nlink: 1}
+}
+
+func inoDir(p string, vid [16]byte, ino uint64) *volimg.Entry {
+	return &volimg.Entry{Path: p, Type: volimg.TypeDir, Mode: 0o40755, Ino: ino, Igen: 7, Vid: vid}
+}
+
+// A file moved unchanged is one mv entry carrying both paths; a move that
+// also edited, a rewrite under a new inode, and a move a sync made are not.
+// An empty folder made or removed goes on the log; a folder moved or
+// removed with its contents stays with the merge, whole.
+func TestVolLogChangesMovesAndFolders(t *testing.T) {
+	const commit = "vc_01M3WG3BS070W35862W6HM9S96"
+	own := volimg.VidOf(commit)
+	old := volimg.VidOf("vc_01M3WFYCJCNZN6Z7P83HT1FEPW")
+	base := testLogIndex(t,
+		inoDir("d", old, 2),
+		inoFile("d/a", old, 10, 5), inoFile("d/c", old, 12, 5), inoFile("d/tmp", old, 14, 5), inoFile("d/over", old, 13, 5),
+		inoFile("d/rew", old, 15, 5), inoFile("d/g", old, 16, 5), inoFile("d/sq", old, 17, 5),
+		inoDir("empty", old, 20), inoDir("full", old, 21), inoFile("full/x", old, 22, 5), inoDir("old", old, 23),
+	)
+	edited := inoFile("d/c2", own, 12, 9)
+	ops := []volimg.EntryOp{
+		{Del: true, Path: "d/a"}, {Entry: inoFile("d/a2", own, 10, 5)}, // moved: mv
+		{Del: true, Path: "d/c"}, {Entry: edited}, // moved and edited: put + del
+		{Del: true, Path: "d/tmp"}, {Del: true, Path: "d/over"}, {Entry: inoFile("d/over", own, 14, 5)}, // moved over a file: mv with its base
+		{Del: true, Path: "d/rew"}, {Entry: inoFile("d/rew", own, 99, 5)}, // rewritten under a new inode: put, not a move or a delete
+		{Del: true, Path: "d/g"}, {Entry: inoFile("d/h", own, 16, 5)}, // a sync removed d/g: d/h is a plain create
+		{Del: true, Path: "d/sq"}, {Entry: inoFile("d/x.sqlite", own, 17, 5)}, // moved onto a database name: neither
+		{Del: true, Path: "empty"},                             // removed, empty in the base: rmdir
+		{Del: true, Path: "full/x"}, {Del: true, Path: "full"}, // removed with its contents: neither
+		{Del: true, Path: "old"}, {Entry: inoDir("renamed", own, 23)}, {Entry: inoFile("renamed/k", own, 30, 5)}, // folder moved: none of it
+		{Entry: inoDir("new", own, 40)}, {Entry: inoDir("new/sub", own, 42)}, {Entry: inoFile("new/sub/f", own, 41, 5)}, // made: mkdir, mkdir, put
+	}
+	got := volLogChanges(context.Background(), base, ops, commit, map[string]bool{"d/g": true})
+	type row struct{ op, path, base, src, srcBase string }
+	var rows []row
+	for _, g := range got {
+		rows = append(rows, row{g.Op, g.Path, g.BaseVid, g.SrcPath, g.SrcBaseVid})
+	}
+	ov := volimg.VidString(old)
+	want := []row{
+		{"mkdir", "new", "", "", ""},
+		{"mkdir", "new/sub", "", "", ""},
+		{"mv", "d/a2", "", "d/a", ov},
+		{"put", "d/c2", "", "", ""},
+		{"del", "d/c", ov, "", ""},
+		{"mv", "d/over", ov, "d/tmp", ov},
+		{"put", "d/rew", ov, "", ""},
+		{"put", "d/h", "", "", ""},
+		{"put", "new/sub/f", "", "", ""},
+		{"rmdir", "empty", ov, "", ""},
+	}
+	sortRows := func(rs []row) {
+		sort.Slice(rs, func(i, j int) bool {
+			if rs[i].op != rs[j].op {
+				return rs[i].op < rs[j].op
+			}
+			return rs[i].path < rs[j].path
+		})
+	}
+	if len(got) < 3 || got[0].Path != "new" || got[1].Path != "new/sub" || got[len(got)-1].Op != "rmdir" {
+		t.Errorf("folders out of order: %+v", rows)
+	}
+	sortRows(rows)
+	sortRows(want)
+	if len(rows) != len(want) {
+		t.Fatalf("got %d changes, want %d:\n%+v", len(rows), len(want), rows)
+	}
+	for i := range want {
+		if rows[i] != want[i] {
+			t.Errorf("change %d = %+v, want %+v", i, rows[i], want[i])
+		}
 	}
 }
