@@ -696,6 +696,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			partial = true
 			break
 		}
+		if i > 0 {
+			// A change-log batch waiting goes between two chunks: a fresh
+			// edit must not wait out a whole tree landing.
+			volFileGateYield(mountID)
+		}
 		j := i + 1
 		for size := staged[i].e.Size; j < len(staged) && j-i < volSyncChunkFiles && size+staged[j].e.Size <= volSyncChunkBytes; j++ {
 			size += staged[j].e.Size
@@ -1215,6 +1220,9 @@ type volGuestFS struct {
 	// stepHold (a change-log apply): commits are held only from a chunk's
 	// record to its renames, not while it stages. nil: the caller holds them.
 	stepHold func(ctx context.Context) (release func(), err error)
+	// batchStage: the guest agent has stage_files (vol1.stage), so a chunk
+	// of small files stages in one call (vol_logapply.go).
+	batchStage bool
 }
 
 type volLocal struct {
@@ -1323,6 +1331,8 @@ type volGuestFileReq struct {
 	Recurse   bool     `json:"recurse,omitempty"`
 	Cmd       []string `json:"cmd,omitempty"`
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
+	// stage_files: the temp copies, their bytes following in order.
+	Files []volStageFileReq `json:"files,omitempty"`
 }
 
 type volGuestFileResp struct {
@@ -1334,6 +1344,8 @@ type volGuestFileResp struct {
 	Size     int64  `json:"size,omitempty"`
 	IsDir    bool   `json:"is_dir,omitempty"`
 	Mtime    int64  `json:"mtime,omitempty"`
+	// stage_files: one answer per file, "" for staged.
+	Results []string `json:"results,omitempty"`
 }
 
 func (g volGuestFS) abs(p string) string { return path.Join(g.root, p) }

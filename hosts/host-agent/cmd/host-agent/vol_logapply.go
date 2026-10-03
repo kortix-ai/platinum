@@ -1,0 +1,771 @@
+package main
+
+// The drive change log, receiver side (volume.logapply). The rules are the
+// ones in vol_drivelog.go: an entry lands only where the guest holds exactly
+// a version the writer's chain started from, through the sync's guarded,
+// adopted-before-rename copies, adopted with the writer's vid.
+//
+// What this file adds is how a busy log reaches the guest quickly:
+//
+//   - Coalescing. A run reads everything after its cursor and folds it per
+//     path, together with what an earlier round deferred: only the latest
+//     entry of a path is applied, over any version along its writer's
+//     chain. A path whose entries do not chain (two writers) is left to the
+//     merge, and a guest that already holds the latest version is left
+//     alone.
+//   - Small batches, newest first. Removals go first, then small files,
+//     newest first, in batches bounded by count and bytes, then big files
+//     one at a time, smallest first. Between batches a run picks up new
+//     entries (another volume.logapply arrived) before going on, so a fresh
+//     edit never queues behind a churn of older ones.
+//   - One guest call per batch. A guest agent with vol1.stage stages a
+//     batch's copies in one stage_files call; their bytes are read before
+//     the batch takes the file gate. Older agents stage per file.
+//   - The file gate per batch. A batch takes the mount's file gate with
+//     priority (volFileGateLog), and a sync's apply phase lets it in between
+//     chunks (volFileGateYield).
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volgw"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
+)
+
+const (
+	// volGuestStageCap: the guest agent has stage_files.
+	volGuestStageCap = "vol1.stage"
+	// volLogReadMax: entries a round reads before it applies them.
+	volLogReadMax = 5000
+	// volLogSmallFile: bigger files go one per batch, after the small ones.
+	volLogSmallFile = 1 << 20
+	// A batch of small files: the first of a round is short, so the newest
+	// entries land first; the rest are bounded by count and bytes.
+	volLogFirstBatch = 32
+	volLogBatchFiles = 256
+	volLogBatchBytes = 16 << 20
+	// volLogDelsPerStep: removals a batch carries.
+	volLogDelsPerStep = 300
+	// volLogPendingMax bounds what a mount's runs keep deferred; past it the
+	// oldest are dropped (the merge and the next sync bring them).
+	volLogPendingMax = 20000
+)
+
+// volLogPending are, per mount, the folded entries a run read and has not
+// applied yet (newer ones went first). Under volLogMu.
+var volLogPending = map[string][]*volLogEff{}
+
+// volCmdLogApply (volume.logapply): bring the entries other mounts appended
+// into this mount. A second one arriving while one runs asks it for another
+// round and returns at once; the running one takes the new entries before
+// its next batch.
+func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
+	var p struct {
+		SandboxID string `json:"sandboxId"`
+		MountID   string `json:"mountId"`
+		From      int64  `json:"from"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || validateIdentifier("sandbox_id", p.SandboxID) != nil || p.MountID == "" {
+		return nil, fmt.Errorf("volume.logapply: invalid payload")
+	}
+	volLogMu.Lock()
+	if _, ok := volLogCursors[p.MountID]; !ok && p.From > 0 {
+		volLogCursors[p.MountID] = p.From - 1
+	}
+	if r := volLogRuns[p.MountID]; r != nil {
+		r.again = true
+		volLogMu.Unlock()
+		return map[string]any{"coalesced": true}, nil
+	}
+	run := &volLogRun{}
+	volLogRuns[p.MountID] = run
+	volLogMu.Unlock()
+	handoff := false
+	defer func() {
+		volLogMu.Lock()
+		delete(volLogRuns, p.MountID)
+		volLogMu.Unlock()
+		if handoff {
+			go func() {
+				b, _ := json.Marshal(map[string]any{"sandboxId": p.SandboxID, "mountId": p.MountID})
+				_, _ = volCmdLogApply(context.Background(), b)
+			}()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	stop := func() bool {
+		volLogMu.Lock()
+		defer volLogMu.Unlock()
+		return run.again
+	}
+	total := map[string]int{}
+	started := time.Now()
+	for round := 0; ; round++ {
+		if round > 0 && time.Since(started) > volLogRunFor {
+			// A steady stream keeps a run going round after round: hand the
+			// rest to a fresh run rather than run into this one's deadline
+			// in the middle of a batch.
+			handoff = true
+			break
+		}
+		volLogMu.Lock()
+		run.again = false
+		after := volLogCursors[p.MountID]
+		pending := volLogPending[p.MountID]
+		delete(volLogPending, p.MountID)
+		volLogMu.Unlock()
+		entries, last, more, err := volReadDriveLog(ctx, p.MountID, after)
+		if err != nil {
+			volLogDefer(p.MountID, pending)
+			return nil, fmt.Errorf("volume.logapply: read log: %w", err)
+		}
+		effs := volLogFold(pending, entries)
+		rest, n, err := volLogApply(ctx, p.SandboxID, p.MountID, effs, stop)
+		for k, v := range n {
+			total[k] += v
+		}
+		if errors.Is(err, errVolMountGone) {
+			volLogMu.Lock()
+			delete(volLogPending, p.MountID)
+			volLogMu.Unlock()
+			return nil, err
+		}
+		// What was not applied stays in memory: the cursor moves past it,
+		// and the next round (or the next append's run) goes on with it.
+		volLogDefer(p.MountID, rest)
+		volLogMu.Lock()
+		if last > volLogCursors[p.MountID] {
+			volLogCursors[p.MountID] = last
+		}
+		again := run.again || more || len(rest) > 0
+		volLogMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if !again {
+			break
+		}
+	}
+	return map[string]any{"applied": total["applied"], "kept": total["kept"], "skipped": total["skipped"]}, nil
+}
+
+// volLogDefer keeps effs for the mount's next round, before anything a round
+// deferred meanwhile.
+func volLogDefer(mountID string, effs []*volLogEff) {
+	if len(effs) == 0 {
+		return
+	}
+	volLogMu.Lock()
+	defer volLogMu.Unlock()
+	all := append(effs, volLogPending[mountID]...)
+	if len(all) > volLogPendingMax {
+		sort.SliceStable(all, func(i, j int) bool { return all[i].last > all[j].last })
+		all = all[:volLogPendingMax]
+	}
+	volLogPending[mountID] = all
+}
+
+// volReadDriveLog reads the entries after seq `after`, page by page, up to
+// volLogReadMax. last is the last seq read (served or not); more says
+// entries remain.
+func volReadDriveLog(ctx context.Context, mountID string, after int64) (entries []volLogEntry, last int64, more bool, err error) {
+	last = after
+	for {
+		page, err := volGetDriveLog(ctx, mountID, last)
+		if err != nil {
+			return nil, after, false, err
+		}
+		entries = append(entries, page.Entries...)
+		for _, e := range page.Entries {
+			last = max(last, e.Seq)
+		}
+		last = max(last, page.Last)
+		if !page.More || len(page.Entries) == 0 && page.Last <= after {
+			return entries, last, false, nil
+		}
+		if len(entries) >= volLogReadMax {
+			return entries, last, true, nil
+		}
+		after = last
+	}
+}
+
+// volLogEff is the change at one path after folding a run of entries: the
+// latest entry, applied over any version in bases.
+type volLogEff struct {
+	volLogEntry
+	// bases: the versions ("" absent) the writer's chain went through
+	// before the latest entry. A guest holding one of them takes the
+	// latest; one holding anything else keeps its version.
+	bases map[string]bool
+	skip  bool  // entries the run cannot fold (two writers): left to the merge
+	last  int64 // seq of the latest entry folded in
+}
+
+// volLogFold folds entries (in seq order) per path, onto prev (a deferred
+// round's folds, older than every entry). A later entry continues a path's
+// chain only when its base is the version the chain ends at; an entry
+// already folded (seq at or below the path's last) is dropped.
+func volLogFold(prev []*volLogEff, entries []volLogEntry) []*volLogEff {
+	byPath := make(map[string]*volLogEff, len(prev)+len(entries))
+	order := make([]*volLogEff, 0, len(prev)+len(entries))
+	for _, e := range prev {
+		if byPath[e.Path] == nil {
+			byPath[e.Path] = e
+			order = append(order, e)
+		}
+	}
+	for _, e := range entries {
+		if e.Path == "" || !volimg.ValidIndexPath(e.Path) || volimg.IsTransient(e.Path) || volLogNeverFast(e.Path) || (e.Op != "put" && e.Op != "del") {
+			continue
+		}
+		cur := byPath[e.Path]
+		if cur == nil {
+			cur = &volLogEff{volLogEntry: e, bases: map[string]bool{e.BaseVid: true}, last: e.Seq}
+			byPath[e.Path] = cur
+			order = append(order, cur)
+			continue
+		}
+		if e.Seq <= cur.last {
+			continue
+		}
+		prevVid := ""
+		if cur.Op == "put" {
+			prevVid = cur.Vid
+		}
+		if e.BaseVid != prevVid {
+			cur.skip = true
+		}
+		cur.bases[e.BaseVid] = true
+		cur.volLogEntry = e
+		cur.last = e.Seq
+	}
+	return order
+}
+
+// volLogStep is one batch: removals and copies applied under one take of
+// the file gate.
+type volLogStep struct {
+	dels, puts []*volLogEff
+}
+
+// volLogPlan orders a fold into batches: removals and the newest small
+// files first, then the other small files, then big files one at a time,
+// smallest first. skipped counts the paths left to the merge.
+func volLogPlan(effs []*volLogEff) (steps []volLogStep, skipped int) {
+	var dels, small, big []*volLogEff
+	for _, e := range effs {
+		switch {
+		case e.skip:
+			skipped++
+		case e.Op == "del":
+			dels = append(dels, e)
+		case e.Size <= volLogSmallFile:
+			small = append(small, e)
+		default:
+			big = append(big, e)
+		}
+	}
+	newest := func(a, b *volLogEff) int {
+		if a.last != b.last {
+			return int(b.last - a.last)
+		}
+		return int(a.Size - b.Size)
+	}
+	slices.SortStableFunc(dels, newest)
+	slices.SortStableFunc(small, newest)
+	slices.SortStableFunc(big, func(a, b *volLogEff) int {
+		if a.Size != b.Size {
+			if a.Size < b.Size {
+				return -1
+			}
+			return 1
+		}
+		return newest(a, b)
+	})
+	for i := 0; i < len(small); {
+		limit := volLogBatchFiles
+		if i == 0 {
+			limit = volLogFirstBatch
+		}
+		j, bytes := i, int64(0)
+		for j < len(small) && j-i < limit && (j == i || bytes+small[j].Size <= volLogBatchBytes) {
+			bytes += small[j].Size
+			j++
+		}
+		steps = append(steps, volLogStep{puts: small[i:j]})
+		i = j
+	}
+	for _, e := range big {
+		steps = append(steps, volLogStep{puts: []*volLogEff{e}})
+	}
+	// Removals ride on the first batches (one guarded exec each).
+	for k := 0; len(dels) > 0; k++ {
+		d := dels[:min(volLogDelsPerStep, len(dels))]
+		dels = dels[len(d):]
+		if k < len(steps) {
+			steps[k].dels = d
+		} else {
+			steps = append(steps, volLogStep{dels: d})
+		}
+	}
+	return steps, skipped
+}
+
+func (s volLogStep) effs() []*volLogEff { return append(slices.Clip(s.dels), s.puts...) }
+
+// volLogApply applies folded entries to a live read/write drive mount, a
+// batch at a time. Between batches, stop (new entries arrived) ends it: rest
+// are the entries it did not get to, and on an error, the failed batch's too.
+func volLogApply(ctx context.Context, sandboxID, mountID string, effs []*volLogEff, stop func() bool) (rest []*volLogEff, n map[string]int, err error) {
+	n = map[string]int{}
+	t0 := time.Now()
+	steps, skipped := volLogPlan(effs)
+	n["skipped"] = skipped
+	var first time.Duration
+	done := 0
+	defer func() {
+		e := ""
+		if err != nil {
+			e = " err=" + err.Error()
+		}
+		log.Printf("[perf] %s volume.logapply %s paths=%d batches=%d/%d deferred=%d applied=%d kept=%d skipped=%d first=%s took=%s%s",
+			sandboxID, mountID, len(effs), done, len(steps), len(rest), n["applied"], n["kept"], n["skipped"],
+			first.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), e)
+	}()
+	if len(steps) == 0 {
+		return nil, n, nil
+	}
+	c := volClient()
+	gw := volGW.Load()
+	if c == nil || gw == nil {
+		return effs, n, errVolUnavailable
+	}
+	mi, err := c.Mount(ctx, mountID, 0)
+	if errors.Is(err, vold.ErrNotFound) {
+		return nil, n, errVolMountGone
+	}
+	if err != nil {
+		return effs, n, err
+	}
+	if mi.SandboxID != sandboxID || mi.Closed || mi.ReadOnly || mi.View || mi.SubPath != "" {
+		n["skipped"] += len(effs) - skipped
+		return nil, n, nil // not a live read/write drive mount here: nothing to do
+	}
+	a := &volLogApplier{c: c, gw: gw, sandboxID: sandboxID, mountID: mountID, gen: mi.Generation, org: mi.OrgID, volumeID: mi.VolumeID, n: n,
+		srcs: map[string]*volLogSrc{}}
+	a.g = volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: a.hold}
+	a.g.noReplace, a.g.batchStage = volGuestStageCaps(ctx, sandboxID)
+	for k, s := range steps {
+		if k > 0 && stop() {
+			for _, r := range steps[k:] {
+				rest = append(rest, r.effs()...)
+			}
+			return rest, n, nil
+		}
+		if err := a.step(ctx, s); err != nil {
+			for _, r := range steps[k:] {
+				rest = append(rest, r.effs()...)
+			}
+			return rest, n, err
+		}
+		done++
+		if k == 0 {
+			first = time.Since(t0)
+		}
+	}
+	return nil, n, nil
+}
+
+// volGuestStageCaps reads the guest agent's capabilities once: noReplace
+// (no replace_file: stage with write_file) and batch (stage_files). An agent
+// that cannot say stages one file per call, as before.
+func volGuestStageCaps(ctx context.Context, sandboxID string) (noReplace, batch bool) {
+	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
+	if err != nil {
+		return false, false
+	}
+	return !slices.Contains(caps, vold.GuestCap), slices.Contains(caps, volGuestStageCap)
+}
+
+type volLogSrc struct {
+	idx *volimg.Index
+	img *volimg.ImageMap
+	err error
+}
+
+// volLogApplier carries one volLogApply's state across its batches.
+type volLogApplier struct {
+	c                  *vold.Client
+	gw                 *volgw.Gateway
+	g                  volGuestFS
+	sandboxID, mountID string
+	gen                int
+	org, volumeID      string
+	n                  map[string]int
+	srcs               map[string]*volLogSrc // commitID ->
+}
+
+// hold is a batch's commit hold: only from its records to its renames or
+// removals, never while it stages. Its own deadline and a short lease: a
+// hold whose answer was lost must not keep the writer's commits waiting for
+// vold's full MaxHold.
+func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
+	holder := fmt.Sprintf("log:%d", volLogHolds.Add(1))
+	hctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := a.c.HoldAs(hctx, a.mountID, a.gen, holder, volLogHoldLease); err != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = a.c.HoldAs(rctx, a.mountID, a.gen, holder, 0)
+		rcancel()
+		return nil, fmt.Errorf("logapply: hold commits: %w", err)
+	}
+	return func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = a.c.HoldAs(rctx, a.mountID, a.gen, holder, 0)
+	}, nil
+}
+
+// sources loads the writers' commits the puts name, in parallel.
+func (a *volLogApplier) sources(ctx context.Context, puts []*volLogEff) {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	st := a.gw.BlockStore()
+	for _, e := range puts {
+		if _, ok := a.srcs[e.Commit.CommitID]; ok {
+			continue
+		}
+		s := &volLogSrc{}
+		a.srcs[e.Commit.CommitID] = s
+		ref := e.Commit
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			idx, err := volimg.LoadIndex(ctx, st, a.org, a.volumeID, volimgRef(ref))
+			var img *volimg.ImageMap
+			if err == nil {
+				img, err = volimg.LoadImage(ctx, st, a.org, a.volumeID, volimgRef(ref))
+			}
+			mu.Lock()
+			s.idx, s.img, s.err = idx, img, err
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+}
+
+// volLogPut is a put whose writer's version was found: its entry, where to
+// read it, and (a small file) its bytes, read before the batch takes the
+// file gate.
+type volLogPut struct {
+	eff  *volLogEff
+	we   *volimg.Entry
+	src  *volLogSrc
+	body []byte
+}
+
+// prepare finds each put's version in its writer's commit, and reads the
+// small ones. A version that cannot be read or is a SQLite database is
+// left to the merge.
+func (a *volLogApplier) prepare(ctx context.Context, puts []*volLogEff) []*volLogPut {
+	a.sources(ctx, puts)
+	out := make([]*volLogPut, len(puts))
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	for i, e := range puts {
+		s := a.srcs[e.Commit.CommitID]
+		if s.err != nil {
+			log.Printf("[host-agent] %s: logapply %s: commit %s: %v (left to the merge)", a.sandboxID, a.mountID, e.Commit.CommitID, s.err)
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			we, ok, err := s.idx.Lookup(ctx, e.Path)
+			if err != nil || !ok || we.Type != volimg.TypeFile || volimg.VidString(we.Vid) != e.Vid || we.Nlink > 1 {
+				return
+			}
+			p := &volLogPut{eff: e, we: we, src: s}
+			if we.Size <= volLogSmallFile {
+				var b bytes.Buffer
+				b.Grow(int(we.Size))
+				if err := a.gw.Read(ctx, a.org, s.img, we, 0, int64(we.Size), &b); err != nil || uint64(b.Len()) != we.Size {
+					return
+				}
+				if we.Size >= 100 && bytes.HasPrefix(b.Bytes(), []byte("SQLite format 3\x00")) {
+					return
+				}
+				p.body = b.Bytes()
+			} else if volLogIsSQLite(ctx, a.gw, a.org, s.img, we) {
+				return
+			}
+			out[i] = p
+		}()
+	}
+	wg.Wait()
+	var ok []*volLogPut
+	for _, p := range out {
+		if p != nil {
+			ok = append(ok, p)
+		} else {
+			a.n["skipped"]++
+		}
+	}
+	return ok
+}
+
+// step applies one batch under the mount's file gate.
+func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
+	puts := a.prepare(ctx, s.puts)
+	defer volFileGateLog(a.mountID)()
+	c, n := a.c, a.n
+	mi, err := c.Mount(ctx, a.mountID, 0)
+	if errors.Is(err, vold.ErrNotFound) {
+		return errVolMountGone
+	}
+	if err != nil {
+		return err
+	}
+	if mi.SandboxID != a.sandboxID || mi.Closed || mi.Generation != a.gen {
+		return fmt.Errorf("%w: mount %s is not live on %s", errVolMountGone, a.mountID, a.sandboxID)
+	}
+	// M may be a commit behind by the time the renames run; the guarded
+	// renames and removals compare against the guest's own stat, so a change
+	// the guest made meanwhile stays.
+	mIdx, err := volimg.LoadIndex(ctx, a.gw.BlockStore(), a.org, a.volumeID, volimgRef(mi.BaseRef))
+	if err != nil {
+		return fmt.Errorf("logapply: mount index: %w", err)
+	}
+	var paths []string
+	for _, e := range s.dels {
+		paths = append(paths, e.Path)
+	}
+	for _, p := range puts {
+		paths = append(paths, p.eff.Path)
+		if d := volimg.ParentOf(p.eff.Path); d != "" {
+			paths = append(paths, d)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	locals, err := a.g.statAll(ctx, paths)
+	if err != nil {
+		return err
+	}
+	synced, _ := volSynced.LoadOrStore(a.mountID, map[string]volSyncedFile{})
+	done := synced.(map[string]volSyncedFile)
+
+	// over reports whether the guest holds a version the entry applies over
+	// (false: it holds the latest already, or a version the merge decides).
+	over := func(e *volLogEff, local volLocal) bool {
+		cur, known := "", false
+		mE, inM, lerr := mIdx.Lookup(ctx, e.Path)
+		if lerr != nil || !inM {
+			mE = nil
+		}
+		if d, ok := done[e.Path]; ok && local.raw != "" && local.raw == d.raw {
+			cur, known = volimg.VidString(d.vid), true
+		} else if r, ok := volLogRecFor(a.mountID, e.Path); ok && r.op == "del" && !local.exists {
+			cur, known = "", true
+		} else if mE != nil && mE.Type == volimg.TypeFile && local.raw != "" && local.matches(mE) {
+			cur, known = volimg.VidString(mE.Vid), true
+		} else if mE == nil && !local.exists && lerr == nil {
+			cur, known = "", true
+		}
+		switch {
+		case known && e.Op == "put" && cur == e.Vid, known && e.Op == "del" && cur == "" && !local.exists:
+			return false // already there
+		case !known || !e.bases[cur]:
+			n["kept"]++ // the guest's own version, or another base: the merge decides
+			return false
+		}
+		return true
+	}
+
+	var dels []volGuardOp
+	delRec := map[string]volLogRec{}
+	for _, e := range s.dels {
+		local := locals[e.Path]
+		if !over(e, local) {
+			continue
+		}
+		if !local.exists || local.isDir || local.raw == "" {
+			n["kept"]++
+			continue
+		}
+		bv, _ := volimg.ParseULID(e.BaseVid)
+		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.raw})
+		delRec[e.Path] = volLogRec{op: "del", vid: bv}
+	}
+	var items []volStageItem
+	byEntry := map[*volimg.Entry]*volLogPut{}
+	for _, p := range puts {
+		e, local := p.eff, locals[p.eff.Path]
+		if !over(e, local) {
+			continue
+		}
+		if d := volimg.ParentOf(e.Path); d != "" {
+			if pl := locals[d]; !pl.exists || !pl.isDir || pl.isLink {
+				n["kept"]++ // the directory is gone here, or not one: the merge decides
+				continue
+			}
+		}
+		if local.exists && (local.isDir || local.raw == "") {
+			n["kept"]++
+			continue
+		}
+		expect := "MISSING"
+		if local.exists {
+			expect = local.raw
+		}
+		items = append(items, volStageItem{path: e.Path, e: p.we, expect: expect})
+		byEntry[p.we] = p
+	}
+	if len(dels) > 0 {
+		// Recorded first, as copies are: a commit between a removal and its
+		// record would send the removal back as this mount's own.
+		gone := make([]vold.AdoptEntry, 0, len(dels))
+		for _, d := range dels {
+			gone = append(gone, vold.AdoptEntry{Path: d.path, Vid: volimg.VidString(delRec[d.path].vid), Gone: true})
+		}
+		release, err := a.hold(ctx)
+		if err != nil {
+			return err
+		}
+		if err := c.Adopt(ctx, a.mountID, a.gen, gone); err != nil {
+			release()
+			return fmt.Errorf("logapply: record removals: %w", err)
+		}
+		res, err := a.g.guarded(ctx, dels)
+		release()
+		if err != nil {
+			return err
+		}
+		applied := map[string]volLogRec{}
+		for i, r := range res {
+			if r.done {
+				n["applied"]++
+				rec := delRec[dels[i].path]
+				rec.at = time.Now()
+				applied[dels[i].path] = rec
+				delete(done, dels[i].path)
+			} else {
+				n["kept"]++
+			}
+		}
+		volLogNote(a.mountID, applied)
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	cn, err := a.g.applyChunk(ctx, c, mi, items, func(e *volimg.Entry, w io.Writer) error {
+		p := byEntry[e]
+		if p.body != nil {
+			_, err := w.Write(p.body)
+			return err
+		}
+		return a.gw.Read(ctx, a.org, p.src.img, e, 0, int64(e.Size), w)
+	}, done)
+	n["applied"], n["kept"] = n["applied"]+cn.applied, n["kept"]+cn.kept
+	if err != nil {
+		return err
+	}
+	recs := map[string]volLogRec{}
+	for _, it := range items {
+		if d, ok := done[it.path]; ok && d.vid == it.e.Vid {
+			recs[it.path] = volLogRec{op: "put", vid: it.e.Vid, at: time.Now()}
+		}
+	}
+	volLogNote(a.mountID, recs)
+	return nil
+}
+
+// volStageFileReq is one temp copy of a stage_files call.
+type volStageFileReq struct {
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	Mode    uint32 `json:"mode,omitempty"`
+	Own     bool   `json:"own,omitempty"`
+	UID     int    `json:"uid,omitempty"`
+	GID     int    `json:"gid,omitempty"`
+	MtimeNs int64  `json:"mtime_ns,omitempty"`
+	Sparse  bool   `json:"sparse,omitempty"`
+}
+
+// volStageBatchable: a chunk stage_files takes in one call.
+func volStageBatchable(items []volStageItem) bool {
+	if len(items) == 0 || len(items) > 1024 {
+		return false
+	}
+	var total uint64
+	for _, it := range items {
+		if it.e.Size > volLogSmallFile {
+			return false
+		}
+		total += it.e.Size
+	}
+	return total <= 2*volLogBatchBytes
+}
+
+// stageFiles stages a chunk's temp copies (guest-absolute abs) in one call,
+// with head's owner, mode and mtime. It answers per file ("" staged); an
+// error is the whole call's. read is called for each file in order, and
+// must write exactly its size.
+func (g volGuestFS) stageFiles(ctx context.Context, abs []string, items []volStageItem, read func(e *volimg.Entry, w io.Writer) error) ([]string, error) {
+	files := make([]volStageFileReq, len(items))
+	var total int64
+	for i, it := range items {
+		e := it.e
+		var data uint64
+		for _, x := range e.Extents {
+			data += x.Len
+		}
+		files[i] = volStageFileReq{Path: abs[i], Size: int64(e.Size), Mode: e.Mode & 0o7777, Own: e.UID != 0 || e.GID != 0,
+			UID: int(e.UID), GID: int(e.GID), MtimeNs: e.MtimeNs, Sparse: data < e.Size}
+		total += int64(e.Size)
+	}
+	body := func(w io.Writer) error {
+		for _, it := range items {
+			if it.e.Size == 0 {
+				// Nothing to send. Not even an empty write: the guest may
+				// have answered and hung up already, and a write then fails.
+				continue
+			}
+			cw := &countWriter{w: w}
+			if err := read(it.e, cw); err != nil {
+				return err
+			}
+			if cw.n != int64(it.e.Size) {
+				return fmt.Errorf("stage %s: read %d of %d bytes", it.path, cw.n, it.e.Size)
+			}
+		}
+		return nil
+	}
+	timeout := 30*time.Second + time.Duration(total/(8<<20))*time.Second
+	r, err := g.call(ctx, volGuestFileReq{Op: "stage_files", Files: files, Size: total}, body, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if !r.OK {
+		return nil, fmt.Errorf("guest stage_files: %s", r.Error)
+	}
+	if len(r.Results) != len(items) {
+		return nil, fmt.Errorf("guest stage_files: %d answers for %d files", len(r.Results), len(items))
+	}
+	return r.Results, nil
+}
