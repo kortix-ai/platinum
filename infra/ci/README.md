@@ -55,6 +55,23 @@ Promotions wait for the returned run ID and exact SHA; failed, cancelled,
 abandoned or mismatched runs cannot report a successful deployment. Receipts
 persist in `CI_DATA_DIR/runs`, logs in `CI_DATA_DIR/logs`.
 
+## Release tags publish packages
+
+The controller polls the repository's tags. A new or moved tag runs only the
+workflows whose `on.push` names tags (`release-sdks.yml`: `platinum-cli-v*`,
+`platinum-sdk-v*`, `platinum-mcp-v*`, `platinum-sdk-py-v*`), on the tagged
+commit, with the `Release` environment: `Release.vars.env` and
+`Release.secrets.env`. Put `NPM_TOKEN` (an npm granular token that can publish
+`@platinum-dev/*`) there and nowhere else, so no branch, PR or deploy run ever
+receives it. Statuses read `Platinum / Release SDKs @ <tag>`.
+
+GitHub creates no push event when more than three tags are pushed at once;
+polling has no such limit, so one push of every release tag publishes each
+package. The first poll after the controller starts records the existing tags
+without running anything. To retry a release, delete the tag, wait one poll,
+and push it again; republishing a version already on the registry is a no-op.
+PyPI publishing uses GitHub OIDC trusted publishing and cannot run here.
+
 ## One guest per run
 
 Each PR/commit check run uses one fresh sandbox from `TEMPLATE_NAME`. Independent

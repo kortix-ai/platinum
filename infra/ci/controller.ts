@@ -1,7 +1,7 @@
 // Platinum CI: runs this repository's GitHub workflow files on Platinum
 // sandboxes, with no GitHub Actions involved.
 //
-// Polls GitHub for new commits on the CI branches and on open pull requests,
+// Polls GitHub for new commits on the CI branches, new tags, and open pull requests,
 // picks the workflows each event triggers from their own `on:` blocks, runs
 // their jobs with act in fresh sandboxes (run.ts), and reports every job as a
 // commit status prefixed "Platinum / ", distinct from GitHub Actions checks.
@@ -15,6 +15,7 @@
 //   CI_CONFIG_DIR          dotenv files handed to workflows (all optional):
 //                            vars.env, secrets.env                  every run
 //                            <Environment>.vars.env / .secrets.env  jobs in that GitHub Environment
+//                            Release.vars.env / .secrets.env        tag runs (release-sdks: NPM_TOKEN)
 //   CI_DATA_DIR (./.ci-data)  logs + state
 //   CI_PUBLIC_URL          base URL this controller is reachable at, for log links
 //   CI_PORT (8787)         log server + POST /dispatch
@@ -65,6 +66,9 @@ const MAX_GUESTS = Math.max(1, Math.floor(opt('CI_MAX_GUESTS') ?? MAX_CONCURRENT
 const PROCESS_START = Date.now();
 // Branch pushes map to GitHub Environments the way the deploy workflows do.
 const BRANCH_ENV: Record<string, string> = { main: 'Development', staging: 'Staging', prod: 'Production' };
+// A tag publishes a release. Its credentials (the npm token) live in their own
+// file, so no branch, PR or deploy run ever receives them.
+const TAG_ENV = 'Release';
 
 mkdirSync(join(DATA_DIR, 'logs'), { recursive: true });
 const log = (msg: string, extra: Record<string, unknown> = {}) =>
@@ -165,7 +169,7 @@ type Planned = { unit: Unit; workflow: Workflow; contexts: Array<{ context: stri
 function suffixFor(ev: CiEvent): string {
   switch (ev.name) {
     case 'pull_request': return '';
-    case 'push': return ` @ ${ev.branch}`;
+    case 'push': return ` @ ${'tag' in ev ? ev.tag : ev.branch}`;
     default: return ` (${ev.name})`;
   }
 }
@@ -391,7 +395,7 @@ async function runPlanned(p: Planned, signal: AbortSignal, r: { ev: CiEvent; sha
 // ─── event sources ─────────────────────────────────────────────────────────
 
 const STATE_FILE = join(DATA_DIR, 'state.json');
-const state: { branches: Record<string, string>; before: Record<string, string>; pulls: Record<string, string>; lastCron?: string } =
+const state: { branches: Record<string, string>; before: Record<string, string>; pulls: Record<string, string>; tags?: Record<string, string>; lastCron?: string } =
   { branches: {}, before: {}, pulls: {}, ...(existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : {}) };
 // Branch recovery uses commit statuses. PR recovery uses the durable run
 // ledger, so restarting doesn't enqueue every historical open PR again.
@@ -423,6 +427,29 @@ async function pollBranches() {
     saveState();
   }
   firstBranchPass = false;
+}
+
+// GitHub creates no push event when more than three tags are pushed at once;
+// polling sees every one. First sight records the existing tags without
+// running anything, as for branches, so starting the controller never
+// republishes a release.
+async function pollTags() {
+  const tags = await gh.tags();
+  if (!state.tags) { state.tags = Object.fromEntries(tags.map(t => [t.name, t.sha])); saveState(); return; }
+  for (const { name, sha } of tags) {
+    if (state.tags[name] === sha) continue;
+    const ev: CiEvent = { name: 'push', tag: name };
+    if ((await workflowsAt(sha)).some(wf => workflowTriggered(wf.doc.on, ev))) {
+      await schedule(ev, sha, `refs/tags/${name}`, { ref: `refs/tags/${name}`, before: state.tags[name] ?? '0'.repeat(40), after: sha, repository: { full_name: REPO } }, TAG_ENV);
+    }
+    state.tags[name] = sha;
+    saveState();
+  }
+  // A deleted tag is forgotten: pushing it again is a new release attempt.
+  const live = new Set(tags.map(t => t.name));
+  let dropped = false;
+  for (const k of Object.keys(state.tags)) if (!live.has(k)) { delete state.tags[k]; dropped = true; }
+  if (dropped) saveState();
 }
 
 async function pollPulls() {
@@ -542,7 +569,7 @@ while (!shutdown.signal.aborted) {
     await Bun.sleep(POLL_MS);
     continue;
   }
-  for (const [name, poll] of [['branches', pollBranches], ['pulls', pollPulls], ['schedule', pollSchedule]] as const) {
+  for (const [name, poll] of [['branches', pollBranches], ['tags', pollTags], ['pulls', pollPulls], ['schedule', pollSchedule]] as const) {
     try { await poll(); } catch (e) { log(`poll ${name} failed`, { err: String(e).slice(0, 300) }); }
   }
   if (!shutdown.signal.aborted) await Bun.sleep(POLL_MS);

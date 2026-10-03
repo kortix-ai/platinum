@@ -25,7 +25,7 @@ const pr=sha=>({number:1,head:{sha,repo:{full_name:repo},ref:'feature'},base:{sh
 mock.module(${JSON.stringify(github)},()=>({GitHub:class{
  async api(method,path){if(path.includes('contents/.github/workflows?'))return [{name:'tests.yml',path:'.github/workflows/tests.yml'}];return {content:Buffer.from(JSON.stringify(workflow)).toString('base64')};}
   async openPulls(){polls++;if(['baseline','unlabelled','draft'].includes(mode)&&polls>1||mode==='unrelated-label'&&polls>2)process.emit('SIGTERM');return mode==='close'&&polls>1?[]:[pr(mode==='supersede'&&polls>1?'new':'old')];}
- async changedFiles(){return ['app.ts'];} async statuses(){return mode==='retry'?[...statuses.values()]:[];}
+ async tags(){return [];} async changedFiles(){return ['app.ts'];} async statuses(){return mode==='retry'?[...statuses.values()]:[];}
  async setStatus(sha,context,state,description){
   console.log(JSON.stringify({test:'status',sha,context,state,description}));
   statuses.set(context,{context,state,created_at:new Date().toISOString()});
