@@ -6804,10 +6804,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ignores background traffic; we count any user-driven exec / run-code.
     db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
     fireForget('audit', audit(auth, 'sandbox.run_code', id, c));
+    const exit_code = result.exit_code ?? (result.ok ? 0 : 1);
+    // 127 with no output is how a missing interpreter looks from here (the
+    // guest could not exec it, so nothing ran to print anything). Confirm it
+    // with one cheap probe — a script can exit 127 too — and say so, instead
+    // of handing back an empty stderr to guess from.
+    const interp = lang === 'python' ? 'python3' : lang === 'node' ? 'node' : 'bash';
+    if (exit_code === 127 && !result.stdout && !String(result.stderr ?? '').trim()) {
+      const probe = await execInvmRetry(sbx.id, ['sh', '-c', `command -v ${interp}`], 5000, deadlineAt).catch(() => null);
+      if (probe && (probe.exit_code ?? (probe.ok ? 0 : 1)) !== 0) {
+        const msg = `${interp} is not installed in this sandbox's template`;
+        return c.json({
+          stdout: '', stderr: msg, exit_code, duration_ms, lang,
+          error: msg, code: 'interpreter_not_found',
+          ...clampEcho(clamped, timeoutMs),
+        });
+      }
+    }
     return c.json({
       stdout: result.stdout ?? '',
       stderr: result.stderr ?? '',
-      exit_code: result.exit_code ?? (result.ok ? 0 : 1),
+      exit_code,
       duration_ms,
       lang,
       ...clampEcho(clamped, timeoutMs),
