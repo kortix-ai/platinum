@@ -77,10 +77,17 @@ type Plan struct {
 	Skipped          []Report
 	OverwrittenCount int
 	SkippedCount     int
+	// OverwrittenKeys and SkippedKeys name, for every report (counted
+	// ones past MaxReports too), the change it came from: its path relative
+	// to the job's subPath ("" when none). A folded job (PlanOpts.SideVids)
+	// hands each report to the commit that made that change.
+	OverwrittenKeys, SkippedKeys []string
+	key                          string
 }
 
 func (p *Plan) over(path, reason string) {
 	p.OverwrittenCount++
+	p.OverwrittenKeys = append(p.OverwrittenKeys, p.key)
 	if len(p.Overwritten) < MaxReports {
 		p.Overwritten = append(p.Overwritten, Report{Path: "/" + path, Reason: reason})
 	}
@@ -88,6 +95,7 @@ func (p *Plan) over(path, reason string) {
 
 func (p *Plan) skip(path, reason string) {
 	p.SkippedCount++
+	p.SkippedKeys = append(p.SkippedKeys, p.key)
 	if len(p.Skipped) < MaxReports {
 		p.Skipped = append(p.Skipped, Report{Path: "/" + path, Reason: reason})
 	}
@@ -233,6 +241,12 @@ type PlanOpts struct {
 	// (a drive-mode sync): it is never applied, so a copy can never replace
 	// what head holds now. The zero vid turns the rule off.
 	SideVid [16]byte
+	// SideVids (drive mode), when set, replaces SideVid: the job is a chain
+	// of one mount's consecutive side commits folded into one apply, oldest
+	// first, each computed against the one before it. An entry carrying any
+	// of their vids is the mount's own; any other vid is a copy. BaseVid is
+	// the first one's base, Given and Removed are the chain's.
+	SideVids [][16]byte
 	// KeepBoth (drive mode): a file both this job and another commit changed
 	// since the job's base keeps the newer write at its path (see
 	// writeTime), and the older version is kept beside it as one conflict
@@ -287,6 +301,39 @@ type FileRef struct {
 type SQLiteEntries struct {
 	Path             string
 	DB, WAL, Journal *Entry
+}
+
+// own reports whether v is a vid the job's side commit (or folded chain)
+// gives what it wrote itself; with no side vid at all, every vid is.
+func (o *PlanOpts) own(v [16]byte) bool {
+	if len(o.SideVids) > 0 {
+		return o.isSide(v)
+	}
+	return o.SideVid == ([16]byte{}) || v == o.SideVid
+}
+
+// isSide reports whether v is exactly a side vid of the job.
+func (o *PlanOpts) isSide(v [16]byte) bool {
+	if len(o.SideVids) == 0 {
+		return o.SideVid != ([16]byte{}) && v == o.SideVid
+	}
+	for _, s := range o.SideVids {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// writeLo is the lower bound of writeTime for the job's own version v: the
+// time of the commit v's side commit was computed against.
+func (o *PlanOpts) writeLo(v [16]byte) int64 {
+	for i := 1; i < len(o.SideVids); i++ {
+		if o.SideVids[i] == v {
+			return vidNs(o.SideVids[i-1])
+		}
+	}
+	return vidNs(o.BaseVid)
 }
 
 // vidNs is the creation time of the commit a vid names (its ULID time), or
@@ -375,6 +422,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
+		plan.key = k
 		puts, err := planSQLite(ctx, h, b, m, plan, k, pre, o)
 		if err != nil {
 			return nil, err
@@ -384,6 +432,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 
 	for _, d := range dels {
 		p := pre(d.Path)
+		plan.key = d.Path
 		if d.Path == "" {
 			continue // the (sub)root is never deleted
 		}
@@ -435,6 +484,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			inDiff[c.Path] = true
 		}
 		for _, r := range o.Removed {
+			plan.key = r.Path
 			if r.Path == "" || !ValidIndexPath(r.Path) || IsTransient(r.Path) || inDiff[r.Path] || r.Vid == ([16]byte{}) {
 				continue
 			}
@@ -547,7 +597,8 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 
 	for _, w := range writes {
 		p := pre(w.Path)
-		if o.SideVid != ([16]byte{}) && (w.M.Type != TypeDir || o.KeepBoth) && w.M.Vid != o.SideVid {
+		plan.key = w.Path
+		if (w.M.Type != TypeDir || o.KeepBoth) && !o.own(w.M.Vid) {
 			// A copy of someone else's version, not this job's change. In
 			// drive mode that includes a directory: the sync adopts the ones
 			// it makes, and every directory the mount changed carries SideVid.
@@ -641,7 +692,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 					// Drive mode, last write wins: the newer version keeps
 					// the path and the older one is kept beside it, once
 					// and within MaxConflictCopies.
-					newer := writeTime(&me, vidNs(o.BaseVid)) >= writeTime(cur, 0)
+					newer := writeTime(&me, o.writeLo(me.Vid)) >= writeTime(cur, 0)
 					// The same bytes are no conflict: the newer write keeps
 					// the path (its mode and times), and nothing is copied.
 					if same, err := sameBytes(ctx, o, FileRef{E: cur}, FileRef{E: &me, Side: true}); err != nil {
@@ -692,6 +743,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 		plan.Actions = append(plan.Actions, Action{Kind: ActPut, Path: p, Entry: &me})
 	}
 
+	plan.key = ""
 	for _, e := range famPuts {
 		parts := strings.Split(e.Path, "/")
 		for i := 1; i < len(parts); i++ {
@@ -957,14 +1009,14 @@ func (s sqliteSide) vid() [16]byte {
 	return [16]byte{}
 }
 
-// writeTime is the side's newest write (see writeTime); own entries (the
-// job's, sideVid) are bounded below by lo.
-func (s sqliteSide) writeTime(sideVid [16]byte, lo int64) (t int64) {
+// writeTime is the side's newest write (see writeTime); with bounded, the
+// job's own entries are bounded below by their commit's base (writeLo).
+func (s sqliteSide) writeTime(o *PlanOpts, bounded bool) (t int64) {
 	for i := 0; i < 3; i++ {
 		if e := s[i]; e != nil {
 			l := int64(0)
-			if e.Vid == sideVid {
-				l = lo
+			if bounded && o.isSide(e.Vid) {
+				l = o.writeLo(e.Vid)
 			}
 			t = max(t, writeTime(e, l))
 		}
@@ -1081,7 +1133,7 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		// An empty -wal or -journal is no write: a reader's connection
 		// creates the -wal empty, and a writer that empties one has
 		// written the database itself.
-		if e := ms[i]; e != nil && !sameVersion(bs[i], e) && (o.SideVid == ([16]byte{}) || e.Vid == o.SideVid) && (i == 0 || e.Size > 0) {
+		if e := ms[i]; e != nil && !sameVersion(bs[i], e) && o.own(e.Vid) && (i == 0 || e.Size > 0) {
 			own = true
 		}
 	}
@@ -1112,8 +1164,7 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		}
 		return nil, nil
 	}
-	lo := vidNs(o.BaseVid)
-	if remote && !hs.empty() && o.KeepBoth && ms.writeTime(o.SideVid, lo) < hs.writeTime(o.SideVid, 0) {
+	if remote && !hs.empty() && o.KeepBoth && ms.writeTime(&o, true) < hs.writeTime(&o, false) {
 		// Head's is the newer write: the job's version is the conflict copy.
 		cp, ok, err := conflictCopyPath(ctx, h, abs[0], ms.vid(), sqliteSidecars[:2], true)
 		if err != nil {
