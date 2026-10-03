@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
-import { newCommitId, newMountId, newVolumeId } from './paths';
+import { newCommitId, newMergeJobId, newMountId, newVolumeId } from './paths';
 
 const pg = intPg();
 let orgId = '';
@@ -20,6 +20,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!DB_READY) return pg.end();
   for (const v of vols) {
+    await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volumes WHERE id = ${v}`;
@@ -82,6 +83,13 @@ dbTest('a wait on a side commit ends when the mount shows the head that merged i
   expect((await waitApplied(v, h2, reader, 0)).applied).toBe(true);
   expect((await waitApplied(v, h3, reader, 0)).applied).toBe(true);
   expect((await waitApplied(v, h3, parked, 0)).applied).toBe(false);
+
+  // A side commit whose merge changed nothing: its job names the head it left.
+  const noop = newCommitId();
+  await commit(v, noop, null);
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, result_commit_id, finished_at)
+           VALUES (${newMergeJobId()}, ${v}, ${noop}, 'done', 1, ${h3}, now())`;
+  expect(await waitApplied(v, noop, reader, 0)).toMatchObject({ applied: true, head_commit_id: h3 });
 
   await expect(waitApplied(v, newCommitId(), reader, 0)).rejects.toMatchObject({ code: 'commit_not_found' });
   await expect(waitApplied(v, h2, newMountId(), 0)).rejects.toMatchObject({ code: 'mount_not_found' });

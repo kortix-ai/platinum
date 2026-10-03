@@ -32,10 +32,14 @@ export async function containingSeq(volumeId: string, commitId: string): Promise
     .from(volumeCommits).where(and(eq(volumeCommits.id, commitId), eq(volumeCommits.volumeId, volumeId))).limit(1);
   if (!c) throw new VolConflict(404, 'commit_not_found', `volume has no commit ${commitId}`);
   if (c.onHead && c.seq != null) return { seq: Number(c.seq), id: c.id };
+  // A side commit is on head once its merge job is done: the job names the
+  // head it produced, or the head it left as is when it changed nothing.
   const rows = await db.execute(sql`
-    SELECT id, seq FROM volume_commits
-     WHERE volume_id = ${volumeId} AND on_head AND seq IS NOT NULL AND merged_from @> ${JSON.stringify([commitId])}::jsonb
-     ORDER BY seq LIMIT 1
+    SELECT c.id, c.seq FROM volume_commits c
+     WHERE c.volume_id = ${volumeId} AND c.on_head AND c.seq IS NOT NULL
+       AND (c.merged_from @> ${JSON.stringify([commitId])}::jsonb
+         OR c.id IN (SELECT j.result_commit_id FROM volume_merge_jobs j WHERE j.side_commit_id = ${commitId} AND j.state = 'done'))
+     ORDER BY c.seq LIMIT 1
   `) as Array<{ id: string; seq: string | number }>;
   return rows[0] ? { seq: Number(rows[0].seq), id: rows[0].id } : null;
 }
