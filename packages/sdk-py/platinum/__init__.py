@@ -56,6 +56,9 @@ __all__ = [
 
 # Default per-request timeout (seconds). File bulk I/O overrides per call.
 _DEFAULT_TIMEOUT = 60.0
+# The hosted control plane, used when neither api_url nor PLATINUM_API_URL /
+# PT_API_URL names another one.
+DEFAULT_API_URL = "https://api.platinum.dev"
 
 _Bytes = Union[bytes, bytearray, str]
 
@@ -334,7 +337,8 @@ class Platinum:
         self.token = token or os.environ.get("PT_TOKEN")
         if not self.token:
             raise ValueError("Platinum(token=...) or PT_TOKEN env required")
-        self.api_url = (api_url or os.environ.get("PT_API_URL") or "http://127.0.0.1:3000").rstrip("/")
+        self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
+                        or DEFAULT_API_URL).rstrip("/")
         # No retries: httpx.Client does not retry by default, and we never wrap
         # it in a retrying transport — the no-auto-retry / no-429-retry contract.
         # follow_redirects matches fetch() in the TS SDK, so a 307/308 from the
@@ -630,13 +634,17 @@ class _Sandboxes:
         return cast("dict[str, Any]", self._c.request(
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
 
-    def update(self, sandbox_id: str, *, auto_resume: Optional[bool] = None) -> dict[str, Any]:
+    def update(self, sandbox_id: str, *, name: Optional[str] = None,
+               auto_resume: Optional[bool] = None) -> dict[str, Any]:
         """PATCH /v1/sandboxes/:id. Fields left as ``None`` are unchanged.
 
-        ``auto_resume=False`` stops an inbound request to an exposed port from
-        waking the sandbox while it is stopped; only ``start()``/``resume()``
-        bring it back. Rename with ``rename()``."""
+        ``name`` sets the display label (``""`` clears it; 409 if another
+        active sandbox uses it). ``auto_resume=False`` stops an inbound request
+        to an exposed port from waking the sandbox while it is stopped; only
+        ``start()``/``resume()`` bring it back."""
         body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
         if auto_resume is not None:
             body["auto_resume"] = auto_resume
         if not body:
@@ -1137,6 +1145,8 @@ class Sandbox:
         """Block until the sandbox reaches ``target`` (e.g. 'stopped' after
         .stop()/.pause()). Raises PlatinumError on a terminal failure state and
         PlatinumTimeoutError on deadline. Always polls at least once."""
+        if target == "paused":
+            target = "stopped"  # a paused sandbox is reported as stopped
         deadline = time.time() + timeout
         while True:
             last = self.refresh()
@@ -1153,8 +1163,16 @@ class Sandbox:
     def delete(self) -> None:
         self._c.sandboxes.delete(self.id)
 
-    def pause(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={})
+    def pause(self, wait_timeout_ms: int = 30_000) -> None:
+        """Pause the sandbox (alias of stop(): memory and disk are kept) and
+        return once it has settled. A paused sandbox reports state 'stopped';
+        bring it back with resume() or start()."""
+        r = self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={},
+            query={"wait_for_state": "stopped", "wait_timeout_ms": wait_timeout_ms},
+            timeout=wait_timeout_ms / 1000.0 + 30.0)
+        if not isinstance(r, dict) or r.get("state") != "stopped":
+            self.wait_state("stopped", timeout=wait_timeout_ms / 1000.0)
 
     def resume(self) -> None:
         self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
