@@ -55,6 +55,7 @@ import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
+import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete } from '../vol/hostApi';
 
 // Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
@@ -2649,6 +2650,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs') });
+    return c.json(r.body, r.status as any);
+  })
+  // The drive change log (vol/driveLog.ts): a writer appends, a reader drains.
+  .post('/:id/vol/mounts/:mountId/log', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostAppendDriveLog(id, c.req.param('mountId'), await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  .get('/:id/vol/mounts/:mountId/log', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostReadDriveLog(id, c.req.param('mountId'), { after: c.req.query('after'), limit: c.req.query('limit') });
     return c.json(r.body, r.status as any);
   })
   .post('/:id/vol/mounts/:mountId/report', async (c) => {
@@ -5287,7 +5301,7 @@ async function volOpSandbox(op: string, sandboxId: string | null): Promise<{ sta
   }
 }
 
-const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.gateway.subimage'];
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage'];
 async function failCommandsOfDeadAgent(hostId: string, held: string[]): Promise<void> {
   // A bare JS array binds as a record, not text[] ("cannot cast type record
   // to text[]"); pass a Postgres array literal like the reap queries above.

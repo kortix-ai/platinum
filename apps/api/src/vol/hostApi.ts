@@ -468,6 +468,10 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         notifyVol(mountKey(mountId));
         return;
       }
+      case 'volume.logapply':
+        // Advisory: the host keeps its own cursor, and volume.sync still
+        // catches the mount up with head. Nothing to record.
+        return;
       case 'volume.gateway.merge':
         // A done merge already handed off through /vol/merges/complete; only
         // the jobs of a failed (or hand-off-less) command need requeueing.

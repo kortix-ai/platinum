@@ -289,6 +289,9 @@ export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?:
  * a sandbox's life.
  */
 export function isBenignCommandFailure(op?: string | null, errorMessage?: string | null): boolean {
+  // The drive change log is advisory: the block merge and volume.sync still
+  // carry every change, so a log apply that failed is never an incident.
+  if (op === 'volume.logapply') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 

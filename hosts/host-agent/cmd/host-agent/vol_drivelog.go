@@ -170,9 +170,13 @@ type volLogEntry struct {
 	Commit  vold.CommitRef `json:"commit"`
 }
 
+// volLogPage: Last is the last seq the page covers (served or not: this
+// mount's own entries and contested ones are not served); More says a next
+// page follows.
 type volLogPage struct {
 	Entries []volLogEntry `json:"entries"`
 	Last    int64         `json:"last"`
+	More    bool          `json:"more"`
 }
 
 // volGetDriveLog reads the entries after seq `after` other mounts wrote.
@@ -346,14 +350,14 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 				return nil, err
 			}
 		}
-		if len(page.Entries) < volLogPageSize && page.Last > next {
+		if page.Last > next {
 			next = page.Last // the rest are this mount's own or contested
 		}
 		volLogMu.Lock()
 		if next > volLogCursors[p.MountID] {
 			volLogCursors[p.MountID] = next
 		}
-		again := run.again || len(page.Entries) == volLogPageSize
+		again := run.again || page.More
 		volLogMu.Unlock()
 		if !again {
 			break

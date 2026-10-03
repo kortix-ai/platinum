@@ -1466,6 +1466,34 @@ export const volumeMounts = pgTable('volume_mounts', {
   stateCk: check('volume_mounts_state_ck', sql`${t.state} in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')`),
 }));
 
+// The drive change log: per-file changes a writable drive mount appends after
+// its commit is durable, so other mounts can apply them ahead of the block
+// merge. Advisory only (the head stays authoritative); rows live 30 minutes.
+export const volumeDriveLog = pgTable('volume_drive_log', {
+  volumeId: text('volume_id').notNull(),
+  seq: bigint('seq', { mode: 'number' }).notNull(),
+  opId: text('op_id').notNull(),
+  path: text('path').notNull(),
+  op: text('op').notNull(), // put|del
+  commitId: text('commit_id').notNull(),
+  imageSha: text('image_sha').notNull(),
+  indexSha: text('index_sha').notNull(),
+  commitSizeBytes: bigint('commit_size_bytes', { mode: 'number' }).notNull().default(0),
+  vid: text('vid').notNull().default(''),
+  // '' = the path did not exist in the writer's base.
+  baseVid: text('base_vid').notNull().default(''),
+  fileSize: bigint('file_size', { mode: 'number' }).notNull().default(0),
+  mountId: text('mount_id').notNull(),
+  contested: boolean('contested').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.volumeId, t.seq] }),
+  opUq: uniqueIndex('volume_drive_log_op_uq').on(t.volumeId, t.opId),
+  pathIdx: index('volume_drive_log_path_idx').on(t.volumeId, t.path, t.seq),
+  createdIdx: index('volume_drive_log_created_idx').on(t.createdAt),
+  opCk: check('volume_drive_log_op_ck', sql`${t.op} in ('put','del')`),
+}));
+
 // A writer's promise that blocks it is uploading will be referenced by
 // commit_id. The block sweep never reclaims an object younger than the oldest
 // active intent of its org.
