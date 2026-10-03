@@ -426,6 +426,18 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 			sets = append(sets, set)
 		}
 	}
+	// Under a step hold (a sync's), commits are held from the record
+	// through the swaps only, never while the sets were staged.
+	if len(sets) > 0 && g.stepHold != nil {
+		release, err := g.stepHold(ctx)
+		if err != nil {
+			for _, s := range sets {
+				_ = src.drop(ctx, s.tmps())
+			}
+			return applied, kept, adopt, err
+		}
+		defer release()
+	}
 	recorded := false
 	if src.record != nil {
 		entries, err := g.stagedAdoptions(ctx, sets)

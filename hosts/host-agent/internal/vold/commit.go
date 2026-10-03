@@ -73,12 +73,26 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 	case <-m.stopCh:
 		return CommitResult{}, ErrClosed
 	}
+	var r commitOutcome
 	select {
-	case r := <-w.done:
-		return r.res, r.err
+	case r = <-w.done:
 	case <-ctx.Done():
 		return CommitResult{}, ctx.Err()
 	}
+	if r.err != nil || !o.WaitMerge || (r.res.Outcome != "queued" && len(m.pendingJobs()) == 0) {
+		return r.res, r.err
+	}
+	// The merge wait runs here, in the caller, not in the commit loop: the
+	// loop is what commits the guest's writes, and a sync waiting on its
+	// merge kept every one of them waiting too (seconds per head move on a
+	// busy drive). It covers the side commits queued up to this commit,
+	// not ones the guest makes meanwhile, which a hot writer never stops
+	// making.
+	only := map[string]bool{}
+	for _, j := range m.pendingJobs() {
+		only[j.JobID] = true
+	}
+	return m.settleJobs(ctx, r.res, true, only)
 }
 
 // FreezeForPause freezes the guest filesystem (held for the pause budget) and
@@ -308,6 +322,45 @@ func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration) bool {
 	return true
 }
 
+// driveProbeEvery is how often a drive-log mount's guest is asked to write
+// back what it holds in its page cache while the device is clean. A closed
+// file nobody fsyncs otherwise reaches the device only through the guest
+// kernel's writeback (30 s by default), and nothing commits a clean device.
+// The commit it leads to is still paced by the policy's minimum interval.
+const driveProbeEvery = 500 * time.Millisecond
+
+// probeGuest asks the guest, off the loop, to write back the mount's dirty
+// pages (one probe at a time). What it writes back dirties the device, and
+// the guest's flush (or the nudge here) schedules the commit through the
+// usual debounce. A guest without the sync op is left to its own writeback.
+func (m *Mount) probeGuest() {
+	if !m.probing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.probing.Store(false)
+		g := m.d.guest()
+		gs, ok := g.(GuestSyncer)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.d.ctx, 10*time.Second)
+		defer cancel()
+		if !m.hasCap(ctx, g) || !m.guestHas(GuestSyncCap) {
+			return
+		}
+		if err := gs.Sync(ctx, m.st.SandboxID, m.device.Serial); err != nil {
+			return // the commit's own sync and freeze still run
+		}
+		if !m.activeClean(true) {
+			select {
+			case m.flushCh <- struct{}{}:
+			default:
+			}
+		}
+	}()
+}
+
 // guestHas reports whether the guest's cached capabilities include c (after
 // hasCap loaded them).
 func (m *Mount) guestHas(c string) bool {
@@ -356,14 +409,11 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 			return res, err
 		}
 	}
-	if o.WaitMerge && (res.Outcome == "queued" || len(m.pendingJobs()) > 0) {
-		// A caller that waits for the merge waits for every side commit of
-		// this mount, not only its own: a background commit may have queued
-		// one moments ago (or before a daemon restart), and a pull that
-		// opened head before that merge landed would hide the mount's own
-		// writes.
-		res, err = m.settleJobs(ctx, res, true)
-	}
+	// A caller that waits for the merge (Commit) waits for every side commit
+	// of this mount up to this one, not only its own: a background commit
+	// may have queued one moments ago (or before a daemon restart), and a
+	// pull that opened head before that merge landed would hide the mount's
+	// own writes. It waits outside commitMu.
 	if err == nil && e != nil {
 		res.DurationMs = time.Since(t0).Milliseconds()
 	}
@@ -1026,20 +1076,32 @@ func (m *Mount) dropJob(jobID string) {
 // changes are in no head, and the mount's base has moved past them, so no
 // later commit of the mount would carry them again. res is the commit that
 // asked; when its own job lands, res becomes that merge's result. Callers
-// hold commitMu.
-func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool) (CommitResult, error) {
+// hold commitMu, except a waiter (wait), which follows only the jobs in
+// only (and their resubmissions) and takes commitMu just to resubmit.
+func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, only ...map[string]bool) (CommitResult, error) {
 	cp := m.d.cfg.CP
 	out := res
 	waitFor := 30 * time.Second
 	if !wait {
 		waitFor = 0
 	}
+	var mine map[string]bool
+	if len(only) > 0 {
+		mine = only[0]
+	}
+	pending := func() (pendingJob, bool) {
+		for _, j := range m.pendingJobs() {
+			if mine == nil || mine[j.JobID] {
+				return j, true
+			}
+		}
+		return pendingJob{}, false
+	}
 	for {
-		jobs := m.pendingJobs()
-		if len(jobs) == 0 || cp == nil {
+		j, ok := pending()
+		if !ok || cp == nil {
 			return out, nil
 		}
-		j := jobs[0]
 		hr, err := cp.AwaitHead(ctx, m.st.MountID, j.JobID, waitFor)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1087,7 +1149,31 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool) (Co
 			if why == "" {
 				why = "merge failed"
 			}
+			if mine != nil {
+				// A waiter outside commitMu: resubmit under it, unless the
+				// loop (or another waiter) did meanwhile.
+				m.commitMu.Lock()
+				still := false
+				for _, x := range m.pendingJobs() {
+					still = still || x.JobID == j.JobID
+				}
+				if !still {
+					m.commitMu.Unlock()
+					// Resubmitted by someone else: follow every job left
+					// (the new one is among them).
+					for _, x := range m.pendingJobs() {
+						mine[x.JobID] = true
+					}
+					continue
+				}
+			}
 			nj, err := m.resubmit(ctx, j, why)
+			if mine != nil {
+				m.commitMu.Unlock()
+				if nj != "" {
+					mine[nj] = true
+				}
+			}
 			if err != nil {
 				return out, err
 			}
@@ -1369,6 +1455,9 @@ func (m *Mount) loop() {
 		backoff   time.Duration
 		// jobsAt is when to look at the mount's queued side commits next.
 		jobsAt time.Time
+		// probeAt is when a drive-log mount's guest is asked for its
+		// unsynced writes next (driveProbeEvery).
+		probeAt time.Time
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -1446,7 +1535,6 @@ func (m *Mount) loop() {
 				if w.opts.explicit() {
 					reason = w.opts.Reason
 				}
-				o.WaitMerge = o.WaitMerge || w.opts.WaitMerge
 				o.NoFreeze = o.NoFreeze || w.opts.NoFreeze
 				o.Unmounted = o.Unmounted || w.opts.Unmounted
 			}
@@ -1472,6 +1560,10 @@ func (m *Mount) loop() {
 				// A caller held back only by the minimum interval: wake when
 				// it lapses, not on the next tick.
 				flushWake = time.After(time.Until(lastStart.Add(minInterval())))
+			}
+			if m.st.Policy.DriveLog && !realDirty && !m.held(now) && !m.closed.Load() && now.After(probeAt) {
+				probeAt = now.Add(driveProbeEvery)
+				m.probeGuest()
 			}
 			if now.After(jobsAt) {
 				// A side commit the control plane parked is resubmitted here

@@ -174,6 +174,7 @@ type Mount struct {
 	holdSeq map[string]uint64
 
 	flushCh  chan struct{}
+	probing  atomic.Bool // a guest writeback probe is running (probeGuest)
 	commitCh chan *commitWaiter
 	stopCh   chan struct{}
 	stopOnce *sync.Once
