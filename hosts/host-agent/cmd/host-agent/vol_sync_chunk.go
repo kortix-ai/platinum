@@ -81,14 +81,36 @@ type volMountGate struct {
 	waiting atomic.Int32
 }
 
-// volMountOp takes mountID's gate and returns its release.
+// volMountOp takes mountID's gate, and its apply gate, and returns their
+// release.
 func volMountOp(mountID string) func() {
+	release := volMountOpOnly(mountID)
+	unapply := volFileGate(mountID)
+	return func() { unapply(); release() }
+}
+
+// volMountOpOnly takes mountID's gate without its apply gate: a drive sync
+// takes the apply gate itself, only while it reads and writes the guest's
+// files, so the change log can apply while the sync waits on its merge.
+func volMountOpOnly(mountID string) func() {
 	v, _ := volMountOps.LoadOrStore(mountID, &volMountGate{})
 	gt := v.(*volMountGate)
 	gt.waiting.Add(1)
 	gt.mu.Lock()
 	gt.waiting.Add(-1)
 	return gt.mu.Unlock
+}
+
+// volFileGates serialize what writes into a live mount's files: a sync's
+// apply phase, a change-log apply (vol_drivelog.go), and (through
+// volMountOp) a pull or an unmount. Always taken after the mount gate.
+var volFileGates sync.Map // mountID -> *sync.Mutex
+
+func volFileGate(mountID string) func() {
+	v, _ := volFileGates.LoadOrStore(mountID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // volPullGates mark a pull between its guest unmount and remount, per mount:

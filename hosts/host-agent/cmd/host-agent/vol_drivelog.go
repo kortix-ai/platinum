@@ -434,7 +434,10 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 		return n, nil // not a live read/write drive mount here: nothing to do
 	}
 	gen := mi.Generation
-	defer volMountOp(mountID)()
+	// Not the mount gate: a sync waiting on its merge holds that, and the
+	// log must not wait behind it. The apply gate keeps out a sync's apply
+	// phase, a pull and an unmount.
+	defer volFileGate(mountID)()
 	if mi, err = c.Mount(ctx, mountID, 0); err != nil {
 		return n, err
 	}

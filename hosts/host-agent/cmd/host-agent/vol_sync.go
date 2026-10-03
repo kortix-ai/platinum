@@ -306,14 +306,16 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 
 	// A pull swaps this mount's disk; it never runs under a sync. Waiting
 	// for one may have moved the mount to another generation: read it again.
-	defer volMountOp(mountID)()
+	defer volMountOpOnly(mountID)()
 	if mi, err = c.Mount(ctx, mountID, 0); err != nil {
 		return nil, err
 	}
 	if mi.SandboxID != sandboxID || mi.Closed || mi.ReadOnly || mi.Generation != gen {
 		return nil, fmt.Errorf("%w: mount %s is not live on %s", errVolMountGone, mountID, sandboxID)
 	}
+	unapply := volFileGate(mountID)
 	volSyncLeftovers(ctx, c, sandboxID, mi)
+	unapply()
 
 	// 1. Commit, and wait for it to be in head. Always: the device can look
 	// clean while the guest still holds writes in its page cache, and the
@@ -333,6 +335,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// changed and then removed would read as newer than the removal and be
 	// written back. The hold waits out a commit in flight; M is then the
 	// base that commit (or any before it) left.
+	// The files are this sync's from here (a change-log apply waits).
+	defer volFileGate(mountID)()
 	holder := fmt.Sprintf("sync:%d", volSyncHolds.Add(1))
 	if err := c.HoldAs(ctx, mountID, mi.Generation, holder, vold.MaxHold); err != nil {
 		return nil, fmt.Errorf("sync: hold commits: %w", err)
