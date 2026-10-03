@@ -5,8 +5,15 @@
 ### Changed
 - The default `api_url` is `https://api.platinum.dev` (was `http://127.0.0.1:3000`).
   `PLATINUM_API_URL` or `PT_API_URL` still override it.
+- `sandbox.pause()` returns once the pause has settled (state `stopped`), so a
+  `resume()` straight after it no longer 409s. `pause(wait_timeout_ms=...)` bounds the wait.
+  `wait_state("paused")` is accepted and waits for `stopped`.
 
 ### Added
+- `sandboxes.update(id, auto_resume=...)` and `sandbox.set_auto_resume()`: whether a request
+  to an exposed port may wake the sandbox while it is stopped.
+- Volume uploads retry and pace themselves over slow links; `files.uploads()` and
+  `files.cancel_upload()` list and cancel uploads in flight.
 - `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()` (published 0.5.0 did not have them).
 - `files.list_page()`: one page of a listing with its cursor and commit id.
 - `sandboxes.update(id, name=...)`: rename through the same call as `auto_resume`, as in TS.
@@ -18,6 +25,7 @@
 - `files.list` reads every page at the first page's commit.
 - `volumes.open("vol_…")` of a missing id raises `VolumeNotFoundError`.
 - A bad `sync_mode` is the server's `ValidationError` (was a client-side `ValueError`), as in TS.
+- A truncated volume download is detected and resumed instead of returning short data.
 - Tags and refs are limited to 63 characters, as on the server.
 
 ## 0.5.0
