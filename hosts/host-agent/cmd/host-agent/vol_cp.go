@@ -128,6 +128,39 @@ func (volCP) awaitHead(ctx context.Context, mountID, afterJob string, wait time.
 	return out, json.Unmarshal(b, &out)
 }
 
+// volWaitResp is the CP's answer to a mount's handoff wait.
+type volWaitResp struct {
+	Applied         bool   `json:"applied"`
+	HeadCommitID    string `json:"headCommitId"`
+	MountedCommitID string `json:"mountedCommitId"`
+}
+
+// WaitApplied asks whether the mount shows a head containing commit, the CP
+// holding the ask up to wait.
+func (volCP) WaitApplied(ctx context.Context, mountID, commit string, wait time.Duration) (volWaitResp, error) {
+	var out volWaitResp
+	q := url.Values{}
+	q.Set("commit", commit)
+	q.Set("waitMs", fmt.Sprint(wait.Milliseconds()))
+	cctx, cancel := context.WithTimeout(ctx, wait+15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, cpURL+volPath("mounts/%s/wait", url.PathEscape(mountID))+"?"+q.Encode(), nil)
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken())
+	resp, err := (&http.Client{Transport: cpTransport}).Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		return out, &httpStatusError{status: resp.StatusCode, body: string(b)}
+	}
+	return out, json.Unmarshal(b, &out)
+}
+
 // MetaFlushed reports that a commit's inline metadata is in S3; the control
 // plane may drop its copy.
 func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {

@@ -1,6 +1,7 @@
 package main
 
-// `pt vol commit|pull|status [path]` inside a sandbox.
+// `pt vol commit|pull|status [path]` and `pt vol wait COMMIT [path]` inside a
+// sandbox.
 //
 // The agent binary is multicall: invoked as `pt-vol`, or as `pt vol …`, it is
 // this small client instead of the agent. It maps a path to the volume disk
@@ -10,8 +11,11 @@ package main
 // serial is the only thing the guest has to name; it never sees a hash.
 //
 // Commit returns only once the commit is durable (and merged, when it had to
-// queue behind another writer). Exit codes: 0 ok, 2 busy, 3 failed, 4 not a
-// volume. 1 is a usage error.
+// queue behind another writer), and prints the head that holds it. Wait
+// returns once this mount shows a head containing COMMIT (another sandbox's
+// commit, handed over), or exits 5 after --timeout seconds (default 30).
+// Exit codes: 0 ok, 2 busy, 3 failed, 4 not a volume, 5 timed out. 1 is a
+// usage error.
 
 import (
 	"encoding/json"
@@ -19,7 +23,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mdlayher/vsock"
 	"golang.org/x/sys/unix"
@@ -41,13 +47,16 @@ const (
 	volExitBusy    = 2
 	volExitFailed  = 3
 	volExitNotAVol = 4
+	volExitTimeout = 5
 	volBusyWording = "there are open files preventing the operation"
-	volHelperUsage = "usage: pt vol commit|pull|status [--json] [path]"
+	volHelperUsage = "usage: pt vol commit|pull|status [--json] [path]\n       pt vol wait [--json] [--timeout SECONDS] COMMIT [path]"
 )
 
 type volHelperReq struct {
-	Op     string `json:"op"`
-	Serial string `json:"serial"`
+	Op        string `json:"op"`
+	Serial    string `json:"serial"`
+	Commit    string `json:"commit,omitempty"`
+	TimeoutMs int64  `json:"timeout_ms,omitempty"`
 }
 
 type volPathReason struct {
@@ -101,17 +110,37 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "only `pt vol` is available inside this sandbox\n"+volHelperUsage)
 		return volExitUsage
 	}
-	var op, path string
+	var op, path, commit string
 	asJSON := false
-	for _, a := range args {
+	timeout := 30 * time.Second
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		switch {
 		case a == "--json":
 			asJSON = true
 		case a == "-h" || a == "--help":
 			fmt.Fprintln(stdout, volHelperUsage)
 			return volExitOK
+		case a == "--timeout" || strings.HasPrefix(a, "--timeout="):
+			v := strings.TrimPrefix(a, "--timeout=")
+			if a == "--timeout" {
+				if i+1 >= len(args) {
+					fmt.Fprintln(stderr, volHelperUsage)
+					return volExitUsage
+				}
+				i++
+				v = args[i]
+			}
+			secs, err := strconv.ParseFloat(v, 64)
+			if err != nil || secs < 0 {
+				fmt.Fprintln(stderr, "pt vol wait: --timeout is a number of seconds")
+				return volExitUsage
+			}
+			timeout = time.Duration(secs * float64(time.Second))
 		case op == "":
 			op = a
+		case op == "wait" && commit == "":
+			commit = a
 		case path == "":
 			path = a
 		default:
@@ -121,6 +150,11 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 	}
 	switch op {
 	case "commit", "pull", "status":
+	case "wait":
+		if commit == "" {
+			fmt.Fprintln(stderr, volHelperUsage)
+			return volExitUsage
+		}
 	default:
 		fmt.Fprintln(stderr, volHelperUsage)
 		return volExitUsage
@@ -138,7 +172,11 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 	// holders, and this process sitting in `cd /data` would count as one.
 	_ = os.Chdir("/")
 
-	out, err := volHelperCall(volHelperReq{Op: "vol." + op, Serial: serial})
+	req := volHelperReq{Op: "vol." + op, Serial: serial}
+	if op == "wait" {
+		req.Commit, req.TimeoutMs = commit, max(timeout.Milliseconds(), 1)
+	}
+	out, err := volHelperCall(req)
 	if err != nil {
 		fmt.Fprintf(stderr, "pt vol %s: %v\n", op, err)
 		return volExitFailed
@@ -156,6 +194,12 @@ func runVolHelper(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 			return volExitBusy
+		}
+		if out.Code == "wait_timeout" {
+			if !asJSON {
+				fmt.Fprintf(stderr, "pt vol wait: %s is not applied here after %s\n", commit, timeout)
+			}
+			return volExitTimeout
 		}
 		if out.Code == "not_a_volume" {
 			if !asJSON {
@@ -185,6 +229,9 @@ func printVolResult(w io.Writer, op string, r volHelperResp) {
 			fmt.Fprintf(w, " %s", r.CommitID)
 		}
 		fmt.Fprintln(w)
+	}
+	if op == "wait" {
+		fmt.Fprintf(w, "applied: %s\n", r.CommitID)
 	}
 	if r.HeadCommitID != "" {
 		fmt.Fprintf(w, "head: %s\n", r.HeadCommitID)
