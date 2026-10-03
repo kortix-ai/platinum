@@ -2,6 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { guestDeleteErrorResponse } from './guestFileErrors';
+import { publicSnapshot } from './publicShape';
 import { Hono } from 'hono';
 import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
 import { z } from 'zod';
@@ -6317,7 +6318,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const rows = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt));
-    return c.json(rows);
+    const auth = c.get('auth');
+    return c.json(rows.map((r) => publicSnapshot(auth, r)));
   })
 
   // DELETE /v1/sandboxes/:id/snapshots/:snapId — free a snapshot's row + on-disk blob.
