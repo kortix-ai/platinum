@@ -35,7 +35,7 @@ import {
 import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
-  mountScopeAllowed, volMountPayload,
+  mayWriteVolumes, mountScopeAllowed, volMountPayload,
 } from '../vol/mounts';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
@@ -757,7 +757,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if ((await templateVolumeSupport(sbx.templateId)) === false) {
       return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built before volumes were available; build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it; see the Templates docs", { template_id: sbx.templateId });
     }
-    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir: normalizeSubdir(body.subdir) }], { subimageWaitMs: MOUNT_WAIT_MS });
+    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir: normalizeSubdir(body.subdir) }], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
     if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
       return err(c, 409, 'conflict', "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can");
     }

@@ -39,6 +39,10 @@ export function mountScopeAllowed(auth: { role?: string | null; scopes?: string[
   return scopeAllows(auth.scopes, 'volumes', specs.some((m) => !m.readOnly) ? 'write' : 'read');
 }
 
+/** Whether preparing a mount may write the volume (create a missing subdir): volumes:write. */
+export const mayWriteVolumes = (auth: { role?: string | null; scopes?: string[] | null }): boolean =>
+  mountScopeAllowed(auth, [{ readOnly: false }]);
+
 /**
  * Both accepted shapes (contract 4.4): the map `{"/data": {"volume", "read_only",
  * "subdir"}}` and the legacy array `[{"volume_id","mount_path","subpath","mode"}]`.
@@ -159,9 +163,11 @@ const subPathTooLargeExtra = (r: any) => ({ max_bytes: cfgNumber(K.VOL_SUBDIR_MA
 
 /**
  * Resolve every spec to a volume and an image, before any capacity is booked.
- * A missing subdir chain is created by a gateway mkdirs commit first.
+ * A missing subdir chain is created by a gateway mkdirs commit first, but only
+ * for a caller that may write the volume (`mayCreateSubdirs`); anyone else,
+ * read-only mount or not, gets a 404 and the volume is left untouched.
  */
-export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number }): Promise<PreparedMount[]> {
+export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { subimageWaitMs: number; mayCreateSubdirs: boolean }): Promise<PreparedMount[]> {
   const out: PreparedMount[] = [];
   const settleBy = Date.now() + DEPARTING_WAIT_MS;
   for (const s of specs) {
@@ -180,7 +186,7 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     if (rootUse) throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
     if (s.subdir) {
       const { ensureDir } = await import('./files');
-      vol = await ensureDir(vol, s.subdir);
+      vol = await ensureDir(vol, s.subdir, { create: opts.mayCreateSubdirs });
     }
     const head = await commitById(vol.headCommitId!);
     if (!head) throw new VolConflict(503, 'unavailable', `volume ${vol.name} head is missing`);

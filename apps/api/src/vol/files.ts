@@ -190,9 +190,11 @@ export function mutateFiles(vol: VolumeRecord, author: Author, ops: MutateOp[]) 
 
 /**
  * Make sure `subPath` exists as a directory at the head, creating the missing
- * chain with one mkdirs commit. Returns the volume as it now stands.
+ * chain with one mkdirs commit when `create` is set. Without it a missing
+ * path is a 404: the caller may only read the volume, and a commit is a write.
+ * Returns the volume as it now stands.
  */
-export async function ensureDir(vol: VolumeRecord, subPath: string): Promise<VolumeRecord> {
+export async function ensureDir(vol: VolumeRecord, subPath: string, opts: { create: boolean }): Promise<VolumeRecord> {
   const head = await headOf(vol);
   try {
     const st = await statFile(vol, head, subPath);
@@ -200,6 +202,10 @@ export async function ensureDir(vol: VolumeRecord, subPath: string): Promise<Vol
     return vol;
   } catch (e: any) {
     if (e?.code !== 'path_not_found') throw e;
+  }
+  if (!opts.create) {
+    throw new VolConflict(404, 'sub_path_not_found',
+      `${apiPath(subPath)} does not exist on volume ${vol.name}; creating it needs the volumes:write scope`, { path: apiPath(subPath) });
   }
   await mutateFiles(vol, { kind: 'system', id: null }, [{ op: 'mkdirs', path: subPath }]);
   const [fresh] = await db.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1);
