@@ -1356,7 +1356,7 @@ func doAgentInfo() resp {
 		ImageSHA256:  currentAgentImageSHA256(),
 		// Coarse feature tags, not a version number. Add tags, never remove or
 		// repurpose them — a caller gates behaviour on membership.
-		Caps:      []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.roview"},
+		Caps:      []string{"proc", "upgrade", "resize", "vol1", "vol1.sync", "vol1.roview", "vol1.stage"},
 		Pid:       os.Getpid(),
 		UptimeSec: int64(time.Since(agentStartedAt).Seconds()),
 		ProcCount: procReg.count(),
