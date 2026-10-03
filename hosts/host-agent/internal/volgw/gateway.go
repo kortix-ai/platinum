@@ -48,6 +48,9 @@ type Gateway struct {
 	locks   sync.Map // volumeID -> *sync.Mutex
 	uploads *uploadTable
 	grants  atomic.Pointer[GrantVerifier]
+	// mergeReads: volumeID -> the head blocks the volume's last merge read
+	// on demand ([]int64), read ahead by the next one.
+	mergeReads sync.Map
 }
 
 // New builds a gateway.
