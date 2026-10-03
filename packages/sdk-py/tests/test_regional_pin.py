@@ -30,7 +30,7 @@ def _recording(api_url=None):
         calls.append((request.method, f"{request.url.scheme}://{request.url.host}{request.url.path}", request.headers.get("authorization")))
         body = _row(api_url=api_url) if api_url else _row()
         if request.url.path.endswith("/pause"):
-            body = {"ok": True}
+            body = {"id": "sbx_01", "state": "stopped"}
         return httpx.Response(200, json=body)
 
     return handler, calls
@@ -88,7 +88,7 @@ def test_async_create_pins_too():
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, f"{request.url.scheme}://{request.url.host}{request.url.path}"))
-        body = {"ok": True} if request.url.path.endswith("/pause") else _row(api_url=US)
+        body = {"id": "sbx_01", "state": "stopped"} if request.url.path.endswith("/pause") else _row(api_url=US)
         return httpx.Response(200, json=body)
 
     async def go():
@@ -100,3 +100,25 @@ def test_async_create_pins_too():
 
     asyncio.run(go())
     assert calls == [("POST", "http://apex/v1/sandboxes"), ("POST", f"{US}/v1/sandboxes/sbx_01/pause")]
+
+
+def test_pause_waits_until_settled():
+    # pause() used to return while the sandbox was still `stopping`, so an
+    # immediate resume() 409'd. It now returns once the pause has settled,
+    # even against a server that ignores wait_for_state on /pause.
+    gets = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/pause"):
+            assert request.url.params.get("wait_for_state") == "stopped"
+            return httpx.Response(200, json={"id": "sbx_01", "state": "stopping"})
+        if request.method == "GET":
+            gets.append(1)
+            return httpx.Response(200, json=_row(state="stopping" if len(gets) < 2 else "stopped"))
+        return httpx.Response(200, json=_row())
+
+    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler))
+    sbx = dn.sandboxes.create(template="t")
+    sbx.pause()
+    assert len(gets) == 2
+    assert sbx.wait_state("paused", timeout=1)["state"] == "stopped"

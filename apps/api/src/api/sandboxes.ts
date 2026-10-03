@@ -1,6 +1,8 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { guestDeleteErrorResponse } from './guestFileErrors';
+import { publicSnapshot } from './publicShape';
 import { Hono } from 'hono';
 import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
 import { z } from 'zod';
@@ -61,6 +63,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, billingSinks, orgMayUseRegion, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
+import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
@@ -531,12 +534,12 @@ const CreateBody = z.object({
   if (maxStopCap > 0) {
     if (stop === 0 || stop > maxStopCap) stop = maxStopCap;
   }
-  // template defaults to 'pt-base' only when no inline `image` was supplied.
-  // When `image` is present, the handler resolves it to a freshly-built (or
-  // cache-hit) template_id and rewrites this field before the lookup runs.
+  // No template is left null here: the handler resolves the default (see
+  // src/defaultTemplate.ts), or, when `image` is present, rewrites this field
+  // to the freshly-built (or cache-hit) template_id before the lookup runs.
   return {
     ...b,
-    template: b.template ?? b.templateID ?? (b.image ? null : 'pt-base'),
+    template: b.template ?? b.templateID ?? null,
     ram_mb:  b.ram_mb  ?? b.ramMb,
     disk_gb: b.disk_gb ?? b.diskGb,
     envVars: { ...(b.env || {}), ...b.envVars },
@@ -1450,6 +1453,9 @@ async function exposePorts(
 // elapses (capped at 60s). Local DB reads are ~1ms so a 50ms tick is fine
 // and removes the cross-Atlantic poll loop from every caller.
 const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
+// How long /resume holds for an in-flight pause/stop to settle before giving up
+// with a typed in_progress 409. Under the server's 60 s wait cap.
+const RESUME_SETTLE_WAIT_MS = 45_000;
 // bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
 // a blocking create, but only `?wait_for_state=` was honored, so they silently
 // got `provisioning` back and had to poll anyway. Body wait == wait for running.
@@ -1457,10 +1463,21 @@ const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
 // With it, the first read is skipped unless the sandbox has been notified
 // since then — the caller just wrote that state, so nothing this process
 // knows of can have moved it. Without it the loop reads first, as before.
+// `paused` is not a stored state: /pause is an alias for /stop and settles as
+// `stopped`. Waiting for `paused` therefore means waiting for `stopped` —
+// otherwise a `wait_for_state=paused` caller holds until the timeout.
+export function normalizeWaitTarget(target: string | undefined): string | undefined {
+  return target === 'paused' ? 'stopped' : target;
+}
+
 async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: { since?: number } = {}): Promise<string> {
-  const target = c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined);
+  const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
+  return waitForSandboxTarget(sbxId, currentState, target, timeoutMs, opts);
+}
+
+async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: { since?: number } = {}): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   let state = currentState;
   let skipRead = opts.since !== undefined && !sandboxNotifiedSince(sbxId, opts.since);
@@ -2501,6 +2518,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image });
     if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
 
+    // Default template. No template (or the documented `pt-base` alias) means
+    // "the default": a registered template of that name when this environment
+    // has one, else the default image through the inline-image path below.
+    // Runtimes that cannot boot an inline image keep the plain name lookup.
+    let defaultedImage = false;
+    if (!raw.image && isDefaultTemplateRequest(raw.template)) {
+      const named = raw.template?.trim() || defaultTemplateName();
+      const registered = await lookupTemplate(defaultTemplateName(), auth)
+        ?? (named !== defaultTemplateName() ? await lookupTemplate(named, auth) : null);
+      // A registered default that is still building answers as before (409
+      // not ready); only a missing or dead one falls back to the image.
+      if (registered && (registered.state === 'ready' || registered.state === 'building')) raw.template = registered.id;
+      else if (RUNTIMES[runtime]?.capabilities.customImage) {
+        raw.template = null;
+        raw.image = { ...defaultImageSpec(), steps: [] };
+        defaultedImage = true;
+      } else raw.template = named;
+    }
+
     // Inline-image flow: build (or cache-hit) the template first, then fall
     // through to the normal sandbox-create path with the resolved template_id.
     // resolveImageSpecToTemplate hashes the spec → if `inline-<hash>` exists
@@ -2514,7 +2550,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth);
         raw.template = templateId;
       } catch (e) {
-        return c.json({ error: 'inline-image build failed', detail: (e as Error).message }, 502);
+        return c.json({ error: defaultedImage ? 'default template build failed' : 'inline-image build failed', detail: (e as Error).message }, 502);
       }
     }
     if (!raw.template) {
@@ -4875,7 +4911,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     catch (e: any) { return c.json({ error: e.message }, 400); }
     const recurse = c.req.query('recurse') === 'true';
     const r = await deletePath(sbx.id, path, recurse);
-    if (!r.ok) return c.json({ error: r.error }, 500);
+    if (!r.ok) {
+      const { status, body } = guestDeleteErrorResponse(path, r.error);
+      return c.json(body, status);
+    }
     return c.json({ ok: true });
   })
   // GET /:id/files/find?path=&pattern=&max=  — find filenames matching a glob.
@@ -6299,7 +6338,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const rows = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt));
-    return c.json(rows);
+    const auth = c.get('auth');
+    return c.json(rows.map((r) => publicSnapshot(auth, r)));
   })
 
   // DELETE /v1/sandboxes/:id/snapshots/:snapId — free a snapshot's row + on-disk blob.
@@ -6786,10 +6826,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ignores background traffic; we count any user-driven exec / run-code.
     db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
     fireForget('audit', audit(auth, 'sandbox.run_code', id, c));
+    const exit_code = result.exit_code ?? (result.ok ? 0 : 1);
+    // 127 with no output is how a missing interpreter looks from here (the
+    // guest could not exec it, so nothing ran to print anything). Confirm it
+    // with one cheap probe — a script can exit 127 too — and say so, instead
+    // of handing back an empty stderr to guess from.
+    const interp = lang === 'python' ? 'python3' : lang === 'node' ? 'node' : 'bash';
+    if (exit_code === 127 && !result.stdout && !String(result.stderr ?? '').trim()) {
+      const probe = await execInvmRetry(sbx.id, ['sh', '-c', `command -v ${interp}`], 5000, deadlineAt).catch(() => null);
+      if (probe && (probe.exit_code ?? (probe.ok ? 0 : 1)) !== 0) {
+        const msg = `${interp} is not installed in this sandbox's template`;
+        return c.json({
+          stdout: '', stderr: msg, exit_code, duration_ms, lang,
+          error: msg, code: 'interpreter_not_found',
+          ...clampEcho(clamped, timeoutMs),
+        });
+      }
+    }
     return c.json({
       stdout: result.stdout ?? '',
       stderr: result.stderr ?? '',
-      exit_code: result.exit_code ?? (result.ok ? 0 : 1),
+      exit_code,
       duration_ms,
       lang,
       ...clampEcho(clamped, timeoutMs),
@@ -6799,6 +6856,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // POST /:id/pause — alias for /stop. E2B SDK calls this; matches Cube's naming.
   .post('/:id/pause', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -6811,7 +6869,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!pauseCommandId) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);
     await audit(auth, 'sandbox.pause', id, c);
-    return c.json({ id, state: 'stopping' });
+    // Same opt-in hold as /stop: ?wait_for_state=stopped (or =paused) returns
+    // once the host confirms. A paused sandbox IS a stopped one.
+    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
+    return c.json({ id, state: finalState });
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
@@ -6824,10 +6885,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // may resume exactly the sandboxes placed on its own host — the ones the
     // edge on that host receives requests for, and the ones that key already
     // controls outright. Any other sandbox is not found, as for a stranger.
-    const sbx = auth?.role === 'host'
+    const loadResumeTarget = async () => auth?.role === 'host'
       ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
       : (await loadSbx(c)).sbx;
+    let sbx = await loadResumeTarget();
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // pause() then resume() back to back: the pause is still `stopping`. That
+    // used to 409 "not paused", so a caller had to know to poll in between.
+    // Let the stop settle (bounded), then resume what it left behind.
+    if (sbx.state === 'stopping') {
+      await waitForSandboxTarget(id, 'stopping', 'stopped', RESUME_SETTLE_WAIT_MS);
+      invalidateSbx(id);
+      sbx = await loadResumeTarget();
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
     // A host key reaches this route only from the edge's auto-resume: an
     // inbound preview request found the sandbox stopped. The owner turned that
     // off, so the edge may not wake it. 403 is one of the statuses the edge
@@ -6843,7 +6914,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'resume already in progress', code: 'in_progress', state: sbx.state }, 409);
     }
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
-      return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
+      const error = sbx.state === 'stopping'
+        ? 'sandbox is still pausing; retry shortly'
+        : 'sandbox not paused/stopped/archived';
+      return c.json({ error, code: sbx.state === 'stopping' ? 'in_progress' : 'sandbox_not_paused', state: sbx.state }, 409);
     }
     // Prepaid-credit gate — /resume starts compute exactly like /start. Gated
     // on the SANDBOX's org with no caller-role exemption: the edge proxy's

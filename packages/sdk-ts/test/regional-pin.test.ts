@@ -102,3 +102,23 @@ describe('forOrigin()', () => {
     expect(dn.forOrigin('')).toBe(dn);
   });
 });
+
+describe('pause()', () => {
+  // pause() used to return while the sandbox was still `stopping`, so an
+  // immediate resume() 409'd. It now returns once the pause has settled, even
+  // against a server that ignores wait_for_state on /pause.
+  test('waits for the settled state', async () => {
+    let gets = 0;
+    const { dn, calls } = client((c) => {
+      if (c.url.pathname.endsWith('/pause')) return json({ id: 'sbx_01', state: 'stopping' });
+      if (c.method === 'GET') return json(row({ state: ++gets < 2 ? 'stopping' : 'stopped' }));
+      return json(row());
+    });
+    const sbx = await dn.sandboxes.create({ template: 't' });
+    await sbx.pause();
+    const pause = calls.find((c) => c.url.pathname.endsWith('/pause'))!;
+    expect(pause.url.searchParams.get('wait_for_state')).toBe('stopped');
+    expect(gets).toBe(2);
+    expect((await sbx.waitState('paused', { timeoutMs: 1000 })).state).toBe('stopped');
+  });
+});

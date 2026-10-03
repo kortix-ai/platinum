@@ -6,6 +6,8 @@ import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sd
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
+import { ApiError } from '../client';
+import { resolveSandboxId } from '../resolve';
 import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
 // citty parses `--no-wait` as the NEGATION of a `wait` flag (args.wait === false)
@@ -208,20 +210,88 @@ export function execCommand(args: { _?: unknown[]; command?: unknown }): string 
   return words.map(shellQuote).join(' ');
 }
 
+/** The longest command deadline the API accepts on /exec (it clamps anything
+ *  past its request budget and says so). Longer work belongs on a background
+ *  process, which has no HTTP request held open. */
+export const EXEC_MAX_TIMEOUT_MS = 300_000;
+/** Exit status for a command killed at its deadline, as coreutils `timeout`. */
+export const EXEC_TIMEOUT_EXIT = 124;
+
+/** `--timeout` seconds → the `timeout_ms` the API takes (undefined = API default). */
+export function execTimeoutMs(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const secs = Number(raw);
+  if (!Number.isFinite(secs) || secs <= 0) throw new CliError('--timeout must be a positive number of seconds');
+  return Math.min(Math.max(Math.round(secs * 1000), 100), EXEC_MAX_TIMEOUT_MS);
+}
+
+export interface ExecOutcome {
+  stdout: string; stderr: string; exit_code: number; timed_out: boolean;
+  error?: string; timeout_ms?: number; timeout_ms_clamped?: boolean;
+}
+
+/** Normalise an /exec response (`{ result: {...}, error?, timeout_ms? }`) into
+ *  one flat outcome with an exit status a shell can use: the command's own
+ *  status when it has one, 124 when it hit its deadline, 1 for any other
+ *  failure — never a negative number that the OS turns into 255. */
+export function execOutcome(raw: any): ExecOutcome {
+  const r = raw?.result ?? raw ?? {};
+  const error = (r.error ?? raw?.error) || undefined;
+  const timedOut = r.timed_out === true || raw?.timed_out === true || error === 'timeout' || raw?.code === 'exec_timeout';
+  const code = r.exit_code;
+  const exit_code = timedOut ? EXEC_TIMEOUT_EXIT
+    : (typeof code === 'number' && code >= 0 && code <= 255) ? code
+    : (r.ok === false || error) ? 1 : 0;
+  const out: ExecOutcome = { stdout: String(r.stdout ?? ''), stderr: String(r.stderr ?? ''), exit_code, timed_out: timedOut };
+  if (error) out.error = String(error);
+  if (typeof raw?.timeout_ms === 'number') out.timeout_ms = raw.timeout_ms;
+  if (raw?.timeout_ms_clamped) out.timeout_ms_clamped = true;
+  return out;
+}
+
 const exec = defineCommand({
-  meta: { name: 'exec', description: "Run a command inside a sandbox: `pt sandbox exec ID 'cmd | pipe'` or `pt sandbox exec ID -- cmd arg…`." },
+  meta: {
+    name: 'exec',
+    description: "Run a command inside a sandbox: `pt sandbox exec ID 'cmd | pipe'` or `pt sandbox exec ID -- cmd arg…`. "
+      + 'Waits for the command (default deadline 30s, --timeout to raise it; the API caps one call at about 85s). '
+      + 'For longer jobs start a background process with the SDK (`sandbox.process.start`) or POST /v1/sandboxes/:id/processes.',
+  },
   args: {
     ...GLOBAL_ARGS,
-    id: { type: 'positional', required: true, description: 'Sandbox id' },
+    id: { type: 'positional', required: true, description: 'Sandbox id or name' },
     command: { type: 'positional', required: true, description: 'A shell command (one quoted string), or a program and its arguments (put -- first when they have flags)' },
+    timeout: { type: 'string', description: 'Command deadline in seconds (default 30; exits 124 when reached)' },
   },
   run: handler(async (ctx, args) => {
-    const raw = await ctx.client.post(`/v1/sandboxes/${args.id}/exec`, { cmd: ['sh', '-c', execCommand(args)] });
-    const r = raw?.result ?? raw ?? {};   // exec wraps its result: { result: { stdout, exit_code } }
+    const id = await resolveSandboxId(ctx, args.id);
+    const timeoutMs = execTimeoutMs(args.timeout);
+    const body: Record<string, unknown> = { cmd: ['sh', '-c', execCommand(args)] };
+    if (timeoutMs !== undefined) body.timeout_ms = timeoutMs;
+    let raw: any;
+    try {
+      raw = await ctx.client.post(`/v1/sandboxes/${id}/exec`, body);
+    } catch (e) {
+      // The request-level deadline (504 exec_timeout) is the same event as a
+      // command timeout as far as the caller is concerned.
+      if (e instanceof ApiError && e.code === 'exec_timeout') raw = { ...((e.body as object | undefined) ?? {}), code: 'exec_timeout', error: e.message };
+      else throw e;
+    }
+    const r = execOutcome(raw);
+    if (ctx.output !== 'table') {
+      render(r, ctx.output);
+      process.exit(r.exit_code);
+    }
     if (r.stdout) process.stdout.write(r.stdout);
     if (r.stderr) process.stderr.write(r.stderr);
-    process.exit(typeof r.exit_code === 'number' ? r.exit_code : 0);
-  }),
+    if (r.timed_out) {
+      const ms = r.timeout_ms ?? timeoutMs ?? 30_000;
+      process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round(ms / 1000)}s` + (r.timeout_ms_clamped ? ' (the most one exec call allows)' : '') + '\n');
+      process.stderr.write('  ' + paint.dim('→ raise --timeout, or run long jobs as a background process (SDK `sandbox.process.start`)') + '\n');
+    } else if (r.error && r.exit_code === 1 && !r.stderr) {
+      process.stderr.write(paint.red('✗ ') + r.error + '\n');
+    }
+    process.exit(r.exit_code);
+  }, { resourceIds: false }),
 });
 
 // One-call interpreter. Code comes from a positional arg, --file, or stdin.
@@ -386,12 +456,33 @@ const fsRead = defineCommand({
     process.stdout.write(buf);
   }),
 });
+/** The bytes `fs write` uploads: the CONTENT argument when given, else --from,
+ *  else stdin. A content argument and --from together are ambiguous and refused
+ *  rather than silently picking one. `-` as the content means stdin. */
+export function fsWriteBody(args: { content?: unknown; from?: unknown }, stdin: () => Uint8Array = () => readInput()): Uint8Array {
+  const content = args.content === undefined ? undefined : String(args.content);
+  if (content !== undefined && content !== '-' && args.from) throw new CliError('pass the content or --from, not both');
+  if (content !== undefined && content !== '-') return new TextEncoder().encode(content);
+  if (args.from) return readInput(String(args.from));
+  return stdin();
+}
+
 const fsWrite = defineCommand({
-  meta: { name: 'write', description: 'Write stdin (or --from file) to a file in a sandbox.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, from: { type: 'string', description: 'Local file to upload (default: stdin)' } },
+  meta: { name: 'write', description: "Write a file in a sandbox: `pt sandbox fs write ID PATH 'text'`, or from stdin / --from FILE." },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    path: { type: 'positional', required: true },
+    content: { type: 'positional', required: false, description: 'Text to write (default: stdin; - reads stdin)' },
+    from: { type: 'string', description: 'Local file to upload (default: stdin)' },
+  },
   run: handler(async (ctx, args) => {
-    await ctx.client.put(`/v1/sandboxes/${args.id}/files`, readInput(args.from as string | undefined), { path: args.path });
-    note(ctx, paint.green('✓') + ` wrote ${args.path}`);
+    if (args.content === undefined && !args.from && process.stdin.isTTY) {
+      throw new CliError('nothing to write', "pass the text (`pt sandbox fs write ID PATH 'text'`), --from FILE, or pipe it on stdin");
+    }
+    const body = fsWriteBody(args);
+    await ctx.client.put(`/v1/sandboxes/${args.id}/files`, body, { path: args.path });
+    note(ctx, paint.green('✓') + ` wrote ${body.byteLength} bytes to ${args.path}`);
   }),
 });
 const fsRm = defineCommand({
@@ -521,10 +612,30 @@ const snapshot = defineCommand({
     render(r, ctx.output);
   }),
 });
+/** The user-facing view of a snapshot row. The API row also carries storage
+ *  internals (object keys, manifest signatures, attachment manifests) that mean
+ *  nothing to a user and must not be printed; only these fields are shown. */
+export function publicSnapshot(r: any): Record<string, unknown> {
+  return {
+    id: r?.id,
+    sandbox_id: r?.sandboxId ?? r?.sandbox_id,
+    name: r?.name ?? null,
+    size_bytes: r?.sizeBytes ?? r?.size_bytes ?? null,
+    created_at: r?.createdAt ?? r?.created_at ?? null,
+  };
+}
+const SNAPSHOT_COLS: Column[] = [
+  { key: 'id' },
+  { key: 'size', get: (r) => (typeof r.size_bytes === 'number' ? `${(r.size_bytes / 1048576).toFixed(1)} MiB` : '-') },
+  { key: 'created', get: (r) => r.created_at ?? '-' },
+];
 const snapshots = defineCommand({
   meta: { name: 'snapshots', description: 'List a sandbox\'s snapshots.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/snapshots`), ctx.output)),
+  run: handler(async (ctx, args) => {
+    const rows = await ctx.client.get(`/v1/sandboxes/${args.id}/snapshots`);
+    render((Array.isArray(rows) ? rows : (rows?.rows ?? [])).map(publicSnapshot), ctx.output, SNAPSHOT_COLS);
+  }),
 });
 const snapshotRm = defineCommand({
   meta: { name: 'snapshot-rm', description: 'Delete one snapshot of a sandbox.' },
