@@ -53,7 +53,7 @@ const volLogMaxChanges = 2000
 // volLogChanges picks the changes of a commit's delta (ops, against base) the
 // drive change log may carry. commitID's vid marks what the commit wrote
 // itself; anything else in ops is a copy a sync adopted.
-func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string) []vold.LogChange {
+func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, gone map[string]bool) []vold.LogChange {
 	if base == nil || len(ops) == 0 {
 		return nil
 	}
@@ -131,8 +131,8 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 			continue
 		}
 		if op.Del || op.Entry == nil {
-			if b == nil {
-				continue
+			if b == nil || gone[p] {
+				continue // nothing was there, or a sync removed it: not this mount's delete
 			}
 			out = append(out, vold.LogChange{Path: p, Op: "del", BaseVid: volimg.VidString(b.Vid)})
 		} else {
@@ -591,13 +591,20 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 			return n, err
 		}
 		applied := map[string]volLogRec{}
+		var gone []vold.AdoptEntry
 		for i, r := range res {
 			if r.done {
 				n["applied"]++
 				applied[dels[i].path] = delRec[dels[i].path]
 				delete(done, dels[i].path)
+				gone = append(gone, vold.AdoptEntry{Path: dels[i].path, Vid: volimg.VidString(delRec[dels[i].path].vid), Gone: true})
 			} else {
 				n["kept"]++
+			}
+		}
+		if len(gone) > 0 {
+			if err := c.Adopt(ctx, mountID, gen, gone); err != nil {
+				log.Printf("[host-agent] %s: logapply %s: record removals: %v", sandboxID, mountID, err)
 			}
 		}
 		for p := range applied {

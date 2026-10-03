@@ -507,11 +507,28 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	if res, err := g.guarded(ctx, fileDels); err != nil {
 		return nil, err
 	} else {
-		for _, r := range res {
+		var gone []vold.AdoptEntry
+		delVid := map[string]string{}
+		for _, ch := range dels {
+			if ch.B != nil {
+				delVid[ch.Path] = volimg.VidString(ch.B.Vid)
+			}
+		}
+		for i, r := range res {
 			if r.done {
 				applied++
+				if v, ok := delVid[fileDels[i].path]; ok {
+					gone = append(gone, vold.AdoptEntry{Path: fileDels[i].path, Vid: v, Gone: true})
+				}
 			} else {
 				kept++
+			}
+		}
+		// Head's deletes, not this mount's: its next commit carries them, and
+		// the change log must not send them back.
+		if len(gone) > 0 && mi.Policy.DriveLog {
+			if err := c.Adopt(ctx, mountID, mi.Generation, gone); err != nil {
+				return nil, fmt.Errorf("sync: adopt: %w", err)
 			}
 		}
 	}

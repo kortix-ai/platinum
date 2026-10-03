@@ -417,6 +417,11 @@ type AdoptEntry struct {
 	// host agent killed in between leaves the copy recorded. It matches by
 	// type (and a link's size) until the record with the inode replaces it.
 	Pending bool `json:"pending,omitempty"`
+	// Gone: a sync removed the path (another mount's delete of version Vid).
+	// The commit's delete of it is that mount's change, not this one's: it
+	// is never adopted as anything, and the drive change log does not send
+	// it back.
+	Gone bool `json:"gone,omitempty"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold
