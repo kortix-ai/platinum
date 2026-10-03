@@ -3,7 +3,7 @@
 //   - an exec that hits its deadline says so and exits 124 (not a silent 255),
 //     and --timeout actually reaches the request,
 //   - `fs write ID PATH 'text'` uploads the text instead of an empty stdin,
-//   - names resolve to ids, and `template get` / `snapshots` never print
+//   - names resolve to ids, and `sandbox get` / `template get` / `snapshots` never print
 //     storage internals (paths, buckets, keys, signatures).
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { join } from 'node:path';
@@ -40,6 +40,13 @@ beforeAll(() => {
       if (p === `/v1/sandboxes/${SBX}/files` && req.method === 'PUT') {
         written.push({ path: u.searchParams.get('path'), body: await req.text() });
         return Response.json({ ok: true });
+      }
+      if (p === `/v1/sandboxes/${SBX}` && req.method === 'GET') {
+        return Response.json({
+          id: SBX, name: 'box-a', state: 'running', templateName: 'python', templateId: TPL, region: 'eu', cpu: 2, ramMb: 1024, diskGb: 10,
+          hostId: 'host_01SECRET', internalIp: '10.0.0.7', vsockCid: 42, envVars: { TOKEN: 'sig-AAAA' },
+          backupS3Bucket: 'platinum-bucket', backupS3Key: 'templates/abc/manifest.json', snapRefsMemKey: 'snapshots/sbx/manifest',
+        });
       }
       if (p === `/v1/sandboxes/${SBX}/snapshots`) {
         return Response.json([{ id: 'snap_1', sandboxId: SBX, manifestKey: 'snapshots/sbx/manifest', manifestSignature: 'sig-AAAA', sizeBytes: 1048576, uniqueBytes: 10, volumeAttachmentManifest: { k: '/var/platinum/data' }, createdAt: '2026-10-01T00:00:00Z' }]);
@@ -128,6 +135,15 @@ describe('internals stay out of CLI output', () => {
     const r = await pt(['template', 'rm', 'my-tpl']);
     expect(r.code).toBe(0);
     expect(r.err).toContain(TPL);
+  });
+
+  test('sandbox get by name shows user fields only, in table and json', async () => {
+    for (const o of ['table', 'json']) {
+      const r = await pt(['sandbox', 'get', 'box-a', '-o', o]);
+      expect(r.code).toBe(0);
+      expect(r.out).toContain('python');
+      for (const s of [...INTERNAL, '10.0.0.7']) expect(r.out).not.toContain(s);
+    }
   });
 
   test('snapshots never print keys, signatures or host paths', async () => {
