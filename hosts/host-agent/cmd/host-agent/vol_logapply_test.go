@@ -277,3 +277,47 @@ func TestVolGuestStageCapsFallback(t *testing.T) {
 		t.Error("a big file went into a batch")
 	}
 }
+
+// A move or folder op is a barrier: a file change that touches its paths or
+// their folders never folds or reorders across it; an unrelated one still
+// folds. A deferred fold keeps the barrier where it was.
+func TestVolLogFoldNamespaceBarrier(t *testing.T) {
+	es := []volLogEntry{
+		{Seq: 1, Path: "a", Op: "put", Vid: "A1", BaseVid: ""},
+		{Seq: 2, Path: "c", Op: "put", Vid: "C1", BaseVid: ""},
+		{Seq: 3, Path: "b", Op: "mv", SrcPath: "a", SrcBaseVid: "A1", Vid: "A1"},
+		{Seq: 4, Path: "d", Op: "mkdir", Vid: "D1"},
+		{Seq: 5, Path: "a", Op: "put", Vid: "A2", BaseVid: ""},
+		{Seq: 6, Path: "c", Op: "put", Vid: "C2", BaseVid: "C1"},
+		{Seq: 7, Path: "d/x", Op: "put", Vid: "X1", BaseVid: ""},
+	}
+	got := volLogFold(nil, es)
+	var order []string
+	for _, e := range got {
+		order = append(order, e.Path+"@"+e.Vid)
+	}
+	if want := "a@A1 c@C2 b@A1 d@D1 a@A2 d/x@X1"; strings.Join(order, " ") != want {
+		t.Fatalf("fold order %q, want %q", strings.Join(order, " "), want)
+	}
+	steps, _ := volLogUnits(got)
+	if len(steps) != 3 || len(steps[0].puts) != 2 || len(steps[1].ns) != 2 || len(steps[2].puts) != 2 {
+		t.Fatalf("steps %+v", steps)
+	}
+	// Deferred after the first step, then a newer edit of d/x and an rmdir
+	// of the folder: the edit folds into the eff after the mkdir, the rmdir
+	// goes last.
+	rest := append(steps[1].effs(), steps[2].effs()...)
+	again := volLogFold(rest, []volLogEntry{
+		{Seq: 4, Path: "d", Op: "mkdir", Vid: "D1"}, // re-read: dropped
+		{Seq: 8, Path: "d/x", Op: "del", BaseVid: "X1"},
+		{Seq: 9, Path: "d", Op: "rmdir", BaseVid: "D1"},
+		{Seq: 10, Path: "d/x", Op: "put", Vid: "X2", BaseVid: ""},
+	})
+	order = order[:0]
+	for _, e := range again {
+		order = append(order, e.Path+":"+e.Op)
+	}
+	if want := "b:mv d:mkdir d/x:del a:put d:rmdir d/x:put"; strings.Join(order, " ") != want {
+		t.Fatalf("refold order %q, want %q", strings.Join(order, " "), want)
+	}
+}

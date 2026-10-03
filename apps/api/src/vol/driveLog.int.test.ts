@@ -89,4 +89,27 @@ dbTest('append is idempotent, a race is contested, and a reader gets only the ot
   expect([page.body.last, page.body.more]).toEqual([1, true]);
   // Another host's mount is not this host's to read.
   expect((await hostReadDriveLog(`${hostId}_x`, c, { after: '0' })).status).toBe(403);
+
+  // Moves and folder ops: a move is found again by where it came from, an
+  // rmdir by what is inside the folder.
+  const cm = await commit('m');
+  const mv = { path: 'x/g.txt', op: 'mv', vid: 'v3', baseVid: '', size: 3, srcPath: 'x/f.txt', srcBaseVid: 'v1' };
+  const r3 = await hostAppendDriveLog(hostId, a, { commit: cm, entries: [{ path: 'y', op: 'mkdir', vid: 'v3', baseVid: '', size: 0 }, mv] });
+  expect(r3.body).toEqual({ enabled: true, seqs: [4, 5], last: 5 });
+  expect((await hostAppendDriveLog(hostId, a, { commit: cm, entries: [{ ...mv, srcPath: undefined }] })).status).toBe(400);
+  // B's edit of the file A moved away, and its file in A's new folder.
+  const cb2 = await commit('c');
+  const r4 = await hostAppendDriveLog(hostId, b, { commit: cb2, entries: [
+    { path: 'x/f.txt', op: 'put', vid: 'v4', baseVid: 'v1', size: 1 },
+    { path: 'y/z', op: 'put', vid: 'v4', baseVid: '', size: 1 },
+  ] });
+  expect(r4.body).toEqual({ enabled: true, seqs: [6, 7], last: 7 });
+  // A removes y, which B has just filled.
+  const ca2 = await commit('d');
+  expect((await hostAppendDriveLog(hostId, a, { commit: ca2, entries: [{ path: 'y', op: 'rmdir', vid: '', baseVid: 'v3', size: 0 }] })).body)
+    .toEqual({ enabled: true, seqs: [8], last: 8 });
+  const tail = await pg`SELECT seq::int, op, contested FROM volume_drive_log WHERE volume_id = ${volumeId} AND seq > 3 ORDER BY seq`;
+  expect(tail.map((r: any) => [r.seq, r.op, r.contested])).toEqual([[4, 'mkdir', false], [5, 'mv', false], [6, 'put', true], [7, 'put', false], [8, 'rmdir', true]]);
+  const moved = (await hostReadDriveLog(hostId, c, { after: '4' })).body.entries as any[];
+  expect(moved.map((e) => [e.seq, e.op, e.path, e.srcPath, e.srcBaseVid])).toEqual([[5, 'mv', 'x/g.txt', 'x/f.txt', 'v1'], [7, 'put', 'y/z', undefined, undefined]]);
 });

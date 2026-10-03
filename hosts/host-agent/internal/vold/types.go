@@ -454,17 +454,22 @@ type IndexResult struct {
 	LogChanges []LogChange
 }
 
-// LogChange is one ordinary closed-file change a commit made itself: "put"
-// (created or replaced, Vid the commit's own) or "del". BaseVid is the
-// version the commit's base held at the path ("" for none). Everything else
-// a commit does (directories, links, renames of trees, type changes, SQLite
-// databases, copies a sync adopted) reaches other mounts through the merge.
+// LogChange is one ordinary change a commit made itself: "put" (a file
+// created or replaced, Vid the commit's own), "del", "mv" (a file moved
+// unchanged from SrcPath, whose base version was SrcBaseVid, to Path),
+// "mkdir" (a new empty folder) or "rmdir" (a folder that was empty in the
+// base). BaseVid is the version the commit's base held at Path ("" for
+// none). Everything else a commit does (links, moved or removed trees, type
+// changes, SQLite databases, copies a sync adopted) reaches other mounts
+// through the merge.
 type LogChange struct {
-	Path    string `json:"path"`
-	Op      string `json:"op"`
-	Vid     string `json:"vid,omitempty"`
-	BaseVid string `json:"baseVid"`
-	Size    int64  `json:"size"`
+	Path       string `json:"path"`
+	Op         string `json:"op"`
+	Vid        string `json:"vid,omitempty"`
+	BaseVid    string `json:"baseVid"`
+	Size       int64  `json:"size"`
+	SrcPath    string `json:"srcPath,omitempty"`
+	SrcBaseVid string `json:"srcBaseVid,omitempty"`
 }
 
 // DriveLogReq is one commit's append to the drive change log.
