@@ -32,6 +32,25 @@ export class GitHub {
       .then(b => b.commit.sha, e => (String(e).includes(': 404') ? null : Promise.reject(e)));
   }
 
+  // Every tag and the commit it names. An annotated tag is dereferenced once
+  // per tag object: moving a tag creates a new object, so the cache never lies.
+  private tagCommits = new Map<string, string>();
+  async tags(): Promise<Array<{ name: string; sha: string }>> {
+    const refs = await this.api<Array<{ ref: string; object: { sha: string; type: string } }>>('GET', `/repos/${this.repo}/git/matching-refs/tags/`);
+    const out: Array<{ name: string; sha: string }> = [];
+    for (const r of refs) {
+      let sha = r.object.type === 'tag' ? this.tagCommits.get(r.object.sha) : r.object.sha;
+      if (!sha) {
+        const tag = await this.api<{ object: { sha: string; type: string } }>('GET', `/repos/${this.repo}/git/tags/${r.object.sha}`);
+        if (tag.object.type !== 'commit') continue; // a tag of a tag or a tree names no commit to run
+        sha = tag.object.sha;
+        this.tagCommits.set(r.object.sha, sha);
+      }
+      out.push({ name: r.ref.replace(/^refs\/tags\//, ''), sha });
+    }
+    return out;
+  }
+
   async openPulls() {
     type Pull = { number: number; head: { sha: string; repo: { full_name: string } | null; ref: string }; base: { ref: string; sha: string }; draft: boolean; labels: Array<{ name: string }>; title: string; user: { login: string } };
     const pulls: Pull[] = [];

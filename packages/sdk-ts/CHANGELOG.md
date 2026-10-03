@@ -5,8 +5,18 @@
 ### Changed
 - The default API URL is `https://api.platinum.dev` (was `http://127.0.0.1:3000`).
   `PLATINUM_API_URL` or `PT_API_URL` still override it.
+- `sandbox.pause()` returns once the pause has settled (state `stopped`), so a
+  `resume()` straight after it no longer 409s. `pause({ waitTimeoutMs })` bounds the wait.
+  `waitState('paused')` is accepted and waits for `stopped`.
 
 ### Added
+- `sandboxes.update(id, { autoResume })` and `sandbox.setAutoResume()`: whether a request
+  to an exposed port may wake the sandbox while it is stopped.
+- `sandbox.setEnv()`: change env vars after create (`null` removes a key); the new values
+  apply at the next cold boot.
+- `backupIntervalMin` on create.
+- Volume uploads: `files.upload()` retries and paces itself over slow links, takes an
+  `AbortSignal`, and `files.uploads()` / `files.cancelUpload()` list and cancel uploads in flight.
 - `syncMode` on `volumes.open/create` and `volumes.setSyncMode()` (published 0.7.0 did not send it).
 - `files.listPage()`: one page of a listing with its cursor and commit id.
 - `Volume.toJSON()`: `JSON.stringify(volume)` gives the wire object.
@@ -18,6 +28,9 @@
 - `files.list` reads every page at the first page's commit.
 - `volumes.open('vol_…')` of a missing id is a `VolumeNotFoundError`, not a validation error.
 - Tags and refs are limited to 63 characters, as on the server; `VolumeCommit.kind` lists the kinds the server sends.
+- A truncated volume download is detected and resumed instead of returning short data.
+- A temporary volume whose delete is refused while mounted keeps heartbeating, so it is
+  not reaped under its mount.
 
 ## 0.7.0
 

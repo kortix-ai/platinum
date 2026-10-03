@@ -1,15 +1,17 @@
 // Which workflows an event starts, read from each workflow's own `on:` block,
 // so the YAML in .github/workflows stays the single definition of CI.
 //
-// Covers the filters this repo uses: branches / branches-ignore, paths /
-// paths-ignore (with `!` negation, evaluated in order like GitHub does),
-// pull_request types, and schedule crons.
+// Covers the filters this repo uses: branches / branches-ignore, tags /
+// tags-ignore, paths / paths-ignore (with `!` negation, evaluated in order like
+// GitHub does), pull_request types, and schedule crons.
 import { Glob } from 'bun';
 
 export type CiEvent =
   // changed: null = unknown (compare failed or truncated): paths filters pass,
   // so a workflow runs rather than silently skipping.
   | { name: 'push'; branch: string; changed: string[] | null }
+  // A tag created or moved. GitHub evaluates no paths filter for tags.
+  | { name: 'push'; tag: string }
   | { name: 'pull_request'; action: 'opened' | 'synchronize' | 'reopened'; base: string; changed: string[] | null }
   | { name: 'schedule'; at: Date }
   | { name: 'workflow_dispatch' };
@@ -38,7 +40,7 @@ function matchesPatterns(value: string, patterns: string[]): boolean {
   return hit;
 }
 
-function refFilterPasses(cfg: Record<string, unknown> | null, key: 'branches', ref: string): boolean {
+function refFilterPasses(cfg: Record<string, unknown> | null, key: 'branches' | 'tags', ref: string): boolean {
   const inc = list(cfg?.[key]);
   const exc = list(cfg?.[`${key}-ignore`]);
   if (inc) return matchesPatterns(ref, inc);
@@ -60,10 +62,16 @@ export function workflowTriggered(on: unknown, ev: CiEvent): boolean {
   if (!(ev.name in o)) return false;
   const cfg = o[ev.name] ?? null;
   switch (ev.name) {
-    case 'push':
+    case 'push': {
+      const namesTags = Boolean(cfg?.tags || cfg?.['tags-ignore']);
+      // A tag runs only the workflows that name tags. GitHub would also fire a
+      // bare `push:` block (or one with only paths) for a tag; here a branch
+      // workflow never deploys whatever commit somebody tagged.
+      if ('tag' in ev) return namesTags && refFilterPasses(cfg, 'tags', ev.tag);
       // A push block that only filters tags never fires for a branch push.
-      if ((cfg?.tags || cfg?.['tags-ignore']) && !cfg?.branches && !cfg?.['branches-ignore']) return false;
+      if (namesTags && !cfg?.branches && !cfg?.['branches-ignore']) return false;
       return refFilterPasses(cfg, 'branches', ev.branch) && pathFilterPasses(cfg, ev.changed);
+    }
     case 'pull_request': {
       const types = list(cfg?.types) ?? ['opened', 'synchronize', 'reopened'];
       return types.includes(ev.action) && refFilterPasses(cfg, 'branches', ev.base) && pathFilterPasses(cfg, ev.changed);

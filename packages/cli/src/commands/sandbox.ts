@@ -112,10 +112,52 @@ const children = defineCommand({
   }),
 });
 
+/** The user-facing view of a sandbox. The API row also carries placement and
+ *  storage bookkeeping (host ids, guest IP, vsock CID, object-store buckets and
+ *  keys, snapshot capture tokens, lifecycle claims) and the env values, which
+ *  may be credentials; none of that is printed. */
+export function publicSandbox(s: any): Record<string, unknown> {
+  const pick = (...keys: string[]) => { for (const k of keys) if (s?.[k] !== undefined) return s[k]; return null; };
+  const out: Record<string, unknown> = {
+    id: pick('id'),
+    name: pick('name'),
+    state: pick('state'),
+    template: pick('templateName', 'template_name'),
+    template_id: pick('templateId', 'template_id'),
+    region: pick('region'),
+    cpu: pick('cpu'),
+    ram_mb: pick('ramMb', 'ram_mb'),
+    disk_gb: pick('diskGb', 'disk_gb'),
+    exposed_ports: pick('exposedPorts', 'exposed_ports'),
+    auto_stop_minutes: pick('autoStopMinutes', 'auto_stop_minutes'),
+    auto_archive_days: pick('autoArchiveDays', 'auto_archive_days'),
+    auto_delete_days: pick('autoDeleteDays', 'auto_delete_days'),
+    auto_resume: pick('autoResume', 'auto_resume'),
+    metadata: pick('metadata'),
+    parent_id: pick('parentId', 'parent_id'),
+    forked_from_id: pick('forkedFromId', 'forked_from_id'),
+    error: pick('errorMessage', 'error_message'),
+    backup_state: pick('backupState', 'backup_state'),
+    last_backup_at: pick('lastBackupAt', 'last_backup_at'),
+    created_at: pick('createdAt', 'created_at'),
+    started_at: pick('startedAt', 'started_at'),
+    stopped_at: pick('stoppedAt', 'stopped_at'),
+  };
+  const gpus = pick('gpus');
+  if (gpus) out.gpus = gpus;
+  const mounts = pick('volume_mounts', 'volumeMounts');
+  if (mounts) out.volume_mounts = mounts;
+  if (s?.recoverable) out.recoverable = true;
+  return out;
+}
+
 const get = defineCommand({
-  meta: { name: 'get', description: 'Show one sandbox.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id' } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}`), ctx.output)),
+  meta: { name: 'get', description: 'Show one sandbox (by id or name).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id or name' } },
+  run: handler(async (ctx, args) => {
+    const id = await resolveSandboxId(ctx, args.id);
+    render(publicSandbox(await ctx.client.get(`/v1/sandboxes/${id}`)), ctx.output);
+  }, { resourceIds: false }),
 });
 
 const create = defineCommand({
@@ -195,7 +237,7 @@ const create = defineCommand({
     }
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
     if (ctx.output === 'table' && ctx.quiet) return void process.stdout.write(sb.id + '\n');
-    render(sb, ctx.output);
+    render(publicSandbox(sb), ctx.output);
   }),
 });
 

@@ -90,3 +90,8 @@ agents:
     secrets: all
     kortix_cli: all
     skills: all
+connectors:
+  - slug: linear
+    name: Linear
+    provider: composio
+    app: linear
