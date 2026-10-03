@@ -141,6 +141,14 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		return nil, batchFailed(err)
 	}
 	defer s.abort()
+	// The apply reads head blocks one at a time, each a store round trip
+	// when cold: the directories and inode tables it walks, the blocks its
+	// small files land in. A volume's merges keep touching the same ones,
+	// so the blocks the last merge read are read ahead, all at once, while
+	// the jobs load.
+	if v, ok := g.mergeReads.Load(r.VolumeID); ok {
+		s.img.Warm(v.([]int64), 32)
+	}
 	view := volimg.NewHeadView(s.baseIdx)
 	out := &MergeComplete{CommandID: r.CommandID, VolumeID: r.VolumeID, HeadCommitID: r.Head.CommitID, CommitID: r.NewCommitID}
 	subs := make([]string, len(r.Jobs))
@@ -161,12 +169,21 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		if ins[i].err != nil {
 			return nil, jobFailed(job.JobID, ins[i].err)
 		}
+		// The side blocks this job and the next one read are read ahead
+		// while this one applies; a job's are dropped once it is done.
+		for k := i; k <= i+1 && k < len(ins); k++ {
+			if ins[k].err == nil {
+				ins[k].side.Warm(ins[k].sideReads, 32)
+			}
+		}
 		res, err := g.mergeJobSafe(ctx, s, view, job, subs[i], ins[i], given)
+		ins[i] = jobInput{}
 		if err != nil {
 			return nil, jobFailed(job.JobID, err)
 		}
 		out.Jobs = append(out.Jobs, *res)
 	}
+	g.mergeReads.Store(r.VolumeID, s.img.Reads())
 	if r.AllowUnchanged && noActions(out.Jobs) {
 		// Moving head for nothing would send every other drive mount a sync,
 		// each of which commits and merges again.
@@ -279,8 +296,11 @@ type jobInput struct {
 	b, m    *volimg.Index
 	bImg    imageAt // where the content b's entries describe lives
 	sideMap *volimg.ImageMap
-	changes []volimg.Change
-	err     error
+	side    *volimg.Layered
+	// sideReads are the side blocks the apply is going to read.
+	sideReads []int64
+	changes   []volimg.Change
+	err       error
 }
 
 // imageAt names an image by its directory and, when known, its sha.
@@ -353,26 +373,25 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 		return in
 	}
 	if in.changes, in.err = volimg.Diff(ctx, in.b, in.m); in.err == nil {
-		g.prefetchSideBlocks(ctx, s.org, in)
+		in.side = volimg.NewLayered(ctx, st, s.org, in.sideMap, 1)
+		in.sideReads = sideReads(in)
 	}
 	return in
 }
 
-// maxPrefetchBlocks bounds the side blocks one job warms ahead of its apply.
-const maxPrefetchBlocks = 64
-
-// prefetchSideBlocks warms the side blocks the apply is going to read: the
-// partial blocks at the edges of each written file's extents (a whole
-// aligned block is shared by sha and never read). The apply otherwise reads
-// them one file at a time. A failure here is left for the apply to report.
-func (g *Gateway) prefetchSideBlocks(ctx context.Context, org string, in jobInput) {
-	seen := map[volimg.SHA]bool{}
-	var shas []volimg.SHA
+// sideReads lists the side blocks the apply is going to read: the partial
+// blocks at the edges of each written file's extents (a whole aligned block
+// is shared by sha and never read). The apply otherwise reads them one file
+// at a time. Read ahead (Layered.Warm), they cost one wave per job; a
+// failure there is left for the apply to report.
+func sideReads(in jobInput) []int64 {
+	seen := map[int64]bool{}
+	var out []int64
 	add := func(off uint64) {
-		sha, _ := in.sideMap.BlockSHA(int64(off / volimg.BlockSize))
-		if !sha.IsZero() && !seen[sha] && len(shas) < maxPrefetchBlocks {
-			seen[sha] = true
-			shas = append(shas, sha)
+		i := int64(off / volimg.BlockSize)
+		if sha, _ := in.sideMap.BlockSHA(i); !sha.IsZero() && !seen[i] {
+			seen[i] = true
+			out = append(out, i)
 		}
 	}
 	for _, c := range in.changes {
@@ -391,18 +410,7 @@ func (g *Gateway) prefetchSideBlocks(ctx context.Context, org string, in jobInpu
 			}
 		}
 	}
-	var wg sync.WaitGroup
-	for _, sha := range shas {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = volimg.Safely(func() error {
-				_, err := g.cfg.Store.Get(ctx, org, sha.String())
-				return err
-			})
-		}()
-	}
-	wg.Wait()
+	return out
 }
 
 // mergeJobSafe is mergeJob with a bug it trips (the side image is guest
@@ -444,8 +452,7 @@ func (t lazyTree) Children(ctx context.Context, dir, after string, limit int) ([
 
 func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadView, job MergeJob, sub string, in jobInput, given map[string]*givenCommit) (*JobResult, error) {
 	st := g.cfg.Store
-	b, m, sideMap := in.b, in.m, in.sideMap
-	side := volimg.NewLayered(ctx, st, s.org, sideMap, 1)
+	b, m, sideMap, side := in.b, in.m, in.sideMap, in.side
 	var base *volimg.Layered
 	// The head the mount last synced to, loaded once per batch: its index
 	// on first use, its image only for a SQLite comparison.

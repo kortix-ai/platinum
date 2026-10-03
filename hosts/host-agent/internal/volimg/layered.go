@@ -13,6 +13,13 @@ import (
 // the 1 MiB block up into memory; Assign points a whole block at an existing
 // sha without moving bytes (block sharing). The gateway and the merge actor
 // apply pt-volfs changes to it, then Publish uploads what changed.
+//
+// A partial write to a stored block does not wait for the block: the bytes
+// are kept with the ranges they cover (a pending block), and the stored
+// bytes around them are read only when something reads the block or at
+// Prepare, where all of them are read at once. A merge writing hundreds of
+// small files into the free space of head blocks otherwise read each of
+// those blocks one at a time, a store round trip per block.
 type Layered struct {
 	ctx   context.Context
 	st    BlockStore
@@ -23,7 +30,14 @@ type Layered struct {
 	mu       sync.Mutex
 	dirty    map[int64][]byte
 	assigned map[int64]SHA // zero sha: hole
+	pending  map[int64]*pendingBlock
 	used     int64
+	// reads are the stored blocks read on demand, in first-read order (see
+	// Reads); warm holds blocks Warm read ahead, by sha.
+	reads   []int64
+	readSet map[int64]bool
+	warmMu  sync.Mutex
+	warm    map[SHA]*warmBlock
 
 	Fetched atomic.Int64 // blocks read from the store
 }
@@ -39,7 +53,123 @@ func NewLayered(ctx context.Context, st BlockStore, org string, base *ImageMap, 
 		limit = 1 << 30
 	}
 	return &Layered{ctx: ctx, st: st, org: org, base: base, limit: limit,
-		dirty: map[int64][]byte{}, assigned: map[int64]SHA{}}
+		dirty: map[int64][]byte{}, assigned: map[int64]SHA{}, pending: map[int64]*pendingBlock{},
+		readSet: map[int64]bool{}, warm: map[SHA]*warmBlock{}}
+}
+
+// maxReads bounds the read-ahead list one image keeps (see Reads).
+const maxReads = 128
+
+// noteRead records an on-demand read of stored block i. Callers hold l.mu.
+func (l *Layered) noteRead(i int64) {
+	if len(l.reads) < maxReads && !l.readSet[i] {
+		l.readSet[i] = true
+		l.reads = append(l.reads, i)
+	}
+}
+
+// Reads lists the stored blocks this image read on demand (at most
+// maxReads, in first-read order): the inode tables, directories and
+// bitmaps pt-volfs walked, and the blocks partial writes needed. The next
+// change to the same volume mostly reads the same places.
+func (l *Layered) Reads() []int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]int64(nil), l.reads...)
+}
+
+// warmBlock is one block read ahead.
+type warmBlock struct {
+	done chan struct{}
+	raw  []byte
+	err  error
+}
+
+// Warm reads the stored blocks at idx (as the image's base has them) in the
+// background, at most par at a time, so an on-demand read of one finds it
+// in memory or waits for the read already in flight instead of starting its
+// own. It only ever reads ahead: what a read returns is still the block its
+// sha names, checked as on demand.
+func (l *Layered) Warm(idx []int64, par int) {
+	l.warmMu.Lock()
+	var todo []*warmBlock
+	var shas []SHA
+	for _, i := range idx {
+		if len(l.warm) >= maxReads {
+			break
+		}
+		sha, _ := l.base.BlockSHA(i)
+		if sha.IsZero() || l.warm[sha] != nil {
+			continue
+		}
+		w := &warmBlock{done: make(chan struct{})}
+		l.warm[sha] = w
+		todo = append(todo, w)
+		shas = append(shas, sha)
+	}
+	l.warmMu.Unlock()
+	if len(todo) == 0 {
+		return
+	}
+	sem := make(chan struct{}, max(par, 1))
+	for k, w := range todo {
+		go func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			defer close(w.done)
+			w.err = Safely(func() error {
+				var err error
+				w.raw, err = l.st.Get(l.ctx, l.org, shas[k].String())
+				return err
+			})
+		}()
+	}
+}
+
+// pendingBlock is a block partially written over stored bytes not read yet:
+// buf holds the written bytes at their offsets, spans (sorted, disjoint, not
+// touching) say which bytes those are, and sha names the stored bytes under
+// the rest.
+type pendingBlock struct {
+	buf   []byte
+	spans []span
+	sha   SHA
+}
+
+type span struct{ lo, hi int64 }
+
+// add records [lo, hi) as written.
+func (pb *pendingBlock) add(lo, hi int64) {
+	out := pb.spans[:0:0]
+	i := 0
+	for ; i < len(pb.spans) && pb.spans[i].hi < lo; i++ {
+		out = append(out, pb.spans[i])
+	}
+	for ; i < len(pb.spans) && pb.spans[i].lo <= hi; i++ {
+		lo, hi = min(lo, pb.spans[i].lo), max(hi, pb.spans[i].hi)
+	}
+	out = append(out, span{lo, hi})
+	pb.spans = append(out, pb.spans[i:]...)
+}
+
+// covers reports whether [lo, hi) was written whole.
+func (pb *pendingBlock) covers(lo, hi int64) bool {
+	for _, s := range pb.spans {
+		if s.lo <= lo && hi <= s.hi {
+			return true
+		}
+	}
+	return false
+}
+
+// fill completes buf with the stored bytes outside the written spans.
+func (pb *pendingBlock) fill(raw []byte) {
+	at := int64(0)
+	for _, s := range pb.spans {
+		copy(pb.buf[at:s.lo], raw[at:s.lo])
+		at = s.hi
+	}
+	copy(pb.buf[at:], raw[at:])
 }
 
 // Size is the image size in bytes.
@@ -56,7 +186,24 @@ func (l *Layered) Store() BlockStore { return l.st }
 
 func (l *Layered) fetch(sha SHA) ([]byte, error) {
 	l.Fetched.Add(1)
-	raw, err := l.st.Get(l.ctx, l.org, sha.String())
+	l.warmMu.Lock()
+	w := l.warm[sha]
+	l.warmMu.Unlock()
+	var raw []byte
+	var err error
+	if w != nil {
+		select {
+		case <-w.done:
+		case <-l.ctx.Done():
+			return nil, l.ctx.Err()
+		}
+		raw, err = w.raw, w.err
+	}
+	if w == nil || err != nil {
+		// Not read ahead, or the read ahead failed: read it now, and
+		// report this read's own error.
+		raw, err = l.st.Get(l.ctx, l.org, sha.String())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -86,8 +233,51 @@ func (l *Layered) blockSource(i int64) ([]byte, SHA) {
 func (l *Layered) CurrentSHA(i int64) (sha SHA, dirty bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if _, ok := l.pending[i]; ok {
+		return SHA{}, true
+	}
 	b, s := l.blockSource(i)
 	return s, b != nil
+}
+
+// settle reads the stored bytes of pending block i and makes it an ordinary
+// copied-up block. Writes landing while the read runs are kept.
+func (l *Layered) settle(i int64) error {
+	l.mu.Lock()
+	pb := l.pending[i]
+	l.mu.Unlock()
+	if pb == nil {
+		return nil
+	}
+	raw, err := l.fetch(pb.sha)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pending[i] != pb { // settled meanwhile, or replaced by Assign
+		return nil
+	}
+	pb.fill(raw)
+	l.dirty[i] = pb.buf
+	delete(l.pending, i)
+	delete(l.assigned, i)
+	return nil
+}
+
+// settleAll settles every pending block, reading them concurrently.
+func (l *Layered) settleAll(ctx context.Context) error {
+	l.mu.Lock()
+	idx := make([]int64, 0, len(l.pending))
+	for i := range l.pending {
+		idx = append(idx, i)
+	}
+	l.mu.Unlock()
+	g, _ := newGroup(ctx, 32)
+	for _, i := range idx {
+		g.Go(func() error { return l.settle(i) })
+	}
+	return g.Wait()
 }
 
 // ReadAt reads image bytes. Holes read as zeros.
@@ -101,7 +291,24 @@ func (l *Layered) ReadAt(p []byte, off int64) (int, error) {
 		bo := (off + int64(n)) % BlockSize
 		want := min(int64(len(p)-n), BlockSize-bo)
 		l.mu.Lock()
+		if pb := l.pending[i]; pb != nil {
+			if pb.covers(bo, bo+want) {
+				copy(p[n:n+int(want)], pb.buf[bo:bo+want])
+				l.mu.Unlock()
+				n += int(want)
+				continue
+			}
+			l.noteRead(i)
+			l.mu.Unlock()
+			if err := l.settle(i); err != nil {
+				return n, err
+			}
+			continue
+		}
 		b, s := l.blockSource(i)
+		if b == nil && !s.IsZero() {
+			l.noteRead(i)
+		}
 		if b != nil {
 			copy(p[n:n+int(want)], b[bo:bo+want])
 			l.mu.Unlock()
@@ -132,6 +339,12 @@ func (l *Layered) WriteAt(p []byte, off int64) (int, error) {
 		i := (off + int64(n)) / BlockSize
 		bo := (off + int64(n)) % BlockSize
 		want := min(int64(len(p)-n), BlockSize-bo)
+		if ok, err := l.writePending(i, bo, p[n:n+int(want)]); err != nil {
+			return n, err
+		} else if ok {
+			n += int(want)
+			continue
+		}
 		buf, err := l.writable(i, bo == 0 && want == BlockSize)
 		if err != nil {
 			return n, err
@@ -144,9 +357,47 @@ func (l *Layered) WriteAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+// writePending writes p at bo of block i without reading the block, when
+// the block is stored and only partly written (see Layered). ok=false: the
+// block is in memory already, a hole, or overwritten whole.
+func (l *Layered) writePending(i, bo int64, p []byte) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	pb := l.pending[i]
+	if pb == nil {
+		if int64(len(p)) == BlockSize {
+			return false, nil
+		}
+		b, s := l.blockSource(i)
+		if b != nil || s.IsZero() {
+			return false, nil
+		}
+		if l.used+BlockSize > l.limit {
+			return false, ErrScratchFull
+		}
+		pb = &pendingBlock{buf: make([]byte, BlockSize), sha: s}
+		l.pending[i] = pb
+		l.used += BlockSize
+	}
+	copy(pb.buf[bo:], p)
+	pb.add(bo, bo+int64(len(p)))
+	if len(pb.spans) == 1 && pb.spans[0] == (span{0, BlockSize}) {
+		// Written whole after all: nothing stored is left to read.
+		l.dirty[i] = pb.buf
+		delete(l.pending, i)
+		delete(l.assigned, i)
+	}
+	return true, nil
+}
+
 // writable returns the in-memory buffer of block i, copying it up first
 // unless the caller overwrites it whole.
 func (l *Layered) writable(i int64, whole bool) ([]byte, error) {
+	if !whole {
+		if err := l.settle(i); err != nil {
+			return nil, err
+		}
+	}
 	l.mu.Lock()
 	if b, ok := l.dirty[i]; ok {
 		l.mu.Unlock()
@@ -156,6 +407,9 @@ func (l *Layered) writable(i int64, whole bool) ([]byte, error) {
 	if l.used+BlockSize > l.limit {
 		l.mu.Unlock()
 		return nil, ErrScratchFull
+	}
+	if !whole && !s.IsZero() {
+		l.noteRead(i)
 	}
 	l.mu.Unlock()
 	buf := make([]byte, BlockSize)
@@ -184,6 +438,10 @@ func (l *Layered) Assign(i int64, sha SHA) {
 	defer l.mu.Unlock()
 	if _, ok := l.dirty[i]; ok {
 		delete(l.dirty, i)
+		l.used -= BlockSize
+	}
+	if _, ok := l.pending[i]; ok {
+		delete(l.pending, i)
 		l.used -= BlockSize
 	}
 	l.assigned[i] = sha
@@ -230,6 +488,9 @@ type PublishStats struct {
 // so the caller uploads them all in one parallel wave (see UploadAll).
 func (l *Layered) Prepare(ctx context.Context, dir string) (*ImageMap, string, []Upload, PublishStats, error) {
 	var st PublishStats
+	if err := l.settleAll(ctx); err != nil {
+		return nil, "", nil, st, err
+	}
 	l.mu.Lock()
 	type dblk struct {
 		i int64
