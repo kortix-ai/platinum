@@ -62,6 +62,7 @@ type volSyncRun struct {
 	cancel    context.CancelFunc
 	again     bool // another sync arrived while this one ran
 	ended     bool // the sandbox's delete cancelled it
+	cut       bool // a stop cancelled it to snapshot the mount (volCutSync)
 }
 
 // volSyncMaxPasses bounds one run under a steady stream of head moves; a
@@ -116,13 +117,18 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	for pass := 1; ; pass++ {
 		res, err = volSync(ctx, p.SandboxID, p.MountID)
 		volSyncMu.Lock()
-		again := run.again && !run.ended && pass < volSyncMaxPasses
+		again := run.again && !run.ended && !run.cut && pass < volSyncMaxPasses
 		run.again = false
-		ended := run.ended
+		ended, cut := run.ended, run.cut
 		volSyncMu.Unlock()
 		if ended {
 			// The delete commits and closes the mount itself.
 			return map[string]any{"skipped": "sandbox_deleting"}, nil
+		}
+		if cut {
+			// A stop is snapshotting the mount; what this sync applied is
+			// recorded, and the resume (or the next head move) goes on.
+			return map[string]any{"skipped": "sandbox_stopping"}, nil
 		}
 		if !again {
 			break
@@ -218,6 +224,19 @@ func volCancelSyncs(sandboxID string) bool {
 		}
 	}
 	return found
+}
+
+// volCutSync cancels the sync running on mountID, for a stop that waited
+// for it past a chunk boundary: a sync must never apply across the stop's
+// freeze and commit, which then carried copies it had not recorded yet as the
+// mount's own changes (a tree another mount had moved away stayed on this one).
+func volCutSync(mountID string) {
+	volSyncMu.Lock()
+	defer volSyncMu.Unlock()
+	if r := volSyncRuns[mountID]; r != nil {
+		r.cut = true
+		r.cancel()
+	}
 }
 
 // volMountEnded reports whether the mount no longer serves this sandbox's

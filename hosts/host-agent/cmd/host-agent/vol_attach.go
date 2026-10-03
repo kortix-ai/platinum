@@ -1147,6 +1147,20 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 		// guest unmount and remount left a memory image with the volume
 		// unmounted, and every resume of it ran on with the guest writing
 		// into an empty directory while the mount read as mounted.
+		if !m.ReadOnly {
+			// Nor a drive sync: one still writing head's files into the guest
+			// when the freeze switched the epoch left copies in the stop's
+			// commit it had not recorded, which then read as this mount's
+			// own changes for good. The sync stops at its next chunk (or is
+			// cut), and none starts until the snapshot is taken.
+			opRelease, ok := volMountOpWithin(m.MountID, volStopGateWait, volStopSyncGrace)
+			if !ok {
+				log.Printf("[host-agent] %s: volume %s is mid-sync at stop; its memory image will not be resumed", sandboxID, m.MountID)
+				s.notFrozen[m.MountID] = true
+				continue
+			}
+			s.gates = append(s.gates, opRelease)
+		}
 		release, ok := volPullGateWithin(m.MountID, volStopGateWait)
 		if !ok {
 			log.Printf("[host-agent] %s: volume %s is mid-pull at stop; its memory image will not be resumed", sandboxID, m.MountID)
@@ -1187,6 +1201,10 @@ func volCurrentMount(c *vold.Client, m vold.MountInfo) (vold.MountInfo, bool) {
 
 // volStopGateWait bounds how long a stop waits for a mount's pull.
 var volStopGateWait = 20 * time.Second
+
+// volStopSyncGrace is how long a stop lets a running drive sync reach its
+// next chunk before cancelling it.
+var volStopSyncGrace = 3 * time.Second
 
 // release lets pulls of the stopped mounts run again, once the
 // snapshot is taken or the stop abandoned.
