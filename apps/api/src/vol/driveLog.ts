@@ -17,6 +17,13 @@
 // log and the path's version per the log is not the one the writer based its
 // change on: two writers raced, and only the merge may decide. A contested
 // entry is recorded (so a retry stays idempotent) but never served.
+//
+// Besides file puts and deletes the log carries a file's move (mv: path is
+// where it went, srcPath where it was) and an empty folder made (mkdir) or
+// removed (rmdir). A move is checked at both of its paths. Every entry is
+// also contested when another mount removed one of its parent folders, or
+// put a file where one of them should be; an rmdir is contested when another
+// mount has logged something still present inside the folder.
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -42,7 +49,18 @@ const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body })
 const bad = (msg: string): HostReply => ({ status: 400, body: { error: msg, code: 'invalid_request' } });
 const deny = (msg: string): HostReply => ({ status: 403, body: { error: msg, code: 'forbidden' } });
 
-export type DriveLogEntryIn = { path: string; op: 'put' | 'del'; vid: string; baseVid: string; size: number };
+export type DriveLogOp = 'put' | 'del' | 'mv' | 'mkdir' | 'rmdir';
+const LOG_OPS: readonly string[] = ['put', 'del', 'mv', 'mkdir', 'rmdir'];
+/**
+ * One change. put/mkdir: vid is the new version, baseVid the path's version
+ * in the writer's base ('' none). del/rmdir: baseVid is the version removed.
+ * mv: the file at srcPath (version srcBaseVid) moved to path, where it is
+ * version vid; baseVid is what path held before ('' nothing).
+ */
+export type DriveLogEntryIn = {
+  path: string; op: DriveLogOp; vid: string; baseVid: string; size: number;
+  srcPath?: string; srcBaseVid?: string;
+};
 export type DriveLogCommit = { commitId: string; imageSha: string; indexSha: string; sizeBytes: number };
 
 /** A path as the log keys it: relative, no leading slash, no '.' or '..' parts. */
@@ -75,19 +93,88 @@ export function parseAppend(body: any): { commit: DriveLogCommit; entries: Drive
   for (const [i, e] of body.entries.entries()) {
     if (!e || typeof e !== 'object') return `entries[${i}] must be an object`;
     if (!validLogPath(e.path)) return `entries[${i}].path must be relative, without '.' or '..' parts`;
-    if (e.op !== 'put' && e.op !== 'del') return `entries[${i}].op must be put or del`;
+    if (!LOG_OPS.includes(e.op)) return `entries[${i}].op must be one of ${LOG_OPS.join(', ')}`;
     const vid = e.vid ?? '';
     const baseVid = e.baseVid ?? '';
     if (!str(vid, MAX_VID) || !str(baseVid, MAX_VID)) return `entries[${i}].vid and baseVid must be strings`;
     const size = Number(e.size ?? 0);
     if (!Number.isSafeInteger(size) || size < 0) return `entries[${i}].size must be a non-negative integer`;
-    entries.push({ path: e.path, op: e.op, vid, baseVid, size });
+    const out: DriveLogEntryIn = { path: e.path, op: e.op, vid, baseVid, size };
+    if (e.op === 'mv') {
+      if (!validLogPath(e.srcPath) || e.srcPath === e.path) return `entries[${i}].srcPath must be another relative path`;
+      const srcBaseVid = e.srcBaseVid ?? '';
+      if (!str(srcBaseVid, MAX_VID) || !srcBaseVid) return `entries[${i}].srcBaseVid is required for mv`;
+      out.srcPath = e.srcPath;
+      out.srcBaseVid = srcBaseVid;
+    }
+    entries.push(out);
   }
   return { commit: { commitId: c.commitId, imageSha: c.imageSha, indexSha: c.indexSha, sizeBytes }, entries };
 }
 
-/** A path's state per the log's served (non-contested) rows. */
-export type PathState = { current: string; writers: Set<string> };
+/**
+ * A path's state per the log's served (non-contested) rows: its version
+ * ('' absent) and whether that is a folder.
+ */
+export type PathState = { current: string; writers: Set<string>; dir?: boolean };
+
+/** Every proper ancestor of a log path, nearest first. */
+export function ancestorsOf(p: string): string[] {
+  const out: string[] = [];
+  for (let i = p.lastIndexOf('/'); i > 0; i = p.lastIndexOf('/', i - 1)) out.push(p.slice(0, i));
+  return out;
+}
+
+/** The paths an entry changes: a move's two, else its own. */
+export function entryPaths(e: DriveLogEntryIn): string[] {
+  return e.op === 'mv' && e.srcPath ? [e.srcPath, e.path] : [e.path];
+}
+
+/** Moves a served row's effect onto the path states. */
+export function applyServed(paths: Map<string, PathState>, mountId: string,
+  r: { path: string; op: string; vid: string; srcPath?: string | null }) {
+  const at = (p: string) => {
+    let st = paths.get(p);
+    if (!st) { st = { current: '', writers: new Set() }; paths.set(p, st); }
+    st.writers.add(mountId);
+    return st;
+  };
+  const st = at(r.path);
+  switch (r.op) {
+    case 'put': st.current = r.vid; st.dir = false; break;
+    case 'mkdir': st.current = r.vid; st.dir = true; break;
+    case 'mv': {
+      st.current = r.vid; st.dir = false;
+      if (r.srcPath) { const s = at(r.srcPath); s.current = ''; s.dir = false; }
+      break;
+    }
+    default: st.current = ''; st.dir = false; // del, rmdir
+  }
+}
+
+/**
+ * Whether an entry races another mount's served entries: at its own paths
+ * (the version there is not the one it was based on), at a parent folder
+ * (removed, or a file now), or, for an rmdir, inside the folder (something
+ * another mount logged there is still present).
+ */
+export function contestedBy(paths: Map<string, PathState>, mountId: string, e: DriveLogEntryIn): boolean {
+  const other = (st: PathState | undefined) => !!st && [...st.writers].some((w) => w !== mountId);
+  const at = (p: string, base: string) => { const st = paths.get(p); return other(st) && st!.current !== base; };
+  if (at(e.path, e.baseVid)) return true;
+  if (e.op === 'mv' && at(e.srcPath!, e.srcBaseVid!)) return true;
+  for (const p of entryPaths(e)) {
+    for (const a of ancestorsOf(p)) {
+      const st = paths.get(a);
+      if (other(st) && (st!.current === '' || !st!.dir)) return true;
+    }
+  }
+  if (e.op === 'rmdir') {
+    const pre = `${e.path}/`;
+    for (const [p, st] of paths) if (p.startsWith(pre) && other(st) && st.current !== '') return true;
+  }
+  return false;
+}
 
 export type PlannedRow = { seq: number; opId: string; entry: DriveLogEntryIn; contested: boolean };
 
@@ -108,18 +195,12 @@ export function planAppend(args: {
     const opId = `${args.commitId}:${entry.path}`;
     const had = args.existing.get(opId);
     if (had !== undefined) { seqs.push(had); continue; }
-    let st = args.paths.get(entry.path);
-    if (!st) { st = { current: '', writers: new Set() }; args.paths.set(entry.path, st); }
-    const otherWriter = [...st.writers].some((w) => w !== args.mountId);
-    const contested = otherWriter && st.current !== entry.baseVid;
+    const contested = contestedBy(args.paths, args.mountId, entry);
     next += 1;
     rows.push({ seq: next, opId, entry, contested });
     seqs.push(next);
     args.existing.set(opId, next);
-    if (!contested) {
-      st.current = entry.op === 'put' ? entry.vid : '';
-      st.writers.add(args.mountId);
-    }
+    if (!contested) applyServed(args.paths, args.mountId, entry);
   }
   return { seqs, rows };
 }
@@ -154,28 +235,33 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   const res = await db.transaction(async (tx: Tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol_drive_log:${v.id}`}))`);
     const opIds = [...new Set(entries.map((e) => `${commit.commitId}:${e.path}`))];
-    const paths = [...new Set(entries.map((e) => e.path))];
+    // Each entry's paths and their parent folders; an rmdir's folder contents
+    // are read below.
+    const paths = [...new Set(entries.flatMap((e) => entryPaths(e).flatMap((p) => [p, ...ancestorsOf(p)])))];
+    const dirs = [...new Set(entries.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
     const existing = new Map<string, number>();
     for (const r of await tx.select({ opId: volumeDriveLog.opId, seq: volumeDriveLog.seq }).from(volumeDriveLog)
       .where(and(eq(volumeDriveLog.volumeId, v.id), inArray(volumeDriveLog.opId, opIds)))) existing.set(r.opId, Number(r.seq));
     const top = await maxSeq(v.id, tx);
     const state = new Map<string, PathState>();
-    const served = await tx.select({ path: volumeDriveLog.path, op: volumeDriveLog.op, vid: volumeDriveLog.vid, mountId: volumeDriveLog.mountId })
+    // A move's row is keyed by where it went: one from a path is found by
+    // src_path.
+    const inDirs = dirs.length
+      ? sql` OR ${sql.join(dirs.map((d) => sql`starts_with(${volumeDriveLog.path}, ${d}) OR starts_with(${volumeDriveLog.srcPath}, ${d})`), sql` OR `)}`
+      : sql``;
+    const served = await tx.select({ path: volumeDriveLog.path, op: volumeDriveLog.op, vid: volumeDriveLog.vid, srcPath: volumeDriveLog.srcPath, mountId: volumeDriveLog.mountId })
       .from(volumeDriveLog)
-      .where(and(eq(volumeDriveLog.volumeId, v.id), inArray(volumeDriveLog.path, paths), eq(volumeDriveLog.contested, false)))
+      .where(and(eq(volumeDriveLog.volumeId, v.id), eq(volumeDriveLog.contested, false),
+        sql`(${inArray(volumeDriveLog.path, paths)} OR (${volumeDriveLog.srcPath} <> '' AND ${inArray(volumeDriveLog.srcPath, paths)})${inDirs})`))
       .orderBy(volumeDriveLog.seq);
-    for (const r of served) {
-      const st = state.get(r.path) ?? { current: '', writers: new Set<string>() };
-      st.current = r.op === 'put' ? r.vid : '';
-      st.writers.add(r.mountId);
-      state.set(r.path, st);
-    }
+    for (const r of served) applyServed(state, r.mountId, r);
     const plan = planAppend({ mountId, commitId: commit.commitId, entries, existing, maxSeq: top, paths: state });
     for (let i = 0; i < plan.rows.length; i += 500) {
       await tx.insert(volumeDriveLog).values(plan.rows.slice(i, i + 500).map((p) => ({
         volumeId: v.id, seq: p.seq, opId: p.opId, path: p.entry.path, op: p.entry.op,
         commitId: commit.commitId, imageSha: commit.imageSha, indexSha: commit.indexSha, commitSizeBytes: commit.sizeBytes,
         vid: p.entry.vid, baseVid: p.entry.baseVid, fileSize: p.entry.size, mountId, contested: p.contested,
+        srcPath: p.entry.srcPath ?? '', srcBaseVid: p.entry.srcBaseVid ?? '',
       })));
     }
     const fresh = plan.rows.filter((p) => !p.contested);
@@ -246,6 +332,7 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   const last = more ? Number(page[page.length - 1].seq) : Math.max(after, await maxSeq(volumeId));
   const entries = page.filter((r: typeof volumeDriveLog.$inferSelect) => !r.contested && r.mountId !== mountId).map((r: typeof volumeDriveLog.$inferSelect) => ({
     seq: Number(r.seq), path: r.path, op: r.op, vid: r.vid, baseVid: r.baseVid, size: Number(r.fileSize), mountId: r.mountId,
+    ...(r.op === 'mv' ? { srcPath: r.srcPath, srcBaseVid: r.srcBaseVid } : {}),
     commit: { commitId: r.commitId, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.commitSizeBytes) },
   }));
   return ok({ entries, last, more });
