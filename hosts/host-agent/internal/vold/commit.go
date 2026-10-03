@@ -362,9 +362,10 @@ func (m *Mount) probeGuest() {
 }
 
 // driveMergesInFlight is how many of a drive mount's side commits may wait
-// for their merge before its background commits wait too: one merging and
-// one queued behind it keep the merge busy without letting a queue build.
-const driveMergesInFlight = 2
+// for their merge before its background commits wait too. One: what the
+// guest writes while it merges goes into the next commit, so a busy mount's
+// commits grow with the merge's pace instead of queueing behind it.
+const driveMergesInFlight = 1
 
 // mergeBehind reports whether a drive mount's background commits wait for
 // its merges (see driveMergesInFlight).
