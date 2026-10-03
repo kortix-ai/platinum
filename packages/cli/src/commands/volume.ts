@@ -755,6 +755,52 @@ function mountOp(op: 'commit' | 'pull' | 'status', description: string) {
   });
 }
 
+// ── publish and wait: hand a volume's state from one sandbox to another ─────
+
+const publish = defineCommand({
+  meta: { name: 'publish', description: 'Commit every read/write mount of a volume (or --mount) and print the commit a reader waits for.' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id' },
+    mount: { type: 'string', description: 'Only this mount (vm_ id)' },
+  },
+  run: handler(async (ctx, args) => {
+    const v = await vol(ctx, volumeArg(args.name));
+    const r = await call(() => v.commit({ mountId: args.mount ? String(args.mount) : undefined }));
+    note(ctx, paint.green('✓') + ` published ${v.name}: ${r.commit_id} (${r.commits.length} mount${r.commits.length === 1 ? '' : 's'} committed)`);
+    if (ctx.output === 'table') process.stdout.write(`${r.commit_id}\n`);
+    else emit(ctx, r);
+  }, { resourceIds: false }),
+});
+
+const wait = defineCommand({
+  meta: { name: 'wait', description: 'Wait until a mount (or every mount) of a volume shows a commit: `pt vol wait NAME COMMIT`, or `pt vol wait COMMIT [path]` inside a sandbox.' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id (inside a sandbox: the commit id)' },
+    commit: { type: 'positional', required: false, description: 'Commit id from `pt vol publish` (inside a sandbox: the mount path)' },
+    mount: { type: 'string', description: 'Only this mount (vm_ id)' },
+    timeout: { type: 'string', description: 'Seconds to wait (default 60)' },
+  },
+  run: async (c: { args: any }) => {
+    const first = String(c.args.name);
+    if (/^vc_/.test(first) && existsSync(IN_SANDBOX_MARKER)) {
+      const r = spawnSync('pt-vol', ['wait', ...(c.args.timeout ? ['--timeout', String(c.args.timeout)] : []), first, ...(c.args.commit ? [String(c.args.commit)] : [])], { stdio: 'inherit' });
+      if (r.error) throw new CliError(`pt-vol is not available in this sandbox (${(r.error as Error).message})`, "the sandbox's in-VM agent predates volumes; rebuild the template");
+      process.exit(r.status ?? 1);
+    }
+    return handler(async (ctx) => {
+      if (!c.args.commit) throw new CliError('expected a volume and a commit id', 'pt vol wait NAME vc_…');
+      const timeout = c.args.timeout == null ? 60 : Number(c.args.timeout);
+      if (!Number.isFinite(timeout) || timeout < 0) throw new CliError('--timeout is a number of seconds');
+      const v = await vol(ctx, volumeArg(first));
+      const r = await call(() => v.waitFor(String(c.args.commit), { mountId: c.args.mount ? String(c.args.mount) : undefined, timeout }));
+      note(ctx, paint.green('✓') + ` ${r.commit_id} applied on ${r.mounts.length} mount${r.mounts.length === 1 ? '' : 's'}`);
+      emit(ctx, r);
+    }, { resourceIds: false })(c);
+  },
+});
+
 const attach = defineCommand({
   meta: { name: 'attach', description: 'Mount a volume into a running sandbox: `pt vol attach SANDBOX_ID NAME:/mount[:ro][:subdir=/path]`.' },
   args: {
@@ -798,7 +844,7 @@ export const volumeCommand = defineCommand({
   subCommands: {
     create, list, info, mounts, delete: del, rename, mode, limits,
     ls, cat, stat, cp, mv, rm,
-    attach, detach,
+    attach, detach, publish, wait,
     log, tag, restore, fork,
     commit: mountOp('commit', 'Commit a mount now and wait until durable (inside a sandbox).'),
     pull: mountOp('pull', 'Commit, then switch a mount to the latest head (inside a sandbox).'),
