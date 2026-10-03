@@ -351,3 +351,101 @@ func TestLogAppliedRecordsSurviveARestartAndExpire(t *testing.T) {
 		t.Fatalf("expired records left on disk: %v", err)
 	}
 }
+
+// A copy record not yet in place (a sync staged its copy, the rename is still
+// to come) never replaces the record of a copy already in place at the path:
+// when the rename was refused because another applier's copy got there first,
+// that copy, still in place, matched no record and committed as the mount's
+// own write. Both go to the index until the new copy lands (then it takes
+// the path) or a commit settles the path.
+func TestPlacedAdoptionRecordIsNotReplacedByAnUnplacedOne(t *testing.T) {
+	const vid = "01J0000000000000000000000A"
+	logCopy := AdoptEntry{Path: "d/f.bin", Vid: vid, Size: 3, MtimeMs: 7, Ino: 21, LogAt: time.Now().UnixMilli()}
+	syncCopy := AdoptEntry{Path: "d/f.bin", Vid: vid, Size: 3, MtimeMs: 7, Ino: 22}
+	recs := func(m *Mount) (placed, waiting []AdoptEntry) {
+		for _, e := range m.adoptSnapshot() {
+			if e.PlacedAt > 0 {
+				placed = append(placed, e)
+			} else {
+				waiting = append(waiting, e)
+			}
+		}
+		return placed, waiting
+	}
+
+	t.Run("refused rename leaves the placed record", func(t *testing.T) {
+		m := newTestMount(t, 4*BlockSize)
+		m.Adopt([]AdoptEntry{logCopy})
+		m.Placed([]AdoptEntry{logCopy})
+		m.Adopt([]AdoptEntry{syncCopy}) // its rename is then refused: no Placed
+		placed, waiting := recs(m)
+		if len(placed) != 1 || placed[0].Ino != 21 || len(waiting) != 1 || waiting[0].Ino != 22 {
+			t.Fatalf("placed %+v waiting %+v, want the log's copy in place and the sync's waiting", placed, waiting)
+		}
+		if !m.carrierWanted(1 << 62) {
+			t.Fatal("the placed copy must still count for a removal")
+		}
+		// Both survive a restart, in the same roles.
+		m.adoptMu.Lock()
+		m.adopt, m.adoptNext = nil, nil
+		m.adoptMu.Unlock()
+		adoptStash.Delete(m.adoptStashKey())
+		m.takeAdoptStash()
+		if p2, w2 := recs(m); len(p2) != 1 || p2[0].Ino != 21 || len(w2) != 1 || w2[0].Ino != 22 {
+			t.Fatalf("after a restart: placed %+v waiting %+v", p2, w2)
+		}
+		// A commit that indexed the path settles both.
+		m.adoptSettled(m.adoptSnapshot(), []string{"d/f.bin"})
+		if all := m.adoptSnapshot(); len(all) != 0 {
+			t.Fatalf("records left after settling: %+v", all)
+		}
+	})
+
+	t.Run("the new copy lands and takes the path", func(t *testing.T) {
+		m := newTestMount(t, 4*BlockSize)
+		m.Adopt([]AdoptEntry{logCopy})
+		m.Placed([]AdoptEntry{logCopy})
+		m.Adopt([]AdoptEntry{syncCopy})
+		m.Placed([]AdoptEntry{syncCopy})
+		placed, waiting := recs(m)
+		if len(placed) != 1 || placed[0].Ino != 22 || len(waiting) != 0 {
+			t.Fatalf("placed %+v waiting %+v, want only the sync's copy, in place", placed, waiting)
+		}
+		if got := m.LogApplied(); len(got) != 1 || got[0].Ino != 21 {
+			t.Fatalf("log records %+v: the log's own record must stay", got)
+		}
+	})
+
+	t.Run("a commit that saw only the old record leaves the new one", func(t *testing.T) {
+		m := newTestMount(t, 4*BlockSize)
+		m.Adopt([]AdoptEntry{logCopy})
+		m.Placed([]AdoptEntry{logCopy})
+		sent := m.adoptSnapshot()
+		m.Adopt([]AdoptEntry{syncCopy})
+		m.adoptSettled(sent, []string{"d/f.bin"})
+		if all := m.adoptSnapshot(); len(all) != 1 || all[0].Ino != 22 {
+			t.Fatalf("records %+v, want the sync's copy alone", all)
+		}
+	})
+
+	t.Run("concurrent", func(t *testing.T) {
+		m := newTestMount(t, 4*BlockSize)
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for k := 0; k < 200; k++ {
+					m.Adopt([]AdoptEntry{logCopy})
+					m.Placed([]AdoptEntry{logCopy})
+					m.Adopt([]AdoptEntry{syncCopy})
+					_ = m.adoptSnapshot()
+					if k%7 == 0 {
+						m.adoptSettled(m.adoptSnapshot(), []string{"d/f.bin"})
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	})
+}

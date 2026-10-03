@@ -158,6 +158,11 @@ type Mount struct {
 	// commit indexes them (see AdoptEntry).
 	adoptMu sync.Mutex
 	adopt   map[string]AdoptEntry
+	// adoptNext: a copy record not yet in place for a path whose record in
+	// adopt is (PlacedAt set). It waits here until its rename is reported
+	// (Placed promotes it) or a commit settles the path; meanwhile both go
+	// to the index, which adopts whichever copy the guest holds.
+	adoptNext map[string]AdoptEntry
 	// logRecs: the adopted copies and removals the drive change log made, by
 	// path, kept past the commit that settles their adoption (see logRecFile).
 	logRecs map[string]AdoptEntry
@@ -728,7 +733,7 @@ func (m *Mount) Adopt(entries []AdoptEntry) {
 	}
 	logged := false
 	for _, e := range entries {
-		m.adopt[e.Path] = e
+		m.adoptLocked(e)
 		if e.LogAt > 0 {
 			if m.logRecs == nil {
 				m.logRecs = map[string]AdoptEntry{}
@@ -741,6 +746,38 @@ func (m *Mount) Adopt(entries []AdoptEntry) {
 	if logged {
 		m.pruneLogRecsLocked(time.Now())
 		m.saveLogRecsLocked()
+	}
+}
+
+// adoptLocked records e for its path. A copy record not yet in place never
+// replaces one already in place: the copy it names may never land (its
+// guarded rename refused because another applier's copy is there now), and
+// that copy, still in place, would then match no record and commit as the
+// mount's own write. It waits in adoptNext instead. A removal (Gone) and a
+// placed record (restored from disk or a stash) take the path as before.
+func (m *Mount) adoptLocked(e AdoptEntry) {
+	cur, ok := m.adopt[e.Path]
+	switch {
+	case ok && sameAdopt(cur, e):
+		if e.PlacedAt > cur.PlacedAt {
+			m.adopt[e.Path] = e
+		}
+	case ok && cur.PlacedAt > 0 && e.PlacedAt == 0 && !e.Gone:
+		if m.adoptNext == nil {
+			m.adoptNext = map[string]AdoptEntry{}
+		}
+		m.adoptNext[e.Path] = e
+	default:
+		if ok && cur.PlacedAt == 0 && !cur.Gone && e.PlacedAt > 0 {
+			// Restored out of order: the unplaced one waits behind it.
+			if m.adoptNext == nil {
+				m.adoptNext = map[string]AdoptEntry{}
+			}
+			m.adoptNext[e.Path] = cur
+		} else {
+			delete(m.adoptNext, e.Path)
+		}
+		m.adopt[e.Path] = e
 	}
 }
 
@@ -862,11 +899,7 @@ func (m *Mount) saveAdoptLocked() {
 		_ = os.Remove(p)
 		return
 	}
-	out := make([]AdoptEntry, 0, len(m.adopt))
-	for _, e := range m.adopt {
-		out = append(out, e)
-	}
-	b, err := json.Marshal(out)
+	b, err := json.Marshal(m.adoptAllLocked())
 	if err == nil {
 		err = writeFile(p, b)
 	}
@@ -894,8 +927,17 @@ func (m *Mount) loadAdopt() []AdoptEntry {
 func (m *Mount) adoptSnapshot() []AdoptEntry {
 	m.adoptMu.Lock()
 	defer m.adoptMu.Unlock()
-	out := make([]AdoptEntry, 0, len(m.adopt))
+	return m.adoptAllLocked()
+}
+
+// adoptAllLocked lists every record, the ones in place first, then the
+// copies waiting behind them (a path can appear twice).
+func (m *Mount) adoptAllLocked() []AdoptEntry {
+	out := make([]AdoptEntry, 0, len(m.adopt)+len(m.adoptNext))
 	for _, e := range m.adopt {
+		out = append(out, e)
+	}
+	for _, e := range m.adoptNext {
 		out = append(out, e)
 	}
 	return out
@@ -907,15 +949,30 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 	if len(paths) == 0 {
 		return
 	}
-	byPath := make(map[string]AdoptEntry, len(sent))
+	byPath := make(map[string][]AdoptEntry, len(sent))
 	for _, e := range sent {
-		byPath[e.Path] = e
+		byPath[e.Path] = append(byPath[e.Path], e)
+	}
+	wasSent := func(cur AdoptEntry) bool {
+		for _, e := range byPath[cur.Path] {
+			if sameAdopt(cur, e) {
+				return true
+			}
+		}
+		return false
 	}
 	m.adoptMu.Lock()
 	defer m.adoptMu.Unlock()
 	for _, p := range paths {
-		if cur, ok := m.adopt[p]; ok && sameAdopt(cur, byPath[p]) {
+		if cur, ok := m.adoptNext[p]; ok && wasSent(cur) {
+			delete(m.adoptNext, p)
+		}
+		if cur, ok := m.adopt[p]; ok && wasSent(cur) {
 			delete(m.adopt, p)
+			if next, ok := m.adoptNext[p]; ok {
+				m.adopt[p] = next // a newer copy the commit did not see
+				delete(m.adoptNext, p)
+			}
 		}
 	}
 	m.saveAdoptLocked()
@@ -941,6 +998,12 @@ func (m *Mount) Placed(entries []AdoptEntry) {
 		if cur, ok := m.adopt[e.Path]; ok && cur.PlacedAt == 0 && sameAdopt(cur, e) {
 			cur.PlacedAt = now
 			m.adopt[e.Path] = cur
+			changed = true
+		} else if next, ok := m.adoptNext[e.Path]; ok && sameAdopt(next, e) {
+			// The waiting copy landed: it replaces the one it went over.
+			next.PlacedAt = now
+			m.adopt[e.Path] = next
+			delete(m.adoptNext, e.Path)
 			changed = true
 		}
 	}
