@@ -1450,6 +1450,9 @@ async function exposePorts(
 // elapses (capped at 60s). Local DB reads are ~1ms so a 50ms tick is fine
 // and removes the cross-Atlantic poll loop from every caller.
 const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
+// How long /resume holds for an in-flight pause/stop to settle before giving up
+// with a typed in_progress 409. Under the server's 60 s wait cap.
+const RESUME_SETTLE_WAIT_MS = 45_000;
 // bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
 // a blocking create, but only `?wait_for_state=` was honored, so they silently
 // got `provisioning` back and had to poll anyway. Body wait == wait for running.
@@ -1457,10 +1460,21 @@ const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
 // With it, the first read is skipped unless the sandbox has been notified
 // since then — the caller just wrote that state, so nothing this process
 // knows of can have moved it. Without it the loop reads first, as before.
+// `paused` is not a stored state: /pause is an alias for /stop and settles as
+// `stopped`. Waiting for `paused` therefore means waiting for `stopped` —
+// otherwise a `wait_for_state=paused` caller holds until the timeout.
+export function normalizeWaitTarget(target: string | undefined): string | undefined {
+  return target === 'paused' ? 'stopped' : target;
+}
+
 async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: { since?: number } = {}): Promise<string> {
-  const target = c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined);
+  const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
+  return waitForSandboxTarget(sbxId, currentState, target, timeoutMs, opts);
+}
+
+async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: { since?: number } = {}): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   let state = currentState;
   let skipRead = opts.since !== undefined && !sandboxNotifiedSince(sbxId, opts.since);
@@ -6799,6 +6813,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // POST /:id/pause — alias for /stop. E2B SDK calls this; matches Cube's naming.
   .post('/:id/pause', async (c) => {
     const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -6811,7 +6826,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!pauseCommandId) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);
     await audit(auth, 'sandbox.pause', id, c);
-    return c.json({ id, state: 'stopping' });
+    // Same opt-in hold as /stop: ?wait_for_state=stopped (or =paused) returns
+    // once the host confirms. A paused sandbox IS a stopped one.
+    const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
+    return c.json({ id, state: finalState });
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
@@ -6824,10 +6842,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // may resume exactly the sandboxes placed on its own host — the ones the
     // edge on that host receives requests for, and the ones that key already
     // controls outright. Any other sandbox is not found, as for a stranger.
-    const sbx = auth?.role === 'host'
+    const loadResumeTarget = async () => auth?.role === 'host'
       ? (await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), eq(sandboxes.hostId, auth.hostId ?? '__no_host__'))).limit(1))[0]
       : (await loadSbx(c)).sbx;
+    let sbx = await loadResumeTarget();
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // pause() then resume() back to back: the pause is still `stopping`. That
+    // used to 409 "not paused", so a caller had to know to poll in between.
+    // Let the stop settle (bounded), then resume what it left behind.
+    if (sbx.state === 'stopping') {
+      await waitForSandboxTarget(id, 'stopping', 'stopped', RESUME_SETTLE_WAIT_MS);
+      invalidateSbx(id);
+      sbx = await loadResumeTarget();
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
     // A host key reaches this route only from the edge's auto-resume: an
     // inbound preview request found the sandbox stopped. The owner turned that
     // off, so the edge may not wake it. 403 is one of the statuses the edge
@@ -6843,7 +6871,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'resume already in progress', code: 'in_progress', state: sbx.state }, 409);
     }
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
-      return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
+      const error = sbx.state === 'stopping'
+        ? 'sandbox is still pausing; retry shortly'
+        : 'sandbox not paused/stopped/archived';
+      return c.json({ error, code: sbx.state === 'stopping' ? 'in_progress' : 'sandbox_not_paused', state: sbx.state }, 409);
     }
     // Prepaid-credit gate — /resume starts compute exactly like /start. Gated
     // on the SANDBOX's org with no caller-role exemption: the edge proxy's

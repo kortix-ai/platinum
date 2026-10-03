@@ -1137,6 +1137,8 @@ class Sandbox:
         """Block until the sandbox reaches ``target`` (e.g. 'stopped' after
         .stop()/.pause()). Raises PlatinumError on a terminal failure state and
         PlatinumTimeoutError on deadline. Always polls at least once."""
+        if target == "paused":
+            target = "stopped"  # a paused sandbox is reported as stopped
         deadline = time.time() + timeout
         while True:
             last = self.refresh()
@@ -1153,8 +1155,16 @@ class Sandbox:
     def delete(self) -> None:
         self._c.sandboxes.delete(self.id)
 
-    def pause(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={})
+    def pause(self, wait_timeout_ms: int = 30_000) -> None:
+        """Pause the sandbox (alias of stop(): memory and disk are kept) and
+        return once it has settled. A paused sandbox reports state 'stopped';
+        bring it back with resume() or start()."""
+        r = self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={},
+            query={"wait_for_state": "stopped", "wait_timeout_ms": wait_timeout_ms},
+            timeout=wait_timeout_ms / 1000.0 + 30.0)
+        if not isinstance(r, dict) or r.get("state") != "stopped":
+            self.wait_state("stopped", timeout=wait_timeout_ms / 1000.0)
 
     def resume(self) -> None:
         self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})

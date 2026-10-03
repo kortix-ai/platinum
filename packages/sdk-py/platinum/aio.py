@@ -567,6 +567,8 @@ class AsyncSandbox:
         return await self.wait_state("running", timeout=timeout, interval=interval)
 
     async def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+        if target == "paused":
+            target = "stopped"  # a paused sandbox is reported as stopped
         deadline = time.time() + timeout
         while True:
             last = await self.refresh()
@@ -587,8 +589,16 @@ class AsyncSandbox:
         """Alias of delete()."""
         await self.delete()
 
-    async def pause(self) -> None:
-        await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={})
+    async def pause(self, wait_timeout_ms: int = 30_000) -> None:
+        """Pause the sandbox (alias of stop(): memory and disk are kept) and
+        return once it has settled. A paused sandbox reports state 'stopped';
+        bring it back with resume() or start()."""
+        r = await self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={},
+            query={"wait_for_state": "stopped", "wait_timeout_ms": wait_timeout_ms},
+            timeout=wait_timeout_ms / 1000.0 + 30.0)
+        if not isinstance(r, dict) or r.get("state") != "stopped":
+            await self.wait_state("stopped", timeout=wait_timeout_ms / 1000.0)
 
     async def resume(self) -> None:
         await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})

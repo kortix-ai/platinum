@@ -1427,7 +1427,9 @@ export class Sandbox {
    *  or .pause()). Throws PlatinumError on a terminal failure state and
    *  PlatinumTimeoutError when the deadline expires. Always polls at least
    *  once, even with timeoutMs <= 0. */
-  async waitState(target: SandboxState['state'], opts?: { timeoutMs?: number; intervalMs?: number }): Promise<SandboxState> {
+  async waitState(target: SandboxState['state'] | 'paused', opts?: { timeoutMs?: number; intervalMs?: number }): Promise<SandboxState> {
+    // A paused sandbox is reported as `stopped` (pause is an alias for stop).
+    if (target === 'paused') target = 'stopped';
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     const intervalMs = opts?.intervalMs ?? 250;
     const deadline = Date.now() + timeoutMs;
@@ -1446,7 +1448,17 @@ export class Sandbox {
 
   async delete(): Promise<void> { await this.client.sandboxes.delete(this.id); }
 
-  async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
+  /** Pause the sandbox (alias of stop(): memory and disk are kept) and return
+   *  once it has settled. A paused sandbox reports state `stopped`; bring it
+   *  back with resume() or start(). */
+  async pause(opts?: { waitTimeoutMs?: number }): Promise<void> {
+    const waitMs = opts?.waitTimeoutMs ?? 30_000;
+    const r = await this.client.request<{ state?: string }>('POST', `/v1/sandboxes/${this.id}/pause`, {}, {
+      query: { wait_for_state: 'stopped', wait_timeout_ms: waitMs },
+      timeoutMs: waitMs + 30_000,
+    });
+    if (r?.state !== 'stopped') await this.waitState('stopped', { timeoutMs: waitMs });
+  }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
   async fork(): Promise<ForkResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {});
