@@ -15,9 +15,6 @@ observability-rollout.md
 rename-to-pt.md
 SCALEWAY-INTEGRATION.md
 stateful-fork-snapshots.md
-us-first-rollout-plan.md
-us-east-readiness.md
-us-east-deploy-runbook.md
 STYLE.md
 env-management.md
 development-release-runbook.md

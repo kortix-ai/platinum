@@ -2,8 +2,7 @@ kortix_version: 2
 default_agent: engineer
 project:
   name: platinum
-  description: "Platinum — hardware-isolated sandboxes for developers and AI
-    agents. Bare-metal, self-hosted, Cloud Hypervisor microVMs per sandbox."
+  description: "Platinum — hardware-isolated sandboxes for developers and AI agents. Bare-metal, self-hosted, Cloud Hypervisor microVMs per sandbox."
 env:
   required:
     - AGENT_KORTIX_GITHUB_TOKEN
