@@ -25,15 +25,20 @@ const bench: Scenario = {
   tags: ['multi-host', 'guest', 'slow'], minHosts: 2,
   async run(ctx) {
     const v = await ctx.volume('lb', 'drive');
-    await ctx.api.write(v.id, '/lat/.keep', '');
+    await ctx.api.write(v.id, '/lat/.keep.tmp', 'x');
     const n = W + R;
-    const ss = await Promise.all(Array.from({ length: n }, (_, i) => ctx.sandbox({ host: i, cpu: 2, ramMb: 1024, volumes: { '/d': { volume: v.name } } })));
+    const ss = await Promise.all(Array.from({ length: n }, (_, i) => ctx.sandbox({ host: i, cpu: 2, ramMb: 1024, keep: !!process.env.GV_TT_KEEP, volumes: { '/d': { volume: v.name } } })));
     const lat = Buffer.from(readFileSync(join(import.meta.dir, '..', 'torture', 'lat.py'))).toString('base64');
     await Promise.all(ss.map((s) => s.sh(`mkdir -p /opt/tt && rm -f /tmp/tt* && echo ${lat} | base64 -d > /opt/tt/lat.py`)));
     await ctx.until('every mount sees /lat', async () => (await Promise.all(ss.map((s) => s.sh('test -d /d/lat', { allowFail: true })))).every((r) => r.exit_code === 0), 120_000, 1000);
     ctx.log(`   volume ${v.id}; ${W} writer(s), ${R} reader(s); ${SECS} s`);
     await Promise.all(ss.map((s, i) => ctx.api.startProcess(s.id, `python3 /opt/tt/lat.py /d s${i} ${SECS} ${i < W ? 1 : 0} >>/tmp/tt-bg.log 2>&1`)));
-    await ctx.until('every probe finished', async () => (await Promise.all(ss.map((s) => s.sh('test -e /tmp/tt-lat.done', { allowFail: true })))).every((r) => r.exit_code === 0), SECS * 1000 + 120_000, 2000);
+    try {
+      await ctx.until('every probe finished', async () => (await Promise.all(ss.map((s) => s.sh('test -e /tmp/tt-lat.done', { allowFail: true })))).every((r) => r.exit_code === 0), SECS * 1000 + 120_000, 2000);
+    } catch (e) {
+      for (const s of ss) ctx.log(`   ${s.id}: ${(await s.out('tail -c 400 /tmp/tt-bg.log 2>/dev/null; ls /tmp | head; true').catch((x) => String(x))).replace(/\n/g, ' | ')}`);
+      throw e;
+    }
     const out: Record<string, number[]> = { fsync: [], plain: [] };
     let expected = 0;
     for (let i = 0; i < W; i++) expected += Number(await ss[i].out('cat /tmp/tt-lat.done')) * (n - 1);
