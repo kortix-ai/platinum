@@ -5,13 +5,15 @@ package main
 //
 // Writer: a durable commit's own file creates, replaces and deletes go to the
 // volume's ordered log on the control plane (volLogChanges here, the append
-// in vold/drivelog.go). Only what is safe to replay file by file is logged:
-// a regular file the commit wrote itself (not a sync's adopted copy), under a
-// directory its base already had, that was a regular file or absent before,
-// and is not part of a SQLite database. Directories, links, type changes,
-// whole-tree removals, hard links and SQLite families are left to the merge.
+// in vold/drivelog.go). Only what is safe to replay path by path is logged:
+// a regular file the commit wrote itself (not a sync's adopted copy), that
+// was a regular file or absent before, and is not part of a SQLite
+// database; such a file moved unchanged (one mv entry for both paths); and
+// an empty folder made or removed. Links, type changes, moved or removed
+// trees, hard links and SQLite families are left to the merge.
 //
 // Receiver: the control plane sends every other live mount volume.logapply.
+// (Moves and folder ops: vol_drivelog_ns.go.)
 // The host reads the entries after its cursor and applies each one only when
 // the guest holds exactly the entry's base version (the writer changed what
 // this mount has, so per-file last-write-wins takes the writer's), with the
@@ -294,6 +296,9 @@ type volLogEntry struct {
 	Size    int64          `json:"size"`
 	MountID string         `json:"mountId"`
 	Commit  vold.CommitRef `json:"commit"`
+	// mv: where the file was, and its version there.
+	SrcPath    string `json:"srcPath,omitempty"`
+	SrcBaseVid string `json:"srcBaseVid,omitempty"`
 }
 
 // volLogPage: Last is the last seq the page covers (served or not: this
@@ -553,8 +558,38 @@ func volLogFold(entries []volLogEntry) []*volLogEff {
 	return order
 }
 
-// volLogApply applies one page of entries to a live read/write drive mount.
-func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLogEntry) (n map[string]int, err error) {
+// volLogApply applies one page of entries to a live read/write drive mount,
+// in seq order: a run of file puts and deletes folded per path
+// (volLogApplyFiles), a run of moves and folder ops one by one
+// (volLogApplyNS, vol_drivelog_ns.go).
+func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLogEntry) (map[string]int, error) {
+	n := map[string]int{}
+	for i := 0; i < len(entries); {
+		ns := volLogNamespaceOp(entries[i].Op)
+		j := i + 1
+		for j < len(entries) && volLogNamespaceOp(entries[j].Op) == ns {
+			j++
+		}
+		var m map[string]int
+		var err error
+		if ns {
+			m, err = volLogApplyNS(ctx, sandboxID, mountID, entries[i:j])
+		} else {
+			m, err = volLogApplyFiles(ctx, sandboxID, mountID, entries[i:j])
+		}
+		for k, v := range m {
+			n[k] += v
+		}
+		if err != nil {
+			return n, err
+		}
+		i = j
+	}
+	return n, nil
+}
+
+// volLogApplyFiles applies a run of file puts and deletes.
+func volLogApplyFiles(ctx context.Context, sandboxID, mountID string, entries []volLogEntry) (n map[string]int, err error) {
 	n = map[string]int{}
 	t0 := time.Now()
 	defer func() {
