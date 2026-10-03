@@ -36,7 +36,7 @@ const SUB = '/sub-area';
 
 type Kind = 'rw' | 'ro' | 'sub';
 type Mnt = { s: Sandbox; kind: Kind; root: string; me: string };
-type Tree = { n: number; digest: string; top: Record<string, string>; repl: string[]; conflicts: string[] };
+type Tree = { n: number; digest: string; top: Record<string, string>; vdigest: string; vtop: Record<string, string>; repl: string[]; conflicts: string[] };
 
 const py = (m: Mnt, args: string) => m.s.out(`python3 /opt/tt/${args}`);
 const tree = async (m: Mnt, sub?: string): Promise<Tree> => JSON.parse(await m.s.out(`python3 /opt/tt/manifest.py tree ${m.root}${sub ? ` ${sub}` : ''}`));
@@ -53,7 +53,10 @@ function quant(a: number[], p: number) {
   return s.length ? s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] : NaN;
 }
 
-/** Waits until every mount shows the same tree (the subdir mount: its folder). */
+/** Waits until every mount shows the same tree (the subdir mount: its folder).
+ *  The read-only mount is compared by its view digest: a read-only view holds
+ *  each WAL-mode SQLite database with the rollback journal's header (its
+ *  readers cannot create the -wal and -shm), every other byte head's. */
 async function converge(ctx: Ctx, ms: Mnt[], what: string, fails: string[]): Promise<Record<string, Tree>> {
   const t0 = performance.now();
   let last = '';
@@ -65,9 +68,11 @@ async function converge(ctx: Ctx, ms: Mnt[], what: string, fails: string[]): Pro
     const diffs: string[] = [];
     for (const m of ms) {
       const want = m.kind === 'sub' ? refSub : trees[ref.me];
-      if (trees[m.me].digest !== want.digest) {
-        const tops = [...new Set([...Object.keys(want.top), ...Object.keys(trees[m.me].top)])]
-          .filter((k) => want.top[k] !== trees[m.me].top[k]);
+      const [d, top] = m.kind === 'ro' ? ['vdigest', 'vtop'] as const : ['digest', 'top'] as const;
+      const got = trees[m.me];
+      if (got[d] !== want[d]) {
+        const tops = [...new Set([...Object.keys(want[top]), ...Object.keys(got[top])])]
+          .filter((k) => want[top][k] !== got[top][k]);
         diffs.push(`${m.me}(${m.kind}@${m.s.host}) n=${trees[m.me].n}/${want.n} differs in ${tops.slice(0, 6).join(',')}`);
       }
     }

@@ -87,3 +87,46 @@ func TestSQLiteCommitted(t *testing.T) {
 		})
 	}
 }
+
+// A read-only view holds a database as its committed image with the rollback
+// journal's header (Write rollbackMode): every byte is the version's but the
+// journal-mode pair at 18 and 19, and a rollback-mode database is written as
+// it is. Comparing a view with head (the drive torture's view digest) relies
+// on exactly that.
+func TestSQLiteImageRollbackModeOnlyHeader(t *testing.T) {
+	f := func(name string) []byte {
+		b, err := os.ReadFile("testdata/sqlite/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for _, tc := range []struct {
+		name string
+		in   SQLiteFiles
+		want []byte
+	}{
+		{"a WAL-mode database alone", SQLiteFiles{DB: &BytesFile{Data: f("wal-ckpt.db")}}, f("wal-ckpt.db")},
+		{"a WAL-mode database with its WAL", SQLiteFiles{DB: &BytesFile{Data: f("wal.db")}, WAL: &BytesFile{Data: f("wal.db-wal")}}, f("wal-ckpt.db")},
+		{"a rollback-mode database", SQLiteFiles{DB: &BytesFile{Data: f("rb-rolled.db")}}, f("rb-rolled.db")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img, err := SQLiteCommitted(tc.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var b bytes.Buffer
+			if err := img.Write(&b, true); err != nil {
+				t.Fatal(err)
+			}
+			got, want := b.Bytes(), append([]byte(nil), tc.want...)
+			if got[18] != 1 || got[19] != 1 {
+				t.Fatalf("journal-mode bytes %d %d, want 1 1", got[18], got[19])
+			}
+			want[18], want[19] = 1, 1
+			if !bytes.Equal(got, want) {
+				t.Fatalf("view image differs from the version's committed bytes beyond the journal-mode header (%d vs %d bytes)", len(got), len(want))
+			}
+		})
+	}
+}
