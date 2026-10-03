@@ -73,6 +73,9 @@ export function toolErrorMessage(e: unknown, ctx?: { sandboxId?: string }): stri
     return `Sandbox${sbx} is not running. run_command / run_code resume it automatically — `
       + `run a command first, or create a fresh sandbox with sandbox_create. ${e.message}`;
   }
+  if (e instanceof ConflictError && e.code === 'directory_not_empty') {
+    return `Directory not empty — pass recurse:true to fs_delete to remove it and everything under it. ${e.message}`;
+  }
   if (e instanceof ConflictError) {
     return `Conflict (409)${e.code ? ` [${e.code}]` : ''}: ${e.message} — the request was valid but the `
       + `resource is in the wrong state. Check current state via sandbox_list before acting again.`;

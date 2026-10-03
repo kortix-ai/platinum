@@ -1,6 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { guestDeleteErrorResponse } from './guestFileErrors';
 import { Hono } from 'hono';
 import { waitForSandboxState, SANDBOX_STATE_BACKSTOP_MS, sandboxNotifiedSince } from '../sandboxEvents';
 import { z } from 'zod';
@@ -4889,7 +4890,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     catch (e: any) { return c.json({ error: e.message }, 400); }
     const recurse = c.req.query('recurse') === 'true';
     const r = await deletePath(sbx.id, path, recurse);
-    if (!r.ok) return c.json({ error: r.error }, 500);
+    if (!r.ok) {
+      const { status, body } = guestDeleteErrorResponse(path, r.error);
+      return c.json(body, status);
+    }
     return c.json({ ok: true });
   })
   // GET /:id/files/find?path=&pattern=&max=  — find filenames matching a glob.
