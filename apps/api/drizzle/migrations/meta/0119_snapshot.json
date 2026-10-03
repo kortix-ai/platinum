@@ -16750,6 +16750,20 @@
           "notNull": true,
           "default": 0
         },
+        "src_path": {
+          "name": "src_path",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "src_base_vid": {
+          "name": "src_base_vid",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
         "mount_id": {
           "name": "mount_id",
           "type": "text",
@@ -16820,6 +16834,28 @@
           "method": "btree",
           "with": {}
         },
+        "volume_drive_log_src_idx": {
+          "name": "volume_drive_log_src_idx",
+          "columns": [
+            {
+              "expression": "volume_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "src_path",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volume_drive_log\".\"src_path\" <> ''",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "volume_drive_log_created_idx": {
           "name": "volume_drive_log_created_idx",
           "columns": [
@@ -16851,7 +16887,7 @@
       "checkConstraints": {
         "volume_drive_log_op_ck": {
           "name": "volume_drive_log_op_ck",
-          "value": "\"volume_drive_log\".\"op\" in ('put','del')"
+          "value": "\"volume_drive_log\".\"op\" in ('put','del','mv','mkdir','rmdir')"
         }
       },
       "isRLSEnabled": false
