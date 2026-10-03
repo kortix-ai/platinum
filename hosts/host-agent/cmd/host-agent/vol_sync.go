@@ -109,8 +109,10 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		volSyncMu.Lock()
 		delete(volSyncRuns, p.MountID)
 		volSyncMu.Unlock()
+		volSyncEnded.Store(p.MountID, time.Now())
 		volSyncFollowUp(p.SandboxID, p.MountID, behind)
 	}()
+	volLogSpaceSync(ctx, p.MountID)
 	var res map[string]any
 	var err error
 	for pass := 1; ; pass++ {
@@ -1212,6 +1214,9 @@ type volGuestFS struct {
 	// through exec, vol_legacy.go), so a write lands through write_file on a
 	// temp name and a rename.
 	noReplace bool
+	// stepHold (a change-log apply): commits are held only from a chunk's
+	// record to its renames, not while it stages. nil: the caller holds them.
+	stepHold func(ctx context.Context) (release func(), err error)
 }
 
 type volLocal struct {

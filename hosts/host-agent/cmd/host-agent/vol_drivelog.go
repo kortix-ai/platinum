@@ -67,13 +67,22 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 	}
 	// Paths this commit touches, and the directories it removes or makes: a
 	// file under either is part of a tree change the merge has to decide.
+	// A path can come with both a delete and an entry: a file replaced by a
+	// new inode (an atomic save, or a sync's copy renamed into place) drops
+	// the old inode's row and adds the new one. That is a replace, never a
+	// delete: logged as one, every mount that still had the old version
+	// removed a file its writer had only rewritten.
 	touched := map[string]*volimg.EntryOp{}
+	written := map[string]bool{}
 	treeChange := map[string]bool{}
 	for i := range ops {
 		op := &ops[i]
 		p := op.Path
 		if op.Entry != nil {
 			p = op.Entry.Path
+			if !op.Del {
+				written[p] = true
+			}
 		}
 		touched[p] = op
 		if op.Del {
@@ -131,7 +140,7 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 			continue
 		}
 		if op.Del || op.Entry == nil {
-			if b == nil || gone[p] {
+			if b == nil || gone[p] || written[p] {
 				continue // nothing was there, or a sync removed it: not this mount's delete
 			}
 			out = append(out, vold.LogChange{Path: p, Op: "del", BaseVid: volimg.VidString(b.Vid)})
@@ -444,25 +453,21 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 	if mi.SandboxID != sandboxID || mi.Closed || mi.Generation != gen {
 		return n, fmt.Errorf("%w: mount %s is not live on %s", errVolMountGone, mountID, sandboxID)
 	}
-	// No commit while copies go in: one landing between a copy's record and
-	// its rename is harmless (the record outlives it), but M must not move
-	// under the checks below.
+	// Commits are held only around each step's record and its renames or
+	// removals (stepHold), never while the copies are staged: a writer's own
+	// commits are what everyone else waits for. M may be a commit behind by
+	// the time a step runs; the guarded renames and removals compare against
+	// the guest's own stat, so a change the guest made meanwhile stays.
 	holder := fmt.Sprintf("log:%d", volLogHolds.Add(1))
-	if err := c.HoldAs(ctx, mountID, gen, holder, vold.MaxHold); err != nil {
-		return n, fmt.Errorf("logapply: hold commits: %w", err)
-	}
-	defer func() {
-		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = c.HoldAs(rctx, mountID, gen, holder, 0)
-	}()
-	defer volKeepHeld(ctx, c, mountID, gen, holder)()
-	if now, err := c.Mount(ctx, mountID, 0); err != nil {
-		return n, err
-	} else if now.Generation != gen || now.Closed {
-		return n, fmt.Errorf("%w: mount %s changed under the log apply", errVolMountGone, mountID)
-	} else {
-		mi = now
+	hold := func(ctx context.Context) (func(), error) {
+		if err := c.HoldAs(ctx, mountID, gen, holder, vold.MaxHold); err != nil {
+			return nil, fmt.Errorf("logapply: hold commits: %w", err)
+		}
+		return func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = c.HoldAs(rctx, mountID, gen, holder, 0)
+		}, nil
 	}
 	st := gw.BlockStore()
 	mIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(mi.BaseRef))
@@ -477,7 +482,7 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 			paths = append(paths, d)
 		}
 	}
-	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: hold}
 	g.noReplace = volGuestNoReplace(ctx, sandboxID)
 	locals, err := g.statAll(ctx, paths)
 	if err != nil {
@@ -586,25 +591,33 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 		refs[e.Commit.CommitID] = e.Commit
 	}
 	if len(dels) > 0 {
+		// Recorded first, as copies are: a commit between a removal and its
+		// record would send the removal back as this mount's own.
+		gone := make([]vold.AdoptEntry, 0, len(dels))
+		for _, d := range dels {
+			gone = append(gone, vold.AdoptEntry{Path: d.path, Vid: volimg.VidString(delRec[d.path].vid), Gone: true})
+		}
+		release, err := hold(ctx)
+		if err != nil {
+			return n, err
+		}
+		if err := c.Adopt(ctx, mountID, gen, gone); err != nil {
+			release()
+			return n, fmt.Errorf("logapply: record removals: %w", err)
+		}
 		res, err := g.guarded(ctx, dels)
+		release()
 		if err != nil {
 			return n, err
 		}
 		applied := map[string]volLogRec{}
-		var gone []vold.AdoptEntry
 		for i, r := range res {
 			if r.done {
 				n["applied"]++
 				applied[dels[i].path] = delRec[dels[i].path]
 				delete(done, dels[i].path)
-				gone = append(gone, vold.AdoptEntry{Path: dels[i].path, Vid: volimg.VidString(delRec[dels[i].path].vid), Gone: true})
 			} else {
 				n["kept"]++
-			}
-		}
-		if len(gone) > 0 {
-			if err := c.Adopt(ctx, mountID, gen, gone); err != nil {
-				log.Printf("[host-agent] %s: logapply %s: record removals: %v", sandboxID, mountID, err)
 			}
 		}
 		for p := range applied {
@@ -660,4 +673,38 @@ func volLogIsSQLite(ctx context.Context, gw interface {
 		return true // unreadable here: left to the merge
 	}
 	return strings.HasPrefix(b.String(), "SQLite format 3\x00")
+}
+
+// volLogSyncGap spaces a drive-log mount's syncs. With the log carrying the
+// ordinary files, a sync is the backstop for everything else (directories,
+// links, trees, SQLite, contested paths), and each one holds the mount's own
+// commits while it applies: back to back, they kept a writer's commits
+// waiting for seconds. Syncs arriving meanwhile fold into the one waiting.
+const volLogSyncGap = 10 * time.Second
+
+var volSyncEnded sync.Map // mountID -> time.Time
+
+func volLogSpaceSync(ctx context.Context, mountID string) {
+	v, ok := volSyncEnded.Load(mountID)
+	if !ok {
+		return
+	}
+	wait := volLogSyncGap - time.Since(v.(time.Time))
+	if wait <= 0 {
+		return
+	}
+	c := volClient()
+	if c == nil {
+		return
+	}
+	mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	mi, err := c.Mount(mctx, mountID, 0)
+	cancel()
+	if err != nil || !mi.Policy.DriveLog {
+		return
+	}
+	select {
+	case <-time.After(wait):
+	case <-ctx.Done():
+	}
 }

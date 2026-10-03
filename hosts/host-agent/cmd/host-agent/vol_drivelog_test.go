@@ -58,8 +58,10 @@ func TestVolLogChangesKeepsOnlyOrdinaryFiles(t *testing.T) {
 		{Entry: logDir("was-file", own)},              // type change: not
 		{Entry: logFile("db.sqlite", own)},            // SQLite database: not
 		{Entry: logFile("db.sqlite-wal", own)},        // ... nor its sidecar
-		{Entry: logFile("top", own)},
-		{Del: true, Path: "d/synced"}, // a sync applied another mount's delete: not                  // create at the root: logged
+		{Entry: logFile("top", own)},                  // create at the root: logged
+		{Del: true, Path: "d/synced"},                 // a sync applied another mount's delete: not
+		{Del: true, Path: "d/edit"},                   // the old inode of the replace: not a delete
+		{Del: true, Path: "d/adopted"},                // ... nor of a sync's copy
 	}
 	got := volLogChanges(context.Background(), base, ops, commit, map[string]bool{"d/synced": true})
 	sort.Slice(got, func(i, j int) bool { return got[i].Path < got[j].Path })

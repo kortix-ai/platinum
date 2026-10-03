@@ -363,6 +363,14 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		ops = append(ops, volChunkOp{path: g.abs(it.path), tmp: abs[i], id: id, expect: it.expect})
 		opItem = append(opItem, i)
 	}
+	if g.stepHold != nil {
+		release, err := g.stepHold(ctx)
+		if err != nil {
+			cleanup()
+			return n, err
+		}
+		defer release()
+	}
 	if len(adopt) > 0 {
 		if err := c.Adopt(ctx, mi.MountID, mi.Generation, adopt); err != nil {
 			cleanup()
