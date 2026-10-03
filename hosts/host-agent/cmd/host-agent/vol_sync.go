@@ -329,43 +329,72 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		m = *res.Ref
 	}
 	steps.mark("commit")
-	// From here no commit starts until the sync ends: one would capture a
-	// write's temp file, and one landing before the diff would make M older
-	// than this mount's newest commit, so head's copy of a file the guest
-	// changed and then removed would read as newer than the removal and be
-	// written back. The hold waits out a commit in flight; M is then the
-	// base that commit (or any before it) left.
-	// The files are this sync's from here (a change-log apply waits).
-	defer volFileGate(mountID)()
+	// Head is read with the mount's commits held: a commit landing before
+	// head is read would make M older than this mount's newest commit, and
+	// head's copy of a file the guest changed and then removed would read as
+	// newer than the removal and be written back. Once head is read, a
+	// newer commit of this mount is in no head this sync applies, so it is
+	// only the guest's change since M, which every guarded step leaves
+	// alone. The copies themselves go in under a hold per step (volStepHold),
+	// never while they are staged: the writer's own commits keep their
+	// cadence while other mounts' changes arrive.
 	holder := fmt.Sprintf("sync:%d", volSyncHolds.Add(1))
-	if err := c.HoldAs(ctx, mountID, mi.Generation, holder, vold.MaxHold); err != nil {
-		return nil, fmt.Errorf("sync: hold commits: %w", err)
-	}
-	defer func() {
+	held := false
+	unhold := func() {
+		if !held {
+			return
+		}
+		held = false
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = c.HoldAs(rctx, mountID, mi.Generation, holder, 0)
-	}()
-	// A big sync outlives one hold (vold caps it at MaxHold).
-	defer volKeepHeld(ctx, c, mountID, mi.Generation, holder)()
-	if now, err := c.Mount(ctx, mountID, 0); err != nil {
-		return nil, err
-	} else if now.Generation != mi.Generation || now.Closed {
-		return nil, fmt.Errorf("%w: mount %s changed under the sync", errVolMountGone, mountID)
-	} else if now.BaseRef.CommitID != "" && now.BaseRef.CommitID != m.CommitID {
-		m = now.BaseRef
 	}
-	// Head must contain M: a commit of this mount still waiting to merge
-	// (a background commit, or one before it) would make the mount's newest
-	// files read as deleted by head. Wait for them; the next head move or
-	// the minute reconcile retries a sync that gives up.
-	hr, err := (volCP{}).AwaitSettledHead(ctx, mountID, 20*time.Second)
-	if err != nil || hr.Head.ImageSha == "" {
-		return nil, fmt.Errorf("sync: head: %v", err)
+	defer unhold()
+	var hr vold.HeadResp
+	for try := 1; ; try++ {
+		if err := c.HoldAs(ctx, mountID, mi.Generation, holder, vold.MaxHold); err != nil {
+			return nil, fmt.Errorf("sync: hold commits: %w", err)
+		}
+		held = true
+		if now, err := c.Mount(ctx, mountID, 0); err != nil {
+			return nil, err
+		} else if now.Generation != mi.Generation || now.Closed {
+			return nil, fmt.Errorf("%w: mount %s changed under the sync", errVolMountGone, mountID)
+		} else if now.BaseRef.CommitID != "" && now.BaseRef.CommitID != m.CommitID {
+			m = now.BaseRef
+		}
+		// Head must contain M: a commit of this mount still waiting to
+		// merge (a background commit, or one before it) would make the
+		// mount's newest files read as deleted by head. The last try waits
+		// for it held; the ones before wait unheld, so a writer's commit
+		// that landed after the sync's own is not waited for under a hold.
+		wait := time.Duration(0)
+		if try == volSyncSettleTries {
+			wait = 20 * time.Second
+		}
+		hr, err = (volCP{}).AwaitSettledHead(ctx, mountID, wait)
+		if err != nil || hr.Head.ImageSha == "" {
+			return nil, fmt.Errorf("sync: head: %v", err)
+		}
+		if !hr.Unsettled {
+			break
+		}
+		if try == volSyncSettleTries {
+			// The next head move or the minute reconcile retries.
+			return nil, errVolSyncUnsettled
+		}
+		unhold()
+		if _, err := (volCP{}).AwaitSettledHead(ctx, mountID, 20*time.Second); err != nil {
+			return nil, fmt.Errorf("sync: head: %v", err)
+		}
 	}
-	if hr.Unsettled {
-		return nil, errVolSyncUnsettled
-	}
+	unhold()
+	steps.mark("hold")
+	// The files are this sync's from here (a change-log apply waits); not
+	// while it waited for head, which touches no file.
+	defer volFileGate(mountID)()
+	sh := &volStepHold{ctx: ctx, c: c, mountID: mountID, gen: mi.Generation}
+	defer sh.release()
 	h := hr.Head
 	out := map[string]any{"mountedCommitId": h.CommitID, "applied": 0, "conflicts": 0}
 	if h.CommitID == m.CommitID || h.IndexSha == m.IndexSha {
@@ -408,7 +437,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 
 	// 3/4. Apply: deletes deepest first, then writes shallowest first.
 
-	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: sh.step}
 	g.noReplace = volGuestNoReplace(ctx, sandboxID)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
@@ -497,6 +526,12 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// Files are removed and replaced by one guarded batch per sync (see
 	// volGuardedOps): each op re-checks the path right before it acts, so a
 	// write the guest makes meanwhile is never thrown away.
+	// Held from the removals through their records as head's.
+	if len(dels) > 0 {
+		if err := sh.on(); err != nil {
+			return nil, err
+		}
+	}
 	var fileDels []volGuardOp
 	for _, ch := range dels {
 		local := locals[ch.Path]
@@ -549,6 +584,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		}
 		applied++
 	}
+	sh.off()
 	var staged []volStageItem
 	var copied []string
 	copiedAs := map[string]*volimg.Entry{}
@@ -591,6 +627,10 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			continue
 		}
 		if local.exists && local.isDir != (e.Type == volimg.TypeDir) {
+			// Rare: held from here to the end of the pass.
+			if err := sh.pin(); err != nil {
+				return nil, err
+			}
 			// Head turned a path the guest left alone from a file into a
 			// directory or back: clear it first. A directory that still
 			// holds the guest's own files is left as it is.
@@ -617,6 +657,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			copied = append(copied, ch.Path)
 			copiedAs[ch.Path] = e
 		case volimg.TypeFile:
+			// Written in place and recorded after it is made: held from
+			// here to the end of the pass.
+			if err := sh.pin(); err != nil {
+				return nil, err
+			}
 			x, err := img()
 			if err != nil {
 				return nil, fmt.Errorf("sync: head image: %w", err)
@@ -644,6 +689,12 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// directory, and the next commit brought back what another mount (or
 	// this guest, since) had removed. A record made ahead matches by type
 	// (and a link's size) until the inode replaces it.
+	// Held from the records made ahead through the records by inode.
+	if len(copied) > 0 || len(adopt) > 0 {
+		if err := sh.on(); err != nil {
+			return nil, err
+		}
+	}
 	if len(copied) > 0 {
 		pending := make([]vold.AdoptEntry, 0, len(copied))
 		for _, p := range copied {
@@ -691,6 +742,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		}
 		adopt = nil
 	}
+	sh.off()
 	for i := 0; i < len(staged); {
 		if i > 0 && (time.Since(start) > volSyncBudget || volMountOpWanted(mountID)) {
 			partial = true

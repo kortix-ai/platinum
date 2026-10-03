@@ -575,3 +575,75 @@ func volParseStatLine(raw string) (size, mtimeMs int64, ino uint64, ok bool) {
 	}
 	return size, mt.UnixMilli(), ino, true
 }
+
+// volSyncSettleTries is how often a sync looks for a head that holds the
+// mount's newest commit before it waits for one with the commits held.
+const volSyncSettleTries = 4
+
+// volStepHold is a sync's commit hold, taken only around the steps that make
+// copies appear in the guest (on .. off): a chunk's records and renames, the
+// removals and their records, the links and directories recorded ahead, a
+// database's swap. Staging runs unheld: a staged temp is transient and never
+// indexed, and a copy is recorded as head's before it is renamed into place.
+// pin keeps the hold to the end of the pass (a file written in place is
+// recorded only after it is made). A nil *volStepHold does nothing.
+type volStepHold struct {
+	ctx     context.Context
+	c       *vold.Client
+	mountID string
+	gen     int
+	holder  string
+	stop    func()
+	pinned  bool
+}
+
+func (s *volStepHold) on() error {
+	if s == nil || s.holder != "" {
+		return nil
+	}
+	h := fmt.Sprintf("sync:%d", volSyncHolds.Add(1))
+	if err := s.c.HoldAs(s.ctx, s.mountID, s.gen, h, vold.MaxHold); err != nil {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.c.HoldAs(rctx, s.mountID, s.gen, h, 0) // its answer may be what was lost
+		cancel()
+		return fmt.Errorf("sync: hold commits: %w", err)
+	}
+	s.holder, s.stop = h, volKeepHeld(s.ctx, s.c, s.mountID, s.gen, h)
+	return nil
+}
+
+// step is on, as a volGuestFS.stepHold: the chunks and databases take it.
+func (s *volStepHold) step(context.Context) (func(), error) {
+	if err := s.on(); err != nil {
+		return nil, err
+	}
+	return s.off, nil
+}
+
+// pin takes the hold for the rest of the pass.
+func (s *volStepHold) pin() error {
+	if s == nil {
+		return nil
+	}
+	s.pinned = true
+	return s.on()
+}
+
+func (s *volStepHold) off() {
+	if s == nil || s.holder == "" || s.pinned {
+		return
+	}
+	s.release()
+}
+
+// release ends the hold, pinned or not (the pass is over).
+func (s *volStepHold) release() {
+	if s == nil || s.holder == "" {
+		return
+	}
+	s.stop()
+	rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.c.HoldAs(rctx, s.mountID, s.gen, s.holder, 0)
+	s.holder, s.stop, s.pinned = "", nil, false
+}

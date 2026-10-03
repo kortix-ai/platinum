@@ -178,3 +178,36 @@ func TestVolSyncStateSurvivesARestart(t *testing.T) {
 		}
 	}
 }
+
+// A sync holds commits only around each step, so a commit can run while a
+// chunk stages and (were the hold to lapse) between a chunk's records and its
+// renames. The commit that sees only the staged temp indexes none of it and
+// leaves the record for the copy alone; the next commit, which sees the
+// renamed copy, gives it head's vid (no echo, no guest edit). A guest edit
+// in the window (which the rename's guard then leaves in place) is settled
+// as the guest's own, never adopted.
+func TestVolAdoptRecordOutlivesACommitBeforeTheRename(t *testing.T) {
+	head := "01J0000000000000000000000A"
+	rec := []vold.AdoptEntry{{Path: "d/f", Vid: head, Size: 5, MtimeMs: 1000, Ino: 42}}
+	// The commit in the window: the staged temp beside the path, and another
+	// path the guest changed.
+	tmp := &volimg.Entry{Path: "d/.pt-repl.sync18c0001.tmp", Type: volimg.TypeFile, Size: 5, MtimeNs: 1000 * 1_000_000, Ino: 42}
+	other := &volimg.Entry{Path: "g", Type: volimg.TypeFile, Size: 1, MtimeNs: 7, Ino: 3}
+	ops := volDropTransient([]volimg.EntryOp{{Path: tmp.Path, Entry: tmp}, {Path: "g", Entry: other}})
+	if len(ops) != 1 || ops[0].Path != "g" {
+		t.Fatalf("the staged temp reached the commit's ops: %+v", ops)
+	}
+	if settled := volAdoptOps(ops, rec); len(settled) != 0 {
+		t.Fatalf("a commit that never saw the copy settled %v", settled)
+	}
+	// The next commit: the renamed copy.
+	copied := &volimg.Entry{Path: "d/f", Type: volimg.TypeFile, Size: 5, MtimeNs: 1000 * 1_000_000, Ino: 42}
+	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: copied}}, rec); len(settled) != 1 || volimg.VidString(copied.Vid) != head {
+		t.Fatalf("the renamed copy was not adopted: settled=%v vid=%s", settled, volimg.VidString(copied.Vid))
+	}
+	// A guest edit at the path in the window: settled (dropped), not adopted.
+	edit := &volimg.Entry{Path: "d/f", Type: volimg.TypeFile, Size: 9, MtimeNs: 2000 * 1_000_000, Ino: 42}
+	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: edit}}, rec); len(settled) != 1 || volimg.VidString(edit.Vid) == head {
+		t.Fatalf("the guest's own edit: settled=%v vid=%s", settled, volimg.VidString(edit.Vid))
+	}
+}
