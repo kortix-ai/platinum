@@ -862,6 +862,12 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		return nil, fmt.Errorf("sync: %w", err)
 	}
 	if view == "" {
+		// The guest mounted the disk in place: its agent has no read-only
+		// views (no vol1.roview), or setting one up failed in the guest.
+		// Every catch-up is then a disk swap, which waits on open files.
+		if _, seen := volViewInPlaceLogged.LoadOrStore(mountID, mi.Generation); !seen {
+			log.Printf("[host-agent] %s: sync %s: the guest shows this read-only mount in place, not as a view; catching up by swapping its disk", sandboxID, mountID)
+		}
 		return volPullView(ctx, sandboxID, mountID)
 	}
 	c := volClient()
@@ -1134,6 +1140,10 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
 	return out, nil
 }
+
+// volViewInPlaceLogged: mounts whose guest answered a view request with an
+// in-place mount, logged once per mount.
+var volViewInPlaceLogged sync.Map // mountID -> generation
 
 // volViewMaxToward bounds the unfinished catch-ups a view retraces; past it
 // the view's disk is swapped for head's.
