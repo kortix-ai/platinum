@@ -177,13 +177,14 @@ func volFileGateLog(mountID string) func() {
 // first, and returns holding the gate again. What the holder learned of the
 // guest's files before may be stale after it: its guarded renames and
 // removals compare against the guest's own stat, so a version a batch wrote
-// meanwhile stays.
-func volFileGateYield(mountID string) {
+// meanwhile stays (and volFreshItems keeps such a path out of the holder's
+// records). It reports whether a batch went.
+func volFileGateYield(mountID string) bool {
 	g := volFileGateOf(mountID)
 	g.mu.Lock()
 	if g.logWait == 0 {
 		g.mu.Unlock()
-		return
+		return false
 	}
 	g.held, g.logOnly = false, true
 	g.cond.Broadcast()
@@ -192,6 +193,31 @@ func volFileGateYield(mountID string) {
 	}
 	g.held = true
 	g.mu.Unlock()
+	return true
+}
+
+// volFreshItems keeps the staged items whose path the guest still holds as
+// the sync saw it (their expect), against now, a statAll of their paths. A
+// change-log batch that ran on a yield may have put a copy of its own there:
+// left in, the sync recorded its adoption over the batch's record (one per
+// path) before its rename was refused, so the batch's copy, still in place,
+// matched no record and was committed as this mount's own write. Under a
+// tree the writer had since moved away, the merge then brought the tree
+// back.
+func volFreshItems(items []volStageItem, now map[string]volLocal) (fresh []volStageItem, stale int) {
+	for _, it := range items {
+		l := now[it.path]
+		cur := "MISSING"
+		if l.exists {
+			cur = l.raw // "" (the per-file stat answered): unknown, kept back
+		}
+		if cur != it.expect {
+			stale++
+			continue
+		}
+		fresh = append(fresh, it)
+	}
+	return fresh, stale
 }
 
 // volMountOpWithin takes mountID's gate for a stop, giving up after d (ok

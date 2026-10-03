@@ -767,6 +767,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		volPlaced(ctx, c, mountID, mi.Generation, links)
 	}
 	sh.off()
+	logRan := false // a change-log batch went on a yield: locals may be stale
 	for i := 0; i < len(staged); {
 		if i > 0 && (time.Since(start) > volSyncBudget || volMountOpWanted(mountID)) {
 			partial = true
@@ -775,7 +776,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if i > 0 {
 			// A change-log batch waiting goes between two chunks: a fresh
 			// edit must not wait out a whole tree landing.
-			volFileGateYield(mountID)
+			if volFileGateYield(mountID) {
+				logRan = true
+			}
 		}
 		j := i + 1
 		for size := staged[i].e.Size; j < len(staged) && j-i < volSyncChunkFiles && size+staged[j].e.Size <= volSyncChunkBytes; j++ {
@@ -785,14 +788,31 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if err != nil {
 			return nil, fmt.Errorf("sync: head image: %w", err)
 		}
-		n, err := g.applyChunk(ctx, c, mi, staged[i:j], func(e *volimg.Entry, w io.Writer) error {
+		chunk := staged[i:j]
+		if logRan {
+			ps := make([]string, len(chunk))
+			for k, it := range chunk {
+				ps[k] = it.path
+			}
+			now, err := g.statAll(ctx, ps)
+			if err != nil {
+				return nil, err
+			}
+			var stale int
+			chunk, stale = volFreshItems(chunk, now)
+			kept += stale
+		}
+		i = j
+		if len(chunk) == 0 {
+			continue
+		}
+		n, err := g.applyChunk(ctx, c, mi, chunk, func(e *volimg.Entry, w io.Writer) error {
 			return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
 		}, done)
 		applied, kept = applied+n.applied, kept+n.kept
 		if err != nil {
 			return nil, err
 		}
-		i = j
 	}
 	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, sqlSrc); err != nil {
 		return nil, err

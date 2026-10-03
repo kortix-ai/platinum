@@ -244,9 +244,11 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 	if len(adopt) == 0 {
 		return nil
 	}
-	byPath := make(map[string]vold.AdoptEntry, len(adopt))
+	// A path can have two records: the copy in place and one a later sync
+	// staged over it (vold's adoptNext). Whichever the guest holds adopts.
+	byPath := make(map[string][]vold.AdoptEntry, len(adopt))
 	for _, a := range adopt {
-		byPath[a.Path] = a
+		byPath[a.Path] = append(byPath[a.Path], a)
 	}
 	var settled []string
 	for _, op := range ops {
@@ -254,36 +256,24 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		if op.Entry != nil {
 			path = op.Entry.Path
 		}
-		a, ok := byPath[path]
+		as, ok := byPath[path]
 		if !ok {
 			continue
 		}
 		settled = append(settled, path)
-		if a.Gone {
-			continue
-		}
 		e := op.Entry
-		switch {
-		case op.Del || e == nil:
-			continue
-		case a.Pending:
-			if a.Dir && e.Type != volimg.TypeDir || !a.Dir && (e.Type != volimg.TypeSymlink || int64(e.Size) != a.Size) {
-				continue
-			}
-		case a.Dir:
-			// A directory's times move with its children: the inode decides.
-			if e.Type != volimg.TypeDir || a.Ino == 0 || e.Ino != a.Ino {
-				continue
-			}
-		case (e.Type != volimg.TypeFile && e.Type != volimg.TypeSymlink) || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs ||
-			(a.Ino != 0 && e.Ino != a.Ino):
+		if op.Del || e == nil {
 			continue
 		}
-		vid, err := volimg.ParseULID(a.Vid)
-		if err != nil {
-			continue
+		for _, a := range as {
+			if !volAdoptMatches(e, a) {
+				continue
+			}
+			if vid, err := volimg.ParseULID(a.Vid); err == nil {
+				e.Vid = vid
+				break
+			}
 		}
-		e.Vid = vid
 	}
 	return settled
 }
@@ -325,6 +315,21 @@ func volRemovedCopies(adopt []vold.AdoptEntry, decided []string, exists func(str
 // volRemovedMax bounds the removed copies one commit carries (they ride in
 // its stats to the merge job); the rest stay recorded for the next commit.
 const volRemovedMax = 2000
+
+// volAdoptMatches reports whether e is exactly the copy record a names.
+func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
+	switch {
+	case a.Gone:
+		return false
+	case a.Pending:
+		return !(a.Dir && e.Type != volimg.TypeDir || !a.Dir && (e.Type != volimg.TypeSymlink || int64(e.Size) != a.Size))
+	case a.Dir:
+		// A directory's times move with its children: the inode decides.
+		return e.Type == volimg.TypeDir && a.Ino != 0 && e.Ino == a.Ino
+	}
+	return (e.Type == volimg.TypeFile || e.Type == volimg.TypeSymlink) && int64(e.Size) == a.Size && e.MtimeNs/1_000_000 == a.MtimeMs &&
+		(a.Ino == 0 || e.Ino == a.Ino)
+}
 
 // volForeignOnly reports whether a commit's delta (after volAdoptOps) holds
 // nothing of the mount's own: every file or link carries another commit's

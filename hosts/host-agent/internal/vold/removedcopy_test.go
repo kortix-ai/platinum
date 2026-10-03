@@ -136,9 +136,16 @@ func TestRemovedCopyIsCarried(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(m.dir, adoptFile)); err != nil {
 			t.Fatal(err)
 		}
+		// The new copy's record starts unplaced; it waits behind the placed
+		// one until its own rename is reported.
 		m.Adopt([]AdoptEntry{{Path: "r", Vid: vid, Size: 6}})
-		if a := m.adoptSnapshot(); len(a) != 1 || a[0].PlacedAt != 0 {
+		a := m.adoptSnapshot()
+		if len(a) != 2 || a[0].PlacedAt == 0 || a[1].Size != 6 || a[1].PlacedAt != 0 {
 			t.Fatalf("a new copy at the path must start unplaced: %+v", a)
+		}
+		m.Placed([]AdoptEntry{{Path: "r", Vid: vid, Size: 6}})
+		if a := m.adoptSnapshot(); len(a) != 1 || a[0].Size != 6 || a[0].PlacedAt == 0 {
+			t.Fatalf("the new copy, placed, takes the path: %+v", a)
 		}
 	})
 }
