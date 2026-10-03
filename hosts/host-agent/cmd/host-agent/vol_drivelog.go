@@ -213,6 +213,13 @@ func volGetDriveLog(ctx context.Context, mountID string, after int64) (volLogPag
 
 const volLogPageSize = 500
 
+// volLogRunFor: a log-apply run starts no new round after this.
+const volLogRunFor = 30 * time.Second
+
+// volLogHoldLease is a log apply's commit hold: one step (a chunk's records
+// and renames, or a batch of removals) never takes this long.
+const volLogHoldLease = 15 * time.Second
+
 // volLogHoldFor bounds how long a sync keeps a path the log applied out of
 // head's reach: past it, head's version goes in as it would without the log.
 const volLogHoldFor = 60 * time.Second
@@ -325,15 +332,30 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 	run := &volLogRun{}
 	volLogRuns[p.MountID] = run
 	volLogMu.Unlock()
+	handoff := false
 	defer func() {
 		volLogMu.Lock()
 		delete(volLogRuns, p.MountID)
 		volLogMu.Unlock()
+		if handoff {
+			go func() {
+				b, _ := json.Marshal(map[string]any{"sandboxId": p.SandboxID, "mountId": p.MountID})
+				_, _ = volCmdLogApply(context.Background(), b)
+			}()
+		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	total := map[string]int{}
-	for round := 0; round < 20; round++ {
+	started := time.Now()
+	for round := 0; ; round++ {
+		if round > 0 && time.Since(started) > volLogRunFor {
+			// A steady stream keeps a run going round after round: hand the
+			// rest to a fresh run rather than run into this one's deadline
+			// in the middle of a step.
+			handoff = true
+			break
+		}
 		volLogMu.Lock()
 		run.again = false
 		after := volLogCursors[p.MountID]
@@ -460,7 +482,15 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 	// the guest's own stat, so a change the guest made meanwhile stays.
 	holder := fmt.Sprintf("log:%d", volLogHolds.Add(1))
 	hold := func(ctx context.Context) (func(), error) {
-		if err := c.HoldAs(ctx, mountID, gen, holder, vold.MaxHold); err != nil {
+		// Its own deadline and a short lease: a hold whose answer was lost
+		// (the caller's deadline) must not keep the writer's commits waiting
+		// for vold's full MaxHold.
+		hctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := c.HoldAs(hctx, mountID, gen, holder, volLogHoldLease); err != nil {
+			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = c.HoldAs(rctx, mountID, gen, holder, 0)
+			rcancel()
 			return nil, fmt.Errorf("logapply: hold commits: %w", err)
 		}
 		return func() {
@@ -673,38 +703,4 @@ func volLogIsSQLite(ctx context.Context, gw interface {
 		return true // unreadable here: left to the merge
 	}
 	return strings.HasPrefix(b.String(), "SQLite format 3\x00")
-}
-
-// volLogSyncGap spaces a drive-log mount's syncs. With the log carrying the
-// ordinary files, a sync is the backstop for everything else (directories,
-// links, trees, SQLite, contested paths), and each one holds the mount's own
-// commits while it applies: back to back, they kept a writer's commits
-// waiting for seconds. Syncs arriving meanwhile fold into the one waiting.
-const volLogSyncGap = 10 * time.Second
-
-var volSyncEnded sync.Map // mountID -> time.Time
-
-func volLogSpaceSync(ctx context.Context, mountID string) {
-	v, ok := volSyncEnded.Load(mountID)
-	if !ok {
-		return
-	}
-	wait := volLogSyncGap - time.Since(v.(time.Time))
-	if wait <= 0 {
-		return
-	}
-	c := volClient()
-	if c == nil {
-		return
-	}
-	mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	mi, err := c.Mount(mctx, mountID, 0)
-	cancel()
-	if err != nil || !mi.Policy.DriveLog {
-		return
-	}
-	select {
-	case <-time.After(wait):
-	case <-ctx.Done():
-	}
 }

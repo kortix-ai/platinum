@@ -109,10 +109,8 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		volSyncMu.Lock()
 		delete(volSyncRuns, p.MountID)
 		volSyncMu.Unlock()
-		volSyncEnded.Store(p.MountID, time.Now())
 		volSyncFollowUp(p.SandboxID, p.MountID, behind)
 	}()
-	volLogSpaceSync(ctx, p.MountID)
 	var res map[string]any
 	var err error
 	for pass := 1; ; pass++ {
