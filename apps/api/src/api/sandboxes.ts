@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
@@ -4009,6 +4010,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? 'the running guest keeps the environment it was exec\'d with; this lands on its next cold boot'
           : 'this lands when the sandbox next starts',
     });
+  })
+
+  // Read network identity from the host inventory, never from guest output.
+  .get('/:id/egress-ip', async (c) => {
+    const { sbx, auth, id } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx.state !== 'running') return err(c, 409, 'sandbox_not_running', 'sandbox is not running');
+    const [network] = await db.select({ ip: hosts.publicIp }).from(sandboxes)
+      .innerJoin(hosts, eq(hosts.id, sandboxes.hostId))
+      .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes),
+        eq(sandboxes.state, 'running'), sqlExpr`${sandboxes.deletedAt} IS NULL`)).limit(1);
+    if (!network?.ip || !isIP(network.ip)) {
+      return err(c, 503, 'egress_ip_unavailable', 'sandbox host has no verified network address');
+    }
+    c.header('cache-control', 'no-store');
+    return c.json({ ip: network.ip });
   })
 
   // PATCH /v1/sandboxes/:id — update mutable sandbox fields:

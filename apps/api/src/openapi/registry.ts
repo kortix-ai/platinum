@@ -870,6 +870,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
+  'GET /v1/sandboxes/{id}/egress-ip': {
+    '200': { type: 'object', properties: { ip: { type: 'string', description: 'Current host network exit address.' } }, required: ['ip'] },
+  },
   'POST /v1/sandboxes/{id}/clone': { '201': ref('SandboxCloneResult') },
   'POST /v1/sandboxes/{id}/fork': { '201': ref('SandboxForkResult') },
   'GET /v1/sandboxes': {
