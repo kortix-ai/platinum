@@ -715,6 +715,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, err
 		}
 	}
+	var links []vold.AdoptEntry
 	if len(copied) > 0 {
 		pending := make([]vold.AdoptEntry, 0, len(copied))
 		for _, p := range copied {
@@ -746,7 +747,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			l, e := ls[p], copiedAs[p]
 			switch {
 			case e.Type == volimg.TypeSymlink && l.isLink && l.target == e.Target:
-				adopt = append(adopt, vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs, Ino: l.ino})
+				ae := vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Size: l.size, MtimeMs: l.mtimeMs, Ino: l.ino}
+				adopt = append(adopt, ae)
+				links = append(links, ae) // made and seen in place above
 			case e.Type == volimg.TypeDir && l.isDir && l.ino != 0:
 				adopt = append(adopt, vold.AdoptEntry{Path: p, Vid: volimg.VidString(e.Vid), Ino: l.ino, Dir: true})
 			}
@@ -761,6 +764,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, fmt.Errorf("sync: adopt: %w", err)
 		}
 		adopt = nil
+		volPlaced(ctx, c, mountID, mi.Generation, links)
 	}
 	sh.off()
 	for i := 0; i < len(staged); {

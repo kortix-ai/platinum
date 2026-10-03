@@ -213,10 +213,17 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	// The superblock alone never counts: a freeze, a thaw and an unmount
 	// each rewrite it, and it holds no file data.
 	if o.Unmounted {
+		// The guest unmounted the filesystem: everything it did is on the
+		// device.
+		cut := time.Now().UnixNano()
 		if m.activeClean(true) {
+			m.cleanCut.Store(cut)
 			return nil, 0, nil
 		}
 		e, err := m.switchEpoch(false)
+		if e != nil {
+			e.cut = cut
+		}
 		return e, 0, err
 	}
 	if o.NoFreeze || m.closed.Load() {
@@ -255,6 +262,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
 		} else if m.activeClean(true) {
 			m.deferSince = time.Time{}
+			m.cleanCut.Store(ts.UnixNano())
 			return nil, 0, nil
 		} else if m.deferCommit(o, tSync) {
 			return nil, 0, nil
@@ -274,7 +282,11 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	var e *epoch
 	var err error
 	if !m.activeClean(true) {
-		e, err = m.switchEpoch(false)
+		if e, err = m.switchEpoch(false); e != nil {
+			e.cut = t0.UnixNano()
+		}
+	} else {
+		m.cleanCut.Store(t0.UnixNano())
 	}
 	tSwitched := time.Since(t0)
 	tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -435,10 +447,13 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	// A background commit looks at the active epoch as it stands. An explicit
 	// one must not: whatever the guest wrote may still sit in its page cache,
 	// and only the freeze inside freezeSwitch writes it back.
-	if !o.explicit() && m.activeClean(true) {
+	// A clean device may still owe a removed copy (carrierWanted): only a
+	// guest sync or freeze can say it is clean as of now.
+	if !o.explicit() && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
 		return res, nil
 	}
 	t0 := time.Now()
+	m.cleanCut.Store(0)
 	e, pause, err := m.freezeSwitch(ctx, o)
 	if err != nil {
 		m.noteFailure(err)
@@ -446,6 +461,14 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	}
 	if e != nil {
 		e.pause = pause
+		if res, err = m.commitEpoch(ctx, e); err != nil {
+			return res, err
+		}
+	} else if cut := m.cleanCut.Load(); m.carrierWanted(cut) {
+		// Nothing new on the device, and a copy placed before it was
+		// synced is still unsettled: a commit of the base alone carries
+		// its removal (or settles it, when the guest still has it).
+		e = &epoch{id: -1, bm: &epochBitmap{}, commitID: NewID("vc"), cut: cut, carrier: true}
 		if res, err = m.commitEpoch(ctx, e); err != nil {
 			return res, err
 		}
@@ -514,7 +537,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		m.noteFailure(err)
 		return res, err
 	}
-	if e.bm.empty() {
+	if e.bm.empty() && !e.carrier {
 		m.mergeDown(e, m.ls.Load().base)
 		_ = m.saveState()
 		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
@@ -525,15 +548,23 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		return fail(ErrStoreDisabled)
 	}
 	adoptSent := m.adoptSnapshot()
+	for i := range adoptSent {
+		// A copy placed after the image was taken may not be in it yet: it
+		// decides nothing about a removal here.
+		if !adoptSent[i].removable(e.cut) || st.SubPath != "" {
+			adoptSent[i].PlacedAt = 0
+		}
+	}
 	metaCP, _ := cp.(MetaCP)
 	// The inline commit: metadata rides in the head CAS instead of an S3
 	// wave of its own, and the intent is lazy.
 	inline := st.Policy.InlineMeta && metaCP != nil
 	intent := &commitIntent{done: make(chan struct{})}
 	intentReq := IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, BaseCommitID: st.BaseCommitID, Generation: st.Generation}
-	if !inline {
+	if !inline && !e.carrier {
 		// The intent is taken while the blocks hash and upload; only the
-		// head CAS waits for it.
+		// head CAS waits for it. A carrier uploads no block, and may end
+		// up committing nothing: its intent is lazy.
 		intent.begin(ctx, cp, intentReq)
 	} else {
 		lazy := time.AfterFunc(lazyIntentAfter, func() { intent.begin(ctx, cp, intentReq) })
@@ -653,7 +684,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	// Without the inline commit the map goes up at once, beside the index
 	// build, as before.
-	earlyMeta := !inline
+	earlyMeta := !inline && !e.carrier
 	if earlyMeta {
 		wg.Add(1)
 		go func() {
@@ -670,13 +701,16 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	var idx IndexResult
 	idxErr := func() error {
 		defer func() { tIndex = time.Since(t0) }()
-		if imageSha == st.BaseRef.ImageSha {
+		if imageSha == st.BaseRef.ImageSha && !e.carrier {
 			return nil
 		}
 		if m.d.cfg.Index == nil {
 			return ErrNoIndexer
 		}
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
+		if e.carrier {
+			pin = &layerSet{base: base}
+		}
 		err := safely(func() error {
 			var berr error
 			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
@@ -693,6 +727,15 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		return nil
 	}()
 	var meta []MetaObject // sent inline
+	if idxErr == nil && e.carrier && len(idx.Removed) == 0 {
+		// The guest still has every copy: settled, and nothing to carry.
+		wg.Wait()
+		m.d.commitUploads.Add(-1)
+		uploading = false
+		m.adoptSettled(adoptSent, idx.Adopted)
+		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
+		return res, nil
+	}
 	if idxErr != nil {
 		errs <- idxErr
 	} else {
@@ -739,7 +782,8 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
 		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
-		ForeignOnly: idx.ForeignOnly && st.SubPath == "",
+		// A removal the commit carries is this mount's own change.
+		ForeignOnly: idx.ForeignOnly && st.SubPath == "" && len(idx.Removed) == 0,
 	}
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
 	// durable marker before the control plane hears of the commit.
@@ -778,6 +822,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	stats.UploadedBlocks = int(uploaded.Load())
 	stats.UploadedBytes = uploaded.Load() * BlockSize
 	stats.DurationMs = time.Since(t0).Milliseconds()
+	stats.RemovedCopies = idx.Removed
 	req.Stats = stats
 	tCAS0 := time.Now()
 	resp, err := cp.SubmitCommit(ctx, req)
@@ -801,8 +846,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if resp.Outcome == "noop" {
 		ref = st.BaseRef
 	}
-	m.mergeDown(e, newMap)
-	m.wbForget(e.id)
+	if !e.carrier {
+		m.mergeDown(e, newMap)
+		m.wbForget(e.id)
+	}
 	now := time.Now().UTC()
 	m.stMu.Lock()
 	if resp.Outcome != "noop" {
@@ -1599,6 +1646,13 @@ func (m *Mount) loop() {
 		case !flushAt.IsZero() && now.After(flushAt) && realDirty:
 			due, reason = true, "flush"
 		case realDirty && now.After(dirtySince.Add(bgEvery())) && now.After(lastStart.Add(minInterval())):
+			due = true
+		case !realDirty && !pending && !m.closed.Load() && !m.mergeBehind() && now.After(m.carrierAt) &&
+			now.After(lastStart.Add(bgEvery())) && m.carrierWanted(now.Add(-bgEvery()).UnixNano()):
+			// A copy placed a while ago that no commit has settled: the
+			// guest may have removed it in an epoch already committed, and
+			// a clean device commits nothing. A carrier looks (runCommit).
+			m.carrierAt = now.Add(bgEvery())
 			due = true
 		}
 		if !due {

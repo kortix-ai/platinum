@@ -259,6 +259,19 @@ type PlanOpts struct {
 	// with Side, this job's. A version equal to the one kept at the path, or
 	// to a copy already kept, gets no conflict copy of its own. nil: never.
 	SameBytes func(ctx context.Context, a, b FileRef) (bool, error)
+	// Removed (drive mode) are copies the job's mount placed (another
+	// commit's version, Vid) and removed before any of its commits indexed
+	// them, so the job's diff cannot show the removal. Each is removed from
+	// head only while head holds exactly that version at the path (R7);
+	// anything else there is a newer change and stays.
+	Removed []RemovedCopy
+}
+
+// RemovedCopy is one PlanOpts.Removed entry (Path relative to the job's
+// subPath).
+type RemovedCopy struct {
+	Path string
+	Vid  [16]byte
 }
 
 // FileRef is a file version for PlanOpts.SameBytes: head's, or with Side,
@@ -413,6 +426,34 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 				plan.skip(p, ReasonDirKeptUnseen)
 				break
 			}
+		}
+	}
+
+	if len(o.Removed) > 0 {
+		inDiff := make(map[string]bool, len(valid))
+		for _, c := range valid {
+			inDiff[c.Path] = true
+		}
+		for _, r := range o.Removed {
+			if r.Path == "" || !ValidIndexPath(r.Path) || IsTransient(r.Path) || inDiff[r.Path] || r.Vid == ([16]byte{}) {
+				continue
+			}
+			if db, ok := SQLiteSidecar(r.Path); fams[r.Path] || (ok && fams[db]) {
+				continue // decided whole with its database
+			}
+			p := pre(r.Path)
+			if !IsUnder(p, subPath) {
+				continue
+			}
+			cur, ok, err := h.Lookup(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || cur.Type == TypeDir || cur.Vid != r.Vid {
+				continue // gone already, or head moved on: that change stays
+			}
+			h.remove(p) // R7
+			plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 		}
 	}
 

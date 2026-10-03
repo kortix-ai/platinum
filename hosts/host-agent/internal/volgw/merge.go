@@ -41,6 +41,34 @@ type MergeJob struct {
 	// versions the sync gave it, which its next commit's base does not hold
 	// yet. A SQLite database a reader checkpointed is compared with it too.
 	Given *volimg.CommitRef `json:"given,omitempty"`
+	// Removed (drive mode) are the copies the side commit says its mount
+	// removed before indexing them (vold RemovedCopy, from the commit's
+	// stats): see volimg.PlanOpts.Removed.
+	Removed []RemovedCopyJSON `json:"removed,omitempty"`
+}
+
+// RemovedCopyJSON is a MergeJob.Removed entry on the wire.
+type RemovedCopyJSON struct {
+	Path string `json:"path"`
+	Vid  string `json:"vid"`
+}
+
+// removedCopies parses a job's Removed, dropping any entry that does not
+// parse (the list is guest-influenced: paths come from the guest's tree).
+func removedCopies(in []RemovedCopyJSON) []volimg.RemovedCopy {
+	var out []volimg.RemovedCopy
+	for _, r := range in {
+		vid, err := volimg.ParseULID(r.Vid)
+		if err != nil {
+			continue
+		}
+		p, err := volimg.CleanPath(r.Path)
+		if err != nil || p != r.Path {
+			continue
+		}
+		out = append(out, volimg.RemovedCopy{Path: p, Vid: vid})
+	}
+	return out
 }
 
 // MergeReq is the volume.gateway.merge payload.
@@ -506,12 +534,14 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		return volimg.SameFileBytes(fa, fb)
 	}
 	var sameBytesOpt func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error)
+	var removed []volimg.RemovedCopy
 	if job.KeepBoth {
 		sameBytesOpt = sameBytes
+		removed = removedCopies(job.Removed)
 	}
 	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, volimg.PlanOpts{
 		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),
-		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameBytes: sameBytesOpt, Given: givenTree})
+		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameBytes: sameBytesOpt, Given: givenTree, Removed: removed})
 	if err != nil {
 		return nil, err
 	}

@@ -161,6 +161,13 @@ type Mount struct {
 	// logRecs: the adopted copies and removals the drive change log made, by
 	// path, kept past the commit that settles their adoption (see logRecFile).
 	logRecs map[string]AdoptEntry
+	// cleanCut (unix ns, commitMu): set by freezeSwitch when the guest's
+	// sync or freeze left nothing new on the device: every guest change
+	// that completed before it is in the base. 0: not known.
+	cleanCut atomic.Int64
+	// carrierAt is when the loop may next look for removed copies to carry
+	// (see carrierWanted).
+	carrierAt time.Time
 	// holdUntil (unix nanos): a drive-mode sync is writing into the guest,
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
@@ -907,11 +914,64 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 	m.adoptMu.Lock()
 	defer m.adoptMu.Unlock()
 	for _, p := range paths {
-		if cur, ok := m.adopt[p]; ok && cur == byPath[p] {
+		if cur, ok := m.adopt[p]; ok && sameAdopt(cur, byPath[p]) {
 			delete(m.adopt, p)
 		}
 	}
 	m.saveAdoptLocked()
+}
+
+// sameAdopt reports whether two records are the same copy: PlacedAt aside,
+// which the host's report sets on the record a commit may have just sent.
+func sameAdopt(a, b AdoptEntry) bool {
+	a.PlacedAt, b.PlacedAt = 0, 0
+	return a == b
+}
+
+// Placed records that the copies of entries are in place in the guest (the
+// rename that put each at its path reported back). Only a record still
+// standing for exactly that copy is marked; one a newer sync replaced, or a
+// commit already settled, is left alone.
+func (m *Mount) Placed(entries []AdoptEntry) {
+	now := time.Now().UnixNano()
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	changed := false
+	for _, e := range entries {
+		if cur, ok := m.adopt[e.Path]; ok && cur.PlacedAt == 0 && sameAdopt(cur, e) {
+			cur.PlacedAt = now
+			m.adopt[e.Path] = cur
+			changed = true
+		}
+	}
+	if changed {
+		m.saveAdoptLocked()
+	}
+}
+
+// removable reports whether a record can name a removed copy in a commit
+// whose image includes every guest change before cut: a placed file or
+// link copy, placed before cut.
+func (e AdoptEntry) removable(cut int64) bool {
+	return cut > 0 && e.PlacedAt > 0 && e.PlacedAt < cut && !e.Gone && !e.Dir && !e.Pending
+}
+
+// carrierWanted reports whether a record placed before cut is still
+// unsettled: no commit has indexed its copy, so if the guest removed it the
+// removal has not been carried. A carrier commit (an empty epoch) looks.
+// Whole-volume mounts only: a sub_path mount's merge takes no removals.
+func (m *Mount) carrierWanted(cut int64) bool {
+	if m.st.SubPath != "" {
+		return false
+	}
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	for _, e := range m.adopt {
+		if e.removable(cut) {
+			return true
+		}
+	}
+	return false
 }
 
 // adoptStash keeps the adoption records a mount generation still held when

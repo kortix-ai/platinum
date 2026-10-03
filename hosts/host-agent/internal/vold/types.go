@@ -194,6 +194,9 @@ type CommitStats struct {
 	DurationMs      int64 `json:"duration_ms"`
 	PauseMs         int64 `json:"pause_ms,omitempty"`
 	CrashConsistent bool  `json:"crash_consistent,omitempty"`
+	// RemovedCopies (IndexResult.Removed) go to the merge job with the
+	// commit: a commit that carries any is never a noop or foreign-only.
+	RemovedCopies []RemovedCopy `json:"removed_copies,omitempty"`
 }
 
 // Holder is a guest process that keeps a mount busy.
@@ -436,6 +439,23 @@ type AdoptEntry struct {
 	// it as a log-applied record (Mount.LogApplied) after the commit settles
 	// the adoption: it outlives a host agent restart until head catches up.
 	LogAt int64 `json:"logAt,omitempty"`
+	// PlacedAt (unix ns) is when the host reported the copy at Path (see
+	// Mount.Placed); 0 until then. A record is written before its copy is
+	// renamed into place, so only a placed one tells a copy the guest
+	// removed from one the sync never finished: a commit whose image was
+	// taken after PlacedAt and holds nothing at Path carries the removal
+	// (IndexResult.Removed). Set by vold, never by the sender.
+	PlacedAt int64 `json:"placedAt,omitempty"`
+}
+
+// RemovedCopy is a copy a sync or the change log placed at Path (version
+// Vid, another commit's) that the guest removed or moved away before any
+// commit of this mount indexed it. The commit's delta cannot show it (its
+// base never had the path), so the commit names it: the merge removes Path
+// from head only while head still holds exactly Vid there.
+type RemovedCopy struct {
+	Path string `json:"path"`
+	Vid  string `json:"vid"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold
@@ -462,6 +482,10 @@ type IndexResult struct {
 	// moving with its children. Nothing in it is this mount's own, so there
 	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
 	ForeignOnly bool
+	// Removed are the placed copies (IndexReq.Adopt with PlacedAt) the
+	// image no longer holds and the delta does not decide: see RemovedCopy.
+	// Their paths are in Adopted too.
+	Removed []RemovedCopy
 }
 
 // LogChange is one ordinary change a commit made itself: "put" (a file

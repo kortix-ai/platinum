@@ -154,8 +154,19 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}
+	removed, settled, err := volRemovedCopies(r.Adopt, adopted, func(p string) (bool, error) {
+		_, err := fs.Stat(p)
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if err != nil {
+		return vold.IndexResult{}, fmt.Errorf("removed copies: %w", err)
+	}
+	adopted = append(adopted, settled...)
 	_, lfErr := fs.Stat(volimg.LostFound)
-	res := vold.IndexResult{Adopted: adopted, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
+	res := vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
 	if base != nil && len(r.Adopt) > 0 {
 		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
@@ -276,6 +287,44 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 	}
 	return settled
 }
+
+// volRemovedCopies finds the placed copies (vold.AdoptEntry.PlacedAt) the
+// commit's delta did not decide (decided: the adopted paths it did). Such a
+// path is unchanged since the commit's base, which never indexed the copy
+// unless an earlier commit settled it. Absent from the image, the guest
+// removed the copy (or moved it away) before any commit saw it: removed
+// names it for the merge. Present, the base holds it as it is: settled.
+// Both lists are settled for vold.
+func volRemovedCopies(adopt []vold.AdoptEntry, decided []string, exists func(string) (bool, error)) (removed []vold.RemovedCopy, settled []string, err error) {
+	seen := make(map[string]bool, len(decided))
+	for _, p := range decided {
+		seen[p] = true
+	}
+	for _, a := range adopt {
+		if a.PlacedAt == 0 || a.Gone || a.Dir || a.Pending || seen[a.Path] || !volimg.ValidIndexPath(a.Path) || a.Path == "" {
+			continue
+		}
+		if _, err := volimg.ParseULID(a.Vid); err != nil {
+			continue
+		}
+		ok, err := exists(a.Path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			if len(removed) >= volRemovedMax {
+				continue // the next commit carries it
+			}
+			removed = append(removed, vold.RemovedCopy{Path: a.Path, Vid: a.Vid})
+		}
+		settled = append(settled, a.Path)
+	}
+	return removed, settled, nil
+}
+
+// volRemovedMax bounds the removed copies one commit carries (they ride in
+// its stats to the merge job); the rest stay recorded for the next commit.
+const volRemovedMax = 2000
 
 // volForeignOnly reports whether a commit's delta (after volAdoptOps) holds
 // nothing of the mount's own: every file or link carries another commit's

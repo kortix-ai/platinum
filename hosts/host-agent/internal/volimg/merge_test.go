@@ -808,3 +808,36 @@ func TestDriveSameBytesMakeNoConflictCopy(t *testing.T) {
 		})
 	}
 }
+
+// Drive mode: a copy the mount placed and removed before any of its commits
+// indexed it never shows in the job's diff (base and side both lack it).
+// The job names it, and the merge removes it only where head still holds
+// exactly that version: a path head has since moved on keeps head's.
+func TestDriveMergeRemovesNamedCopies(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemStore()
+	h := NewHeadView(buildIndex(t, st, spec{"d": "d:H", "d/copied": "f:V", "moved-on": "f:W", "kept": "f:V", "dir": "d:V"}))
+	b := buildIndex(t, st, spec{})
+	m := buildIndex(t, st, spec{})
+	changes, err := Diff(ctx, b, m)
+	if err != nil || len(changes) != 0 {
+		t.Fatalf("diff %v %v, want none", changes, err)
+	}
+	plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true, Removed: []RemovedCopy{
+		{Path: "d/copied", Vid: vidOf("V")}, // head holds exactly V: removed
+		{Path: "moved-on", Vid: vidOf("V")}, // head holds W now: kept
+		{Path: "absent", Vid: vidOf("V")},   // already gone
+		{Path: "dir", Vid: vidOf("V")},      // a directory is never removed this way
+		{Path: "../escape", Vid: vidOf("V")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := spec{"d": "d:H", "moved-on": "f:W", "kept": "f:V", "dir": "d:V"}
+	if got := flatten(t, h); !reflect.DeepEqual(got, want) {
+		t.Fatalf("final tree %v, want %v", got, want)
+	}
+	if len(plan.Actions) != 1 || plan.Actions[0].Kind != ActRemove || plan.Actions[0].Path != "d/copied" {
+		t.Fatalf("actions %+v, want one remove of d/copied", plan.Actions)
+	}
+}

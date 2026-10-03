@@ -362,6 +362,19 @@ func volNoteAdopting(mountID string, entries []vold.AdoptEntry, add bool) {
 	volSaveSyncState(mountID, "adopting", len(volAdopting[mountID]), volAdopting[mountID])
 }
 
+// volPlaced tells vold which recorded copies are now in place (their
+// renames reported back). Only a placed copy the guest no longer has is
+// carried as a removal by the next commit (vold AdoptEntry.PlacedAt); a copy
+// left unreported is never carried, so a failure here only costs that.
+func volPlaced(ctx context.Context, c *vold.Client, mountID string, gen int, entries []vold.AdoptEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	if err := c.Placed(ctx, mountID, gen, entries); err != nil {
+		log.Printf("[host-agent] %s: report %d copies in place: %v", mountID, len(entries), err)
+	}
+}
+
 // volReadopt records a mount's unreported adoptions again, on gen.
 func volReadopt(ctx context.Context, c *vold.Client, mountID string, gen int) {
 	volAdoptingMu.Lock()
@@ -513,6 +526,7 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 	}
 	volNoteAdopting(mi.MountID, adopt, false)
 	volNoteStaged(mi.MountID, abs, false) // renamed, or removed by the batch
+	var placed []vold.AdoptEntry
 	for k, ok := range res {
 		if !ok {
 			n.kept++ // the guest changed the path meanwhile: its version stays
@@ -520,7 +534,9 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		n.applied++
 		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
+		placed = append(placed, adopt[k])
 	}
+	volPlaced(ctx, c, mi.MountID, mi.Generation, placed)
 	if len(ops) < len(items) {
 		cleanup() // the temp files whose stat did not come back
 	}

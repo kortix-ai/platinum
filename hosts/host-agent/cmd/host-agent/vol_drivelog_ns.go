@@ -341,7 +341,8 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 		return err
 	}
 	defer release()
-	if recs := volNSRecords(steps, time.Now().UnixMilli()); len(recs) > 0 {
+	recs := volNSRecords(steps, time.Now().UnixMilli())
+	if len(recs) > 0 {
 		if err := c.Adopt(ctx, mountID, gen, recs); err != nil {
 			return fmt.Errorf("logapply: record moves: %w", err)
 		}
@@ -354,7 +355,11 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 	if res.ExitCode != 0 || len(lines) != len(steps) {
 		return fmt.Errorf("guest log batch: exit %d, %d of %d answers: %s", res.ExitCode, len(lines), len(steps), strings.TrimSpace(res.Stderr))
 	}
-	var made []vold.AdoptEntry
+	var made, placed []vold.AdoptEntry
+	byPath := map[string]vold.AdoptEntry{}
+	for _, r := range recs {
+		byPath[r.Path] = r
+	}
 	now := time.Now()
 	vid := func(s string) [16]byte { v, _ := volimg.ParseULID(s); return v }
 	for i, l := range lines {
@@ -371,6 +376,9 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 			delete(done, s.e.SrcPath)
 			notes[s.e.SrcPath] = volLogRec{op: "del", vid: vid(s.e.SrcBaseVid), at: now}
 			notes[s.e.Path] = volLogRec{op: "put", vid: vid(s.e.Vid), at: now}
+			if r, ok := byPath[s.e.Path]; ok && !r.Gone {
+				placed = append(placed, r)
+			}
 		case 'K':
 			if _, _, ino, ok := volParseStatLine(rest); ok {
 				made = append(made, vold.AdoptEntry{Path: s.e.Path, Vid: s.e.Vid, Dir: true, Ino: ino, LogAt: now.UnixMilli()})
@@ -387,5 +395,6 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 			log.Printf("[host-agent] %s: logapply %s: record %d folders: %v", g.sandboxID, mountID, len(made), err)
 		}
 	}
+	volPlaced(ctx, c, mountID, gen, placed)
 	return nil
 }
