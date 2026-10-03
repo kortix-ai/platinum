@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
@@ -447,5 +448,213 @@ func TestVolLogTrackSeesWhatTheLogTouched(t *testing.T) {
 	r()
 	if has("after") {
 		t.Fatal("tracked after stop")
+	}
+}
+
+// volLogStepOf maps each eff to the index of the step that carries it.
+func volLogStepOf(steps []volLogStep) map[*volLogEff]int {
+	at := map[*volLogEff]int{}
+	for k, s := range steps {
+		for _, e := range s.effs() {
+			at[e] = k
+		}
+	}
+	return at
+}
+
+// A move or folder op orders only what it touches: file changes at other
+// paths cross it and land in one batch, and the ops share one guest exec.
+func TestVolLogUnitsDisjointCrossBarriers(t *testing.T) {
+	got := volLogFold(nil, []volLogEntry{
+		{Seq: 1, Path: "x", Op: "put", Vid: "X1"},
+		{Seq: 2, Path: "b", Op: "mv", SrcPath: "a", SrcBaseVid: "A1", Vid: "A1"},
+		{Seq: 3, Path: "y", Op: "put", Vid: "Y1"},
+		{Seq: 4, Path: "d", Op: "mkdir", Vid: "D1"},
+		{Seq: 5, Path: "e/z", Op: "put", Vid: "Z1"},
+		{Seq: 6, Path: "q", Op: "rmdir", BaseVid: "Q1"},
+		{Seq: 7, Path: "gone", Op: "del", BaseVid: "G1"},
+	})
+	steps, _ := volLogUnits(got, 0)
+	if len(steps) != 2 || len(steps[0].ns) != 3 || len(steps[1].puts) != 3 || len(steps[1].dels) != 1 {
+		t.Fatalf("steps %+v, want one exec of 3 ops then one batch of 3 puts + 1 del", steps)
+	}
+}
+
+// Entries that touch the same path, a folder of it or a path under it keep
+// their order across a move or folder op; the rest still go first.
+func TestVolLogUnitsOverlapKeepsOrder(t *testing.T) {
+	got := volLogFold(nil, []volLogEntry{
+		{Seq: 1, Path: "p", Op: "put", Vid: "P1"},
+		{Seq: 2, Path: "q", Op: "mv", SrcPath: "p", SrcBaseVid: "P1", Vid: "P1"},
+		{Seq: 3, Path: "p", Op: "put", Vid: "P2"},
+		{Seq: 4, Path: "d", Op: "mkdir", Vid: "D1"},
+		{Seq: 5, Path: "d/x", Op: "put", Vid: "X1"},
+		{Seq: 6, Path: "d/x", Op: "mv", SrcPath: "d/x0", Vid: "X0"},
+		{Seq: 7, Path: "z", Op: "put", Vid: "Z1"},
+		{Seq: 8, Path: "d", Op: "rmdir", BaseVid: "D1"},
+	})
+	steps, _ := volLogUnits(got, 0)
+	at := volLogStepOf(steps)
+	by := map[string]*volLogEff{}
+	for _, e := range got {
+		by[fmt.Sprintf("%d", e.Seq)] = e
+	}
+	before := func(a, b string) {
+		t.Helper()
+		if at[by[a]] >= at[by[b]] {
+			t.Fatalf("seq %s (step %d) must run before seq %s (step %d): %+v", a, at[by[a]], b, at[by[b]], steps)
+		}
+	}
+	before("1", "2") // put p, then the move away from p
+	before("2", "3") // the move, then the new p
+	before("4", "5") // the folder, then the file in it
+	before("5", "6") // a put at d/x, then a move onto d/x
+	if s := steps[at[by["6"]]].ns; at[by["6"]] != at[by["8"]] || s[0] != by["6"] || s[1] != by["8"] {
+		t.Fatalf("the move onto d/x and the rmdir of d must run in one exec, in seq order: %+v", s)
+	}
+	if at[by["7"]] != at[by["1"]] {
+		t.Fatalf("z must ride in the first batch: %+v", at)
+	}
+	if s := steps[at[by["4"]]].ns; at[by["4"]] != at[by["2"]] || s[0] != by["2"] {
+		t.Fatalf("mv p->q and mkdir d must share one exec, in seq order: %+v", s)
+	}
+}
+
+// A page shaped like the churn workload (writers renaming and creating in
+// their own folders, nested new folders, deletes, the shared hot files)
+// takes a handful of steps instead of one or more per stretch between
+// moves, and every pair of entries that conflict still runs in order.
+func TestVolLogUnitsChurnPage(t *testing.T) {
+	rnd := rand.New(rand.NewSource(7))
+	var es []volLogEntry
+	seq := int64(0)
+	cur := map[string]string{} // the version each path holds
+	add := func(e volLogEntry) {
+		seq++
+		e.Seq, e.Size, e.BaseVid = seq, 100, cur[e.Path]
+		switch e.Op {
+		case "put", "mkdir":
+			e.Vid = fmt.Sprintf("V%d", seq)
+		case "mv":
+			e.Vid, e.SrcBaseVid = cur[e.SrcPath], cur[e.SrcPath]
+			delete(cur, e.SrcPath)
+		}
+		cur[e.Path] = e.Vid
+		es = append(es, e)
+	}
+	type writer struct {
+		files []string
+		dirs  map[string]bool
+	}
+	ws := make([]*writer, 6)
+	for i := range ws {
+		ws[i] = &writer{dirs: map[string]bool{}}
+	}
+	for len(es) < 700 {
+		w := rnd.Intn(len(ws))
+		me := ws[w]
+		root := fmt.Sprintf("w/c%d", w)
+		pick := func() (int, bool) {
+			if len(me.files) == 0 {
+				return 0, false
+			}
+			return rnd.Intn(len(me.files)), true
+		}
+		switch r := rnd.Intn(70); {
+		case r < 30: // create, often in new nested folders
+			d := root
+			for i := 0; i < []int{0, 0, 1, 2, 8}[rnd.Intn(5)]; i++ {
+				d += fmt.Sprintf("/d%d", rnd.Intn(4))
+				if !me.dirs[d] {
+					me.dirs[d] = true
+					add(volLogEntry{Path: d, Op: "mkdir"})
+				}
+			}
+			p := fmt.Sprintf("%s/f%d.txt", d, rnd.Intn(60))
+			if !slices.Contains(me.files, p) {
+				me.files = append(me.files, p)
+			}
+			add(volLogEntry{Path: p, Op: "put"})
+		case r < 46: // vim save, append
+			if i, ok := pick(); ok {
+				add(volLogEntry{Path: me.files[i], Op: "put"})
+			}
+		case r < 54: // delete
+			if i, ok := pick(); ok {
+				add(volLogEntry{Path: me.files[i], Op: "del"})
+				me.files = slices.Delete(me.files, i, i+1)
+			}
+		case r < 63: // rename, case rename
+			if i, ok := pick(); ok {
+				src := me.files[i]
+				dst := volimg.ParentOf(src) + fmt.Sprintf("/r%d-", rnd.Intn(1000)) + volimg.BaseOf(src)
+				if !slices.Contains(me.files, dst) {
+					add(volLogEntry{Path: dst, SrcPath: src, Op: "mv"})
+					me.files[i] = dst
+				}
+			}
+		case r < 64: // rmtree of an empty folder
+			for d := range me.dirs {
+				empty := true
+				for _, f := range me.files {
+					empty = empty && !strings.HasPrefix(f, d+"/")
+				}
+				for o := range me.dirs {
+					empty = empty && !strings.HasPrefix(o, d+"/")
+				}
+				if empty {
+					add(volLogEntry{Path: d, Op: "rmdir"})
+					delete(me.dirs, d)
+					break
+				}
+			}
+		default: // the shared hot files
+			add(volLogEntry{Path: fmt.Sprintf("shared/hot-%d.txt", rnd.Intn(3)), Op: "put"})
+		}
+	}
+	got := volLogFold(nil, es)
+	runs := 0
+	for i := range got {
+		if i == 0 || volLogNamespaceOp(got[i].Op) != volLogNamespaceOp(got[i-1].Op) {
+			runs++
+		}
+	}
+	steps, _ := volLogUnits(got, 0)
+	t.Logf("%d entries, %d effs: %d stretches between barriers, %d steps", len(es), len(got), runs, len(steps))
+	if runs < 100 || len(steps)*10 > runs {
+		t.Fatalf("%d steps for %d stretches: want a tenth or fewer", len(steps), runs)
+	}
+	at := volLogStepOf(steps)
+	if len(at) != len(got) {
+		t.Fatalf("%d effs in steps, want %d", len(at), len(got))
+	}
+	pos := map[*volLogEff]int{}
+	for _, s := range steps {
+		for i, e := range s.ns {
+			pos[e] = i
+		}
+	}
+	paths := func(e *volLogEff) []string { return []string{e.Path, e.SrcPath} }
+	conflict := func(a, b *volLogEff) bool {
+		for _, p := range paths(a) {
+			for _, q := range paths(b) {
+				if p != "" && q != "" && (p == q || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/")) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for i, a := range got {
+		for _, b := range got[i+1:] {
+			if !conflict(a, b) {
+				continue
+			}
+			sa, sb := at[a], at[b]
+			if sa < sb || sa == sb && steps[sa].ns != nil && pos[a] < pos[b] {
+				continue
+			}
+			t.Fatalf("%s %s (seq %d, step %d) and %s %s (seq %d, step %d) out of order", a.Op, a.Path, a.Seq, sa, b.Op, b.Path, b.Seq, sb)
+		}
 	}
 }

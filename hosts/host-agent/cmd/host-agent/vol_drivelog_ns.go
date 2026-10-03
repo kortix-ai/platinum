@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,8 +42,8 @@ import (
 )
 
 // volLogNamespaceOp: entries applied one by one in order, not folded per
-// path; in a fold they are barriers the file changes around them never cross
-// (volLogFold, volLogUnits).
+// path; in a fold they are barriers the file changes at their paths (and
+// folders, and under them) never cross (volLogFold, volLogUnits).
 func volLogNamespaceOp(op string) bool {
 	return op == "mv" || op == "mkdir" || op == "rmdir"
 }
@@ -286,6 +287,8 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 	if len(run) == 0 {
 		return nil
 	}
+	slices.Sort(paths) // a run of nested mkdirs names each folder many times
+	paths = slices.Compact(paths)
 	defer a.lockFiles(paths)()
 	mi, err := a.c.Mount(ctx, a.mountID, 0)
 	if errors.Is(err, vold.ErrNotFound) {

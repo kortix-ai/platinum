@@ -13,6 +13,10 @@ package main
 //     chain. A path whose entries do not chain (two writers) is left to the
 //     merge, and a guest that already holds the latest version is left
 //     alone.
+//   - Moves and folder ops order only the entries whose paths they touch.
+//     File changes elsewhere move across them into the same batches, and
+//     the ops themselves go to the guest in as few execs as their
+//     dependencies allow (volLogUnits).
 //   - Small batches, fresh first. Removals go first, then small files: the
 //     ones just appended newest first, then what earlier rounds put off,
 //     oldest first, in batches bounded by count and bytes, then big files
@@ -240,10 +244,12 @@ type volLogEff struct {
 // already folded (seq at or below the path's last) is dropped.
 //
 // Moves and folder ops (vol_drivelog_ns.go) are never folded: each stays
-// in place, in seq order, and is a barrier. A file entry folds into an eff
-// before a barrier only when no barrier since touches its path or one of
-// its folders; otherwise it starts a new eff after them, so a put or del
-// never crosses a move or folder op it depends on.
+// in place, in seq order, and is a barrier to the paths it touches. A file
+// entry folds into an eff before a barrier only when no barrier since
+// touches its path, one of its folders or a path under it; otherwise it
+// starts a new eff after them, so a put or del never crosses a move or
+// folder op it depends on. volLogUnits then moves what does not conflict
+// across the barriers.
 func volLogFold(prev []*volLogEff, entries []volLogEntry) []*volLogEff {
 	f := volLogFolder{latest: make(map[string]int, len(prev)+len(entries)), nsSeen: map[int64]bool{}}
 	f.order = make([]*volLogEff, 0, len(prev)+len(entries))
@@ -420,25 +426,108 @@ func (s volLogStep) effs() []*volLogEff {
 	return append(slices.Clip(s.dels), s.puts...)
 }
 
-// volLogUnits splits a fold at its moves and folder ops and plans each
-// stretch of file changes (volLogPlan): the steps run in this order, a run of
-// namespace ops as one step, so no file change crosses one.
+// volLogUnits orders a fold into steps. A move or folder op orders only the
+// entries it conflicts with: two entries conflict when a path of one (a
+// move has two) is a path of the other, one of its folders, or under it.
+// Every entry goes into a slot, alternating a run of namespace ops (one
+// stepNS: a guest exec, planned in order against the state the earlier ops
+// leave) and a stretch of file changes (volLogPlan: removals, then small
+// files fresh first, in batches). An entry's slot comes after the slot of
+// every earlier entry it conflicts with (a namespace op may share one with
+// a conflicting earlier namespace op: the run keeps their order), so
+// conflicting entries keep their seq order and disjoint ones are moved
+// together, across the moves and folder ops between them, into as few
+// steps as their dependencies allow.
 func volLogUnits(effs []*volLogEff, fresh int64) (steps []volLogStep, skipped int) {
-	for i := 0; i < len(effs); {
-		ns := volLogNamespaceOp(effs[i].Op)
-		j := i + 1
-		for j < len(effs) && volLogNamespaceOp(effs[j].Op) == ns {
-			j++
-		}
-		if ns {
-			steps = append(steps, volLogStep{ns: effs[i:j]})
-		} else {
-			st, sk := volLogPlan(effs[i:j], fresh)
+	for k, s := range volLogSlots(effs) {
+		switch {
+		case len(s) == 0:
+		case k%2 == 0:
+			steps = append(steps, volLogStep{ns: s})
+		default:
+			st, sk := volLogPlan(s, fresh)
 			steps, skipped = append(steps, st...), skipped+sk
 		}
-		i = j
 	}
 	return steps, skipped
+}
+
+// volLogSlots places effs (fold order) in slots: even ones hold namespace
+// ops, odd ones file changes, each in fold order. A file change goes to the
+// lowest slot of its kind its conflicts allow (volLogUnits), so it lands as
+// early as it may. A namespace op goes to the lowest allowed one that
+// already holds entries when there is one: a new guest exec only when no
+// existing one will do.
+func volLogSlots(effs []*volLogEff) [][]*volLogEff {
+	// Per path, the highest slot of an earlier namespace op and file change
+	// at it (exact) or strictly under it (under); -1 none.
+	type hi struct{ ns, file int }
+	exact, under := map[string]*hi{}, map[string]*hi{}
+	get := func(m map[string]*hi, p string) *hi {
+		h := m[p]
+		if h == nil {
+			h = &hi{-1, -1}
+			m[p] = h
+		}
+		return h
+	}
+	var slots [][]*volLogEff
+	for _, e := range effs {
+		ns := volLogNamespaceOp(e.Op)
+		paths := []string{e.Path}
+		if ns && e.SrcPath != "" && e.SrcPath != e.Path {
+			paths = append(paths, e.SrcPath)
+		}
+		lo := 1
+		if ns {
+			lo = 0
+		}
+		after := func(h *hi) {
+			if h == nil {
+				return
+			}
+			if ns {
+				lo = max(lo, h.ns, h.file+1)
+			} else {
+				lo = max(lo, h.ns+1, h.file+1)
+			}
+		}
+		for _, p := range paths {
+			after(exact[p])
+			after(under[p])
+			for d := volimg.ParentOf(p); d != ""; d = volimg.ParentOf(d) {
+				after(exact[d])
+			}
+		}
+		if ns == (lo%2 == 1) {
+			lo++ // to a slot of its kind
+		}
+		slot := lo
+		for k := lo; ns && k < len(slots); k += 2 {
+			if len(slots[k]) > 0 {
+				slot = k
+				break
+			}
+		}
+		for len(slots) <= slot {
+			slots = append(slots, nil)
+		}
+		slots[slot] = append(slots[slot], e)
+		bump := func(h *hi) {
+			if ns {
+				h.ns = max(h.ns, slot)
+			} else {
+				h.file = max(h.file, slot)
+			}
+		}
+		for _, p := range paths {
+			bump(get(exact, p))
+			for d := volimg.ParentOf(p); d != ""; d = volimg.ParentOf(d) {
+				bump(get(under, d))
+			}
+		}
+	}
+	return slots
 }
 
 // volLogApply applies folded entries to a live read/write drive mount, a
@@ -749,6 +838,8 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	if len(paths) == 0 {
 		return nil
 	}
+	slices.Sort(paths) // a batch's files share folders: stat each once
+	paths = slices.Compact(paths)
 	defer a.lockFiles(paths)()
 	c, n := a.c, a.n
 	mi, err := c.Mount(ctx, a.mountID, 0)
