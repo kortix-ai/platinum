@@ -96,6 +96,9 @@ type mergeRig struct {
 	org    string
 	vol    string
 	n      int
+	// stamp gives the next side commit's entries at these paths another
+	// commit's vid, as a drive sync's copy carries.
+	stamp map[string][16]byte
 }
 
 func newMergeRig(t *testing.T, lat time.Duration) *mergeRig {
@@ -193,6 +196,14 @@ func (r *mergeRig) side(base volimg.CommitRef, change func(fs *volimg.Volfs, img
 	ops, _, err := volimg.BuildDelta(r.ctx, fs, bidx, dirty, id)
 	r.must(err)
 	fs.Kill()
+	for _, op := range ops {
+		if op.Entry == nil {
+			continue
+		}
+		if v, ok := r.stamp[op.Entry.Path]; ok {
+			op.Entry.Vid = v // a copy a drive sync gave the mount
+		}
+	}
 	idx, err := volimg.WriteIndex(r.ctx, r.st, r.org, bidx, ops)
 	r.must(err)
 	return r.publish(img, id, idx)
