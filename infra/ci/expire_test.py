@@ -38,6 +38,14 @@ class ExpirationTest(unittest.TestCase):
         self.assertLess(calls.index(("GET", "/v1/sandboxes?paginated=true&limit=200&offset=1")),
                         calls.index(("DELETE", "/v1/sandboxes/sbx_FIXTURE")))
 
+    def test_production_lane_matches_only_its_own_rows(self):
+        prod, age = "https://api.platinum.dev", dt.timedelta(minutes=250)
+        row = {**ROW, "api_url": prod, "createdAt": (NOW - age).isoformat()}
+        self.assertTrue(expired(row, "qa", "fixture/repo", NOW, prod, age))
+        self.assertFalse(expired(row, "qa", "fixture/repo", NOW - dt.timedelta(seconds=1), prod, age))
+        for other in [API, "https://us-east.api.platinum.dev"]:
+            self.assertFalse(expired({**row, "api_url": other}, "qa", "fixture/repo", NOW, prod, age))
+
     def test_wrong_credential_stops_before_listing(self):
         class Fixture:
             def request(self, method, path):

@@ -1,5 +1,5 @@
 [Unit]
-Description=Expire abandoned Development CI guests after six hours
+Description=Expire CI guests a lost controller abandoned (CI_MAX_AGE_MINUTES)
 After=network-online.target
 Wants=network-online.target
 

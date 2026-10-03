@@ -247,13 +247,19 @@ request spec and eventual sandbox ID; credentials are not written to it.
 
 The idle-stop fallback is 15 minutes. Automatic archive/delete timers are off:
 those timers are not crash cleanup. Install `platinum-ci-expire.service` and
-`.timer` on the Development control plane, independently of the controller.
-The timer runs `infra/ci/expire.py` every minute and directly deletes CI guests
-older than six hours, including running or stopped guests, without archiving.
-Its root-only `/etc/platinum/ci-expire.env` supplies `PT_API_URL`, `PT_TOKEN`,
-`CI_QA_ORG`, and `GH_REPO`. The script verifies Development, the QA identity,
-repository tag, and CI-generated name before deleting. Ordinary runs still
-delete immediately on completion; the six-hour cap is a controller-loss fallback.
+`.timer` on the control plane of the lane the guests run on (Development, or
+Production for the Platinum CI org on the EU fleet), independently of the
+controller. The timer runs `infra/ci/expire.py` every minute and directly
+deletes CI guests older than `CI_MAX_AGE_MINUTES` (default 360), including
+running or stopped guests, without archiving. Its root-only
+`/etc/platinum/ci-expire.env` supplies `PT_API_URL`, `PT_TOKEN` (a key limited
+to `sandboxes:read,sandboxes:write` in the CI org), `CI_QA_ORG`, `GH_REPO` and
+optionally `CI_MAX_AGE_MINUTES`. The script accepts only the Development or
+Production API, refuses an age under 250 minutes (the controller's 240-minute
+run deadline plus setup, so it never deletes a live run's guest), and verifies
+the CI org identity, repository tag, and CI-generated name before deleting.
+Ordinary runs still delete immediately on completion; the age cap is a
+controller-loss fallback.
 
 ## Low-overhead backups and rollout order
 
