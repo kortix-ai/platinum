@@ -55,7 +55,7 @@ import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
-import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete } from '../vol/hostApi';
+import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete } from '../vol/hostApi';
 
 // Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -2649,6 +2649,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs') });
+    return c.json(r.body, r.status as any);
+  })
+  // The in-guest `pt-vol wait` (vol/handoff.ts).
+  .get('/:id/vol/mounts/:mountId/wait', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await hostMountWait(id, c.req.param('mountId'), { commit: c.req.query('commit'), waitMs: c.req.query('waitMs') });
     return c.json(r.body, r.status as any);
   })
   .post('/:id/vol/mounts/:mountId/report', async (c) => {

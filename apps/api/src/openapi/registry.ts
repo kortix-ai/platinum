@@ -629,6 +629,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PATCH /v1/volumes/{v}': { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
   'POST /v1/volumes/{v}/restore': { type: 'object', properties: { to: { type: 'string', description: 'A commit id or tag.' } }, required: ['to'] },
+  'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' } } },
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
   'PUT /v1/volumes/{v}/files/content': { type: 'string', format: 'binary', description: 'The file bytes, at most 64 MiB. Larger files use the upload protocol.' },
   'POST /v1/volumes/{v}/files/upload': {
@@ -1122,6 +1123,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
   'POST /v1/volumes/{v}/heartbeat': { '204': { type: 'null' } },
   'GET /v1/volumes/{v}/mounts': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
+  'POST /v1/volumes/{v}/commit': { '200': { type: 'object', properties: { commit_id: { type: 'string', description: 'The head commit that holds every commit below: wait on it.' }, head_commit_id: { type: 'string' }, commits: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, commit_id: { type: 'string' }, outcome: { type: 'string' } } } } }, required: ['commit_id', 'head_commit_id', 'commits'] } },
+  'GET /v1/volumes/{v}/wait': { '200': { type: 'object', properties: { commit_id: { type: 'string' }, head_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' }, mounts: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, mounted_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' } } } } }, required: ['commit_id', 'applied', 'mounts'] }, '408': ref('ApiError') },
+  'GET /v1/volumes/{v}/mounts/{mount}/wait': { '200': { type: 'object', properties: { commit_id: { type: 'string' }, head_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' }, mounts: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, mounted_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' } } } } }, required: ['commit_id', 'applied', 'mounts'] }, '408': ref('ApiError') },
   'GET /v1/volumes/{v}/commits': {
     '200': { type: 'object', properties: { commits: { type: 'array', items: ref('VolumeCommit') }, next_cursor: { type: ['string', 'null'] } }, required: ['commits', 'next_cursor'] },
   },
@@ -1256,6 +1260,8 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean'), q('include_legacy', 'boolean')],
   'DELETE /v1/volumes/{v}': [q('missing_ok', 'boolean')],
   'GET /v1/volumes/{v}/commits': [q('limit', 'integer'), q('before'), q('include_side', 'boolean')],
+  'GET /v1/volumes/{v}/wait': [q('commit'), q('timeout', 'number')],
+  'GET /v1/volumes/{v}/mounts/{mount}/wait': [q('commit'), q('timeout', 'number')],
   'GET /v1/volumes/{v}/files': [q('path'), q('recursive', 'boolean'), q('limit', 'integer'), q('cursor'), q('at')],
   'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at')],
   'GET /v1/volumes/{v}/files/content': [q('path', 'string', true), q('at')],

@@ -9,11 +9,12 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { hosts, sandboxes, volumes, volumeCommitIntents, volumeMounts } from '../db/schema';
 import { beginIntent, commitById, completeMerge, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict } from './commits';
+import { COMMIT_ID_RE } from './paths';
 import { capsEvidenceTemplate, ensureSubimage, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
-import { headKey, mountKey, notifyVol, waitUntil } from './events';
+import { appliedKey, headKey, mountKey, notifyVol, waitUntil } from './events';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { scheduleMountSync } from './driveSync';
@@ -257,6 +258,26 @@ async function mountMergePending(mountId: string): Promise<boolean> {
   return rows.length > 0;
 }
 
+/**
+ * The in-guest `pt-vol wait`: has this host's mount applied `commit` yet
+ * (vol/handoff.ts)? Answers within waitMs (at most 30 s) either way.
+ */
+export async function hostMountWait(hostId: string, mountId: string, q: { commit?: string; waitMs?: string }): Promise<HostReply> {
+  try {
+    const [row] = await db.select({ volumeId: volumeMounts.volumeId }).from(volumeMounts)
+      .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId))).limit(1);
+    if (!row) return deny('this host does not own that mount');
+    if (!q.commit || !COMMIT_ID_RE.test(q.commit)) return { status: 400, body: { error: 'commit must be a commit id', code: 'bad_request' } };
+    const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
+    const { waitApplied } = await import('./handoff');
+    const r = await waitApplied(row.volumeId, q.commit, mountId, waitMs);
+    return { status: 200, body: { applied: r.applied, headCommitId: r.head_commit_id, mountedCommitId: r.mounts[0]?.mounted_commit_id ?? null } };
+  } catch (e) {
+    if (e instanceof VolConflict) return { status: e.status, body: { error: e.message, code: e.code } };
+    throw e;
+  }
+}
+
 export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string }): Promise<HostReply> {
   try {
     const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
@@ -442,7 +463,8 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
             // What the device now serves: the head as of the request, or the
             // mount's own commit when the pull committed and landed fast.
             baseCommitId: r.mountedCommitId ?? p.head?.commitId ?? undefined, error: null, updatedAt: now,
-          }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+          }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId })
+            .then((got: Array<{ v: string }>) => { if (got[0]) notifyVol(appliedKey(got[0].v)); });
         } else {
           await db.update(volumeMounts).set({ state: 'mounted', error: body.errorMessage ?? r.code ?? null, updatedAt: now })
             .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pulling')));
@@ -456,8 +478,9 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         const mountId = p.mountId;
         if (!mountId) return;
         if (body.status === 'done' && r.mountedCommitId) {
-          await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, error: null, updatedAt: now })
-            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt)));
+          const got = await db.update(volumeMounts).set({ mountedCommitId: r.mountedCommitId, error: null, updatedAt: now })
+            .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).returning({ v: volumeMounts.volumeId });
+          if (got[0]) notifyVol(appliedKey(got[0].v));
         } else if (body.status === 'done' && r.partial) {
           // Out of budget part way (a big tree): the next one goes on now.
           void scheduleMountSync(mountId);

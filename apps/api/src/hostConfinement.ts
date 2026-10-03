@@ -87,6 +87,7 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/commits',
   'GET /internal/hosts/:hostId/vol/mounts/:mountId/head',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
+  'GET /internal/hosts/:hostId/vol/mounts/:mountId/wait',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
   'POST /internal/hosts/:hostId/vol/merges/complete',
   // Fast commits (vol_v >= 2): inline metadata flushed, fast-acked blocks

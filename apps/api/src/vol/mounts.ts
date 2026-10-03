@@ -13,7 +13,7 @@ import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } 
 import { resolveVolume, LIVE_MOUNT_STATES } from './service';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
-import { notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
+import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
 import { VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
@@ -787,6 +787,7 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // A live mount report keeps a temporary volume alive, like a heartbeat.
   await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));
   notifyVol(mountKey(mountId));
+  if (r.mountedCommitId) notifyVol(appliedKey(row.m.volumeId));
   if (state !== 'mounted') notifyVol(headKey(row.m.volumeId));
   return true;
 }

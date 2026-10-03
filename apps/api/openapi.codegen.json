@@ -5181,6 +5181,117 @@
         }
       }
     },
+    "/v1/volumes/{v}/mounts/{mount}/wait": {
+      "get": {
+        "operationId": "getV1VolumesVMountsMountWait",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "commit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "timeout",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commit_id": {
+                      "type": "string"
+                    },
+                    "head_commit_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "applied": {
+                      "type": "boolean"
+                    },
+                    "mounts": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "mount_id": {
+                            "type": "string"
+                          },
+                          "sandbox_id": {
+                            "type": "string"
+                          },
+                          "mounted_commit_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "applied": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "commit_id",
+                    "applied",
+                    "mounts"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "408": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/tags": {
       "get": {
         "operationId": "getV1VolumesVTags",
@@ -5223,6 +5334,109 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/wait": {
+      "get": {
+        "operationId": "getV1VolumesVWait",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "commit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "timeout",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commit_id": {
+                      "type": "string"
+                    },
+                    "head_commit_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "applied": {
+                      "type": "boolean"
+                    },
+                    "mounts": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "mount_id": {
+                            "type": "string"
+                          },
+                          "sandbox_id": {
+                            "type": "string"
+                          },
+                          "mounted_commit_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "applied": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "commit_id",
+                    "applied",
+                    "mounts"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "408": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -6500,6 +6714,90 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/commit": {
+      "post": {
+        "operationId": "postV1VolumesVCommit",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "mount_id": {
+                    "type": "string",
+                    "description": "Commit only this mount (default: every read/write mount in a running sandbox)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "commit_id": {
+                      "type": "string",
+                      "description": "The head commit that holds every commit below: wait on it."
+                    },
+                    "head_commit_id": {
+                      "type": "string"
+                    },
+                    "commits": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "mount_id": {
+                            "type": "string"
+                          },
+                          "sandbox_id": {
+                            "type": "string"
+                          },
+                          "commit_id": {
+                            "type": "string"
+                          },
+                          "outcome": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "commit_id",
+                    "head_commit_id",
+                    "commits"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
           }
         }
       }
