@@ -14,13 +14,16 @@ CREATE TABLE IF NOT EXISTS "volume_drive_log" (
 	"vid" text DEFAULT '' NOT NULL,
 	"base_vid" text DEFAULT '' NOT NULL,
 	"file_size" bigint DEFAULT 0 NOT NULL,
+	"src_path" text DEFAULT '' NOT NULL,
+	"src_base_vid" text DEFAULT '' NOT NULL,
 	"mount_id" text NOT NULL,
 	"contested" boolean DEFAULT false NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "volume_drive_log_volume_id_seq_pk" PRIMARY KEY("volume_id","seq"),
-	CONSTRAINT "volume_drive_log_op_ck" CHECK ("volume_drive_log"."op" in ('put','del'))
+	CONSTRAINT "volume_drive_log_op_ck" CHECK ("volume_drive_log"."op" in ('put','del','mv','mkdir','rmdir'))
 );
 --> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS "volume_drive_log_op_uq" ON "volume_drive_log" USING btree ("volume_id","op_id");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "volume_drive_log_path_idx" ON "volume_drive_log" USING btree ("volume_id","path","seq");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "volume_drive_log_src_idx" ON "volume_drive_log" USING btree ("volume_id","src_path") WHERE "volume_drive_log"."src_path" <> '';--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "volume_drive_log_created_idx" ON "volume_drive_log" USING btree ("created_at");

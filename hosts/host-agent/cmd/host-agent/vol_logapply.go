@@ -34,7 +34,7 @@ import (
 	"io"
 	"log"
 	"slices"
-	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -171,8 +171,21 @@ func volLogDefer(mountID string, effs []*volLogEff) {
 	defer volLogMu.Unlock()
 	all := append(effs, volLogPending[mountID]...)
 	if len(all) > volLogPendingMax {
-		sort.SliceStable(all, func(i, j int) bool { return all[i].last > all[j].last })
-		all = all[:volLogPendingMax]
+		// Drop the oldest, keeping the rest in order: a move or folder op
+		// stays a barrier between the file changes around it.
+		seqs := make([]int64, len(all))
+		for i, e := range all {
+			seqs[i] = e.last
+		}
+		slices.Sort(seqs)
+		cut := seqs[len(all)-volLogPendingMax]
+		kept := all[:0]
+		for _, e := range all {
+			if e.last >= cut && len(kept) < volLogPendingMax {
+				kept = append(kept, e)
+			}
+		}
+		all = kept
 	}
 	volLogPending[mountID] = all
 }
@@ -218,29 +231,45 @@ type volLogEff struct {
 // round's folds, older than every entry). A later entry continues a path's
 // chain only when its base is the version the chain ends at; an entry
 // already folded (seq at or below the path's last) is dropped.
+//
+// Moves and folder ops (vol_drivelog_ns.go) are never folded: each stays
+// in place, in seq order, and is a barrier. A file entry folds into an eff
+// before a barrier only when no barrier since touches its path or one of
+// its folders; otherwise it starts a new eff after them, so a put or del
+// never crosses a move or folder op it depends on.
 func volLogFold(prev []*volLogEff, entries []volLogEntry) []*volLogEff {
-	byPath := make(map[string]*volLogEff, len(prev)+len(entries))
-	order := make([]*volLogEff, 0, len(prev)+len(entries))
+	f := volLogFolder{latest: make(map[string]int, len(prev)+len(entries)), nsSeen: map[int64]bool{}}
+	f.order = make([]*volLogEff, 0, len(prev)+len(entries))
 	for _, e := range prev {
-		if byPath[e.Path] == nil {
-			byPath[e.Path] = e
-			order = append(order, e)
+		if volLogNamespaceOp(e.Op) {
+			if !f.nsSeen[e.Seq] {
+				f.nsSeen[e.Seq] = true
+				f.push(e)
+			}
+			continue
 		}
+		f.push(e)
 	}
 	for _, e := range entries {
+		if volLogNamespaceOp(e.Op) {
+			if !f.nsSeen[e.Seq] {
+				f.nsSeen[e.Seq] = true
+				f.push(&volLogEff{volLogEntry: e, last: e.Seq})
+			}
+			continue
+		}
 		if e.Path == "" || !volimg.ValidIndexPath(e.Path) || volimg.IsTransient(e.Path) || volLogNeverFast(e.Path) || (e.Op != "put" && e.Op != "del") {
 			continue
 		}
-		cur := byPath[e.Path]
-		if cur == nil {
-			cur = &volLogEff{volLogEntry: e, bases: map[string]bool{e.BaseVid: true}, last: e.Seq}
-			byPath[e.Path] = cur
-			order = append(order, cur)
+		i, ok := f.latest[e.Path]
+		if ok && e.Seq <= f.order[i].last {
 			continue
 		}
-		if e.Seq <= cur.last {
+		if !ok || f.crossed(e.Path, i) {
+			f.push(&volLogEff{volLogEntry: e, bases: map[string]bool{e.BaseVid: true}, last: e.Seq})
 			continue
 		}
+		cur := f.order[i]
 		prevVid := ""
 		if cur.Op == "put" {
 			prevVid = cur.Vid
@@ -252,13 +281,51 @@ func volLogFold(prev []*volLogEff, entries []volLogEntry) []*volLogEff {
 		cur.volLogEntry = e
 		cur.last = e.Seq
 	}
-	return order
+	return f.order
+}
+
+type volLogFolder struct {
+	order    []*volLogEff
+	latest   map[string]int // file path -> index in order of its latest eff
+	barriers []int          // indexes in order of the namespace ops
+	nsSeen   map[int64]bool
+}
+
+func (f *volLogFolder) push(e *volLogEff) {
+	f.order = append(f.order, e)
+	if volLogNamespaceOp(e.Op) {
+		f.barriers = append(f.barriers, len(f.order)-1)
+	} else {
+		f.latest[e.Path] = len(f.order) - 1
+	}
+}
+
+// crossed reports a barrier after index i that touches p.
+func (f *volLogFolder) crossed(p string, i int) bool {
+	for k := len(f.barriers) - 1; k >= 0 && f.barriers[k] > i; k-- {
+		if volLogNSTouches(f.order[f.barriers[k]].volLogEntry, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// volLogNSTouches: the namespace op ns names p, one of p's folders, or a
+// path under p.
+func volLogNSTouches(ns volLogEntry, p string) bool {
+	for _, q := range []string{ns.Path, ns.SrcPath} {
+		if q != "" && (q == p || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 // volLogStep is one batch: removals and copies applied under one take of
 // the file gate.
 type volLogStep struct {
 	dels, puts []*volLogEff
+	ns         []*volLogEff // a run of moves and folder ops (stepNS), alone
 }
 
 // volLogPlan orders a fold into batches: removals and the newest small
@@ -324,7 +391,33 @@ func volLogPlan(effs []*volLogEff) (steps []volLogStep, skipped int) {
 	return steps, skipped
 }
 
-func (s volLogStep) effs() []*volLogEff { return append(slices.Clip(s.dels), s.puts...) }
+func (s volLogStep) effs() []*volLogEff {
+	if s.ns != nil {
+		return slices.Clip(s.ns)
+	}
+	return append(slices.Clip(s.dels), s.puts...)
+}
+
+// volLogUnits splits a fold at its moves and folder ops and plans each
+// stretch of file changes (volLogPlan): the steps run in this order, a run of
+// namespace ops as one step, so no file change crosses one.
+func volLogUnits(effs []*volLogEff) (steps []volLogStep, skipped int) {
+	for i := 0; i < len(effs); {
+		ns := volLogNamespaceOp(effs[i].Op)
+		j := i + 1
+		for j < len(effs) && volLogNamespaceOp(effs[j].Op) == ns {
+			j++
+		}
+		if ns {
+			steps = append(steps, volLogStep{ns: effs[i:j]})
+		} else {
+			st, sk := volLogPlan(effs[i:j])
+			steps, skipped = append(steps, st...), skipped+sk
+		}
+		i = j
+	}
+	return steps, skipped
+}
 
 // volLogApply applies folded entries to a live read/write drive mount, a
 // batch at a time. Between batches, stop (new entries arrived) ends it: rest
@@ -332,7 +425,7 @@ func (s volLogStep) effs() []*volLogEff { return append(slices.Clip(s.dels), s.p
 func volLogApply(ctx context.Context, sandboxID, mountID string, effs []*volLogEff, stop func() bool) (rest []*volLogEff, n map[string]int, err error) {
 	n = map[string]int{}
 	t0 := time.Now()
-	steps, skipped := volLogPlan(effs)
+	steps, skipped := volLogUnits(effs)
 	n["skipped"] = skipped
 	var first time.Duration
 	done := 0
@@ -376,7 +469,11 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, effs []*volLogE
 			}
 			return rest, n, nil
 		}
-		if err := a.step(ctx, s); err != nil {
+		step := a.step
+		if s.ns != nil {
+			step = a.stepNS
+		}
+		if err := step(ctx, s); err != nil {
 			for _, r := range steps[k:] {
 				rest = append(rest, r.effs()...)
 			}
@@ -574,20 +671,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	// over reports whether the guest holds a version the entry applies over
 	// (false: it holds the latest already, or a version the merge decides).
 	over := func(e *volLogEff, local volLocal) bool {
-		cur, known := "", false
-		mE, inM, lerr := mIdx.Lookup(ctx, e.Path)
-		if lerr != nil || !inM {
-			mE = nil
-		}
-		if d, ok := done[e.Path]; ok && local.raw != "" && local.raw == d.raw {
-			cur, known = volimg.VidString(d.vid), true
-		} else if r, ok := volLogRecFor(a.mountID, e.Path); ok && r.op == "del" && !local.exists {
-			cur, known = "", true
-		} else if mE != nil && mE.Type == volimg.TypeFile && local.raw != "" && local.matches(mE) {
-			cur, known = volimg.VidString(mE.Vid), true
-		} else if mE == nil && !local.exists && lerr == nil {
-			cur, known = "", true
-		}
+		cur, known := volLogCurOf(ctx, a.mountID, mIdx, done, e.Path, local)
 		switch {
 		case known && e.Op == "put" && cur == e.Vid, known && e.Op == "del" && cur == "" && !local.exists:
 			return false // already there
@@ -694,6 +778,31 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	}
 	volLogNote(a.mountID, recs)
 	return nil
+}
+
+// volLogCurOf is the version the guest holds at a file path, when it is one
+// this mount knows: what a sync or the log last wrote there (still exactly
+// as written), nothing where the log removed it, or the mount's commit's
+// version while the guest still has it untouched. A path the mount's index
+// cannot answer for is known only by the first two.
+func volLogCurOf(ctx context.Context, mountID string, mIdx *volimg.Index, done map[string]volSyncedFile, p string, local volLocal) (string, bool) {
+	mE, inM, lerr := mIdx.Lookup(ctx, p)
+	if lerr != nil || !inM {
+		mE = nil
+	}
+	if d, ok := done[p]; ok && local.raw != "" && local.raw == d.raw {
+		return volimg.VidString(d.vid), true
+	}
+	if r, ok := volLogRecFor(mountID, p); ok && r.op == "del" && !local.exists {
+		return "", true
+	}
+	if mE != nil && mE.Type == volimg.TypeFile && local.raw != "" && local.matches(mE) {
+		return volimg.VidString(mE.Vid), true
+	}
+	if mE == nil && !local.exists && lerr == nil {
+		return "", true
+	}
+	return "", false
 }
 
 // volStageFileReq is one temp copy of a stage_files call.

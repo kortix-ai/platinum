@@ -1474,7 +1474,7 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   seq: bigint('seq', { mode: 'number' }).notNull(),
   opId: text('op_id').notNull(),
   path: text('path').notNull(),
-  op: text('op').notNull(), // put|del
+  op: text('op').notNull(), // put|del|mv|mkdir|rmdir
   commitId: text('commit_id').notNull(),
   imageSha: text('image_sha').notNull(),
   indexSha: text('index_sha').notNull(),
@@ -1483,6 +1483,10 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   // '' = the path did not exist in the writer's base.
   baseVid: text('base_vid').notNull().default(''),
   fileSize: bigint('file_size', { mode: 'number' }).notNull().default(0),
+  // mv: the path the file moved from (path is where it moved to) and that
+  // path's version in the writer's base.
+  srcPath: text('src_path').notNull().default(''),
+  srcBaseVid: text('src_base_vid').notNull().default(''),
   mountId: text('mount_id').notNull(),
   contested: boolean('contested').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -1490,8 +1494,9 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   pk: primaryKey({ columns: [t.volumeId, t.seq] }),
   opUq: uniqueIndex('volume_drive_log_op_uq').on(t.volumeId, t.opId),
   pathIdx: index('volume_drive_log_path_idx').on(t.volumeId, t.path, t.seq),
+  srcIdx: index('volume_drive_log_src_idx').on(t.volumeId, t.srcPath).where(sql`${t.srcPath} <> ''`),
   createdIdx: index('volume_drive_log_created_idx').on(t.createdAt),
-  opCk: check('volume_drive_log_op_ck', sql`${t.op} in ('put','del')`),
+  opCk: check('volume_drive_log_op_ck', sql`${t.op} in ('put','del','mv','mkdir','rmdir')`),
 }));
 
 // A writer's promise that blocks it is uploading will be referenced by

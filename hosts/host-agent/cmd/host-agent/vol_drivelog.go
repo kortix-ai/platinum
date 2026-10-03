@@ -5,13 +5,15 @@ package main
 //
 // Writer: a durable commit's own file creates, replaces and deletes go to the
 // volume's ordered log on the control plane (volLogChanges here, the append
-// in vold/drivelog.go). Only what is safe to replay file by file is logged:
-// a regular file the commit wrote itself (not a sync's adopted copy), under a
-// directory its base already had, that was a regular file or absent before,
-// and is not part of a SQLite database. Directories, links, type changes,
-// whole-tree removals, hard links and SQLite families are left to the merge.
+// in vold/drivelog.go). Only what is safe to replay path by path is logged:
+// a regular file the commit wrote itself (not a sync's adopted copy), that
+// was a regular file or absent before, and is not part of a SQLite
+// database; such a file moved unchanged (one mv entry for both paths); and
+// an empty folder made or removed. Links, type changes, moved or removed
+// trees, hard links and SQLite families are left to the merge.
 //
 // Receiver: the control plane sends every other live mount volume.logapply.
+// (Moves and folder ops: vol_drivelog_ns.go.)
 // The host reads the entries after its cursor and applies each one only when
 // the guest holds exactly the entry's base version (the writer changed what
 // this mount has, so per-file last-write-wins takes the writer's), with the
@@ -34,6 +36,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +53,10 @@ const volLogMaxChanges = 2000
 // volLogChanges picks the changes of a commit's delta (ops, against base) the
 // drive change log may carry. commitID's vid marks what the commit wrote
 // itself; anything else in ops is a copy a sync adopted.
+//
+// Order: new folders first (parents before children), then the file
+// changes in ops order, then removed folders (children before parents), so
+// a receiver applying them in order always has the folder a change needs.
 func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, gone map[string]bool) []vold.LogChange {
 	if base == nil || len(ops) == 0 {
 		return nil
@@ -62,33 +69,77 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 		}
 		return e
 	}
-	// Paths this commit touches, and the directories it removes or makes: a
-	// file under either is part of a tree change the merge has to decide.
-	// A path can come with both a delete and an entry: a file replaced by a
-	// new inode (an atomic save, or a sync's copy renamed into place) drops
-	// the old inode's row and adds the new one. That is a replace, never a
-	// delete: logged as one, every mount that still had the old version
-	// removed a file its writer had only rewritten.
-	touched := map[string]*volimg.EntryOp{}
-	written := map[string]bool{}
-	treeChange := map[string]bool{}
+	// What the commit did at each path: removed the base's entry, wrote a
+	// new one, or both. Both is an entry replaced by a new inode (an atomic
+	// save, or a sync's copy renamed into place): the old inode's row goes
+	// and the new one comes. That is a replace, never a delete: logged as
+	// one, every mount that still had the old version removed a file its
+	// writer had only rewritten.
+	dels := map[string]bool{}
+	puts := map[string]*volimg.Entry{}
+	var order []string
 	for i := range ops {
 		op := &ops[i]
 		p := op.Path
 		if op.Entry != nil {
 			p = op.Entry.Path
-			if !op.Del {
-				written[p] = true
+		}
+		if !dels[p] && puts[p] == nil {
+			order = append(order, p)
+		}
+		if op.Del || op.Entry == nil {
+			dels[p] = true
+		} else {
+			puts[p] = op.Entry
+		}
+	}
+	// movedFrom finds the base path whose inode now sits at p: the path was
+	// removed by this commit and nothing new took it. A path the base had
+	// with the same inode is not a move (it is p itself).
+	movedFrom := func(p string, e *volimg.Entry) (string, *volimg.Entry) {
+		if e.Ino == 0 {
+			return "", nil
+		}
+		rows, err := base.ByIno(ctx, e.Ino)
+		if err != nil {
+			return "", nil
+		}
+		for _, r := range rows {
+			if r.Path == p || r.Igen != e.Igen || !dels[r.Path] || puts[r.Path] != nil {
+				continue
+			}
+			if b := lookup(r.Path); b != nil && b.Type == e.Type {
+				return r.Path, b
 			}
 		}
-		touched[p] = op
-		if op.Del {
-			if b := lookup(p); b != nil && b.Type == volimg.TypeDir {
+		return "", nil
+	}
+	// Folders: a new one is a mkdir, one removed that the base had empty is
+	// an rmdir. A folder removed with its contents, moved, replaced, or that
+	// changed type is a tree change: the merge decides it and everything
+	// under it.
+	treeChange := map[string]bool{}
+	newDir := map[string]bool{}
+	var mkdirs, rmdirs []string
+	for _, p := range order {
+		b := lookup(p)
+		e := puts[p]
+		switch {
+		case dels[p] && b != nil && b.Type == volimg.TypeDir:
+			kids, err := base.Children(ctx, p, "", 1)
+			if e != nil || err != nil || len(kids) > 0 {
 				treeChange[p] = true
+			} else {
+				rmdirs = append(rmdirs, p)
 			}
-		} else if op.Entry != nil && op.Entry.Type == volimg.TypeDir {
-			if b := lookup(p); b == nil || b.Type != volimg.TypeDir {
-				treeChange[p] = true
+		case e != nil && e.Type == volimg.TypeDir && b != nil && b.Type != volimg.TypeDir:
+			treeChange[p] = true // a type change
+		case e != nil && e.Type == volimg.TypeDir && b == nil:
+			if src, _ := movedFrom(p, e); src != "" {
+				treeChange[p], treeChange[src] = true, true // a folder moved
+			} else {
+				newDir[p] = true
+				mkdirs = append(mkdirs, p)
 			}
 		}
 	}
@@ -100,12 +151,24 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 		}
 		return false
 	}
+	// A path's folder is one the base had, or one this commit made.
+	parentOK := func(p string) bool {
+		d := volimg.ParentOf(p)
+		if d == "" || newDir[d] {
+			return true
+		}
+		pe := lookup(d)
+		return pe != nil && pe.Type == volimg.TypeDir && !dels[d]
+	}
+	plain := func(p string) bool {
+		return p != "" && volimg.ValidIndexPath(p) && !volimg.IsTransient(p) && !underTreeChange(p) && !volLogNeverFast(p)
+	}
 	sqlite := func(p string) bool {
 		if _, ok := volimg.SQLiteSidecar(p); ok || volLogNeverFast(p) {
 			return true
 		}
 		for _, s := range []string{"-wal", "-journal"} {
-			if _, ok := touched[p+s]; ok {
+			if dels[p+s] || puts[p+s] != nil {
 				return true
 			}
 			if lookup(p+s) != nil {
@@ -114,49 +177,106 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 		}
 		return false
 	}
-	var out []vold.LogChange
-	for i := range ops {
-		op := &ops[i]
-		p := op.Path
-		if op.Entry != nil {
-			p = op.Entry.Path
-		}
-		if p == "" || !volimg.ValidIndexPath(p) || volimg.IsTransient(p) || underTreeChange(p) {
-			continue
-		}
-		if parent := volimg.ParentOf(p); parent != "" {
-			if pe := lookup(parent); pe == nil || pe.Type != volimg.TypeDir {
-				continue // a new parent: the merge makes the directory
-			}
-		}
+	// A plain file with one link, as the base had it ("" for none) or not
+	// one at all.
+	baseFile := func(p string) (vid string, ok bool) {
 		b := lookup(p)
-		if b != nil && (b.Type != volimg.TypeFile || b.Nlink > 1) {
-			continue // a type change or a hard link
+		if b == nil {
+			return "", true
 		}
-		if sqlite(p) {
+		if b.Type != volimg.TypeFile || b.Nlink > 1 {
+			return "", false
+		}
+		return volimg.VidString(b.Vid), true
+	}
+
+	// Moves: a file the commit wrote whose inode the base had at a path the
+	// commit removed, with nothing changed but the name. Either both of its
+	// paths go on the log as one entry or neither does. A file moved and
+	// also edited is a new file and a delete, as before.
+	moveOf := map[string]string{} // dst -> src
+	isSrc := map[string]bool{}
+	for _, p := range order {
+		e := puts[p]
+		if e == nil || e.Type != volimg.TypeFile || e.Vid != own || e.Nlink > 1 {
 			continue
 		}
-		if op.Del || op.Entry == nil {
-			if b == nil || gone[p] || written[p] {
-				continue // nothing was there, or a sync removed it: not this mount's delete
-			}
-			out = append(out, vold.LogChange{Path: p, Op: "del", BaseVid: volimg.VidString(b.Vid)})
-		} else {
-			e := op.Entry
+		if b := lookup(p); b != nil && !dels[p] {
+			continue // the same inode as before: an edit in place
+		}
+		src, b := movedFrom(p, e)
+		if src == "" || gone[src] || b.Nlink > 1 || !volLogSameData(b, e) {
+			continue
+		}
+		moveOf[p] = src
+		isSrc[src] = true
+	}
+
+	var out []vold.LogChange
+	sort.Strings(mkdirs)
+	for _, p := range mkdirs {
+		if e := puts[p]; e.Vid == own && plain(p) && parentOK(p) {
+			out = append(out, vold.LogChange{Path: p, Op: "mkdir", Vid: volimg.VidString(e.Vid)})
+		}
+	}
+	for _, p := range order {
+		if isSrc[p] || newDir[p] || !plain(p) || !parentOK(p) {
+			continue
+		}
+		bv, ok := baseFile(p)
+		if !ok || sqlite(p) {
+			continue // a type change, a hard link, a database
+		}
+		e := puts[p]
+		switch {
+		case e != nil:
 			if e.Type != volimg.TypeFile || e.Vid != own || e.Nlink > 1 {
 				continue // not a plain file, or a copy a sync adopted
 			}
-			lc := vold.LogChange{Path: p, Op: "put", Vid: volimg.VidString(e.Vid), Size: int64(e.Size)}
-			if b != nil {
-				lc.BaseVid = volimg.VidString(b.Vid)
+			lc := vold.LogChange{Path: p, Op: "put", Vid: volimg.VidString(e.Vid), BaseVid: bv, Size: int64(e.Size)}
+			if src, ok := moveOf[p]; ok {
+				sv, sok := baseFile(src)
+				if !plain(src) || !sok || sv == "" || sqlite(src) {
+					continue // the move stays whole with the merge
+				}
+				lc.Op, lc.SrcPath, lc.SrcBaseVid = "mv", src, sv
 			}
 			out = append(out, lc)
+		case dels[p]:
+			if bv == "" || gone[p] {
+				continue // nothing was there, or a sync removed it: not this mount's delete
+			}
+			out = append(out, vold.LogChange{Path: p, Op: "del", BaseVid: bv})
 		}
 		if len(out) > volLogMaxChanges {
 			return nil
 		}
 	}
+	sort.Sort(sort.Reverse(sort.StringSlice(rmdirs)))
+	for _, p := range rmdirs {
+		if plain(p) && !gone[p] && !treeChange[p] { // a folder moved away is not removed
+			out = append(out, vold.LogChange{Path: p, Op: "rmdir", BaseVid: volimg.VidString(lookup(p).Vid)})
+		}
+	}
+	if len(out) > volLogMaxChanges {
+		return nil
+	}
 	return out
+}
+
+// volLogSameData: e is b under another name, its data, mode, owner and
+// attributes untouched (a rename moves only the inode's change time).
+func volLogSameData(b, e *volimg.Entry) bool {
+	if b.Type != volimg.TypeFile || e.Type != volimg.TypeFile || b.Size != e.Size || b.MtimeNs != e.MtimeNs ||
+		b.Mode != e.Mode || b.UID != e.UID || b.GID != e.GID || !bytes.Equal(b.Xattrs, e.Xattrs) || len(b.Extents) != len(e.Extents) {
+		return false
+	}
+	for i := range b.Extents {
+		if b.Extents[i] != e.Extents[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // AppendDriveLog appends one commit's changes to its volume's change log.
@@ -174,6 +294,9 @@ type volLogEntry struct {
 	Size    int64          `json:"size"`
 	MountID string         `json:"mountId"`
 	Commit  vold.CommitRef `json:"commit"`
+	// mv: where the file was, and its version there.
+	SrcPath    string `json:"srcPath,omitempty"`
+	SrcBaseVid string `json:"srcBaseVid,omitempty"`
 }
 
 // volLogPage: Last is the last seq the page covers (served or not: this
