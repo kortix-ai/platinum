@@ -16,9 +16,10 @@
 //                                   (restart the rig CP on midday, GV_TT_CP_SSH) run over ssh
 //   GV_TT_KEEP=1                    keep the sandboxes and volume for a look
 //   GV_TT_BIG=0                     no 20k-file tree and no large file (steady-state latency)
+//   GV_LAT_OUT=<file>               append every (file, receiver, ms) latency sample as JSON lines
 //   GV_TT_GIT=<linux git binary>    shipped through the volume when the template has no git
 //                                   (the guests have no network); without git the repos are skipped
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Skip, q, type Ctx, type Sandbox, type Scenario } from '../lib/harness';
 import { hostctl } from '../lib/hostctl';
@@ -308,6 +309,7 @@ import sqlite3; c=sqlite3.connect('${m.root}/db/${db}'); print(c.execute('PRAGMA
       for (const l of (await m.s.out('cat /tmp/tt-lat.jsonl 2>/dev/null')).split('\n').filter(Boolean)) {
         const r = JSON.parse(l);
         lat[r.name.endsWith('-f') ? 'fsync' : 'plain'].push(r.ms);
+        if (process.env.GV_LAT_OUT) appendFileSync(process.env.GV_LAT_OUT, JSON.stringify({ vol: v.id, name: r.name, recv: m.me, ms: r.ms }) + '\n');
       }
     }
     for (const [k, a] of Object.entries(lat)) {
