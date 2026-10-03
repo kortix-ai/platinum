@@ -361,6 +361,46 @@ func (m *Mount) probeGuest() {
 	}()
 }
 
+// driveMergesInFlight is how many of a drive mount's side commits may wait
+// for their merge before its background commits wait too: one merging and
+// one queued behind it keep the merge busy without letting a queue build.
+const driveMergesInFlight = 2
+
+// mergeBehind reports whether a drive mount's background commits wait for
+// its merges (see driveMergesInFlight).
+func (m *Mount) mergeBehind() bool {
+	if !m.st.Drive || m.closed.Load() {
+		return false
+	}
+	return len(m.pendingJobs()) >= driveMergesInFlight
+}
+
+// awaitOldestJob follows the mount's oldest queued side commit until its
+// merge lands (one follower at a time, off the loop), then wakes the loop.
+func (m *Mount) awaitOldestJob() {
+	if !m.awaiting.CompareAndSwap(false, true) {
+		return
+	}
+	jobs := m.pendingJobs()
+	if len(jobs) == 0 {
+		m.awaiting.Store(false)
+		return
+	}
+	go func() {
+		defer m.awaiting.Store(false)
+		ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
+		defer cancel()
+		if _, err := m.settleJobs(ctx, CommitResult{}, true, map[string]bool{jobs[0].JobID: true}); err != nil && ctx.Err() == nil {
+			log.Printf("[vold] %s merge of %s: %v", m.key(), jobs[0].CommitID, err)
+			time.Sleep(time.Second)
+		}
+		select {
+		case m.flushCh <- struct{}{}:
+		default:
+		}
+	}()
+}
+
 // guestHas reports whether the guest's cached capabilities include c (after
 // hasCap loaded them).
 func (m *Mount) guestHas(c string) bool {
@@ -698,6 +738,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
 		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
+		ForeignOnly: idx.ForeignOnly && st.SubPath == "",
 	}
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
 	// durable marker before the control plane hears of the commit.
@@ -1547,6 +1588,13 @@ func (m *Mount) loop() {
 			// still holds is committed now, not at the cadence (a start
 			// elsewhere waits for it).
 			due, reason = true, "close"
+		case realDirty && m.mergeBehind():
+			// A drive mount's own commits are paced by their merges: the
+			// next one waits for an earlier one to land (what the guest
+			// writes meanwhile goes in it). Committing at the cadence
+			// regardless queued merges faster than the volume's merge runs
+			// them, and every mount's sync waited behind that queue.
+			m.awaitOldestJob()
 		case !flushAt.IsZero() && now.After(flushAt) && realDirty:
 			due, reason = true, "flush"
 		case realDirty && now.After(dirtySince.Add(bgEvery())) && now.After(lastStart.Add(minInterval())):

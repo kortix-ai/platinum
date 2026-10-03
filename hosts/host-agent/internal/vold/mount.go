@@ -175,6 +175,7 @@ type Mount struct {
 
 	flushCh  chan struct{}
 	probing  atomic.Bool // a guest writeback probe is running (probeGuest)
+	awaiting atomic.Bool // a follower waits for the oldest merge (awaitOldestJob)
 	commitCh chan *commitWaiter
 	stopCh   chan struct{}
 	stopOnce *sync.Once
