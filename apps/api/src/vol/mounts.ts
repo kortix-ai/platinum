@@ -406,7 +406,9 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
 
 /** Each volume's sync mode, for the payloads of these mount rows. */
 async function syncModesOf(rows: MountRow[], ex: Tx): Promise<Map<string, string>> {
-  const ids = [...new Set(rows.filter((r) => r.readOnly).map((r) => r.volumeId))];
+  // Every row: a read-only drive mount is a view, a writable one may keep
+  // the drive change log.
+  const ids = [...new Set(rows.map((r) => r.volumeId))];
   if (!ids.length) return new Map();
   const vs = await ex.select({ id: volumes.id, syncMode: volumes.syncMode }).from(volumes).where(inArray(volumes.id, ids));
   return new Map(vs.map((v: { id: string; syncMode: string }) => [v.id, v.syncMode]));
