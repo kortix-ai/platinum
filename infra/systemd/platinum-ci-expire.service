@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=nobody
+DynamicUser=yes
 EnvironmentFile=/etc/platinum/ci-expire.env
 ExecStart=/usr/bin/python3 /opt/platinum-ci/expire.py
 TimeoutStartSec=180
