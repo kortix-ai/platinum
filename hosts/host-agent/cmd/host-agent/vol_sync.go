@@ -410,9 +410,12 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	unhold()
 	steps.mark("hold")
-	// The files are this sync's from here (a change-log apply waits); not
-	// while it waited for head, which touches no file.
-	defer volFileGate(mountID)()
+	// The guest's files are read (the log's records, the stat of every
+	// path) before this sync takes the file gate, and change-log batches go
+	// on meanwhile and on every yield: what they touch from here on is left
+	// to the next sync (logTouched), which they make one (behind).
+	logTouched, logTouchedAny, untrack := volLogTrack(mountID)
+	defer untrack()
 	sh := &volStepHold{ctx: ctx, c: c, mountID: mountID, gen: mi.Generation}
 	defer sh.release()
 	h := hr.Head
@@ -489,6 +492,31 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	// The files are this sync's from here, but for the change log's batches
+	// on a yield.
+	defer volFileGate(mountID)()
+	logRan := false // a change-log batch went on a yield: locals may be stale
+	yield := func() {
+		if !sh.pinned && volFileGateYield(mountID) {
+			logRan = true
+		}
+	}
+	// touched: the log changed p (or a folder of it, or under it) since this
+	// sync read the guest. It stays as the log left it, for the next sync.
+	heldBack := map[string]bool{}
+	touched := func(p string) bool {
+		if !logTouched(p) {
+			return false
+		}
+		if !heldBack[p] {
+			heldBack[p] = true
+			logHeld++
+		}
+		return true
+	}
+	if logTouchedAny() {
+		logRan = true
+	}
 	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
 	done := synced.(map[string]volSyncedFile)
 	var mImg *volimg.ImageMap
@@ -538,6 +566,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	var adopt []vold.AdoptEntry
 	famGone, famRest := fams.split()
+	famGone = volFamsUntouched(famGone, touched)
 	if a, k, ad, err := g.applySQLite(ctx, famGone, locals, done, sqlSrc); err != nil {
 		return nil, err
 	} else {
@@ -547,6 +576,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// volGuardedOps): each op re-checks the path right before it acts, so a
 	// write the guest makes meanwhile is never thrown away.
 	// Held from the removals through their records as head's.
+	yield()
 	if len(dels) > 0 {
 		if err := sh.on(); err != nil {
 			return nil, err
@@ -555,7 +585,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	var fileDels []volGuardOp
 	for _, ch := range dels {
 		local := locals[ch.Path]
-		if local.exists && local.matches(ch.B) && !local.isDir && local.raw != "" {
+		if local.exists && local.matches(ch.B) && !local.isDir && local.raw != "" && !touched(ch.Path) {
 			fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.raw})
 		}
 	}
@@ -587,10 +617,16 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			}
 		}
 	}
-	for _, ch := range dels {
+	for k, ch := range dels {
 		local := locals[ch.Path]
 		if !local.exists || (!local.isDir && local.raw != "") {
 			continue // absent, or a file the batch above decided
+		}
+		if k > 0 && k%volSyncYieldEvery == 0 {
+			yield()
+		}
+		if touched(ch.Path) {
+			continue
 		}
 		if !local.matches(ch.B) {
 			kept++ // changed here since the commit: the user's newer work stays
@@ -609,9 +645,17 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	var copied []string
 	copiedAs := map[string]*volimg.Entry{}
 	gone := volGoneDirs(writes, locals)
+	execs := 0 // guest calls since the last yield
 	for _, ch := range writes {
 		e := ch.M
 		local := locals[ch.Path]
+		if execs >= volSyncYieldEvery {
+			execs = 0
+			yield()
+		}
+		if touched(ch.Path) {
+			continue
+		}
 		if gone[ch.Path] {
 			// Removed here since the commit, and head changed only the
 			// directory itself (a merge moves a directory's times): the
@@ -646,6 +690,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			staged = append(staged, volStageItem{path: ch.Path, e: e, expect: expect})
 			continue
 		}
+		execs++
 		if local.exists && local.isDir != (e.Type == volimg.TypeDir) {
 			// Rare: held from here to the end of the pass.
 			if err := sh.pin(); err != nil {
@@ -710,6 +755,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// this guest, since) had removed. A record made ahead matches by type
 	// (and a link's size) until the inode replaces it.
 	// Held from the records made ahead through the records by inode.
+	yield()
+	copied = slices.DeleteFunc(copied, touched)
 	if len(copied) > 0 || len(adopt) > 0 {
 		if err := sh.on(); err != nil {
 			return nil, err
@@ -767,7 +814,6 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		volPlaced(ctx, c, mountID, mi.Generation, links)
 	}
 	sh.off()
-	logRan := false // a change-log batch went on a yield: locals may be stale
 	for i := 0; i < len(staged); {
 		if i > 0 && (time.Since(start) > volSyncBudget || volMountOpWanted(mountID)) {
 			partial = true
@@ -788,7 +834,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		if err != nil {
 			return nil, fmt.Errorf("sync: head image: %w", err)
 		}
-		chunk := staged[i:j]
+		chunk := slices.DeleteFunc(slices.Clone(staged[i:j]), func(it volStageItem) bool { return touched(it.path) })
 		if logRan {
 			ps := make([]string, len(chunk))
 			for k, it := range chunk {
@@ -814,6 +860,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			return nil, err
 		}
 	}
+	yield()
+	famRest = volFamsUntouched(famRest, touched)
 	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, sqlSrc); err != nil {
 		return nil, err
 	} else {

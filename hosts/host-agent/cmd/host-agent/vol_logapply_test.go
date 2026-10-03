@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -76,7 +78,7 @@ func TestVolLogPlanOrder(t *testing.T) {
 	add(103, "gone", "del", 0, false)
 	add(104, "two-writers", "put", 10, true)
 	add(105, "fresh", "put", 10, false)
-	steps, skipped := volLogPlan(effs)
+	steps, skipped := volLogPlan(effs, 0)
 	if skipped != 1 {
 		t.Errorf("skipped = %d", skipped)
 	}
@@ -299,7 +301,7 @@ func TestVolLogFoldNamespaceBarrier(t *testing.T) {
 	if want := "a@A1 c@C2 b@A1 d@D1 a@A2 d/x@X1"; strings.Join(order, " ") != want {
 		t.Fatalf("fold order %q, want %q", strings.Join(order, " "), want)
 	}
-	steps, _ := volLogUnits(got)
+	steps, _ := volLogUnits(got, 0)
 	if len(steps) != 3 || len(steps[0].puts) != 2 || len(steps[1].ns) != 2 || len(steps[2].puts) != 2 {
 		t.Fatalf("steps %+v", steps)
 	}
@@ -319,5 +321,131 @@ func TestVolLogFoldNamespaceBarrier(t *testing.T) {
 	}
 	if want := "b:mv d:mkdir d/x:del a:put d:rmdir d/x:put"; strings.Join(order, " ") != want {
 		t.Fatalf("refold order %q, want %q", strings.Join(order, " "), want)
+	}
+}
+
+// Fresh entries (past the round's cursor) go first, newest first; what
+// earlier rounds put off follows oldest first, so an entry that missed its
+// round is not passed over again by every newer append.
+func TestVolLogPlanFreshFirstThenOldest(t *testing.T) {
+	var effs []*volLogEff
+	add := func(seq int64, p, op string, size int64) {
+		effs = append(effs, &volLogEff{volLogEntry: volLogEntry{Seq: seq, Path: p, Op: op, Size: size}, last: seq, bases: map[string]bool{}})
+	}
+	for i := int64(1); i <= 300; i++ {
+		add(i, fmt.Sprintf("old/%d", i), "put", 100)
+	}
+	add(301, "fresh/a", "put", 100)
+	add(302, "fresh/b", "put", 100)
+	add(303, "fresh/gone", "del", 0)
+	add(50, "old/gone", "del", 0)
+	add(304, "fresh/big", "put", 2<<20)
+	add(10, "old/big", "put", 2<<20)
+	steps, _ := volLogPlan(effs, 300)
+	var order []string
+	for _, s := range steps {
+		for _, e := range s.puts {
+			order = append(order, e.Path)
+		}
+	}
+	want := []string{"fresh/b", "fresh/a", "old/1", "old/2"}
+	if !slices.Equal(order[:4], want) {
+		t.Fatalf("order starts %v, want %v", order[:4], want)
+	}
+	if order[len(order)-3] != "old/300" || order[len(order)-2] != "fresh/big" || order[len(order)-1] != "old/big" {
+		t.Fatalf("order ends %v", order[len(order)-3:])
+	}
+	if d := steps[0].dels; len(d) != 2 || d[0].Path != "fresh/gone" || d[1].Path != "old/gone" {
+		t.Fatalf("removals %v", d)
+	}
+	// Without a cursor (a run's first round) every entry is fresh: newest first.
+	steps, _ = volLogPlan(effs, 0)
+	if steps[0].puts[0].Path != "fresh/b" || steps[0].puts[2].Path != "old/300" {
+		t.Fatalf("no cursor: starts %q %q", steps[0].puts[0].Path, steps[0].puts[2].Path)
+	}
+}
+
+// A change-log run keeps the file gate across its batches while nobody else
+// wants it, and past volLogGateSlice lets a waiting sync in; the sync then
+// yields to the run's next batch.
+func TestVolLogGateKeepsItAcrossBatches(t *testing.T) {
+	id := "mnt-loggate-test"
+	g := &volLogGate{mountID: id}
+	g.take()
+	g.between()
+	if g.release == nil {
+		t.Fatal("dropped the gate with nobody waiting")
+	}
+	syncIn := make(chan func())
+	go func() { syncIn <- volFileGate(id) }()
+	for !volFileGateOf(id).othersWaiting() {
+		time.Sleep(time.Millisecond)
+	}
+	g.between()
+	if g.release == nil {
+		t.Fatal("dropped the gate before its slice")
+	}
+	select {
+	case <-syncIn:
+		t.Fatal("the sync got in while the run held the gate")
+	case <-time.After(20 * time.Millisecond):
+	}
+	g.since = time.Now().Add(-volLogGateSlice)
+	g.between()
+	if g.release != nil {
+		t.Fatal("kept the gate past its slice with a sync waiting")
+	}
+	release := <-syncIn
+	logIn := make(chan struct{})
+	go func() {
+		g.take() // the run's next batch
+		close(logIn)
+	}()
+	for volFileGateOf(id).waiters() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	done := make(chan bool)
+	go func() { done <- volFileGateYield(id) }()
+	<-logIn
+	g.drop()
+	if !<-done {
+		t.Fatal("the sync's yield let no batch in")
+	}
+	release()
+}
+
+// A sync's tracker holds what change-log batches touch from its start: the
+// paths of a batch holding the gate when it starts, and of every batch
+// after, with their folders and what is under them; not a batch that was
+// over before it started, nor one after it stopped.
+func TestVolLogTrackSeesWhatTheLogTouched(t *testing.T) {
+	id := "mnt-logtrack-test"
+	r := volFileGateLog(id)
+	volLogTouch(id, []string{"before/x"})
+	r()
+	r = volFileGateLog(id)
+	volLogTouch(id, []string{"inflight/f.txt", "inflight"})
+	has, some, stop := volLogTrack(id)
+	r()
+	if some() != true || !has("inflight/f.txt") {
+		t.Fatal("the batch holding the gate at the start is not tracked")
+	}
+	if has("before/x") {
+		t.Fatal("a batch over before the start is tracked")
+	}
+	r = volFileGateLog(id)
+	volLogTouch(id, []string{"made/dir"}) // a folder op
+	r()
+	for p, want := range map[string]bool{"made/dir": true, "made/dir/a/b": true, "made": true, "made/other": false, "x": false} {
+		if has(p) != want {
+			t.Errorf("has(%q) = %v", p, !want)
+		}
+	}
+	stop()
+	r = volFileGateLog(id)
+	volLogTouch(id, []string{"after"})
+	r()
+	if has("after") {
+		t.Fatal("tracked after stop")
 	}
 }

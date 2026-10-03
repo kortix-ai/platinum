@@ -286,7 +286,7 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 	if len(run) == 0 {
 		return nil
 	}
-	defer volFileGateLog(a.mountID)()
+	defer a.lockFiles(paths)()
 	mi, err := a.c.Mount(ctx, a.mountID, 0)
 	if errors.Is(err, vold.ErrNotFound) {
 		return errVolMountGone

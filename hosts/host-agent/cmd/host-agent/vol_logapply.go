@@ -13,20 +13,24 @@ package main
 //     chain. A path whose entries do not chain (two writers) is left to the
 //     merge, and a guest that already holds the latest version is left
 //     alone.
-//   - Small batches, newest first. Removals go first, then small files,
-//     newest first, in batches bounded by count and bytes, then big files
+//   - Small batches, fresh first. Removals go first, then small files: the
+//     ones just appended newest first, then what earlier rounds put off,
+//     oldest first, in batches bounded by count and bytes, then big files
 //     one at a time, smallest first. Between batches a run picks up new
 //     entries (another volume.logapply arrived) before going on, so a fresh
 //     edit never queues behind a churn of older ones.
 //   - One guest call per batch. A guest agent with vol1.stage stages a
 //     batch's copies in one stage_files call; their bytes are read before
 //     the batch takes the file gate. Older agents stage per file.
-//   - The file gate per batch. A batch takes the mount's file gate with
-//     priority (volFileGateLog), and a sync's apply phase lets it in between
-//     chunks (volFileGateYield).
+//   - The file gate per run. A batch takes the mount's file gate with
+//     priority (volFileGateLog), and the run keeps it for the batches (and
+//     new entries) that follow, up to volLogGateSlice while a sync waits. A
+//     sync lets it in between any two of its steps (volFileGateYield), and
+//     leaves the paths it touched to the next sync (volLogTrack).
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -112,6 +116,8 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	total := map[string]int{}
 	started := time.Now()
+	st := &volLogRunState{gate: volLogGate{mountID: p.MountID}}
+	defer st.gate.drop()
 	for round := 0; ; round++ {
 		if round > 0 && time.Since(started) > volLogRunFor {
 			// A steady stream keeps a run going round after round: hand the
@@ -120,6 +126,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			handoff = true
 			break
 		}
+		st.gate.between() // a read can be slow: the gate's slice counts it
 		volLogMu.Lock()
 		run.again = false
 		after := volLogCursors[p.MountID]
@@ -132,7 +139,7 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			return nil, fmt.Errorf("volume.logapply: read log: %w", err)
 		}
 		effs := volLogFold(pending, entries)
-		rest, n, err := volLogApply(ctx, p.SandboxID, p.MountID, effs, stop)
+		rest, n, err := volLogApply(ctx, st, p.SandboxID, p.MountID, effs, after, stop)
 		for k, v := range n {
 			total[k] += v
 		}
@@ -328,10 +335,13 @@ type volLogStep struct {
 	ns         []*volLogEff // a run of moves and folder ops (stepNS), alone
 }
 
-// volLogPlan orders a fold into batches: removals and the newest small
-// files first, then the other small files, then big files one at a time,
-// smallest first. skipped counts the paths left to the merge.
-func volLogPlan(effs []*volLogEff) (steps []volLogStep, skipped int) {
+// volLogPlan orders a fold into batches: removals and the small files
+// appended since the cursor fresh first (newest first), then the ones
+// earlier rounds put off (oldest first: a backlog drains in order, and an
+// entry that missed its round is not passed over again by every newer
+// one), then big files one at a time, smallest first. skipped counts the
+// paths left to the merge.
+func volLogPlan(effs []*volLogEff, fresh int64) (steps []volLogStep, skipped int) {
 	var dels, small, big []*volLogEff
 	for _, e := range effs {
 		switch {
@@ -345,22 +355,34 @@ func volLogPlan(effs []*volLogEff) (steps []volLogStep, skipped int) {
 			big = append(big, e)
 		}
 	}
-	newest := func(a, b *volLogEff) int {
-		if a.last != b.last {
-			return int(b.last - a.last)
+	order := func(a, b *volLogEff) int {
+		af, bf := a.last > fresh, b.last > fresh
+		switch {
+		case af != bf:
+			if af {
+				return -1
+			}
+			return 1
+		case a.last != b.last && af:
+			return cmp.Compare(b.last, a.last) // fresh: newest first
+		case a.last != b.last:
+			return cmp.Compare(a.last, b.last) // put off: oldest first
 		}
-		return int(a.Size - b.Size)
+		return cmp.Compare(a.Size, b.Size)
 	}
-	slices.SortStableFunc(dels, newest)
-	slices.SortStableFunc(small, newest)
+	slices.SortStableFunc(dels, order)
+	slices.SortStableFunc(small, order)
 	slices.SortStableFunc(big, func(a, b *volLogEff) int {
-		if a.Size != b.Size {
-			if a.Size < b.Size {
+		if af, bf := a.last > fresh, b.last > fresh; af != bf {
+			if af {
 				return -1
 			}
 			return 1
 		}
-		return newest(a, b)
+		if a.Size != b.Size {
+			return cmp.Compare(a.Size, b.Size)
+		}
+		return order(a, b)
 	})
 	for i := 0; i < len(small); {
 		limit := volLogBatchFiles
@@ -401,7 +423,7 @@ func (s volLogStep) effs() []*volLogEff {
 // volLogUnits splits a fold at its moves and folder ops and plans each
 // stretch of file changes (volLogPlan): the steps run in this order, a run of
 // namespace ops as one step, so no file change crosses one.
-func volLogUnits(effs []*volLogEff) (steps []volLogStep, skipped int) {
+func volLogUnits(effs []*volLogEff, fresh int64) (steps []volLogStep, skipped int) {
 	for i := 0; i < len(effs); {
 		ns := volLogNamespaceOp(effs[i].Op)
 		j := i + 1
@@ -411,7 +433,7 @@ func volLogUnits(effs []*volLogEff) (steps []volLogStep, skipped int) {
 		if ns {
 			steps = append(steps, volLogStep{ns: effs[i:j]})
 		} else {
-			st, sk := volLogPlan(effs[i:j])
+			st, sk := volLogPlan(effs[i:j], fresh)
 			steps, skipped = append(steps, st...), skipped+sk
 		}
 		i = j
@@ -422,10 +444,14 @@ func volLogUnits(effs []*volLogEff) (steps []volLogStep, skipped int) {
 // volLogApply applies folded entries to a live read/write drive mount, a
 // batch at a time. Between batches, stop (new entries arrived) ends it: rest
 // are the entries it did not get to, and on an error, the failed batch's too.
-func volLogApply(ctx context.Context, sandboxID, mountID string, effs []*volLogEff, stop func() bool) (rest []*volLogEff, n map[string]int, err error) {
+//
+// fresh is the cursor before this round read the log: an entry past it
+// (just appended) goes before the ones earlier rounds put off. st carries
+// the run's applier and its hold of the file gate across rounds.
+func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID string, effs []*volLogEff, fresh int64, stop func() bool) (rest []*volLogEff, n map[string]int, err error) {
 	n = map[string]int{}
 	t0 := time.Now()
-	steps, skipped := volLogUnits(effs)
+	steps, skipped := volLogUnits(effs, fresh)
 	n["skipped"] = skipped
 	var first time.Duration
 	done := 0
@@ -458,22 +484,35 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, effs []*volLogE
 		n["skipped"] += len(effs) - skipped
 		return nil, n, nil // not a live read/write drive mount here: nothing to do
 	}
-	a := &volLogApplier{c: c, gw: gw, sandboxID: sandboxID, mountID: mountID, gen: mi.Generation, org: mi.OrgID, volumeID: mi.VolumeID, n: n,
-		srcs: map[string]*volLogSrc{}}
-	a.g = volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: a.hold, logApplied: true}
-	a.g.noReplace, a.g.batchStage = volGuestStageCaps(ctx, sandboxID)
+	a := st.a
+	if a != nil && len(a.srcs) > volLogSrcsMax {
+		a.srcs = map[string]*volLogSrc{} // a long run: drop the writers' commits read so far
+	}
+	if a == nil || a.gen != mi.Generation || a.g.root != mi.MountPath {
+		// The run's first round, or the mount moved to a new disk since.
+		a = &volLogApplier{c: c, gw: gw, sandboxID: sandboxID, mountID: mountID, gen: mi.Generation, org: mi.OrgID, volumeID: mi.VolumeID,
+			srcs: map[string]*volLogSrc{}, gate: &st.gate}
+		a.g = volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: a.hold, logApplied: true}
+		a.g.noReplace, a.g.batchStage = volGuestStageCaps(ctx, sandboxID)
+		st.a = a
+	}
+	a.n = n
 	for k, s := range steps {
 		if k > 0 && stop() {
+			// New entries: the next round reads them and puts them first,
+			// still holding the gate if this round had it.
 			for _, r := range steps[k:] {
 				rest = append(rest, r.effs()...)
 			}
 			return rest, n, nil
 		}
+		st.gate.between()
 		step := a.step
 		if s.ns != nil {
 			step = a.stepNS
 		}
 		if err := step(ctx, s); err != nil {
+			st.gate.drop()
 			for _, r := range steps[k:] {
 				rest = append(rest, r.effs()...)
 			}
@@ -485,6 +524,59 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, effs []*volLogE
 		}
 	}
 	return nil, n, nil
+}
+
+// volLogSrcsMax: writers' commits a run keeps loaded across its rounds.
+const volLogSrcsMax = 64
+
+// volLogGateSlice: how long a change-log run keeps the file gate across its
+// batches while a sync (or a pull, an unmount) waits for it.
+const volLogGateSlice = time.Second
+
+// volLogRunState is a volume.logapply run's, across its rounds: the applier
+// (the mount, the guest's caps, the writers' commits read so far) and the
+// file gate, once a batch took it.
+type volLogRunState struct {
+	a    *volLogApplier
+	gate volLogGate
+}
+
+// volLogGate is a run's hold of its mount's file gate. A batch takes it
+// (with priority) and the run keeps it for the batches that follow,
+// reading new entries in between, so a burst of edits lands in one take
+// instead of waiting out a sync's step per batch. It lets go between two
+// batches once it has had it for volLogGateSlice while someone else waits,
+// or a pull or an unmount wants the mount, and when the run ends.
+type volLogGate struct {
+	mountID string
+	release func()
+	since   time.Time
+}
+
+func (g *volLogGate) take() {
+	if g.release == nil {
+		g.release = volFileGateLog(g.mountID)
+		g.since = time.Now()
+	}
+}
+
+// between is called between two batches.
+func (g *volLogGate) between() {
+	if g.release == nil {
+		return
+	}
+	fg := volFileGateOf(g.mountID)
+	if volMountOpWanted(g.mountID) || time.Since(g.since) >= volLogGateSlice && fg.othersWaiting() {
+		fg.unlockForOthers()
+		g.release = nil
+	}
+}
+
+func (g *volLogGate) drop() {
+	if g.release != nil {
+		g.release()
+		g.release = nil
+	}
 }
 
 // volGuestStageCaps reads the guest agent's capabilities once: noReplace
@@ -514,6 +606,21 @@ type volLogApplier struct {
 	org, volumeID      string
 	n                  map[string]int
 	srcs               map[string]*volLogSrc // commitID ->
+	gate               *volLogGate           // nil: each batch takes the gate itself
+}
+
+// lockFiles takes the mount's file gate for a batch: through the run's hold
+// when there is one, else for the batch alone. The batch reports the paths
+// it may change (volLogTouch) before it changes any.
+func (a *volLogApplier) lockFiles(paths []string) func() {
+	if a.gate != nil {
+		a.gate.take()
+		volLogTouch(a.mountID, paths)
+		return func() {}
+	}
+	release := volFileGateLog(a.mountID)
+	volLogTouch(a.mountID, paths)
+	return release
 }
 
 // hold is a batch's commit hold: only from its records to its renames or
@@ -629,7 +736,20 @@ func (a *volLogApplier) prepare(ctx context.Context, puts []*volLogEff) []*volLo
 // step applies one batch under the mount's file gate.
 func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	puts := a.prepare(ctx, s.puts)
-	defer volFileGateLog(a.mountID)()
+	var paths []string
+	for _, e := range s.dels {
+		paths = append(paths, e.Path)
+	}
+	for _, p := range puts {
+		paths = append(paths, p.eff.Path)
+		if d := volimg.ParentOf(p.eff.Path); d != "" {
+			paths = append(paths, d)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	defer a.lockFiles(paths)()
 	c, n := a.c, a.n
 	mi, err := c.Mount(ctx, a.mountID, 0)
 	if errors.Is(err, vold.ErrNotFound) {
@@ -647,19 +767,6 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	mIdx, err := volimg.LoadIndex(ctx, a.gw.BlockStore(), a.org, a.volumeID, volimgRef(mi.BaseRef))
 	if err != nil {
 		return fmt.Errorf("logapply: mount index: %w", err)
-	}
-	var paths []string
-	for _, e := range s.dels {
-		paths = append(paths, e.Path)
-	}
-	for _, p := range puts {
-		paths = append(paths, p.eff.Path)
-		if d := volimg.ParentOf(p.eff.Path); d != "" {
-			paths = append(paths, d)
-		}
-	}
-	if len(paths) == 0 {
-		return nil
 	}
 	locals, err := a.g.statAll(ctx, paths)
 	if err != nil {

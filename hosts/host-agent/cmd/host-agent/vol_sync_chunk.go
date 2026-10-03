@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,18 +106,27 @@ func volMountOpOnly(mountID string) func() {
 // apply phase, a change-log apply (vol_logapply.go), and (through
 // volMountOp) a pull or an unmount. Always taken after the mount gate.
 //
-// A change-log apply takes the gate once per small batch (volFileGateLog),
-// never for a whole run, and a sync's apply phase lets a waiting one go
-// between its chunks (volFileGateYield): a fresh edit waits for at most one
-// chunk of a sync, not for all of it.
+// A change-log apply takes the gate with priority (volFileGateLog) and keeps
+// it across its batches only while they follow one another (volLogGate), and
+// a sync lets a waiting one go between any two of its steps
+// (volFileGateYield): a fresh edit waits for one step of a sync, not for a
+// phase of it.
 var volFileGates sync.Map // mountID -> *volFileGateT
 
 type volFileGateT struct {
-	mu      sync.Mutex
-	cond    sync.Cond
-	held    bool
-	logWait int  // change-log applies waiting
-	logOnly bool // a holder yielded: only a change-log apply may take it
+	mu        sync.Mutex
+	cond      sync.Cond
+	held      bool
+	logWait   int  // change-log applies waiting
+	otherWait int  // others waiting (a sync, a pull, an unmount; a yield)
+	logOnly   bool // a holder yielded: only a change-log apply may take it
+	otherTurn bool // a change-log run let go for the others: it waits for one of them
+	// touched: while a sync works on the mount, the paths change-log
+	// batches wrote or removed since it began (volLogTrack).
+	touched *volTouched
+	// logCur: the paths the change-log batches holding the gate reported,
+	// until it is released.
+	logCur []string
 }
 
 func volFileGateOf(mountID string) *volFileGateT {
@@ -133,12 +143,17 @@ func (g *volFileGateT) lock(log bool) {
 	g.mu.Lock()
 	if log {
 		g.logWait++
+	} else {
+		g.otherWait++
 	}
-	for g.held || (g.logOnly && !log) {
+	for g.held || (g.logOnly && !log) || (g.otherTurn && log) {
 		g.cond.Wait()
 	}
 	if log {
 		g.logWait--
+	} else {
+		g.otherWait--
+		g.otherTurn = false
 	}
 	g.held, g.logOnly = true, false
 	g.mu.Unlock()
@@ -146,7 +161,19 @@ func (g *volFileGateT) lock(log bool) {
 
 func (g *volFileGateT) unlock() {
 	g.mu.Lock()
-	g.held = false
+	g.held, g.logCur = false, nil
+	g.mu.Unlock()
+	g.cond.Broadcast()
+}
+
+// unlockForOthers releases a change-log run's hold so that one of those
+// waiting (a sync, a pull) goes before the run's next batch.
+func (g *volFileGateT) unlockForOthers() {
+	g.mu.Lock()
+	g.held, g.logCur = false, nil
+	if g.otherWait > 0 {
+		g.otherTurn = true
+	}
 	g.mu.Unlock()
 	g.cond.Broadcast()
 }
@@ -156,6 +183,13 @@ func (g *volFileGateT) waiters() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.logWait
+}
+
+// othersWaiting: someone other than the change log waits for the gate.
+func (g *volFileGateT) othersWaiting() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.otherWait > 0
 }
 
 // volFileGate takes mountID's file gate and returns its release.
@@ -177,8 +211,8 @@ func volFileGateLog(mountID string) func() {
 // first, and returns holding the gate again. What the holder learned of the
 // guest's files before may be stale after it: its guarded renames and
 // removals compare against the guest's own stat, so a version a batch wrote
-// meanwhile stays (and volFreshItems keeps such a path out of the holder's
-// records). It reports whether a batch went.
+// meanwhile stays (and volFreshItems and volLogTrack keep such a path out of
+// the holder's records). It reports whether a batch went.
 func volFileGateYield(mountID string) bool {
 	g := volFileGateOf(mountID)
 	g.mu.Lock()
@@ -187,13 +221,111 @@ func volFileGateYield(mountID string) bool {
 		return false
 	}
 	g.held, g.logOnly = false, true
+	g.otherWait++
 	g.cond.Broadcast()
 	for g.held || g.logOnly {
 		g.cond.Wait()
 	}
-	g.held = true
+	g.otherWait--
+	g.held, g.otherTurn = true, false
 	g.mu.Unlock()
 	return true
+}
+
+// volTouched is what change-log batches wrote, removed, moved or made in a
+// mount while one sync works on it: the sync leaves those paths alone
+// (volLogTrack).
+type volTouched struct {
+	paths map[string]bool // the paths themselves
+	under map[string]bool // their folders
+}
+
+// volLogTrack starts recording the paths change-log batches touch in
+// mountID, for a sync that read the guest (or the log's records) before it
+// took the file gate, or that yields it. Every batch reports its paths under
+// the gate before it changes anything, so a path the sync saw before a batch
+// changed it is in the set by the time the sync holds the gate again. The
+// returned has reports a path the log touched, one of its folders, or one
+// under it; some, that the log touched anything; stop ends the recording.
+func volLogTrack(mountID string) (has func(p string) bool, some func() bool, stop func()) {
+	g := volFileGateOf(mountID)
+	t := &volTouched{paths: map[string]bool{}, under: map[string]bool{}}
+	g.mu.Lock()
+	g.touched = t
+	// A batch holding the gate now may be half way through its paths.
+	t.add(g.logCur)
+	g.mu.Unlock()
+	has = func(p string) bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if len(t.paths) == 0 {
+			return false
+		}
+		if t.paths[p] || t.under[p] {
+			return true
+		}
+		for d := volimg.ParentOf(p); d != ""; d = volimg.ParentOf(d) {
+			if t.paths[d] {
+				return true
+			}
+		}
+		return false
+	}
+	some = func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return len(t.paths) > 0
+	}
+	stop = func() {
+		g.mu.Lock()
+		if g.touched == t {
+			g.touched = nil
+		}
+		g.mu.Unlock()
+	}
+	return has, some, stop
+}
+
+// volLogTouch reports the paths a change-log batch is about to change in
+// mountID to the sync tracking it, if any. Called holding the file gate.
+func volLogTouch(mountID string, paths []string) {
+	g := volFileGateOf(mountID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.logCur = append(g.logCur, paths...)
+	if g.touched != nil {
+		g.touched.add(paths)
+	}
+}
+
+func (t *volTouched) add(paths []string) {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		t.paths[p] = true
+		for d := volimg.ParentOf(p); d != ""; d = volimg.ParentOf(d) {
+			t.under[d] = true
+		}
+	}
+}
+
+// volSyncYieldEvery: a sync's guest calls between two yields of its file
+// gate outside the staged chunks (folder removals, folder metadata).
+const volSyncYieldEvery = 16
+
+// volFamsUntouched drops the SQLite databases a member of which the change
+// log touched (touched counts them).
+func volFamsUntouched(fams []*volSQLiteFam, touched func(string) bool) []*volSQLiteFam {
+	return slices.DeleteFunc(fams, func(f *volSQLiteFam) bool {
+		hit, mem := false, volimg.SQLiteMembers(f.key)
+		for _, p := range mem[:3] {
+			if touched(p) {
+				hit = true
+			}
+		}
+		return hit
+	})
 }
 
 // volFreshItems keeps the staged items whose path the guest still holds as
