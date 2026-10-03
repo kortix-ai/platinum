@@ -382,7 +382,7 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 			continue // R9
 		}
 		if d.B.Type != TypeDir {
-			if cur.Type == d.B.Type && (cur.Vid == d.B.Vid || sameLink(cur, d.B)) {
+			if cur.Type == d.B.Type && (cur.Vid == d.B.Vid || sameLink(cur, d.B) && !madeAfter(cur, d.B)) {
 				h.remove(p) // R7
 				plan.Actions = append(plan.Actions, Action{Kind: ActRemove, Path: p})
 			} else {
@@ -669,6 +669,18 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 // mount's vid, so comparing vids made the copy read as a different link.
 func sameLink(a, b *Entry) bool {
 	return a.Type == TypeSymlink && b.Type == TypeSymlink && a.Target == b.Target
+}
+
+// madeAfter reports whether head's version cur was written by a commit
+// taken after the one that wrote the job's version b (their vids' times; a
+// vid that is not a commit's decides nothing). A link deleted and made again
+// with the same target is a new version: a mount that still had the old one
+// and saw head's removal of it (its sync applied it) must not remove the
+// new one, which it never saw. A copy of head's link indexed with the
+// mount's own vid was taken after head's version, so it still matches.
+func madeAfter(cur, b *Entry) bool {
+	c, o := vidNs(cur.Vid), vidNs(b.Vid)
+	return c > 0 && o > 0 && c > o
 }
 
 // conflictLabel is the " (conflict …)" label a copy's name carries, and
