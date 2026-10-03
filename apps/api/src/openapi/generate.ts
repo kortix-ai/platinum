@@ -79,6 +79,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/{id}/processes/{handle}/resize':  'Resize a PTY process’s window',
   'DELETE /v1/sandboxes/{id}/processes/{handle}':       'Kill a process (record retained)',
   'GET /v1/sandboxes/{id}/processes/{handle}/stream':   'Stream process output (SSE)',
+  'GET /v1/sandboxes/{id}/egress-ip':      'Read the current host egress address without guest execution',
   'GET /v1/sandboxes/{id}/terminal':       'Interactive terminal (WebSocket PTY)',
   'GET /v1/sandboxes/{id}/files':          'Download a file (raw bytes)',
   'PUT /v1/sandboxes/{id}/files':          'Upload a file (raw body, ?path= & ?mode=)',
