@@ -12,6 +12,9 @@ name: Release SDKs
 #   2. merge that to main,
 #   3. push a tag matching the package, e.g.  git tag platinum-sdk-v0.2.1 && git push --tags
 # The tag firing this workflow builds, guards, and publishes that one package.
+# The Platinum CI controller runs it today, not GitHub Actions: it polls tags
+# (any number per push) and supplies NPM_TOKEN from its Release environment
+# (infra/ci/README.md, "Release tags publish packages").
 # The tag's <X.Y.Z> MUST equal the manifest version or the run fails (no silent
 # mismatch). Re-running a tag whose version is already on the registry is a
 # safe no-op (skip-existing), so this never reds on a duplicate.
@@ -122,16 +125,19 @@ jobs:
         working-directory: ${{ needs.resolve.outputs.dir }}
         run: |
           # The CLI bundles @platinum-dev/sdk + @platinum-dev/mcp FROM SOURCE
-          # (tsup noExternal), so their built dist + transitive deps (zod) must
-          # resolve. There is no root workspace to hoist them, and bun COPIES a
-          # file: dep into node_modules at install time — so the siblings must be
-          # built BEFORE the CLI's own `bun install` copies them in (else the copy
-          # has no dist/index.js). Scoped to the CLI; sdk/mcp/py build from their
-          # own dir unaffected.
-          if [ "${{ needs.resolve.outputs.dir }}" = "packages/cli" ]; then
-            (cd ../sdk-ts && bun install && bun run build)
-            (cd ../mcp && bun install && bun run build)
-          fi
+          # (tsup noExternal), and the MCP bundles @platinum-dev/sdk the same way
+          # (a file: devDependency), so their built dist + transitive deps (zod)
+          # must resolve. There is no root workspace to hoist them, and bun COPIES
+          # a file: dep into node_modules at install time — so the siblings must
+          # be built BEFORE the package's own `bun install` copies them in (else
+          # the copy has no dist/index.js). sdk-ts and sdk-py build alone.
+          case "${{ needs.resolve.outputs.dir }}" in
+            packages/cli)
+              (cd ../sdk-ts && bun install && bun run build)
+              (cd ../mcp && bun install && bun run build) ;;
+            packages/mcp)
+              (cd ../sdk-ts && bun install && bun run build) ;;
+          esac
           bun install
           bun run build
 
