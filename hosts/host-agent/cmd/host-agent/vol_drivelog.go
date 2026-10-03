@@ -284,6 +284,46 @@ func volLogHoldBack(mountID string, changes []volimg.Change, now time.Time) ([]v
 	return out, held
 }
 
+// volLogRestored: mounts whose persisted records this process has loaded.
+var volLogRestored sync.Map
+
+// volLogRestore loads, once per mount per process, the log-applied records
+// vold kept (written before each apply's renames), so a host agent restarted
+// between an apply and head catching up still holds a sync back from putting
+// head's older copy over it. Records this process noted since are newer and win.
+func volLogRestore(mi vold.MountInfo) {
+	if _, loaded := volLogRestored.LoadOrStore(mi.MountID, true); loaded {
+		return
+	}
+	recs := map[string]volLogRec{}
+	for _, e := range mi.LogApplied {
+		v, err := volimg.ParseULID(e.Vid)
+		if err != nil || e.LogAt <= 0 {
+			continue
+		}
+		r := volLogRec{op: "put", vid: v, at: time.UnixMilli(e.LogAt)}
+		if e.Gone {
+			r.op = "del"
+		}
+		recs[e.Path] = r
+	}
+	volLogMu.Lock()
+	defer volLogMu.Unlock()
+	if len(recs) == 0 {
+		return
+	}
+	m := volLogRecs[mi.MountID]
+	if m == nil {
+		m = map[string]volLogRec{}
+		volLogRecs[mi.MountID] = m
+	}
+	for p, r := range recs {
+		if _, have := m[p]; !have {
+			m[p] = r
+		}
+	}
+}
+
 // volLogNote records what the log did at paths of a mount.
 func volLogNote(mountID string, recs map[string]volLogRec) {
 	if len(recs) == 0 {
@@ -460,6 +500,7 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 	if err != nil {
 		return n, err
 	}
+	volLogRestore(mi)
 	if mi.SandboxID != sandboxID || mi.Closed || mi.ReadOnly || mi.View || mi.SubPath != "" {
 		n["skipped"] = len(entries)
 		return n, nil // not a live read/write drive mount here: nothing to do
@@ -512,7 +553,7 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 			paths = append(paths, d)
 		}
 	}
-	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: hold}
+	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: hold, logApplied: true}
 	g.noReplace = volGuestNoReplace(ctx, sandboxID)
 	locals, err := g.statAll(ctx, paths)
 	if err != nil {
@@ -625,7 +666,7 @@ func volLogApply(ctx context.Context, sandboxID, mountID string, entries []volLo
 		// record would send the removal back as this mount's own.
 		gone := make([]vold.AdoptEntry, 0, len(dels))
 		for _, d := range dels {
-			gone = append(gone, vold.AdoptEntry{Path: d.path, Vid: volimg.VidString(delRec[d.path].vid), Gone: true})
+			gone = append(gone, vold.AdoptEntry{Path: d.path, Vid: volimg.VidString(delRec[d.path].vid), Gone: true, LogAt: time.Now().UnixMilli()})
 		}
 		release, err := hold(ctx)
 		if err != nil {

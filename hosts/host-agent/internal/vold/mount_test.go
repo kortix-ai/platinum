@@ -315,3 +315,39 @@ func TestAdoptionRecordsSurviveARestart(t *testing.T) {
 		t.Fatalf("settled records left on disk: %v", err)
 	}
 }
+
+// Log-applied records are written with the adoption, outlive the commit that
+// settles it and a restart, and expire.
+func TestLogAppliedRecordsSurviveARestartAndExpire(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	now := time.Now()
+	m.Adopt([]AdoptEntry{
+		{Path: "a.txt", Vid: "01J0000000000000000000000A", Size: 3, LogAt: now.UnixMilli()},
+		{Path: "old.txt", Vid: "01J0000000000000000000000A", Size: 3, LogAt: now.Add(-2 * logRecKeep).UnixMilli()},
+		{Path: "sync.txt", Vid: "01J0000000000000000000000A", Size: 3}, // a plain sync copy: not a log record
+	})
+	snap := m.adoptSnapshot()
+	m.adoptSettled(snap, []string{"a.txt", "old.txt", "sync.txt"}) // the commit indexed them
+	// A new process: nothing in memory.
+	m.adoptMu.Lock()
+	m.logRecs = nil
+	m.adoptMu.Unlock()
+	adoptStash.Delete(m.adoptStashKey())
+	m.takeAdoptStash()
+	got := m.LogApplied()
+	if len(got) != 1 || got[0].Path != "a.txt" {
+		t.Fatalf("records after a restart = %+v, want only a.txt", got)
+	}
+	// Expiry drops it, and the file with it.
+	m.adoptMu.Lock()
+	e := m.logRecs["a.txt"]
+	e.LogAt = now.Add(-2 * logRecKeep).UnixMilli()
+	m.logRecs["a.txt"] = e
+	m.adoptMu.Unlock()
+	if len(m.LogApplied()) != 0 {
+		t.Fatal("an expired record is still served")
+	}
+	if _, err := os.Stat(filepath.Join(m.dir, logRecFile)); !os.IsNotExist(err) {
+		t.Fatalf("expired records left on disk: %v", err)
+	}
+}

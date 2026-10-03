@@ -359,7 +359,11 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 			n.kept++
 			continue
 		}
-		adopt = append(adopt, vold.AdoptEntry{Path: it.path, Vid: volimg.VidString(it.e.Vid), Size: size, MtimeMs: mtimeMs, Ino: ino})
+		ae := vold.AdoptEntry{Path: it.path, Vid: volimg.VidString(it.e.Vid), Size: size, MtimeMs: mtimeMs, Ino: ino}
+		if g.logApplied {
+			ae.LogAt = time.Now().UnixMilli()
+		}
+		adopt = append(adopt, ae)
 		ops = append(ops, volChunkOp{path: g.abs(it.path), tmp: abs[i], id: id, expect: it.expect})
 		opItem = append(opItem, i)
 	}

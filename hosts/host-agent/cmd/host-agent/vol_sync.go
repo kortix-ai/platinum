@@ -294,6 +294,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	volLogRestore(mi)
 	if mi.SandboxID != sandboxID || mi.Closed {
 		return nil, fmt.Errorf("%w: mount %s is not live on %s", errVolMountGone, mountID, sandboxID)
 	}
@@ -1215,6 +1216,9 @@ type volGuestFS struct {
 	// stepHold (a change-log apply): commits are held only from a chunk's
 	// record to its renames, not while it stages. nil: the caller holds them.
 	stepHold func(ctx context.Context) (release func(), err error)
+	// logApplied (a change-log apply): the copies it adopts are also kept as
+	// the mount's log-applied records (vold.AdoptEntry.LogAt).
+	logApplied bool
 }
 
 type volLocal struct {
