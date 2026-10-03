@@ -158,6 +158,9 @@ type Mount struct {
 	// commit indexes them (see AdoptEntry).
 	adoptMu sync.Mutex
 	adopt   map[string]AdoptEntry
+	// logRecs: the adopted copies and removals the drive change log made, by
+	// path, kept past the commit that settles their adoption (see logRecFile).
+	logRecs map[string]AdoptEntry
 	// holdUntil (unix nanos): a drive-mode sync is writing into the guest,
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
@@ -714,10 +717,124 @@ func (m *Mount) Adopt(entries []AdoptEntry) {
 	if m.adopt == nil {
 		m.adopt = map[string]AdoptEntry{}
 	}
+	logged := false
 	for _, e := range entries {
 		m.adopt[e.Path] = e
+		if e.LogAt > 0 {
+			if m.logRecs == nil {
+				m.logRecs = map[string]AdoptEntry{}
+			}
+			m.logRecs[e.Path] = e
+			logged = true
+		}
 	}
 	m.saveAdoptLocked()
+	if logged {
+		m.pruneLogRecsLocked(time.Now())
+		m.saveLogRecsLocked()
+	}
+}
+
+// logRecFile holds a mount generation's log-applied records on disk, written
+// with the adoption records (before the apply's renames). The receiver holds
+// a sync back from putting head's older copy over a path the log brought
+// further than head has yet; after a host agent restart those records would
+// be gone, and a sync could briefly bring the older copy back.
+const logRecFile = "logapplied.json"
+
+// logRecKeep is how long a record lives: the sync's hold-back window
+// (volLogHoldFor in the host agent) is over by then, so it decides nothing.
+const logRecKeep = 60 * time.Second
+
+// logRecMax bounds the records kept; the oldest go first.
+const logRecMax = 2048
+
+// pruneLogRecsLocked drops expired records, and the oldest past logRecMax.
+func (m *Mount) pruneLogRecsLocked(now time.Time) {
+	cut := now.Add(-logRecKeep).UnixMilli()
+	for p, e := range m.logRecs {
+		if e.LogAt < cut {
+			delete(m.logRecs, p)
+		}
+	}
+	for len(m.logRecs) > logRecMax {
+		oldest, at := "", int64(1<<62)
+		for p, e := range m.logRecs {
+			if e.LogAt < at {
+				oldest, at = p, e.LogAt
+			}
+		}
+		delete(m.logRecs, oldest)
+	}
+}
+
+func (m *Mount) saveLogRecsLocked() {
+	if m.dir == "" {
+		return
+	}
+	p := filepath.Join(m.dir, logRecFile)
+	if len(m.logRecs) == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	out := make([]AdoptEntry, 0, len(m.logRecs))
+	for _, e := range m.logRecs {
+		out = append(out, e)
+	}
+	b, err := json.Marshal(out)
+	if err == nil {
+		err = writeFile(p, b)
+	}
+	if err != nil {
+		log.Printf("[vold] %s: save log-applied records: %v", m.key(), err)
+	}
+}
+
+// loadLogRecs reads the records an earlier host agent left for this
+// generation, dropping the expired.
+func (m *Mount) loadLogRecs() {
+	if m.dir == "" {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(m.dir, logRecFile))
+	if err != nil {
+		return
+	}
+	var in []AdoptEntry
+	if json.Unmarshal(b, &in) != nil {
+		return
+	}
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	if m.logRecs == nil {
+		m.logRecs = map[string]AdoptEntry{}
+	}
+	for _, e := range in {
+		if e.LogAt > 0 {
+			m.logRecs[e.Path] = e
+		}
+	}
+	m.pruneLogRecsLocked(time.Now())
+	m.saveLogRecsLocked()
+}
+
+// LogApplied returns the live log-applied records.
+func (m *Mount) LogApplied() []AdoptEntry {
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	if len(m.logRecs) == 0 {
+		return nil
+	}
+	before := len(m.logRecs)
+	m.pruneLogRecsLocked(time.Now())
+	if len(m.logRecs) != before {
+		m.saveLogRecsLocked()
+	}
+	out := make([]AdoptEntry, 0, len(m.logRecs))
+	for _, e := range m.logRecs {
+		out = append(out, e)
+	}
+	return out
 }
 
 // adoptFile holds a mount generation's adoption records on disk: a host
@@ -829,6 +946,7 @@ func (m *Mount) stashAdopt() {
 
 // takeAdoptStash gives a reopened generation the records it had.
 func (m *Mount) takeAdoptStash() {
+	m.loadLogRecs()
 	if v, ok := adoptStash.LoadAndDelete(m.adoptStashKey()); ok && time.Since(v.(adoptStashed).at) <= adoptStashFor {
 		m.Adopt(v.(adoptStashed).entries)
 	} else if e := m.loadAdopt(); len(e) > 0 {

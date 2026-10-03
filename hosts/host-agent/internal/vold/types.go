@@ -426,6 +426,11 @@ type AdoptEntry struct {
 	// is never adopted as anything, and the drive change log does not send
 	// it back.
 	Gone bool `json:"gone,omitempty"`
+	// LogAt (unix ms), when set, says the drive change log brought this
+	// change (a copy at Vid, or the removal of Vid), so the mount also keeps
+	// it as a log-applied record (Mount.LogApplied) after the commit settles
+	// the adoption: it outlives a host agent restart until head catches up.
+	LogAt int64 `json:"logAt,omitempty"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold

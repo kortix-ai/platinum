@@ -42,6 +42,9 @@ type MountInfo struct {
 	Toward []CommitRef `json:"toward,omitempty"`
 	// PendingJobIDs are the merge jobs of side commits not yet seen on head.
 	PendingJobIDs []string `json:"pendingJobIds,omitempty"`
+	// LogApplied: what the drive change log last did at paths of this mount
+	// that head may not show yet (see Mount.LogApplied).
+	LogApplied []AdoptEntry `json:"logApplied,omitempty"`
 }
 
 // Info describes a mount for the RPC.
@@ -55,6 +58,7 @@ func (m *Mount) Info() MountInfo {
 	for _, j := range m.st.PendingJobs {
 		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
 	}
+	mi.LogApplied = m.LogApplied()
 	return mi
 }
 

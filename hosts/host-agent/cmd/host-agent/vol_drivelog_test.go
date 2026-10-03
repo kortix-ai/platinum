@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
@@ -148,5 +149,35 @@ func TestVolLogFoldChains(t *testing.T) {
 	}
 	if z := got[2]; z.Op != "del" || z.base != "Q1" {
 		t.Errorf("z = %+v", z)
+	}
+}
+
+// A host agent restarted between a log apply and head catching up still
+// holds a sync back: the records come back from vold with the mount.
+func TestVolLogRestoreAfterRestartHoldsOlderCopy(t *testing.T) {
+	const mount = "vm_logrestore"
+	t.Cleanup(func() {
+		volLogMu.Lock()
+		delete(volLogRecs, mount)
+		volLogMu.Unlock()
+		volLogRestored.Delete(mount)
+	})
+	older := volimg.VidOf("vc_01M3WFYCJCNZN6Z7P83HT1FEPW")
+	logged := volimg.VidOf("vc_01M3WG2Y0J81Q8ZQ5J0Y3W8C2B")
+	now := time.Now()
+	mi := vold.MountInfo{MountStats: vold.MountStats{MountID: mount}, LogApplied: []vold.AdoptEntry{
+		{Path: "a", Vid: volimg.VidString(logged), LogAt: now.UnixMilli()},
+		{Path: "d", Vid: volimg.VidString(older), Gone: true, LogAt: now.UnixMilli()},
+	}}
+	volLogRestore(mi) // the process just started: nothing in memory
+	changes := []volimg.Change{{Path: "a", M: logFile("a", older)}, {Path: "d", M: logFile("d", older)}, {Path: "z", M: logFile("z", older)}}
+	out, held := volLogHoldBack(mount, changes, now)
+	if held != 2 || len(out) != 1 || out[0].Path != "z" {
+		t.Fatalf("held %d, applied %v; want a and d held after the restart", held, out)
+	}
+	// Past the window the record decides nothing.
+	out, held = volLogHoldBack(mount, changes[:2], now.Add(2*volLogHoldFor))
+	if held != 0 || len(out) != 2 {
+		t.Fatalf("expired: held %d applied %d", held, len(out))
 	}
 }
