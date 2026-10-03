@@ -324,13 +324,17 @@ class _AsyncSandboxes:
         return cast("dict[str, Any]", await self._c.request(
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
 
-    async def update(self, sandbox_id: str, *, auto_resume: Optional[bool] = None) -> dict[str, Any]:
+    async def update(self, sandbox_id: str, *, name: Optional[str] = None,
+               auto_resume: Optional[bool] = None) -> dict[str, Any]:
         """PATCH /v1/sandboxes/:id. Fields left as ``None`` are unchanged.
 
-        ``auto_resume=False`` stops an inbound request to an exposed port from
-        waking the sandbox while it is stopped; only ``start()``/``resume()``
-        bring it back. Rename with ``rename()``."""
+        ``name`` sets the display label (``""`` clears it; 409 if another
+        active sandbox uses it). ``auto_resume=False`` stops an inbound request
+        to an exposed port from waking the sandbox while it is stopped; only
+        ``start()``/``resume()`` bring it back."""
         body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
         if auto_resume is not None:
             body["auto_resume"] = auto_resume
         if not body:
