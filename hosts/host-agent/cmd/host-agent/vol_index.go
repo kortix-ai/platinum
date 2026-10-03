@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -156,6 +157,9 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	_, lfErr := fs.Stat(volimg.LostFound)
 	res := vold.IndexResult{Adopted: adopted, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
+	if base != nil && len(r.Adopt) > 0 {
+		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
+	}
 	if r.DriveLog {
 		gone := map[string]bool{}
 		for _, a := range r.Adopt {
@@ -271,4 +275,56 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		e.Vid = vid
 	}
 	return settled
+}
+
+// volForeignOnly reports whether a commit's delta (after volAdoptOps) holds
+// nothing of the mount's own: every file or link carries another commit's
+// vid (a copy a sync or the change log brought in, still as it was left), a
+// removal is one recorded as head's (Gone) or the old row of a path an
+// adopted copy replaced, and a directory changed only in its times, size or
+// link count (its children moved). Anything else, or no changes, is false.
+func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry) bool {
+	own := volimg.VidOf(commitID)
+	gone := map[string]bool{}
+	for _, a := range adopt {
+		if a.Gone {
+			gone[a.Path] = true
+		}
+	}
+	foreignPut := map[string]bool{}
+	for _, op := range ops {
+		if !op.Del && op.Entry != nil && op.Entry.Vid != own && op.Entry.Type != volimg.TypeDir {
+			foreignPut[op.Entry.Path] = true
+		}
+	}
+	files := 0
+	for _, op := range ops {
+		if op.Del {
+			if !gone[op.Path] && !foreignPut[op.Path] {
+				return false
+			}
+			files++
+			continue
+		}
+		e := op.Entry
+		if e == nil {
+			return false
+		}
+		if e.Type != volimg.TypeDir {
+			if e.Vid == own {
+				return false
+			}
+			files++
+			continue
+		}
+		if e.Vid != own {
+			continue // a directory a copy brought in, adopted by its inode
+		}
+		b, ok, err := base.Lookup(ctx, e.Path)
+		if err != nil || !ok || b.Type != volimg.TypeDir || b.Mode != e.Mode || b.UID != e.UID || b.GID != e.GID ||
+			b.Ino != e.Ino || b.Igen != e.Igen || !bytes.Equal(b.Xattrs, e.Xattrs) {
+			return false
+		}
+	}
+	return files > 0
 }

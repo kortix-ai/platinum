@@ -256,6 +256,11 @@ type CommitReq struct {
 	L2Node        string   `json:"l2Node,omitempty"`
 	// PendingNodes[i] is the L2 node PendingBlocks[i] was written to.
 	PendingNodes []string `json:"pendingNodes,omitempty"`
+	// ForeignOnly (IndexResult.ForeignOnly): the control plane records the
+	// commit without a merge job to run. A drive mount commits every copy
+	// another mount's change brought in, and merging each of those (one per
+	// receiver per change) is merge work that changes nothing.
+	ForeignOnly bool `json:"foreignOnly,omitempty"`
 }
 
 type CommitResp struct {
@@ -452,6 +457,11 @@ type IndexResult struct {
 	// LogChanges are the commit's own changes the drive change log can carry
 	// (nil when it has none or any it cannot): see LogChange.
 	LogChanges []LogChange
+	// ForeignOnly: every change is a copy another mount made (adopted with
+	// head's vid, or a removal recorded as head's) or a directory's times
+	// moving with its children. Nothing in it is this mount's own, so there
+	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
+	ForeignOnly bool
 }
 
 // LogChange is one ordinary closed-file change a commit made itself: "put"

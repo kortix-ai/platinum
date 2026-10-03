@@ -120,6 +120,13 @@ export type SubmitArgs = {
   l2Node?: string | null;
   /** The L2 node of each pending block (same order), when the host names them. */
   pendingNodes?: string[];
+  /**
+   * Every change is a copy another mount made (a drive mount committing what
+   * a sync or the change log brought in): a side commit is recorded with its
+   * job already done on the head as it is, as an unchanged merge would leave
+   * it, and nothing is dispatched.
+   */
+  foreignOnly?: boolean;
   hostId?: string | null;
   /** The mount generation the writing host holds (root volumes are fenced on it). */
   generation?: number | null;
@@ -211,7 +218,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       metaFlushed: meta.length === 0,
     };
     let out: SubmitResult;
-    if (vol.headCommitId === args.baseCommitId && !busy && subPath === '') {
+    if (vol.headCommitId === args.baseCommitId && !busy && subPath === '' && !args.foreignOnly) {
       const seq = Number(vol.commitSeq) + 1;
       [written] = await tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
@@ -226,7 +233,11 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
         ...common, seq: null, onHead: false, kind: args.sideKind ?? 'side', parentId: null,
       }).returning();
       const jobId = newMergeJobId();
-      await tx.insert(volumeMergeJobs).values({ id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath });
+      const settled = args.foreignOnly === true && subPath === '';
+      await tx.insert(volumeMergeJobs).values({
+        id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath,
+        ...(settled ? { state: 'done', resultCommitId: vol.headCommitId, finishedAt: now } : {}),
+      });
       out = { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: jobId, commitId: args.commitId };
     }
     // Held with the commit, in the same transaction: a commit row never
@@ -257,9 +268,11 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(args.volumeId));
-  void scheduleDriveSync(args.volumeId);
+  // Only a commit on the head moves it; a queued one is synced to when its
+  // merge lands (completeMerge schedules the syncs then).
+  if (result.outcome === 'fast') void scheduleDriveSync(args.volumeId);
   if (args.mountId) notifyVol(mountKey(args.mountId));
-  if (result.outcome === 'queued') void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
+  if (result.outcome === 'queued' && !(args.foreignOnly && subPath === '')) void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
   return result;
 }
 

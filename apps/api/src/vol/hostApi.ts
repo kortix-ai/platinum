@@ -68,6 +68,9 @@ const CommitBody = IntentBody.extend({
   // pendingNodes[i]: the L2 node pendingBlocks[i] was written to (a multi-node
   // L2 spreads one commit's blocks); l2Node when absent.
   pendingNodes: z.array(z.string().max(256)).max(PENDING_BLOCKS_MAX).optional(),
+  // Every change is a copy another mount made (vold IndexResult.ForeignOnly):
+  // a side commit needs no merge.
+  foreignOnly: z.boolean().optional(),
 });
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
@@ -157,7 +160,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' : 'side',
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
-      generation: b.generation ?? null,
+      generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
     });
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
