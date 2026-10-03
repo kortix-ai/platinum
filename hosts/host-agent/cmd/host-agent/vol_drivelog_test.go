@@ -40,7 +40,7 @@ func TestVolLogChangesKeepsOnlyOrdinaryFiles(t *testing.T) {
 	old := volimg.VidOf("vc_01M3WFYCJCNZN6Z7P83HT1FEPW")
 	head := volimg.VidOf("vc_01M3WG2Y0J81Q8ZQ5J0Y3W8C2B")
 	base := testLogIndex(t,
-		logDir("d", old), logFile("d/edit", old), logFile("d/gone", old), logFile("d/adopted", old), logFile("d/synced", old),
+		logDir("d", old), logDir("d/.git", old), logFile("d/edit", old), logFile("d/gone", old), logFile("d/adopted", old), logFile("d/synced", old),
 		logDir("tree", old), logFile("tree/a", old),
 		logFile("was-file", old),
 		logFile("db.sqlite", old), logFile("db.sqlite-wal", old),
@@ -58,6 +58,8 @@ func TestVolLogChangesKeepsOnlyOrdinaryFiles(t *testing.T) {
 		{Entry: logDir("was-file", own)},              // type change: not
 		{Entry: logFile("db.sqlite", own)},            // SQLite database: not
 		{Entry: logFile("db.sqlite-wal", own)},        // ... nor its sidecar
+		{Entry: logFile("app.db", own)},               // named like a database: not
+		{Entry: logFile("d/.git/index", own)},         // git internals: not
 		{Entry: logFile("top", own)},                  // create at the root: logged
 		{Del: true, Path: "d/synced"},                 // a sync applied another mount's delete: not
 		{Del: true, Path: "d/edit"},                   // the old inode of the replace: not a delete

@@ -104,7 +104,7 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 		return false
 	}
 	sqlite := func(p string) bool {
-		if _, ok := volimg.SQLiteSidecar(p); ok {
+		if _, ok := volimg.SQLiteSidecar(p); ok || volLogNeverFast(p) {
 			return true
 		}
 		for _, s := range []string{"-wal", "-journal"} {
@@ -412,7 +412,7 @@ func volLogFold(entries []volLogEntry) []*volLogEff {
 	byPath := map[string]*volLogEff{}
 	var order []*volLogEff
 	for _, e := range entries {
-		if e.Path == "" || !volimg.ValidIndexPath(e.Path) || volimg.IsTransient(e.Path) || (e.Op != "put" && e.Op != "del") {
+		if e.Path == "" || !volimg.ValidIndexPath(e.Path) || volimg.IsTransient(e.Path) || volLogNeverFast(e.Path) || (e.Op != "put" && e.Op != "del") {
 			continue
 		}
 		cur := byPath[e.Path]
@@ -703,4 +703,21 @@ func volLogIsSQLite(ctx context.Context, gw interface {
 		return true // unreadable here: left to the merge
 	}
 	return strings.HasPrefix(b.String(), "SQLite format 3\x00")
+}
+
+// volLogNeverFast names files that only ever go through the merge: anything
+// in a git directory (its files move together: index, refs, logs, packs)
+// and anything named like a SQLite database, sidecar or not. Whole-family
+// and multi-file consistency is the merge's job; the log is per file.
+func volLogNeverFast(p string) bool {
+	if p == ".git" || strings.HasPrefix(p, ".git/") || strings.Contains(p, "/.git/") {
+		return true
+	}
+	b := strings.ToLower(volimg.BaseOf(p))
+	for _, ext := range []string{".db", ".sqlite", ".sqlite3", ".db3"} {
+		if strings.HasSuffix(b, ext) {
+			return true
+		}
+	}
+	return false
 }
