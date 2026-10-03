@@ -1,0 +1,47 @@
+// The template a create gets when the caller names none.
+//
+// `pt-base` is the documented default, but templates are catalogue rows, not
+// code: an environment only has one if an operator registered it, and prod had
+// none for months. Every create that named no template (or named `pt-base` as
+// the docs say to) was a 404 there.
+//
+// So the default resolves in two steps:
+//   1. a ready template with the configured name (PT_DEFAULT_TEMPLATE, default
+//      `pt-base`), own-org row first, then a global one: unchanged behaviour
+//      wherever an operator has registered it;
+//   2. otherwise the default IMAGE, through the same inline-image path as
+//      `image: { base_image }` on create. The first such create in an org builds
+//      it once; later ones hit the content-addressed cache.
+//
+// `pt-base` is also accepted as an alias for the default when the caller names
+// it explicitly, because that is what every published example does.
+export const DEFAULT_TEMPLATE_ALIAS = 'pt-base';
+
+/** The template name a default create looks up first. */
+export function defaultTemplateName(env: NodeJS.ProcessEnv = process.env): string {
+  return env.PT_DEFAULT_TEMPLATE?.trim() || DEFAULT_TEMPLATE_ALIAS;
+}
+
+/** The image a default create builds from when no default template exists.
+ *  Matches what pt-base was built from (python:3.12-slim, 1 vCPU / 512 MiB / 2 GiB). */
+export function defaultImageSpec(env: NodeJS.ProcessEnv = process.env): {
+  base_image: string; default_cpu: number; default_ram_mb: number; default_disk_gb: number;
+} {
+  return {
+    base_image: env.PT_DEFAULT_IMAGE?.trim() || 'python:3.12-slim',
+    default_cpu: 1,
+    default_ram_mb: 512,
+    default_disk_gb: 2,
+  };
+}
+
+/** True when the requested template means "the default": absent, the
+ *  documented alias, or the configured default name. */
+export function isDefaultTemplateRequest(
+  template: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (template == null || template.trim() === '') return true;
+  const t = template.trim().toLowerCase();
+  return t === DEFAULT_TEMPLATE_ALIAS || t === defaultTemplateName(env).toLowerCase();
+}

@@ -61,6 +61,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, billingSinks, orgMayUseRegion, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
+import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
@@ -531,12 +532,12 @@ const CreateBody = z.object({
   if (maxStopCap > 0) {
     if (stop === 0 || stop > maxStopCap) stop = maxStopCap;
   }
-  // template defaults to 'pt-base' only when no inline `image` was supplied.
-  // When `image` is present, the handler resolves it to a freshly-built (or
-  // cache-hit) template_id and rewrites this field before the lookup runs.
+  // No template is left null here: the handler resolves the default (see
+  // src/defaultTemplate.ts), or, when `image` is present, rewrites this field
+  // to the freshly-built (or cache-hit) template_id before the lookup runs.
   return {
     ...b,
-    template: b.template ?? b.templateID ?? (b.image ? null : 'pt-base'),
+    template: b.template ?? b.templateID ?? null,
     ram_mb:  b.ram_mb  ?? b.ramMb,
     disk_gb: b.disk_gb ?? b.diskGb,
     envVars: { ...(b.env || {}), ...b.envVars },
@@ -2501,6 +2502,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image });
     if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
 
+    // Default template. No template (or the documented `pt-base` alias) means
+    // "the default": a registered template of that name when this environment
+    // has one, else the default image through the inline-image path below.
+    // Runtimes that cannot boot an inline image keep the plain name lookup.
+    let defaultedImage = false;
+    if (!raw.image && isDefaultTemplateRequest(raw.template)) {
+      const named = raw.template?.trim() || defaultTemplateName();
+      const registered = await lookupTemplate(defaultTemplateName(), auth)
+        ?? (named !== defaultTemplateName() ? await lookupTemplate(named, auth) : null);
+      // A registered default that is still building answers as before (409
+      // not ready); only a missing or dead one falls back to the image.
+      if (registered && (registered.state === 'ready' || registered.state === 'building')) raw.template = registered.id;
+      else if (RUNTIMES[runtime]?.capabilities.customImage) {
+        raw.template = null;
+        raw.image = { ...defaultImageSpec(), steps: [] };
+        defaultedImage = true;
+      } else raw.template = named;
+    }
+
     // Inline-image flow: build (or cache-hit) the template first, then fall
     // through to the normal sandbox-create path with the resolved template_id.
     // resolveImageSpecToTemplate hashes the spec → if `inline-<hash>` exists
@@ -2514,7 +2534,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth);
         raw.template = templateId;
       } catch (e) {
-        return c.json({ error: 'inline-image build failed', detail: (e as Error).message }, 502);
+        return c.json({ error: defaultedImage ? 'default template build failed' : 'inline-image build failed', detail: (e as Error).message }, 502);
       }
     }
     if (!raw.template) {
