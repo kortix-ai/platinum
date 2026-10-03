@@ -3480,6 +3480,50 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/egress-ip": {
+      "get": {
+        "operationId": "getV1SandboxesIdEgressip",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ip": {
+                      "type": "string",
+                      "description": "Current host network exit address."
+                    }
+                  },
+                  "required": [
+                    "ip"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/files/find": {
       "get": {
         "operationId": "getV1SandboxesIdFilesFind",
