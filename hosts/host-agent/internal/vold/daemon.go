@@ -66,6 +66,8 @@ type Daemon struct {
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
 
+	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
+
 	raSem   chan struct{}
 	l2      *l2Tier
 	s3Queue chan fastAckPut

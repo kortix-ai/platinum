@@ -478,6 +478,7 @@ var volCommandHandlers = map[string]volCommandFunc{
 	"volume.commit":   volCmdCommit,
 	"volume.pull":     volCmdPull,
 	"volume.sync":     volCmdSync,
+	"volume.logapply": volCmdLogApply,
 	"volume.flush_l2": volCmdFlushL2,
 }
 

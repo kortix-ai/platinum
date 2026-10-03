@@ -156,6 +156,9 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	_, lfErr := fs.Stat(volimg.LostFound)
 	res := vold.IndexResult{Adopted: adopted, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
+	if r.DriveLog {
+		res.LogChanges = volLogChanges(ctx, base, ops, r.CommitID)
+	}
 	if r.NoUpload {
 		// The commit sends the pages inline or uploads them in its own wave.
 		for _, u := range ups {

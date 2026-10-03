@@ -38,7 +38,13 @@ type Policy struct {
 	BackgroundMs  int64 `json:"backgroundMs"`
 	MinIntervalMs int64 `json:"minIntervalMs"`
 	L2            bool  `json:"l2"`
-	FastAck       bool  `json:"fastAck"`
+	// DriveLog (a drive-mode read/write mount, behind the control plane's
+	// per-volume flag): after each durable commit the host appends the
+	// ordinary files the commit created, replaced or removed to the volume's
+	// change log, so the other mounts get them without waiting for a merge
+	// (drivelog.go).
+	DriveLog bool `json:"driveLog,omitempty"`
+	FastAck  bool `json:"fastAck"`
 	// InlineMeta: the control plane stores a commit's metadata sent inline
 	// with SubmitCommit, serves it back (GET vol/meta) until the host has
 	// flushed it to S3, and accepts a commit without an intent. Sent only to
@@ -62,8 +68,9 @@ type Policy struct {
 // vol/meta fallbacks, intent-less commits, volume.flush_l2 and the guest
 // sync before a freeze. 3 adds volume.sync (drive mode) and adopted files.
 // 4: sandbox.restore commits and closes the old guest's mounts and boots
-// the restored guest with the volMounts it carries.
-const VolCapability = 4
+// the restored guest with the volMounts it carries. 5 adds the drive change
+// log (volume.logapply, policy.driveLog).
+const VolCapability = 5
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -386,6 +393,8 @@ type IndexReq struct {
 	NoUpload bool
 	// Adopt are files a drive-mode sync copied in from head (see AdoptEntry).
 	Adopt []AdoptEntry
+	// DriveLog asks for IndexResult.LogChanges.
+	DriveLog bool
 }
 
 // AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of
@@ -426,6 +435,34 @@ type IndexResult struct {
 	FileCount    int64
 	ChangedPaths int
 	DeletedPaths int
+	// LogChanges are the commit's own changes the drive change log can carry
+	// (nil when it has none or any it cannot): see LogChange.
+	LogChanges []LogChange
+}
+
+// LogChange is one ordinary closed-file change a commit made itself: "put"
+// (created or replaced, Vid the commit's own) or "del". BaseVid is the
+// version the commit's base held at the path ("" for none). Everything else
+// a commit does (directories, links, renames of trees, type changes, SQLite
+// databases, copies a sync adopted) reaches other mounts through the merge.
+type LogChange struct {
+	Path    string `json:"path"`
+	Op      string `json:"op"`
+	Vid     string `json:"vid,omitempty"`
+	BaseVid string `json:"baseVid"`
+	Size    int64  `json:"size"`
+}
+
+// DriveLogReq is one commit's append to the drive change log.
+type DriveLogReq struct {
+	Commit  CommitRef   `json:"commit"`
+	Entries []LogChange `json:"entries"`
+}
+
+// DriveLogCP appends to a drive volume's change log. A CPClient that lacks
+// it never appends.
+type DriveLogCP interface {
+	AppendDriveLog(ctx context.Context, mountID string, r DriveLogReq) error
 }
 
 // IndexBuilder turns a frozen image plus its dirty ranges into the commit's

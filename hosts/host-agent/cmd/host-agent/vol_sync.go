@@ -385,7 +385,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		return nil, fmt.Errorf("sync: diff: %w", err)
 	}
 	steps.mark("diff")
-	if len(changes) == 0 {
+	// Paths the drive change log brought further than head has yet.
+	changes, logHeld := volLogHoldBack(mountID, changes, time.Now())
+	if len(changes) == 0 && logHeld == 0 {
 		return out, nil
 	}
 	var hImg *volimg.ImageMap
@@ -709,6 +711,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		delete(out, "mountedCommitId")
 		out["partial"], out["applied"], out["conflicts"] = true, applied, conflicts
 		return out, nil
+	}
+	if logHeld > 0 {
+		// Not at head: the paths the log is ahead on wait for head to catch
+		// up (the merge of the writer's commit moves it), or volLogHoldFor.
+		behind += logHeld
 	}
 	if behind > 0 {
 		// A database still at the guest's version (held open, or changed

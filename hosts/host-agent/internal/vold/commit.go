@@ -590,7 +590,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			var berr error
 			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-				Adopt: adoptSent})
+				Adopt: adoptSent, DriveLog: st.Policy.DriveLog && st.SubPath == ""})
 			return berr
 		})
 		if err != nil {
@@ -758,6 +758,14 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
 	res.Ref = &ref
 	m.adoptSettled(adoptSent, idx.Adopted)
+	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 && st.SubPath == "" {
+		if len(req.PendingBlocks) > 0 {
+			// Only on L1/L2 until the PUTs land: the merge carries it.
+			log.Printf("[vold] %s drive log: commit %s has %d blocks not yet in S3: not appended", m.key(), e.commitID, len(req.PendingBlocks))
+		} else {
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: idx.LogChanges})
+		}
+	}
 	return res, nil
 }
 
