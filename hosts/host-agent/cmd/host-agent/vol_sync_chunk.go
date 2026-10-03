@@ -102,15 +102,96 @@ func volMountOpOnly(mountID string) func() {
 }
 
 // volFileGates serialize what writes into a live mount's files: a sync's
-// apply phase, a change-log apply (vol_drivelog.go), and (through
+// apply phase, a change-log apply (vol_logapply.go), and (through
 // volMountOp) a pull or an unmount. Always taken after the mount gate.
-var volFileGates sync.Map // mountID -> *sync.Mutex
+//
+// A change-log apply takes the gate once per small batch (volFileGateLog),
+// never for a whole run, and a sync's apply phase lets a waiting one go
+// between its chunks (volFileGateYield): a fresh edit waits for at most one
+// chunk of a sync, not for all of it.
+var volFileGates sync.Map // mountID -> *volFileGateT
 
+type volFileGateT struct {
+	mu      sync.Mutex
+	cond    sync.Cond
+	held    bool
+	logWait int  // change-log applies waiting
+	logOnly bool // a holder yielded: only a change-log apply may take it
+}
+
+func volFileGateOf(mountID string) *volFileGateT {
+	if v, ok := volFileGates.Load(mountID); ok {
+		return v.(*volFileGateT)
+	}
+	g := &volFileGateT{}
+	g.cond.L = &g.mu
+	v, _ := volFileGates.LoadOrStore(mountID, g)
+	return v.(*volFileGateT)
+}
+
+func (g *volFileGateT) lock(log bool) {
+	g.mu.Lock()
+	if log {
+		g.logWait++
+	}
+	for g.held || (g.logOnly && !log) {
+		g.cond.Wait()
+	}
+	if log {
+		g.logWait--
+	}
+	g.held, g.logOnly = true, false
+	g.mu.Unlock()
+}
+
+func (g *volFileGateT) unlock() {
+	g.mu.Lock()
+	g.held = false
+	g.mu.Unlock()
+	g.cond.Broadcast()
+}
+
+// waiters: change-log batches waiting for the gate.
+func (g *volFileGateT) waiters() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.logWait
+}
+
+// volFileGate takes mountID's file gate and returns its release.
 func volFileGate(mountID string) func() {
-	v, _ := volFileGates.LoadOrStore(mountID, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	g := volFileGateOf(mountID)
+	g.lock(false)
+	return g.unlock
+}
+
+// volFileGateLog takes the file gate for one change-log batch.
+func volFileGateLog(mountID string) func() {
+	g := volFileGateOf(mountID)
+	g.lock(true)
+	return g.unlock
+}
+
+// volFileGateYield, called holding the gate between two steps that need
+// nothing kept across them, lets a change-log batch already waiting go
+// first, and returns holding the gate again. What the holder learned of the
+// guest's files before may be stale after it: its guarded renames and
+// removals compare against the guest's own stat, so a version a batch wrote
+// meanwhile stays.
+func volFileGateYield(mountID string) {
+	g := volFileGateOf(mountID)
+	g.mu.Lock()
+	if g.logWait == 0 {
+		g.mu.Unlock()
+		return
+	}
+	g.held, g.logOnly = false, true
+	g.cond.Broadcast()
+	for g.held || g.logOnly {
+		g.cond.Wait()
+	}
+	g.held = true
+	g.mu.Unlock()
 }
 
 // volMountOpWithin takes mountID's gate for a stop, giving up after d (ok
@@ -342,27 +423,44 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 	}
 
-	// Stage, a few at a time: each is one round trip to the guest agent.
-	errs := make([]error, len(items))
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
-	for i := range items {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			e := items[i].e
-			errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
+	batched := g.batchStage && volStageBatchable(items)
+	if batched {
+		// One call stages the whole chunk, owner, mode and mtime included
+		// (a guest agent with vol1.stage). A file it could not stage is
+		// missing from prepStaged's answer below, so it is kept back.
+		res, err := g.stageFiles(ctx, abs, items, read)
 		if err != nil {
 			cleanup()
 			return n, err
 		}
+		for i, e := range res {
+			if e != "" {
+				log.Printf("[host-agent] %s: stage %s: %s (kept back)", mi.MountID, items[i].path, e)
+			}
+		}
+	} else {
+		// Stage, a few at a time: each is one round trip to the guest agent.
+		errs := make([]error, len(items))
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for i := range items {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer func() { <-sem; wg.Done() }()
+				e := items[i].e
+				errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				cleanup()
+				return n, err
+			}
+		}
 	}
-	ids, err := g.prepStaged(ctx, abs, items)
+	ids, err := g.prepStaged(ctx, abs, items, batched)
 	if err != nil {
 		cleanup()
 		return n, err
@@ -535,9 +633,14 @@ exit 0`
 // prepStaged sets the staged files' owner, mtime and holes to head's, and
 // returns each one's stat line (the guarded batch's format), by
 // guest-absolute path. A file missing from the answer did not stage.
-func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volStageItem) (map[string]string, error) {
+//
+// metaDone: stage_files already set owner, mode and mtime; only the stat runs.
+func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volStageItem, metaDone bool) (map[string]string, error) {
 	args := []string{"sh", "-c", volPrepScript, "sh"}
 	for i, it := range items {
+		if metaDone {
+			break
+		}
 		sparse := "0"
 		var data uint64
 		for _, x := range it.e.Extents {

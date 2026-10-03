@@ -1,0 +1,279 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
+)
+
+// Coalescing: only a path's latest entry is applied, over any version along
+// its writer's chain; a re-read or deferred entry never takes a path back to
+// an older version.
+func TestVolLogFoldCoalesces(t *testing.T) {
+	es := []volLogEntry{
+		{Seq: 1, Path: "x", Op: "put", Vid: "V1", BaseVid: "V0"},
+		{Seq: 2, Path: "x", Op: "put", Vid: "V2", BaseVid: "V1"},
+		{Seq: 3, Path: "y", Op: "put", Vid: "W1", BaseVid: ""},
+		{Seq: 4, Path: "y", Op: "put", Vid: "W2", BaseVid: "Z9"},
+		{Seq: 5, Path: "z", Op: "put", Vid: "Q1", BaseVid: ""},
+		{Seq: 6, Path: "z", Op: "del", BaseVid: "Q1"},
+		{Seq: 7, Path: ".git/index", Op: "put", Vid: "G1"},
+	}
+	got := volLogFold(nil, es)
+	if len(got) != 3 {
+		t.Fatalf("got %d paths", len(got))
+	}
+	x, y, z := got[0], got[1], got[2]
+	if x.Vid != "V2" || x.skip || !x.bases["V0"] || !x.bases["V1"] || x.bases["V2"] || x.last != 2 {
+		t.Errorf("x = %+v", x)
+	}
+	if !y.skip {
+		t.Errorf("y folded across two writers: %+v", y)
+	}
+	if z.Op != "del" || !z.bases[""] || !z.bases["Q1"] {
+		t.Errorf("z = %+v", z)
+	}
+
+	// A deferred fold, then the same page read again plus a newer entry:
+	// the re-read entries are dropped, the newer one becomes the latest.
+	again := volLogFold([]*volLogEff{x}, []volLogEntry{
+		{Seq: 1, Path: "x", Op: "put", Vid: "V1", BaseVid: "V0"},
+		{Seq: 2, Path: "x", Op: "put", Vid: "V2", BaseVid: "V1"},
+		{Seq: 8, Path: "x", Op: "put", Vid: "V3", BaseVid: "V2"},
+	})
+	if len(again) != 1 || again[0].Vid != "V3" || again[0].skip || again[0].last != 8 || !again[0].bases["V2"] || !again[0].bases["V0"] {
+		t.Fatalf("x after re-read = %+v", again[0])
+	}
+	// An older entry arriving after a newer one was folded never wins.
+	stale := volLogFold(again, []volLogEntry{{Seq: 2, Path: "x", Op: "put", Vid: "V2", BaseVid: "V1"}})
+	if stale[0].Vid != "V3" {
+		t.Fatalf("an older entry replaced the latest: %+v", stale[0])
+	}
+}
+
+// Ordering: removals and the newest small files go in the first (short)
+// batch, big files last and alone, smallest first.
+func TestVolLogPlanOrder(t *testing.T) {
+	var effs []*volLogEff
+	add := func(seq int64, p, op string, size int64, skip bool) {
+		effs = append(effs, &volLogEff{volLogEntry: volLogEntry{Seq: seq, Path: p, Op: op, Size: size}, last: seq, skip: skip, bases: map[string]bool{}})
+	}
+	for i := int64(1); i <= 100; i++ {
+		add(i, "churn/"+string(rune('a'+i%26))+"-"+time.Duration(i).String(), "put", 1000, false)
+	}
+	add(101, "big1", "put", 50<<20, false)
+	add(102, "big2", "put", 4<<20, false)
+	add(103, "gone", "del", 0, false)
+	add(104, "two-writers", "put", 10, true)
+	add(105, "fresh", "put", 10, false)
+	steps, skipped := volLogPlan(effs)
+	if skipped != 1 {
+		t.Errorf("skipped = %d", skipped)
+	}
+	if len(steps[0].puts) != volLogFirstBatch || steps[0].puts[0].Path != "fresh" || len(steps[0].dels) != 1 {
+		t.Fatalf("first batch: %d puts, first %q, %d dels", len(steps[0].puts), steps[0].puts[0].Path, len(steps[0].dels))
+	}
+	n := len(steps)
+	if steps[n-2].puts[0].Path != "big2" || steps[n-1].puts[0].Path != "big1" || len(steps[n-1].puts) != 1 {
+		t.Errorf("big files not last and smallest first: %q %q", steps[n-2].puts[0].Path, steps[n-1].puts[0].Path)
+	}
+	total := 0
+	for _, s := range steps {
+		total += len(s.puts) + len(s.dels)
+		var bytes int64
+		for _, p := range s.puts {
+			bytes += p.Size
+		}
+		if len(s.puts) > 1 && bytes > volLogBatchBytes {
+			t.Errorf("a batch of %d bytes", bytes)
+		}
+	}
+	if total != len(effs)-1 {
+		t.Errorf("planned %d of %d", total, len(effs)-1)
+	}
+}
+
+// A sync's apply phase yields its file gate to a change-log batch waiting
+// between two chunks, and nothing else gets in on that yield.
+func TestVolFileGateYieldsToTheLog(t *testing.T) {
+	id := "mnt-yield-test"
+	release := volFileGate(id)
+	var order []string
+	var step atomic.Int32
+	logIn := make(chan struct{})
+	go func() {
+		r := volFileGateLog(id)
+		order = append(order, "log")
+		step.Add(1)
+		r()
+		close(logIn)
+	}()
+	otherIn := make(chan struct{})
+	for volFileGateOf(id).waiters() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	go func() {
+		r := volFileGate(id)
+		order = append(order, "other")
+		r()
+		close(otherIn)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	volFileGateYield(id) // returns holding the gate again, after the log batch
+	<-logIn
+	order = append(order, "sync")
+	release()
+	<-otherIn
+	if strings.Join(order, ",") != "log,sync,other" && strings.Join(order, ",") != "log,other,sync" {
+		t.Fatalf("order %v", order)
+	}
+	if order[0] != "log" {
+		t.Fatalf("the log batch did not go first: %v", order)
+	}
+	// Nothing waiting: a yield is a no-op.
+	r := volFileGate(id)
+	volFileGateYield(id)
+	r()
+}
+
+// fakeGuest serves the guest agent's vsock socket for sandboxID under a
+// temporary dataRoot, answering each request with h.
+func fakeGuest(t *testing.T, sandboxID string, h func(req map[string]json.RawMessage, c net.Conn)) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ptg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	old := dataRoot
+	dataRoot = dir
+	t.Cleanup(func() { dataRoot = old })
+	jail := filepath.Join(dir, "vms", sandboxID)
+	if err := os.MkdirAll(jail, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", filepath.Join(jail, "vsock.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				if _, err := br.ReadString('\n'); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte("OK 1\n"))
+				bc := &bufConn{Conn: c, r: br}
+				var req map[string]json.RawMessage
+				if err := readJSON(bc, &req, 5*time.Second); err != nil {
+					t.Logf("fake guest: read request: %v", err)
+					return
+				}
+				h(req, bc)
+			}()
+		}
+	}()
+}
+
+type bufConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+// stage_files: the bytes of every file reach the guest in order, and a file
+// the guest could not stage comes back as that file's own failure while the
+// rest of the batch stands.
+func TestVolStageFilesPartialFailure(t *testing.T) {
+	got := map[string]string{}
+	fakeGuest(t, "sbx_stage", func(req map[string]json.RawMessage, c net.Conn) {
+		var r struct {
+			Op    string            `json:"op"`
+			Files []volStageFileReq `json:"files"`
+		}
+		b, _ := json.Marshal(req)
+		_ = json.Unmarshal(b, &r)
+		if r.Op != "stage_files" {
+			_ = writeJSON(c, volGuestFileResp{Error: "unknown op: " + r.Op})
+			return
+		}
+		res := make([]string, len(r.Files))
+		for i, f := range r.Files {
+			buf := make([]byte, f.Size)
+			if _, err := io.ReadFull(c, buf); err != nil {
+				t.Logf("fake guest: read %s: %v", f.Path, err)
+				return
+			}
+			if strings.Contains(f.Path, "bad") {
+				res[i] = "no space left on device"
+				continue
+			}
+			got[f.Path] = string(buf)
+		}
+		_ = writeJSON(c, volGuestFileResp{OK: true, Results: res})
+	})
+	body := map[string]string{"a": "alpha", "bad": "doomed", "c": ""}
+	var items []volStageItem
+	var abs []string
+	for _, p := range []string{"a", "bad", "c"} {
+		items = append(items, volStageItem{path: p, e: &volimg.Entry{Path: p, Size: uint64(len(body[p])), Mode: 0o100640, UID: 1000, GID: 1000}})
+		abs = append(abs, "/mnt/v/.pt-repl."+p+".tmp")
+	}
+	g := volGuestFS{sandboxID: "sbx_stage", root: "/mnt/v"}
+	res, err := g.stageFiles(context.Background(), abs, items, func(e *volimg.Entry, w io.Writer) error {
+		_, err := io.WriteString(w, body[e.Path])
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[0] != "" || res[1] == "" || res[2] != "" {
+		t.Fatalf("results %q", res)
+	}
+	if got["/mnt/v/.pt-repl.a.tmp"] != "alpha" || got["/mnt/v/.pt-repl.c.tmp"] != "" || len(got) != 2 {
+		t.Fatalf("guest got %q", got)
+	}
+}
+
+// An agent without vol1.stage (or one too old to answer agent_info) stages
+// one file per call; only one that names the cap gets batches.
+func TestVolGuestStageCapsFallback(t *testing.T) {
+	for _, tc := range []struct {
+		answer               volGuestResp
+		noReplace, wantBatch bool
+	}{
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage"}}, false, true},
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync"}}, false, false},
+		{volGuestResp{OK: false, Error: "unknown op: agent_info"}, true, false},
+	} {
+		fakeGuest(t, "sbx_caps", func(req map[string]json.RawMessage, c net.Conn) {
+			_ = writeJSON(c, tc.answer)
+		})
+		noRep, batch := volGuestStageCaps(context.Background(), "sbx_caps")
+		if noRep != tc.noReplace || batch != tc.wantBatch {
+			t.Errorf("caps %v: noReplace=%v batch=%v", tc.answer.Caps, noRep, batch)
+		}
+	}
+	items := []volStageItem{{e: &volimg.Entry{Size: 10}}, {e: &volimg.Entry{Size: volLogSmallFile + 1}}}
+	if volStageBatchable(items) {
+		t.Error("a big file went into a batch")
+	}
+}

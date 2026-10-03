@@ -127,31 +127,6 @@ func TestVolLogHoldBackUntilHeadCatchesUp(t *testing.T) {
 	}
 }
 
-// Entries of one path fold only along one writer's chain; a second writer's
-// entry with another base leaves the path to the merge.
-func TestVolLogFoldChains(t *testing.T) {
-	es := []volLogEntry{
-		{Seq: 1, Path: "x", Op: "put", Vid: "V1", BaseVid: "V0"},
-		{Seq: 2, Path: "x", Op: "put", Vid: "V2", BaseVid: "V1"},
-		{Seq: 3, Path: "y", Op: "put", Vid: "W1", BaseVid: ""},
-		{Seq: 4, Path: "y", Op: "put", Vid: "W2", BaseVid: "Z9"},
-		{Seq: 5, Path: "z", Op: "del", BaseVid: "Q1"},
-	}
-	got := volLogFold(es)
-	if len(got) != 3 {
-		t.Fatalf("got %d paths", len(got))
-	}
-	if x := got[0]; x.Vid != "V2" || x.base != "V0" || x.skip {
-		t.Errorf("x = %+v", x)
-	}
-	if y := got[1]; !y.skip {
-		t.Errorf("y folded across two writers: %+v", y)
-	}
-	if z := got[2]; z.Op != "del" || z.base != "Q1" {
-		t.Errorf("z = %+v", z)
-	}
-}
-
 // A host agent restarted between a log apply and head catching up still
 // holds a sync back: the records come back from vold with the mount.
 func TestVolLogRestoreAfterRestartHoldsOlderCopy(t *testing.T) {
