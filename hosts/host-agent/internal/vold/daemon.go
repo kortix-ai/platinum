@@ -345,7 +345,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		JailDir: spec.JailDir, MountPath: spec.MountPath, Generation: spec.Generation, ReadOnly: spec.ReadOnly,
 		SubPath: spec.SubPath, S3Prefix: spec.S3Prefix, Policy: spec.Policy, MountedCommit: spec.Commit,
 		BaseCommitID: spec.Commit.CommitID, BaseRef: spec.Commit, NextEpoch: 1, DevID: -1, BootID: d.bootID,
-		LocalWrites: spec.ReadOnly && spec.View,
+		LocalWrites: spec.ReadOnly && spec.View, Drive: !spec.ReadOnly && spec.Drive,
 	}
 	if m.st.BaseCommitID == "" {
 		m.st.BaseCommitID = spec.BaseCommitID

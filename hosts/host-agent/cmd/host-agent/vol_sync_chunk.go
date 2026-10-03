@@ -91,6 +91,32 @@ func volMountOp(mountID string) func() {
 	return gt.mu.Unlock
 }
 
+// volMountOpWithin takes mountID's gate for a stop, giving up after d (ok
+// false). Wanting the gate already makes a running sync stop at its next
+// chunk; a sync still holding it after cutAfter is cancelled (volCutSync), so
+// a long step (a 20k-file stat, a merge wait) does not hold the stop.
+func volMountOpWithin(mountID string, d, cutAfter time.Duration) (release func(), ok bool) {
+	v, _ := volMountOps.LoadOrStore(mountID, &volMountGate{})
+	gt := v.(*volMountGate)
+	gt.waiting.Add(1)
+	defer gt.waiting.Add(-1)
+	start, cut := time.Now(), false
+	for {
+		if gt.mu.TryLock() {
+			return gt.mu.Unlock, true
+		}
+		el := time.Since(start)
+		if el > d {
+			return nil, false
+		}
+		if !cut && el > cutAfter {
+			cut = true
+			volCutSync(mountID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // volPullGates mark a pull between its guest unmount and remount, per mount:
 // a stop must never snapshot that window (vol_attach.go).
 var volPullGates sync.Map // mountID -> *sync.Mutex

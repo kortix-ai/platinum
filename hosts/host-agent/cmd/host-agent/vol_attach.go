@@ -962,7 +962,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	// The next generation is lazy: opening it costs the image map, not data.
 	next := vold.VolMount{MountID: mountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
 		ReadOnly: mi.ReadOnly, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
-		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.ReadOnly && (mi.View || view)}
+		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.ReadOnly && (mi.View || view), Drive: mi.Drive}
 	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
 	if err != nil {
 		remount()
@@ -1147,6 +1147,20 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 		// guest unmount and remount left a memory image with the volume
 		// unmounted, and every resume of it ran on with the guest writing
 		// into an empty directory while the mount read as mounted.
+		if !m.ReadOnly {
+			// Nor a drive sync: one still writing head's files into the guest
+			// when the freeze switched the epoch left copies in the stop's
+			// commit it had not recorded, which then read as this mount's
+			// own changes for good. The sync stops at its next chunk (or is
+			// cut), and none starts until the snapshot is taken.
+			opRelease, ok := volMountOpWithin(m.MountID, volStopGateWait, volStopSyncGrace)
+			if !ok {
+				log.Printf("[host-agent] %s: volume %s is mid-sync at stop; its memory image will not be resumed", sandboxID, m.MountID)
+				s.notFrozen[m.MountID] = true
+				continue
+			}
+			s.gates = append(s.gates, opRelease)
+		}
 		release, ok := volPullGateWithin(m.MountID, volStopGateWait)
 		if !ok {
 			log.Printf("[host-agent] %s: volume %s is mid-pull at stop; its memory image will not be resumed", sandboxID, m.MountID)
@@ -1187,6 +1201,10 @@ func volCurrentMount(c *vold.Client, m vold.MountInfo) (vold.MountInfo, bool) {
 
 // volStopGateWait bounds how long a stop waits for a mount's pull.
 var volStopGateWait = 20 * time.Second
+
+// volStopSyncGrace is how long a stop lets a running drive sync reach its
+// next chunk before cancelling it.
+var volStopSyncGrace = 3 * time.Second
 
 // release lets pulls of the stopped mounts run again, once the
 // snapshot is taken or the stop abandoned.
@@ -1265,7 +1283,7 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		}
 		vm := vold.VolMount{MountID: m.MountID, VolumeID: m.VolumeID, OrgID: m.OrgID, MountPath: m.MountPath,
 			ReadOnly: m.ReadOnly, SubPath: m.SubPath, Generation: m.Generation, Commit: ref, BaseCommitID: ref.CommitID,
-			Policy: m.Policy, View: m.View}
+			Policy: m.Policy, View: m.View, Drive: m.Drive}
 		// A mount the pause could not freeze took writes up to the CH pause
 		// that no commit holds: the memory image cannot be paired with any
 		// commit of it, here or anywhere (resume cold-boots).
@@ -1467,6 +1485,16 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 		if err := volEnsureNode(mi.Device); err != nil {
 			return false, err
 		}
+		if !m.ReadOnly {
+			// Copies a drive sync wrote and the stop cut off before it
+			// reported them are recorded again before the guest runs: the
+			// mount's first commit after the resume would otherwise carry
+			// them as its own changes, and the sync then keeps them as the
+			// mount's work for good (files of a tree another mount moved
+			// away stayed on this one).
+			volLoadSyncState(m.Mount.MountID)
+			volReadopt(ctx, c, m.Mount.MountID, mi.Generation)
+		}
 		opened = append(opened, m.Mount)
 	}
 	volEnsureHelperListener(sandboxID)
@@ -1540,16 +1568,27 @@ func volAfterRestore(sandboxID, snapDir string) {
 	go volPullAfterRestore(sandboxID, metas)
 }
 
+// volPullAfterResumeFn is the pull of a resumed mount (replaced in tests).
+var volPullAfterResumeFn = volPull
+
 func volPullAfterRestore(sandboxID string, metas []volMeta) {
 	for _, m := range metas {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		var out map[string]any
 		var err error
+		if m.Mount.Drive && !m.ReadOnly {
+			// A drive mount catches up through the control plane's
+			// volume.sync, in place. A pull would unmount it in the guest
+			// until its commit merged, and the guest's writes meanwhile
+			// would land in the bare directory on its root disk.
+			cancel()
+			continue
+		}
 		if m.View {
 			// A view catches up in place, open files and all.
 			out, err = volSync(ctx, sandboxID, m.Mount.MountID)
 		} else {
-			out, err = volPull(ctx, sandboxID, m.Mount.MountID, nil)
+			out, err = volPullAfterResumeFn(ctx, sandboxID, m.Mount.MountID, nil)
 		}
 		cancel()
 		if err != nil {

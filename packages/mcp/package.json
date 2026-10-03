@@ -25,10 +25,10 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",
-    "@platinum-dev/sdk": "file:../sdk-ts",
     "zod": "^3.23.8"
   },
   "devDependencies": {
+    "@platinum-dev/sdk": "file:../sdk-ts",
     "@types/bun": "latest"
   }
 }

@@ -121,6 +121,10 @@ type VolMount struct {
 	// this device (vda) instead of a template copy, and the guest never
 	// mounts it through the volume verbs (the kernel mounts it as /).
 	Root bool `json:"root,omitempty"`
+	// Drive: a read/write mount of a drive-mode volume. The control plane
+	// catches it up with head file by file (volume.sync), without unmounting
+	// it, so nothing else swaps its disk to catch it up.
+	Drive bool `json:"drive,omitempty"`
 }
 
 // MountSpec is what Daemon.Open needs: the mount plus where its sandbox lives.
