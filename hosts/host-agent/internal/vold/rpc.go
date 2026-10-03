@@ -36,6 +36,8 @@ type MountInfo struct {
 	// View: a read-only view whose device takes a catch-up's writes; Mounted
 	// is then the commit its files show.
 	View bool `json:"view,omitempty"`
+	// Drive: a read/write mount of a drive-mode volume (VolMount.Drive).
+	Drive bool `json:"drive,omitempty"`
 	// Toward: a view's unfinished catch-ups (mountState.Toward).
 	Toward []CommitRef `json:"toward,omitempty"`
 	// PendingJobIDs are the merge jobs of side commits not yet seen on head.
@@ -49,7 +51,7 @@ func (m *Mount) Info() MountInfo {
 	defer m.stMu.Unlock()
 	mi := MountInfo{MountStats: s, VolumeID: m.st.VolumeID, OrgID: m.st.OrgID, MountPath: m.st.MountPath,
 		SubPath: m.st.SubPath, BaseRef: m.st.BaseRef, Mounted: m.st.MountedCommit, Policy: m.st.Policy, Orphan: m.st.Orphan,
-		View: m.st.LocalWrites, Toward: append([]CommitRef(nil), m.st.Toward...)}
+		View: m.st.LocalWrites, Drive: m.st.Drive, Toward: append([]CommitRef(nil), m.st.Toward...)}
 	for _, j := range m.st.PendingJobs {
 		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
 	}

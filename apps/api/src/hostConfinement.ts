@@ -87,6 +87,7 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/commits',
   'GET /internal/hosts/:hostId/vol/mounts/:mountId/head',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
+  'GET /internal/hosts/:hostId/vol/mounts/:mountId/wait',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
   // The drive change log: a writer appends its closed-file changes, a reader
   // drains the entries after its cursor (vol/driveLog.ts).

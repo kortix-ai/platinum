@@ -882,7 +882,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.gc_trash_hours':       { type: 'number', default: 48, min: 48, max: 720, category: 'volumes', description: 'Hours an unreferenced volume object must be old before it is quarantined, and how long it stays in trash/ before deletion. Floor 48: a dedup refresh only moves LastModified after 24 h.' },
   'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Largest subtree a sub_path mount may derive (bytes). Over it the mount fails with sub_path_too_large.' },
   'vol.stored_bytes_factor':  { type: 'number', default: 4, min: 1, max: 100, category: 'volumes', description: 'A volume may store at most this many times its size cap in object storage, counting retained history, tags and pending uploads. Past it, file-API writes and upload plans answer quota_exceeded (limit "stored_bytes") until retention or the sweep brings it back under. Mount commits are never refused.' },
-  'vol.drive_log_volumes':    { type: 'string', default: '', category: 'volumes', description: 'Drive volumes whose closed-file writes also travel through the per-file change log, ahead of the block merge: "" (off), "all", or a comma-separated list of volume ids. The block merge and head stay authoritative either way.' },
   'vol.max_tags':             { type: 'number', default: 100, min: 1, max: 100000, category: 'volumes', description: 'Tags per volume. Each tag pins its commit (and its blocks) forever.' },
   'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
 };
@@ -934,7 +933,6 @@ export const K = {
   VOL_SUBDIR_MAX_BYTES: 'vol.subdir_max_bytes',
   VOL_STORED_BYTES_FACTOR: 'vol.stored_bytes_factor',
   VOL_MAX_TAGS:     'vol.max_tags',
-  VOL_DRIVE_LOG_VOLUMES: 'vol.drive_log_volumes',
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
   PROMOTIONS:       'flags.promotions',
   USAGE_EXPORT_CAPTURE_ENABLED:  'flags.usage_export_capture_enabled',
@@ -1251,14 +1249,6 @@ export const cfgNumber = (key: string): number  => Number(effective(key));
 export const cfgBool   = (key: string): boolean => Boolean(effective(key));
 export const cfgString = (key: string): string  => String(effective(key));
 export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
-
-/** Is the drive change log on for this volume (vol.drive_log_volumes)? */
-export function driveLogOn(volumeId: string): boolean {
-  const raw = cfgString(K.VOL_DRIVE_LOG_VOLUMES).trim();
-  if (!raw) return false;
-  if (raw === 'all') return true;
-  return raw.split(',').some((v) => v.trim() === volumeId);
-}
 
 // Per-org capacity limits. Resolution per field is: an explicit number on the
 // org's override entry wins; else the org's named tier (limits.tiers[entry.tier])

@@ -22,6 +22,8 @@ import { captureMessage } from '../observability';
 
 /** The host vol capability version that sends inline metadata, pending blocks and serves volume.flush_l2. */
 export const VOL_V_INLINE_META = 2;
+/** Hosts from this vol_v on append and apply the drive change log (volume.logapply, policy.driveLog). */
+export const VOL_V_DRIVE_LOG = 5;
 /**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or

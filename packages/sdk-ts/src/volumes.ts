@@ -106,6 +106,23 @@ export interface VolumeCommit {
   };
 }
 
+/** `Volume.commit()`: the barrier a reader waits on, and each mount's commit. */
+export interface VolumePublish {
+  /** The first head commit that holds every commit below: pass it to `waitFor`. */
+  commit_id: string;
+  head_commit_id: string;
+  commits: Array<{ mount_id: string; sandbox_id: string; commit_id: string; outcome: CommitResult['outcome'] }>;
+}
+
+/** `Volume.waitFor()`: the mounts it waited on and whether each shows the commit. */
+export interface VolumeWaitResult {
+  commit_id: string;
+  /** The first head commit that holds `commit_id`; null while it is still merging. */
+  head_commit_id: string | null;
+  applied: boolean;
+  mounts: Array<{ mount_id: string; sandbox_id: string; mounted_commit_id: string | null; applied: boolean }>;
+}
+
 export interface VolumeMount {
   id: string;
   sandbox_id: string;
@@ -753,6 +770,32 @@ export class Volume {
   /** Live mounts of this volume across every sandbox. */
   async mounts(): Promise<VolumeMount[]> {
     return (await this.client.request<{ mounts: VolumeMount[] }>('GET', `${this.base}/mounts`)).mounts ?? [];
+  }
+
+  // ── publish and wait (handoffs between sandboxes) ──
+  /** Commit every read/write mount of this volume in a running sandbox (or
+   *  only `mountId`) and wait for the merges. `commit_id` is the head that
+   *  holds them all: a reader passes it to `waitFor`. */
+  async commit(opts?: { mountId?: string }): Promise<VolumePublish> {
+    const r = await this.client.request<VolumePublish>('POST', `${this.base}/commit`, opts?.mountId ? { mount_id: opts.mountId } : {}, { timeoutMs: 70_000 });
+    return this.sawHead(r);
+  }
+
+  /** Wait until `mountId` (default: every mount in a running sandbox) shows a
+   *  head that holds `commitId`. Throws `PlatinumTimeoutError` after
+   *  `timeout` seconds (default 60). */
+  async waitFor(commitId: string, opts?: { mountId?: string; timeout?: number }): Promise<VolumeWaitResult> {
+    const path = opts?.mountId ? `${this.base}/mounts/${resourceIdSegment(opts.mountId, 'mount id')}/wait` : `${this.base}/wait`;
+    const end = Date.now() + (opts?.timeout ?? 60) * 1000;
+    for (;;) {
+      const left = Math.max(0, Math.min(50, (end - Date.now()) / 1000));
+      try {
+        return await this.client.request<VolumeWaitResult>('GET', path, undefined, { query: { commit: commitId, timeout: left.toFixed(1) }, timeoutMs: left * 1000 + 15_000 });
+      } catch (e) {
+        if (!(e instanceof PlatinumError) || e.status !== 408) throw e;
+        if (Date.now() >= end) throw new PlatinumTimeoutError(e.body, `${commitId} was not applied within ${opts?.timeout ?? 60} s`, 'wait_timeout');
+      }
+    }
   }
 
   // ── files (no sandbox needed) ──

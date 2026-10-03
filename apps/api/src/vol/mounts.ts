@@ -7,14 +7,14 @@ import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'driz
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
-import { cfgBool, cfgNumber, driveLogOn, K, volLimits } from '../config';
+import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { resolveVolume, LIVE_MOUNT_STATES } from './service';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
-import { notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
-import { VOL_V_INLINE_META } from './meta';
+import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
+import { VOL_V_DRIVE_LOG, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
 
@@ -323,6 +323,12 @@ export type VolMount = {
   view?: boolean;
   /** The sandbox boots from this volume (vol/rootVolume.ts). */
   root?: boolean;
+  /**
+   * A read/write mount of a drive-mode volume: the control plane catches it
+   * up with head (volume.sync, file by file), so the host never swaps its
+   * disk to do that on its own (after a memory resume).
+   */
+  drive?: boolean;
 };
 
 export function s3PrefixFor(orgId: string): string {
@@ -394,20 +400,19 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolic
 
 export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null): VolMount {
   const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/');
-  if (syncMode === 'drive' && !row.readOnly && !row.subPath && row.mountPath !== '/' && driveLogOn(row.volumeId)) policy.driveLog = true;
+  if (syncMode === 'drive' && !row.readOnly && !row.subPath && row.mountPath !== '/' && hostVolV >= VOL_V_DRIVE_LOG) policy.driveLog = true;
   return {
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
     s3Prefix: s3PrefixFor(row.orgId), policy,
     ...(row.readOnly && syncMode === 'drive' ? { view: true } : {}),
     ...(row.mountPath === '/' ? { root: true } : {}),
+    ...(!row.readOnly && syncMode === 'drive' ? { drive: true } : {}),
   };
 }
 
 /** Each volume's sync mode, for the payloads of these mount rows. */
 async function syncModesOf(rows: MountRow[], ex: Tx): Promise<Map<string, string>> {
-  // Every row: a read-only drive mount is a view, a writable one may keep
-  // the drive change log.
   const ids = [...new Set(rows.map((r) => r.volumeId))];
   if (!ids.length) return new Map();
   const vs = await ex.select({ id: volumes.id, syncMode: volumes.syncMode }).from(volumes).where(inArray(volumes.id, ids));
@@ -793,6 +798,10 @@ export async function reportMount(hostId: string, mountId: string, r: {
   // A live mount report keeps a temporary volume alive, like a heartbeat.
   await db.update(volumes).set({ tempHeartbeatAt: now }).where(and(eq(volumes.id, row.m.volumeId), eq(volumes.temporary, true)));
   notifyVol(mountKey(mountId));
+  if (r.mountedCommitId) notifyVol(appliedKey(row.m.volumeId));
   if (state !== 'mounted') notifyVol(headKey(row.m.volumeId));
+  // A drive mount that comes up behind head (a memory resume shows the
+  // commit it stopped at) catches up now, not at the next head move.
+  else void import('./driveSync').then((d) => d.scheduleMountSync(mountId));
   return true;
 }

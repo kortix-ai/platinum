@@ -41,6 +41,7 @@ from . import (
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
+    DEFAULT_API_URL,
     # managed processes — one definition of the wire shapes (body builders, the
     # SSE reassembler, the record projection) AND of the stream loop's decision
     # table (_ProcStreamer), shared with the sync client so the two halves
@@ -89,7 +90,8 @@ class AsyncPlatinum:
         self.token = token or os.environ.get("PT_TOKEN")
         if not self.token:
             raise ValueError("AsyncPlatinum(token=...) or PT_TOKEN env required")
-        self.api_url = (api_url or os.environ.get("PT_API_URL") or "http://127.0.0.1:3000").rstrip("/")
+        self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
+                        or DEFAULT_API_URL).rstrip("/")
         # Same no-retry / follow-redirects contract as the sync client.
         self._http = httpx.AsyncClient(timeout=timeout, follow_redirects=True,
                                        headers={"authorization": f"Bearer {self.token}"},
@@ -322,13 +324,17 @@ class _AsyncSandboxes:
         return cast("dict[str, Any]", await self._c.request(
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
 
-    async def update(self, sandbox_id: str, *, auto_resume: Optional[bool] = None) -> dict[str, Any]:
+    async def update(self, sandbox_id: str, *, name: Optional[str] = None,
+               auto_resume: Optional[bool] = None) -> dict[str, Any]:
         """PATCH /v1/sandboxes/:id. Fields left as ``None`` are unchanged.
 
-        ``auto_resume=False`` stops an inbound request to an exposed port from
-        waking the sandbox while it is stopped; only ``start()``/``resume()``
-        bring it back. Rename with ``rename()``."""
+        ``name`` sets the display label (``""`` clears it; 409 if another
+        active sandbox uses it). ``auto_resume=False`` stops an inbound request
+        to an exposed port from waking the sandbox while it is stopped; only
+        ``start()``/``resume()`` bring it back."""
         body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
         if auto_resume is not None:
             body["auto_resume"] = auto_resume
         if not body:
@@ -567,6 +573,8 @@ class AsyncSandbox:
         return await self.wait_state("running", timeout=timeout, interval=interval)
 
     async def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+        if target == "paused":
+            target = "stopped"  # a paused sandbox is reported as stopped
         deadline = time.time() + timeout
         while True:
             last = await self.refresh()
@@ -587,8 +595,16 @@ class AsyncSandbox:
         """Alias of delete()."""
         await self.delete()
 
-    async def pause(self) -> None:
-        await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={})
+    async def pause(self, wait_timeout_ms: int = 30_000) -> None:
+        """Pause the sandbox (alias of stop(): memory and disk are kept) and
+        return once it has settled. A paused sandbox reports state 'stopped';
+        bring it back with resume() or start()."""
+        r = await self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/pause", json={},
+            query={"wait_for_state": "stopped", "wait_timeout_ms": wait_timeout_ms},
+            timeout=wait_timeout_ms / 1000.0 + 30.0)
+        if not isinstance(r, dict) or r.get("state") != "stopped":
+            await self.wait_state("stopped", timeout=wait_timeout_ms / 1000.0)
 
     async def resume(self) -> None:
         await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})

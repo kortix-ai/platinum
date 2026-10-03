@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { publicTemplate } from './publicShape';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -647,7 +648,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // datacenter (nl-ams / fr-par / …), which is a host-local placement detail.
     // Operators see the raw DC in the admin cluster view, not here. Mirrors the
     // sandbox serializer (publicRegionForDatacenter).
-    const shaped = (rows as any[]).map((t) => ({ ...t, region: publicRegionForDatacenter(t.region) }));
+    const shaped = (rows as any[]).map((t) => publicTemplate(auth, { ...t, region: publicRegionForDatacenter(t.region) }));
     if (!paginated) return c.json(shaped);
     const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM templates WHERE ${where}`);
     const total = Number((r as any[])[0]?.count ?? 0);
@@ -1409,7 +1410,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // owner/admin-only — strip them for everyone else (e.g. a tenant viewing a
     // global vendor template) so we don't disclose the build recipe or logs.
     // Standardized public region only — never the raw datacenter (see list view).
-    const shaped = { ...tpl, region: publicRegionForDatacenter(tpl.region) };
+    const shaped = publicTemplate(auth, { ...tpl, region: publicRegionForDatacenter(tpl.region) });
     return c.json(ownsTemplate(auth, shaped) ? shaped : { ...shaped, buildLogs: null, buildSpec: null });
   })
 
@@ -1450,7 +1451,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [updated] = await dbGlobal.select().from(templates).where(eq(templates.id, id)).limit(1);
     await audit(c, 'template.update', { resourceType: 'template', resourceId: id,
       metadata: { fields: Object.keys(set) } });
-    return c.json(updated);
+    return c.json(updated ? publicTemplate(auth, updated) : updated);
   })
 
   // POST /v1/templates/:id/cancel  — CANCEL an in-flight build (2026-07-22).

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net"
@@ -24,6 +25,9 @@ const volHelperPort = 18049
 type volHelperReq struct {
 	Op     string `json:"op"`
 	Serial string `json:"serial"`
+	// vol.wait: the commit to wait for, and for how long (ms, 0 = 30 s).
+	Commit    string `json:"commit,omitempty"`
+	TimeoutMs int64  `json:"timeout_ms,omitempty"`
 }
 
 type volHelperResp struct {
@@ -178,6 +182,8 @@ func volHelperServe(sandboxID string, req volHelperReq) volHelperResp {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	switch req.Op {
+	case "vol.wait":
+		return volHelperWait(ctx, mi.MountID, req.Commit, time.Duration(req.TimeoutMs)*time.Millisecond)
 	case "vol.status":
 		return volHelperResp{OK: true, DirtyBytes: mi.DirtyBytes, LastCommitID: mi.LastCommitID, HeadCommitID: mi.BaseRef.CommitID}
 	case "vol.commit":
@@ -302,4 +308,53 @@ func volAllMounts() []vold.MountInfo {
 		return nil
 	}
 	return ms
+}
+
+// volHelperWaitMax bounds one `pt-vol wait`.
+const volHelperWaitMax = 4 * time.Minute
+
+// volHelperWait answers once this mount shows a head that contains commit (a
+// writer's publish, vol/handoff.ts on the CP), or the wait runs out
+// (code wait_timeout). The CP holds each ask up to 30 s.
+func volHelperWait(ctx context.Context, mountID, commit string, d time.Duration) volHelperResp {
+	if commit == "" {
+		return volHelperResp{Error: "a commit id is required", Code: "bad_request"}
+	}
+	if d <= 0 {
+		d = 30 * time.Second
+	}
+	if d > volHelperWaitMax {
+		d = volHelperWaitMax
+	}
+	end := time.Now().Add(d)
+	for {
+		left := time.Until(end)
+		if left < 0 {
+			left = 0
+		}
+		if left > 30*time.Second {
+			left = 30 * time.Second
+		}
+		r, err := (volCP{}).WaitApplied(ctx, mountID, commit, left)
+		if err != nil {
+			var he *httpStatusError
+			if errors.As(err, &he) && he.status < 500 {
+				var body struct{ Error, Code string }
+				if json.Unmarshal([]byte(he.body), &body) == nil && body.Code != "" {
+					return volHelperResp{Error: body.Error, Code: body.Code}
+				}
+			}
+			if time.Now().After(end) {
+				return volHelperErr(err)
+			}
+			time.Sleep(time.Second)
+			continue
+		}
+		if r.Applied {
+			return volHelperResp{OK: true, CommitID: commit, HeadCommitID: r.MountedCommitID}
+		}
+		if !time.Now().Before(end) {
+			return volHelperResp{Error: "the commit was not applied before the timeout", Code: "wait_timeout", HeadCommitID: r.MountedCommitID}
+		}
+	}
 }

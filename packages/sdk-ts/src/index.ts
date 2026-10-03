@@ -33,8 +33,12 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 
 import { portSegment, resourceIdSegment } from './resource-id.js';
 
+/** The hosted control plane: what a client talks to when neither the options
+ *  nor PLATINUM_API_URL / PT_API_URL name another one. */
+export const DEFAULT_API_URL = 'https://api.platinum.dev';
+
 export interface PlatinumOptions {
-  apiUrl?: string;       // default: process.env.PT_API_URL ?? 'http://127.0.0.1:3000'
+  apiUrl?: string;       // default: PLATINUM_API_URL ?? PT_API_URL ?? 'https://api.platinum.dev'
   url?: string;          // alias for apiUrl — the form the README/quickstart/docs use
   token?: string;        // API key (pt_live_…) OR admin token; falls back to PT_TOKEN env
   fetch?: typeof fetch;  // override (for tests)
@@ -818,7 +822,7 @@ export {
 } from './volumes.js';
 export type {
   VolumeData, SyncMode, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
-  VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult,
+  VolumeMount, VolumeTag, VolumeLimits, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
 } from './volumes.js';
@@ -843,8 +847,10 @@ export class Platinum {
     // falling back to localhost and never reaching prod. `|| undefined`
     // guards runtimes without `process` (an empty string is not nullish, so
     // `??` alone left apiUrl === '').
-    const envUrl = typeof process !== 'undefined' ? process.env?.PT_API_URL : undefined;
-    this.apiUrl = (opts.apiUrl ?? opts.url ?? (envUrl || undefined) ?? 'http://127.0.0.1:3000').replace(/\/+$/, '');
+    const envUrl = typeof process !== 'undefined'
+      ? (process.env?.PLATINUM_API_URL || process.env?.PT_API_URL)
+      : undefined;
+    this.apiUrl = (opts.apiUrl ?? opts.url ?? (envUrl || undefined) ?? DEFAULT_API_URL).replace(/\/+$/, '');
     const token = opts.token
       ?? (typeof process !== 'undefined' ? process.env?.PT_TOKEN : undefined);
     if (!token) {
@@ -1427,7 +1433,9 @@ export class Sandbox {
    *  or .pause()). Throws PlatinumError on a terminal failure state and
    *  PlatinumTimeoutError when the deadline expires. Always polls at least
    *  once, even with timeoutMs <= 0. */
-  async waitState(target: SandboxState['state'], opts?: { timeoutMs?: number; intervalMs?: number }): Promise<SandboxState> {
+  async waitState(target: SandboxState['state'] | 'paused', opts?: { timeoutMs?: number; intervalMs?: number }): Promise<SandboxState> {
+    // A paused sandbox is reported as `stopped` (pause is an alias for stop).
+    if (target === 'paused') target = 'stopped';
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     const intervalMs = opts?.intervalMs ?? 250;
     const deadline = Date.now() + timeoutMs;
@@ -1446,7 +1454,17 @@ export class Sandbox {
 
   async delete(): Promise<void> { await this.client.sandboxes.delete(this.id); }
 
-  async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
+  /** Pause the sandbox (alias of stop(): memory and disk are kept) and return
+   *  once it has settled. A paused sandbox reports state `stopped`; bring it
+   *  back with resume() or start(). */
+  async pause(opts?: { waitTimeoutMs?: number }): Promise<void> {
+    const waitMs = opts?.waitTimeoutMs ?? 30_000;
+    const r = await this.client.request<{ state?: string }>('POST', `/v1/sandboxes/${this.id}/pause`, {}, {
+      query: { wait_for_state: 'stopped', wait_timeout_ms: waitMs },
+      timeoutMs: waitMs + 30_000,
+    });
+    if (r?.state !== 'stopped') await this.waitState('stopped', { timeoutMs: waitMs });
+  }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
   async fork(): Promise<ForkResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {});

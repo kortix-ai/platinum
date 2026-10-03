@@ -2,8 +2,7 @@
 // new small file every second (alternately fsynced and not) into one shared
 // drive volume, R more sandboxes only read, and every sandbox logs when each
 // other writer's file first shows up (torture/lat.py). No other workload, so
-// the number is the propagation path itself. Compare runs with the volume in
-// vol.drive_log_volumes and without.
+// the number is the propagation path itself.
 //
 //   GV_LB_WRITERS (1)  GV_LB_READERS (3)  GV_LB_SECS (90)
 import { readFileSync } from 'node:fs';

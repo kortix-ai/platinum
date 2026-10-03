@@ -10,7 +10,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { Platinum } from '@platinum-dev/sdk';
 import { buildServer, mcpFetch, VERSION } from './src/server.js';
 
-const API = process.env.PT_API_URL ?? 'http://127.0.0.1:3000';
+const API = process.env.PLATINUM_API_URL || process.env.PT_API_URL || 'https://api.platinum.dev';
 const TOKEN = process.env.PT_TOKEN;
 if (!TOKEN) {
   // Fail loud, not silent. A hardcoded dev fallback in an MCP server that ends

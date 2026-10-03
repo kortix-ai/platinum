@@ -22,8 +22,6 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!DB_READY) return pg.end();
-  const { setConfig } = await import('../config');
-  await setConfig('vol.drive_log_volumes', '', 'test');
   if (volumeId) {
     await pg`DELETE FROM volume_drive_log WHERE volume_id = ${volumeId}`;
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${volumeId}`;
@@ -53,7 +51,6 @@ async function mount(): Promise<string> {
 
 dbTest('append is idempotent, a race is contested, and a reader gets only the others\' served entries', async () => {
   const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
-  const { setConfig } = await import('../config');
   volumeId = newVolumeId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
            VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
@@ -63,9 +60,10 @@ dbTest('append is idempotent, a race is contested, and a reader gets only the ot
 
   const ca = await commit('a');
   const body = { commit: ca, entries: [{ path: 'x/f.txt', op: 'put', vid: 'v1', baseVid: '', size: 3 }, { path: 'g', op: 'del', vid: '', baseVid: 'old', size: 0 }] };
+  // A host from before the log keeps to the block sync.
+  await pg`UPDATE hosts SET vol_v = 4 WHERE id = ${hostId}`;
   expect((await hostAppendDriveLog(hostId, a, body)).body).toEqual({ enabled: false });
-
-  await setConfig('vol.drive_log_volumes', volumeId, 'test');
+  await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
   expect((await hostAppendDriveLog(hostId, a, { ...body, entries: [{ path: '/abs', op: 'put', vid: 'v', baseVid: '', size: 0 }] })).status).toBe(400);
   const r1 = await hostAppendDriveLog(hostId, a, body);
   expect(r1.body).toEqual({ enabled: true, seqs: [1, 2], last: 2 });

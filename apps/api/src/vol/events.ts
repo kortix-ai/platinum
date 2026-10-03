@@ -42,6 +42,8 @@ export function waitVol(key: string, timeoutMs: number): Promise<boolean> {
 
 export const headKey = (volumeId: string) => `vol-head:${volumeId}`;
 export const mountKey = (mountId: string) => `vol-mount:${mountId}`;
+/** A mount of the volume reported the head it now shows (vol/handoff.ts waits on it). */
+export const appliedKey = (volumeId: string) => `vol-applied:${volumeId}`;
 export const subimageKey = (volumeId: string) => `vol-sub:${volumeId}`;
 
 /** Poll `check` until it returns a value, parking on `key` between reads. */

@@ -37,7 +37,8 @@ import {
   MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
   mountScopeAllowed, volMountPayload,
 } from '../vol/mounts';
-import { mountKey, waitUntil } from '../vol/events';
+import { headKey, mountKey, waitUntil } from '../vol/events';
+import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, unpinCursor, usableRange } from '../vol/validate';
 
 type Env = { Variables: { auth: AuthCtx } };
@@ -309,6 +310,50 @@ export const volumesRoute = new Hono<Env>()
     return c.json({ mounts: await mountsWithNames(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt))) });
   }))
 
+  // ── publish and wait: a handoff barrier between mounts ──
+  // Commit every read/write mount attached to a running sandbox (or the one
+  // named) and answer the head commit that contains all of them: a reader
+  // waits on that id (GET .../wait) until its mount shows it.
+  .post('/:v/commit', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const body = await jsonObjectBody(c.req);
+    const only = body.mount_id == null ? null : String(body.mount_id);
+    const rows = await db.select({ m: volumeMounts, s: sandboxes }).from(volumeMounts).innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+      .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), only ? eq(volumeMounts.id, only) : undefined));
+    if (only && !rows.length) return err(c, 404, 'mount_not_found', `volume has no live mount ${only}`);
+    if (only && rows[0]!.m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
+    const writers = rows.filter((r: any) => !r.m.readOnly && r.m.state === 'mounted' && r.s.state === 'running' && r.s.hostId);
+    if (only && !writers.length) return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
+    await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { mounts: writers.map((r: any) => r.m.id) } });
+    const deadline = Date.now() + PUBLISH_WAIT_MS;
+    const commits = await Promise.all(writers.map(async (r: any) => {
+      const res = await commitMountOnHost(r.s, r.m, PUBLISH_WAIT_MS - 10_000);
+      return { mount_id: r.m.id, sandbox_id: r.s.id, commit_id: res.commit_id, outcome: res.outcome };
+    }));
+    // The barrier is the first head holding every one of them (head is one
+    // chain, so the latest of their heads holds the rest).
+    const ids = commits.length ? commits.map((x) => x.commit_id).filter(Boolean) : [(await currentHead(vol.id)) ?? ''];
+    const heads = await waitUntil(headKey(vol.id), Math.max(0, deadline - Date.now()), async () => {
+      const hs = await Promise.all(ids.map((id) => containingSeq(vol.id, id)));
+      return hs.every(Boolean) ? hs as Array<{ seq: number; id: string }> : null;
+    });
+    if (!heads) throw new VolConflict(503, 'commit_failed', 'a commit is still merging; retry', { retryable: true, commits });
+    const top = heads.reduce((a, b) => (b.seq > a.seq ? b : a));
+    return c.json({ commit_id: top.id, head_commit_id: (await currentHead(vol.id)) ?? top.id, commits });
+  }))
+
+  // Wait until every mount attached to a running sandbox shows a head that
+  // contains ?commit= (any commit id of the volume), for up to ?timeout=
+  // seconds (default 30, at most 50; loop for longer). 408 when it runs out.
+  .get('/:v/wait', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return handoffWait(c, vol.id, null);
+  }))
+  .get('/:v/mounts/:mount/wait', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    return handoffWait(c, vol.id, c.req.param('mount'));
+  }))
+
   // ── history and tags ──
   .get('/:v/commits', wrap(async (c) => {
     const vol = await loadVolume(c);
@@ -556,6 +601,32 @@ export const volumesRoute = new Hono<Env>()
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));
+
+/** One publish's whole budget, under the server's 60 s idle timeout. */
+const PUBLISH_WAIT_MS = 55_000;
+
+async function handoffWait(c: any, volumeId: string, mountId: string | null) {
+  const commit = c.req.query('commit');
+  if (!commit || !COMMIT_ID_RE.test(commit)) return err(c, 400, 'bad_request', 'commit must be a commit id of this volume');
+  const raw = c.req.query('timeout');
+  const secs = raw == null || raw === '' ? 30 : Number(raw);
+  if (!Number.isFinite(secs) || secs < 0) return err(c, 400, 'bad_request', 'timeout is a number of seconds');
+  const r = await waitApplied(volumeId, commit, mountId, Math.min(secs * 1000, HANDOFF_MAX_WAIT_MS));
+  if (!r.applied) return c.json({ error: 'the commit was not applied before the timeout', code: 'wait_timeout', retryable: true, ...r }, 408);
+  return c.json(r);
+}
+
+/** Commit a mount on its host now, waiting for the merge (CommitResult). */
+async function commitMountOnHost(sbx: { id: string; hostId: string | null }, m: { id: string; volumeId: string; baseCommitId: string | null }, waitMs: number): Promise<CommitResultApi> {
+  const cmdId = await enqueueHostCommand({ hostId: sbx.hostId!, sandboxId: sbx.id, op: 'volume.commit', payload: { sandboxId: sbx.id, mountId: m.id, reason: 'api' } });
+  wakeHost(sbx.hostId!);
+  const cmd = await waitForCommand(cmdId, waitMs);
+  if (!cmd) throw new VolConflict(503, 'commit_failed', 'the commit is still running; poll the mount', { retryable: true, command_id: cmdId });
+  if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
+  const r = (cmd.result ?? {}) as any;
+  const res = await hostCommitToApi(m.volumeId, r);
+  return res ?? toCommitResult({ commit_id: m.baseCommitId ?? '', outcome: 'noop', head_commit_id: (await currentHead(m.volumeId)) ?? r.headCommitId ?? '' });
+}
 
 // ── /v1/sandboxes/{id}/volumes ─────────────────────────────────────────────
 

@@ -96,6 +96,10 @@ def _bad(message: str, field: str) -> ValidationError:
     return ValidationError(0, {"field": field}, message, "bad_request")
 
 
+def _wait_path(base: str, mount_id: Optional[str]) -> str:
+    return f"{base}/mounts/{_resource_id_segment(mount_id, 'mount id')}/wait" if mount_id else f"{base}/wait"
+
+
 def _volume_segment(name_or_id: str) -> str:
     v = str(name_or_id or "")
     if not _VOLUME_ID.match(v) and not _VOLUME_NAME.match(v):
@@ -654,6 +658,32 @@ class Volume(_VolumeBase):
     def mounts(self) -> List[Dict[str, Any]]:
         """Live mounts of this volume across every sandbox."""
         return list(self._c.request("GET", f"{self._base}/mounts").get("mounts") or [])
+
+    # ── publish and wait (handoffs between sandboxes) ──
+    def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
+        """Commit every read/write mount of this volume in a running sandbox (or
+        only ``mount_id``) and wait for the merges. ``commit_id`` in the answer is
+        the head that holds them all: a reader passes it to :meth:`wait_for`."""
+        body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
+        r = self._c.request("POST", f"{self._base}/commit", json=body, timeout=70.0)
+        if r.get("head_commit_id"):
+            self._data["head_commit_id"] = r["head_commit_id"]
+        return dict(r)
+
+    def wait_for(self, commit_id: str, *, mount_id: Optional[str] = None, timeout: float = 60.0) -> Dict[str, Any]:
+        """Wait until ``mount_id`` (default: every mount in a running sandbox) shows
+        a head that holds ``commit_id``. Raises :class:`PlatinumTimeoutError` after
+        ``timeout`` seconds."""
+        path, end = _wait_path(self._base, mount_id), time.monotonic() + timeout
+        while True:
+            left = max(0.0, min(50.0, end - time.monotonic()))
+            try:
+                return dict(self._c.request("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
+            except PlatinumError as e:
+                if e.status != 408:
+                    raise
+                if time.monotonic() >= end:
+                    raise PlatinumTimeoutError(e.body, f"{commit_id} was not applied within {timeout:g} s", "wait_timeout") from None
 
     # ── temporary volumes ──
     def _start_heartbeat(self) -> None:
@@ -1231,6 +1261,25 @@ class AsyncVolume(_VolumeBase):
 
     async def mounts(self) -> List[Dict[str, Any]]:
         return list((await self._c.request("GET", f"{self._base}/mounts")).get("mounts") or [])
+
+    async def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
+        r = await self._c.request("POST", f"{self._base}/commit", json=body, timeout=70.0)
+        if r.get("head_commit_id"):
+            self._data["head_commit_id"] = r["head_commit_id"]
+        return dict(r)
+
+    async def wait_for(self, commit_id: str, *, mount_id: Optional[str] = None, timeout: float = 60.0) -> Dict[str, Any]:
+        path, end = _wait_path(self._base, mount_id), time.monotonic() + timeout
+        while True:
+            left = max(0.0, min(50.0, end - time.monotonic()))
+            try:
+                return dict(await self._c.request("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
+            except PlatinumError as e:
+                if e.status != 408:
+                    raise
+                if time.monotonic() >= end:
+                    raise PlatinumTimeoutError(e.body, f"{commit_id} was not applied within {timeout:g} s", "wait_timeout") from None
 
     def _start_heartbeat(self) -> None:
         route = f"{self._base}/heartbeat"

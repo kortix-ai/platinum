@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -26,5 +27,60 @@ func TestVolPullGateWithin(t *testing.T) {
 		t.Fatal("the gate stayed held after release")
 	} else {
 		r()
+	}
+}
+
+// A stop takes a drive mount's sync gate: a sync that yields at its next
+// chunk lets it in at once, and one that does not is cancelled after the
+// grace, so it never applies across the stop's freeze and commit.
+func TestVolStopWaitsForARunningSync(t *testing.T) {
+	const id = "vm_stopsync_test"
+	// A sync that yields between chunks.
+	syncDone := make(chan struct{})
+	release := volMountOp(id)
+	go func() {
+		defer close(syncDone)
+		for !volMountOpWanted(id) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		release()
+	}()
+	r, ok := volMountOpWithin(id, time.Second, time.Hour)
+	if !ok {
+		t.Fatal("the stop did not get the gate from a yielding sync")
+	}
+	<-syncDone
+	r()
+
+	// A sync stuck in one long step: cut after the grace.
+	ctx, cancel := context.WithCancel(context.Background())
+	volSyncMu.Lock()
+	run := &volSyncRun{sandboxID: "sbx_t", cancel: cancel}
+	volSyncRuns[id] = run
+	volSyncMu.Unlock()
+	t.Cleanup(func() { volSyncMu.Lock(); delete(volSyncRuns, id); volSyncMu.Unlock() })
+	release = volMountOp(id)
+	go func() { <-ctx.Done(); release() }()
+	start := time.Now()
+	r, ok = volMountOpWithin(id, 2*time.Second, 100*time.Millisecond)
+	if !ok {
+		t.Fatal("the stop did not get the gate once it cut the sync")
+	}
+	r()
+	if el := time.Since(start); el < 100*time.Millisecond {
+		t.Fatalf("cut before the grace (%s)", el)
+	}
+	volSyncMu.Lock()
+	cut := run.cut
+	volSyncMu.Unlock()
+	if !cut {
+		t.Fatal("the sync was not marked cut")
+	}
+
+	// A sync that will not let go: the stop gives up (no memory image).
+	release = volMountOp(id)
+	defer release()
+	if _, ok := volMountOpWithin(id, 150*time.Millisecond, time.Hour); ok {
+		t.Fatal("got a held gate")
 	}
 }

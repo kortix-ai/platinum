@@ -21,17 +21,18 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeDriveLog, volumeMounts, volumes } from '../db/schema';
-import { driveLogOn } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { commitById } from './commits';
+import { hostVolV } from './fastack';
+import { VOL_V_DRIVE_LOG } from './meta';
 import { normalizeVolPath, VolPathError } from './paths';
 import type { HostReply } from './hostApi';
 
 type Tx = any;
 
 /** Hosts from this vol_v on run volume.logapply. */
-export const DRIVE_LOG_MIN_VOL_V = 5;
+export const DRIVE_LOG_MIN_VOL_V = VOL_V_DRIVE_LOG;
 export const DRIVE_LOG_MAX_ENTRIES = 2000;
 export const DRIVE_LOG_READ_DEFAULT = 500;
 /** Rows older than this are compacted (the newest row of a volume stays). */
@@ -139,7 +140,8 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   if (m.readOnly || m.subPath || m.mountPath === '/' || v.syncMode !== 'drive' || v.deletedAt) {
     return { status: 409, body: { error: 'only a writable whole-volume drive mount keeps a change log', code: 'not_drive_writer' } };
   }
-  if (!driveLogOn(v.id)) return ok({ enabled: false });
+  // Always on for a drive volume, but only for a host that can apply it back.
+  if (await hostVolV(hostId) < DRIVE_LOG_MIN_VOL_V) return ok({ enabled: false });
   const parsed = parseAppend(body);
   if (typeof parsed === 'string') return bad(parsed);
   const { commit, entries } = parsed;
@@ -227,8 +229,8 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
  *
  * Entries after K in seq order, without contested rows or this mount's own.
  * `last` is where the cursor may move to: the newest seq read when the page
- * was full (`more` is then true), else the volume's newest seq. Served with
- * the flag off too, so a receiver can drain.
+ * was full (`more` is then true), else the volume's newest seq. Served to
+ * any mount of the volume, so a receiver can drain.
  */
 export async function hostReadDriveLog(hostId: string, mountId: string, q: { after?: string; limit?: string }): Promise<HostReply> {
   const row = await ownMount(hostId, mountId);
