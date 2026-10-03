@@ -57,7 +57,7 @@ const bench: Scenario = {
       for (const l of (await s.out('cat /tmp/tt-lat.jsonl 2>/dev/null')).split('\n').filter(Boolean)) {
         const r = JSON.parse(l);
         out[r.name.endsWith('-f') ? 'fsync' : 'plain'].push(r.ms);
-        if (process.env.GV_LAT_OUT) appendFileSync(process.env.GV_LAT_OUT, JSON.stringify({ vol: v.id, name: r.name, recv: s.id, ms: r.ms }) + '\n');
+        if (process.env.GV_LAT_OUT) appendFileSync(process.env.GV_LAT_OUT, JSON.stringify({ vol: v.id, name: r.name, recv: s.id, ms: r.ms, w: r.w }) + '\n');
       }
     }
     const seen = out.fsync.length + out.plain.length;
