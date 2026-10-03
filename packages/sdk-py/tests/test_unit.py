@@ -144,6 +144,14 @@ def test_api_url_trailing_slash():
     assert Platinum(token="t", api_url="http://a//").api_url == "http://a"
 
 
+def test_api_url_defaults_to_hosted(monkeypatch):
+    monkeypatch.delenv("PT_API_URL", raising=False)
+    monkeypatch.delenv("PLATINUM_API_URL", raising=False)
+    assert Platinum(token="t").api_url == "https://api.platinum.dev"
+    monkeypatch.setenv("PLATINUM_API_URL", "http://p/")
+    assert Platinum(token="t").api_url == "http://p"
+
+
 # ── error mapping ──────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("status,code,cls", [

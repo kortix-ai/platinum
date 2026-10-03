@@ -56,6 +56,9 @@ __all__ = [
 
 # Default per-request timeout (seconds). File bulk I/O overrides per call.
 _DEFAULT_TIMEOUT = 60.0
+# The hosted control plane, used when neither api_url nor PLATINUM_API_URL /
+# PT_API_URL names another one.
+DEFAULT_API_URL = "https://api.platinum.dev"
 
 _Bytes = Union[bytes, bytearray, str]
 
@@ -334,7 +337,8 @@ class Platinum:
         self.token = token or os.environ.get("PT_TOKEN")
         if not self.token:
             raise ValueError("Platinum(token=...) or PT_TOKEN env required")
-        self.api_url = (api_url or os.environ.get("PT_API_URL") or "http://127.0.0.1:3000").rstrip("/")
+        self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
+                        or DEFAULT_API_URL).rstrip("/")
         # No retries: httpx.Client does not retry by default, and we never wrap
         # it in a retrying transport — the no-auto-retry / no-429-retry contract.
         # follow_redirects matches fetch() in the TS SDK, so a 307/308 from the

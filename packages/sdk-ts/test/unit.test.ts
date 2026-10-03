@@ -109,12 +109,17 @@ describe('constructor', () => {
 
   test('url alias + trailing-slash strip + empty env not treated as a url', () => {
     const prev = process.env.PT_API_URL;
+    const prevP = process.env.PLATINUM_API_URL;
     try {
       expect(new Platinum({ token: 't', url: 'http://a//' }).apiUrl).toBe('http://a');
       process.env.PT_API_URL = '';
-      expect(new Platinum({ token: 't' }).apiUrl).toBe('http://127.0.0.1:3000');
+      delete process.env.PLATINUM_API_URL;
+      expect(new Platinum({ token: 't' }).apiUrl).toBe('https://api.platinum.dev');
+      process.env.PLATINUM_API_URL = 'http://p/';
+      expect(new Platinum({ token: 't' }).apiUrl).toBe('http://p');
     } finally {
       if (prev === undefined) delete process.env.PT_API_URL; else process.env.PT_API_URL = prev;
+      if (prevP === undefined) delete process.env.PLATINUM_API_URL; else process.env.PLATINUM_API_URL = prevP;
     }
   });
 });
