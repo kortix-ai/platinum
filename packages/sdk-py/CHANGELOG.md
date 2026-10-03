@@ -2,9 +2,14 @@
 
 ## 0.6.0
 
+### Changed
+- The default `api_url` is `https://api.platinum.dev` (was `http://127.0.0.1:3000`).
+  `PLATINUM_API_URL` or `PT_API_URL` still override it.
+
 ### Added
 - `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()` (published 0.5.0 did not have them).
 - `files.list_page()`: one page of a listing with its cursor and commit id.
+- `sandboxes.update(id, name=...)`: rename through the same call as `auto_resume`, as in TS.
 
 ### Fixed
 - `files.write` takes `str` or bytes-like data and raises `TypeError` for anything else

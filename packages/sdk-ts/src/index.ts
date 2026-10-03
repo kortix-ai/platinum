@@ -33,8 +33,12 @@ import { manifestFromWrangler, type WranglerConfig, type WorkerManifestInput } f
 
 import { portSegment, resourceIdSegment } from './resource-id.js';
 
+/** The hosted control plane: what a client talks to when neither the options
+ *  nor PLATINUM_API_URL / PT_API_URL name another one. */
+export const DEFAULT_API_URL = 'https://api.platinum.dev';
+
 export interface PlatinumOptions {
-  apiUrl?: string;       // default: process.env.PT_API_URL ?? 'http://127.0.0.1:3000'
+  apiUrl?: string;       // default: PLATINUM_API_URL ?? PT_API_URL ?? 'https://api.platinum.dev'
   url?: string;          // alias for apiUrl — the form the README/quickstart/docs use
   token?: string;        // API key (pt_live_…) OR admin token; falls back to PT_TOKEN env
   fetch?: typeof fetch;  // override (for tests)
@@ -843,8 +847,10 @@ export class Platinum {
     // falling back to localhost and never reaching prod. `|| undefined`
     // guards runtimes without `process` (an empty string is not nullish, so
     // `??` alone left apiUrl === '').
-    const envUrl = typeof process !== 'undefined' ? process.env?.PT_API_URL : undefined;
-    this.apiUrl = (opts.apiUrl ?? opts.url ?? (envUrl || undefined) ?? 'http://127.0.0.1:3000').replace(/\/+$/, '');
+    const envUrl = typeof process !== 'undefined'
+      ? (process.env?.PLATINUM_API_URL || process.env?.PT_API_URL)
+      : undefined;
+    this.apiUrl = (opts.apiUrl ?? opts.url ?? (envUrl || undefined) ?? DEFAULT_API_URL).replace(/\/+$/, '');
     const token = opts.token
       ?? (typeof process !== 'undefined' ? process.env?.PT_TOKEN : undefined);
     if (!token) {

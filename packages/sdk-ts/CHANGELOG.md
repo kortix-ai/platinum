@@ -2,6 +2,10 @@
 
 ## 0.8.0
 
+### Changed
+- The default API URL is `https://api.platinum.dev` (was `http://127.0.0.1:3000`).
+  `PLATINUM_API_URL` or `PT_API_URL` still override it.
+
 ### Added
 - `syncMode` on `volumes.open/create` and `volumes.setSyncMode()` (published 0.7.0 did not send it).
 - `files.listPage()`: one page of a listing with its cursor and commit id.
