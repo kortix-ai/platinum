@@ -321,3 +321,41 @@ dbTest('a merge batch that changes nothing finishes its jobs and leaves head whe
   // The gateway's retry of the same hand-off is answered the same way.
   expect(await completeMerge(hostId, body)).toEqual({ headCommitId: v.head, seq: 1 });
 });
+
+dbTest('a commit carrying removed copies is merged even with the base\'s image, never foreign-only, and the job names them', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume();
+  await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v.id}`;
+  const mount = newMountId();
+  const base = newCommitId();
+  await commit(v.id, { id: base, baseId: v.head, mountId: mount });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state) VALUES (${newMergeJobId()}, ${v.id}, ${base}, '', 'done')`;
+  const [b] = await pg`SELECT image_sha, index_sha FROM volume_commits WHERE id = ${base}`;
+  const removed = [{ path: 'docs/a.txt', vid: '01J00000000000000000000000' }];
+  const same = { volumeId: v.id, baseCommitId: base, mountId: mount, imageSha: b!.image_sha, indexSha: b!.index_sha,
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
+
+  // The same image with nothing to carry is a noop.
+  expect((await submitCommit({ ...same, commitId: newCommitId(), stats: {} })).outcome).toBe('noop');
+
+  // Carrying a removal (and claiming foreign-only), it is a side commit whose job runs.
+  const carrier = newCommitId();
+  const r = await submitCommit({ ...same, commitId: carrier, stats: { removed_copies: [...removed, { path: 7, vid: 'x' }] }, foreignOnly: true });
+  expect(r.outcome).toBe('queued');
+  const [job] = await pg`SELECT state FROM volume_merge_jobs WHERE side_commit_id = ${carrier}`;
+  expect(job!.state).not.toBe('done');
+  let payload: any = null;
+  for (let i = 0; i < 50 && !payload; i++) {
+    const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id}`;
+    payload = rows[0]?.payload ?? null;
+    if (!payload) await Bun.sleep(20);
+  }
+  const sent = (payload?.jobs ?? []).find((j: any) => j.side.commitId === carrier);
+  expect(sent?.removed).toEqual(removed);
+
+  // Head at the base with nothing queued: head lacks the copies, a noop.
+  const v2 = await volume();
+  const r2 = await submitCommit({ ...same, volumeId: v2.id, baseCommitId: v2.head, mountId: null,
+    imageSha: sha(v2.head.slice(-1)), indexSha: sha('e'), commitId: newCommitId(), stats: { removed_copies: removed } });
+  expect(r2.outcome).toBe('noop');
+});
