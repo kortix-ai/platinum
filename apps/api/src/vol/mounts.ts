@@ -718,6 +718,10 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
         notInArray(volumeMounts.state, ['unflushed'])))
       .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId });
   }
+  // A drive mount reports itself mounted while the sandbox is still
+  // starting, so that report's catch-up finds no running sandbox and the
+  // head moves it missed while stopped waited for the minute reconcile.
+  if (state === 'running') await import('./driveSync').then((d) => d.scheduleSandboxSync(sandboxId));
   for (const r of changed) notifyVol(mountKey(r.id));
   // A mount waiting on this writer to leave (waitForDepartingWriters) looks again.
   for (const v of new Set(changed.map((r) => r.volumeId))) notifyVol(headKey(v));
