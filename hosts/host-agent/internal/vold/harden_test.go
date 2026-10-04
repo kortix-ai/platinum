@@ -574,3 +574,67 @@ func TestReadOnlyViewRemembersAnUnfinishedCatchUp(t *testing.T) {
 		t.Fatalf("after the catch-up: %+v", st)
 	}
 }
+
+// goneCP is a control plane whose volume was deleted: every queued merge
+// job is failed and a new intent is refused volume_not_found.
+type goneCP struct {
+	lostCP
+	intents int
+}
+
+func (c *goneCP) AwaitHead(context.Context, string, string, time.Duration) (HeadResp, error) {
+	return HeadResp{JobState: "failed", JobError: "the volume was deleted before this merge ran"}, nil
+}
+
+func (c *goneCP) BeginIntent(context.Context, IntentReq) (Intent, error) {
+	c.intents++
+	return Intent{}, errors.New(`status=404 body={"error":"volume was deleted","code":"volume_not_found"}`)
+}
+
+// goneObjects is a store the deleted volume's commit files were purged from.
+type goneObjects struct{ ObjectStore }
+
+func (goneObjects) GetRefFile(context.Context, string, string, CommitRef, string) ([]byte, error) {
+	return nil, fs.ErrNotExist
+}
+
+// A closed mount's queued side commits on a deleted volume used to be
+// resubmitted every 10 s for ever ("begin intent: status=404 volume was
+// deleted", or "read image.json: object not found" once the volume was
+// purged), keeping the mount, its overlays and its state on the host. Both
+// answers are final: the jobs are dropped and the mount settles.
+func TestQueuedSideCommitsOfADeletedVolumeAreDropped(t *testing.T) {
+	img, idx := []byte(`{"v":1}`), []byte("PTVI index bytes of the side commit")
+	for _, purged := range []bool{false, true} {
+		m := newTestMount(t, 4*BlockSize)
+		cp := &goneCP{}
+		m.d.cfg.CP = cp
+		if purged {
+			m.d.cfg.Objects = goneObjects{}
+		} else {
+			m.d.cfg.Objects = &damagedObjects{image: img, index: idx}
+		}
+		m.st.OrgID, m.st.VolumeID = "org", "vol_gone"
+		m.st.BaseRef = CommitRef{CommitID: "vc_side", ImageSha: sum(img).String(), IndexSha: sum(idx[:12]).String(), SizeBytes: 4 * BlockSize}
+		m.st.PendingJobs = []pendingJob{{JobID: "vj_1", CommitID: "vc_1", BaseID: "vc_0"}, {JobID: "vj_2", CommitID: "vc_2", BaseID: "vc_1"}}
+		m.closed.Store(true)
+		m.st.Closed = true
+		for i := 0; i < 3 && len(m.pendingJobs()) > 0; i++ {
+			if _, err := m.settleJobs(context.Background(), CommitResult{}, false); err == nil {
+				t.Fatalf("purged=%v: settleJobs reported nothing for jobs it could not land", purged)
+			}
+		}
+		if n := len(m.pendingJobs()); n != 0 {
+			t.Fatalf("purged=%v: %d queued side commit(s) of a deleted volume left to retry for ever", purged, n)
+		}
+		if !m.settled() {
+			t.Fatalf("purged=%v: the closed mount never settles, so it is never retired", purged)
+		}
+		if !purged && cp.intents != 1 {
+			t.Fatalf("intents=%d: one refusal is enough to drop every job", cp.intents)
+		}
+		if purged && cp.intents != 0 {
+			t.Fatalf("intents=%d: nothing to resend once the image is gone", cp.intents)
+		}
+	}
+}

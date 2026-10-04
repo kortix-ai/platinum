@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -1308,16 +1309,7 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	st := m.snapshotState()
 	tags := map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "jobId": failed.JobID, "commitId": failed.CommitID}
 	if failed.Resubmits >= maxResubmits || m.d.cfg.Objects == nil {
-		err := fmt.Errorf("vold: side commit %s of mount %s could not be merged (%s); it stays in the volume history, not on head", failed.CommitID, st.MountID, why)
-		m.dropJob(failed.JobID)
-		m.noteFailure(err)
-		m.d.alert("vold.merge_abandoned", err, tags)
-		go func() {
-			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			m.report(rctx)
-		}()
-		return "", &CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: false}
+		return "", m.abandonJob(failed, why)
 	}
 	ref := st.BaseRef
 	if ref.SubPath != "" || ref.ImageSha == "" {
@@ -1335,6 +1327,12 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	files := map[string][]byte{}
 	for _, name := range []string{"image.json", "index.bin"} {
 		b, err := m.d.cfg.Objects.GetRefFile(ctx, st.OrgID, st.VolumeID, ref, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Neither S3 nor the control plane holds the image any more (the
+			// volume was deleted and purged): nothing can ever resend it, and
+			// retrying every 10 s pinned the mount and its overlays for good.
+			return "", m.abandonJob(failed, fmt.Sprintf("%s; its image %s is gone", why, name))
+		}
 		if err != nil {
 			return "", fmt.Errorf("resubmit %s: read %s: %w", failed.CommitID, name, err)
 		}
@@ -1354,12 +1352,18 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	}
 	in, err := cp.BeginIntent(ctx, IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: newID, BaseCommitID: failed.BaseID, Generation: st.Generation})
 	if err != nil {
+		if volumeGone(err) {
+			return "", m.dropVolumeGoneJobs(err)
+		}
 		return "", fmt.Errorf("resubmit %s: begin intent: %w", failed.CommitID, err)
 	}
 	resp, err := cp.SubmitCommit(ctx, CommitReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: newID, IntentID: in.IntentID,
 		BaseCommitID: failed.BaseID, SubPath: st.SubPath, ImageSha: ref.ImageSha, IndexSha: ref.IndexSha, SizeBytes: ref.SizeBytes,
 		LogicalBytes: st.LastLogical, FileCount: st.LastFiles, Generation: st.Generation})
 	if err != nil {
+		if volumeGone(err) {
+			return "", m.dropVolumeGoneJobs(err)
+		}
 		return "", fmt.Errorf("resubmit %s: submit: %w", failed.CommitID, err)
 	}
 	log.Printf("[vold] %s merge job %s failed (%s); resubmitted side commit %s as %s: %s", m.key(), failed.JobID, why, failed.CommitID, newID, resp.Outcome)
@@ -1384,6 +1388,39 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	m.stMu.Unlock()
 	// The head CAS finished the intent: nothing to release.
 	return resp.MergeJobID, nil
+}
+
+// abandonJob gives up on a side commit that cannot be merged: it stays in
+// the volume history (when it is still there), not on head.
+func (m *Mount) abandonJob(failed pendingJob, why string) error {
+	st := m.snapshotState()
+	tags := map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "jobId": failed.JobID, "commitId": failed.CommitID}
+	err := fmt.Errorf("vold: side commit %s of mount %s could not be merged (%s); it stays in the volume history, not on head", failed.CommitID, st.MountID, why)
+	m.dropJob(failed.JobID)
+	m.noteFailure(err)
+	m.d.alert("vold.merge_abandoned", err, tags)
+	go func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		m.report(rctx)
+	}()
+	return &CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: false}
+}
+
+// dropVolumeGoneJobs drops every queued side commit of a mount whose volume
+// the control plane deleted (404 volume_not_found): none of them has a head
+// to land on, ever. Resubmitted every 10 s, they kept the closed mount, its
+// overlays and its state on the host for good.
+func (m *Mount) dropVolumeGoneJobs(cause error) error {
+	st := m.snapshotState()
+	m.stMu.Lock()
+	n := len(m.st.PendingJobs)
+	m.st.PendingJobs = nil
+	_ = m.saveStateLocked()
+	m.stMu.Unlock()
+	err := fmt.Errorf("volume %s was deleted; %d queued side commit(s) of mount %s generation %d are dropped: %w", st.VolumeID, n, st.MountID, st.Generation, cause)
+	m.d.alert("vold.mount_dropped", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+	return &CodedError{Code: "volume_not_found", Msg: err.Error(), Retryable: false}
 }
 
 func (m *Mount) snapshotState() mountState {
