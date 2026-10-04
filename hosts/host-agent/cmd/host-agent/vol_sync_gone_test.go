@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -298,5 +299,69 @@ func TestVolDropDirTimes(t *testing.T) {
 	want := []string{"mode", "k", "k/sub", "k/sub/new.txt", "new", "gone", "was-file"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("kept %v, want %v", got, want)
+	}
+}
+
+// Head's folder removals are recorded as head's before the guest removes
+// them, as files are: unrecorded, the next commit sent an emptied folder's
+// rmdir as this mount's own, and it could remove the folder another writer
+// had made again.
+func TestVolSyncRecordsHeadsFolderRemovalsFirst(t *testing.T) {
+	ctx := context.Background()
+	dir := func(s string) *volimg.Entry {
+		e := &volimg.Entry{Type: volimg.TypeDir}
+		copy(e.Vid[:], s)
+		return e
+	}
+	var dels []volimg.Change
+	for i := 0; i < volSyncYieldEvery+2; i++ {
+		dels = append(dels, volimg.Change{Path: fmt.Sprintf("d%02d", i), Del: true, B: dir(fmt.Sprint(i))})
+	}
+	var seq []string
+	recorded := map[string]string{}
+	record := func(_ context.Context, gone []vold.AdoptEntry) error {
+		for _, a := range gone {
+			if !a.Gone {
+				t.Fatalf("%s recorded as a copy", a.Path)
+			}
+			recorded[a.Path] = a.Vid
+			seq = append(seq, "record "+a.Path)
+		}
+		return nil
+	}
+	decide := func(ch volimg.Change) (bool, bool) {
+		switch ch.Path {
+		case "d01":
+			return false, true // the guest's newer work
+		case "d02":
+			return false, false // the log's, for the next sync
+		}
+		return true, false
+	}
+	rm := func(_ context.Context, ch volimg.Change) error {
+		if _, ok := recorded[ch.Path]; !ok {
+			t.Fatalf("%s removed before its record", ch.Path)
+		}
+		seq = append(seq, "rm "+ch.Path)
+		if ch.Path == "d03" {
+			return errors.New("directory not empty")
+		}
+		return nil
+	}
+	yields := 0
+	a, k, err := volSyncRemoveDirs(ctx, dels, decide, record, rm, func() { yields++ })
+	if err != nil || a != len(dels)-3 || k != 2 || yields != 1 {
+		t.Fatalf("applied %d kept %d yields %d err %v", a, k, yields, err)
+	}
+	if _, ok := recorded["d01"]; ok || recorded["d00"] != volimg.VidString(dels[0].B.Vid) {
+		t.Fatalf("records %v", recorded)
+	}
+	// A refused record removes nothing.
+	n := 0
+	_, _, err = volSyncRemoveDirs(ctx, dels, func(volimg.Change) (bool, bool) { return true, false },
+		func(context.Context, []vold.AdoptEntry) error { return errors.New("vold down") },
+		func(context.Context, volimg.Change) error { n++; return nil }, func() {})
+	if err == nil || n != 0 {
+		t.Fatalf("err %v, %d removed unrecorded", err, n)
 	}
 }

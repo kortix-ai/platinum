@@ -604,28 +604,33 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		} else {
 			applied, kept = applied+a, kept+k
 		}
-		for k, ch := range dels {
-			local := locals[ch.Path]
-			if !local.exists || (!local.isDir && local.raw != "") {
-				continue // absent, or a file the batch above decided
+		var rest []volimg.Change // folders and links: one at a time
+		for _, ch := range dels {
+			if local := locals[ch.Path]; local.exists && (local.isDir || local.raw == "") {
+				rest = append(rest, ch)
 			}
-			if k > 0 && k%volSyncYieldEvery == 0 {
-				yield()
-			}
+		}
+		decide := func(ch volimg.Change) (drop, keep bool) {
 			if touched(ch.Path) {
-				continue
+				return false, false
 			}
-			if !local.matches(ch.B) {
-				kept++ // changed here since the commit: the user's newer work stays
-				continue
+			if !locals[ch.Path].matches(ch.B) {
+				return false, true // changed here since the commit: the user's newer work stays
 			}
-			if err := g.remove(ctx, ch.Path, ch.B.Type == volimg.TypeDir); err != nil {
+			return true, false
+		}
+		rm := func(ctx context.Context, ch volimg.Change) error {
+			err := g.remove(ctx, ch.Path, ch.B.Type == volimg.TypeDir)
+			if err != nil {
 				// A directory that gained files here keeps them.
 				log.Printf("[host-agent] %s: sync %s: keep %s: %v", sandboxID, mountID, ch.Path, err)
-				kept++
-				continue
 			}
-			applied++
+			return err
+		}
+		if a, k, err := volSyncRemoveDirs(ctx, rest, decide, record, rm, yield); err != nil {
+			return err
+		} else {
+			applied, kept = applied+a, kept+k
 		}
 		sh.off()
 		return nil
@@ -1874,6 +1879,56 @@ func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []vo
 			applied++
 		} else {
 			kept++
+		}
+	}
+	return applied, kept, nil
+}
+
+// volSyncRemoveDirs removes the folders (and links) head deleted, a chunk
+// at a time with a yield between chunks, each chunk recorded as head's
+// (Gone, head's vid) with record first, as volSyncRemoveFiles does for
+// files. Unrecorded, a commit after the removal read an emptied folder's
+// rmdir as this mount's own and the change log sent it on, where it could
+// remove the folder another writer had made again since. decide says
+// whether a path goes (drop), or stays as the guest's newer work (keep); a
+// removal the guest refuses (a folder that gained files here) is kept, and
+// its record settles with the guest's own change of the path.
+func volSyncRemoveDirs(ctx context.Context, dels []volimg.Change, decide func(volimg.Change) (drop, keep bool),
+	record func(context.Context, []vold.AdoptEntry) error, rm func(context.Context, volimg.Change) error,
+	yield func()) (applied, kept int, err error) {
+	for i := 0; i < len(dels); i += volSyncYieldEvery {
+		if i > 0 {
+			yield()
+		}
+		var chunk []volimg.Change
+		for _, ch := range dels[i:min(i+volSyncYieldEvery, len(dels))] {
+			switch g, k := decide(ch); {
+			case g:
+				chunk = append(chunk, ch)
+			case k:
+				kept++
+			}
+		}
+		if len(chunk) == 0 {
+			continue
+		}
+		if record != nil {
+			gone := make([]vold.AdoptEntry, 0, len(chunk))
+			for _, ch := range chunk {
+				if ch.B != nil {
+					gone = append(gone, vold.AdoptEntry{Path: ch.Path, Vid: volimg.VidString(ch.B.Vid), Gone: true})
+				}
+			}
+			if err := record(ctx, gone); err != nil {
+				return applied, kept, fmt.Errorf("sync: adopt: %w", err)
+			}
+		}
+		for _, ch := range chunk {
+			if rm(ctx, ch) != nil {
+				kept++
+				continue
+			}
+			applied++
 		}
 	}
 	return applied, kept, nil
