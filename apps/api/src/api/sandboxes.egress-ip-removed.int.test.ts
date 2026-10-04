@@ -5,6 +5,7 @@ import { authenticateRequest } from '../auth';
 import { DB_READY, intPg } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
+import { generateOpenApi } from '../openapi/generate';
 
 let pg: ReturnType<typeof intPg>;
 let owner = '', other = '', template = '', host = '', movedHost = '', sandbox = '';
@@ -21,7 +22,7 @@ async function key(orgId: string): Promise<string> {
 }
 
 beforeAll(async () => {
-  if (!DB_READY) throw new Error('The egress address contract requires a migrated test database');
+  if (!DB_READY) throw new Error('The endpoint removal requires a migrated test database');
   pg = intPg();
   owner = await makeOrg(pg);
   other = await makeOrg(pg);
@@ -63,63 +64,21 @@ function address(token?: string) {
   });
 }
 
-test('the owner receives the host network address through real HTTP and bearer authentication', async () => {
+test('the removed endpoint returns 404 without a host address to an authenticated owner', async () => {
   const response = await address(ownerToken);
-  expect(response.status).toBe(200);
-  expect(response.headers.get('cache-control')).toBe('no-store');
-  expect(await response.json()).toEqual({ ip: '198.51.100.21' });
+  expect(response.status).toBe(404);
+  const body = await response.text();
+  expect(body).not.toContain('198.51.100.21');
+  expect(body).not.toContain('198.51.100.22');
 });
 
-test('another organization and an anonymous caller cannot read the address', async () => {
-  const other = await address(otherToken);
-  expect(other.status).toBe(404);
-  expect(other.headers.get('cache-control')).toBe('no-store');
+test('the removed endpoint stays absent for another organization and preserves authentication', async () => {
+  expect((await address(otherToken)).status).toBe(404);
   expect((await address()).status).toBe(401);
 });
 
-test('sandbox metadata and caller headers cannot replace the host network address', async () => {
-  await pg`UPDATE sandboxes SET metadata = '{"egress_ip":"192.0.2.9"}'::jsonb WHERE id = ${sandbox}`;
-  const response = await fetch(`http://127.0.0.1:${server.port}/v1/sandboxes/${sandbox}/egress-ip`, {
-    headers: { authorization: `Bearer ${ownerToken}`, 'cf-connecting-ip': '192.0.2.9', 'x-forwarded-for': '192.0.2.9' },
-  });
-  expect(response.status).toBe(200);
-  expect(await response.json()).toEqual({ ip: '198.51.100.21' });
-});
-
-test('a host move returns the current host address', async () => {
-  try {
-    await pg`UPDATE sandboxes SET host_id = ${movedHost} WHERE id = ${sandbox}`;
-    expect(await (await address(ownerToken)).json()).toEqual({ ip: '198.51.100.22' });
-  } finally {
-    await pg`UPDATE sandboxes SET host_id = ${host} WHERE id = ${sandbox}`;
-  }
-});
-
-test('an unavailable host address fails closed', async () => {
-  try {
-    for (const ip of ['', 'invalid-address']) {
-      await pg`UPDATE hosts SET public_ip = ${ip} WHERE id = ${host}`;
-      const response = await address(ownerToken);
-      expect(response.status).toBe(503);
-      expect(response.headers.get('cache-control')).toBe('no-store');
-      expect(await response.json()).toMatchObject({ code: 'egress_ip_unavailable' });
-    }
-  } finally {
-    await pg`UPDATE hosts SET public_ip = '198.51.100.21' WHERE id = ${host}`;
-  }
-});
-
-test('a stopped or deleted sandbox cannot provide network proof', async () => {
-  try {
-    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sandbox}`;
-    const stopped = await address(ownerToken);
-    expect(stopped.status).toBe(409);
-    expect(stopped.headers.get('cache-control')).toBe('no-store');
-    await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${sandbox}`;
-    const deleted = await address(ownerToken);
-    expect(deleted.status).toBe(404);
-    expect(deleted.headers.get('cache-control')).toBe('no-store');
-  } finally {
-    await pg`UPDATE sandboxes SET state = 'running', deleted_at = null WHERE id = ${sandbox}`;
-  }
+test('the removed endpoint is absent from the live OpenAPI contract', () => {
+  const app = new Hono().route('/v1/sandboxes', sandboxesRoute);
+  expect((generateOpenApi(app) as { paths: Record<string, unknown> }).paths)
+    .not.toHaveProperty('/v1/sandboxes/{id}/egress-ip');
 });

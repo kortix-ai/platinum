@@ -6,19 +6,6 @@ description: Expose sandbox ports with signed preview URLs, revoke access, and f
 
 Networking controls traffic in and out of a sandbox. Expose ports through signed preview URLs. Filter outbound traffic per sandbox by address or hostname, and add headers to outbound requests.
 
-## Read the sandbox egress address
-
-`GET /v1/sandboxes/:id/egress-ip` returns `{"ip":"198.51.100.21"}` for a running sandbox in the caller's organization. The address comes from the current host inventory. Guest files, guest commands, sandbox metadata, and request headers cannot supply it.
-
-The endpoint returns `404` for an unknown, deleted, or other organization's sandbox. It returns `409` for a stopped sandbox and `503` when the host address is unavailable. Host migration changes the returned address. Responses use `Cache-Control: no-store`.
-
-This address identifies a network exit. Multiple sandboxes can share that exit. Continue to authenticate and authorize each request with its session credential.
-
-```curl
-curl "$PT_API_URL/v1/sandboxes/$ID/egress-ip" \
-  -H "Authorization: Bearer $PT_TOKEN"
-```
-
 ## Expose ports at create
 
 `expose` accepts up to 8 ports. Ports open when the sandbox reaches `running`.
