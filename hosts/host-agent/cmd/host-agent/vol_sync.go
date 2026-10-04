@@ -75,6 +75,14 @@ const volSyncMaxPasses = 3
 // mount's last commit, which a sync's own writes may not be in yet.)
 var volSynced sync.Map // mountID -> map[string]volSyncedFile
 
+// volOwnCopy reports whether the guest holds exactly the copy an earlier sync
+// (or change-log batch) wrote at p, untouched since: same stat line as right
+// after its rename.
+func volOwnCopy(done map[string]volSyncedFile, p string, l volLocal) bool {
+	d, ok := done[p]
+	return ok && l.exists && !l.isDir && l.raw != "" && d.raw == l.raw
+}
+
 // volSyncHolds names each sync's commit hold, so one ending releases its own.
 var volSyncHolds atomic.Uint64
 
@@ -292,7 +300,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}()
 	steps := newVolSteps()
 	var applied, conflicts, kept int
-	behind := 0 // SQLite databases left at the guest's version
+	behind := 0 // SQLite databases left at the guest's version, and earlier copies not yet committed
 	start, partial := time.Now(), false
 	defer func() {
 		more := ""
@@ -591,6 +599,8 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			local := locals[ch.Path]
 			if local.exists && local.matches(ch.B) && !local.isDir && local.raw != "" && !touched(ch.Path) {
 				fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.raw})
+			} else if local.exists && volOwnCopy(done, ch.Path, local) {
+				behind++ // as for a write: an earlier sync's copy, not yet committed
 			}
 		}
 		var record func(context.Context, []vold.AdoptEntry) error
@@ -670,6 +680,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			// stays for its next commit and the merge.
 			if !local.isDir || e.Type != volimg.TypeDir {
 				kept++
+			}
+			if volOwnCopy(done, ch.Path, local) {
+				// Not the guest's change: an earlier sync's copy of an older
+				// head, which the commit does not hold yet. Its merge
+				// would not move head, so nothing else would bring this
+				// path there: the mount stays behind and syncs again.
+				behind++
 			}
 			continue
 		}
