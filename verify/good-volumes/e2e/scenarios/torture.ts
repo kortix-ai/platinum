@@ -272,7 +272,7 @@ for d in range(200):
 
     // hot files: head and each copy hold a version someone wrote
     const written = new Set<string>();
-    for (const m of writers) for (const l of (await m.s.out('cat /tmp/tt-hot.jsonl 2>/dev/null')).split('\n').filter(Boolean)) written.add(JSON.parse(l).sha);
+    for (const m of writers.filter((x) => !lost.has(x.me))) for (const l of (await m.s.out('cat /tmp/tt-hot.jsonl 2>/dev/null || true')).split('\n').filter(Boolean)) written.add(JSON.parse(l).sha);
     const hotShas = (await w0.s.out(`cd /d && for f in shared/hot-* sub-area/shared/hot-*; do if [ -f "$f" ]; then sha256sum "$f"; fi; done`)).split('\n').filter(Boolean);
     const foreign = hotShas.filter((l) => !written.has(l.slice(0, 64)));
     if (lost.size) ctx.log(`   hot files: ${lost.size} writer(s) lost their log of versions; the foreign-version check is skipped`);
