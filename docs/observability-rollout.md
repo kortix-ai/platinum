@@ -48,7 +48,7 @@ Alert-cron (CP `/etc/platinum/alert.env`, `0600`):
 | `PT_ALERT_QUEUE_BACKLOG_MIN` | `2` | pending command unpicked this long → warning |
 | `PT_ALERT_FAILED_WINDOW_MIN` / `PT_ALERT_FAILED_COUNT` | `5` / `5` | ≥N failed commands in the window → warning |
 | `PT_ALERT_DISK_FULL_PCT` | `90` | `ready` host at ≥N% disk allocation → warning |
-| `PT_ONFAILURE_URL` | *(unset → off)* | Slack/webhook for the alert-cron unit entering `failed` |
+| `PT_ONFAILURE_URL` | lane profile (`/etc/platinum.env`); `alert.env` may override | Slack/webhook for the alert-cron or cas-gc unit entering `failed`. Never leave an empty line in `alert.env`: it loads later and blanks the profile's value |
 
 ### "Nothing is wrong" vs "nothing was measured"
 

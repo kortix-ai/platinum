@@ -333,11 +333,17 @@ grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=8' >> /etc/
 # Domain-alert cron (Layer 3). Install the service+timer and enable it — without
 # this the alert-cron ships inert. Seed /etc/platinum/alert.env (dry-run until an
 # operator sets PT_ALERT_WEBHOOK_URL). Idempotent; runs alert-cron.ts every 2 min.
+#
+# PT_ONFAILURE_URL is NOT seeded: the failure-alert units read it from the lane
+# profile, and an empty line in alert.env, loaded later, would blank it. Older
+# bundles seeded one (the us-east CP still had it on 2026-10-04), so an empty
+# line is removed; a value an operator set stays.
 install -m 0644 /opt/platinum/infra/systemd/platinum-alert-cron.service \
   /opt/platinum/infra/systemd/platinum-alert-cron.timer \
   /opt/platinum/infra/systemd/platinum-alert-cron-alert.service /etc/systemd/system/
 install -d -m 0755 /etc/platinum
-[ -f /etc/platinum/alert.env ] || { printf 'PT_ALERT_WEBHOOK_URL=\nPT_ONFAILURE_URL=\n' > /etc/platinum/alert.env; chmod 0600 /etc/platinum/alert.env; }
+[ -f /etc/platinum/alert.env ] || { printf 'PT_ALERT_WEBHOOK_URL=\n' > /etc/platinum/alert.env; chmod 0600 /etc/platinum/alert.env; }
+sed -i '/^PT_ONFAILURE_URL=$/d' /etc/platinum/alert.env
 systemctl daemon-reload
 systemctl enable --now platinum-alert-cron.timer
 
