@@ -449,11 +449,12 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return res, err
 	}
 	// A background commit looks at the active epoch as it stands. An explicit
-	// one must not: whatever the guest wrote may still sit in its page cache,
-	// and only the freeze inside freezeSwitch writes it back.
+	// one, and a drive sync's, must not: whatever the guest wrote may still
+	// sit in its page cache, and only the guest sync or the freeze inside
+	// freezeSwitch writes it back.
 	// A clean device may still owe a removed copy (carrierWanted): only a
 	// guest sync or freeze can say it is clean as of now.
-	if !o.explicit() && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
+	if !o.syncsGuest() && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
 		return res, nil
 	}
 	t0 := time.Now()
@@ -1680,7 +1681,7 @@ func (m *Mount) loop() {
 		case len(waiters) > 0 && (now.After(lastStart.Add(minInterval())) || anyFinal(waiters)):
 			due, reason = true, waiters[0].opts.Reason
 			for _, w := range waiters {
-				if w.opts.explicit() {
+				if w.opts.explicit() || w.opts.syncsGuest() && !(CommitOpts{Reason: reason}).syncsGuest() {
 					reason = w.opts.Reason
 				}
 				o.NoFreeze = o.NoFreeze || w.opts.NoFreeze
@@ -1849,6 +1850,18 @@ func (o CommitOpts) explicit() bool {
 		return true
 	}
 	return false
+}
+
+// syncsGuest reports whether the commit must hold what the guest wrote up to
+// now, page cache included, even when the device looks clean: an explicit
+// one, and a drive sync's. The sync diffs from it, and the copies its
+// previous pass renamed in moments ago can still sit only in the guest's
+// page cache (a rename reaches the device with the guest's next journal
+// commit). Answered with the older base, the next pass read those copies as
+// the guest's own changes, kept them, and reported the mount at head with
+// an older version of the files.
+func (o CommitOpts) syncsGuest() bool {
+	return o.explicit() || o.Reason == "sync"
 }
 
 // activeClean reports whether the active epoch holds nothing to commit. With
