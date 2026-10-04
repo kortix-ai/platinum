@@ -92,11 +92,13 @@ async function converge(ctx: Ctx, ms: Mnt[], what: string, fails: string[]): Pro
       ctx.log(`   FAIL ${what}: not converged: ${last}`);
       // Name the entries behind a small difference (a few files), to tell a
       // straggler from a stuck path.
-      for (const m of ms.filter((x) => x.kind === 'rw' && trees[x.me].digest !== trees[ref.me].digest)) {
-        const tops = Object.keys({ ...trees[ref.me].top, ...trees[m.me].top }).filter((k) => trees[ref.me].top[k] !== trees[m.me].top[k]);
+      for (const m of ms.filter((x) => x.kind !== 'sub')) {
+        const [d, tk] = m.kind === 'ro' ? ['vdigest', 'vtop'] as const : ['digest', 'top'] as const;
+        if (trees[m.me][d] === trees[ref.me][d]) continue;
+        const tops = Object.keys({ ...trees[ref.me][tk], ...trees[m.me][tk] }).filter((k) => trees[ref.me][tk][k] !== trees[m.me][tk][k]);
         if (Math.abs(trees[m.me].n - trees[ref.me].n) > 20 || tops.length > 2) continue;
         for (const top of tops) {
-          const ls = async (x: Mnt) => new Set((await x.s.out(`cd ${x.root} && find ${top} -printf '%p %s %y\\n' 2>/dev/null | sort || true`)).split('\n').filter(Boolean));
+          const ls = async (x: Mnt) => new Set((await x.s.out(`cd ${x.root} && { find ${top} ! -type f -printf '%p %y %m %l\\n'; find ${top} -type f -printf '%p %m ' -exec sh -c 'md5sum < "$1" | cut -c1-12' _ {} \\; ; } 2>/dev/null | sort || true`)).split('\n').filter(Boolean));
           const [a, b] = await Promise.all([ls(ref), ls(m)]);
           ctx.log(`   ${m.me} vs ${ref.me} in ${top}: only here ${JSON.stringify([...b].filter((x) => !a.has(x)).slice(0, 10))}, only there ${JSON.stringify([...a].filter((x) => !b.has(x)).slice(0, 10))}`);
         }
