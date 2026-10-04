@@ -346,16 +346,8 @@ class Platinum:
         self._http = httpx.Client(timeout=timeout, follow_redirects=True,
                                   headers={"authorization": f"Bearer {self.token}"},
                                   transport=transport)
-        self.sandboxes = _Sandboxes(self)
-        self.templates = _Templates(self)
-        self.workers = _Workers(self)
-        self.regions = _Regions(self)
-        self.health = _Health(self)
-        self.webhooks = _Webhooks(self)
-        self.secrets = _Secrets(self)
-        #: Volumes: named, versioned filesystems you mount into sandboxes or
-        #: reach directly with ``vol.files``. See :class:`Volume`.
-        self.volumes = _Volumes(self)
+        self._origins: dict[str, "Platinum"] = {}
+        self._bind_namespaces()
 
     def _for_origin(self, origin: Optional[str]) -> "Platinum":
         """This client, addressed at another API origin. Same token, same HTTP
@@ -367,9 +359,31 @@ class Platinum:
         o = (origin or "").strip().rstrip("/")
         if not o or o == self.api_url:
             return self
-        pinned = copy.copy(self)
-        pinned.api_url = o
+        pinned = self._origins.get(o)
+        if pinned is None:
+            # Shares the HTTP session (token, transport, timeouts) and the
+            # per-origin cache. copy.copy alone kept every namespace bound to
+            # THIS client, so refresh/wait_state/delete on a regional handle
+            # still went to the global endpoint.
+            pinned = copy.copy(self)
+            pinned.api_url = o
+            pinned._bind_namespaces()
+            self._origins[o] = pinned
         return pinned
+
+    def _bind_namespaces(self) -> None:
+        # The namespaces hold the client they were built with, so a client
+        # addressed at another origin needs its own (see _for_origin).
+        self.sandboxes = _Sandboxes(self)
+        self.templates = _Templates(self)
+        self.workers = _Workers(self)
+        self.regions = _Regions(self)
+        self.health = _Health(self)
+        self.webhooks = _Webhooks(self)
+        self.secrets = _Secrets(self)
+        #: Volumes: named, versioned filesystems you mount into sandboxes or
+        #: reach directly with ``vol.files``. See :class:`Volume`.
+        self.volumes = _Volumes(self)
 
     def __enter__(self) -> "Platinum":
         return self

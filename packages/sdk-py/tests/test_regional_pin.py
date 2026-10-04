@@ -122,3 +122,63 @@ def test_pause_waits_until_settled():
     sbx.pause()
     assert len(gets) == 2
     assert sbx.wait_state("paused", timeout=1)["state"] == "stopped"
+
+
+def _lifecycle_handler(calls):
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.scheme}://{request.url.host}{request.url.path}")
+        if request.url.path.endswith("/exec"):
+            return httpx.Response(200, json={"result": {"stdout": "hi", "exit_code": 0}})
+        return httpx.Response(200, json=_row(api_url=US))
+    return handler
+
+
+_LIFECYCLE = [
+    "GET http://apex/v1/sandboxes/sbx_01",
+    f"GET {US}/v1/sandboxes/sbx_01",
+    f"GET {US}/v1/sandboxes/sbx_01",
+    f"POST {US}/v1/sandboxes/sbx_01/exec",
+    f"DELETE {US}/v1/sandboxes/sbx_01",
+]
+
+
+def test_every_call_through_the_handle_reaches_the_owning_region():
+    # _for_origin used to return copy.copy(self), whose namespaces (sandboxes,
+    # templates, volumes, ...) were still bound to the ORIGINAL client, so
+    # refresh / wait_running / wait_state / delete went to the global endpoint:
+    # +120-200 ms per call for a US sandbox (measured on prod 2026-10-04).
+    calls = []
+    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(_lifecycle_handler(calls)))
+    sbx = dn.sandboxes.connect("sbx_01")
+    sbx.refresh()
+    sbx.wait_running(timeout=1)
+    sbx.exec("echo hi")
+    sbx.delete()
+    assert calls == _LIFECYCLE
+    assert sbx._c.sandboxes._c is sbx._c
+    assert dn.api_url == "http://apex"
+
+
+def test_async_every_call_through_the_handle_reaches_the_owning_region():
+    calls = []
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://apex",
+                                 transport=httpx.MockTransport(_lifecycle_handler(calls))) as dn:
+            sbx = await dn.sandboxes.connect("sbx_01")
+            await sbx.refresh()
+            await sbx.wait_running(timeout=1)
+            await sbx.exec("echo hi")
+            await sbx.delete()
+            assert sbx._c.sandboxes._c is sbx._c
+
+    asyncio.run(go())
+    assert calls == _LIFECYCLE
+
+
+def test_one_pinned_client_per_origin():
+    handler, _ = _recording(api_url=US)
+    dn = Platinum(token="tok", api_url="http://apex", transport=httpx.MockTransport(handler))
+    a = dn.sandboxes.create(template="t")
+    b = dn.sandboxes.connect("sbx_01")
+    assert a._c is b._c
