@@ -323,6 +323,15 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true));
       if (!settled) out.unsettled = true;
     }
+    if (row.m.pinnedCommitId) {
+      // A pinned mount's "head" is its own commit: a pull (after a resume,
+      // say) finds the device already serving it and changes nothing.
+      const { pinnedRefFor } = await import('./mounts');
+      const pinned = await pinnedRefFor(row.m);
+      if (!pinned) return { status: 404, body: { error: 'the pinned commit of this mount is gone', code: 'volume_not_found' } };
+      out.head = pinned.ref;
+      return ok(out);
+    }
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, row.v.id)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };

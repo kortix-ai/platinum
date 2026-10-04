@@ -6,11 +6,11 @@
 import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
+import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { resolveVolume, LIVE_MOUNT_STATES } from './service';
+import { resolveRef, resolveVolume, LIVE_MOUNT_STATES } from './service';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
@@ -25,7 +25,17 @@ export const MAX_MOUNTS_PER_SANDBOX = 8;
 
 // ── the create-time `volumes` field ───────────────────────────────────────
 
-export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string };
+/** `ref` (a tag or commit id) pins a read-only mount to that commit instead of the head. */
+export type MountSpec = { mountPath: string; volume: string; readOnly: boolean; subdir: string; ref?: string };
+
+/** A pinned mount's ref: read-only only, since a writer always works on the head. */
+export function mountRef(raw: unknown, readOnly: boolean, field: string): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || raw.length > 128) throw new VolPathError(`${field} must be a tag name or commit id`);
+  if (raw.toLowerCase() === 'head') return undefined;
+  if (!readOnly) throw new VolPathError(`${field} needs a read-only mount; a read/write mount always opens at the head`);
+  return raw;
+}
 
 /**
  * Mounting a volume reaches its data, so a scoped key needs a volumes scope
@@ -59,13 +69,15 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
       if (typeof volume !== 'string' || !volume) throw new VolPathError('volumes[].volume_id is required');
       const mode = e.mode ?? 'rw';
       if (mode !== 'rw' && mode !== 'ro') throw new VolPathError('volumes[].mode must be "rw" or "ro"');
-      specs.push({ mountPath: e.mount_path, volume, readOnly: mode === 'ro' || boolField(e.read_only, 'volumes[].read_only'), subdir: e.subpath ?? e.subdir ?? '' });
+      const readOnly = mode === 'ro' || boolField(e.read_only, 'volumes[].read_only');
+      specs.push({ mountPath: e.mount_path, volume, readOnly, subdir: e.subpath ?? e.subdir ?? '', ref: mountRef(e.ref, readOnly, 'volumes[].ref') });
     }
   } else if (typeof raw === 'object') {
     for (const [mountPath, e] of Object.entries(raw as Record<string, any>)) {
       const v = typeof e === 'string' ? { volume: e } : e;
       if (!v || typeof v !== 'object' || typeof v.volume !== 'string' || !v.volume) throw new VolPathError(`volumes["${mountPath}"].volume is required`);
-      specs.push({ mountPath, volume: v.volume, readOnly: boolField(v.read_only, `volumes["${mountPath}"].read_only`), subdir: v.subdir ?? '' });
+      const readOnly = boolField(v.read_only, `volumes["${mountPath}"].read_only`);
+      specs.push({ mountPath, volume: v.volume, readOnly, subdir: v.subdir ?? '', ref: mountRef(v.ref, readOnly, `volumes["${mountPath}"].ref`) });
     }
   } else {
     throw new VolPathError('volumes must be an object keyed by mount path');
@@ -94,6 +106,8 @@ export type PreparedMount = {
   commit: CommitRef;
   /** The plain volume commit the mount's changes are computed against. */
   baseCommitId: string;
+  /** Set for a mount opened at a tag or commit: it stays there for its whole life. */
+  pinnedCommitId?: string;
 };
 
 export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
@@ -173,6 +187,10 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
   for (const s of specs) {
     let vol = await resolveVolume(orgId, s.volume);
     if (!vol) throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
+    if (s.ref) {
+      out.push(await preparePinned(vol, s, opts.subimageWaitMs));
+      continue;
+    }
     // The head is read below: let a writer that is leaving land first, then
     // re-read the volume whether or not there was anything to wait for. A
     // departing writer can land between the read above and the check, which
@@ -199,6 +217,27 @@ export async function prepareMounts(orgId: string, specs: MountSpec[], opts: { s
     out.push({ vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit, baseCommitId: head.id });
   }
   return out;
+}
+
+/**
+ * A read-only mount at a tag or commit. Nothing writes through it, so there is
+ * no departing writer to wait for; a drive-mode volume is refused because its
+ * read-only views are caught up with the head file by file.
+ */
+async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: number): Promise<PreparedMount> {
+  if (vol.syncMode === 'drive') throw new VolConflict(409, 'conflict', `volume ${vol.name} syncs as a drive; mount its head instead of a ref`);
+  const c = await resolveRef(vol, s.ref);
+  if (!c) throw new VolConflict(404, 'ref_not_found', `${s.ref} is not a tag or commit of volume ${vol.name}`, { volume: vol.name, ref: s.ref });
+  if (c.subPath) throw new VolConflict(409, 'conflict', `commit ${c.id} holds only a sub_path mount's subdirectory; mount a tag or a commit of the whole volume`);
+  // An expired commit is still whole until it is purged: a mount pins it again.
+  if (c.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(eq(volumeCommits.id, c.id));
+  let commit: CommitRef = refOf(c);
+  if (s.subdir) {
+    const derived = await ensureSubimage(vol, c, s.subdir, subimageWaitMs);
+    if (!derived) throw new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 });
+    commit = derived;
+  }
+  return { vol, mountPath: s.mountPath, readOnly: true, subPath: s.subdir, commit, baseCommitId: c.id, pinnedCommitId: c.id };
 }
 
 /** How long a new mount waits for a departing writer's last commit to reach the head. */
@@ -304,6 +343,7 @@ export async function insertMountRows(tx: Tx, sandboxId: string, orgId: string, 
   return tx.insert(volumeMounts).values(prepared.map((p) => ({
     id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
     readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
+    pinnedCommitId: p.pinnedCommitId ?? null,
   }))).returning();
 }
 
@@ -512,6 +552,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
 /** What a new generation of this mount opens at: the head (its derived image for a sub_path mount), and the base it diffs against. */
 async function headRefFor(row: MountRow, ex: Tx): Promise<{ ref: CommitRef; base: string } | null> {
   const [vol] = await ex.select().from(volumes).where(eq(volumes.id, row.volumeId)).limit(1);
+  if (row.pinnedCommitId) return pinnedRefFor(row, ex);
   if (!vol?.headCommitId) return null;
   const head = await commitById(vol.headCommitId, ex);
   if (!head) return null;
@@ -524,6 +565,15 @@ async function headRefFor(row: MountRow, ex: Tx): Promise<{ ref: CommitRef; base
   if (!row.mountedCommitId) return null;
   const last = await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
   return last ? { ref: last, base: row.mountedCommitId } : null;
+}
+
+/** A pinned mount's image: its own commit (the derived image for a sub_path mount), never the head. */
+export async function pinnedRefFor(row: MountRow, ex: Tx = db): Promise<{ ref: CommitRef; base: string } | null> {
+  const c = row.pinnedCommitId ? await commitById(row.pinnedCommitId, ex) : null;
+  if (!c || c.purgedAt) return null;
+  if (!row.subPath) return { ref: refOf(c), base: c.id };
+  const derived = await subimageOf(row.volumeId, c.id, row.subPath, ex);
+  return derived ? { ref: derived, base: c.id } : null;
 }
 
 /**
@@ -584,7 +634,7 @@ export function serializeMount(m: MountRow, volumeName: string | null) {
   return {
     id: m.id, sandbox_id: m.sandboxId, volume_id: m.volumeId, volume_name: volumeName, mount_path: m.mountPath,
     read_only: m.readOnly, subdir: m.subPath ? apiPath(m.subPath) : '/', state: m.state, generation: m.generation,
-    base_commit_id: m.baseCommitId, mounted_commit_id: m.mountedCommitId, last_commit_id: m.lastCommitId,
+    base_commit_id: m.baseCommitId, mounted_commit_id: m.mountedCommitId, pinned_commit_id: m.pinnedCommitId ?? null, last_commit_id: m.lastCommitId,
     last_commit_at: iso(m.lastCommitAt), dirty_bytes: Number(m.dirtyBytes), unflushed: m.state === 'unflushed',
     error: m.error ?? null,
     created_at: iso(m.createdAt),

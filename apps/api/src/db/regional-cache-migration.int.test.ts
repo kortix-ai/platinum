@@ -555,9 +555,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   //
   // Moved for 0119 (volume_drive_log, the drive change log): 1791040095700.
   //
+  // Moved for 0120 (volume_mounts.pinned_commit_id, read-only mounts at a tag
+  // or commit): 1791101955123.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791040095700);
+  expect(finalMigration.folderMillis).toBe(1791101955123);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

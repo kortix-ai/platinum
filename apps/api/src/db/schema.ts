@@ -1445,6 +1445,9 @@ export const volumeMounts = pgTable('volume_mounts', {
   generation: integer('generation').notNull().default(1),
   baseCommitId: text('base_commit_id'),
   mountedCommitId: text('mounted_commit_id'),
+  // A read-only mount opened at a tag or commit instead of the head: every
+  // generation (start, resume, pull) serves this commit and never the head.
+  pinnedCommitId: text('pinned_commit_id'),
   lastCommitId: text('last_commit_id'),
   lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
   dirtyBytes: bigint('dirty_bytes', { mode: 'number' }).notNull().default(0),
