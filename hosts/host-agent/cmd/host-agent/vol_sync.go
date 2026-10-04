@@ -575,72 +575,81 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// Files are removed and replaced by one guarded batch per sync (see
 	// volGuardedOps): each op re-checks the path right before it acts, so a
 	// write the guest makes meanwhile is never thrown away.
+	// A git directory's removals wait for every write of the pass (see
+	// volSyncGitDels).
+	dels, gitDels := volSyncGitDels(dels)
 	// Held from the removals through their records as head's.
-	yield()
-	if len(dels) > 0 {
-		if err := sh.on(); err != nil {
-			return nil, err
+	remove := func(dels []volimg.Change) error {
+		if len(dels) > 0 {
+			if err := sh.on(); err != nil {
+				return err
+			}
 		}
-	}
-	var fileDels []volGuardOp
-	for _, ch := range dels {
-		local := locals[ch.Path]
-		if local.exists && local.matches(ch.B) && !local.isDir && local.raw != "" && !touched(ch.Path) {
-			fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.raw})
-		}
-	}
-	if res, err := g.guarded(ctx, fileDels); err != nil {
-		return nil, err
-	} else {
-		var gone []vold.AdoptEntry
-		delVid := map[string]string{}
+		var fileDels []volGuardOp
 		for _, ch := range dels {
-			if ch.B != nil {
-				delVid[ch.Path] = volimg.VidString(ch.B.Vid)
+			local := locals[ch.Path]
+			if local.exists && local.matches(ch.B) && !local.isDir && local.raw != "" && !touched(ch.Path) {
+				fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.raw})
 			}
 		}
-		for i, r := range res {
-			if r.done {
-				applied++
-				if v, ok := delVid[fileDels[i].path]; ok {
-					gone = append(gone, vold.AdoptEntry{Path: fileDels[i].path, Vid: v, Gone: true})
+		if res, err := g.guarded(ctx, fileDels); err != nil {
+			return err
+		} else {
+			var gone []vold.AdoptEntry
+			delVid := map[string]string{}
+			for _, ch := range dels {
+				if ch.B != nil {
+					delVid[ch.Path] = volimg.VidString(ch.B.Vid)
 				}
-			} else {
+			}
+			for i, r := range res {
+				if r.done {
+					applied++
+					if v, ok := delVid[fileDels[i].path]; ok {
+						gone = append(gone, vold.AdoptEntry{Path: fileDels[i].path, Vid: v, Gone: true})
+					}
+				} else {
+					kept++
+				}
+			}
+			// Head's deletes, not this mount's: its next commit carries them, and
+			// the change log must not send them back.
+			if len(gone) > 0 && mi.Policy.DriveLog {
+				if err := c.Adopt(ctx, mountID, mi.Generation, gone); err != nil {
+					return fmt.Errorf("sync: adopt: %w", err)
+				}
+			}
+		}
+		for k, ch := range dels {
+			local := locals[ch.Path]
+			if !local.exists || (!local.isDir && local.raw != "") {
+				continue // absent, or a file the batch above decided
+			}
+			if k > 0 && k%volSyncYieldEvery == 0 {
+				yield()
+			}
+			if touched(ch.Path) {
+				continue
+			}
+			if !local.matches(ch.B) {
+				kept++ // changed here since the commit: the user's newer work stays
+				continue
+			}
+			if err := g.remove(ctx, ch.Path, ch.B.Type == volimg.TypeDir); err != nil {
+				// A directory that gained files here keeps them.
+				log.Printf("[host-agent] %s: sync %s: keep %s: %v", sandboxID, mountID, ch.Path, err)
 				kept++
+				continue
 			}
+			applied++
 		}
-		// Head's deletes, not this mount's: its next commit carries them, and
-		// the change log must not send them back.
-		if len(gone) > 0 && mi.Policy.DriveLog {
-			if err := c.Adopt(ctx, mountID, mi.Generation, gone); err != nil {
-				return nil, fmt.Errorf("sync: adopt: %w", err)
-			}
-		}
+		sh.off()
+		return nil
 	}
-	for k, ch := range dels {
-		local := locals[ch.Path]
-		if !local.exists || (!local.isDir && local.raw != "") {
-			continue // absent, or a file the batch above decided
-		}
-		if k > 0 && k%volSyncYieldEvery == 0 {
-			yield()
-		}
-		if touched(ch.Path) {
-			continue
-		}
-		if !local.matches(ch.B) {
-			kept++ // changed here since the commit: the user's newer work stays
-			continue
-		}
-		if err := g.remove(ctx, ch.Path, ch.B.Type == volimg.TypeDir); err != nil {
-			// A directory that gained files here keeps them.
-			log.Printf("[host-agent] %s: sync %s: keep %s: %v", sandboxID, mountID, ch.Path, err)
-			kept++
-			continue
-		}
-		applied++
+	yield()
+	if err := remove(dels); err != nil {
+		return nil, err
 	}
-	sh.off()
 	var staged []volStageItem
 	var copied []string
 	copiedAs := map[string]*volimg.Entry{}
@@ -814,6 +823,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		volPlaced(ctx, c, mountID, mi.Generation, links)
 	}
 	sh.off()
+	volSyncGitFirst(staged)
 	for i := 0; i < len(staged); {
 		if i > 0 && (time.Since(start) > volSyncBudget || volMountOpWanted(mountID)) {
 			partial = true
@@ -857,6 +867,15 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		}, done)
 		applied, kept = applied+n.applied, kept+n.kept
 		if err != nil {
+			return nil, err
+		}
+	}
+	// A git directory's removals, once every write is in: a pass cut short
+	// leaves them to the next one (the mount still holds them, so its diff
+	// still has them).
+	if !partial && len(gitDels) > 0 {
+		yield()
+		if err := remove(gitDels); err != nil {
 			return nil, err
 		}
 	}
@@ -1820,4 +1839,47 @@ func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]
 		}
 	}
 	return gone
+}
+
+// volSyncGitDels splits head's removals into those in a git directory and
+// the rest. A git directory's are applied after every write of the pass, and
+// not at all in a pass cut short: git writes objects before the refs that
+// name them and prunes only after, and a sync must keep that order. A gc on
+// the writer packs its loose objects into a new pack and removes them; a
+// sync that removed them first, then ran out of budget before the new pack
+// (writes go shallowest first across the whole volume, behind thousands of
+// other files) left the repo on that mount with refs and no objects for
+// minutes ("missing blob" from every git command).
+func volSyncGitDels(dels []volimg.Change) (rest, git []volimg.Change) {
+	for _, ch := range dels {
+		if volInGitDir(ch.Path) {
+			git = append(git, ch)
+		} else {
+			rest = append(rest, ch)
+		}
+	}
+	return rest, git
+}
+
+// volSyncGitFirst orders the staged copies so that a git directory's files
+// go in the first chunks, its objects before anything else: a pass cut short
+// leaves a repo with every object its refs name, and a busy volume never
+// keeps a repo waiting behind a tree of other files.
+func volSyncGitFirst(staged []volStageItem) {
+	rank := func(p string) int {
+		switch {
+		case !volInGitDir(p):
+			return 2
+		case strings.Contains("/"+p, "/.git/objects/"):
+			return 0
+		default:
+			return 1
+		}
+	}
+	sort.SliceStable(staged, func(i, j int) bool { return rank(staged[i].path) < rank(staged[j].path) })
+}
+
+// volInGitDir reports whether p is a git directory or inside one.
+func volInGitDir(p string) bool {
+	return p == ".git" || strings.HasPrefix(p, ".git/") || strings.HasSuffix(p, "/.git") || strings.Contains(p, "/.git/")
 }
