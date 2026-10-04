@@ -96,7 +96,7 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
-import { hostMeetsVol, insertMountRows, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -2888,7 +2888,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             `template ${tpl.name ?? tpl.id} was built before volumes were available; build a new template from any image (for example \`pt template build my-template --image ubuntu:24.04 --wait\`) and create the sandbox from it; see the Templates docs`,
             { template_id: tpl.id });
         }
-        preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000 });
+        preparedMounts = await prepareMounts(auth.orgId, mountSpecs, { subimageWaitMs: 20_000, mayCreateSubdirs: mayWriteVolumes(auth) });
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
       } catch (e: any) {
         if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, e.extra);
