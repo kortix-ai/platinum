@@ -71,7 +71,9 @@ test('the owner receives the host network address through real HTTP and bearer a
 });
 
 test('another organization and an anonymous caller cannot read the address', async () => {
-  expect((await address(otherToken)).status).toBe(404);
+  const other = await address(otherToken);
+  expect(other.status).toBe(404);
+  expect(other.headers.get('cache-control')).toBe('no-store');
   expect((await address()).status).toBe(401);
 });
 
@@ -99,6 +101,7 @@ test('an unavailable host address fails closed', async () => {
       await pg`UPDATE hosts SET public_ip = ${ip} WHERE id = ${host}`;
       const response = await address(ownerToken);
       expect(response.status).toBe(503);
+      expect(response.headers.get('cache-control')).toBe('no-store');
       expect(await response.json()).toMatchObject({ code: 'egress_ip_unavailable' });
     }
   } finally {
@@ -109,9 +112,13 @@ test('an unavailable host address fails closed', async () => {
 test('a stopped or deleted sandbox cannot provide network proof', async () => {
   try {
     await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sandbox}`;
-    expect((await address(ownerToken)).status).toBe(409);
+    const stopped = await address(ownerToken);
+    expect(stopped.status).toBe(409);
+    expect(stopped.headers.get('cache-control')).toBe('no-store');
     await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${sandbox}`;
-    expect((await address(ownerToken)).status).toBe(404);
+    const deleted = await address(ownerToken);
+    expect(deleted.status).toBe(404);
+    expect(deleted.headers.get('cache-control')).toBe('no-store');
   } finally {
     await pg`UPDATE sandboxes SET state = 'running', deleted_at = null WHERE id = ${sandbox}`;
   }

@@ -4014,6 +4014,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Read network identity from the host inventory, never from guest output.
   .get('/:id/egress-ip', async (c) => {
+    c.header('cache-control', 'no-store');
     const { sbx, auth, id } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return err(c, 409, 'sandbox_not_running', 'sandbox is not running');
@@ -4024,7 +4025,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!network?.ip || !isIP(network.ip)) {
       return err(c, 503, 'egress_ip_unavailable', 'sandbox host has no verified network address');
     }
-    c.header('cache-control', 'no-store');
     return c.json({ ip: network.ip });
   })
 
