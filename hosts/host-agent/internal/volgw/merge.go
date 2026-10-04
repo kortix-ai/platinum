@@ -493,6 +493,14 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		bases[at.dir] = l
 		return l, nil
 	}
+	if job.Given != nil && ownCommit(job, in, job.Given.CommitID) {
+		// The mount's "last synced" commit is one of the side commits this
+		// apply merges: what it holds is the mount's own writes, not a
+		// sync's copies of head. Compared with it, every link, directory and
+		// SQLite database the mount made there read as a copy and was
+		// dropped.
+		job.Given = nil
+	}
 	// The head the mount last synced to, loaded once per batch: its index
 	// on first use, its image only for a SQLite comparison.
 	loadGiven := func() (*givenCommit, error) {
@@ -632,6 +640,23 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	}
 	return &JobResult{JobID: job.JobID, actions: len(plan.Actions), Overwritten: nonNil(plan.Overwritten), Skipped: nonNil(plan.Skipped),
 		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount, overKeys: plan.OverwrittenKeys, skipKeys: plan.SkippedKeys}, nil
+}
+
+// ownCommit reports whether id is the side commit of the job, or of any
+// job of the chain it folds.
+func ownCommit(job MergeJob, in jobInput, id string) bool {
+	if id == job.Side.CommitID {
+		return true
+	}
+	if in.fold != nil {
+		v := volimg.VidOf(id)
+		for _, x := range in.fold.vids {
+			if x == v {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // jobBaseIndex is B of contract 8.1. For a sub_path job B must be re-rooted

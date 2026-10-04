@@ -617,7 +617,9 @@ func PlanJobOpts(ctx context.Context, h *HeadView, b, m Tree, changes []Change, 
 				if err != nil {
 					return nil, err
 				}
-				if ok && sameCopy(g, w.M) {
+				// An entry the given commit holds with the job's own vid is
+				// the mount's own write, never a sync's copy.
+				if ok && !o.isSide(g.Vid) && sameCopy(g, w.M) {
 					continue
 				}
 			}
