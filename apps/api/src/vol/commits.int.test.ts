@@ -359,3 +359,32 @@ dbTest('a commit carrying removed copies is merged even with the base\'s image, 
     imageSha: sha(v2.head.slice(-1)), indexSha: sha('e'), commitId: newCommitId(), stats: { removed_copies: removed } });
   expect(r2.outcome).toBe('noop');
 });
+
+dbTest('a merge that died with the gateway\'s agent goes back to the FIFO at the next heartbeat, nobody charged', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const { failVolCommandsOfDeadAgent } = await import('./hostApi');
+  const v = await volume();
+  const side = newCommitId();
+  await commit(v.id, { id: side, baseId: v.head, mountId: newMountId() });
+  const job = newMergeJobId();
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path) VALUES (${job}, ${v.id}, ${side}, '')`;
+  const cmd = await dispatchMerge(v.id);
+  expect(cmd).toBeTruthy();
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() - interval '30 seconds' WHERE id = ${cmd}`;
+  // The restarted agent holds it: still running, untouched.
+  await failVolCommandsOfDeadAgent(hostId, [cmd!]);
+  let [j] = await pg`SELECT state FROM volume_merge_jobs WHERE id = ${job}`;
+  expect(j!.state).toBe('running');
+  // It does not: failed, and its job requeued at once (an outage: no attempt
+  // charged), not left running until the minute reaper finds it.
+  await failVolCommandsOfDeadAgent(hostId, []);
+  const [c] = await pg`SELECT status FROM host_commands WHERE id = ${cmd}`;
+  expect(c!.status).toBe('failed');
+  [j] = await pg`SELECT state, attempts, command_id FROM volume_merge_jobs WHERE id = ${job}`;
+  expect([j!.state, Number(j!.attempts), j!.command_id]).toEqual(['pending', 0, null]);
+  // Its backoff ends within seconds and the next batch goes to the gateway.
+  await pg`UPDATE volume_merge_jobs SET not_before = NULL WHERE id = ${job}`;
+  const next = await dispatchMerge(v.id);
+  expect(next).toBeTruthy();
+  expect(next).not.toBe(cmd);
+});

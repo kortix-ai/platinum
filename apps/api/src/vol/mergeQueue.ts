@@ -44,12 +44,12 @@ export function selectMergeBatch(pending: QueuedJob[], now: number): { batch: Qu
 
 const JOB_IN_ERROR = /merge job (vj_[0-9A-HJKMNP-TV-Z]{26})/;
 // Failures the control plane itself reports for a merge command that never
-// ran to the end: the gateway host went away, the reaper timed it out, the CP
-// was shutting down. None says anything about a job's bytes, so none is ever
+// ran to the end: the gateway host went away, its agent restarted under it, the
+// reaper timed it out, the CP was shutting down. None says anything about a job's bytes, so none is ever
 // charged, however long it lasts.
 const OUTAGE = new RegExp([
   'serves no volume gateway', 'not the volume gateway', 'gateway host (lost|went away)', 'visibility', 'host lost',
-  'shutting down', 'without a hand-off',
+  'shutting down', 'without a hand-off', 'host agent restarted',
 ].join('|'), 'i');
 // Error text that usually means the store or the network. Only a guess: a
 // deterministic fault can read the same ('unexpected EOF' from a truncated
