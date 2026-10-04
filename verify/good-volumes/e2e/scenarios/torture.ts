@@ -233,7 +233,13 @@ for d in range(200):
       }));
       const git = gitOk ? [(await exists(w2, '/tmp/tt-git.done')) ? '' : 'git2', (await exists(w3, '/tmp/tt-git.done')) ? '' : 'git3'] : [];
       const sql = [(await exists(w0, '/tmp/tt-sql-wal.db.done')) ? '' : 'wal', (await exists(w1, '/tmp/tt-sql-rb.db.done')) ? '' : 'rb'];
-      return [...left, ...git, ...sql].filter(Boolean);
+      // The readers too: one starts only once the database reached its mount
+      // and runs SECS-20 from there, and while a WAL reader holds the
+      // database open its mount keeps the -wal and -shm (and the sync keeps
+      // the open database at the guest's version), so its tree differs.
+      const rd = await Promise.all(readers.map(async (m) =>
+        (await m.s.sh("pgrep -f 'python3 /opt/tt/[s]ql.py read'", { allowFail: true })).exit_code === 0 ? `sqlr-${m.me}` : ''));
+      return [...left, ...git, ...sql, ...rd].filter(Boolean);
     };
     try {
       await ctx.until('every workload finished', async () => (await unfinished()).length === 0, SECS * 1000 + 240_000, 5000);
