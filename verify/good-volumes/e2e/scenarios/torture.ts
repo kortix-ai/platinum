@@ -90,6 +90,17 @@ async function converge(ctx: Ctx, ms: Mnt[], what: string, fails: string[]): Pro
     if (performance.now() - t0 > CONVERGE_MS) {
       fails.push(`${what}: mounts did not converge in ${CONVERGE_MS} ms: ${last}`);
       ctx.log(`   FAIL ${what}: not converged: ${last}`);
+      // Name the entries behind a small difference (a few files), to tell a
+      // straggler from a stuck path.
+      for (const m of ms.filter((x) => x.kind === 'rw' && trees[x.me].digest !== trees[ref.me].digest)) {
+        const tops = Object.keys({ ...trees[ref.me].top, ...trees[m.me].top }).filter((k) => trees[ref.me].top[k] !== trees[m.me].top[k]);
+        if (Math.abs(trees[m.me].n - trees[ref.me].n) > 20 || tops.length > 2) continue;
+        for (const top of tops) {
+          const ls = async (x: Mnt) => new Set((await x.s.out(`cd ${x.root} && find ${top} -printf '%p %s %y\\n' 2>/dev/null | sort || true`)).split('\n').filter(Boolean));
+          const [a, b] = await Promise.all([ls(ref), ls(m)]);
+          ctx.log(`   ${m.me} vs ${ref.me} in ${top}: only here ${JSON.stringify([...b].filter((x) => !a.has(x)).slice(0, 10))}, only there ${JSON.stringify([...a].filter((x) => !b.has(x)).slice(0, 10))}`);
+        }
+      }
       return trees;
     }
     await Bun.sleep(3000);
@@ -308,7 +319,7 @@ for d in range(200):
 import sqlite3; c=sqlite3.connect('${m.root}/db/${db}'); print(c.execute('PRAGMA integrity_check').fetchone()[0], c.execute('select count(*) from m').fetchone()[0])"`, { allowFail: true });
         must(() => ctx.eq(r.stdout.trim(), `ok ${n}`, `${m.me}: ${db} is whole with all ${n} committed rows`));
       }
-      const logs = (await Promise.all(readers.map((m) => m.s.out(`cat /tmp/tt-sqlr-${db}.jsonl 2>/dev/null`)))).join('\n').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      const logs = (await Promise.all(readers.map((m) => m.s.out(`cat /tmp/tt-sqlr-${db}.jsonl 2>/dev/null || true`)))).join('\n').split('\n').filter(Boolean).map((l) => JSON.parse(l));
       const corrupt = logs.filter((l) => (l.ic && l.ic !== 'ok') || /malformed|not a database|disk image/i.test(l.err ?? ''));
       const errs = logs.filter((l) => l.err);
       ctx.log(`   ${db}: ${n} rows, readers ${logs.length} reads, ${errs.length} errors (${[...new Set(errs.map((e) => e.err.slice(0, 60)))].slice(0, 3).join(' | ')})`);
@@ -328,7 +339,7 @@ import sqlite3; c=sqlite3.connect('${m.root}/db/${db}'); print(c.execute('PRAGMA
     // ---- latency
     const lat: Record<string, number[]> = { fsync: [], plain: [] };
     for (const m of ms) {
-      for (const l of (await m.s.out('cat /tmp/tt-lat.jsonl 2>/dev/null')).split('\n').filter(Boolean)) {
+      for (const l of (await m.s.out('cat /tmp/tt-lat.jsonl 2>/dev/null || true')).split('\n').filter(Boolean)) {
         const r = JSON.parse(l);
         lat[r.name.endsWith('-f') ? 'fsync' : 'plain'].push(r.ms);
         if (process.env.GV_LAT_OUT) appendFileSync(process.env.GV_LAT_OUT, JSON.stringify({ vol: v.id, name: r.name, recv: m.me, ms: r.ms, w: r.w }) + '\n');
