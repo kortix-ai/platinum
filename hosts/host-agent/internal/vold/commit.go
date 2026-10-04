@@ -1332,7 +1332,7 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 			// Neither S3 nor the control plane holds the image any more (the
 			// volume was deleted and purged): nothing can ever resend it, and
 			// retrying every 10 s pinned the mount and its overlays for good.
-			return "", m.abandonJob(failed, fmt.Sprintf("%s; its image %s is gone", why, name))
+			return "", m.abandonJobQuietly(failed, fmt.Sprintf("%s; its image %s is gone", why, name))
 		}
 		if err != nil {
 			return "", fmt.Errorf("resubmit %s: read %s: %w", failed.CommitID, name, err)
@@ -1394,12 +1394,26 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 // abandonJob gives up on a side commit that cannot be merged: it stays in
 // the volume history (when it is still there), not on head.
 func (m *Mount) abandonJob(failed pendingJob, why string) error {
+	return m.giveUpJob(failed, why, true)
+}
+
+// abandonJobQuietly gives up on a side commit whose volume is gone: there is
+// no head left to land on, so nothing is lost and nobody is paged.
+func (m *Mount) abandonJobQuietly(failed pendingJob, why string) error {
+	return m.giveUpJob(failed, why, false)
+}
+
+func (m *Mount) giveUpJob(failed pendingJob, why string, page bool) error {
 	st := m.snapshotState()
 	tags := map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "jobId": failed.JobID, "commitId": failed.CommitID}
 	err := fmt.Errorf("vold: side commit %s of mount %s could not be merged (%s); it stays in the volume history, not on head", failed.CommitID, st.MountID, why)
 	m.dropJob(failed.JobID)
 	m.noteFailure(err)
-	m.d.alert("vold.merge_abandoned", err, tags)
+	if page {
+		m.d.alert("vold.merge_abandoned", err, tags)
+	} else {
+		log.Printf("[vold] %v", err)
+	}
 	go func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
