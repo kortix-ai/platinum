@@ -456,6 +456,12 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return res, nil
 	}
 	t0 := time.Now()
+	if !o.cadenceCommit() && !o.NoFreeze && !o.Unmounted && !m.closed.Load() {
+		// A cadence commit never runs under a hold; this one (a sync's, an
+		// API call's) does, so it lets a change-log step in progress end
+		// before it freezes the guest.
+		m.awaitCopySteps(ctx)
+	}
 	m.cleanCut.Store(0)
 	e, pause, err := m.freezeSwitch(ctx, o)
 	if err != nil {

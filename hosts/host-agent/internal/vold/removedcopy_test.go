@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // goneIndex is an indexer whose image holds none of the placed copies: each
@@ -229,5 +230,92 @@ func TestCommitRetryAdoptsTheCopiesItsImageHolds(t *testing.T) {
 	left := m.adoptSnapshot()
 	if len(left) != 1 || !sameAdopt(left[0], newer) {
 		t.Fatalf("records left %+v, want only the newer copy's", left)
+	}
+}
+
+// A sync's commit (it does not wait for holds) arrives while a change-log
+// step has recorded a newer copy and not yet renamed it into place. Frozen
+// then, its image holds the older copy, and settling the path with both
+// records left the newer copy, renamed after the thaw, matching none. The
+// commit waits for the step to end, so its image holds the copy now placed.
+func TestSyncCommitWaitsOutAChangeLogStep(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, 8*BlockSize, false)
+	m.d.cfg.Guest = &fakeGuest{caps: []string{GuestCap}}
+	older := AdoptEntry{Path: "w/rw0/f17.json", Vid: "01J00000000000000000000001", Size: 5, MtimeMs: 1, Ino: 7, LogAt: 1}
+	newer := AdoptEntry{Path: "w/rw0/f17.json", Vid: "01J00000000000000000000002", Size: 9, MtimeMs: 2, Ino: 8, LogAt: 2}
+	idx := &heldIndex{fakeIndex: fakeIndex{pageBytes: 64}, held: newer}
+	m.d.cfg.Index = idx
+	m.Adopt([]AdoptEntry{older})
+	m.Placed([]AdoptEntry{older})
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'x'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+
+	// The step: its hold, then its record; the rename is still to come.
+	step := StepHolderPrefix + "1"
+	m.HoldFor(step, 15*time.Second)
+	m.Adopt([]AdoptEntry{newer})
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.runCommit(ctx, CommitOpts{Reason: "sync"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the commit ran in the middle of the step (err %v)", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	m.Placed([]AdoptEntry{newer}) // renamed into place
+	m.HoldFor(step, 0)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the commit never ran after the step ended")
+	}
+	if len(idx.sent) != 1 {
+		t.Fatalf("%d index builds", len(idx.sent))
+	}
+	placed := false
+	for _, a := range idx.sent[0] {
+		placed = placed || sameAdopt(a, newer) && a.PlacedAt != 0
+	}
+	if !placed || idx.own != 0 {
+		t.Fatalf("sent %+v own=%d: want the newer copy recorded as placed before the freeze", idx.sent[0], idx.own)
+	}
+}
+
+// A copy step whose hold still waits for the commit in flight has recorded
+// nothing: the commit does not wait for it (each would wait for the other).
+func TestCommitDoesNotWaitForAStepBehindIt(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := newFastMount(t, 8*BlockSize, false)
+	m.d.cfg.Guest = &fakeGuest{caps: []string{GuestCap}}
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'x'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	m.commitMu.Lock() // a commit in flight
+	held := make(chan struct{})
+	go func() {
+		m.HoldFor(StepHolderPrefix+"2", 15*time.Second)
+		close(held)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	m.commitMu.Unlock()
+	<-held
+	m.HoldFor(StepHolderPrefix+"2", 0)
+	// Now one that never got past its wait: set as runCommit holds commitMu.
+	m.holdMu.Lock()
+	m.setHoldLocked(StepHolderPrefix+"3", 15*time.Second)
+	m.holdMu.Unlock()
+	start := time.Now()
+	if _, err := m.runCommit(ctx, CommitOpts{Reason: "sync"}); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("the commit waited %s for a step that had not started", d)
 	}
 }
