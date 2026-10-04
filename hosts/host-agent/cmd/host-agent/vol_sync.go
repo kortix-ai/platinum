@@ -943,6 +943,10 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if c == nil || gw == nil {
 		return nil, errVolUnavailable
 	}
+	// Temp files of a catch-up a killed host agent was staging are on no
+	// record: the search finds them. Only one catch-up of a view runs at a
+	// time (volCmdSync), so none of this process's is in flight.
+	volSweepTempsDue(ctx, volGuestFS{sandboxID: sandboxID, root: view}, mountID, mi.Generation)
 	st := gw.BlockStore()
 	// The unfinished catch-ups to retrace (mountState.Toward). Too many, or
 	// one whose commit is gone (retention dropped it), and the view gets

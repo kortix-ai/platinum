@@ -705,11 +705,24 @@ func (a *volLogApplier) lockFiles(paths []string) func() {
 	if a.gate != nil {
 		a.gate.take()
 		volLogTouch(a.mountID, paths)
+		a.leftovers()
 		return func() {}
 	}
 	release := volFileGateLog(a.mountID)
 	volLogTouch(a.mountID, paths)
+	a.leftovers()
 	return release
+}
+
+// leftovers, under the file gate, finishes what an earlier sync or batch of
+// the mount left (volSyncLeftovers): its temp files and its unreported
+// copies. Nothing else stages in the mount while the gate is held, so every
+// temp file still on record is an orphan. A no-op when nothing is.
+func (a *volLogApplier) leftovers() {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	a.g.dropStaged(ctx, a.mountID)
+	volReadopt(ctx, a.c, a.mountID, a.gen)
 }
 
 // hold is a batch's commit hold: only from its records to its renames or
