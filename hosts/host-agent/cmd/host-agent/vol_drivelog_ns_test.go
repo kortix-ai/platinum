@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // nsGuest is a directory standing in for a guest's mount: the batched stat
@@ -229,5 +231,27 @@ func TestVolLogNSRecords(t *testing.T) {
 		if got[p] != w {
 			t.Errorf("%s: %q, want %q", p, got[p], w)
 		}
+	}
+}
+
+// A folder the log makes is recorded as the writer's before the guest makes
+// it. A host agent killed between the mkdir and the record by inode left a
+// folder the next commit indexed with its own vid: the log sent it back as
+// this mount's mkdir, and the merge kept it after its writer removed it.
+func TestVolLogNSRecordsFolderAhead(t *testing.T) {
+	writer := "01M4288RG02QBJB9TCRXZNJERQ"
+	steps := []volNSStep{{e: volLogEntry{Op: "mkdir", Path: "w/rw0/d2/d1", Vid: writer}, kind: 'K'}}
+	recs := volNSRecords(steps, 1)
+	// Only these records exist: the run was cut off before its records by inode.
+	dir := &volimg.Entry{Path: "w/rw0/d2/d1", Type: volimg.TypeDir, Ino: 4242, Mode: 0o755}
+	volAdoptOps([]volimg.EntryOp{{Path: dir.Path, Entry: dir}}, recs)
+	if got := volimg.VidString(dir.Vid); got != writer {
+		t.Fatalf("made folder indexed as %q, want the writer's %q (records %+v)", got, writer, recs)
+	}
+	// A file the guest put there instead is not the writer's folder.
+	f := &volimg.Entry{Path: "w/rw0/d2/d1", Type: volimg.TypeFile, Size: 1}
+	volAdoptOps([]volimg.EntryOp{{Path: f.Path, Entry: f}}, recs)
+	if f.Vid != ([16]byte{}) {
+		t.Fatalf("a file adopted as the writer's folder")
 	}
 }

@@ -198,9 +198,14 @@ func volNSArgs(abs func(string) string, steps []volNSStep, dirs map[string]*voli
 
 // volNSRecords are the adoption records a run's steps need before they run:
 // a move's source as gone and its destination as the writer's version (the
-// inode the file keeps), a removed folder as gone. Last record per path wins,
-// as vold keeps them. at (unix ms) marks them log-applied (AdoptEntry.LogAt),
-// so the hold-back outlives a host agent restart.
+// inode the file keeps), a removed folder as gone, and a folder to be made
+// as the writer's (Pending: matched by type until runNS records its inode,
+// as the sync records the folders it makes). Unrecorded, a folder made by a
+// host agent killed before its record read as this mount's own mkdir at the
+// next commit: the log sent it back and the merge brought back the folders
+// the writer had since removed (an rm -rf, a folder moved away). Last record
+// per path wins, as vold keeps them. at (unix ms) marks them log-applied
+// (AdoptEntry.LogAt), so the hold-back outlives a host agent restart.
 func volNSRecords(steps []volNSStep, at int64) []vold.AdoptEntry {
 	byPath := map[string]vold.AdoptEntry{}
 	var order []string
@@ -217,6 +222,8 @@ func volNSRecords(steps []volNSStep, at int64) []vold.AdoptEntry {
 			if size, mtimeMs, ino, ok := volParseStatLine(s.expSrc); ok {
 				put(vold.AdoptEntry{Path: s.e.Path, Vid: s.e.Vid, Size: size, MtimeMs: mtimeMs, Ino: ino, LogAt: at})
 			}
+		case 'K':
+			put(vold.AdoptEntry{Path: s.e.Path, Vid: s.e.Vid, Dir: true, Pending: true, LogAt: at})
 		case 'R':
 			put(vold.AdoptEntry{Path: s.e.Path, Vid: s.e.BaseVid, Gone: true, LogAt: at})
 		}
@@ -392,8 +399,8 @@ func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
 		}
 	}
 	if len(made) > 0 {
-		// Still under the hold: the next commit sees the folders as the
-		// writer's, never as this mount's own mkdir.
+		// Still under the hold: the records by inode replace the ones made
+		// ahead (volNSRecords).
 		if err := c.Adopt(ctx, mountID, gen, made); err != nil {
 			log.Printf("[host-agent] %s: logapply %s: record %d folders: %v", g.sandboxID, mountID, len(made), err)
 		}
