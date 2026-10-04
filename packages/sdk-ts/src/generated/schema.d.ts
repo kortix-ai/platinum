@@ -1383,6 +1383,8 @@ export interface components {
             generation?: number;
             base_commit_id?: string | null;
             mounted_commit_id?: string | null;
+            /** @description Set when the mount was opened at a ref: it serves this commit for its whole life. */
+            pinned_commit_id?: string | null;
             last_commit_id?: string | null;
             last_commit_at?: string | null;
             dirty_bytes?: number;
@@ -1403,6 +1405,8 @@ export interface components {
             read_only: boolean;
             /** @description Mount only this directory of the volume; created if missing. "/" or empty = the whole volume. */
             subdir?: string;
+            /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
+            ref?: string;
         };
         ApiError: {
             error: string;
@@ -1900,6 +1904,8 @@ export interface operations {
                     volume: string;
                     read_only?: boolean;
                     subdir?: string;
+                    /** @description Read-only mounts only: a tag or commit id to serve instead of the head. */
+                    ref?: string;
                     /** @description The mount path, when {mount} is not one. */
                     mount_path?: string;
                 };

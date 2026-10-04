@@ -1057,6 +1057,13 @@
               "null"
             ]
           },
+          "pinned_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set when the mount was opened at a ref: it serves this commit for its whole life."
+          },
           "last_commit_id": {
             "type": [
               "string",
@@ -1127,6 +1134,10 @@
           "subdir": {
             "type": "string",
             "description": "Mount only this directory of the volume; created if missing. \"/\" or empty = the whole volume."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume."
           }
         },
         "required": [
@@ -2268,6 +2279,10 @@
                   },
                   "subdir": {
                     "type": "string"
+                  },
+                  "ref": {
+                    "type": "string",
+                    "description": "Read-only mounts only: a tag or commit id to serve instead of the head."
                   },
                   "mount_path": {
                     "type": "string",

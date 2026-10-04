@@ -309,6 +309,7 @@ class VolumeMount(BaseModel):
     generation: int | None = None
     base_commit_id: str | None = None
     mounted_commit_id: str | None = None
+    pinned_commit_id: str | None = Field(None, description='Set when the mount was opened at a ref: it serves this commit for its whole life.')
     last_commit_id: str | None = None
     last_commit_at: str | None = None
     dirty_bytes: int | None = None
@@ -327,6 +328,7 @@ class SandboxVolumeSpec(BaseModel):
     volume: str = Field(..., description='Volume name or id.')
     read_only: bool | None = False
     subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
+    ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
 
 
 class ApiError(BaseModel):
