@@ -24,6 +24,11 @@
 # TEST_SERIAL_FILES (whitespace-separated paths): files whose subject is shared
 #   by every process on the machine, so no per-worker copy can isolate them (the
 #   kernel's port space, say). They run after the parallel batch, one at a time.
+#
+# TEST_COVERAGE_DIR: every file also writes an lcov report to
+#   <dir>/<file path with / as _>/lcov.info, one directory per file, so
+#   concurrent files never write the same report (quality.yml's api-coverage
+#   merges them).
 set -uo pipefail
 
 logdir="${1:?usage: test-files.sh <log-dir> [jobs] < file-list}"
@@ -43,8 +48,9 @@ grep -xF -f "$logdir/serial.txt" "$list" > "$logdir/serial-present.txt" || true
 # One file: claim a database slot if asked to, run it, keep its output in its
 # own log, record a failure. Exported so xargs' bash workers can call it.
 run_one() {
-  local dir="$1" jobs="$2" f="$3" slot="" t0
-  local log="$dir/$(printf %s "$f" | tr '/' '_').log"
+  local dir="$1" jobs="$2" f="$3" slot="" t0 cov=()
+  local name; name=$(printf %s "$f" | tr '/' '_')
+  local log="$dir/$name.log"
   if [ -n "${TEST_SLOT_DATABASE_URL:-}" ]; then
     # At most $jobs files run at once, so a free slot exists; mkdir is the claim.
     while [ -z "$slot" ]; do
@@ -57,8 +63,9 @@ run_one() {
   # Only a slotted run overrides DATABASE_URL: an unset one must stay unset
   # (db/client.ts falls back on `??`, which an empty string would defeat).
   [ -z "$slot" ] || export DATABASE_URL="${TEST_SLOT_DATABASE_URL//\{slot\}/$slot}"
+  [ -z "${TEST_COVERAGE_DIR:-}" ] || cov=(--coverage --coverage-reporter=lcov "--coverage-dir=$TEST_COVERAGE_DIR/$name")
   t0=$(date +%s)
-  if bun test "$f" > "$log" 2>&1; then
+  if bun test ${cov[@]+"${cov[@]}"} "$f" > "$log" 2>&1; then
     echo "ok   $f ($(( $(date +%s) - t0 ))s)"
   else
     echo "FAIL $f ($(( $(date +%s) - t0 ))s)"

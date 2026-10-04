@@ -132,19 +132,35 @@ jobs:
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
           done
+          # One copy of the migrated database per integration worker, as in
+          # tests.yml's api-int (four: each process may open 17 connections and
+          # the service allows 100).
+          for k in 1 2 3 4; do
+            psql "${DATABASE_URL%/*}/postgres" -v ON_ERROR_STOP=1 -qc "CREATE DATABASE platinum_test_w$k TEMPLATE platinum_test"
+          done
       - name: apps/api per-file coverage
         working-directory: apps/api
-        # Same one-bun-process-per-file isolation as tests.yml (mock.module is
-        # process-global and leaks across files). One lcov.info per test file;
-        # test failures don't abort the sweep — tests.yml is the correctness gate.
+        # The two blocking lanes of tests.yml, run side by side with coverage
+        # on: one bun process per file (mock.module is process-global and leaks
+        # across files), unit files with no database like api-unit, integration
+        # files on their own database copy like api-int. Serially this took
+        # 523 s, the longest job of a pull request. One lcov.info per test file;
+        # a failing file only warns — tests.yml is the correctness gate.
         run: |
-          mkdir -p "$RUNNER_TEMP/cov"
-          n=0
-          while IFS= read -r f; do
-            n=$((n+1))
-            bun test --coverage --coverage-reporter=lcov --coverage-dir="$RUNNER_TEMP/cov/$n" "$f" \
-              || echo "::warning::tests failed in $f (coverage still recorded)"
-          done < <(find src scripts -name '*.test.ts' | sort)
+          cov="$RUNNER_TEMP/cov"
+          jobs=$(nproc); [ "$jobs" -le 8 ] || jobs=8
+          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | \
+            env -u DATABASE_URL TEST_COVERAGE_DIR="$cov" \
+            bash scripts/test-files.sh "$RUNNER_TEMP/unit" "$jobs" > "$RUNNER_TEMP/unit.log" 2>&1 &
+          unit=$!
+          find src scripts -name '*.int.test.ts' | sort | \
+            TEST_COVERAGE_DIR="$cov" \
+            TEST_SLOT_DATABASE_URL="${DATABASE_URL%/*}/platinum_test_w{slot}" \
+            TEST_SERIAL_FILES="src/selfHeal.reuseport.int.test.ts" \
+            bash scripts/test-files.sh "$RUNNER_TEMP/int" 4 > "$RUNNER_TEMP/int.log" 2>&1 || true
+          wait "$unit" || true
+          cat "$RUNNER_TEMP/unit.log" "$RUNNER_TEMP/int.log"
+          grep -h '^  FAIL ' "$RUNNER_TEMP/unit.log" "$RUNNER_TEMP/int.log" | sed 's/^  FAIL /::warning::tests failed in /' || true
       - name: merge lcov + check MIN_COVERAGE
         # Runs from apps/api so --all-sources src matches the cwd-relative
         # SF: paths bun wrote during the sweep above.
