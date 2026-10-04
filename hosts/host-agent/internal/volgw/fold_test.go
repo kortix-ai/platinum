@@ -259,3 +259,39 @@ func TestMergeFoldStopsAtATypeChange(t *testing.T) {
 		t.Fatalf("unexpected head:\n%s", tree)
 	}
 }
+
+// The CP can name one of the mount's own side commits as the head it last
+// synced to (Given), here the chain's first. The links and directories that
+// commit made carry the mount's vid there: they are its own writes, and a
+// rule meant for a sync's copies of head must not drop them. It did, after
+// a writer paused between commits: its first commit's new link never
+// reached head, and the next sync removed it from the writer.
+func TestMergeFoldKeepsLinksWhenGivenIsOwnCommit(t *testing.T) {
+	r := newMergeRig(t, 0)
+	head := foldHead(r)
+	a1 := r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		_, err := fs.Symlink("a/ln10", "d1/r319-f56.json", volimg.Attrs{Mode: 0o120777})
+		r.must(err)
+		_, err = fs.Mkdir("a/d1", volimg.Attrs{Mode: 0o755})
+		r.must(err)
+		writeBench(r, fs, img, "a/d1/r319-f56.json", benchBytes(1, 700))
+	})
+	x := r.side(head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "b/f0", benchBytes(2, 1000))
+	})
+	a2 := r.side(a1, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "a/f0", benchBytes(3, 4000))
+	})
+	a3 := r.side(a2, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r, fs, img, "a/f1", benchBytes(4, 900))
+	})
+	given := func(j MergeJob) MergeJob { g := a1; j.Given = &g; return j }
+	jobs := []MergeJob{given(driveJob("a1", "mA", a1, head, false)), driveJob("x", "mX", x, head, false),
+		driveJob("a2", "mA", a2, a1, true), given(driveJob("a3", "mA", a3, a2, true))}
+	tree := mergeBoth(t, r, foldCase{head: head, folded: 3, jobs: jobs})
+	for _, p := range []string{"a/ln10", "a/d1", "a/d1/r319-f56.json"} {
+		if !hasLine(tree, p) {
+			t.Fatalf("%s lost:\n%s", p, tree)
+		}
+	}
+}
