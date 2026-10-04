@@ -330,6 +330,18 @@ done
 # is just a sane starting point rather than the guarantee.
 grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=8' >> /etc/platinum.env
 
+# PT_SENTRY_ENV is the LANE (dev|staging|production), set by the lane profile
+# for every region. It is also the lane marker: the alert-cron's capacity checks
+# run only when it is "production", and the host and cache roll buttons refuse
+# an unknown value. The us-east CP's node.env set production-us-east, which
+# turned all three off there and kept its errors out of every production rule
+# (2026-10-04). The region reaches errors as a tag from PT_REGION, so a per-node
+# value is removed, here, before the new colour starts.
+if grep -q '^PT_SENTRY_ENV=' /etc/platinum/node.env 2>/dev/null; then
+  sed -i '/^PT_SENTRY_ENV=/d' /etc/platinum/node.env
+  echo "  node.env: removed PT_SENTRY_ENV; the lane profile sets it and errors carry the region as a tag"
+fi
+
 # Domain-alert cron (Layer 3). Install the service+timer and enable it — without
 # this the alert-cron ships inert. Seed /etc/platinum/alert.env (dry-run until an
 # operator sets PT_ALERT_WEBHOOK_URL). Idempotent; runs alert-cron.ts every 2 min.

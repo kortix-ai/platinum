@@ -176,7 +176,11 @@ unaffected. Keys that belong there, and only these:
 | `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
 | `EDGE_HINT_SECRET` | matching CP/host regional hint secret | authenticate regional edge route hints |
 | `PT_SIG_RETIRED_KEYS` | prior public verification keys | preserve old snapshot verification when adopting the canonical signing identity |
-| `PT_SENTRY_ENV` | `production-us-east` | tells the two regions' errors apart |
+
+Do not set `PT_SENTRY_ENV` per node. It names the lane (`production` in every
+region), and the code reads it as the lane marker: the alert-cron's capacity
+checks and the host and cache roll buttons all key on it. Errors carry the
+region as a `region` tag from `PT_REGION`. A deploy removes a `node.env` value.
 
 `ADMIN_TOKEN`, auth/signing and stored-secret keys, `EDGE_HMAC_SECRET` and
 `PT_SBX_DOMAIN` must agree with the intended global identity and edge contract.
@@ -209,7 +213,6 @@ PT_S3_BUCKET=...
 PT_S3_ACCESS_KEY=...
 PT_S3_SECRET_KEY=...
 PT_CP_PEER_ORIGINS=eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev
-PT_SENTRY_ENV=production-us-east
 EOF
 ```
 
