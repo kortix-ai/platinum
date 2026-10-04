@@ -278,23 +278,31 @@ export function servedHere(region: string | null | undefined): boolean {
   return target.some((dc: string) => mine.includes(dc));
 }
 
-/** Forward an already-parsed create to the region that owns it.
+/** Forward a create to the region that owns it, exactly as the caller sent it.
  *
  *  A create cannot reuse forwardToRegion: by the time the region is known the
- *  handler has read the body and resolved the template, and the raw stream is
- *  spent. So the parsed body is re-encoded. The loop guard is the same header
- *  the per-sandbox proxy uses, and the target authenticates the caller's own
- *  credential exactly as it would a direct call.
+ *  handler has read the body, and the raw stream is spent. Hono keeps what it
+ *  read, so c.req.text() hands back the caller's bytes (or the cached JSON,
+ *  re-encoded), and that is what goes upstream.
+ *
+ *  Never the handler's parsed body. That is the create schema's OUTPUT, and the
+ *  target parses it again as INPUT: the transform turns an absent template into
+ *  `template: null`, which the input schema refuses, so every default-template
+ *  and inline-image create sent through api.platinum.dev to us-east came back
+ *  400 (2026-10-04). Sending what the caller sent makes a forwarded create the
+ *  same request as a direct call to that region. The loop guard is the same
+ *  header the per-sandbox proxy uses, and the target authenticates the caller's
+ *  own credential exactly as it would a direct call.
  */
-export async function forwardCreateToRegion(c: Context, origin: string, body: unknown): Promise<Response> {
+export async function forwardCreateToRegion(c: Context, origin: string): Promise<Response> {
   const url = new URL(c.req.raw.url);
   const headers = new Headers();
   c.req.raw.headers.forEach((v, k) => { if (!HOP_BY_HOP.has(k.toLowerCase())) headers.set(k, v); });
   headers.set(PROXY_HEADER, '1');
   headers.set('content-type', 'application/json');
-  headers.delete('content-length');       // the re-encoded body is a different length
+  headers.delete('content-length');       // a re-encoded JSON body may differ in length
   const upstream = await fetch(`${origin}${url.pathname}${url.search}`, {
-    method: 'POST', headers, body: JSON.stringify(body), redirect: 'manual',
+    method: 'POST', headers, body: await c.req.text(), redirect: 'manual',
     // Preserve wire bytes with their Content-Encoding. Bun otherwise decodes
     // the body but retains the header, so the caller tries to decode it twice.
     decompress: false,

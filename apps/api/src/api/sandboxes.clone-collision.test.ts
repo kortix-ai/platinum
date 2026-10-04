@@ -17,6 +17,7 @@ import { Hono } from 'hono';
 
 // ── DB stub: the cid-bearing sandbox INSERT collides once, everything else ok ──
 let sbxInsertAttempts = 0;
+let lastSbxValues: any = null;
 let selectQueue: any[][] = [];
 // A drizzle select is THENABLE at every stage, not only after .limit(): the
 // clone path reads the sandbox's secret bindings with a .where()-terminated
@@ -41,6 +42,7 @@ const dbStub: any = {
         // audit rows do not — so this fires on exactly the cid-bearing insert.
         if (v && 'vsockCid' in v) {
           sbxInsertAttempts++;
+          lastSbxValues = v;
           if (sbxInsertAttempts === 1) {
             // postgres-js raises an Error instance with .code/.constraint_name;
             // the server's onError turns any uncaught Error into a 500.
@@ -107,3 +109,33 @@ test('clone survives a vsock-cid collision: re-rolls and does NOT 500', async ()
   expect(res.status).not.toBe(500);  // OLD code returns 500 here — the bug
   expect(res.status).toBe(201);      // NEW code re-rolls → success
 });
+
+test('the clone row records its region: the source host\'s, the source row as fallback', async () => {
+  // A clone row with region NULL serialized as region: null with the home apex
+  // as api_url, and the home control plane answered GET/DELETE on a us-east
+  // clone with 503 region_unavailable (prod, 2026-10-04).
+  sbxInsertAttempts = 0; lastSbxValues = null;
+  const src = { id: 'sbx_src', orgId: ORG, templateId: 'tpl_1', hostId: 'host_1', region: 'us-east', cpu: 1, ramMb: 512, diskGb: 2, state: 'running', deletedAt: null };
+  selectQueue = [[src], [src], [{ id: 'snap_1' }], [{ id: 'tpl_1', kernelPath: '/k', rootfsPath: '/r' }]];
+  const res = await app.request('/sbx_src/clone', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ snapshot_id: 'snap_1' }),
+  });
+  expect(res.status).toBe(201);
+  const { PgDialect } = await import('drizzle-orm/pg-core');
+  const q = new PgDialect().sqlToQuery(lastSbxValues.region);
+  expect(q.sql).toContain('SELECT region FROM hosts WHERE id = $1');
+  expect(q.params).toEqual(['host_1', 'us-east']);
+});
+
+test('every sandbox row insert names its region', () => {
+  // Create, clone and fork are the only inserts; the fork path is not driven
+  // here (it waits on a host snapshot), so pin all three at the source.
+  const { readFileSync } = require('fs') as typeof import('fs');
+  const { join } = require('path') as typeof import('path');
+  const src = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
+  const inserts = [...src.matchAll(/insert\(sandboxes\)\.values\(\{([\s\S]*?)\n\s*\}\)/g)].map((m) => m[1]);
+  expect(inserts.length).toBe(3);
+  for (const body of inserts) expect(body).toMatch(/\bregion: /);
+});
+

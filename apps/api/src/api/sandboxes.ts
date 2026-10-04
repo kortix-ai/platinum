@@ -297,6 +297,20 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
 // only env_vars is named.
 export const { envVars: _omitEnvVars, ...SANDBOX_LIST_COLUMNS } = getTableColumns(sandboxes);
 
+/**
+ * The region of a fork or clone row. The child is placed on its source's host,
+ * so it lives where that host lives: the answer create records (the placed
+ * host's region), with the source's own column as the fallback for a host row
+ * that no longer exists. Both inserts once left the column NULL, so the
+ * serializer above answered `region: null` and pointed api_url at the home
+ * apex, and the home control plane, unable to prove where the box lives,
+ * refused GET and DELETE with 503 region_unavailable: a US fork could not be
+ * deleted through api.platinum.dev and kept billing (2026-10-04).
+ */
+export function childRegion(sbx: { hostId: string | null; region: string | null }) {
+  return sqlExpr<string | null>`COALESCE((SELECT region FROM hosts WHERE id = ${sbx.hostId}), ${sbx.region ?? null})`;
+}
+
 // EVERY single-sandbox response goes through here (GET /:id, its tombstone and
 // host-edge paths, PATCH /:id), so this is where env_vars stops. The row holds
 // every value the owner injected (on Kortix, each project secret and connector
@@ -2277,7 +2291,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const throttled = await spawnThrottled(c, auth);
     if (throttled) return throttled;
     const raw = CreateBody.parse(await c.req.json());
-    const regional = await regionalCreate(c, raw, raw.region ?? undefined, !!raw.image);
+    const regional = await regionalCreate(c, raw.region ?? undefined, !!raw.image);
     if (regional) return regional;
 
     // Volumes: parsed and validated before anything is reserved. Resolving them
@@ -2794,7 +2808,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // legibly rather than bouncing between two control planes.
     if (!servedHere(landingRegion) && c.req.header(PROXY_HEADER) !== '1') {
       const origin = apiOriginForRegion(landingRegion);
-      if (origin) return forwardCreateToRegion(c, origin, body);
+      if (origin) return forwardCreateToRegion(c, origin);
     }
 
     // Can a host in that region READ this template? A host materializes only
@@ -2803,7 +2817,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the fix in the message, rather than place a sandbox that dies at
     // materialize. Inert until a region declares its own bucket.
     const residency = await residencyFor(
-      { id: tpl.id, manifestS3Key: tpl.manifestS3Key ?? null, manifestS3Bucket: tpl.manifestS3Bucket ?? null },
+      { id: tpl.id, manifestS3Key: tpl.manifestS3Key ?? null, manifestS3Bucket: tpl.manifestS3Bucket ?? null, region: tpl.region ?? null },
       effectiveRegion,
     );
     if (!residency.resident) {
@@ -6576,6 +6590,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           createdBy: auth.userId ?? null,
           templateId: sbx.templateId,
           hostId: sbx.hostId,
+          region: childRegion(sbx),
           state: 'resuming',
           lifecycleClaimedAt: sqlExpr`NOW()`,
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
@@ -6747,6 +6762,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
         await tx.insert(sandboxes).values({
           id: newId, orgId: sbx.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
+          region: childRegion(sbx),
           state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
           forkedFromId: id,
           language: sbx.language ?? null,
