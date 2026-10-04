@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -184,6 +185,10 @@ type Mount struct {
 	holdMu  sync.Mutex
 	holds   map[string]int64
 	holdSeq map[string]uint64
+	// stepping: copy-step holders (StepHolderPrefix) whose hold is past
+	// its wait for the commit in flight, so the step may be recording and
+	// placing copies now (see awaitCopySteps). Under holdMu.
+	stepping map[string]bool
 
 	flushCh  chan struct{}
 	probing  atomic.Bool // a guest writeback probe is running (probeGuest)
@@ -1117,6 +1122,7 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 	seq := m.holdSeq[holder]
 	if d <= 0 {
 		delete(m.holds, holder)
+		delete(m.stepping, holder)
 		m.storeHoldUntilLocked()
 		m.holdMu.Unlock()
 		return
@@ -1133,8 +1139,53 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 	m.holdMu.Lock()
 	if m.holdSeq[holder] == seq {
 		m.setHoldLocked(holder, d)
+		if strings.HasPrefix(holder, StepHolderPrefix) {
+			if m.stepping == nil {
+				m.stepping = map[string]bool{}
+			}
+			m.stepping[holder] = true
+		}
 	}
 	m.holdMu.Unlock()
+}
+
+// StepHolderPrefix names the holds of a step that records copies and then
+// renames (or removes) them in the guest (a change-log batch). A commit that
+// freezes the running guest waits for such a step to end: frozen between
+// the record and the rename, its image holds the copy the record replaced,
+// the commit settles the path with both records, and the new copy, renamed
+// after the thaw, then matches none and commits as the mount's own write.
+const StepHolderPrefix = "log:"
+
+// copyStepWaitMax bounds that wait; a step's hold lease ends it sooner.
+var copyStepWaitMax = 20 * time.Second
+
+// awaitCopySteps waits (holding commitMu) until no copy step that is past
+// its hold's wait is still running. A step whose hold waits for commitMu has
+// recorded nothing yet, and waits for this commit: it is not waited for.
+func (m *Mount) awaitCopySteps(ctx context.Context) {
+	end := time.Now().Add(copyStepWaitMax)
+	for {
+		m.holdMu.Lock()
+		m.storeHoldUntilLocked()
+		busy := false
+		for h := range m.stepping {
+			if _, ok := m.holds[h]; ok {
+				busy = true
+				break
+			}
+			delete(m.stepping, h)
+		}
+		m.holdMu.Unlock()
+		if !busy || ctx.Err() != nil {
+			return
+		}
+		if time.Now().After(end) {
+			log.Printf("[vold] %s commit: a change-log step still runs after %s; freezing anyway", m.key(), copyStepWaitMax)
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func (m *Mount) setHoldLocked(holder string, d time.Duration) {

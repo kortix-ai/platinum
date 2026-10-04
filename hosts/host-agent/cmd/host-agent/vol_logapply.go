@@ -717,7 +717,7 @@ func (a *volLogApplier) lockFiles(paths []string) func() {
 // hold whose answer was lost must not keep the writer's commits waiting for
 // vold's full MaxHold.
 func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
-	holder := fmt.Sprintf("log:%d", volLogHolds.Add(1))
+	holder := fmt.Sprintf("%s%d", vold.StepHolderPrefix, volLogHolds.Add(1))
 	hctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := a.c.HoldAs(hctx, a.mountID, a.gen, holder, volLogHoldLease); err != nil {
