@@ -350,3 +350,122 @@ print("open", flush=True); sys.stdin.read()`, path)...)
 		t.Fatalf("empty journal: %+v %v %v", set, kept, err)
 	}
 }
+
+// sqliteLeaveSidecars opens dir's x.db and closes it the way a connection
+// that cannot clean up does: its database renamed over while it was open
+// (SQLite then skips the close's checkpoint and leaves -wal and -shm), as a
+// process killed with the database open would.
+func sqliteLeaveSidecars(t *testing.T, dir string) {
+	t.Helper()
+	out, err := exec.Command("python3", "-c", `import os,shutil,sqlite3,sys
+p=os.path.join(sys.argv[1],"x.db"); shutil.copy(p,p+".cp")
+c=sqlite3.connect(p); c.execute("select count(*) from t").fetchone()
+os.rename(p+".cp",p); c.close()`, dir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+}
+
+// A database's -wal and -shm that no connection holds any more (left by a
+// process killed with it open, or a connection whose database was renamed
+// over) go together: the set that removes the -wal removes the -shm, and an
+// -shm alone beside a database no connection has open goes too. Kept, it
+// would stay in that mount's tree for good (no other mount and no head has
+// it), until something opened the database again.
+func TestVolSQLiteSetLeavesNoStaleShm(t *testing.T) {
+	needPython3SQLite(t)
+	setup := func(t *testing.T, head bool) (*sqliteRig, *volSQLiteFam) {
+		r := newSQLiteRig(t)
+		if err := os.WriteFile(filepath.Join(r.dir, "x.db"), sqliteFixture(t, "wal-more.db"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sqliteLeaveSidecars(t, r.dir)
+		if !r.stat("x.db-wal").exists || !r.stat("x.db-shm").exists {
+			t.Fatal("SQLite cleaned up after itself: no stale sidecars to test")
+		}
+		f := &volSQLiteFam{key: "x.db"}
+		for i, s := range []string{"", "-wal"} {
+			b, err := os.ReadFile(filepath.Join(r.dir, "x.db"+s))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.m[i] = r.local("x.db"+s, b, "vc-guest")
+		}
+		if head {
+			f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+			f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+		}
+		return r, f
+	}
+	apply := func(t *testing.T, r *sqliteRig, f *volSQLiteFam) {
+		t.Helper()
+		set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+		if err != nil || kept || set == nil {
+			t.Fatalf("plan: %v kept=%v set=%+v", err, kept, set)
+		}
+		for j, x := range r.run([]*volSQLiteSet{set})[0] {
+			if !x.done {
+				t.Fatalf("act %d: %s", j, x.tag)
+			}
+		}
+	}
+	noSidecars := func(t *testing.T, r *sqliteRig) {
+		t.Helper()
+		for _, s := range []string{"-wal", "-journal", "-shm"} {
+			if r.stat("x.db" + s).exists {
+				t.Fatalf("x.db%s left behind", s)
+			}
+		}
+	}
+
+	t.Run("head's version replaces the guest's", func(t *testing.T) {
+		r, f := setup(t, true)
+		apply(t, r, f)
+		if got := sqliteRows(t, r.dir); got != "12" {
+			t.Fatalf("rows %s, want head's 12", got)
+		}
+		noSidecars(t, r)
+	})
+	t.Run("head removed the database", func(t *testing.T) {
+		r, f := setup(t, false)
+		apply(t, r, f)
+		if got := sqliteRows(t, r.dir); got != "none" {
+			t.Fatalf("rows %s, want none", got)
+		}
+		noSidecars(t, r)
+	})
+	t.Run("an -shm alone beside the guest's older database", func(t *testing.T) {
+		r := newSQLiteRig(t)
+		f := &volSQLiteFam{key: "x.db"}
+		f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+		f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+		f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+		if err := os.WriteFile(filepath.Join(r.dir, "x.db-shm"), make([]byte, 32768), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		apply(t, r, f)
+		if got := sqliteRows(t, r.dir); got != "12" {
+			t.Fatalf("rows %s, want head's 12", got)
+		}
+		noSidecars(t, r)
+	})
+	t.Run("an -shm alone beside head's database", func(t *testing.T) {
+		r := newSQLiteRig(t)
+		f := &volSQLiteFam{key: "x.db"}
+		f.h[0] = r.head("x.db", sqliteFixture(t, "wal-more.db"), "vc-head")
+		f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+		f.m[0].Vid = volimg.SQLiteCanonVid(f.h)
+		if err := os.WriteFile(filepath.Join(r.dir, "x.db-shm"), make([]byte, 32768), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		apply(t, r, f)
+		if got := sqliteRows(t, r.dir); got != "13" {
+			t.Fatalf("rows %s, want 13", got)
+		}
+		noSidecars(t, r)
+		// Nothing left to do after.
+		if set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src()); set != nil || kept || err != nil {
+			t.Fatalf("after: %+v %v %v", set, kept, err)
+		}
+	})
+}
