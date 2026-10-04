@@ -117,8 +117,15 @@ export function initObservability(opts: { release: string }): void {
     },
   });
 
+  // One environment per lane (dev|staging|production) in every region; the
+  // region is a tag, as the host agent already sends it. A regional
+  // environment (production-us-east) kept us-east out of every rule written
+  // for production, and PT_SENTRY_ENV is also the lane marker that the
+  // alert-cron's capacity checks and the host and cache roll buttons read.
+  const REGION = process.env.PT_REGION;
+  if (REGION) Sentry.setTag('region', REGION);
   enabled = true;
-  console.log(`[observability] error tracking on (env=${ENV}, release=control-plane@${opts.release}, tracing=${TRACES_SAMPLE_RATE > 0 ? TRACES_SAMPLE_RATE : 'off'})`);
+  console.log(`[observability] error tracking on (env=${ENV}${REGION ? `, region=${REGION}` : ''}, release=control-plane@${opts.release}, tracing=${TRACES_SAMPLE_RATE > 0 ? TRACES_SAMPLE_RATE : 'off'})`);
 }
 
 /** Non-PII context attached to a captured error. */

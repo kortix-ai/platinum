@@ -288,8 +288,18 @@ func volStartup(ctx context.Context) {
 				log.Printf("[host-agent] %s: volume %s after a restart: mount in the guest: %v", m.SandboxID, m.MountID, err)
 			} else if !m.ReadOnly {
 				// Temp files a sync the old process ran had staged: removed now,
-				// not at the next sync, which may be long in coming.
-				volGuestFS{sandboxID: m.SandboxID, root: m.MountPath}.dropStaged(ctx, m.MountID)
+				// not at the next sync, which may be long in coming. Under the
+				// mount's gates, as a sync takes them: a sync that started since
+				// has its own temp files on record, and they are not orphans.
+				// Its own goroutine: a sync can hold them for minutes, and the
+				// other mounts' remounts must not wait for that.
+				go func() {
+					defer volMountOpOnly(m.MountID)()
+					defer volFileGate(m.MountID)()
+					dctx, dcancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer dcancel()
+					volGuestFS{sandboxID: m.SandboxID, root: m.MountPath}.dropStaged(dctx, m.MountID)
+				}()
 			}
 			cancel()
 		}

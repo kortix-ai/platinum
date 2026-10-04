@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -73,12 +74,26 @@ func (m *Mount) Commit(ctx context.Context, g Guest, o CommitOpts) (CommitResult
 	case <-m.stopCh:
 		return CommitResult{}, ErrClosed
 	}
+	var r commitOutcome
 	select {
-	case r := <-w.done:
-		return r.res, r.err
+	case r = <-w.done:
 	case <-ctx.Done():
 		return CommitResult{}, ctx.Err()
 	}
+	if r.err != nil || !o.WaitMerge || (r.res.Outcome != "queued" && len(m.pendingJobs()) == 0) {
+		return r.res, r.err
+	}
+	// The merge wait runs here, in the caller, not in the commit loop: the
+	// loop is what commits the guest's writes, and a sync waiting on its
+	// merge kept every one of them waiting too (seconds per head move on a
+	// busy drive). It covers the side commits queued up to this commit,
+	// not ones the guest makes meanwhile, which a hot writer never stops
+	// making.
+	only := map[string]bool{}
+	for _, j := range m.pendingJobs() {
+		only[j.JobID] = true
+	}
+	return m.settleJobs(ctx, r.res, true, only)
 }
 
 // FreezeForPause freezes the guest filesystem (held for the pause budget) and
@@ -199,10 +214,17 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	// The superblock alone never counts: a freeze, a thaw and an unmount
 	// each rewrite it, and it holds no file data.
 	if o.Unmounted {
+		// The guest unmounted the filesystem: everything it did is on the
+		// device.
+		cut := time.Now().UnixNano()
 		if m.activeClean(true) {
+			m.cleanCut.Store(cut)
 			return nil, 0, nil
 		}
 		e, err := m.switchEpoch(false)
+		if e != nil {
+			e.cut = cut
+		}
 		return e, 0, err
 	}
 	if o.NoFreeze || m.closed.Load() {
@@ -241,6 +263,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
 		} else if m.activeClean(true) {
 			m.deferSince = time.Time{}
+			m.cleanCut.Store(ts.UnixNano())
 			return nil, 0, nil
 		} else if m.deferCommit(o, tSync) {
 			return nil, 0, nil
@@ -260,7 +283,11 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	var e *epoch
 	var err error
 	if !m.activeClean(true) {
-		e, err = m.switchEpoch(false)
+		if e, err = m.switchEpoch(false); e != nil {
+			e.cut = t0.UnixNano()
+		}
+	} else {
+		m.cleanCut.Store(t0.UnixNano())
 	}
 	tSwitched := time.Since(t0)
 	tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -308,6 +335,89 @@ func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration) bool {
 	return true
 }
 
+// driveProbeEvery is how often a drive-log mount's guest is asked to write
+// back what it holds in its page cache while the device is clean. A closed
+// file nobody fsyncs otherwise reaches the device only through the guest
+// kernel's writeback (30 s by default), and nothing commits a clean device.
+// The commit it leads to is still paced by the policy's minimum interval.
+const driveProbeEvery = 500 * time.Millisecond
+
+// probeGuest asks the guest, off the loop, to write back the mount's dirty
+// pages (one probe at a time). What it writes back dirties the device, and
+// the guest's flush (or the nudge here) schedules the commit through the
+// usual debounce. A guest without the sync op is left to its own writeback.
+func (m *Mount) probeGuest() {
+	if !m.probing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.probing.Store(false)
+		g := m.d.guest()
+		gs, ok := g.(GuestSyncer)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.d.ctx, 10*time.Second)
+		defer cancel()
+		if !m.hasCap(ctx, g) || !m.guestHas(GuestSyncCap) {
+			return
+		}
+		if err := gs.Sync(ctx, m.st.SandboxID, m.device.Serial); err != nil {
+			return // the commit's own sync and freeze still run
+		}
+		if !m.activeClean(true) {
+			select {
+			case m.flushCh <- struct{}{}:
+			default:
+			}
+		}
+	}()
+}
+
+// driveMergesInFlight is how many of a drive mount's side commits may wait
+// for their merge before its background commits wait too. Three: the
+// gateway folds a mount's consecutive commits in one batch into one apply,
+// so a few in flight keep a writer's commits off the merge's latency
+// without making the batch cost more. Past that, what the guest writes
+// while it merges goes into the next commit, so a busy mount's commits grow
+// with the merge's pace instead of queueing behind it.
+const driveMergesInFlight = 3
+
+// mergeBehind reports whether a drive mount's background commits wait for
+// its merges (see driveMergesInFlight).
+func (m *Mount) mergeBehind() bool {
+	if !m.st.Drive || m.closed.Load() {
+		return false
+	}
+	return len(m.pendingJobs()) >= driveMergesInFlight
+}
+
+// awaitOldestJob follows the mount's oldest queued side commit until its
+// merge lands (one follower at a time, off the loop), then wakes the loop.
+func (m *Mount) awaitOldestJob() {
+	if !m.awaiting.CompareAndSwap(false, true) {
+		return
+	}
+	jobs := m.pendingJobs()
+	if len(jobs) == 0 {
+		m.awaiting.Store(false)
+		return
+	}
+	go func() {
+		defer m.awaiting.Store(false)
+		ctx, cancel := context.WithTimeout(m.d.ctx, 2*time.Minute)
+		defer cancel()
+		if _, err := m.settleJobs(ctx, CommitResult{}, true, map[string]bool{jobs[0].JobID: true}); err != nil && ctx.Err() == nil {
+			log.Printf("[vold] %s merge of %s: %v", m.key(), jobs[0].CommitID, err)
+			time.Sleep(time.Second)
+		}
+		select {
+		case m.flushCh <- struct{}{}:
+		default:
+		}
+	}()
+}
+
 // guestHas reports whether the guest's cached capabilities include c (after
 // hasCap loaded them).
 func (m *Mount) guestHas(c string) bool {
@@ -339,12 +449,22 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return res, err
 	}
 	// A background commit looks at the active epoch as it stands. An explicit
-	// one must not: whatever the guest wrote may still sit in its page cache,
-	// and only the freeze inside freezeSwitch writes it back.
-	if !o.explicit() && m.activeClean(true) {
+	// one, and a drive sync's, must not: whatever the guest wrote may still
+	// sit in its page cache, and only the guest sync or the freeze inside
+	// freezeSwitch writes it back.
+	// A clean device may still owe a removed copy (carrierWanted): only a
+	// guest sync or freeze can say it is clean as of now.
+	if !o.syncsGuest() && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
 		return res, nil
 	}
 	t0 := time.Now()
+	if !o.cadenceCommit() && !o.NoFreeze && !o.Unmounted && !m.closed.Load() {
+		// A cadence commit never runs under a hold; this one (a sync's, an
+		// API call's) does, so it lets a change-log step in progress end
+		// before it freezes the guest.
+		m.awaitCopySteps(ctx)
+	}
+	m.cleanCut.Store(0)
 	e, pause, err := m.freezeSwitch(ctx, o)
 	if err != nil {
 		m.noteFailure(err)
@@ -355,15 +475,20 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		if res, err = m.commitEpoch(ctx, e); err != nil {
 			return res, err
 		}
+	} else if cut := m.cleanCut.Load(); m.carrierWanted(cut) {
+		// Nothing new on the device, and a copy placed before it was
+		// synced is still unsettled: a commit of the base alone carries
+		// its removal (or settles it, when the guest still has it).
+		e = &epoch{id: -1, bm: &epochBitmap{}, commitID: NewID("vc"), cut: cut, carrier: true}
+		if res, err = m.commitEpoch(ctx, e); err != nil {
+			return res, err
+		}
 	}
-	if o.WaitMerge && (res.Outcome == "queued" || len(m.pendingJobs()) > 0) {
-		// A caller that waits for the merge waits for every side commit of
-		// this mount, not only its own: a background commit may have queued
-		// one moments ago (or before a daemon restart), and a pull that
-		// opened head before that merge landed would hide the mount's own
-		// writes.
-		res, err = m.settleJobs(ctx, res, true)
-	}
+	// A caller that waits for the merge (Commit) waits for every side commit
+	// of this mount up to this one, not only its own: a background commit
+	// may have queued one moments ago (or before a daemon restart), and a
+	// pull that opened head before that merge landed would hide the mount's
+	// own writes. It waits outside commitMu.
 	if err == nil && e != nil {
 		res.DurationMs = time.Since(t0).Milliseconds()
 	}
@@ -423,7 +548,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		m.noteFailure(err)
 		return res, err
 	}
-	if e.bm.empty() {
+	if e.bm.empty() && !e.carrier {
 		m.mergeDown(e, m.ls.Load().base)
 		_ = m.saveState()
 		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
@@ -433,16 +558,37 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
-	adoptSent := m.adoptSnapshot()
+	// The records as the epoch was taken, on every attempt: a commit that
+	// failed (the control plane away, S3 down) is retried with its image
+	// unchanged while syncs and the change log go on placing newer copies.
+	// Records read now matched none of the older copies the image holds
+	// (each read as the mount's own write, sent to the log and merged as a
+	// conflict with the writer), and settled the newer copies' records
+	// against an image without them (the next commit took those for its
+	// own, too).
+	var adoptSent []AdoptEntry
+	if e.adoptTaken {
+		adoptSent = slices.Clone(e.adopt)
+	} else {
+		adoptSent = m.adoptSnapshot()
+	}
+	for i := range adoptSent {
+		// A copy placed after the image was taken may not be in it yet: it
+		// decides nothing about a removal here.
+		if !adoptSent[i].removable(e.cut) || st.SubPath != "" {
+			adoptSent[i].PlacedAt = 0
+		}
+	}
 	metaCP, _ := cp.(MetaCP)
 	// The inline commit: metadata rides in the head CAS instead of an S3
 	// wave of its own, and the intent is lazy.
 	inline := st.Policy.InlineMeta && metaCP != nil
 	intent := &commitIntent{done: make(chan struct{})}
 	intentReq := IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, BaseCommitID: st.BaseCommitID, Generation: st.Generation}
-	if !inline {
+	if !inline && !e.carrier {
 		// The intent is taken while the blocks hash and upload; only the
-		// head CAS waits for it.
+		// head CAS waits for it. A carrier uploads no block, and may end
+		// up committing nothing: its intent is lazy.
 		intent.begin(ctx, cp, intentReq)
 	} else {
 		lazy := time.AfterFunc(lazyIntentAfter, func() { intent.begin(ctx, cp, intentReq) })
@@ -562,7 +708,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	}()
 	// Without the inline commit the map goes up at once, beside the index
 	// build, as before.
-	earlyMeta := !inline
+	earlyMeta := !inline && !e.carrier
 	if earlyMeta {
 		wg.Add(1)
 		go func() {
@@ -579,18 +725,21 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	var idx IndexResult
 	idxErr := func() error {
 		defer func() { tIndex = time.Since(t0) }()
-		if imageSha == st.BaseRef.ImageSha {
+		if imageSha == st.BaseRef.ImageSha && !e.carrier {
 			return nil
 		}
 		if m.d.cfg.Index == nil {
 			return ErrNoIndexer
 		}
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
+		if e.carrier {
+			pin = &layerSet{base: base}
+		}
 		err := safely(func() error {
 			var berr error
 			idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 				Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
-				Adopt: adoptSent})
+				Adopt: adoptSent, DriveLog: st.Policy.DriveLog && st.SubPath == ""})
 			return berr
 		})
 		if err != nil {
@@ -602,6 +751,15 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		return nil
 	}()
 	var meta []MetaObject // sent inline
+	if idxErr == nil && e.carrier && len(idx.Removed) == 0 {
+		// The guest still has every copy: settled, and nothing to carry.
+		wg.Wait()
+		m.d.commitUploads.Add(-1)
+		uploading = false
+		m.adoptSettled(adoptSent, idx.Adopted)
+		res.Outcome, res.HeadCommitID, res.Ref = "noop", st.BaseCommitID, ptr(st.BaseRef)
+		return res, nil
+	}
 	if idxErr != nil {
 		errs <- idxErr
 	} else {
@@ -648,6 +806,8 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
 		BaseCommitID: st.BaseCommitID, SubPath: st.SubPath, ImageSha: imageSha, IndexSha: indexSha,
 		SizeBytes: newMap.SizeBytes, LogicalBytes: logical, FileCount: files, Meta: meta,
+		// A removal the commit carries is this mount's own change.
+		ForeignOnly: idx.ForeignOnly && st.SubPath == "" && len(idx.Removed) == 0,
 	}
 	// Fast ack: the blocks acknowledged on L1 and the L2 are recorded in one
 	// durable marker before the control plane hears of the commit.
@@ -686,6 +846,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	stats.UploadedBlocks = int(uploaded.Load())
 	stats.UploadedBytes = uploaded.Load() * BlockSize
 	stats.DurationMs = time.Since(t0).Milliseconds()
+	stats.RemovedCopies = idx.Removed
 	req.Stats = stats
 	tCAS0 := time.Now()
 	resp, err := cp.SubmitCommit(ctx, req)
@@ -709,8 +870,10 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if resp.Outcome == "noop" {
 		ref = st.BaseRef
 	}
-	m.mergeDown(e, newMap)
-	m.wbForget(e.id)
+	if !e.carrier {
+		m.mergeDown(e, newMap)
+		m.wbForget(e.id)
+	}
 	now := time.Now().UTC()
 	m.stMu.Lock()
 	if resp.Outcome != "noop" {
@@ -758,6 +921,14 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		tIntent.Round(time.Millisecond), tCAS.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
 	res.Ref = &ref
 	m.adoptSettled(adoptSent, idx.Adopted)
+	if st.Policy.DriveLog && resp.Outcome != "noop" && len(idx.LogChanges) > 0 && st.SubPath == "" {
+		if len(req.PendingBlocks) > 0 {
+			// Only on L1/L2 until the PUTs land: the merge carries it.
+			log.Printf("[vold] %s drive log: commit %s has %d blocks not yet in S3: not appended", m.key(), e.commitID, len(req.PendingBlocks))
+		} else {
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: idx.LogChanges})
+		}
+	}
 	return res, nil
 }
 
@@ -1018,20 +1189,32 @@ func (m *Mount) dropJob(jobID string) {
 // changes are in no head, and the mount's base has moved past them, so no
 // later commit of the mount would carry them again. res is the commit that
 // asked; when its own job lands, res becomes that merge's result. Callers
-// hold commitMu.
-func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool) (CommitResult, error) {
+// hold commitMu, except a waiter (wait), which follows only the jobs in
+// only (and their resubmissions) and takes commitMu just to resubmit.
+func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool, only ...map[string]bool) (CommitResult, error) {
 	cp := m.d.cfg.CP
 	out := res
 	waitFor := 30 * time.Second
 	if !wait {
 		waitFor = 0
 	}
+	var mine map[string]bool
+	if len(only) > 0 {
+		mine = only[0]
+	}
+	pending := func() (pendingJob, bool) {
+		for _, j := range m.pendingJobs() {
+			if mine == nil || mine[j.JobID] {
+				return j, true
+			}
+		}
+		return pendingJob{}, false
+	}
 	for {
-		jobs := m.pendingJobs()
-		if len(jobs) == 0 || cp == nil {
+		j, ok := pending()
+		if !ok || cp == nil {
 			return out, nil
 		}
-		j := jobs[0]
 		hr, err := cp.AwaitHead(ctx, m.st.MountID, j.JobID, waitFor)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1079,7 +1262,31 @@ func (m *Mount) settleJobs(ctx context.Context, res CommitResult, wait bool) (Co
 			if why == "" {
 				why = "merge failed"
 			}
+			if mine != nil {
+				// A waiter outside commitMu: resubmit under it, unless the
+				// loop (or another waiter) did meanwhile.
+				m.commitMu.Lock()
+				still := false
+				for _, x := range m.pendingJobs() {
+					still = still || x.JobID == j.JobID
+				}
+				if !still {
+					m.commitMu.Unlock()
+					// Resubmitted by someone else: follow every job left
+					// (the new one is among them).
+					for _, x := range m.pendingJobs() {
+						mine[x.JobID] = true
+					}
+					continue
+				}
+			}
 			nj, err := m.resubmit(ctx, j, why)
+			if mine != nil {
+				m.commitMu.Unlock()
+				if nj != "" {
+					mine[nj] = true
+				}
+			}
 			if err != nil {
 				return out, err
 			}
@@ -1103,16 +1310,7 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	st := m.snapshotState()
 	tags := map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "jobId": failed.JobID, "commitId": failed.CommitID}
 	if failed.Resubmits >= maxResubmits || m.d.cfg.Objects == nil {
-		err := fmt.Errorf("vold: side commit %s of mount %s could not be merged (%s); it stays in the volume history, not on head", failed.CommitID, st.MountID, why)
-		m.dropJob(failed.JobID)
-		m.noteFailure(err)
-		m.d.alert("vold.merge_abandoned", err, tags)
-		go func() {
-			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			m.report(rctx)
-		}()
-		return "", &CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: false}
+		return "", m.abandonJob(failed, why)
 	}
 	ref := st.BaseRef
 	if ref.SubPath != "" || ref.ImageSha == "" {
@@ -1130,6 +1328,12 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	files := map[string][]byte{}
 	for _, name := range []string{"image.json", "index.bin"} {
 		b, err := m.d.cfg.Objects.GetRefFile(ctx, st.OrgID, st.VolumeID, ref, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Neither S3 nor the control plane holds the image any more (the
+			// volume was deleted and purged): nothing can ever resend it, and
+			// retrying every 10 s pinned the mount and its overlays for good.
+			return "", m.abandonJobQuietly(failed, fmt.Sprintf("%s; its image %s is gone", why, name))
+		}
 		if err != nil {
 			return "", fmt.Errorf("resubmit %s: read %s: %w", failed.CommitID, name, err)
 		}
@@ -1149,12 +1353,18 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	}
 	in, err := cp.BeginIntent(ctx, IntentReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: newID, BaseCommitID: failed.BaseID, Generation: st.Generation})
 	if err != nil {
+		if volumeGone(err) {
+			return "", m.dropVolumeGoneJobs(err)
+		}
 		return "", fmt.Errorf("resubmit %s: begin intent: %w", failed.CommitID, err)
 	}
 	resp, err := cp.SubmitCommit(ctx, CommitReq{VolumeID: st.VolumeID, MountID: st.MountID, CommitID: newID, IntentID: in.IntentID,
 		BaseCommitID: failed.BaseID, SubPath: st.SubPath, ImageSha: ref.ImageSha, IndexSha: ref.IndexSha, SizeBytes: ref.SizeBytes,
 		LogicalBytes: st.LastLogical, FileCount: st.LastFiles, Generation: st.Generation})
 	if err != nil {
+		if volumeGone(err) {
+			return "", m.dropVolumeGoneJobs(err)
+		}
 		return "", fmt.Errorf("resubmit %s: submit: %w", failed.CommitID, err)
 	}
 	log.Printf("[vold] %s merge job %s failed (%s); resubmitted side commit %s as %s: %s", m.key(), failed.JobID, why, failed.CommitID, newID, resp.Outcome)
@@ -1179,6 +1389,53 @@ func (m *Mount) resubmit(ctx context.Context, failed pendingJob, why string) (st
 	m.stMu.Unlock()
 	// The head CAS finished the intent: nothing to release.
 	return resp.MergeJobID, nil
+}
+
+// abandonJob gives up on a side commit that cannot be merged: it stays in
+// the volume history (when it is still there), not on head.
+func (m *Mount) abandonJob(failed pendingJob, why string) error {
+	return m.giveUpJob(failed, why, true)
+}
+
+// abandonJobQuietly gives up on a side commit whose volume is gone: there is
+// no head left to land on, so nothing is lost and nobody is paged.
+func (m *Mount) abandonJobQuietly(failed pendingJob, why string) error {
+	return m.giveUpJob(failed, why, false)
+}
+
+func (m *Mount) giveUpJob(failed pendingJob, why string, page bool) error {
+	st := m.snapshotState()
+	tags := map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "jobId": failed.JobID, "commitId": failed.CommitID}
+	err := fmt.Errorf("vold: side commit %s of mount %s could not be merged (%s); it stays in the volume history, not on head", failed.CommitID, st.MountID, why)
+	m.dropJob(failed.JobID)
+	m.noteFailure(err)
+	if page {
+		m.d.alert("vold.merge_abandoned", err, tags)
+	} else {
+		log.Printf("[vold] %v", err)
+	}
+	go func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		m.report(rctx)
+	}()
+	return &CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: false}
+}
+
+// dropVolumeGoneJobs drops every queued side commit of a mount whose volume
+// the control plane deleted (404 volume_not_found): none of them has a head
+// to land on, ever. Resubmitted every 10 s, they kept the closed mount, its
+// overlays and its state on the host for good.
+func (m *Mount) dropVolumeGoneJobs(cause error) error {
+	st := m.snapshotState()
+	m.stMu.Lock()
+	n := len(m.st.PendingJobs)
+	m.st.PendingJobs = nil
+	_ = m.saveStateLocked()
+	m.stMu.Unlock()
+	err := fmt.Errorf("volume %s was deleted; %d queued side commit(s) of mount %s generation %d are dropped: %w", st.VolumeID, n, st.MountID, st.Generation, cause)
+	m.d.alert("vold.mount_dropped", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+	return &CodedError{Code: "volume_not_found", Msg: err.Error(), Retryable: false}
 }
 
 func (m *Mount) snapshotState() mountState {
@@ -1361,6 +1618,9 @@ func (m *Mount) loop() {
 		backoff   time.Duration
 		// jobsAt is when to look at the mount's queued side commits next.
 		jobsAt time.Time
+		// probeAt is when a drive-log mount's guest is asked for its
+		// unsynced writes next (driveProbeEvery).
+		probeAt time.Time
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -1435,10 +1695,9 @@ func (m *Mount) loop() {
 		case len(waiters) > 0 && (now.After(lastStart.Add(minInterval())) || anyFinal(waiters)):
 			due, reason = true, waiters[0].opts.Reason
 			for _, w := range waiters {
-				if w.opts.explicit() {
+				if w.opts.explicit() || w.opts.syncsGuest() && !(CommitOpts{Reason: reason}).syncsGuest() {
 					reason = w.opts.Reason
 				}
-				o.WaitMerge = o.WaitMerge || w.opts.WaitMerge
 				o.NoFreeze = o.NoFreeze || w.opts.NoFreeze
 				o.Unmounted = o.Unmounted || w.opts.Unmounted
 			}
@@ -1451,9 +1710,23 @@ func (m *Mount) loop() {
 			// still holds is committed now, not at the cadence (a start
 			// elsewhere waits for it).
 			due, reason = true, "close"
+		case realDirty && m.mergeBehind():
+			// A drive mount's own commits are paced by their merges: the
+			// next one waits for an earlier one to land (what the guest
+			// writes meanwhile goes in it). Committing at the cadence
+			// regardless queued merges faster than the volume's merge runs
+			// them, and every mount's sync waited behind that queue.
+			m.awaitOldestJob()
 		case !flushAt.IsZero() && now.After(flushAt) && realDirty:
 			due, reason = true, "flush"
 		case realDirty && now.After(dirtySince.Add(bgEvery())) && now.After(lastStart.Add(minInterval())):
+			due = true
+		case !realDirty && !pending && !m.closed.Load() && !m.mergeBehind() && now.After(m.carrierAt) &&
+			now.After(lastStart.Add(bgEvery())) && m.carrierWanted(now.Add(-bgEvery()).UnixNano()):
+			// A copy placed a while ago that no commit has settled: the
+			// guest may have removed it in an epoch already committed, and
+			// a clean device commits nothing. A carrier looks (runCommit).
+			m.carrierAt = now.Add(bgEvery())
 			due = true
 		}
 		if !due {
@@ -1464,6 +1737,10 @@ func (m *Mount) loop() {
 				// A caller held back only by the minimum interval: wake when
 				// it lapses, not on the next tick.
 				flushWake = time.After(time.Until(lastStart.Add(minInterval())))
+			}
+			if m.st.Policy.DriveLog && !realDirty && !m.held(now) && !m.closed.Load() && now.After(probeAt) {
+				probeAt = now.Add(driveProbeEvery)
+				m.probeGuest()
 			}
 			if now.After(jobsAt) {
 				// A side commit the control plane parked is resubmitted here
@@ -1587,6 +1864,18 @@ func (o CommitOpts) explicit() bool {
 		return true
 	}
 	return false
+}
+
+// syncsGuest reports whether the commit must hold what the guest wrote up to
+// now, page cache included, even when the device looks clean: an explicit
+// one, and a drive sync's. The sync diffs from it, and the copies its
+// previous pass renamed in moments ago can still sit only in the guest's
+// page cache (a rename reaches the device with the guest's next journal
+// commit). Answered with the older base, the next pass read those copies as
+// the guest's own changes, kept them, and reported the mount at head with
+// an older version of the files.
+func (o CommitOpts) syncsGuest() bool {
+	return o.explicit() || o.Reason == "sync"
 }
 
 // activeClean reports whether the active epoch holds nothing to commit. With

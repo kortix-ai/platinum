@@ -1,0 +1,144 @@
+// The drive change log against a real schema: an append retried is the same
+// rows, a racing writer's entry is recorded contested and never served, and a
+// reader gets the other writers' entries with a cursor past what it skipped.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
+import { newCommitId, newMountId, newVolumeId } from './paths';
+
+const pg = intPg();
+let orgId = '';
+let hostId = '';
+let volumeId = '';
+const FP = 'f'.repeat(64);
+const sha = (c: string) => c.repeat(64).slice(0, 64);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  orgId = await makeOrg(pg);
+  hostId = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
+});
+
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  if (volumeId) {
+    await pg`DELETE FROM volume_drive_log WHERE volume_id = ${volumeId}`;
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${volumeId}`;
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${volumeId}`;
+    await pg`DELETE FROM volume_billing_intervals WHERE resource_id = ${volumeId}`;
+    await pg`DELETE FROM volumes WHERE id = ${volumeId}`;
+  }
+  await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+async function commit(salt: string): Promise<{ commitId: string; imageSha: string; indexSha: string; sizeBytes: number }> {
+  const id = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes)
+           VALUES (${id}, ${volumeId}, ${orgId}, 'side', 'sandbox', ${sha(salt)}, ${sha(salt + '1')}, 1073741824)`;
+  return { commitId: id, imageSha: sha(salt), indexSha: sha(salt + '1'), sizeBytes: 1073741824 };
+}
+
+async function mount(): Promise<string> {
+  const id = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, state)
+           VALUES (${id}, ${volumeId}, ${orgId}, ${'sbx_' + id.slice(3)}, ${hostId}, '/data', 1, 'mounted')`;
+  return id;
+}
+
+dbTest('append is idempotent, a race is contested, and a reader gets only the others\' served entries', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
+  volumeId = newVolumeId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
+           VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+  const a = await mount();
+  const b = await mount();
+  const c = await mount();
+
+  const ca = await commit('a');
+  const body = { commit: ca, entries: [{ path: 'x/f.txt', op: 'put', vid: 'v1', baseVid: '', size: 3 }, { path: 'g', op: 'del', vid: '', baseVid: 'old', size: 0 }] };
+  // A host from before the log keeps to the block sync.
+  await pg`UPDATE hosts SET vol_v = 4 WHERE id = ${hostId}`;
+  expect((await hostAppendDriveLog(hostId, a, body)).body).toEqual({ enabled: false });
+  await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
+  expect((await hostAppendDriveLog(hostId, a, { ...body, entries: [{ path: '/abs', op: 'put', vid: 'v', baseVid: '', size: 0 }] })).status).toBe(400);
+  const r1 = await hostAppendDriveLog(hostId, a, body);
+  expect(r1.body).toEqual({ enabled: true, seqs: [1, 2], last: 2 });
+  // A retry: same seqs, no new rows.
+  expect((await hostAppendDriveLog(hostId, a, body)).body).toEqual({ enabled: true, seqs: [1, 2], last: 2 });
+
+  // B created the same file from a base without it: contested.
+  const cb = await commit('b');
+  const r2 = await hostAppendDriveLog(hostId, b, { commit: cb, entries: [{ path: 'x/f.txt', op: 'put', vid: 'v2', baseVid: '', size: 4 }] });
+  expect(r2.body).toEqual({ enabled: true, seqs: [3], last: 3 });
+  const rows = await pg`SELECT seq::int, contested FROM volume_drive_log WHERE volume_id = ${volumeId} ORDER BY seq`;
+  expect(rows.map((r: any) => [r.seq, r.contested])).toEqual([[1, false], [2, false], [3, true]]);
+
+  // C sees A's two entries, not B's contested one; the cursor still moves to 3.
+  const read = await hostReadDriveLog(hostId, c, { after: '0' });
+  expect((read.body.entries as any[]).map((e) => [e.seq, e.path, e.op, e.mountId])).toEqual([[1, 'x/f.txt', 'put', a], [2, 'g', 'del', a]]);
+  expect((read.body.entries as any[])[0].commit).toEqual(ca);
+  expect(read.body.last).toBe(3);
+  // A never gets its own entries back.
+  expect((await hostReadDriveLog(hostId, a, { after: '0' })).body.entries).toEqual([]);
+  // A short page moves the cursor only as far as it read.
+  const page = await hostReadDriveLog(hostId, c, { after: '0', limit: '1' });
+  expect([page.body.last, page.body.more]).toEqual([1, true]);
+  // Another host's mount is not this host's to read.
+  expect((await hostReadDriveLog(`${hostId}_x`, c, { after: '0' })).status).toBe(403);
+
+  // Moves and folder ops: a move is found again by where it came from, an
+  // rmdir by what is inside the folder.
+  const cm = await commit('m');
+  const mv = { path: 'x/g.txt', op: 'mv', vid: 'v3', baseVid: '', size: 3, srcPath: 'x/f.txt', srcBaseVid: 'v1' };
+  const r3 = await hostAppendDriveLog(hostId, a, { commit: cm, entries: [{ path: 'y', op: 'mkdir', vid: 'v3', baseVid: '', size: 0 }, mv] });
+  expect(r3.body).toEqual({ enabled: true, seqs: [4, 5], last: 5 });
+  expect((await hostAppendDriveLog(hostId, a, { commit: cm, entries: [{ ...mv, srcPath: undefined }] })).status).toBe(400);
+  // B's edit of the file A moved away, and its file in A's new folder.
+  const cb2 = await commit('c');
+  const r4 = await hostAppendDriveLog(hostId, b, { commit: cb2, entries: [
+    { path: 'x/f.txt', op: 'put', vid: 'v4', baseVid: 'v1', size: 1 },
+    { path: 'y/z', op: 'put', vid: 'v4', baseVid: '', size: 1 },
+  ] });
+  expect(r4.body).toEqual({ enabled: true, seqs: [6, 7], last: 7 });
+  // A removes y, which B has just filled.
+  const ca2 = await commit('d');
+  expect((await hostAppendDriveLog(hostId, a, { commit: ca2, entries: [{ path: 'y', op: 'rmdir', vid: '', baseVid: 'v3', size: 0 }] })).body)
+    .toEqual({ enabled: true, seqs: [8], last: 8 });
+  const tail = await pg`SELECT seq::int, op, contested FROM volume_drive_log WHERE volume_id = ${volumeId} AND seq > 3 ORDER BY seq`;
+  expect(tail.map((r: any) => [r.seq, r.op, r.contested])).toEqual([[4, 'mkdir', false], [5, 'mv', false], [6, 'put', true], [7, 'put', false], [8, 'rmdir', true]]);
+  const moved = (await hostReadDriveLog(hostId, c, { after: '4' })).body.entries as any[];
+  expect(moved.map((e) => [e.seq, e.op, e.path, e.srcPath, e.srcBaseVid])).toEqual([[5, 'mv', 'x/g.txt', 'x/f.txt', 'v1'], [7, 'put', 'y/z', undefined, undefined]]);
+});
+
+dbTest('a reader following its cursor gets every entry appended while it reads', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog } = await import('./driveLog');
+  const a = await mount();
+  const c = await mount();
+  const N = 60;
+  const appended: number[] = [];
+  let after = Number((await pg`SELECT coalesce(max(seq), 0)::int AS s FROM volume_drive_log WHERE volume_id = ${volumeId}`)[0].s);
+  const writer = (async () => {
+    for (let i = 0; i < N; i++) {
+      const cm = await commit(`r${i}`);
+      const r = await hostAppendDriveLog(hostId, a, { commit: cm, entries: [{ path: `race/f${i}`, op: 'put', vid: `rv${i}`, baseVid: '', size: 1 }] });
+      appended.push(...(r.body.seqs as number[]));
+    }
+  })();
+  const seen = new Set<number>();
+  let done = false;
+  void writer.then(() => { done = true; });
+  for (let round = 0; ; round++) {
+    const wasDone = done;
+    const r = await hostReadDriveLog(hostId, c, { after: String(after), limit: '7' });
+    for (const e of r.body.entries as any[]) if (e.mountId === a && String(e.path).startsWith('race/')) seen.add(e.seq);
+    after = r.body.last as number;
+    if (wasDone && !r.body.more && (r.body.entries as any[]).length === 0) break;
+    expect(round).toBeLessThan(10_000);
+  }
+  await writer;
+  expect([...seen].sort((x, y) => x - y)).toEqual([...appended].sort((x, y) => x - y));
+});

@@ -35,7 +35,7 @@ import {
 import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
-  mayWriteVolumes, mountScopeAllowed, volMountPayload,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload,
 } from '../vol/mounts';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
@@ -757,7 +757,8 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if ((await templateVolumeSupport(sbx.templateId)) === false) {
       return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built before volumes were available; build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it; see the Templates docs", { template_id: sbx.templateId });
     }
-    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir: normalizeSubdir(body.subdir) }], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
+    const ref = mountRef(body.ref, readOnly, 'ref');
+    const [prepared] = await prepareMounts(auth.orgId, [{ mountPath, volume: body.volume, readOnly: readOnly, subdir: normalizeSubdir(body.subdir), ref }], { subimageWaitMs: MOUNT_WAIT_MS, mayCreateSubdirs: mayWriteVolumes(auth) });
     if (!(await hostCanMount(sbx.hostId, prepared!.vol.storageConfigFingerprint))) {
       return err(c, 409, 'conflict', "this sandbox's host cannot mount this volume; stop and start the sandbox to move it to a host that can");
     }
@@ -773,7 +774,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
         subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
-        mountedCommitId: prepared!.commit.commitId, state: 'pending',
+        mountedCommitId: prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
       }).returning();
       const cmd = await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit, await hostVolV(locked.hostId, tx), prepared!.vol.syncMode) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
@@ -873,6 +874,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
     if (sbx.state !== 'running' || !sbx.hostId || m.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
+    if (m.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');

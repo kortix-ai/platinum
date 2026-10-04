@@ -97,6 +97,8 @@ type req struct {
 	// vol_apply: file changes applied under Root, a view path, in order.
 	Root string       `json:"root,omitempty"`
 	Ops  []volApplyOp `json:"ops,omitempty"`
+	// stage_files: the temp copies, their bytes following in order.
+	Files []stagedCopy `json:"files,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -394,6 +396,10 @@ func handle(c net.Conn) {
 		}
 		if r.Op == "replace_file" {
 			handleReplaceFile(c, r)
+			return
+		}
+		if r.Op == "stage_files" {
+			handleStageFiles(c, r)
 			return
 		}
 		// agent_upgrade replaces this process image with execve, so it cannot

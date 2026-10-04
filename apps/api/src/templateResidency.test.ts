@@ -116,7 +116,7 @@ function memStore(initial: Record<string, string> = {}) {
   };
 }
 
-const TPL = { id: 'tpl_1', manifestS3Key: 'prod/templates/tpl_1/manifest.json', manifestS3Bucket: 'platinum-production' };
+const TPL = { id: 'tpl_1', manifestS3Key: 'prod/templates/tpl_1/manifest.json', manifestS3Bucket: 'platinum-production', region: null };
 
 beforeEach(() => {
   table.clear();
@@ -182,6 +182,32 @@ describe('with buckets declared', () => {
     expect(await residencyFor({ ...TPL, manifestS3Bucket: null }, 'eu-west')).toEqual({ resident: true, bucket: 'platinum-production' });
     expect((await residencyFor({ ...TPL, manifestS3Bucket: null }, 'us-east')).resident).toBe(false);
     delete process.env.PT_S3_ENDPOINT; delete process.env.PT_S3_ACCESS_KEY; delete process.env.PT_S3_SECRET_KEY;
+  });
+
+  test('on the us-east CP, an EU template with no bucket column is NOT resident: its builder region names its home', async () => {
+    // 2026-10-04 on prod: the create path dropped the template's region, so the
+    // US control plane resolved a NULL bucket to its OWN bucket, called the
+    // template resident, placed it, and the host failed at start with
+    // "manifest read: key does not exist". 89 ready EU templates had a NULL bucket.
+    process.env.PT_S3_BUCKET = 'platinum-prod-us';
+    process.env.PT_S3_ENDPOINT = 's3.example'; process.env.PT_S3_ACCESS_KEY = 'a'; process.env.PT_S3_SECRET_KEY = 's';
+    const legacyEu = { ...TPL, manifestS3Bucket: null, region: 'nl-ams' };
+    expect(await residencyFor(legacyEu, 'us-east')).toEqual({ resident: false, region: 'us-east', bucket: 'platinum-prod-us', state: 'absent', error: null, updatedAt: null });
+    expect(await residencyFor(legacyEu, 'eu-west')).toEqual({ resident: true, bucket: 'platinum-production' });
+    // Without the region the same row reads as already living here: the bug.
+    expect(await residencyFor({ ...legacyEu, region: null }, 'us-east')).toEqual({ resident: true, bucket: 'platinum-prod-us' });
+    delete process.env.PT_S3_ENDPOINT; delete process.env.PT_S3_ACCESS_KEY; delete process.env.PT_S3_SECRET_KEY;
+  });
+
+  test('every residency call in the create and prepare handlers hands over the template region', () => {
+    // TemplateLike.region is required, so tsc refuses an object literal without
+    // it; this pins the call sites for the unit lane too.
+    const { readFileSync } = require('fs') as typeof import('fs');
+    const { join } = require('path') as typeof import('path');
+    const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
+    const literals = [...src.matchAll(/(?:residencyFor|requestResidency)\(\s*(\{[^}]*\})/g)].map((m) => m[1]);
+    expect(literals.length).toBeGreaterThanOrEqual(2);
+    for (const lit of literals) expect(lit).toContain('region: tpl.region');
   });
 });
 

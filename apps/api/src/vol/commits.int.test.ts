@@ -321,3 +321,70 @@ dbTest('a merge batch that changes nothing finishes its jobs and leaves head whe
   // The gateway's retry of the same hand-off is answered the same way.
   expect(await completeMerge(hostId, body)).toEqual({ headCommitId: v.head, seq: 1 });
 });
+
+dbTest('a commit carrying removed copies is merged even with the base\'s image, never foreign-only, and the job names them', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume();
+  await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v.id}`;
+  const mount = newMountId();
+  const base = newCommitId();
+  await commit(v.id, { id: base, baseId: v.head, mountId: mount });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state) VALUES (${newMergeJobId()}, ${v.id}, ${base}, '', 'done')`;
+  const [b] = await pg`SELECT image_sha, index_sha FROM volume_commits WHERE id = ${base}`;
+  const removed = [{ path: 'docs/a.txt', vid: '01J00000000000000000000000' }];
+  const same = { volumeId: v.id, baseCommitId: base, mountId: mount, imageSha: b!.image_sha, indexSha: b!.index_sha,
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
+
+  // The same image with nothing to carry is a noop.
+  expect((await submitCommit({ ...same, commitId: newCommitId(), stats: {} })).outcome).toBe('noop');
+
+  // Carrying a removal (and claiming foreign-only), it is a side commit whose job runs.
+  const carrier = newCommitId();
+  const r = await submitCommit({ ...same, commitId: carrier, stats: { removed_copies: [...removed, { path: 7, vid: 'x' }] }, foreignOnly: true });
+  expect(r.outcome).toBe('queued');
+  const [job] = await pg`SELECT state FROM volume_merge_jobs WHERE side_commit_id = ${carrier}`;
+  expect(job!.state).not.toBe('done');
+  let payload: any = null;
+  for (let i = 0; i < 50 && !payload; i++) {
+    const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id}`;
+    payload = rows[0]?.payload ?? null;
+    if (!payload) await Bun.sleep(20);
+  }
+  const sent = (payload?.jobs ?? []).find((j: any) => j.side.commitId === carrier);
+  expect(sent?.removed).toEqual(removed);
+
+  // Head at the base with nothing queued: head lacks the copies, a noop.
+  const v2 = await volume();
+  const r2 = await submitCommit({ ...same, volumeId: v2.id, baseCommitId: v2.head, mountId: null,
+    imageSha: sha(v2.head.slice(-1)), indexSha: sha('e'), commitId: newCommitId(), stats: { removed_copies: removed } });
+  expect(r2.outcome).toBe('noop');
+});
+
+dbTest('a merge that died with the gateway\'s agent goes back to the FIFO at the next heartbeat, nobody charged', async () => {
+  const { dispatchMerge } = await import('./commits');
+  const { failVolCommandsOfDeadAgent } = await import('./hostApi');
+  const v = await volume();
+  const side = newCommitId();
+  await commit(v.id, { id: side, baseId: v.head, mountId: newMountId() });
+  const job = newMergeJobId();
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path) VALUES (${job}, ${v.id}, ${side}, '')`;
+  const cmd = await dispatchMerge(v.id);
+  expect(cmd).toBeTruthy();
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() - interval '30 seconds' WHERE id = ${cmd}`;
+  // The restarted agent holds it: still running, untouched.
+  await failVolCommandsOfDeadAgent(hostId, [cmd!]);
+  let [j] = await pg`SELECT state FROM volume_merge_jobs WHERE id = ${job}`;
+  expect(j!.state).toBe('running');
+  // It does not: failed, and its job requeued at once (an outage: no attempt
+  // charged), not left running until the minute reaper finds it.
+  await failVolCommandsOfDeadAgent(hostId, []);
+  const [c] = await pg`SELECT status FROM host_commands WHERE id = ${cmd}`;
+  expect(c!.status).toBe('failed');
+  [j] = await pg`SELECT state, attempts, command_id FROM volume_merge_jobs WHERE id = ${job}`;
+  expect([j!.state, Number(j!.attempts), j!.command_id]).toEqual(['pending', 0, null]);
+  // Its backoff ends within seconds and the next batch goes to the gateway.
+  await pg`UPDATE volume_merge_jobs SET not_before = NULL WHERE id = ${job}`;
+  const next = await dispatchMerge(v.id);
+  expect(next).toBeTruthy();
+  expect(next).not.toBe(cmd);
+});

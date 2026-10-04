@@ -152,6 +152,9 @@ const POLICIES: Record<string, OpPolicy> = {
   // A drive-mode mount catching up with head (vol/driveSync.ts). The next
   // head move or the minute reconcile sends another.
   'volume.sync':                  { visibilityTimeoutS: 300,  maxAttempts: 1 },
+  // A drive mount applying another writer's change log entries (vol/driveLog.ts).
+  // Advisory: the next append, or volume.sync, covers one that never ran.
+  'volume.logapply':              { visibilityTimeoutS: 120,  maxAttempts: 1 },
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
@@ -724,6 +727,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.commit':                'no-tap',
   'volume.pull':                  'no-tap',
   'volume.sync':                  'no-tap',
+  'volume.logapply':              'no-tap',
   'volume.gateway.merge':         'no-tap',
   'volume.gateway.subimage':      'no-tap',
   'volume.gateway.mkempty':       'no-tap',

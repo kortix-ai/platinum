@@ -39,7 +39,7 @@ while time.time() < end and not os.path.exists("/tmp/tt.stop"):
         except (OSError, ValueError):
             seen.discard(name)
             continue
-        log.write(json.dumps({"name": name, "ms": round((time.time() - w) * 1000)}) + "\n")
+        log.write(json.dumps({"name": name, "ms": round((time.time() - w) * 1000), "w": w}) + "\n")
         log.flush()
     time.sleep(0.05)
 open("/tmp/tt-lat.done", "w").write(str(n))

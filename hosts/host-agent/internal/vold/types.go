@@ -38,7 +38,13 @@ type Policy struct {
 	BackgroundMs  int64 `json:"backgroundMs"`
 	MinIntervalMs int64 `json:"minIntervalMs"`
 	L2            bool  `json:"l2"`
-	FastAck       bool  `json:"fastAck"`
+	// DriveLog (a drive-mode read/write mount, behind the control plane's
+	// per-volume flag): after each durable commit the host appends the
+	// ordinary files the commit created, replaced or removed to the volume's
+	// change log, so the other mounts get them without waiting for a merge
+	// (drivelog.go).
+	DriveLog bool `json:"driveLog,omitempty"`
+	FastAck  bool `json:"fastAck"`
 	// InlineMeta: the control plane stores a commit's metadata sent inline
 	// with SubmitCommit, serves it back (GET vol/meta) until the host has
 	// flushed it to S3, and accepts a commit without an intent. Sent only to
@@ -62,8 +68,9 @@ type Policy struct {
 // vol/meta fallbacks, intent-less commits, volume.flush_l2 and the guest
 // sync before a freeze. 3 adds volume.sync (drive mode) and adopted files.
 // 4: sandbox.restore commits and closes the old guest's mounts and boots
-// the restored guest with the volMounts it carries.
-const VolCapability = 4
+// the restored guest with the volMounts it carries. 5 adds the drive change
+// log (volume.logapply, policy.driveLog).
+const VolCapability = 5
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -187,6 +194,9 @@ type CommitStats struct {
 	DurationMs      int64 `json:"duration_ms"`
 	PauseMs         int64 `json:"pause_ms,omitempty"`
 	CrashConsistent bool  `json:"crash_consistent,omitempty"`
+	// RemovedCopies (IndexResult.Removed) go to the merge job with the
+	// commit: a commit that carries any is never a noop or foreign-only.
+	RemovedCopies []RemovedCopy `json:"removed_copies,omitempty"`
 }
 
 // Holder is a guest process that keeps a mount busy.
@@ -249,6 +259,11 @@ type CommitReq struct {
 	L2Node        string   `json:"l2Node,omitempty"`
 	// PendingNodes[i] is the L2 node PendingBlocks[i] was written to.
 	PendingNodes []string `json:"pendingNodes,omitempty"`
+	// ForeignOnly (IndexResult.ForeignOnly): the control plane records the
+	// commit without a merge job to run. A drive mount commits every copy
+	// another mount's change brought in, and merging each of those (one per
+	// receiver per change) is merge work that changes nothing.
+	ForeignOnly bool `json:"foreignOnly,omitempty"`
 }
 
 type CommitResp struct {
@@ -390,6 +405,8 @@ type IndexReq struct {
 	NoUpload bool
 	// Adopt are files a drive-mode sync copied in from head (see AdoptEntry).
 	Adopt []AdoptEntry
+	// DriveLog asks for IndexResult.LogChanges.
+	DriveLog bool
 }
 
 // AdoptEntry is a file a drive-mode sync wrote into the guest as a copy of
@@ -412,6 +429,33 @@ type AdoptEntry struct {
 	// host agent killed in between leaves the copy recorded. It matches by
 	// type (and a link's size) until the record with the inode replaces it.
 	Pending bool `json:"pending,omitempty"`
+	// Gone: a sync removed the path (another mount's delete of version Vid).
+	// The commit's delete of it is that mount's change, not this one's: it
+	// is never adopted as anything, and the drive change log does not send
+	// it back.
+	Gone bool `json:"gone,omitempty"`
+	// LogAt (unix ms), when set, says the drive change log brought this
+	// change (a copy at Vid, or the removal of Vid), so the mount also keeps
+	// it as a log-applied record (Mount.LogApplied) after the commit settles
+	// the adoption: it outlives a host agent restart until head catches up.
+	LogAt int64 `json:"logAt,omitempty"`
+	// PlacedAt (unix ns) is when the host reported the copy at Path (see
+	// Mount.Placed); 0 until then. A record is written before its copy is
+	// renamed into place, so only a placed one tells a copy the guest
+	// removed from one the sync never finished: a commit whose image was
+	// taken after PlacedAt and holds nothing at Path carries the removal
+	// (IndexResult.Removed). Set by vold, never by the sender.
+	PlacedAt int64 `json:"placedAt,omitempty"`
+}
+
+// RemovedCopy is a copy a sync or the change log placed at Path (version
+// Vid, another commit's) that the guest removed or moved away before any
+// commit of this mount indexed it. The commit's delta cannot show it (its
+// base never had the path), so the commit names it: the merge removes Path
+// from head only while head still holds exactly Vid there.
+type RemovedCopy struct {
+	Path string `json:"path"`
+	Vid  string `json:"vid"`
 }
 
 // IndexResult is the new index root. Root is the exact index.bin body; vold
@@ -430,6 +474,48 @@ type IndexResult struct {
 	FileCount    int64
 	ChangedPaths int
 	DeletedPaths int
+	// LogChanges are the commit's own changes the drive change log can carry
+	// (nil when it has none or any it cannot): see LogChange.
+	LogChanges []LogChange
+	// ForeignOnly: every change is a copy another mount made (adopted with
+	// head's vid, or a removal recorded as head's) or a directory's times
+	// moving with its children. Nothing in it is this mount's own, so there
+	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
+	ForeignOnly bool
+	// Removed are the placed copies (IndexReq.Adopt with PlacedAt) the
+	// image no longer holds and the delta does not decide: see RemovedCopy.
+	// Their paths are in Adopted too.
+	Removed []RemovedCopy
+}
+
+// LogChange is one ordinary change a commit made itself: "put" (a file
+// created or replaced, Vid the commit's own), "del", "mv" (a file moved
+// unchanged from SrcPath, whose base version was SrcBaseVid, to Path),
+// "mkdir" (a new empty folder) or "rmdir" (a folder that was empty in the
+// base). BaseVid is the version the commit's base held at Path ("" for
+// none). Everything else a commit does (links, moved or removed trees, type
+// changes, SQLite databases, copies a sync adopted) reaches other mounts
+// through the merge.
+type LogChange struct {
+	Path       string `json:"path"`
+	Op         string `json:"op"`
+	Vid        string `json:"vid,omitempty"`
+	BaseVid    string `json:"baseVid"`
+	Size       int64  `json:"size"`
+	SrcPath    string `json:"srcPath,omitempty"`
+	SrcBaseVid string `json:"srcBaseVid,omitempty"`
+}
+
+// DriveLogReq is one commit's append to the drive change log.
+type DriveLogReq struct {
+	Commit  CommitRef   `json:"commit"`
+	Entries []LogChange `json:"entries"`
+}
+
+// DriveLogCP appends to a drive volume's change log. A CPClient that lacks
+// it never appends.
+type DriveLogCP interface {
+	AppendDriveLog(ctx context.Context, mountID string, r DriveLogReq) error
 }
 
 // IndexBuilder turns a frozen image plus its dirty ranges into the commit's

@@ -71,6 +71,16 @@ export async function scheduleMountSync(mountId: string): Promise<number> {
   }
 }
 
+/** A sandbox's drive mounts, once it is running. Never throws. */
+export async function scheduleSandboxSync(sandboxId: string): Promise<number> {
+  try {
+    return await enqueueStale(sql`m.sandbox_id = ${sandboxId}`);
+  } catch (e: any) {
+    console.warn(`[vol] drive sync for sandbox ${sandboxId}: ${e?.message ?? e}`);
+    return 0;
+  }
+}
+
 /** Every drive mount that is behind its head. */
 export function reconcileDriveSync(): Promise<number> {
   return enqueueStale(sql`true`);

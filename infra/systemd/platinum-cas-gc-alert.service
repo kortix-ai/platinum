@@ -5,6 +5,7 @@ Description=Platinum CAS chunk GC failure alert
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/platinum.env
 EnvironmentFile=-/etc/platinum/alert.env
 EnvironmentFile=-/etc/platinum/host.env
 ExecStart=/bin/sh /opt/platinum/infra/scripts/onfailure-alert.sh platinum-cas-gc

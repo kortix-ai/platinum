@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -153,9 +154,32 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}
+	removed, settled, err := volRemovedCopies(r.Adopt, adopted, func(p string) (bool, error) {
+		_, err := fs.Stat(p)
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if err != nil {
+		return vold.IndexResult{}, fmt.Errorf("removed copies: %w", err)
+	}
+	adopted = append(adopted, settled...)
 	_, lfErr := fs.Stat(volimg.LostFound)
-	res := vold.IndexResult{Adopted: adopted, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
+	res := vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
+	if base != nil && len(r.Adopt) > 0 {
+		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
+	}
+	if r.DriveLog {
+		gone := map[string]bool{}
+		for _, a := range r.Adopt {
+			if a.Gone {
+				gone[a.Path] = true
+			}
+		}
+		res.LogChanges = volLogChanges(ctx, base, ops, r.CommitID, gone)
+	}
 	if r.NoUpload {
 		// The commit sends the pages inline or uploads them in its own wave.
 		for _, u := range ups {
@@ -220,9 +244,11 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 	if len(adopt) == 0 {
 		return nil
 	}
-	byPath := make(map[string]vold.AdoptEntry, len(adopt))
+	// A path can have two records: the copy in place and one a later sync
+	// staged over it (vold's adoptNext). Whichever the guest holds adopts.
+	byPath := make(map[string][]vold.AdoptEntry, len(adopt))
 	for _, a := range adopt {
-		byPath[a.Path] = a
+		byPath[a.Path] = append(byPath[a.Path], a)
 	}
 	var settled []string
 	for _, op := range ops {
@@ -230,33 +256,129 @@ func volAdoptOps(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
 		if op.Entry != nil {
 			path = op.Entry.Path
 		}
-		a, ok := byPath[path]
+		as, ok := byPath[path]
 		if !ok {
 			continue
 		}
 		settled = append(settled, path)
 		e := op.Entry
-		switch {
-		case op.Del || e == nil:
-			continue
-		case a.Pending:
-			if a.Dir && e.Type != volimg.TypeDir || !a.Dir && (e.Type != volimg.TypeSymlink || int64(e.Size) != a.Size) {
-				continue
-			}
-		case a.Dir:
-			// A directory's times move with its children: the inode decides.
-			if e.Type != volimg.TypeDir || a.Ino == 0 || e.Ino != a.Ino {
-				continue
-			}
-		case (e.Type != volimg.TypeFile && e.Type != volimg.TypeSymlink) || int64(e.Size) != a.Size || e.MtimeNs/1_000_000 != a.MtimeMs ||
-			(a.Ino != 0 && e.Ino != a.Ino):
+		if op.Del || e == nil {
 			continue
 		}
-		vid, err := volimg.ParseULID(a.Vid)
-		if err != nil {
-			continue
+		for _, a := range as {
+			if !volAdoptMatches(e, a) {
+				continue
+			}
+			if vid, err := volimg.ParseULID(a.Vid); err == nil {
+				e.Vid = vid
+				break
+			}
 		}
-		e.Vid = vid
 	}
 	return settled
+}
+
+// volRemovedCopies finds the placed copies (vold.AdoptEntry.PlacedAt) the
+// commit's delta did not decide (decided: the adopted paths it did). Such a
+// path is unchanged since the commit's base, which never indexed the copy
+// unless an earlier commit settled it. Absent from the image, the guest
+// removed the copy (or moved it away) before any commit saw it: removed
+// names it for the merge. Present, the base holds it as it is: settled.
+// Both lists are settled for vold.
+func volRemovedCopies(adopt []vold.AdoptEntry, decided []string, exists func(string) (bool, error)) (removed []vold.RemovedCopy, settled []string, err error) {
+	seen := make(map[string]bool, len(decided))
+	for _, p := range decided {
+		seen[p] = true
+	}
+	for _, a := range adopt {
+		if a.PlacedAt == 0 || a.Gone || a.Dir || a.Pending || seen[a.Path] || !volimg.ValidIndexPath(a.Path) || a.Path == "" {
+			continue
+		}
+		if _, err := volimg.ParseULID(a.Vid); err != nil {
+			continue
+		}
+		ok, err := exists(a.Path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			if len(removed) >= volRemovedMax {
+				continue // the next commit carries it
+			}
+			removed = append(removed, vold.RemovedCopy{Path: a.Path, Vid: a.Vid})
+		}
+		settled = append(settled, a.Path)
+	}
+	return removed, settled, nil
+}
+
+// volRemovedMax bounds the removed copies one commit carries (they ride in
+// its stats to the merge job); the rest stay recorded for the next commit.
+const volRemovedMax = 2000
+
+// volAdoptMatches reports whether e is exactly the copy record a names.
+func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
+	switch {
+	case a.Gone:
+		return false
+	case a.Pending:
+		return !(a.Dir && e.Type != volimg.TypeDir || !a.Dir && (e.Type != volimg.TypeSymlink || int64(e.Size) != a.Size))
+	case a.Dir:
+		// A directory's times move with its children: the inode decides.
+		return e.Type == volimg.TypeDir && a.Ino != 0 && e.Ino == a.Ino
+	}
+	return (e.Type == volimg.TypeFile || e.Type == volimg.TypeSymlink) && int64(e.Size) == a.Size && e.MtimeNs/1_000_000 == a.MtimeMs &&
+		(a.Ino == 0 || e.Ino == a.Ino)
+}
+
+// volForeignOnly reports whether a commit's delta (after volAdoptOps) holds
+// nothing of the mount's own: every file or link carries another commit's
+// vid (a copy a sync or the change log brought in, still as it was left), a
+// removal is one recorded as head's (Gone) or the old row of a path an
+// adopted copy replaced, and a directory changed only in its times, size or
+// link count (its children moved). Anything else, or no changes, is false.
+func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry) bool {
+	own := volimg.VidOf(commitID)
+	gone := map[string]bool{}
+	for _, a := range adopt {
+		if a.Gone {
+			gone[a.Path] = true
+		}
+	}
+	foreignPut := map[string]bool{}
+	for _, op := range ops {
+		if !op.Del && op.Entry != nil && op.Entry.Vid != own && op.Entry.Type != volimg.TypeDir {
+			foreignPut[op.Entry.Path] = true
+		}
+	}
+	files := 0
+	for _, op := range ops {
+		if op.Del {
+			if !gone[op.Path] && !foreignPut[op.Path] {
+				return false
+			}
+			files++
+			continue
+		}
+		e := op.Entry
+		if e == nil {
+			return false
+		}
+		if e.Type != volimg.TypeDir {
+			if e.Vid == own {
+				return false
+			}
+			files++
+			continue
+		}
+		if e.Vid != own {
+			continue // a directory a copy brought in, adopted by its inode
+		}
+		b, ok, err := base.Lookup(ctx, e.Path)
+		if err != nil || !ok || b.Type != volimg.TypeDir || b.Mode != e.Mode || b.UID != e.UID || b.GID != e.GID ||
+			b.Ino != e.Ino || b.Igen != e.Igen || !bytes.Equal(b.Xattrs, e.Xattrs) {
+			return false
+		}
+	}
+	return files > 0
 }

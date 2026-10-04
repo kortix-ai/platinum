@@ -96,6 +96,30 @@ class AsyncPlatinum:
         self._http = httpx.AsyncClient(timeout=timeout, follow_redirects=True,
                                        headers={"authorization": f"Bearer {self.token}"},
                                        transport=transport)
+        self._origins: dict[str, "AsyncPlatinum"] = {}
+        self._bind_namespaces()
+
+    def _for_origin(self, origin: Optional[str]) -> "AsyncPlatinum":
+        """This client, addressed at another API origin (see ``Platinum._for_origin``).
+        Sandbox handles pin themselves to the control plane that owns the sandbox."""
+        o = (origin or "").strip().rstrip("/")
+        if not o or o == self.api_url:
+            return self
+        pinned = self._origins.get(o)
+        if pinned is None:
+            # Shares the HTTP session (token, transport, timeouts) and the
+            # per-origin cache. copy.copy alone kept every namespace bound to
+            # THIS client, so refresh/wait_state/delete on a regional handle
+            # still went to the global endpoint.
+            pinned = copy.copy(self)
+            pinned.api_url = o
+            pinned._bind_namespaces()
+            self._origins[o] = pinned
+        return pinned
+
+    def _bind_namespaces(self) -> None:
+        # The namespaces hold the client they were built with, so a client
+        # addressed at another origin needs its own (see _for_origin).
         self.sandboxes = _AsyncSandboxes(self)
         self.templates = _AsyncTemplates(self)
         self.workers = _AsyncWorkers(self)
@@ -104,16 +128,6 @@ class AsyncPlatinum:
         self.webhooks = _AsyncWebhooks(self)
         self.secrets = _AsyncSecrets(self)
         self.volumes = _AsyncVolumes(self)
-
-    def _for_origin(self, origin: Optional[str]) -> "AsyncPlatinum":
-        """This client, addressed at another API origin (see ``Platinum._for_origin``).
-        Sandbox handles pin themselves to the control plane that owns the sandbox."""
-        o = (origin or "").strip().rstrip("/")
-        if not o or o == self.api_url:
-            return self
-        pinned = copy.copy(self)
-        pinned.api_url = o
-        return pinned
 
     async def __aenter__(self) -> "AsyncPlatinum":
         return self

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -158,6 +159,25 @@ type Mount struct {
 	// commit indexes them (see AdoptEntry).
 	adoptMu sync.Mutex
 	adopt   map[string]AdoptEntry
+	// adoptNext: a copy record not yet in place for a path whose record in
+	// adopt is (PlacedAt set). It waits here until its rename is reported
+	// (Placed promotes it) or a commit settles the path; meanwhile both go
+	// to the index, which adopts whichever copy the guest holds.
+	adoptNext map[string]AdoptEntry
+	// logRecs: the adopted copies and removals the drive change log made, by
+	// path, kept past the commit that settles their adoption (see logRecFile).
+	logRecs map[string]AdoptEntry
+	// coldReopen: this Mount reopened a closed generation under a guest that
+	// booted cold (no memory image). Set by Open before the loop starts; the
+	// restored records lose their PlacedAt (see takeAdoptStash).
+	coldReopen bool
+	// cleanCut (unix ns, commitMu): set by freezeSwitch when the guest's
+	// sync or freeze left nothing new on the device: every guest change
+	// that completed before it is in the base. 0: not known.
+	cleanCut atomic.Int64
+	// carrierAt is when the loop may next look for removed copies to carry
+	// (see carrierWanted).
+	carrierAt time.Time
 	// holdUntil (unix nanos): a drive-mode sync is writing into the guest,
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
@@ -169,8 +189,14 @@ type Mount struct {
 	holdMu  sync.Mutex
 	holds   map[string]int64
 	holdSeq map[string]uint64
+	// stepping: copy-step holders (StepHolderPrefix) whose hold is past
+	// its wait for the commit in flight, so the step may be recording and
+	// placing copies now (see awaitCopySteps). Under holdMu.
+	stepping map[string]bool
 
 	flushCh  chan struct{}
+	probing  atomic.Bool // a guest writeback probe is running (probeGuest)
+	awaiting atomic.Bool // a follower waits for the oldest merge (awaitOldestJob)
 	commitCh chan *commitWaiter
 	stopCh   chan struct{}
 	stopOnce *sync.Once
@@ -576,6 +602,10 @@ func (m *Mount) punch(u0, u1 int64) error {
 // excluded. It returns the frozen epoch, or nil when nothing was written.
 func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 	t0 := time.Now()
+	// The records the image can hold copies of. Every caller has the guest
+	// frozen or not writing here, and a record goes in before its copy is
+	// renamed into place, so none recorded from now on is in this epoch.
+	adopt := m.adoptSnapshot()
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
 	m.lsMu.Lock()
@@ -599,6 +629,7 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 	frozen := cur.active
 	frozen.commitID = NewID("vc")
 	frozen.crash = crash
+	frozen.adopt, frozen.adoptTaken = adopt, true
 	m.stMu.Lock()
 	for i := range m.st.Epochs {
 		if m.st.Epochs[i].E == frozen.id {
@@ -714,10 +745,156 @@ func (m *Mount) Adopt(entries []AdoptEntry) {
 	if m.adopt == nil {
 		m.adopt = map[string]AdoptEntry{}
 	}
+	logged := false
 	for _, e := range entries {
-		m.adopt[e.Path] = e
+		m.adoptLocked(e)
+		if e.LogAt > 0 {
+			if m.logRecs == nil {
+				m.logRecs = map[string]AdoptEntry{}
+			}
+			m.logRecs[e.Path] = e
+			logged = true
+		}
 	}
 	m.saveAdoptLocked()
+	if logged {
+		m.pruneLogRecsLocked(time.Now())
+		m.saveLogRecsLocked()
+	}
+}
+
+// adoptLocked records e for its path. A copy record not yet in place never
+// replaces one already in place: the copy it names may never land (its
+// guarded rename refused because another applier's copy is there now), and
+// that copy, still in place, would then match no record and commit as the
+// mount's own write. It waits in adoptNext instead. A removal (Gone) and a
+// placed record (restored from disk or a stash) take the path as before.
+func (m *Mount) adoptLocked(e AdoptEntry) {
+	cur, ok := m.adopt[e.Path]
+	switch {
+	case ok && sameAdopt(cur, e):
+		if e.PlacedAt > cur.PlacedAt {
+			m.adopt[e.Path] = e
+		}
+	case ok && cur.PlacedAt > 0 && e.PlacedAt == 0 && !e.Gone:
+		if m.adoptNext == nil {
+			m.adoptNext = map[string]AdoptEntry{}
+		}
+		m.adoptNext[e.Path] = e
+	default:
+		if ok && cur.PlacedAt == 0 && !cur.Gone && e.PlacedAt > 0 {
+			// Restored out of order: the unplaced one waits behind it.
+			if m.adoptNext == nil {
+				m.adoptNext = map[string]AdoptEntry{}
+			}
+			m.adoptNext[e.Path] = cur
+		} else {
+			delete(m.adoptNext, e.Path)
+		}
+		m.adopt[e.Path] = e
+	}
+}
+
+// logRecFile holds a mount generation's log-applied records on disk, written
+// with the adoption records (before the apply's renames). The receiver holds
+// a sync back from putting head's older copy over a path the log brought
+// further than head has yet; after a host agent restart those records would
+// be gone, and a sync could briefly bring the older copy back.
+const logRecFile = "logapplied.json"
+
+// logRecKeep is how long a record lives: the sync's hold-back window
+// (volLogHoldFor in the host agent) is over by then, so it decides nothing.
+const logRecKeep = 60 * time.Second
+
+// logRecMax bounds the records kept; the oldest go first.
+const logRecMax = 2048
+
+// pruneLogRecsLocked drops expired records, and the oldest past logRecMax.
+func (m *Mount) pruneLogRecsLocked(now time.Time) {
+	cut := now.Add(-logRecKeep).UnixMilli()
+	for p, e := range m.logRecs {
+		if e.LogAt < cut {
+			delete(m.logRecs, p)
+		}
+	}
+	for len(m.logRecs) > logRecMax {
+		oldest, at := "", int64(1<<62)
+		for p, e := range m.logRecs {
+			if e.LogAt < at {
+				oldest, at = p, e.LogAt
+			}
+		}
+		delete(m.logRecs, oldest)
+	}
+}
+
+func (m *Mount) saveLogRecsLocked() {
+	if m.dir == "" {
+		return
+	}
+	p := filepath.Join(m.dir, logRecFile)
+	if len(m.logRecs) == 0 {
+		_ = os.Remove(p)
+		return
+	}
+	out := make([]AdoptEntry, 0, len(m.logRecs))
+	for _, e := range m.logRecs {
+		out = append(out, e)
+	}
+	b, err := json.Marshal(out)
+	if err == nil {
+		err = writeFile(p, b)
+	}
+	if err != nil {
+		log.Printf("[vold] %s: save log-applied records: %v", m.key(), err)
+	}
+}
+
+// loadLogRecs reads the records an earlier host agent left for this
+// generation, dropping the expired.
+func (m *Mount) loadLogRecs() {
+	if m.dir == "" {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(m.dir, logRecFile))
+	if err != nil {
+		return
+	}
+	var in []AdoptEntry
+	if json.Unmarshal(b, &in) != nil {
+		return
+	}
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	if m.logRecs == nil {
+		m.logRecs = map[string]AdoptEntry{}
+	}
+	for _, e := range in {
+		if e.LogAt > 0 {
+			m.logRecs[e.Path] = e
+		}
+	}
+	m.pruneLogRecsLocked(time.Now())
+	m.saveLogRecsLocked()
+}
+
+// LogApplied returns the live log-applied records.
+func (m *Mount) LogApplied() []AdoptEntry {
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	if len(m.logRecs) == 0 {
+		return nil
+	}
+	before := len(m.logRecs)
+	m.pruneLogRecsLocked(time.Now())
+	if len(m.logRecs) != before {
+		m.saveLogRecsLocked()
+	}
+	out := make([]AdoptEntry, 0, len(m.logRecs))
+	for _, e := range m.logRecs {
+		out = append(out, e)
+	}
+	return out
 }
 
 // adoptFile holds a mount generation's adoption records on disk: a host
@@ -736,11 +913,7 @@ func (m *Mount) saveAdoptLocked() {
 		_ = os.Remove(p)
 		return
 	}
-	out := make([]AdoptEntry, 0, len(m.adopt))
-	for _, e := range m.adopt {
-		out = append(out, e)
-	}
-	b, err := json.Marshal(out)
+	b, err := json.Marshal(m.adoptAllLocked())
 	if err == nil {
 		err = writeFile(p, b)
 	}
@@ -768,8 +941,17 @@ func (m *Mount) loadAdopt() []AdoptEntry {
 func (m *Mount) adoptSnapshot() []AdoptEntry {
 	m.adoptMu.Lock()
 	defer m.adoptMu.Unlock()
-	out := make([]AdoptEntry, 0, len(m.adopt))
+	return m.adoptAllLocked()
+}
+
+// adoptAllLocked lists every record, the ones in place first, then the
+// copies waiting behind them (a path can appear twice).
+func (m *Mount) adoptAllLocked() []AdoptEntry {
+	out := make([]AdoptEntry, 0, len(m.adopt)+len(m.adoptNext))
 	for _, e := range m.adopt {
+		out = append(out, e)
+	}
+	for _, e := range m.adoptNext {
 		out = append(out, e)
 	}
 	return out
@@ -781,18 +963,92 @@ func (m *Mount) adoptSettled(sent []AdoptEntry, paths []string) {
 	if len(paths) == 0 {
 		return
 	}
-	byPath := make(map[string]AdoptEntry, len(sent))
+	byPath := make(map[string][]AdoptEntry, len(sent))
 	for _, e := range sent {
-		byPath[e.Path] = e
+		byPath[e.Path] = append(byPath[e.Path], e)
+	}
+	wasSent := func(cur AdoptEntry) bool {
+		for _, e := range byPath[cur.Path] {
+			if sameAdopt(cur, e) {
+				return true
+			}
+		}
+		return false
 	}
 	m.adoptMu.Lock()
 	defer m.adoptMu.Unlock()
 	for _, p := range paths {
-		if cur, ok := m.adopt[p]; ok && cur == byPath[p] {
+		if cur, ok := m.adoptNext[p]; ok && wasSent(cur) {
+			delete(m.adoptNext, p)
+		}
+		if cur, ok := m.adopt[p]; ok && wasSent(cur) {
 			delete(m.adopt, p)
+			if next, ok := m.adoptNext[p]; ok {
+				m.adopt[p] = next // a newer copy the commit did not see
+				delete(m.adoptNext, p)
+			}
 		}
 	}
 	m.saveAdoptLocked()
+}
+
+// sameAdopt reports whether two records are the same copy: PlacedAt aside,
+// which the host's report sets on the record a commit may have just sent.
+func sameAdopt(a, b AdoptEntry) bool {
+	a.PlacedAt, b.PlacedAt = 0, 0
+	return a == b
+}
+
+// Placed records that the copies of entries are in place in the guest (the
+// rename that put each at its path reported back). Only a record still
+// standing for exactly that copy is marked; one a newer sync replaced, or a
+// commit already settled, is left alone.
+func (m *Mount) Placed(entries []AdoptEntry) {
+	now := time.Now().UnixNano()
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	changed := false
+	for _, e := range entries {
+		if cur, ok := m.adopt[e.Path]; ok && cur.PlacedAt == 0 && sameAdopt(cur, e) {
+			cur.PlacedAt = now
+			m.adopt[e.Path] = cur
+			changed = true
+		} else if next, ok := m.adoptNext[e.Path]; ok && sameAdopt(next, e) {
+			// The waiting copy landed: it replaces the one it went over.
+			next.PlacedAt = now
+			m.adopt[e.Path] = next
+			delete(m.adoptNext, e.Path)
+			changed = true
+		}
+	}
+	if changed {
+		m.saveAdoptLocked()
+	}
+}
+
+// removable reports whether a record can name a removed copy in a commit
+// whose image includes every guest change before cut: a placed file or
+// link copy, placed before cut.
+func (e AdoptEntry) removable(cut int64) bool {
+	return cut > 0 && e.PlacedAt > 0 && e.PlacedAt < cut && !e.Gone && !e.Dir && !e.Pending
+}
+
+// carrierWanted reports whether a record placed before cut is still
+// unsettled: no commit has indexed its copy, so if the guest removed it the
+// removal has not been carried. A carrier commit (an empty epoch) looks.
+// Whole-volume mounts only: a sub_path mount's merge takes no removals.
+func (m *Mount) carrierWanted(cut int64) bool {
+	if m.st.SubPath != "" {
+		return false
+	}
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	for _, e := range m.adopt {
+		if e.removable(cut) {
+			return true
+		}
+	}
+	return false
 }
 
 // adoptStash keeps the adoption records a mount generation still held when
@@ -829,11 +1085,50 @@ func (m *Mount) stashAdopt() {
 
 // takeAdoptStash gives a reopened generation the records it had.
 func (m *Mount) takeAdoptStash() {
+	m.loadLogRecs()
 	if v, ok := adoptStash.LoadAndDelete(m.adoptStashKey()); ok && time.Since(v.(adoptStashed).at) <= adoptStashFor {
-		m.Adopt(v.(adoptStashed).entries)
+		m.restoreAdopt(v.(adoptStashed).entries)
 	} else if e := m.loadAdopt(); len(e) > 0 {
 		log.Printf("[vold] %s: %d adoption records from an earlier process", m.key(), len(e))
-		m.Adopt(e)
+		m.restoreAdopt(e)
+	}
+}
+
+// restoreAdopt takes back a generation's records. Under a guest that booted
+// cold they are no longer known to be in place: a rename reported placed may
+// have lived only in the old guest's page cache, so the device can lack the
+// copy. Still placed, the record went out as a removed copy and the merge
+// deleted head's version, another mount's file. Unplaced, a record only
+// matches what the guest holds. Every record is kept, in its order (the copy
+// in place first, then the one staged over it).
+func (m *Mount) restoreAdopt(entries []AdoptEntry) {
+	if !m.coldReopen {
+		m.Adopt(entries)
+		return
+	}
+	n := 0
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	if m.adopt == nil {
+		m.adopt = map[string]AdoptEntry{}
+	}
+	for _, e := range entries {
+		if e.PlacedAt != 0 {
+			e.PlacedAt = 0
+			n++
+		}
+		if cur, ok := m.adopt[e.Path]; ok && !cur.Gone && !e.Gone && !sameAdopt(cur, e) {
+			if m.adoptNext == nil {
+				m.adoptNext = map[string]AdoptEntry{}
+			}
+			m.adoptNext[e.Path] = e
+			continue
+		}
+		m.adopt[e.Path] = e
+	}
+	m.saveAdoptLocked()
+	if n > 0 {
+		log.Printf("[vold] %s: cold boot: %d copies no longer known in place", m.key(), n)
 	}
 }
 
@@ -869,6 +1164,7 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 	seq := m.holdSeq[holder]
 	if d <= 0 {
 		delete(m.holds, holder)
+		delete(m.stepping, holder)
 		m.storeHoldUntilLocked()
 		m.holdMu.Unlock()
 		return
@@ -885,8 +1181,53 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 	m.holdMu.Lock()
 	if m.holdSeq[holder] == seq {
 		m.setHoldLocked(holder, d)
+		if strings.HasPrefix(holder, StepHolderPrefix) {
+			if m.stepping == nil {
+				m.stepping = map[string]bool{}
+			}
+			m.stepping[holder] = true
+		}
 	}
 	m.holdMu.Unlock()
+}
+
+// StepHolderPrefix names the holds of a step that records copies and then
+// renames (or removes) them in the guest (a change-log batch). A commit that
+// freezes the running guest waits for such a step to end: frozen between
+// the record and the rename, its image holds the copy the record replaced,
+// the commit settles the path with both records, and the new copy, renamed
+// after the thaw, then matches none and commits as the mount's own write.
+const StepHolderPrefix = "log:"
+
+// copyStepWaitMax bounds that wait; a step's hold lease ends it sooner.
+var copyStepWaitMax = 20 * time.Second
+
+// awaitCopySteps waits (holding commitMu) until no copy step that is past
+// its hold's wait is still running. A step whose hold waits for commitMu has
+// recorded nothing yet, and waits for this commit: it is not waited for.
+func (m *Mount) awaitCopySteps(ctx context.Context) {
+	end := time.Now().Add(copyStepWaitMax)
+	for {
+		m.holdMu.Lock()
+		m.storeHoldUntilLocked()
+		busy := false
+		for h := range m.stepping {
+			if _, ok := m.holds[h]; ok {
+				busy = true
+				break
+			}
+			delete(m.stepping, h)
+		}
+		m.holdMu.Unlock()
+		if !busy || ctx.Err() != nil {
+			return
+		}
+		if time.Now().After(end) {
+			log.Printf("[vold] %s commit: a change-log step still runs after %s; freezing anyway", m.key(), copyStepWaitMax)
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func (m *Mount) setHoldLocked(holder string, d time.Duration) {

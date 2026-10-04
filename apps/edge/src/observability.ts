@@ -72,6 +72,8 @@ export async function initObservability(): Promise<void> {
     },
   });
   Sentry.setTag('service', 'edge-proxy');
+  // Region as a tag, never as the environment (see apps/api/src/observability.ts).
+  if (process.env.PT_REGION) Sentry.setTag('region', process.env.PT_REGION);
   enabled = true;
   console.log(`[observability] error tracking on (env=${env}, release=edge-proxy@${release})`);
 }

@@ -45,7 +45,7 @@
 #include <ext2fs/ext2_fs.h>
 #include <ext2fs/ext2fs.h>
 
-#define PT_VOLFS_VERSION "1"
+#define PT_VOLFS_VERSION "2"
 #define IMG_FD 3
 #define MAX_FRAME (64u << 20)
 #define MAX_CMD (16u << 20)
@@ -172,6 +172,18 @@ struct img_private {
 
 static struct struct_io_stats img_stats;
 
+/*
+ * A write frame (op 2) has no reply: the host applies it whenever its
+ * reader gets to it. img_unacked says one went out since the last frame
+ * the host answered (a read or a flush answers only once every frame before
+ * it is in the image). serve() settles it before each command's reply,
+ * because the host writes file data straight into the image after a reply:
+ * a block this command freed (an extent leaf of a removed file) and the
+ * create reused for data must not get the freed block's last write after
+ * that data.
+ */
+static int img_unacked;
+
 static errcode_t img_frame(uint8_t op, uint64_t off, uint32_t len, const void *data, void *out)
 {
 	uint8_t hdr[13];
@@ -185,6 +197,7 @@ static errcode_t img_frame(uint8_t op, uint64_t off, uint32_t len, const void *d
 	if (write_full(IMG_FD, hdr, sizeof(hdr)) < 0)
 		return EXT2_ET_SHORT_WRITE;
 	if (op == 2) {
+		img_unacked = 1;
 		if (len && write_full(IMG_FD, data, len) < 0)
 			return EXT2_ET_SHORT_WRITE;
 		img_stats.bytes_written += len;
@@ -192,6 +205,7 @@ static errcode_t img_frame(uint8_t op, uint64_t off, uint32_t len, const void *d
 	}
 	if (read_full(IMG_FD, &status, 4) < 0)
 		return EXT2_ET_SHORT_READ;
+	img_unacked = 0;
 	if (status != 0)
 		return op == 1 ? EXT2_ET_SHORT_READ : EXT2_ET_SHORT_WRITE;
 	if (op == 1) {
@@ -2309,6 +2323,17 @@ static int serve(void)
 		int e = dispatch(req[0], &r, &o);
 		if (o.oom)
 			e = ENOMEM;
+		/* Every image write of this command lands before its reply. The
+		 * flush frame's status only repeats an earlier image error, which
+		 * the session's own flush reports; a dead image socket fails the
+		 * command. */
+		if (img_unacked) {
+			errcode_t berr = img_frame(3, 0, 0, NULL, NULL);
+			if (berr == EXT2_ET_SHORT_READ && !e) {
+				errmsg = "image socket gone";
+				e = EIO;
+			}
+		}
 		if (e) {
 			o.n = 8;
 			const char *m = errmsg ? errmsg : "";

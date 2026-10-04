@@ -1445,6 +1445,9 @@ export const volumeMounts = pgTable('volume_mounts', {
   generation: integer('generation').notNull().default(1),
   baseCommitId: text('base_commit_id'),
   mountedCommitId: text('mounted_commit_id'),
+  // A read-only mount opened at a tag or commit instead of the head: every
+  // generation (start, resume, pull) serves this commit and never the head.
+  pinnedCommitId: text('pinned_commit_id'),
   lastCommitId: text('last_commit_id'),
   lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
   dirtyBytes: bigint('dirty_bytes', { mode: 'number' }).notNull().default(0),
@@ -1464,6 +1467,39 @@ export const volumeMounts = pgTable('volume_mounts', {
   // The unflushed gauge and alert, on every scrape.
   unflushedIdx: index('volume_mounts_unflushed_idx').on(t.updatedAt).where(sql`${t.state} = 'unflushed' and ${t.unmountedAt} is null`),
   stateCk: check('volume_mounts_state_ck', sql`${t.state} in ('pending','mounted','pulling','unmounting','unmounted','unflushed','parked','lost','failed')`),
+}));
+
+// The drive change log: per-file changes a writable drive mount appends after
+// its commit is durable, so other mounts can apply them ahead of the block
+// merge. Advisory only (the head stays authoritative); rows live 30 minutes.
+export const volumeDriveLog = pgTable('volume_drive_log', {
+  volumeId: text('volume_id').notNull(),
+  seq: bigint('seq', { mode: 'number' }).notNull(),
+  opId: text('op_id').notNull(),
+  path: text('path').notNull(),
+  op: text('op').notNull(), // put|del|mv|mkdir|rmdir
+  commitId: text('commit_id').notNull(),
+  imageSha: text('image_sha').notNull(),
+  indexSha: text('index_sha').notNull(),
+  commitSizeBytes: bigint('commit_size_bytes', { mode: 'number' }).notNull().default(0),
+  vid: text('vid').notNull().default(''),
+  // '' = the path did not exist in the writer's base.
+  baseVid: text('base_vid').notNull().default(''),
+  fileSize: bigint('file_size', { mode: 'number' }).notNull().default(0),
+  // mv: the path the file moved from (path is where it moved to) and that
+  // path's version in the writer's base.
+  srcPath: text('src_path').notNull().default(''),
+  srcBaseVid: text('src_base_vid').notNull().default(''),
+  mountId: text('mount_id').notNull(),
+  contested: boolean('contested').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.volumeId, t.seq] }),
+  opUq: uniqueIndex('volume_drive_log_op_uq').on(t.volumeId, t.opId),
+  pathIdx: index('volume_drive_log_path_idx').on(t.volumeId, t.path, t.seq),
+  srcIdx: index('volume_drive_log_src_idx').on(t.volumeId, t.srcPath).where(sql`${t.srcPath} <> ''`),
+  createdIdx: index('volume_drive_log_created_idx').on(t.createdAt),
+  opCk: check('volume_drive_log_op_ck', sql`${t.op} in ('put','del','mv','mkdir','rmdir')`),
 }));
 
 // A writer's promise that blocks it is uploading will be referenced by

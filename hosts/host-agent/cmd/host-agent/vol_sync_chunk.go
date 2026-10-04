@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,14 +82,274 @@ type volMountGate struct {
 	waiting atomic.Int32
 }
 
-// volMountOp takes mountID's gate and returns its release.
+// volMountOp takes mountID's gate, and its apply gate, and returns their
+// release.
 func volMountOp(mountID string) func() {
+	release := volMountOpOnly(mountID)
+	unapply := volFileGate(mountID)
+	return func() { unapply(); release() }
+}
+
+// volMountOpOnly takes mountID's gate without its apply gate: a drive sync
+// takes the apply gate itself, only while it reads and writes the guest's
+// files, so the change log can apply while the sync waits on its merge.
+func volMountOpOnly(mountID string) func() {
 	v, _ := volMountOps.LoadOrStore(mountID, &volMountGate{})
 	gt := v.(*volMountGate)
 	gt.waiting.Add(1)
 	gt.mu.Lock()
 	gt.waiting.Add(-1)
 	return gt.mu.Unlock
+}
+
+// volFileGates serialize what writes into a live mount's files: a sync's
+// apply phase, a change-log apply (vol_logapply.go), and (through
+// volMountOp) a pull or an unmount. Always taken after the mount gate.
+//
+// A change-log apply takes the gate with priority (volFileGateLog) and keeps
+// it across its batches only while they follow one another (volLogGate), and
+// a sync lets a waiting one go between any two of its steps
+// (volFileGateYield): a fresh edit waits for one step of a sync, not for a
+// phase of it.
+var volFileGates sync.Map // mountID -> *volFileGateT
+
+type volFileGateT struct {
+	mu        sync.Mutex
+	cond      sync.Cond
+	held      bool
+	logWait   int  // change-log applies waiting
+	otherWait int  // others waiting (a sync, a pull, an unmount; a yield)
+	logOnly   bool // a holder yielded: only a change-log apply may take it
+	otherTurn bool // a change-log run let go for the others: it waits for one of them
+	// touched: while a sync works on the mount, the paths change-log
+	// batches wrote or removed since it began (volLogTrack).
+	touched *volTouched
+	// logCur: the paths the change-log batches holding the gate reported,
+	// until it is released.
+	logCur []string
+}
+
+func volFileGateOf(mountID string) *volFileGateT {
+	if v, ok := volFileGates.Load(mountID); ok {
+		return v.(*volFileGateT)
+	}
+	g := &volFileGateT{}
+	g.cond.L = &g.mu
+	v, _ := volFileGates.LoadOrStore(mountID, g)
+	return v.(*volFileGateT)
+}
+
+func (g *volFileGateT) lock(log bool) {
+	g.mu.Lock()
+	if log {
+		g.logWait++
+	} else {
+		g.otherWait++
+	}
+	for g.held || (g.logOnly && !log) || (g.otherTurn && log) {
+		g.cond.Wait()
+	}
+	if log {
+		g.logWait--
+	} else {
+		g.otherWait--
+		g.otherTurn = false
+	}
+	g.held, g.logOnly = true, false
+	g.mu.Unlock()
+}
+
+func (g *volFileGateT) unlock() {
+	g.mu.Lock()
+	g.held, g.logCur = false, nil
+	g.mu.Unlock()
+	g.cond.Broadcast()
+}
+
+// unlockForOthers releases a change-log run's hold so that one of those
+// waiting (a sync, a pull) goes before the run's next batch.
+func (g *volFileGateT) unlockForOthers() {
+	g.mu.Lock()
+	g.held, g.logCur = false, nil
+	if g.otherWait > 0 {
+		g.otherTurn = true
+	}
+	g.mu.Unlock()
+	g.cond.Broadcast()
+}
+
+// waiters: change-log batches waiting for the gate.
+func (g *volFileGateT) waiters() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.logWait
+}
+
+// othersWaiting: someone other than the change log waits for the gate.
+func (g *volFileGateT) othersWaiting() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.otherWait > 0
+}
+
+// volFileGate takes mountID's file gate and returns its release.
+func volFileGate(mountID string) func() {
+	g := volFileGateOf(mountID)
+	g.lock(false)
+	return g.unlock
+}
+
+// volFileGateLog takes the file gate for one change-log batch.
+func volFileGateLog(mountID string) func() {
+	g := volFileGateOf(mountID)
+	g.lock(true)
+	return g.unlock
+}
+
+// volFileGateYield, called holding the gate between two steps that need
+// nothing kept across them, lets a change-log batch already waiting go
+// first, and returns holding the gate again. What the holder learned of the
+// guest's files before may be stale after it: its guarded renames and
+// removals compare against the guest's own stat, so a version a batch wrote
+// meanwhile stays (and volFreshItems and volLogTrack keep such a path out of
+// the holder's records). It reports whether a batch went.
+func volFileGateYield(mountID string) bool {
+	g := volFileGateOf(mountID)
+	g.mu.Lock()
+	if g.logWait == 0 {
+		g.mu.Unlock()
+		return false
+	}
+	g.held, g.logOnly = false, true
+	g.otherWait++
+	g.cond.Broadcast()
+	for g.held || g.logOnly {
+		g.cond.Wait()
+	}
+	g.otherWait--
+	g.held, g.otherTurn = true, false
+	g.mu.Unlock()
+	return true
+}
+
+// volTouched is what change-log batches wrote, removed, moved or made in a
+// mount while one sync works on it: the sync leaves those paths alone
+// (volLogTrack).
+type volTouched struct {
+	paths map[string]bool // the paths themselves
+	under map[string]bool // their folders
+}
+
+// volLogTrack starts recording the paths change-log batches touch in
+// mountID, for a sync that read the guest (or the log's records) before it
+// took the file gate, or that yields it. Every batch reports its paths under
+// the gate before it changes anything, so a path the sync saw before a batch
+// changed it is in the set by the time the sync holds the gate again. The
+// returned has reports a path the log touched, one of its folders, or one
+// under it; some, that the log touched anything; stop ends the recording.
+func volLogTrack(mountID string) (has func(p string) bool, some func() bool, stop func()) {
+	g := volFileGateOf(mountID)
+	t := &volTouched{paths: map[string]bool{}, under: map[string]bool{}}
+	g.mu.Lock()
+	g.touched = t
+	// A batch holding the gate now may be half way through its paths.
+	t.add(g.logCur)
+	g.mu.Unlock()
+	has = func(p string) bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if len(t.paths) == 0 {
+			return false
+		}
+		if t.paths[p] || t.under[p] {
+			return true
+		}
+		for d := volimg.ParentOf(p); d != ""; d = volimg.ParentOf(d) {
+			if t.paths[d] {
+				return true
+			}
+		}
+		return false
+	}
+	some = func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return len(t.paths) > 0
+	}
+	stop = func() {
+		g.mu.Lock()
+		if g.touched == t {
+			g.touched = nil
+		}
+		g.mu.Unlock()
+	}
+	return has, some, stop
+}
+
+// volLogTouch reports the paths a change-log batch is about to change in
+// mountID to the sync tracking it, if any. Called holding the file gate.
+func volLogTouch(mountID string, paths []string) {
+	g := volFileGateOf(mountID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.logCur = append(g.logCur, paths...)
+	if g.touched != nil {
+		g.touched.add(paths)
+	}
+}
+
+func (t *volTouched) add(paths []string) {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		t.paths[p] = true
+		for d := volimg.ParentOf(p); d != ""; d = volimg.ParentOf(d) {
+			t.under[d] = true
+		}
+	}
+}
+
+// volSyncYieldEvery: a sync's guest calls between two yields of its file
+// gate outside the staged chunks (folder removals, folder metadata).
+const volSyncYieldEvery = 16
+
+// volFamsUntouched drops the SQLite databases a member of which the change
+// log touched (touched counts them).
+func volFamsUntouched(fams []*volSQLiteFam, touched func(string) bool) []*volSQLiteFam {
+	return slices.DeleteFunc(fams, func(f *volSQLiteFam) bool {
+		hit, mem := false, volimg.SQLiteMembers(f.key)
+		for _, p := range mem[:3] {
+			if touched(p) {
+				hit = true
+			}
+		}
+		return hit
+	})
+}
+
+// volFreshItems keeps the staged items whose path the guest still holds as
+// the sync saw it (their expect), against now, a statAll of their paths. A
+// change-log batch that ran on a yield may have put a copy of its own there:
+// left in, the sync recorded its adoption over the batch's record (one per
+// path) before its rename was refused, so the batch's copy, still in place,
+// matched no record and was committed as this mount's own write. Under a
+// tree the writer had since moved away, the merge then brought the tree
+// back.
+func volFreshItems(items []volStageItem, now map[string]volLocal) (fresh []volStageItem, stale int) {
+	for _, it := range items {
+		l := now[it.path]
+		cur := "MISSING"
+		if l.exists {
+			cur = l.raw // "" (the per-file stat answered): unknown, kept back
+		}
+		if cur != it.expect {
+			stale++
+			continue
+		}
+		fresh = append(fresh, it)
+	}
+	return fresh, stale
 }
 
 // volMountOpWithin takes mountID's gate for a stop, giving up after d (ok
@@ -259,6 +520,19 @@ func volNoteAdopting(mountID string, entries []vold.AdoptEntry, add bool) {
 	volSaveSyncState(mountID, "adopting", len(volAdopting[mountID]), volAdopting[mountID])
 }
 
+// volPlaced tells vold which recorded copies are now in place (their
+// renames reported back). Only a placed copy the guest no longer has is
+// carried as a removal by the next commit (vold AdoptEntry.PlacedAt); a copy
+// left unreported is never carried, so a failure here only costs that.
+func volPlaced(ctx context.Context, c *vold.Client, mountID string, gen int, entries []vold.AdoptEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	if err := c.Placed(ctx, mountID, gen, entries); err != nil {
+		log.Printf("[host-agent] %s: report %d copies in place: %v", mountID, len(entries), err)
+	}
+}
+
 // volReadopt records a mount's unreported adoptions again, on gen.
 func volReadopt(ctx context.Context, c *vold.Client, mountID string, gen int) {
 	volAdoptingMu.Lock()
@@ -312,37 +586,64 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		abs[i] = g.abs(t)
 	}
 	volNoteStaged(mi.MountID, abs, true)
-	cleanup := func() {
+	// cleanup removes the chunk's temp files, and forgets them only once that
+	// worked: a record left behind has the next sync or change-log batch of
+	// the mount remove them (dropStaged). keep: forget none even then. A
+	// stage call that failed on this side (a timeout, a cancel) may still be
+	// running in the guest, which creates the rest of its temp files from
+	// bytes already sent, after this rm.
+	cleanup := func(keep bool, which []string) {
 		rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if g.rmAbs(rctx, abs) == nil {
-			volNoteStaged(mi.MountID, abs, false)
+		if err := g.rmAbs(rctx, which); err != nil {
+			log.Printf("[host-agent] %s: remove %d staged temp files: %v (the next sync removes them)", mi.MountID, len(which), err)
+			return
+		}
+		if !keep {
+			volNoteStaged(mi.MountID, which, false)
 		}
 	}
 
-	// Stage, a few at a time: each is one round trip to the guest agent.
-	errs := make([]error, len(items))
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
-	for i := range items {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			e := items[i].e
-			errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
+	batched := g.batchStage && volStageBatchable(items)
+	if batched {
+		// One call stages the whole chunk, owner, mode and mtime included
+		// (a guest agent with vol1.stage). A file it could not stage is
+		// missing from prepStaged's answer below, so it is kept back.
+		res, err := g.stageFiles(ctx, abs, items, read)
 		if err != nil {
-			cleanup()
+			cleanup(true, abs)
 			return n, err
 		}
+		for i, e := range res {
+			if e != "" {
+				log.Printf("[host-agent] %s: stage %s: %s (kept back)", mi.MountID, items[i].path, e)
+			}
+		}
+	} else {
+		// Stage, a few at a time: each is one round trip to the guest agent.
+		errs := make([]error, len(items))
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for i := range items {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer func() { <-sem; wg.Done() }()
+				e := items[i].e
+				errs[i] = g.stageAt(ctx, tmps[i], e, func(w io.Writer) error { return read(e, w) })
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				cleanup(true, abs)
+				return n, err
+			}
+		}
 	}
-	ids, err := g.prepStaged(ctx, abs, items)
+	ids, err := g.prepStaged(ctx, abs, items, batched)
 	if err != nil {
-		cleanup()
+		cleanup(false, abs)
 		return n, err
 	}
 
@@ -363,24 +664,44 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 			n.kept++
 			continue
 		}
-		adopt = append(adopt, vold.AdoptEntry{Path: it.path, Vid: volimg.VidString(it.e.Vid), Size: size, MtimeMs: mtimeMs, Ino: ino})
+		ae := vold.AdoptEntry{Path: it.path, Vid: volimg.VidString(it.e.Vid), Size: size, MtimeMs: mtimeMs, Ino: ino}
+		if g.logApplied {
+			ae.LogAt = time.Now().UnixMilli()
+		}
+		adopt = append(adopt, ae)
 		ops = append(ops, volChunkOp{path: g.abs(it.path), tmp: abs[i], id: id, expect: it.expect})
 		opItem = append(opItem, i)
 	}
+	if g.stepHold != nil {
+		release, err := g.stepHold(ctx)
+		if err != nil {
+			cleanup(false, abs)
+			return n, err
+		}
+		defer release()
+	}
 	if len(adopt) > 0 {
 		if err := c.Adopt(ctx, mi.MountID, mi.Generation, adopt); err != nil {
-			cleanup()
+			cleanup(false, abs)
 			return n, fmt.Errorf("sync: adopt: %w", err)
 		}
 	}
 	volNoteAdopting(mi.MountID, adopt, true)
 	res, err := g.renameChunk(ctx, ops)
 	if err != nil {
-		cleanup()
+		cleanup(false, abs)
 		return n, err
 	}
 	volNoteAdopting(mi.MountID, adopt, false)
-	volNoteStaged(mi.MountID, abs, false) // renamed, or removed by the batch
+	// Renamed, or removed by the batch. The temp files of the files left
+	// out of it (no stat came back) are removed below, and forgotten only
+	// once they are.
+	batch := make([]string, len(ops))
+	for k, o := range ops {
+		batch[k] = o.tmp
+	}
+	volNoteStaged(mi.MountID, batch, false)
+	var placed []vold.AdoptEntry
 	for k, ok := range res {
 		if !ok {
 			n.kept++ // the guest changed the path meanwhile: its version stays
@@ -388,9 +709,22 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		n.applied++
 		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
+		placed = append(placed, adopt[k])
 	}
+	volPlaced(ctx, c, mi.MountID, mi.Generation, placed)
 	if len(ops) < len(items) {
-		cleanup() // the temp files whose stat did not come back
+		// The temp files whose stat did not come back.
+		inBatch := make(map[string]bool, len(ops))
+		for _, o := range ops {
+			inBatch[o.tmp] = true
+		}
+		var rest []string
+		for _, a := range abs {
+			if !inBatch[a] {
+				rest = append(rest, a)
+			}
+		}
+		cleanup(false, rest)
 	}
 	return n, nil
 }
@@ -469,8 +803,71 @@ func (g volGuestFS) setMeta(ctx context.Context, p string, e *volimg.Entry) erro
 // files it staged and its copies whose rename batch never reported back.
 func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi vold.MountInfo) {
 	volLoadSyncState(mi.MountID)
-	volGuestFS{sandboxID: sandboxID, root: mi.MountPath}.dropStaged(ctx, mi.MountID)
+	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	g.dropStaged(ctx, mi.MountID)
+	volSweepTempsDue(ctx, g, mi.MountID, mi.Generation)
 	volReadopt(ctx, c, mi.MountID, mi.Generation)
+}
+
+// volTempSweepScript removes every temp file a drive sync, a change-log
+// batch or a read-only view's catch-up names (".pt-repl.sync*.tmp",
+// ".pt-repl.view*.tmp") under a mount, and prints each. The guest agent's
+// own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") are not
+// matched: one of those may be a replace in flight.
+const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + 2>/dev/null; exit 0`
+
+// volTempSweepEvery: how often a mount's tree is searched for orphaned temp
+// files, besides the first sync of each mount generation in a host agent's
+// life. The record of staged temp files (volStagedTmps) is what normally
+// removes them; the search catches the ones it lost: a process that died
+// before it saved one, a guest that created one after the host gave up on
+// its call, a view's catch-up (whose temp files are never on record).
+const volTempSweepEvery = 2 * time.Minute
+
+var volTempSwept sync.Map // mountID -> volSweepMark
+
+type volSweepMark struct {
+	gen int
+	at  time.Time
+}
+
+// volSweepTempsDue runs volSweepTemps on g's tree when it is due. Called
+// with the mount's gates held, so no temp file of this process is in
+// flight there.
+func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int) {
+	if v, ok := volTempSwept.Load(mountID); ok {
+		if m := v.(volSweepMark); m.gen == gen && time.Since(m.at) < volTempSweepEvery {
+			return
+		}
+	}
+	n, err := g.sweepTemps(ctx)
+	if err != nil {
+		log.Printf("[host-agent] %s: search for orphaned temp files: %v", mountID, err)
+		return
+	}
+	volTempSwept.Store(mountID, volSweepMark{gen: gen, at: time.Now()})
+	if n > 0 {
+		log.Printf("[host-agent] %s: removed %d orphaned sync temp files", mountID, n)
+	}
+}
+
+// sweepTemps removes the orphaned sync temp files under g's root and
+// reports how many there were.
+func (g volGuestFS) sweepTemps(ctx context.Context) (int, error) {
+	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: []string{"sh", "-c", volTempSweepScript, "sh", g.root}, TimeoutMs: 60_000}, nil, 65*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	if r.ExitCode != 0 {
+		return 0, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
+	}
+	n := 0
+	for _, l := range strings.Split(r.Stdout, "\n") {
+		if l != "" {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // volPrepScript gives staged files head's metadata, then stats them all.
@@ -501,9 +898,14 @@ exit 0`
 // prepStaged sets the staged files' owner, mtime and holes to head's, and
 // returns each one's stat line (the guarded batch's format), by
 // guest-absolute path. A file missing from the answer did not stage.
-func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volStageItem) (map[string]string, error) {
+//
+// metaDone: stage_files already set owner, mode and mtime; only the stat runs.
+func (g volGuestFS) prepStaged(ctx context.Context, abs []string, items []volStageItem, metaDone bool) (map[string]string, error) {
 	args := []string{"sh", "-c", volPrepScript, "sh"}
 	for i, it := range items {
+		if metaDone {
+			break
+		}
 		sparse := "0"
 		var data uint64
 		for _, x := range it.e.Extents {
@@ -570,4 +972,76 @@ func volParseStatLine(raw string) (size, mtimeMs int64, ino uint64, ok bool) {
 		return 0, 0, 0, false
 	}
 	return size, mt.UnixMilli(), ino, true
+}
+
+// volSyncSettleTries is how often a sync looks for a head that holds the
+// mount's newest commit before it waits for one with the commits held.
+const volSyncSettleTries = 4
+
+// volStepHold is a sync's commit hold, taken only around the steps that make
+// copies appear in the guest (on .. off): a chunk's records and renames, the
+// removals and their records, the links and directories recorded ahead, a
+// database's swap. Staging runs unheld: a staged temp is transient and never
+// indexed, and a copy is recorded as head's before it is renamed into place.
+// pin keeps the hold to the end of the pass (a file written in place is
+// recorded only after it is made). A nil *volStepHold does nothing.
+type volStepHold struct {
+	ctx     context.Context
+	c       *vold.Client
+	mountID string
+	gen     int
+	holder  string
+	stop    func()
+	pinned  bool
+}
+
+func (s *volStepHold) on() error {
+	if s == nil || s.holder != "" {
+		return nil
+	}
+	h := fmt.Sprintf("sync:%d", volSyncHolds.Add(1))
+	if err := s.c.HoldAs(s.ctx, s.mountID, s.gen, h, vold.MaxHold); err != nil {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.c.HoldAs(rctx, s.mountID, s.gen, h, 0) // its answer may be what was lost
+		cancel()
+		return fmt.Errorf("sync: hold commits: %w", err)
+	}
+	s.holder, s.stop = h, volKeepHeld(s.ctx, s.c, s.mountID, s.gen, h)
+	return nil
+}
+
+// step is on, as a volGuestFS.stepHold: the chunks and databases take it.
+func (s *volStepHold) step(context.Context) (func(), error) {
+	if err := s.on(); err != nil {
+		return nil, err
+	}
+	return s.off, nil
+}
+
+// pin takes the hold for the rest of the pass.
+func (s *volStepHold) pin() error {
+	if s == nil {
+		return nil
+	}
+	s.pinned = true
+	return s.on()
+}
+
+func (s *volStepHold) off() {
+	if s == nil || s.holder == "" || s.pinned {
+		return
+	}
+	s.release()
+}
+
+// release ends the hold, pinned or not (the pass is over).
+func (s *volStepHold) release() {
+	if s == nil || s.holder == "" {
+		return
+	}
+	s.stop()
+	rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.c.HoldAs(rctx, s.mountID, s.gen, s.holder, 0)
+	s.holder, s.stop, s.pinned = "", nil, false
 }

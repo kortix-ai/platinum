@@ -23,6 +23,21 @@ type epoch struct {
 	replay   *Scratch      // the journal replay of a crash epoch, once done
 	pause    time.Duration // how long the guest was frozen for it
 	sync     time.Duration // the guest sync before the freeze
+	// cut (unix ns): every guest change that completed before it is in
+	// this epoch's image or an earlier one (the freeze or unmount wrote it
+	// back). 0: unknown (a crash epoch, or one from an earlier process).
+	cut int64
+	// carrier: no epoch at all, only the base, committed to carry the
+	// removed copies a commit could not (see Mount.carrierWanted).
+	carrier bool
+	// adopt: the adoption records as they stood when the epoch was taken
+	// (adoptTaken), which every attempt to commit it sends. A copy recorded
+	// later was renamed into place later, so it is not in this image; one
+	// recorded earlier may be, though a newer copy has replaced its record
+	// since. Not taken (an epoch from an earlier process, a carrier): the
+	// records at each attempt.
+	adopt      []AdoptEntry
+	adoptTaken bool
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

@@ -9,7 +9,7 @@ import { isCrossOrgActor } from './api/_helpers';
  * build with no requested region belongs to the serving CP. A template-based
  * sandbox can instead inherit its template's region in its existing handler.
  */
-export async function regionalCreate(c: Context, body: unknown, requested: string | undefined, inferLocal = false): Promise<Response | null> {
+export async function regionalCreate(c: Context, requested: string | undefined, inferLocal = false): Promise<Response | null> {
   const normalized = normalizeToPublicRegion(requested);
   if (requested && !normalized) return c.json({ error: `unknown region '${requested}'`, valid_regions: regionKeys() }, 400);
   const region = inferLocal ? landingRegionFor(normalized, PT_REGION) : normalized;
@@ -20,7 +20,7 @@ export async function regionalCreate(c: Context, body: unknown, requested: strin
   }
   if (servedHere(region)) return null;
   if (c.req.header(PROXY_HEADER) === '1') return c.json({ error: 'regional routing loop', code: 'region_loop' }, 502);
-  return forwardCreateToRegion(c, apiOriginForRegion(region), body);
+  return forwardCreateToRegion(c, apiOriginForRegion(region));
 }
 
 /** Call only after template ownership is checked. Cancellation and deletion

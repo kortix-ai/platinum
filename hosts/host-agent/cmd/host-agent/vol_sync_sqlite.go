@@ -39,8 +39,14 @@ import (
 //     head removed goes first instead, then its sidecars: SQLite discards
 //     the sidecars of a database that is not there.
 //
-// "-shm" is never written or removed: SQLite rebuilds it when the first
-// connection opens the database (none is open: see below).
+// "-shm" is never written: SQLite rebuilds it when the first connection
+// opens the database (none is open: see below). It is removed with the
+// -wal, first, as SQLite's own close does: a connection that could not
+// clean up (killed, or its database renamed over: SQLite then skips the
+// close's checkpoint and delete) leaves both, and an -shm without its -wal
+// would stay in that mount's tree alone, which no other mount or head has.
+// An -shm beside no -wal or -journal at all (no connection has the database
+// open: a WAL connection always has its -wal) goes the same way.
 //
 // A set runs only while every member is still what the guest committed (a
 // guest writing the database keeps its own: its next commit and the merge
@@ -152,7 +158,7 @@ func (f volSQLiteFams) paths() []string {
 	var out []string
 	for k := range f {
 		mem := volimg.SQLiteMembers(k)
-		out = append(out, mem[:3]...)
+		out = append(out, mem[:]...)
 	}
 	return out
 }
@@ -239,9 +245,20 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 		l[i] = locals[mem[i]]
 	}
 	sidecars := l[1].exists || l[2].exists
+	shm := locals[mem[3]]
+	shm.exists = shm.exists && shm.raw != "" // removed only when guardable
 	fam, hv := volSQLiteFamVids(f.h), volimg.SQLiteCanonVid(f.h)
+	// atHead: head's content and no sidecar; a stale -shm only goes.
+	atHead := func() (*volSQLiteSet, bool, error) {
+		if !shm.exists {
+			return nil, false, nil
+		}
+		return &volSQLiteSet{key: f.key, fam: fam, held: mem[:],
+			guards: [][2]string{{mem[0], l[0].raw}, {mem[1], "MISSING"}, {mem[2], "MISSING"}},
+			acts:   []volSQLiteAct{{rm: true, path: mem[3], expect: shm.raw}}}, false, nil
+	}
 	if d, ok := done[f.key]; ok && f.h[0] != nil && d.fam == fam && d.raw != "" && l[0].raw == d.raw && !sidecars {
-		return nil, false, nil // this sync's copy of head's version, untouched since
+		return atHead() // this sync's copy of head's version, untouched since
 	}
 	for i := 0; i < 3; i++ {
 		if !l[i].matches(f.m[i]) || (l[i].exists && l[i].raw == "") {
@@ -249,7 +266,7 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 		}
 	}
 	if f.h[0] != nil && f.m[0] != nil && f.m[0].Vid == hv && !sidecars {
-		return nil, false, nil // the guest's commit holds head's content
+		return atHead() // the guest's commit holds head's content
 	}
 	set = &volSQLiteSet{key: f.key, fam: fam}
 	defer func() {
@@ -270,6 +287,10 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 	}
 	set.held = mem[:]
 	rm := func(i int) {
+		if i == 1 && shm.exists {
+			// The -shm before the -wal, the order of SQLite's own close.
+			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[3], expect: shm.raw})
+		}
 		if l[i].exists {
 			set.acts = append(set.acts, volSQLiteAct{rm: true, path: mem[i], expect: expect[i]})
 		}
@@ -315,6 +336,8 @@ func planSQLite(ctx context.Context, f *volSQLiteFam, locals map[string]volLocal
 		}
 		rm(1)
 		rm(2)
+	} else {
+		rm(1) // no -wal: only a stale -shm, if any
 	}
 	var mtime int64
 	for _, e := range f.h {
@@ -425,6 +448,18 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		if set != nil {
 			sets = append(sets, set)
 		}
+	}
+	// Under a step hold (a sync's), commits are held from the record
+	// through the swaps only, never while the sets were staged.
+	if len(sets) > 0 && g.stepHold != nil {
+		release, err := g.stepHold(ctx)
+		if err != nil {
+			for _, s := range sets {
+				_ = src.drop(ctx, s.tmps())
+			}
+			return applied, kept, adopt, err
+		}
+		defer release()
 	}
 	recorded := false
 	if src.record != nil {

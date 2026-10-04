@@ -865,17 +865,28 @@ export class Platinum {
    * This client, addressed at another API origin. Same token, same fetch, same
    * timeouts; only `apiUrl` differs. Sandbox handles use it to pin themselves to
    * the control plane that owns the sandbox (`api_url` on the sandbox object), so
-   * exec, files, processes and the terminal never take the cross-region hop.
-   * Returns `this` unchanged for a missing or identical origin, which is every
-   * single-region deployment — no behaviour change there.
+   * every call made through the handle (lifecycle, exec, files, processes, the
+   * terminal) goes straight to that region. Returns `this` unchanged for a
+   * missing or identical origin, which is every single-region deployment — no
+   * behaviour change there.
+   *
+   * A real client, not `Object.create(this)`: the namespaces (`sandboxes`,
+   * `volumes`, `templates`, …) are fields whose functions are bound to the
+   * client that built them, so a prototype view still sent refresh, waitState
+   * and delete to the global endpoint. One client per origin, shared by every
+   * handle in that region.
    */
   forOrigin(origin?: string | null): Platinum {
     const o = (origin ?? '').trim().replace(/\/+$/, '');
     if (!o || o === this.apiUrl) return this;
-    const pinned: Platinum = Object.create(this);
-    Object.defineProperty(pinned, 'apiUrl', { value: o, enumerable: true });
+    let pinned = this._origins.get(o);
+    if (!pinned) {
+      pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs });
+      this._origins.set(o, pinned);
+    }
     return pinned;
   }
+  private readonly _origins = new Map<string, Platinum>();
 
   // ──────────── low-level request ────────────
   async request<T = unknown>(

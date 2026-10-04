@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -176,5 +180,188 @@ func TestVolSyncStateSurvivesARestart(t *testing.T) {
 		if _, err := os.Stat(volSyncStatePath(id, k)); !os.IsNotExist(err) {
 			t.Fatalf("%s state left on disk once settled: %v", k, err)
 		}
+	}
+}
+
+// A sync holds commits only around each step, so a commit can run while a
+// chunk stages and (were the hold to lapse) between a chunk's records and its
+// renames. The commit that sees only the staged temp indexes none of it and
+// leaves the record for the copy alone; the next commit, which sees the
+// renamed copy, gives it head's vid (no echo, no guest edit). A guest edit
+// in the window (which the rename's guard then leaves in place) is settled
+// as the guest's own, never adopted.
+func TestVolAdoptRecordOutlivesACommitBeforeTheRename(t *testing.T) {
+	head := "01J0000000000000000000000A"
+	rec := []vold.AdoptEntry{{Path: "d/f", Vid: head, Size: 5, MtimeMs: 1000, Ino: 42}}
+	// The commit in the window: the staged temp beside the path, and another
+	// path the guest changed.
+	tmp := &volimg.Entry{Path: "d/.pt-repl.sync18c0001.tmp", Type: volimg.TypeFile, Size: 5, MtimeNs: 1000 * 1_000_000, Ino: 42}
+	other := &volimg.Entry{Path: "g", Type: volimg.TypeFile, Size: 1, MtimeNs: 7, Ino: 3}
+	ops := volDropTransient([]volimg.EntryOp{{Path: tmp.Path, Entry: tmp}, {Path: "g", Entry: other}})
+	if len(ops) != 1 || ops[0].Path != "g" {
+		t.Fatalf("the staged temp reached the commit's ops: %+v", ops)
+	}
+	if settled := volAdoptOps(ops, rec); len(settled) != 0 {
+		t.Fatalf("a commit that never saw the copy settled %v", settled)
+	}
+	// The next commit: the renamed copy.
+	copied := &volimg.Entry{Path: "d/f", Type: volimg.TypeFile, Size: 5, MtimeNs: 1000 * 1_000_000, Ino: 42}
+	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: copied}}, rec); len(settled) != 1 || volimg.VidString(copied.Vid) != head {
+		t.Fatalf("the renamed copy was not adopted: settled=%v vid=%s", settled, volimg.VidString(copied.Vid))
+	}
+	// A guest edit at the path in the window: settled (dropped), not adopted.
+	edit := &volimg.Entry{Path: "d/f", Type: volimg.TypeFile, Size: 9, MtimeNs: 2000 * 1_000_000, Ino: 42}
+	if settled := volAdoptOps([]volimg.EntryOp{{Path: "d/f", Entry: edit}}, rec); len(settled) != 1 || volimg.VidString(edit.Vid) == head {
+		t.Fatalf("the guest's own edit: settled=%v vid=%s", settled, volimg.VidString(edit.Vid))
+	}
+}
+
+// Head's deletes are recorded as head's before the guest removes anything:
+// a sync cut off between the two (a host agent killed, a stop's commit)
+// left removals with no record, which the next commit sent as the mount's
+// own deletes.
+func TestVolSyncRecordsHeadsDeletesFirst(t *testing.T) {
+	ctx := context.Background()
+	vid := func(s string) *volimg.Entry {
+		e := &volimg.Entry{Type: volimg.TypeFile}
+		copy(e.Vid[:], s)
+		return e
+	}
+	dels := []volimg.Change{{Path: "a", Del: true, B: vid("1")}, {Path: "b", Del: true, B: vid("2")}}
+	ops := []volGuardOp{{del: true, path: "a", expect: "x"}, {del: true, path: "b", expect: "y"}}
+	var seq []string
+	var recorded []vold.AdoptEntry
+	record := func(_ context.Context, gone []vold.AdoptEntry) error {
+		seq = append(seq, "record")
+		recorded = append(recorded, gone...)
+		return nil
+	}
+	killed := errors.New("killed")
+	guarded := func(_ context.Context, got []volGuardOp) ([]volGuardResult, error) {
+		seq = append(seq, "remove")
+		return nil, killed // the agent dies with the removals done
+	}
+	if _, _, err := volSyncRemoveFiles(ctx, dels, ops, record, guarded); !errors.Is(err, killed) {
+		t.Fatalf("err = %v", err)
+	}
+	if !reflect.DeepEqual(seq, []string{"record", "remove"}) {
+		t.Fatalf("order = %v, want the record first", seq)
+	}
+	want := []vold.AdoptEntry{
+		{Path: "a", Vid: volimg.VidString(dels[0].B.Vid), Gone: true},
+		{Path: "b", Vid: volimg.VidString(dels[1].B.Vid), Gone: true},
+	}
+	if !reflect.DeepEqual(recorded, want) {
+		t.Fatalf("recorded %+v, want %+v", recorded, want)
+	}
+
+	// A refused record removes nothing; a refused removal is kept.
+	seq = nil
+	if _, _, err := volSyncRemoveFiles(ctx, dels, ops, func(context.Context, []vold.AdoptEntry) error { return errors.New("vold down") }, guarded); err == nil || len(seq) != 0 {
+		t.Fatalf("err = %v, steps %v: nothing may be removed unrecorded", err, seq)
+	}
+	a, k, err := volSyncRemoveFiles(ctx, dels, ops, nil, func(context.Context, []volGuardOp) ([]volGuardResult, error) {
+		return []volGuardResult{{done: true}, {done: false}}, nil
+	})
+	if err != nil || a != 1 || k != 1 {
+		t.Fatalf("applied %d kept %d err %v", a, k, err)
+	}
+}
+
+// A directory head holds as the mount's commit does but for its times is
+// nothing to apply: kept, it came back on every sync of a converged mount.
+func TestVolDropDirTimes(t *testing.T) {
+	dir := func(vid string, mode uint32) *volimg.Entry {
+		e := &volimg.Entry{Type: volimg.TypeDir, Mode: mode, MtimeNs: int64(len(vid))}
+		copy(e.Vid[:], vid)
+		return e
+	}
+	file := func(vid string) *volimg.Entry {
+		e := &volimg.Entry{Type: volimg.TypeFile}
+		copy(e.Vid[:], vid)
+		return e
+	}
+	changes := []volimg.Change{
+		{Path: "big", B: dir("1", 0o40755), M: dir("22", 0o40755)},    // times only: dropped
+		{Path: "big/d1", B: dir("1", 0o40755), M: dir("22", 0o40755)}, // times only: dropped
+		{Path: "mode", B: dir("1", 0o40755), M: dir("22", 0o40700)},   // mode changed: applied
+		{Path: "k", B: dir("1", 0o40755), M: dir("22", 0o40755)},      // a change below: kept
+		{Path: "k/sub", B: dir("1", 0o40755), M: dir("22", 0o40755)},  // the same, one level down
+		{Path: "k/sub/new.txt", M: file("3")},                         // another mount's new file
+		{Path: "new", M: dir("2", 0o40755)},                           // new in head
+		{Path: "gone", Del: true, B: dir("1", 0o40755)},               // removed in head
+		{Path: "was-file", B: file("1"), M: dir("2", 0o40755)},        // type change
+	}
+	var got []string
+	for _, ch := range volDropDirTimes(slices.Clone(changes)) {
+		got = append(got, ch.Path)
+	}
+	want := []string{"mode", "k", "k/sub", "k/sub/new.txt", "new", "gone", "was-file"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("kept %v, want %v", got, want)
+	}
+}
+
+// Head's folder removals are recorded as head's before the guest removes
+// them, as files are: unrecorded, the next commit sent an emptied folder's
+// rmdir as this mount's own, and it could remove the folder another writer
+// had made again.
+func TestVolSyncRecordsHeadsFolderRemovalsFirst(t *testing.T) {
+	ctx := context.Background()
+	dir := func(s string) *volimg.Entry {
+		e := &volimg.Entry{Type: volimg.TypeDir}
+		copy(e.Vid[:], s)
+		return e
+	}
+	var dels []volimg.Change
+	for i := 0; i < volSyncYieldEvery+2; i++ {
+		dels = append(dels, volimg.Change{Path: fmt.Sprintf("d%02d", i), Del: true, B: dir(fmt.Sprint(i))})
+	}
+	var seq []string
+	recorded := map[string]string{}
+	record := func(_ context.Context, gone []vold.AdoptEntry) error {
+		for _, a := range gone {
+			if !a.Gone {
+				t.Fatalf("%s recorded as a copy", a.Path)
+			}
+			recorded[a.Path] = a.Vid
+			seq = append(seq, "record "+a.Path)
+		}
+		return nil
+	}
+	decide := func(ch volimg.Change) (bool, bool) {
+		switch ch.Path {
+		case "d01":
+			return false, true // the guest's newer work
+		case "d02":
+			return false, false // the log's, for the next sync
+		}
+		return true, false
+	}
+	rm := func(_ context.Context, ch volimg.Change) error {
+		if _, ok := recorded[ch.Path]; !ok {
+			t.Fatalf("%s removed before its record", ch.Path)
+		}
+		seq = append(seq, "rm "+ch.Path)
+		if ch.Path == "d03" {
+			return errors.New("directory not empty")
+		}
+		return nil
+	}
+	yields := 0
+	a, k, err := volSyncRemoveDirs(ctx, dels, decide, record, rm, func() { yields++ })
+	if err != nil || a != len(dels)-3 || k != 2 || yields != 1 {
+		t.Fatalf("applied %d kept %d yields %d err %v", a, k, yields, err)
+	}
+	if _, ok := recorded["d01"]; ok || recorded["d00"] != volimg.VidString(dels[0].B.Vid) {
+		t.Fatalf("records %v", recorded)
+	}
+	// A refused record removes nothing.
+	n := 0
+	_, _, err = volSyncRemoveDirs(ctx, dels, func(volimg.Change) (bool, bool) { return true, false },
+		func(context.Context, []vold.AdoptEntry) error { return errors.New("vold down") },
+		func(context.Context, volimg.Change) error { n++; return nil }, func() {})
+	if err == nil || n != 0 {
+		t.Fatalf("err %v, %d removed unrecorded", err, n)
 	}
 }

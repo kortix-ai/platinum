@@ -14,7 +14,7 @@ import { capsEvidenceTemplate, ensureSubimage, onSandboxState, recordGuestCaps, 
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
-import { appliedKey, headKey, mountKey, notifyVol, waitUntil } from './events';
+import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { scheduleMountSync } from './driveSync';
@@ -68,6 +68,9 @@ const CommitBody = IntentBody.extend({
   // pendingNodes[i]: the L2 node pendingBlocks[i] was written to (a multi-node
   // L2 spreads one commit's blocks); l2Node when absent.
   pendingNodes: z.array(z.string().max(256)).max(PENDING_BLOCKS_MAX).optional(),
+  // Every change is a copy another mount made (vold IndexResult.ForeignOnly):
+  // a side commit needs no merge.
+  foreignOnly: z.boolean().optional(),
 });
 const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
@@ -157,7 +160,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
       sideKind: auth.kind === 'mount' && auth.sandboxDeleted ? 'orphan' : 'side',
       meta, pendingBlocks: b.pendingBlocks, l2Node: b.l2Node ?? null, hostId,
       pendingNodes: b.pendingNodes?.length === b.pendingBlocks.length ? b.pendingNodes : undefined,
-      generation: b.generation ?? null,
+      generation: b.generation ?? null, foreignOnly: b.foreignOnly === true && auth.kind === 'mount' && !auth.sandboxDeleted,
     });
     const body: Record<string, unknown> = { outcome: r.outcome, headCommitId: r.headCommitId };
     if (r.seq !== undefined) body.seq = r.seq;
@@ -320,6 +323,15 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       const settled = await waitUntil(headKey(row.v.id), waitMs, async () => ((await mountMergePending(mountId)) ? null : true));
       if (!settled) out.unsettled = true;
     }
+    if (row.m.pinnedCommitId) {
+      // A pinned mount's "head" is its own commit: a pull (after a resume,
+      // say) finds the device already serving it and changes nothing.
+      const { pinnedRefFor } = await import('./mounts');
+      const pinned = await pinnedRefFor(row.m);
+      if (!pinned) return { status: 404, body: { error: 'the pinned commit of this mount is gone', code: 'volume_not_found' } };
+      out.head = pinned.ref;
+      return ok(out);
+    }
     const [vol] = await db.select().from(volumes).where(eq(volumes.id, row.v.id)).limit(1);
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
@@ -379,7 +391,52 @@ export function volUnflushedList(raw: unknown[]): Array<Record<string, unknown>>
 
 // ── command completion ────────────────────────────────────────────────────
 
-type Cmd = { id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
+/** Ops that run inside the agent process and cannot outlive it. */
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage'];
+export const AGENT_RESTARTED = 'host agent restarted while this was running';
+
+/**
+ * A volume command this host still has in_progress that its agent no longer
+ * holds (the heartbeat's heldCommands) died with an earlier process. It is
+ * failed now rather than at its visibility timeout, and what waits on it goes
+ * on at once: a merge's jobs go back to the FIFO and the next batch is sent
+ * (an outage, nobody charged), a sync is sent again, a sub_path image is
+ * derived again. Requeued only by the minute reaper, a gateway agent killed
+ * mid-merge held every commit of the volume, and every sync waiting on one,
+ * for up to 90 s (longer when the CP restarted meanwhile: its reaper's first
+ * tick is a minute after boot). Fifteen seconds covers a pick the heartbeat
+ * has not seen yet.
+ */
+export async function failVolCommandsOfDeadAgent(hostId: string, held: string[]): Promise<void> {
+  // A bare JS array binds as a record, not text[] ("cannot cast type record
+  // to text[]"); pass a Postgres array literal.
+  const heldLit = `{${held.join(',')}}`;
+  let dead: Array<{ id: string; op: string; payload: any }>;
+  try {
+    dead = await db.execute(sql`
+      UPDATE host_commands SET status = 'failed', finished_at = now(), error_message = ${AGENT_RESTARTED}
+       WHERE host_id = ${hostId} AND status = 'in_progress' AND picked_at < now() - interval '15 seconds'
+         AND op IN (${sql.join(DIES_WITH_AGENT.map((o) => sql`${o}`), sql`, `)})
+         AND NOT (id = ANY(${heldLit}::text[]))
+      RETURNING id, op, payload
+    `) as any[];
+  } catch (e: any) {
+    console.warn(`[hosts] fail commands of the previous agent on ${hostId}: ${e?.message ?? e}`);
+    return;
+  }
+  for (const c of dead) {
+    const p = (c.payload ?? {}) as any;
+    try {
+      if (c.op === 'volume.gateway.merge') await onMergeCommandFailed(c.id, AGENT_RESTARTED, { retryable: true, code: 'unavailable' });
+      else if (c.op === 'volume.sync' && typeof p.mountId === 'string') await scheduleMountSync(p.mountId);
+      else if (c.op === 'volume.gateway.subimage' && typeof p.volumeId === 'string') notifyVol(subimageKey(p.volumeId));
+    } catch (e: any) {
+      console.warn(`[hosts] ${c.op} ${c.id} died with the agent on ${hostId}: ${e?.message ?? e}`);
+    }
+  }
+}
+
+type Cmd ={ id: string; op: string; hostId: string; sandboxId: string | null; payload: unknown };
 type Completion = { status: 'done' | 'failed'; result?: any; errorMessage?: string };
 
 /**
@@ -491,6 +548,10 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         notifyVol(mountKey(mountId));
         return;
       }
+      case 'volume.logapply':
+        // Advisory: the host keeps its own cursor, and volume.sync still
+        // catches the mount up with head. Nothing to record.
+        return;
       case 'volume.gateway.merge':
         // A done merge already handed off through /vol/merges/complete; only
         // the jobs of a failed (or hand-off-less) command need requeueing.

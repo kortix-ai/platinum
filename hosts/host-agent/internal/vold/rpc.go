@@ -42,6 +42,9 @@ type MountInfo struct {
 	Toward []CommitRef `json:"toward,omitempty"`
 	// PendingJobIDs are the merge jobs of side commits not yet seen on head.
 	PendingJobIDs []string `json:"pendingJobIds,omitempty"`
+	// LogApplied: what the drive change log last did at paths of this mount
+	// that head may not show yet (see Mount.LogApplied).
+	LogApplied []AdoptEntry `json:"logApplied,omitempty"`
 }
 
 // Info describes a mount for the RPC.
@@ -55,6 +58,7 @@ func (m *Mount) Info() MountInfo {
 	for _, j := range m.st.PendingJobs {
 		mi.PendingJobIDs = append(mi.PendingJobIDs, j.JobID)
 	}
+	mi.LogApplied = m.LogApplied()
 	return mi
 }
 
@@ -158,6 +162,8 @@ type genReq struct {
 	NoGuest bool `json:"noGuest,omitempty"`
 	// Adopt (POST mounts/<id>/adopt): files a drive-mode sync copied in.
 	Adopt []AdoptEntry `json:"adopt,omitempty"`
+	// Placed (POST mounts/<id>/placed): adopted copies now in place.
+	Placed []AdoptEntry `json:"placed,omitempty"`
 	// HoldMs (POST mounts/<id>/hold): hold commits this long, 0 releases.
 	HoldMs int64 `json:"holdMs,omitempty"`
 	// KeepView (close): keep a read-only view's overlay for a memory resume.
@@ -347,6 +353,9 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		writeJSON(w, 200, map[string]any{})
 	case "adopt":
 		m.Adopt(req.Adopt)
+		writeJSON(w, 200, map[string]any{})
+	case "placed":
+		m.Placed(req.Placed)
 		writeJSON(w, 200, map[string]any{})
 	case "hold":
 		m.HoldFor(req.Holder, time.Duration(req.HoldMs)*time.Millisecond)
@@ -566,13 +575,27 @@ func (c *Client) HoldAs(ctx context.Context, id string, gen int, holder string, 
 // passed the daemon's body limit, arrived cut short, and failed every sync
 // of that tree.
 func (c *Client) Adopt(ctx context.Context, id string, gen int, entries []AdoptEntry) error {
+	return c.adoptBatches(ctx, id, gen, entries, false)
+}
+
+// Placed reports adopted copies now in place in the guest (their renames
+// reported back), with the records Adopt sent for them.
+func (c *Client) Placed(ctx context.Context, id string, gen int, entries []AdoptEntry) error {
+	return c.adoptBatches(ctx, id, gen, entries, true)
+}
+
+func (c *Client) adoptBatches(ctx context.Context, id string, gen int, entries []AdoptEntry, placed bool) error {
 	for len(entries) > 0 {
 		n, size := 0, 0
 		for n < len(entries) && (n == 0 || size+len(entries[n].Path) < adoptBatchBytes) {
 			size += len(entries[n].Path) + 160
 			n++
 		}
-		if err := c.do(ctx, http.MethodPost, "mounts/"+id+"/adopt", genReq{Gen: gen, Adopt: entries[:n]}, nil); err != nil {
+		req, op := genReq{Gen: gen, Adopt: entries[:n]}, "adopt"
+		if placed {
+			req, op = genReq{Gen: gen, Placed: entries[:n]}, "placed"
+		}
+		if err := c.do(ctx, http.MethodPost, "mounts/"+id+"/"+op, req, nil); err != nil {
 			return err
 		}
 		entries = entries[n:]

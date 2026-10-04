@@ -306,6 +306,9 @@ func TestDriveMergeRules(t *testing.T) {
 		Side  string
 		Same  bool
 		Given spec // the head the job's mount last synced to
+		// HeadSame is what SameSQLiteHead says: head's database holds the
+		// base's committed content.
+		HeadSame bool
 	}
 	cases := []struct {
 		name      string
@@ -426,6 +429,22 @@ func TestDriveMergeRules(t *testing.T) {
 			overwrote: []string{"/exp (conflict).db conflict_copy"},
 		},
 		{
+			// The writer's previous commit caught a transaction in flight
+			// (the database with its hot journal); that job made no
+			// transaction, so head never took the journal.
+			name: "sqlite: head lacking only the base's hot journal is no remote change",
+			H:    spec{"rb.db": "f:P@10"},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:J@15"}, M: spec{"rb.db": "f:S@20"}, Side: "S", HeadSame: true}},
+			want: spec{"rb.db": "f:S"},
+		},
+		{
+			name:      "sqlite: head lacking the base's journal with another writer's rows is a remote change",
+			H:         spec{"rb.db": "f:H@30"},
+			jobs:      []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:J@15"}, M: spec{"rb.db": "f:S@20"}, Side: "S"}},
+			want:      spec{"rb.db": "f:H", "rb (conflict).db": "f:S"},
+			overwrote: []string{"/rb (conflict).db conflict_copy"},
+		},
+		{
 			name:    "sqlite: deleting a database head changed loses",
 			H:       spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
 			jobs:    []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{}, Side: "S"}},
@@ -541,7 +560,8 @@ func TestDriveMergeRules(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil }}
+				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil },
+					SameSQLiteHead: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.HeadSame, nil }}
 				if j.Side != "" {
 					o.SideVid = vidOf(j.Side)
 				}
@@ -643,6 +663,46 @@ func TestMergeDeletesACopiedSymlink(t *testing.T) {
 	}
 	if got := flatten(t, h); len(got) != 1 {
 		t.Fatalf("final tree %v, want only f", got)
+	}
+}
+
+// Drive mode: a link deleted and made again with the same target is a new
+// version. A mount whose sync applied head's removal of the old one (its
+// base still had it, at the old vid) must not remove the new one: compared
+// by target alone, that delete took the writer's newer link off every mount.
+// A copy indexed with the mount's own (later) vid is still removed.
+func TestDriveMergeKeepsALinkMadeAgainAfterTheDelete(t *testing.T) {
+	ctx := context.Background()
+	ulid := func(ms int64) string {
+		var v [16]byte
+		v[0], v[1], v[2], v[3], v[4], v[5] = byte(ms>>40), byte(ms>>32), byte(ms>>24), byte(ms>>16), byte(ms>>8), byte(ms)
+		return string(v[:6])
+	}
+	const t0 = int64(1_791_058_577_000)
+	old, made, mine := ulid(t0), ulid(t0+25_000), ulid(t0+40_000)
+	for _, tc := range []struct {
+		name, head, base string
+		kept             bool
+	}{
+		{"made again after the version deleted", "l:" + made + ":d/f.md", "l:" + old + ":d/f.md", true},
+		{"a copy of head's link at this mount's vid", "l:" + old + ":d/f.md", "l:" + mine + ":d/f.md", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewMemStore()
+			h := NewHeadView(buildIndex(t, st, spec{"ln": tc.head, "f": "f:H"}))
+			b := buildIndex(t, st, spec{"ln": tc.base, "f": "f:H"})
+			m := buildIndex(t, st, spec{"f": "f:H"})
+			changes, err := Diff(ctx, b, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf(mine), KeepBoth: true}); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := flatten(t, h)["ln"]; ok != tc.kept {
+				t.Fatalf("final tree %v: link kept=%v, want %v", flatten(t, h), ok, tc.kept)
+			}
+		})
 	}
 }
 
@@ -806,5 +866,38 @@ func TestDriveSameBytesMakeNoConflictCopy(t *testing.T) {
 				t.Fatalf("tree %v, want versions %v with %s at x.md", tree, tc.want, tc.at)
 			}
 		})
+	}
+}
+
+// Drive mode: a copy the mount placed and removed before any of its commits
+// indexed it never shows in the job's diff (base and side both lack it).
+// The job names it, and the merge removes it only where head still holds
+// exactly that version: a path head has since moved on keeps head's.
+func TestDriveMergeRemovesNamedCopies(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemStore()
+	h := NewHeadView(buildIndex(t, st, spec{"d": "d:H", "d/copied": "f:V", "moved-on": "f:W", "kept": "f:V", "dir": "d:V"}))
+	b := buildIndex(t, st, spec{})
+	m := buildIndex(t, st, spec{})
+	changes, err := Diff(ctx, b, m)
+	if err != nil || len(changes) != 0 {
+		t.Fatalf("diff %v %v, want none", changes, err)
+	}
+	plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true, Removed: []RemovedCopy{
+		{Path: "d/copied", Vid: vidOf("V")}, // head holds exactly V: removed
+		{Path: "moved-on", Vid: vidOf("V")}, // head holds W now: kept
+		{Path: "absent", Vid: vidOf("V")},   // already gone
+		{Path: "dir", Vid: vidOf("V")},      // a directory is never removed this way
+		{Path: "../escape", Vid: vidOf("V")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := spec{"d": "d:H", "moved-on": "f:W", "kept": "f:V", "dir": "d:V"}
+	if got := flatten(t, h); !reflect.DeepEqual(got, want) {
+		t.Fatalf("final tree %v, want %v", got, want)
+	}
+	if len(plan.Actions) != 1 || plan.Actions[0].Kind != ActRemove || plan.Actions[0].Path != "d/copied" {
+		t.Fatalf("actions %+v, want one remove of d/copied", plan.Actions)
 	}
 }

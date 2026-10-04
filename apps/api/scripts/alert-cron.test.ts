@@ -355,6 +355,21 @@ describe('alert region', () => {
     expect(bundle).toContain('/opt/platinum/infra/systemd/platinum-alert-cron.service');
     expect(bundle).toContain('systemctl enable --now platinum-alert-cron.timer');
   });
+
+  test('the failure alerts read PT_ONFAILURE_URL from the lane profile, and nothing blanks it', () => {
+    // The Slack URL lives only in /etc/platinum.env. These units loaded alert.env
+    // and host.env alone, so a dead alert-cron or cas-gc run alerted nobody on any
+    // control plane, and the bundle's seeded `PT_ONFAILURE_URL=` would have blanked
+    // the profile's value even once it was loaded (a later empty line wins).
+    for (const name of ['platinum-alert-cron-alert.service', 'platinum-cas-gc-alert.service']) {
+      const unit = readFileSync(join(import.meta.dir, '../../../infra/systemd', name), 'utf8');
+      const files = [...unit.matchAll(/^EnvironmentFile=(.+)$/gm)].map((m) => m[1]);
+      expect(files).toEqual(['-/etc/platinum.env', '-/etc/platinum/alert.env', '-/etc/platinum/host.env']);
+    }
+    const bundle = readFileSync(join(import.meta.dir, '../../../infra/deploy-bundle.sh'), 'utf8');
+    expect(bundle).not.toContain('PT_ONFAILURE_URL=\\n');
+    expect(bundle).toContain(`sed -i '/^PT_ONFAILURE_URL=$/d' /etc/platinum/alert.env`);
+  });
 });
 
 // ── DB-unreachable blindness (DATA-C2) ───────────────────────────────────────

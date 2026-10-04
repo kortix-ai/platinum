@@ -5001,15 +5001,62 @@ func handle(ctx context.Context, c hostCommand) {
 	// thinking the command is still executing → visibility-timeout failure +
 	// reconciler reaping a VM that's actually FINE. The complete endpoint is
 	// idempotent (first-write-wins), so retrying is safe.
+	post := func() error {
+		return postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
+	}
 	var cerr error
 	for attempt, backoff := 0, 500*time.Millisecond; attempt < 4; attempt, backoff = attempt+1, backoff*2 {
-		if cerr = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil); cerr == nil {
+		if cerr = post(); cerr == nil {
 			break
 		}
 		time.Sleep(backoff)
 	}
 	if cerr != nil {
-		log.Printf("[host-agent] complete LOST after retries cmd=%s op=%s: %v", c.ID, c.Op, cerr)
+		// The control plane is down for longer than the retries above (a
+		// restart): keep resending in the background. A completion that
+		// never lands leaves the row in_progress until its visibility
+		// timeout (30 min for a backup), and every later command on the
+		// sandbox waits behind it, sandbox.delete included: the deleted
+		// row sat in 'stopping' for that long.
+		log.Printf("[host-agent] complete not delivered cmd=%s op=%s: %v; resending in the background", c.ID, c.Op, cerr)
+		go func() {
+			if err := redeliverCompletion(post, completeRedeliverFor, time.Sleep); err != nil {
+				log.Printf("[host-agent] complete LOST after retries cmd=%s op=%s: %v", c.ID, c.Op, err)
+			} else {
+				log.Printf("[host-agent] complete delivered late cmd=%s op=%s", c.ID, c.Op)
+			}
+		}()
+	}
+}
+
+// completeRedeliverFor bounds the background resend of a completion: past
+// the longest visibility timeout the control plane has failed the command
+// itself, and a late completion only matches nothing.
+var completeRedeliverFor = 30 * time.Minute
+
+// redeliverCompletion resends a completion until the control plane takes
+// it, refuses it outright (a 4xx other than 429: it answered, and the same
+// body gets the same answer), or the window closes.
+func redeliverCompletion(post func() error, window time.Duration, sleep func(time.Duration)) error {
+	var waited time.Duration
+	backoff := 2 * time.Second
+	for {
+		err := post()
+		if err == nil {
+			return nil
+		}
+		var se *httpStatusError
+		if errors.As(err, &se) && se.status >= 400 && se.status < 500 && se.status != http.StatusTooManyRequests {
+			return err
+		}
+		if waited >= window {
+			return err
+		}
+		sleep(backoff)
+		waited += backoff
+		if backoff *= 2; backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
 	}
 }
 

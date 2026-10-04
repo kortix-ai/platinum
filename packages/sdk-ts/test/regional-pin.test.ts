@@ -65,6 +65,48 @@ describe('create()', () => {
   });
 });
 
+describe('every call made through the handle', () => {
+  // forOrigin() used to return Object.create(client). The namespace objects
+  // (`sandboxes`, `volumes`, …) are fields whose arrow functions captured the
+  // ORIGINAL client, so a pinned handle's refresh/waitRunning/waitState/delete
+  // — everything that goes through `client.sandboxes.*` — still went to the
+  // global endpoint: +120–200 ms per call for a US sandbox, and a 503 for a fork
+  // the global endpoint could not place (measured on prod 2026-10-04).
+  test('get → refresh → waitRunning → exec → delete all reach the owning region', async () => {
+    const { dn, calls } = client((c) => c.url.pathname.endsWith('/exec')
+      ? json({ result: { stdout: 'hi', exit_code: 0 } })
+      : json(row({ api_url: US })));
+    const sbx = await dn.sandboxes.connect('sbx_01');
+    await sbx.refresh();
+    await sbx.waitRunning({ timeoutMs: 1000 });
+    await sbx.exec('echo hi');
+    await sbx.delete();
+    expect(calls.map((c) => `${c.method} ${c.url.origin}${c.url.pathname}`)).toEqual([
+      'GET http://apex/v1/sandboxes/sbx_01',
+      'GET http://us-east.example/v1/sandboxes/sbx_01',
+      'GET http://us-east.example/v1/sandboxes/sbx_01',
+      'POST http://us-east.example/v1/sandboxes/sbx_01/exec',
+      'DELETE http://us-east.example/v1/sandboxes/sbx_01',
+    ]);
+  });
+
+  test("the pinned client's namespaces address the region too", async () => {
+    const { dn, calls } = client(() => json(row({ api_url: US })));
+    const sbx = await dn.sandboxes.create({ template: 't' });
+    await sbx.client.sandboxes.get('sbx_01');
+    await sbx.client.templates.list();
+    expect(calls.slice(1).map((c) => c.url.origin)).toEqual([US, US]);
+    expect(dn.apiUrl).toBe('http://apex');
+  });
+
+  test('one client per origin: handles of the same region share it', async () => {
+    const { dn } = client(() => json(row({ api_url: US })));
+    const a = await dn.sandboxes.create({ template: 't' });
+    const b = await dn.sandboxes.connect('sbx_01');
+    expect(a.client).toBe(b.client);
+  });
+});
+
 describe('connect()', () => {
   test('hydrating an existing sandbox pins the same way', async () => {
     const { dn, calls } = client(() => json(row({ api_url: US })));
@@ -91,7 +133,7 @@ describe('single-region deployments are untouched', () => {
 });
 
 describe('forOrigin()', () => {
-  test('is a view, not a copy: token, timeout and fetch are shared', () => {
+  test('token, timeout and fetch carry over; only the origin differs', () => {
     const { dn } = client(() => json({}));
     const pinned = dn.forOrigin('http://elsewhere/');
     expect(pinned).not.toBe(dn);

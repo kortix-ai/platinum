@@ -120,6 +120,13 @@ export type SubmitArgs = {
   l2Node?: string | null;
   /** The L2 node of each pending block (same order), when the host names them. */
   pendingNodes?: string[];
+  /**
+   * Every change is a copy another mount made (a drive mount committing what
+   * a sync or the change log brought in): a side commit is recorded with its
+   * job already done on the head as it is, as an unchanged merge would leave
+   * it, and nothing is dispatched.
+   */
+  foreignOnly?: boolean;
   hostId?: string | null;
   /** The mount generation the writing host holds (root volumes are fenced on it). */
   generation?: number | null;
@@ -151,6 +158,28 @@ export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: 
   if ((args.subPath ?? '') !== '' || args.baseCommitId !== vol.headCommitId) throw fenced('its base is not the head');
 }
 
+/** Most removed copies one commit's stats may name (the host sends at most 2000). */
+const REMOVED_COPIES_MAX = 4096;
+
+/**
+ * The copies a drive mount's commit names as removed before any of its
+ * commits indexed them (stats.removed_copies, from the host): each goes to
+ * the merge, which removes the path from head only while head holds exactly
+ * that version. Malformed entries are dropped.
+ */
+export function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
+  const list = (stats as Record<string, unknown> | null | undefined)?.removed_copies;
+  if (!Array.isArray(list)) return [];
+  const out: Array<{ path: string; vid: string }> = [];
+  for (const r of list.slice(0, REMOVED_COPIES_MAX)) {
+    const path = (r as any)?.path, vid = (r as any)?.vid;
+    if (typeof path === 'string' && path.length > 0 && path.length <= 4096 && typeof vid === 'string' && /^[0-9A-Za-z]{26}$/.test(vid)) {
+      out.push({ path, vid });
+    }
+  }
+  return out;
+}
+
 export type SubmitResult = { outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string };
 
 /**
@@ -165,6 +194,11 @@ export type SubmitResult = { outcome: 'fast' | 'queued' | 'noop'; headCommitId: 
  */
 export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   const subPath = args.subPath ?? '';
+  // A commit naming copies its mount removed before any of its commits
+  // indexed them carries a change its image cannot show (removedCopiesOf):
+  // it is never foreign-only.
+  const carries = subPath === '' && removedCopiesOf(args.stats).length > 0;
+  const foreignOnly = args.foreignOnly === true && !carries;
   let written: CommitRecord | null = null;
   const result: SubmitResult = await db.transaction(async (tx: Tx) => {
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('update');
@@ -191,15 +225,19 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
       throw new VolConflict(409, 'conflict', `base commit ${args.baseCommitId} is not a commit of this volume`);
     }
+    const [busy] = await tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
+      .where(and(eq(volumeMergeJobs.volumeId, vol.id), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1);
+    // A commit that carries removed copies is merged even when its image is
+    // the base's, unless head is that base with nothing queued (head lacks
+    // the copies then, and nothing on its way can bring them).
     // A sub_path writer's image is the derived image, never equal to the full
     // base image; the gateway reports "nothing changed" by returning the base.
-    if (base && args.imageSha === base.imageSha && args.indexSha === base.indexSha && subPath === '') {
+    if (base && args.imageSha === base.imageSha && args.indexSha === base.indexSha && subPath === ''
+      && !(carries && (vol.headCommitId !== args.baseCommitId || busy))) {
       if (args.intentId) await finishIntent(args.intentId, 'done', tx);
       return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id };
     }
 
-    const [busy] = await tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
-      .where(and(eq(volumeMergeJobs.volumeId, vol.id), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1);
     const now = new Date();
     const meta = args.meta ?? [];
     const pending = args.hostId ? (args.pendingBlocks ?? []) : [];
@@ -211,7 +249,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       metaFlushed: meta.length === 0,
     };
     let out: SubmitResult;
-    if (vol.headCommitId === args.baseCommitId && !busy && subPath === '') {
+    if (vol.headCommitId === args.baseCommitId && !busy && subPath === '' && !foreignOnly) {
       const seq = Number(vol.commitSeq) + 1;
       [written] = await tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
@@ -226,7 +264,11 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
         ...common, seq: null, onHead: false, kind: args.sideKind ?? 'side', parentId: null,
       }).returning();
       const jobId = newMergeJobId();
-      await tx.insert(volumeMergeJobs).values({ id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath });
+      const settled = foreignOnly && subPath === '';
+      await tx.insert(volumeMergeJobs).values({
+        id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath,
+        ...(settled ? { state: 'done', resultCommitId: vol.headCommitId, finishedAt: now } : {}),
+      });
       out = { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: jobId, commitId: args.commitId };
     }
     // Held with the commit, in the same transaction: a commit row never
@@ -257,9 +299,11 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
   });
   if (written) void writeCommitJson(written);
   notifyVol(headKey(args.volumeId));
-  void scheduleDriveSync(args.volumeId);
+  // Only a commit on the head moves it; a queued one is synced to when its
+  // merge lands (completeMerge schedules the syncs then).
+  if (result.outcome === 'fast') void scheduleDriveSync(args.volumeId);
   if (args.mountId) notifyVol(mountKey(args.mountId));
-  if (result.outcome === 'queued') void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
+  if (result.outcome === 'queued' && !(foreignOnly && subPath === '')) void dispatchMerge(args.volumeId).catch((e) => console.warn(`[vol] merge dispatch ${args.volumeId}: ${e?.message ?? e}`));
   return result;
 }
 
@@ -432,8 +476,9 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
       const given = side.mountId ? givenByMount.get(side.mountId) : undefined;
+      const removed = vol.syncMode === 'drive' && !j.subPath ? removedCopiesOf(side.stats) : [];
       payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
-        ...(given && given.id !== base.id ? { given: refOf(given) } : {}) });
+        ...(given && given.id !== base.id ? { given: refOf(given) } : {}), ...(removed.length ? { removed } : {}) });
     }
     if (!payloadJobs.length) return null;
     const newId = newCommitId();

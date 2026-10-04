@@ -34,8 +34,14 @@ import { s3Cfg, makeClient } from './s3';
 import type { S3Cfg } from './s3';
 
 export type TemplateLike = { id: string; manifestS3Key: string | null; manifestS3Bucket: string | null
-  /** The datacenter/region that built it; resolves the home bucket for rows that predate manifestS3Bucket. */
-  region?: string | null;
+  /**
+   * The datacenter/region that built it; resolves the home bucket for rows that
+   * predate manifestS3Bucket. Required, null when unknown: the create path once
+   * left it out, so on the us-east control plane every EU template with a NULL
+   * bucket resolved to the US bucket, read as "already resident", was placed,
+   * and died at start with "manifest read: key does not exist" (2026-10-04).
+   */
+  region: string | null;
 };
 
 export type Residency =

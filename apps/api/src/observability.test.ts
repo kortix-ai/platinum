@@ -81,6 +81,7 @@ beforeAll(async () => {
   });
   process.env.PT_SENTRY_DSN = `http://deadbeefdeadbeefdeadbeefdeadbeef@127.0.0.1:${server.port}/1`;
   process.env.PT_SENTRY_ENV = 'test-suite';
+  process.env.PT_REGION = 'us-east';
   delete process.env.PT_SENTRY_TRACES_SAMPLE_RATE; // default (errors-only)
   obs = await import('./observability');
   obs.initObservability({ release: 'git:testsha123' });
@@ -111,6 +112,25 @@ describe('shipping real errors', () => {
     obs.captureException(new Error('boom-env'));
     await settle(obs);
     expect(parseItems().events[0].environment).toBe('test-suite');
+  });
+
+  test('the region is a tag, never part of the environment', async () => {
+    // One environment per lane in every region, so a rule written for
+    // production sees every region's errors (us-east once sent production-us-east).
+    obs.captureException(new Error('boom-region'));
+    await settle(obs);
+    const [e] = parseItems().events;
+    expect(e.tags.region).toBe('us-east');
+    expect(e.environment).toBe('test-suite');
+  });
+
+  test('a deploy removes a per-node PT_SENTRY_ENV, the lane marker the code reads', async () => {
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    const bundle = readFileSync(join(import.meta.dir, '../../../infra/deploy-bundle.sh'), 'utf8');
+    expect(bundle).toContain(`sed -i '/^PT_SENTRY_ENV=/d' /etc/platinum/node.env`);
+    // ...before the new colour starts: the removal sits in the install session, ahead of the swap.
+    expect(bundle.indexOf(`sed -i '/^PT_SENTRY_ENV=/d'`)).toBeLessThan(bundle.indexOf('cp-swap.sh; then'));
   });
 
   test('orgId + apiKeyId become searchable tags; other context lands as extras', async () => {

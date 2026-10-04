@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -138,15 +140,19 @@ type sizedIO interface {
 
 // Volfs is one running pt-volfs helper bound to one image.
 type Volfs struct {
-	cmd    *exec.Cmd
-	in     io.WriteCloser
-	out    *bufio.Reader
-	sock   *os.File
-	img    ImageIO
-	mu     sync.Mutex
-	ioErr  error
-	ioMu   sync.Mutex
-	done   chan struct{}
+	cmd   *exec.Cmd
+	in    io.WriteCloser
+	out   *bufio.Reader
+	sock  *os.File
+	img   ImageIO
+	mu    sync.Mutex
+	ioErr error
+	ioMu  sync.Mutex
+	done  chan struct{}
+	// settle: the helper (version < 2) replies before its image writes are
+	// in, so every mutating call ends with a flush, whose final image frame
+	// the host answers only after applying the ones before it.
+	settle bool
 	Info   FSOpenInfo
 	Replay uint32 // journal blocks replayed at start
 }
@@ -171,6 +177,33 @@ const (
 	opClose    = 17
 	opReplay   = 18
 )
+
+// helperAcksWrites is the first helper version that settles a command's
+// image writes before replying to it.
+const helperAcksWrites = 2
+
+var helperVersions sync.Map // path|size|mtime -> int
+
+// helperVersion is the helper's protocol version from --version ("pt-volfs N
+// (...)"), 0 when it cannot be read. Cached per binary on disk, so a helper
+// replaced under a running agent is asked again.
+func helperVersion(path string) int {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	key := fmt.Sprintf("%s|%d|%d", path, st.Size(), st.ModTime().UnixNano())
+	if n, ok := helperVersions.Load(key); ok {
+		return n.(int)
+	}
+	out, _ := exec.Command(path, "--version").Output()
+	n := 0
+	if f := strings.Fields(string(out)); len(f) >= 2 && f[0] == "pt-volfs" {
+		n, _ = strconv.Atoi(f[1])
+	}
+	helperVersions.Store(key, n)
+	return n
+}
 
 // StartVolfs runs the helper against img. The helper runs as nobody when the
 // agent is root, with no environment, no inherited fds beyond its three
@@ -218,7 +251,8 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	if opts.CPUSeconds > 0 {
 		_ = unix.Prlimit(cmd.Process.Pid, unix.RLIMIT_CPU, &unix.Rlimit{Cur: opts.CPUSeconds, Max: opts.CPUSeconds + 1}, nil)
 	}
-	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{})}
+	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{}),
+		settle: opts.RW && helperVersion(helper) < helperAcksWrites}
 	go v.serveImage()
 	go func() {
 		select {
@@ -356,9 +390,29 @@ var opNames = map[byte]string{opOpen: "open", opStat: "stat", opIGetN: "igetn", 
 	opMknod: "mknod", opSetAttr: "setattr", opRemove: "remove", opRename: "rename", opStatFS: "statfs",
 	opFlush: "flush", opFsck: "fsck", opClose: "close", opReplay: "replay"}
 
+// mutates: the ops whose image writes the host can race with its own.
+func mutates(op byte) bool {
+	switch op {
+	case opMkdir, opCreate, opSymlink, opMknod, opSetAttr, opRemove, opRename:
+		return true
+	}
+	return false
+}
+
 func (v *Volfs) call(op byte, payload []byte) ([]byte, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	body, err := v.callLocked(op, payload)
+	if v.settle && mutates(op) {
+		// Even after a failed op: a remove can fail after freeing blocks.
+		if _, ferr := v.callLocked(opFlush, nil); ferr != nil && err == nil {
+			return nil, ferr
+		}
+	}
+	return body, err
+}
+
+func (v *Volfs) callLocked(op byte, payload []byte) ([]byte, error) {
 	frame := make([]byte, 5, 5+len(payload))
 	binary.LittleEndian.PutUint32(frame, uint32(1+len(payload)))
 	frame[4] = op

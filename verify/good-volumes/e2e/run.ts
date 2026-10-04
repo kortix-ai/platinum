@@ -13,6 +13,7 @@ import { rebuildScenarios } from './scenarios/rebuild';
 import { uploadScenarios } from './scenarios/uploads';
 import { runScenarios } from './lib/harness';
 import { driveRoScenarios } from './scenarios/drive-ro';
+import { driveLogBenchScenarios } from './scenarios/drivelog-bench';
 
 const all = [...apiScenarios, ...contractScenarios, ...driveScenarios, ...drive2Scenarios, ...chaosScenarios, ...perfScenarios, ...rebuildScenarios, ...realWorldScenarios, ...redteamScenarios]
   .sort((a, b) => (a.id < b.id ? -1 : 1));
@@ -25,6 +26,7 @@ all.push(...uploadScenarios);
 all.push(...clientScenarios);
 
 all.push(...lifecycleScenarios);
+all.push(...driveLogBenchScenarios);
 
 if (args.includes('--list')) {
   for (const s of all) console.log(`${s.id.padEnd(26)} [${s.tags.join(',')}]${s.minHosts ? ` hosts>=${s.minHosts}` : ''}  ${s.title}`);

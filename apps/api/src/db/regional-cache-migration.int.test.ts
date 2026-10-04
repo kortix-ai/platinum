@@ -553,9 +553,17 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0118 (billing_notifications.delivered_at / delivery_attempted_at,
   // the delivery state of auto top-up pause notices): 1790786640455.
   //
+  // Moved for 0119 (volume_drive_log, the drive change log): 1791040095700.
+  //
+  // Moved for 0120 (volume_mounts.pinned_commit_id, read-only mounts at a tag
+  // or commit): 1791101955123.
+  //
+  // Moved for 0121 (sandboxes.region backfill for fork and clone rows):
+  // 1791124606387.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1790786640455);
+  expect(finalMigration.folderMillis).toBe(1791124606387);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

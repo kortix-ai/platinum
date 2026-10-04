@@ -105,3 +105,7 @@ describe('selectMergeBatch', () => {
     expect(selectMergeBatch(range(64, { failures: 9 }), NOW).batch.length).toBe(1);
   });
 });
+
+test('a merge whose gateway agent restarted under it is an outage', () => {
+  expect(classifyMergeFailure('host agent restarted while this was running', null)).toEqual({ failedJobId: null, transient: true });
+});

@@ -162,10 +162,10 @@ export async function pickHealthyBuildHost(
 async function pickBuildHost(
   auth: AuthCtx,
   args: { name: string; version: string; image: string; sizeMb: number; region?: string },
-  c?: Context, body?: unknown,
+  c?: Context,
 ): Promise<{ id: string; region: string | null } | Response> {
   if (c) {
-    const regional = await regionalCreate(c, body, args.region, true);
+    const regional = await regionalCreate(c, args.region, true);
     if (regional) return regional;
   }
   if (auth.role !== 'admin') {
@@ -766,6 +766,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       entrypoint: parent.entrypoint,
       readyCmd: parent.readyCmd,
       manifestS3Key: parent.manifestS3Key,
+      // Same manifest key, so the same bucket. Left out, the derived row read
+      // NULL and every regional control plane resolved it against its own
+      // bucket (templateResidency.ts) — 89 ready EU templates on 2026-10-04.
+      manifestS3Bucket: parent.manifestS3Bucket,
       manifestSha256: parent.manifestSha256,
       chunkSize: parent.chunkSize,
       totalSizeBytes: parent.totalSizeBytes,
@@ -823,7 +827,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.image, sizeMb: body.size_mb, region: body.region,
-    }, c, body);
+    }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -940,7 +944,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.base_image, sizeMb: body.size_mb, region: body.region,
-    }, c, body);
+    }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -999,7 +1003,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // An empty body retains the original home-region presign contract.
     const text = await c.req.text();
     const body = z.object({ region: z.string().min(1).max(64).optional() }).parse(text ? JSON.parse(text) : {});
-    const regional = await regionalCreate(c, body, body.region, true);
+    const regional = await regionalCreate(c, body.region, true);
     if (regional) return regional;
     const bucket = process.env.PT_S3_BUCKET, endpoint = process.env.PT_S3_ENDPOINT;
     const access = process.env.PT_S3_ACCESS_KEY, secret = process.env.PT_S3_SECRET_KEY;
@@ -1055,7 +1059,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
     // a no-op for 0 (the host enforces maxSizeMb against the computed size).
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c, body);
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1128,7 +1132,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       region:          z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c, body);
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1215,7 +1219,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'source template has no CAS manifest (not chunked) — patch requires a chunked template', code: 'source_not_chunked' }, 409);
     }
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `patch:${body.name}`, sizeMb: 0, region: src.region ?? undefined }, c, body);
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `patch:${body.name}`, sizeMb: 0, region: src.region ?? undefined }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1289,7 +1293,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Recheck the existing create-region grant before reads, queueing or forwarding.
     // The target re-authenticates the original credential and checks ownership again.
-    const regional = await regionalCreate(c, body, body.region);
+    const regional = await regionalCreate(c, body.region);
     if (regional) return regional;
     const residency = await residencyFor(tpl, body.region);
     if (residency.resident) {

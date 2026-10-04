@@ -16,9 +16,10 @@
 //                                   (restart the rig CP on midday, GV_TT_CP_SSH) run over ssh
 //   GV_TT_KEEP=1                    keep the sandboxes and volume for a look
 //   GV_TT_BIG=0                     no 20k-file tree and no large file (steady-state latency)
+//   GV_LAT_OUT=<file>               append every (file, receiver, ms) latency sample as JSON lines
 //   GV_TT_GIT=<linux git binary>    shipped through the volume when the template has no git
 //                                   (the guests have no network); without git the repos are skipped
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Skip, q, type Ctx, type Sandbox, type Scenario } from '../lib/harness';
 import { hostctl } from '../lib/hostctl';
@@ -35,7 +36,7 @@ const SUB = '/sub-area';
 
 type Kind = 'rw' | 'ro' | 'sub';
 type Mnt = { s: Sandbox; kind: Kind; root: string; me: string };
-type Tree = { n: number; digest: string; top: Record<string, string>; repl: string[]; conflicts: string[] };
+type Tree = { n: number; digest: string; top: Record<string, string>; vdigest: string; vtop: Record<string, string>; repl: string[]; conflicts: string[] };
 
 const py = (m: Mnt, args: string) => m.s.out(`python3 /opt/tt/${args}`);
 const tree = async (m: Mnt, sub?: string): Promise<Tree> => JSON.parse(await m.s.out(`python3 /opt/tt/manifest.py tree ${m.root}${sub ? ` ${sub}` : ''}`));
@@ -52,22 +53,32 @@ function quant(a: number[], p: number) {
   return s.length ? s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] : NaN;
 }
 
-/** Waits until every mount shows the same tree (the subdir mount: its folder). */
+/** Waits until every mount shows the same tree (the subdir mount: its folder).
+ *  The read-only mount is compared by its view digest: a read-only view holds
+ *  each WAL-mode SQLite database with the rollback journal's header (its
+ *  readers cannot create the -wal and -shm), every other byte head's. */
 async function converge(ctx: Ctx, ms: Mnt[], what: string, fails: string[]): Promise<Record<string, Tree>> {
   const t0 = performance.now();
   let last = '';
   for (;;) {
     const trees: Record<string, Tree> = {};
     await Promise.all(ms.map(async (m) => { trees[m.me] = await tree(m); }));
-    const ref = ms.find((m) => m.kind === 'rw')!;
+    // The reference is the tree most RW mounts agree on, not a fixed mount:
+    // a mount still mid-sync (a big catch-up runs for minutes) would
+    // otherwise make every other mount look wrong.
+    const rws = ms.filter((m) => m.kind === 'rw');
+    const votes = (m: Mnt) => rws.filter((x) => trees[x.me].digest === trees[m.me].digest).length;
+    const ref = rws.reduce((a, b) => (votes(b) > votes(a) ? b : a));
     const refSub = await tree(ref, SUB);
     const diffs: string[] = [];
     for (const m of ms) {
       const want = m.kind === 'sub' ? refSub : trees[ref.me];
-      if (trees[m.me].digest !== want.digest) {
-        const tops = [...new Set([...Object.keys(want.top), ...Object.keys(trees[m.me].top)])]
-          .filter((k) => want.top[k] !== trees[m.me].top[k]);
-        diffs.push(`${m.me}(${m.kind}@${m.s.host}) n=${trees[m.me].n}/${want.n} differs in ${tops.slice(0, 6).join(',')}`);
+      const [d, top] = m.kind === 'ro' ? ['vdigest', 'vtop'] as const : ['digest', 'top'] as const;
+      const got = trees[m.me];
+      if (got[d] !== want[d]) {
+        const tops = [...new Set([...Object.keys(want[top]), ...Object.keys(got[top])])]
+          .filter((k) => want[top][k] !== got[top][k]);
+        diffs.push(`${m.me}(${m.kind}@${m.s.host}) n=${trees[m.me].n}/${want.n} (ref ${ref.me}) differs in ${tops.slice(0, 6).join(',')}`);
       }
     }
     if (!diffs.length) {
@@ -79,6 +90,19 @@ async function converge(ctx: Ctx, ms: Mnt[], what: string, fails: string[]): Pro
     if (performance.now() - t0 > CONVERGE_MS) {
       fails.push(`${what}: mounts did not converge in ${CONVERGE_MS} ms: ${last}`);
       ctx.log(`   FAIL ${what}: not converged: ${last}`);
+      // Name the entries behind a small difference (a few files), to tell a
+      // straggler from a stuck path.
+      for (const m of ms.filter((x) => x.kind !== 'sub')) {
+        const [d, tk] = m.kind === 'ro' ? ['vdigest', 'vtop'] as const : ['digest', 'top'] as const;
+        if (trees[m.me][d] === trees[ref.me][d]) continue;
+        const tops = Object.keys({ ...trees[ref.me][tk], ...trees[m.me][tk] }).filter((k) => trees[ref.me][tk][k] !== trees[m.me][tk][k]);
+        if (Math.abs(trees[m.me].n - trees[ref.me].n) > 20 || tops.length > 2) continue;
+        for (const top of tops) {
+          const ls = async (x: Mnt) => new Set((await x.s.out(`cd ${x.root} && { find ${top} ! -type f -printf '%p %y %m %l\\n'; find ${top} -type f -printf '%p %m ' -exec sh -c 'md5sum < "$1" | cut -c1-12' _ {} \\; ; } 2>/dev/null | sort || true`)).split('\n').filter(Boolean));
+          const [a, b] = await Promise.all([ls(ref), ls(m)]);
+          ctx.log(`   ${m.me} vs ${ref.me} in ${top}: only here ${JSON.stringify([...b].filter((x) => !a.has(x)).slice(0, 10))}, only there ${JSON.stringify([...a].filter((x) => !b.has(x)).slice(0, 10))}`);
+        }
+      }
       return trees;
     }
     await Bun.sleep(3000);
@@ -227,7 +251,13 @@ for d in range(200):
       }));
       const git = gitOk ? [(await exists(w2, '/tmp/tt-git.done')) ? '' : 'git2', (await exists(w3, '/tmp/tt-git.done')) ? '' : 'git3'] : [];
       const sql = [(await exists(w0, '/tmp/tt-sql-wal.db.done')) ? '' : 'wal', (await exists(w1, '/tmp/tt-sql-rb.db.done')) ? '' : 'rb'];
-      return [...left, ...git, ...sql].filter(Boolean);
+      // The readers too: one starts only once the database reached its mount
+      // and runs SECS-20 from there, and while a WAL reader holds the
+      // database open its mount keeps the -wal and -shm (and the sync keeps
+      // the open database at the guest's version), so its tree differs.
+      const rd = await Promise.all(readers.map(async (m) =>
+        (await m.s.sh("pgrep -f 'python3 /opt/tt/[s]ql.py read'", { allowFail: true })).exit_code === 0 ? `sqlr-${m.me}` : ''));
+      return [...left, ...git, ...sql, ...rd].filter(Boolean);
     };
     try {
       await ctx.until('every workload finished', async () => (await unfinished()).length === 0, SECS * 1000 + 240_000, 5000);
@@ -238,7 +268,12 @@ for d in range(200):
     }
 
     // ---- audit 1: convergence and exactness
+    const failsBefore = fails.length;
     let trees = await converge(ctx, ms, 'workload', fails);
+    // Unconverged trees are a snapshot taken while syncs still run: a sync's
+    // staged copies are visible until its chunk renames them. Their temp
+    // check moves to the next converged snapshot.
+    const settled = fails.length === failsBefore;
     let bad = 0, changed = 0;
     for (const m of writers.filter((x) => !lost.has(x.me))) {
       const r = JSON.parse(await py(m, `manifest.py model ${m.root} ${m.me}`));
@@ -251,7 +286,8 @@ for d in range(200):
     ctx.metric('lost_or_ghost_paths', bad);
     ctx.metric('own_tree_changed_under_writer', changed);
     const any = trees[w0.me];
-    must(() => ctx.eq(any.repl, [], 'no .pt-repl temp file is visible'));
+    if (settled) must(() => ctx.eq(any.repl, [], 'no .pt-repl temp file is visible'));
+    else ctx.log(`   workload: not converged, the temp check waits for the conflict seed's tree (${any.repl.length} staged now)`);
     const stray = any.conflicts.filter((p) => !p.startsWith('shared/') && !p.startsWith(`${SUB.slice(1)}/shared/`));
     must(() => ctx.eq(stray, [], 'conflict copies only where several writers wrote'));
     must(() => ctx.check(!any.conflicts.some((p) => /\(conflict [^)]*\).*\(conflict /.test(p)), 'no nested conflict copy'));
@@ -260,8 +296,8 @@ for d in range(200):
 
     // hot files: head and each copy hold a version someone wrote
     const written = new Set<string>();
-    for (const m of writers) for (const l of (await m.s.out('cat /tmp/tt-hot.jsonl 2>/dev/null')).split('\n').filter(Boolean)) written.add(JSON.parse(l).sha);
-    const hotShas = (await w0.s.out(`cd /d && for f in shared/hot-* sub-area/shared/hot-*; do [ -f "$f" ] && sha256sum "$f"; done`)).split('\n').filter(Boolean);
+    for (const m of writers.filter((x) => !lost.has(x.me))) for (const l of (await m.s.out('cat /tmp/tt-hot.jsonl 2>/dev/null || true')).split('\n').filter(Boolean)) written.add(JSON.parse(l).sha);
+    const hotShas = (await w0.s.out(`cd /d && for f in shared/hot-* sub-area/shared/hot-*; do if [ -f "$f" ]; then sha256sum "$f"; fi; done`)).split('\n').filter(Boolean);
     const foreign = hotShas.filter((l) => !written.has(l.slice(0, 64)));
     if (lost.size) ctx.log(`   hot files: ${lost.size} writer(s) lost their log of versions; the foreign-version check is skipped`);
     else must(() => ctx.eq(foreign, [], 'every hot file and conflict copy holds a version a writer wrote'));
@@ -285,7 +321,7 @@ for d in range(200):
 import sqlite3; c=sqlite3.connect('${m.root}/db/${db}'); print(c.execute('PRAGMA integrity_check').fetchone()[0], c.execute('select count(*) from m').fetchone()[0])"`, { allowFail: true });
         must(() => ctx.eq(r.stdout.trim(), `ok ${n}`, `${m.me}: ${db} is whole with all ${n} committed rows`));
       }
-      const logs = (await Promise.all(readers.map((m) => m.s.out(`cat /tmp/tt-sqlr-${db}.jsonl 2>/dev/null`)))).join('\n').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      const logs = (await Promise.all(readers.map((m) => m.s.out(`cat /tmp/tt-sqlr-${db}.jsonl 2>/dev/null || true`)))).join('\n').split('\n').filter(Boolean).map((l) => JSON.parse(l));
       const corrupt = logs.filter((l) => (l.ic && l.ic !== 'ok') || /malformed|not a database|disk image/i.test(l.err ?? ''));
       const errs = logs.filter((l) => l.err);
       ctx.log(`   ${db}: ${n} rows, readers ${logs.length} reads, ${errs.length} errors (${[...new Set(errs.map((e) => e.err.slice(0, 60)))].slice(0, 3).join(' | ')})`);
@@ -305,9 +341,10 @@ import sqlite3; c=sqlite3.connect('${m.root}/db/${db}'); print(c.execute('PRAGMA
     // ---- latency
     const lat: Record<string, number[]> = { fsync: [], plain: [] };
     for (const m of ms) {
-      for (const l of (await m.s.out('cat /tmp/tt-lat.jsonl 2>/dev/null')).split('\n').filter(Boolean)) {
+      for (const l of (await m.s.out('cat /tmp/tt-lat.jsonl 2>/dev/null || true')).split('\n').filter(Boolean)) {
         const r = JSON.parse(l);
         lat[r.name.endsWith('-f') ? 'fsync' : 'plain'].push(r.ms);
+        if (process.env.GV_LAT_OUT) appendFileSync(process.env.GV_LAT_OUT, JSON.stringify({ vol: v.id, name: r.name, recv: m.me, ms: r.ms, w: r.w }) + '\n');
       }
     }
     for (const [k, a] of Object.entries(lat)) {
@@ -318,7 +355,9 @@ import sqlite3; c=sqlite3.connect('${m.root}/db/${db}'); print(c.execute('PRAGMA
     // ---- deliberate conflicts
     const cw = rw.slice(0, 4);
     await w0.s.sh('mkdir -p /d/conflict/dd && echo seed > /d/conflict/de.txt && echo orig > /d/conflict/re.txt && echo k > /d/conflict/dd/k && sync');
+    const seedBefore = fails.length;
     trees = await converge(ctx, ms, 'conflict seed', fails);
+    if (!settled && fails.length === seedBefore) must(() => ctx.eq(trees[w0.me].repl, [], 'no .pt-repl temp file is visible once the mounts converged'));
     const [a, b] = [cw[0], cw[1]];
     await Promise.all([
       ...cw.map((m) => m.s.sh(`echo ${m.me} > /d/conflict/same.txt; sync`)),

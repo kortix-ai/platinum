@@ -89,6 +89,10 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
   'GET /internal/hosts/:hostId/vol/mounts/:mountId/wait',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
+  // The drive change log: a writer appends its closed-file changes, a reader
+  // drains the entries after its cursor (vol/driveLog.ts).
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/log',
+  'GET /internal/hosts/:hostId/vol/mounts/:mountId/log',
   'POST /internal/hosts/:hostId/vol/merges/complete',
   // Fast commits (vol_v >= 2): inline metadata flushed, fast-acked blocks
   // flushed, and the metadata read fallback (a GET).
