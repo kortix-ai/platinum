@@ -268,6 +268,13 @@ type PlanOpts struct {
 	// connection that only read it checkpointed its WAL or rolled back its
 	// hot journal. nil: never.
 	SameSQLite func(ctx context.Context, b, m SQLiteEntries) (bool, error)
+	// SameSQLiteHead reports whether head's version of a SQLite database (h,
+	// head's paths) holds the same committed content as the job's base (b).
+	// Head then made no transaction since the base: the members differ
+	// only by a checkpoint or a hot journal, like the base's own hot
+	// journal, which head never took because that job made no transaction.
+	// nil: never.
+	SameSQLiteHead func(ctx context.Context, b, h SQLiteEntries) (bool, error)
 	// SameBytes (drive mode) reports whether two regular files of the same
 	// size hold the same bytes. Each is head's (as the batch has it now) or,
 	// with Side, this job's. A version equal to the one kept at the path, or
@@ -1105,7 +1112,8 @@ next:
 //     checkpoint or rollback of the one it was given (o.SameSQLite), made no
 //     transaction: dropped.
 //   - Deleting the database loses to a newer remote change (R8).
-//   - Otherwise, when head changed it since the job's base, the later
+//   - Otherwise, when head changed it since the job's base (its committed
+//     content, o.SameSQLiteHead, not only its files), the later
 //     commit wins in git mode, and the newer write wins in drive mode, the
 //     older version kept beside it whole as one conflict copy
 //     ("x (conflict …).db" with its "-wal" and "-journal"; never "-shm").
@@ -1153,6 +1161,19 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 		}
 	}
 	remote := !bs.same(hs)
+	if remote && !bs.empty() && !hs.empty() && o.SameSQLiteHead != nil {
+		// A writer's commit can catch a transaction in flight: the database
+		// with its hot journal. That job made no transaction and was dropped
+		// (SameSQLite), so head keeps the database without the journal, and
+		// the writer's next job, based on the commit that has it, found head
+		// "changed" and put its own previous version aside as a conflict
+		// copy. Only a change to the committed content is another writer's.
+		same, err := o.SameSQLiteHead(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{abs[0], hs[0], hs[1], hs[2]})
+		if err != nil {
+			return nil, err
+		}
+		remote = !same
+	}
 	if deleted {
 		if remote && !hs.empty() {
 			plan.skip(abs[0], ReasonDeleteLost) // R8

@@ -306,6 +306,9 @@ func TestDriveMergeRules(t *testing.T) {
 		Side  string
 		Same  bool
 		Given spec // the head the job's mount last synced to
+		// HeadSame is what SameSQLiteHead says: head's database holds the
+		// base's committed content.
+		HeadSame bool
 	}
 	cases := []struct {
 		name      string
@@ -426,6 +429,22 @@ func TestDriveMergeRules(t *testing.T) {
 			overwrote: []string{"/exp (conflict).db conflict_copy"},
 		},
 		{
+			// The writer's previous commit caught a transaction in flight
+			// (the database with its hot journal); that job made no
+			// transaction, so head never took the journal.
+			name: "sqlite: head lacking only the base's hot journal is no remote change",
+			H:    spec{"rb.db": "f:P@10"},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:J@15"}, M: spec{"rb.db": "f:S@20"}, Side: "S", HeadSame: true}},
+			want: spec{"rb.db": "f:S"},
+		},
+		{
+			name:      "sqlite: head lacking the base's journal with another writer's rows is a remote change",
+			H:         spec{"rb.db": "f:H@30"},
+			jobs:      []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:J@15"}, M: spec{"rb.db": "f:S@20"}, Side: "S"}},
+			want:      spec{"rb.db": "f:H", "rb (conflict).db": "f:S"},
+			overwrote: []string{"/rb (conflict).db conflict_copy"},
+		},
+		{
 			name:    "sqlite: deleting a database head changed loses",
 			H:       spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
 			jobs:    []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{}, Side: "S"}},
@@ -541,7 +560,8 @@ func TestDriveMergeRules(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil }}
+				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil },
+					SameSQLiteHead: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.HeadSame, nil }}
 				if j.Side != "" {
 					o.SideVid = vidOf(j.Side)
 				}

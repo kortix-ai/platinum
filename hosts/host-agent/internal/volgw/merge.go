@@ -525,18 +525,25 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			return gc.idx, nil
 		})
 	}
-	sameSQLite := func(ctx context.Context, be, me volimg.SQLiteEntries) (bool, error) {
+	// The images B's members of a database live in.
+	baseImgs := func(be volimg.SQLiteEntries) (func(*volimg.Entry) *volimg.Layered, error) {
 		imgs := map[*volimg.Entry]*volimg.Layered{}
 		for _, e := range []*volimg.Entry{be.DB, be.WAL, be.Journal} {
 			if e != nil && e.Type == volimg.TypeFile {
 				l, err := baseOf(e)
 				if err != nil {
-					return false, err
+					return nil, err
 				}
 				imgs[e] = l
 			}
 		}
-		bImg := func(e *volimg.Entry) *volimg.Layered { return imgs[e] }
+		return func(e *volimg.Entry) *volimg.Layered { return imgs[e] }, nil
+	}
+	sameSQLite := func(ctx context.Context, be, me volimg.SQLiteEntries) (bool, error) {
+		bImg, err := baseImgs(be)
+		if err != nil {
+			return false, err
+		}
 		if same, err := sqliteSame(bImg, oneImage(side), be, me); err != nil || same || job.Given == nil {
 			return same, err
 		}
@@ -564,6 +571,29 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			}
 		}
 		return sqliteSame(oneImage(gc.img), oneImage(side), ge, me)
+	}
+	// Head's version is read where the batch has it now (as sameBytes does);
+	// a member that is not there as a file of that size reads as changed.
+	sameSQLiteHead := func(ctx context.Context, be, he volimg.SQLiteEntries) (bool, error) {
+		bImg, err := baseImgs(be)
+		if err != nil {
+			return false, err
+		}
+		live := volimg.SQLiteEntries{Path: he.Path}
+		for _, x := range []struct {
+			e   *volimg.Entry
+			dst **volimg.Entry
+		}{{he.DB, &live.DB}, {he.WAL, &live.WAL}, {he.Journal, &live.Journal}} {
+			if x.e == nil {
+				continue
+			}
+			e, err := s.fs.Stat(x.e.Path)
+			if err != nil || e.Type != volimg.TypeFile || e.Size != x.e.Size {
+				return false, nil
+			}
+			*x.dst = e
+		}
+		return sqliteSame(bImg, oneImage(s.img), be, live)
 	}
 	sameBytes := func(ctx context.Context, a, b volimg.FileRef) (bool, error) {
 		if int64(a.E.Size) > maxSameBytesCompare {
@@ -599,7 +629,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	}
 	opts := volimg.PlanOpts{
 		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID),
-		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameBytes: sameBytesOpt, Given: givenTree, Removed: removed}
+		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameSQLiteHead: sameSQLiteHead, SameBytes: sameBytesOpt, Given: givenTree, Removed: removed}
 	if in.fold != nil {
 		opts.SideVids, opts.Removed = in.fold.vids, in.fold.removed
 	}
