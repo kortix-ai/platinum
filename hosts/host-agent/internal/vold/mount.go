@@ -167,6 +167,10 @@ type Mount struct {
 	// logRecs: the adopted copies and removals the drive change log made, by
 	// path, kept past the commit that settles their adoption (see logRecFile).
 	logRecs map[string]AdoptEntry
+	// coldReopen: this Mount reopened a closed generation under a guest that
+	// booted cold (no memory image). Set by Open before the loop starts; the
+	// restored records lose their PlacedAt (see takeAdoptStash).
+	coldReopen bool
 	// cleanCut (unix ns, commitMu): set by freezeSwitch when the guest's
 	// sync or freeze left nothing new on the device: every guest change
 	// that completed before it is in the base. 0: not known.
@@ -1083,10 +1087,48 @@ func (m *Mount) stashAdopt() {
 func (m *Mount) takeAdoptStash() {
 	m.loadLogRecs()
 	if v, ok := adoptStash.LoadAndDelete(m.adoptStashKey()); ok && time.Since(v.(adoptStashed).at) <= adoptStashFor {
-		m.Adopt(v.(adoptStashed).entries)
+		m.restoreAdopt(v.(adoptStashed).entries)
 	} else if e := m.loadAdopt(); len(e) > 0 {
 		log.Printf("[vold] %s: %d adoption records from an earlier process", m.key(), len(e))
-		m.Adopt(e)
+		m.restoreAdopt(e)
+	}
+}
+
+// restoreAdopt takes back a generation's records. Under a guest that booted
+// cold they are no longer known to be in place: a rename reported placed may
+// have lived only in the old guest's page cache, so the device can lack the
+// copy. Still placed, the record went out as a removed copy and the merge
+// deleted head's version, another mount's file. Unplaced, a record only
+// matches what the guest holds. Every record is kept, in its order (the copy
+// in place first, then the one staged over it).
+func (m *Mount) restoreAdopt(entries []AdoptEntry) {
+	if !m.coldReopen {
+		m.Adopt(entries)
+		return
+	}
+	n := 0
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	if m.adopt == nil {
+		m.adopt = map[string]AdoptEntry{}
+	}
+	for _, e := range entries {
+		if e.PlacedAt != 0 {
+			e.PlacedAt = 0
+			n++
+		}
+		if cur, ok := m.adopt[e.Path]; ok && !cur.Gone && !e.Gone && !sameAdopt(cur, e) {
+			if m.adoptNext == nil {
+				m.adoptNext = map[string]AdoptEntry{}
+			}
+			m.adoptNext[e.Path] = e
+			continue
+		}
+		m.adopt[e.Path] = e
+	}
+	m.saveAdoptLocked()
+	if n > 0 {
+		log.Printf("[vold] %s: cold boot: %d copies no longer known in place", m.key(), n)
 	}
 }
 

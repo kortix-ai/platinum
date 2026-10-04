@@ -443,6 +443,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	steps.mark("diff")
 	// Paths the drive change log brought further than head has yet.
 	changes, logHeld := volLogHoldBack(mountID, changes, time.Now())
+	changes = volDropDirTimes(changes)
 	if len(changes) == 0 && logHeld == 0 {
 		return out, nil
 	}
@@ -592,33 +593,16 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				fileDels = append(fileDels, volGuardOp{del: true, path: ch.Path, expect: local.raw})
 			}
 		}
-		if res, err := g.guarded(ctx, fileDels); err != nil {
+		var record func(context.Context, []vold.AdoptEntry) error
+		if mi.Policy.DriveLog {
+			record = func(ctx context.Context, gone []vold.AdoptEntry) error {
+				return c.Adopt(ctx, mountID, mi.Generation, gone)
+			}
+		}
+		if a, k, err := volSyncRemoveFiles(ctx, dels, fileDels, record, g.guarded); err != nil {
 			return err
 		} else {
-			var gone []vold.AdoptEntry
-			delVid := map[string]string{}
-			for _, ch := range dels {
-				if ch.B != nil {
-					delVid[ch.Path] = volimg.VidString(ch.B.Vid)
-				}
-			}
-			for i, r := range res {
-				if r.done {
-					applied++
-					if v, ok := delVid[fileDels[i].path]; ok {
-						gone = append(gone, vold.AdoptEntry{Path: fileDels[i].path, Vid: v, Gone: true})
-					}
-				} else {
-					kept++
-				}
-			}
-			// Head's deletes, not this mount's: its next commit carries them, and
-			// the change log must not send them back.
-			if len(gone) > 0 && mi.Policy.DriveLog {
-				if err := c.Adopt(ctx, mountID, mi.Generation, gone); err != nil {
-					return fmt.Errorf("sync: adopt: %w", err)
-				}
-			}
+			applied, kept = applied+a, kept+k
 		}
 		for k, ch := range dels {
 			local := locals[ch.Path]
@@ -1824,6 +1808,77 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 // each at its commit (B) and removed it since, and head changed only the
 // directory's own entry. One that something this sync writes lives under is
 // needed after all.
+// volDropDirTimes drops the directories head holds exactly as the mount's
+// commit does but for their times (and so their vid): a sync can change
+// nothing there. Such a pair never converges by itself: a directory whose
+// children changed takes the mount's own vid at its next commit, and the
+// drive-mode merge leaves head's entry for a directory whose times alone
+// moved, so every later sync found it again (thousands of directories,
+// applied as no-ops, on every sync of a converged mount). A directory with
+// a change below it stays: the sync may have to make it again for that.
+func volDropDirTimes(changes []volimg.Change) []volimg.Change {
+	same := func(ch volimg.Change) bool {
+		b, m := ch.B, ch.M
+		return !ch.Del && b != nil && m != nil && b.Type == volimg.TypeDir && m.Type == volimg.TypeDir &&
+			b.Mode == m.Mode && b.UID == m.UID && b.GID == m.GID
+	}
+	under := map[string]bool{} // folders of a change that stays
+	for _, ch := range changes {
+		if same(ch) {
+			continue
+		}
+		for d := volimg.ParentOf(ch.Path); d != "" && !under[d]; d = volimg.ParentOf(d) {
+			under[d] = true
+		}
+	}
+	return slices.DeleteFunc(changes, func(ch volimg.Change) bool { return same(ch) && !under[ch.Path] })
+}
+
+// volSyncRemoveFiles removes the files head deleted (fileDels, guarded) and
+// records each removal as head's (Gone) first, with record (nil: the mount
+// keeps no records), the way the change log records its own
+// (vol_logapply.go). A commit between a removal and its record (one no hold
+// stops: a pause or stop, the stale reap's, an explicit one, or the next
+// after a host agent killed in between) read it as this mount's own delete,
+// and the change log sent it on as one. A removal the batch refuses leaves
+// a record the guest's own change of the path settles.
+func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []volGuardOp,
+	record func(context.Context, []vold.AdoptEntry) error,
+	guarded func(context.Context, []volGuardOp) ([]volGuardResult, error)) (applied, kept int, err error) {
+	if len(fileDels) == 0 {
+		return 0, 0, nil
+	}
+	if record != nil {
+		delVid := map[string]string{}
+		for _, ch := range dels {
+			if ch.B != nil {
+				delVid[ch.Path] = volimg.VidString(ch.B.Vid)
+			}
+		}
+		gone := make([]vold.AdoptEntry, 0, len(fileDels))
+		for _, op := range fileDels {
+			if v, ok := delVid[op.path]; ok {
+				gone = append(gone, vold.AdoptEntry{Path: op.path, Vid: v, Gone: true})
+			}
+		}
+		if err := record(ctx, gone); err != nil {
+			return 0, 0, fmt.Errorf("sync: adopt: %w", err)
+		}
+	}
+	res, err := guarded(ctx, fileDels)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, r := range res {
+		if r.done {
+			applied++
+		} else {
+			kept++
+		}
+	}
+	return applied, kept, nil
+}
+
 func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]bool {
 	gone := map[string]bool{}
 	for _, ch := range writes {

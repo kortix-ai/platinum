@@ -284,6 +284,8 @@ func (d *Daemon) Open(ctx context.Context, spec MountSpec) (*Mount, error) {
 			return nil, ErrNotRestorable
 		}
 		if err == nil {
+			// A new VM: one not restored from a memory image booted cold.
+			m.coldReopen = !spec.Restore
 			m.stMu.Lock()
 			rerr := m.reopenLocked(spec)
 			m.stMu.Unlock()
