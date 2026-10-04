@@ -23,7 +23,7 @@ import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray, ne, or, getTableColumns } from 'drizzle-orm';
+import { desc, inArray, isNull, ne, or, getTableColumns } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
 import {
@@ -5783,6 +5783,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           eq(sandboxes.hostId, sbx.hostId),
           eq(sandboxes.internalIp, sbx.internalIp),
           ne(sandboxes.id, id),
+          // A deleted row is not a neighbour: a teardown cut short can leave it in
+          // 'stopping' with no VM behind it. The host still refuses a real duplicate.
+          isNull(sandboxes.deletedAt),
           inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
         )).limit(1)).length > 0;
       const refusedHereBefore = isGuestIpConflict(sbx.errorMessage);
@@ -7063,6 +7066,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              eq(sandboxes.hostId, sbx.hostId),
              eq(sandboxes.internalIp, sbx.internalIp),
              ne(sandboxes.id, id),
+             // Deleted rows are not neighbours (see /start); the host still refuses a real duplicate.
+             isNull(sandboxes.deletedAt),
              inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
            )).limit(1)).length > 0;
       const refusedHereBefore = isGuestIpConflict(sbx.errorMessage);
