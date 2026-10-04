@@ -586,11 +586,21 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		abs[i] = g.abs(t)
 	}
 	volNoteStaged(mi.MountID, abs, true)
-	cleanup := func() {
+	// cleanup removes the chunk's temp files, and forgets them only once that
+	// worked: a record left behind has the next sync or change-log batch of
+	// the mount remove them (dropStaged). keep: forget none even then. A
+	// stage call that failed on this side (a timeout, a cancel) may still be
+	// running in the guest, which creates the rest of its temp files from
+	// bytes already sent, after this rm.
+	cleanup := func(keep bool, which []string) {
 		rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if g.rmAbs(rctx, abs) == nil {
-			volNoteStaged(mi.MountID, abs, false)
+		if err := g.rmAbs(rctx, which); err != nil {
+			log.Printf("[host-agent] %s: remove %d staged temp files: %v (the next sync removes them)", mi.MountID, len(which), err)
+			return
+		}
+		if !keep {
+			volNoteStaged(mi.MountID, which, false)
 		}
 	}
 
@@ -601,7 +611,7 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		// missing from prepStaged's answer below, so it is kept back.
 		res, err := g.stageFiles(ctx, abs, items, read)
 		if err != nil {
-			cleanup()
+			cleanup(true, abs)
 			return n, err
 		}
 		for i, e := range res {
@@ -626,14 +636,14 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		wg.Wait()
 		for _, err := range errs {
 			if err != nil {
-				cleanup()
+				cleanup(true, abs)
 				return n, err
 			}
 		}
 	}
 	ids, err := g.prepStaged(ctx, abs, items, batched)
 	if err != nil {
-		cleanup()
+		cleanup(false, abs)
 		return n, err
 	}
 
@@ -665,25 +675,32 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 	if g.stepHold != nil {
 		release, err := g.stepHold(ctx)
 		if err != nil {
-			cleanup()
+			cleanup(false, abs)
 			return n, err
 		}
 		defer release()
 	}
 	if len(adopt) > 0 {
 		if err := c.Adopt(ctx, mi.MountID, mi.Generation, adopt); err != nil {
-			cleanup()
+			cleanup(false, abs)
 			return n, fmt.Errorf("sync: adopt: %w", err)
 		}
 	}
 	volNoteAdopting(mi.MountID, adopt, true)
 	res, err := g.renameChunk(ctx, ops)
 	if err != nil {
-		cleanup()
+		cleanup(false, abs)
 		return n, err
 	}
 	volNoteAdopting(mi.MountID, adopt, false)
-	volNoteStaged(mi.MountID, abs, false) // renamed, or removed by the batch
+	// Renamed, or removed by the batch. The temp files of the files left
+	// out of it (no stat came back) are removed below, and forgotten only
+	// once they are.
+	batch := make([]string, len(ops))
+	for k, o := range ops {
+		batch[k] = o.tmp
+	}
+	volNoteStaged(mi.MountID, batch, false)
 	var placed []vold.AdoptEntry
 	for k, ok := range res {
 		if !ok {
@@ -696,7 +713,18 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 	}
 	volPlaced(ctx, c, mi.MountID, mi.Generation, placed)
 	if len(ops) < len(items) {
-		cleanup() // the temp files whose stat did not come back
+		// The temp files whose stat did not come back.
+		inBatch := make(map[string]bool, len(ops))
+		for _, o := range ops {
+			inBatch[o.tmp] = true
+		}
+		var rest []string
+		for _, a := range abs {
+			if !inBatch[a] {
+				rest = append(rest, a)
+			}
+		}
+		cleanup(false, rest)
 	}
 	return n, nil
 }
@@ -775,8 +803,71 @@ func (g volGuestFS) setMeta(ctx context.Context, p string, e *volimg.Entry) erro
 // files it staged and its copies whose rename batch never reported back.
 func volSyncLeftovers(ctx context.Context, c *vold.Client, sandboxID string, mi vold.MountInfo) {
 	volLoadSyncState(mi.MountID)
-	volGuestFS{sandboxID: sandboxID, root: mi.MountPath}.dropStaged(ctx, mi.MountID)
+	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath}
+	g.dropStaged(ctx, mi.MountID)
+	volSweepTempsDue(ctx, g, mi.MountID, mi.Generation)
 	volReadopt(ctx, c, mi.MountID, mi.Generation)
+}
+
+// volTempSweepScript removes every temp file a drive sync, a change-log
+// batch or a read-only view's catch-up names (".pt-repl.sync*.tmp",
+// ".pt-repl.view*.tmp") under a mount, and prints each. The guest agent's
+// own atomic-replace temp files (".pt-repl.<hex>.<hex>.tmp") are not
+// matched: one of those may be a replace in flight.
+const volTempSweepScript = `find "$1" -xdev -type f \( -name '.pt-repl.sync*.tmp' -o -name '.pt-repl.view*.tmp' \) -print -exec rm -f -- {} + 2>/dev/null; exit 0`
+
+// volTempSweepEvery: how often a mount's tree is searched for orphaned temp
+// files, besides the first sync of each mount generation in a host agent's
+// life. The record of staged temp files (volStagedTmps) is what normally
+// removes them; the search catches the ones it lost: a process that died
+// before it saved one, a guest that created one after the host gave up on
+// its call, a view's catch-up (whose temp files are never on record).
+const volTempSweepEvery = 2 * time.Minute
+
+var volTempSwept sync.Map // mountID -> volSweepMark
+
+type volSweepMark struct {
+	gen int
+	at  time.Time
+}
+
+// volSweepTempsDue runs volSweepTemps on g's tree when it is due. Called
+// with the mount's gates held, so no temp file of this process is in
+// flight there.
+func volSweepTempsDue(ctx context.Context, g volGuestFS, mountID string, gen int) {
+	if v, ok := volTempSwept.Load(mountID); ok {
+		if m := v.(volSweepMark); m.gen == gen && time.Since(m.at) < volTempSweepEvery {
+			return
+		}
+	}
+	n, err := g.sweepTemps(ctx)
+	if err != nil {
+		log.Printf("[host-agent] %s: search for orphaned temp files: %v", mountID, err)
+		return
+	}
+	volTempSwept.Store(mountID, volSweepMark{gen: gen, at: time.Now()})
+	if n > 0 {
+		log.Printf("[host-agent] %s: removed %d orphaned sync temp files", mountID, n)
+	}
+}
+
+// sweepTemps removes the orphaned sync temp files under g's root and
+// reports how many there were.
+func (g volGuestFS) sweepTemps(ctx context.Context) (int, error) {
+	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: []string{"sh", "-c", volTempSweepScript, "sh", g.root}, TimeoutMs: 60_000}, nil, 65*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	if r.ExitCode != 0 {
+		return 0, fmt.Errorf("exit %d: %s", r.ExitCode, strings.TrimSpace(r.Stderr))
+	}
+	n := 0
+	for _, l := range strings.Split(r.Stdout, "\n") {
+		if l != "" {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // volPrepScript gives staged files head's metadata, then stats them all.

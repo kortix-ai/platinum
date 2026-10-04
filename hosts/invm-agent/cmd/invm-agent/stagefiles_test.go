@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -90,5 +92,52 @@ func TestStageFilesRefusesNonTempPaths(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(dir + "/real"); string(b) != "keep" {
 		t.Errorf("real = %q", b)
+	}
+}
+
+// A host that gave up on a stage_files call (its timeout) has already
+// removed the temp files it knew of; the bytes it sent are still buffered
+// here, so the guest creates every temp file afterwards. Nobody would ever
+// rename or remove those: the call removes them itself once it sees nobody
+// is there for the answer.
+func TestStageFilesHostGoneRemovesTemps(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(t.TempDir(), "s")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []stagedCopy
+	var body []byte
+	for i := 0; i < 20; i++ {
+		files = append(files, stagedCopy{Path: fmt.Sprintf("%s/.pt-repl.sync%04x.tmp", dir, i), Size: 3})
+		body = append(body, "abc"...)
+	}
+	files = append(files, stagedCopy{Path: dir + "/.pt-repl.syncz.tmp"}) // empty: no bytes at all
+	b, _ := json.Marshal(map[string]any{"op": "stage_files", "files": files})
+	hdr := make([]byte, 4)
+	binary.BigEndian.PutUint32(hdr, uint32(len(b)))
+	if _, err := c.Write(append(append(hdr, b...), body...)); err != nil {
+		t.Fatal(err)
+	}
+	c.Close() // the host's timeout: everything sent, nobody left to answer
+	server, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); handle(server) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handle did not return")
+	}
+	if m, _ := filepath.Glob(dir + "/.pt-repl.*"); len(m) != 0 {
+		t.Fatalf("%d temp files left behind: %v", len(m), m[:min(3, len(m))])
 	}
 }

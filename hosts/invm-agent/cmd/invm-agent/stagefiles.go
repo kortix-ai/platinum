@@ -13,7 +13,8 @@ package main
 // in the same order: "" for a file staged (written, owner, mode, mtime,
 // fsynced), else why it was not. A file that fails still has its bytes read
 // off the connection, so the rest of the batch stays framed; its temp file is
-// removed. Only a broken connection fails the whole call.
+// removed. Only a broken connection fails the whole call, and a call whose
+// answer cannot be delivered removes every temp file it staged.
 
 import (
 	"bytes"
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -122,7 +124,30 @@ func handleStageFiles(c net.Conn, r req) {
 			fail(writtenIdx[k], err)
 		}
 	}
-	_ = writeJSON(c, resp{OK: true, Results: results})
+	if stagePeerGone(c) || writeJSON(c, resp{OK: true, Results: results}) != nil {
+		// The host gave up on this call (its timeout, or it went away) and
+		// has removed the temp files it knew of, or will. The bytes it had
+		// sent were still buffered here, so this call may have created some
+		// only after that removal: nothing would ever rename or remove those.
+		for k, i := range writtenIdx {
+			if errs[k] == nil {
+				_ = os.Remove(r.Files[i].Path)
+			}
+		}
+	}
+}
+
+// stagePeerGone reports a host that hung up: it sends nothing after the
+// files' bytes, so a read that ends the stream at once means it is gone. A
+// write to such a connection can still succeed (the hang-up not seen yet).
+func stagePeerGone(c net.Conn) bool {
+	if c.SetReadDeadline(time.Now().Add(time.Millisecond)) != nil {
+		return false
+	}
+	defer c.SetReadDeadline(time.Time{})
+	var b [1]byte
+	_, err := c.Read(b[:])
+	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, unix.ECONNRESET) || errors.Is(err, unix.EPIPE)
 }
 
 // stageOpen creates a temp file that must not exist yet; it never follows a
