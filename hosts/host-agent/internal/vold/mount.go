@@ -593,6 +593,10 @@ func (m *Mount) punch(u0, u1 int64) error {
 // excluded. It returns the frozen epoch, or nil when nothing was written.
 func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 	t0 := time.Now()
+	// The records the image can hold copies of. Every caller has the guest
+	// frozen or not writing here, and a record goes in before its copy is
+	// renamed into place, so none recorded from now on is in this epoch.
+	adopt := m.adoptSnapshot()
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
 	m.lsMu.Lock()
@@ -616,6 +620,7 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) {
 	frozen := cur.active
 	frozen.commitID = NewID("vc")
 	frozen.crash = crash
+	frozen.adopt, frozen.adoptTaken = adopt, true
 	m.stMu.Lock()
 	for i := range m.st.Epochs {
 		if m.st.Epochs[i].E == frozen.id {
