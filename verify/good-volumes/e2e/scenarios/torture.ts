@@ -63,7 +63,12 @@ async function converge(ctx: Ctx, ms: Mnt[], what: string, fails: string[]): Pro
   for (;;) {
     const trees: Record<string, Tree> = {};
     await Promise.all(ms.map(async (m) => { trees[m.me] = await tree(m); }));
-    const ref = ms.find((m) => m.kind === 'rw')!;
+    // The reference is the tree most RW mounts agree on, not a fixed mount:
+    // a mount still mid-sync (a big catch-up runs for minutes) would
+    // otherwise make every other mount look wrong.
+    const rws = ms.filter((m) => m.kind === 'rw');
+    const votes = (m: Mnt) => rws.filter((x) => trees[x.me].digest === trees[m.me].digest).length;
+    const ref = rws.reduce((a, b) => (votes(b) > votes(a) ? b : a));
     const refSub = await tree(ref, SUB);
     const diffs: string[] = [];
     for (const m of ms) {
@@ -73,7 +78,7 @@ async function converge(ctx: Ctx, ms: Mnt[], what: string, fails: string[]): Pro
       if (got[d] !== want[d]) {
         const tops = [...new Set([...Object.keys(want[top]), ...Object.keys(got[top])])]
           .filter((k) => want[top][k] !== got[top][k]);
-        diffs.push(`${m.me}(${m.kind}@${m.s.host}) n=${trees[m.me].n}/${want.n} differs in ${tops.slice(0, 6).join(',')}`);
+        diffs.push(`${m.me}(${m.kind}@${m.s.host}) n=${trees[m.me].n}/${want.n} (ref ${ref.me}) differs in ${tops.slice(0, 6).join(',')}`);
       }
     }
     if (!diffs.length) {
@@ -250,7 +255,12 @@ for d in range(200):
     }
 
     // ---- audit 1: convergence and exactness
+    const failsBefore = fails.length;
     let trees = await converge(ctx, ms, 'workload', fails);
+    // Unconverged trees are a snapshot taken while syncs still run: a sync's
+    // staged copies are visible until its chunk renames them. Their temp
+    // check moves to the next converged snapshot.
+    const settled = fails.length === failsBefore;
     let bad = 0, changed = 0;
     for (const m of writers.filter((x) => !lost.has(x.me))) {
       const r = JSON.parse(await py(m, `manifest.py model ${m.root} ${m.me}`));
@@ -263,7 +273,8 @@ for d in range(200):
     ctx.metric('lost_or_ghost_paths', bad);
     ctx.metric('own_tree_changed_under_writer', changed);
     const any = trees[w0.me];
-    must(() => ctx.eq(any.repl, [], 'no .pt-repl temp file is visible'));
+    if (settled) must(() => ctx.eq(any.repl, [], 'no .pt-repl temp file is visible'));
+    else ctx.log(`   workload: not converged, the temp check waits for the conflict seed's tree (${any.repl.length} staged now)`);
     const stray = any.conflicts.filter((p) => !p.startsWith('shared/') && !p.startsWith(`${SUB.slice(1)}/shared/`));
     must(() => ctx.eq(stray, [], 'conflict copies only where several writers wrote'));
     must(() => ctx.check(!any.conflicts.some((p) => /\(conflict [^)]*\).*\(conflict /.test(p)), 'no nested conflict copy'));
@@ -331,7 +342,9 @@ import sqlite3; c=sqlite3.connect('${m.root}/db/${db}'); print(c.execute('PRAGMA
     // ---- deliberate conflicts
     const cw = rw.slice(0, 4);
     await w0.s.sh('mkdir -p /d/conflict/dd && echo seed > /d/conflict/de.txt && echo orig > /d/conflict/re.txt && echo k > /d/conflict/dd/k && sync');
+    const seedBefore = fails.length;
     trees = await converge(ctx, ms, 'conflict seed', fails);
+    if (!settled && fails.length === seedBefore) must(() => ctx.eq(trees[w0.me].repl, [], 'no .pt-repl temp file is visible once the mounts converged'));
     const [a, b] = [cw[0], cw[1]];
     await Promise.all([
       ...cw.map((m) => m.s.sh(`echo ${m.me} > /d/conflict/same.txt; sync`)),
