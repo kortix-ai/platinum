@@ -1,5 +1,18 @@
 # @platinum-dev/sdk changelog
 
+## 0.9.0
+
+### Fixed
+- A sandbox handle in another region now sends every call to that region's API.
+  `refresh()`, `waitRunning()`, `waitState()` and `delete()` still went to the
+  global endpoint: 120-200 ms slower per call from the US, and a 503 for a US fork.
+
+### Added
+- `volume.commit()` commits every read/write mount of a volume and returns the head
+  commit that holds them all; `volume.waitFor(commitId)` waits until the mounts show it.
+  Together they hand files from one sandbox to another without polling.
+- Types for `GET /v1/sandboxes/{id}/egress-ip`, a running sandbox's egress address.
+
 ## 0.8.0
 
 ### Changed
