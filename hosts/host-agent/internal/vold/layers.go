@@ -30,6 +30,14 @@ type epoch struct {
 	// carrier: no epoch at all, only the base, committed to carry the
 	// removed copies a commit could not (see Mount.carrierWanted).
 	carrier bool
+	// adopt: the adoption records as they stood when the epoch was taken
+	// (adoptTaken), which every attempt to commit it sends. A copy recorded
+	// later was renamed into place later, so it is not in this image; one
+	// recorded earlier may be, though a newer copy has replaced its record
+	// since. Not taken (an epoch from an earlier process, a carrier): the
+	// records at each attempt.
+	adopt      []AdoptEntry
+	adoptTaken bool
 }
 
 func epochPaths(dir string, id int) (ovl, bm string) {

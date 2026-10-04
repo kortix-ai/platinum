@@ -550,7 +550,20 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	if cp == nil || m.d.cfg.Store == nil || m.d.cfg.Objects == nil {
 		return fail(ErrStoreDisabled)
 	}
-	adoptSent := m.adoptSnapshot()
+	// The records as the epoch was taken, on every attempt: a commit that
+	// failed (the control plane away, S3 down) is retried with its image
+	// unchanged while syncs and the change log go on placing newer copies.
+	// Records read now matched none of the older copies the image holds
+	// (each read as the mount's own write, sent to the log and merged as a
+	// conflict with the writer), and settled the newer copies' records
+	// against an image without them (the next commit took those for its
+	// own, too).
+	var adoptSent []AdoptEntry
+	if e.adoptTaken {
+		adoptSent = slices.Clone(e.adopt)
+	} else {
+		adoptSent = m.adoptSnapshot()
+	}
 	for i := range adoptSent {
 		// A copy placed after the image was taken may not be in it yet: it
 		// decides nothing about a removal here.

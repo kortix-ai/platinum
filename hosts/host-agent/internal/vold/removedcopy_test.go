@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -148,4 +149,85 @@ func TestRemovedCopyIsCarried(t *testing.T) {
 			t.Fatalf("the new copy, placed, takes the path: %+v", a)
 		}
 	})
+}
+
+// flakyCP fails its first intents, as a control plane that is away does.
+type flakyCP struct {
+	*fastCP
+	fail int
+}
+
+func (c *flakyCP) BeginIntent(ctx context.Context, r IntentReq) (Intent, error) {
+	c.fastCP.mu.Lock()
+	failing := c.fail > 0
+	c.fail--
+	c.fastCP.mu.Unlock()
+	if failing {
+		return Intent{}, context.DeadlineExceeded
+	}
+	return c.fastCP.BeginIntent(ctx, r)
+}
+
+// heldIndex is an image that holds one copy at a path: a record naming
+// exactly that copy adopts it, and without one the path is the mount's own
+// write (what volAdoptOps does).
+type heldIndex struct {
+	fakeIndex
+	held AdoptEntry
+	mu   sync.Mutex
+	sent [][]AdoptEntry
+	own  int
+}
+
+func (x *heldIndex) Build(ctx context.Context, r IndexReq) (IndexResult, error) {
+	res, err := x.fakeIndex.Build(ctx, r)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.sent = append(x.sent, append([]AdoptEntry(nil), r.Adopt...))
+	adopted := false
+	for _, a := range r.Adopt {
+		adopted = adopted || sameAdopt(a, x.held)
+	}
+	if !adopted {
+		x.own++
+	}
+	res.Adopted = []string{x.held.Path}
+	return res, err
+}
+
+// A commit that fails after its epoch was taken (the control plane away) is
+// retried with the same image while the change log places a newer copy over
+// the one that image holds. The retry still adopts the copy in its image,
+// and leaves the newer copy's record for the commit that holds it.
+func TestCommitRetryAdoptsTheCopiesItsImageHolds(t *testing.T) {
+	ctx := context.Background()
+	m, fcp, _ := newFastMount(t, 8*BlockSize, false)
+	m.d.cfg.CP = &flakyCP{fastCP: fcp, fail: 1}
+	older := AdoptEntry{Path: "w/rw0/f17.json", Vid: "01J00000000000000000000001", Size: 5, MtimeMs: 1, Ino: 7, LogAt: 1}
+	newer := AdoptEntry{Path: "w/rw0/f17.json", Vid: "01J00000000000000000000002", Size: 9, MtimeMs: 2, Ino: 8, LogAt: 2}
+	idx := &heldIndex{fakeIndex: fakeIndex{pageBytes: 64}, held: older}
+	m.d.cfg.Index = idx
+
+	m.Adopt([]AdoptEntry{older})
+	m.Placed([]AdoptEntry{older})
+	if err := m.writeAt(ctx, bytes.Repeat([]byte{'x'}, 4096), BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, m)
+	if _, err := m.commitEpoch(ctx, e); err == nil {
+		t.Fatal("the first attempt should fail")
+	}
+	// The log places a newer copy before the retry.
+	m.Adopt([]AdoptEntry{newer})
+	m.Placed([]AdoptEntry{newer})
+	if _, err := m.commitEpoch(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	if idx.own != 0 {
+		t.Fatalf("%d attempt(s) read the copy in the image as the mount's own write (sent %+v)", idx.own, idx.sent)
+	}
+	left := m.adoptSnapshot()
+	if len(left) != 1 || !sameAdopt(left[0], newer) {
+		t.Fatalf("records left %+v, want only the newer copy's", left)
+	}
 }
