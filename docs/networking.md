@@ -121,15 +121,29 @@ Warning: a TCP port is public. Anyone who knows the address can connect, so the 
 
 ### Run a Minecraft server
 
+Build a template once. Its entrypoint starts the server on every boot, so a player who wakes a stopped sandbox also starts the server again.
+
 ```bash
-SBX=$(pt sandbox create -t <a template with Java 21> --ram 4096 -q)
-pt sandbox exec $SBX -- sh -c 'mkdir -p /srv/mc && cd /srv/mc &&
-  curl -fsSLo server.jar <server.jar URL from minecraft.net> && echo eula=true > eula.txt &&
-  setsid java -Xmx3G -jar server.jar nogui > log.txt 2>&1 < /dev/null &'
+cat > minecraft.json <<'EOF'
+{
+  "name": "minecraft",
+  "base_image": "docker.io/library/eclipse-temurin:21-jre-noble",
+  "default_cpu": 2, "default_ram_mb": 4096, "default_disk_gb": 10, "size_mb": 2048,
+  "steps": [{"op": "run", "cmd": "mkdir -p /srv/mc && cd /srv/mc && curl -fsSLo server.jar https://piston-data.mojang.com/v1/objects/64bb6d763bed0a9f1d632ec347938594144943ed/server.jar && echo eula=true > eula.txt"}],
+  "entrypoint": "sh -c 'cd /srv/mc && exec /opt/java/openjdk/bin/java -Xmx3G -jar server.jar nogui'"
+}
+EOF
+pt api POST /v1/templates/from-spec -d @minecraft.json
+```
+
+When the template is `ready`, start a server and publish it:
+
+```bash
+SBX=$(pt sandbox create -t minecraft -q)
 pt sandbox expose $SBX 25565 --tcp
 ```
 
-Add the printed `host:port` as a server in Minecraft: Java Edition.
+The server is ready about 12 s after boot. Add the printed `host:port` as a server in Minecraft: Java Edition. The jar above is 1.21.11; take another version's server jar from its entry in Mojang's version manifest.
 
 ## Revoke one token
 
