@@ -159,6 +159,77 @@ async function getUptime(component: string, days = 90): Promise<{ uptime_pct: nu
   return { uptime_pct: totalMin > 0 ? +(100 * (1 - badMin / totalMin)).toFixed(4) : null, days: out };
 }
 
+// ── Performance: how long create / resume / stop take ─────────────────────
+// Read from host_commands the fleet already writes (queued → host reports
+// done), so it costs no probe and no table: one ~0.3 s query at most every
+// 10 min, and only when someone opens the page. The window is 7 days because
+// the reconciler purges finished commands after 7. Successful commands only —
+// failures are the provisioning component's job — and the seed-baker org is
+// excluded for the same reason it is there. No counts: volume is inventory.
+const PERF_BUCKET_S = 3 * 3600;
+const PERF_BUCKETS = (7 * 86_400) / PERF_BUCKET_S; // 56 × 3 h, all inside the 7-day purge window
+const PERF_METRICS = [
+  { key: 'create', name: 'Create', detail: 'request → running' },
+  { key: 'resume', name: 'Resume', detail: 'stopped → running' },
+  { key: 'stop',   name: 'Stop',   detail: 'running → stopped' },
+] as const;
+
+export type PerfPoint = { t: string; p50_s: number; p99_s: number };
+export type PerfMetric = { key: string; name: string; detail: string; p50_s: number | null; p99_s: number | null; series: PerfPoint[] };
+export type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
+
+const r2 = (n: number) => Math.round(n * 100) / 100;
+
+// Pure: rows of (metric, bucket|null, p[2], p24[2]) → payload. The bucket-less
+// row is the 24 h headline (GROUPING SETS), the rest are the graph.
+export function buildPerformance(rows: any[], firstBucket: number): Performance {
+  const metrics = PERF_METRICS.map((m) => {
+    const mine = rows.filter((r) => r.metric === m.key);
+    const head = mine.find((r) => r.bucket == null)?.p24 as number[] | null | undefined;
+    const series = mine.filter((r) => r.bucket != null)
+      .map((r) => ({ b: Number(r.bucket), p: r.p as number[] }))
+      .sort((a, b) => a.b - b.b)
+      .map(({ b, p }) => ({ t: new Date(b * PERF_BUCKET_S * 1000).toISOString(), p50_s: r2(p[0]), p99_s: r2(p[1]) }));
+    return { ...m, p50_s: head ? r2(head[0]) : null, p99_s: head ? r2(head[1]) : null, series };
+  });
+  return { from: new Date(firstBucket * PERF_BUCKET_S * 1000).toISOString(), bucket_hours: PERF_BUCKET_S / 3600, metrics };
+}
+
+export async function queryPerformance(nowMs = Date.now()): Promise<Performance> {
+  const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
+  const rows = (await db.execute(sql`
+    SELECT CASE hc.op WHEN 'sandbox.start' THEN 'resume' WHEN 'sandbox.stop' THEN 'stop' ELSE 'create' END AS metric,
+           floor(extract(epoch FROM hc.created_at) / ${PERF_BUCKET_S})::bigint AS bucket,
+           percentile_cont(ARRAY[0.5, 0.99]) WITHIN GROUP (ORDER BY extract(epoch FROM hc.finished_at - hc.created_at)) AS p,
+           percentile_cont(ARRAY[0.5, 0.99]) WITHIN GROUP (ORDER BY extract(epoch FROM hc.finished_at - hc.created_at))
+             FILTER (WHERE hc.created_at > now() - interval '24 hours') AS p24
+      FROM host_commands hc
+     WHERE hc.op IN ('sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.stop')
+       AND hc.status = 'done' AND hc.finished_at IS NOT NULL
+       AND hc.created_at >= to_timestamp(${firstBucket * PERF_BUCKET_S})
+       AND hc.sandbox_id NOT IN (SELECT id FROM sandboxes WHERE org_id = 'org_pool_warm_internal')
+     GROUP BY GROUPING SETS ((metric, bucket), (metric))
+  `)) as any[];
+  return buildPerformance(rows, firstBucket);
+}
+
+// Stale-while-revalidate, single-flight. A failing or slow query can never take
+// the status page down with it: the first-ever load waits at most 2 s, after
+// that the page always answers from the last good result.
+let perf: { at: number; data: Performance } | null = null;
+let perfInflight: Promise<void> | null = null;
+const PERF_CACHE_MS = 10 * 60_000;
+async function getPerformance(): Promise<Performance | null> {
+  if (!perf || Date.now() - perf.at > PERF_CACHE_MS) {
+    perfInflight ??= queryPerformance()
+      .then((data) => { perf = { at: Date.now(), data }; })
+      .catch((e: any) => console.warn(`[status] performance err: ${e?.message ?? e}`))
+      .finally(() => { perfInflight = null; });
+    if (!perf) await Promise.race([perfInflight, Bun.sleep(2_000)]);
+  }
+  return perf?.data ?? null;
+}
+
 // Full payload (live components + per-component 90-day uptime), cached 15s so a
 // traffic spike during an incident can't hammer the DB.
 let cache: { at: number; data: any } | null = null;
@@ -167,7 +238,10 @@ export async function getStatus(): Promise<any> {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.data;
   const components = await computeComponents();
   const withUptime = await Promise.all(components.map(async (c) => ({ ...c, ...(await getUptime(c.key)) })));
-  const data = { updated_at: new Date().toISOString(), overall: overall(components), components: withUptime };
+  const data = {
+    updated_at: new Date().toISOString(), overall: overall(components), components: withUptime,
+    performance: await getPerformance(),
+  };
   cache = { at: Date.now(), data };
   return data;
 }
@@ -184,6 +258,39 @@ const LABEL: Record<Level, string> = {
   partial_outage: 'Partial outage', major_outage: 'Major outage',
 };
 const esc = (s: string) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
+
+export const fmtSecs = (s: number | null): string =>
+  s == null ? '—' : s < 1 ? `${Math.round(s * 1000)}ms` : s < 10 ? `${s.toFixed(1)}s` : s < 120 ? `${Math.round(s)}s` : `${(s / 60).toFixed(1)}m`;
+
+// One inline SVG per metric: p99 as a filled band, p50 as a line, both on a
+// linear 0..peak scale. A bucket with no completed operation is a gap, not a 0.
+const GW = 560, GH = 48;
+function perfGraph(m: PerfMetric, from: string, bucketHours: number): string {
+  const peak = Math.max(0, ...m.series.map((p) => p.p99_s));
+  if (!peak) return `<div class=nd>no data in the last 7 days</div>`;
+  const step = bucketHours * 3_600_000, t0 = Date.parse(from);
+  const x = (p: PerfPoint) => +(((Date.parse(p.t) - t0) / step) * (GW / (PERF_BUCKETS - 1))).toFixed(1);
+  const y = (v: number) => +(GH - (v / peak) * (GH - 2)).toFixed(1);
+  const runs: PerfPoint[][] = [];
+  m.series.forEach((p, i) => {
+    if (i && Date.parse(p.t) - Date.parse(m.series[i - 1].t) === step) runs[runs.length - 1].push(p);
+    else runs.push([p]);
+  });
+  const band = runs.map((r) => `M${x(r[0])},${GH}${r.map((p) => `L${x(p)},${y(p.p99_s)}`).join('')}L${x(r[r.length - 1])},${GH}Z`).join('');
+  const line = runs.map((r) => `M${r.map((p) => `${x(p)},${y(p.p50_s)}`).join('L')}${r.length === 1 ? 'h0' : ''}`).join('');
+  const day = new Date(from).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  return `<svg class=g viewBox="0 0 ${GW} ${GH}" preserveAspectRatio=none role=img aria-label="${esc(m.name)} p50 and p99 over 7 days">
+<path d="${band}" fill="#27272a"/><path d="${line}" fill=none stroke="#e4e4e7" stroke-width=1.5 stroke-linecap=round vector-effect=non-scaling-stroke/></svg>
+<div class=ax><span>${day}</span><span>peak p99 ${fmtSecs(peak)}</span><span>now</span></div>`;
+}
+
+function renderPerformance(p: Performance | null | undefined): string {
+  if (!p) return '';
+  return `<div class=title style="margin-top:36px">Performance · last 7 days</div><div class=perf>${p.metrics.map((m) => `<div class=c>
+      <div class=h><span class=n>${esc(m.name)}</span><span class=d>${esc(m.detail)}</span>
+        <span class=u><b>p50 ${fmtSecs(m.p50_s)}</b> · p99 ${fmtSecs(m.p99_s)}<small> 24h</small></span></div>
+      ${perfGraph(m, p.from, p.bucket_hours)}</div>`).join('')}</div>`;
+}
 
 export function renderStatusHtml(data: any): string {
   const ov: Level = data.overall;
@@ -216,14 +323,19 @@ body{margin:0;background:#09090b;color:#e4e4e7;font:14px/1.5 ui-monospace,'JetBr
 .u small{color:#52525b}
 .bars{display:flex;gap:2px;height:30px}
 .bars i{flex:1;min-width:2px;border-radius:1px}
+.u b{color:#e4e4e7;font-weight:400}
+.g{display:block;width:100%;height:48px}
+.ax{display:flex;justify-content:space-between;color:#52525b;font-size:11px;margin-top:4px}
+.nd{color:#52525b;font-size:12px}
 footer{margin-top:28px;color:#52525b;font-size:11px;line-height:1.7}
 footer code{color:#71717a}
 </style></head><body><div class=wrap>
 <div class=title>Platinum · Status</div>
 <div class=banner><span class=bd style="background:${COLOR[ov]}"></span>${banner}</div>
 ${rows}
+${renderPerformance(data.performance)}
 <footer>Updated <code>${esc(data.updated_at)}</code> · auto-refreshes every 60s.<br>
-Status is computed from live fleet signals every 60s — provisioning is the real spawn success rate, compute is per-region placeable capacity. Uptime is check-based over 90 days (major outage weighted 1×, partial 0.3×); days before launch show no data. JSON at <code>/status.json</code>.</footer>
+Status is computed from live fleet signals every 60s — provisioning is the real spawn success rate, compute is per-region placeable capacity. Uptime is check-based over 90 days (major outage weighted 1×, partial 0.3×); days before launch show no data. Performance is the time from a request being queued to the host reporting it done, for successful operations: p50 line and p99 band per 3-hour bucket, headline over the last 24 hours. JSON at <code>/status.json</code>.</footer>
 </div></body></html>`;
 }
 
