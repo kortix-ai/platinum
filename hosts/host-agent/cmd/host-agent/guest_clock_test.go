@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +13,58 @@ import (
 	"testing"
 	"time"
 )
+
+// Every CH resume hands back a guest whose clock stood still for as long as
+// the VM was paused or snapshotted: CH restores the KVM clock on resume. So
+// every function that resumes a VM must also resync it. The fork snapshot and
+// the abandoned-stop rollback were missing it, and each one's pause can hold
+// for minutes on a fragmented rootfs.
+func TestEveryResumeResyncsTheGuestClock(t *testing.T) {
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumers := 0
+	for _, pkg := range pkgs {
+		for _, f := range pkg.Files {
+			for _, d := range f.Decls {
+				fn, ok := d.(*ast.FuncDecl)
+				if !ok || fn.Body == nil || fn.Name.Name == "guestSyncClock" {
+					continue
+				}
+				resumes, syncs := false, false
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					switch n := n.(type) {
+					case *ast.BasicLit:
+						if n.Kind == token.STRING && n.Value == `"resume"` {
+							resumes = true
+						}
+					case *ast.Ident:
+						if n.Name == "guestSyncClock" {
+							syncs = true
+						}
+					}
+					return true
+				})
+				if !resumes {
+					continue
+				}
+				resumers++
+				if !syncs {
+					t.Errorf("%s resumes a VM but never calls guestSyncClock: its guest comes back with the clock it had when paused",
+						fset.Position(fn.Pos()))
+				}
+			}
+		}
+	}
+	// A refactor that renames the resume call must not turn this into a test of nothing.
+	if resumers < 4 {
+		t.Fatalf("found %d functions that resume a VM, want at least 4 (snapshot, stop rollback, restore, clone, stop-snap resume)", resumers)
+	}
+}
 
 // fakeBusyboxDate stands in for an Alpine guest's /bin/date: the clock lives
 // in $CLOCK_FILE, and with $REFUSE set it behaves like busybox without
@@ -31,7 +86,7 @@ exit 0
 
 // runClockSyncScript runs clockSyncScript in a guest whose only date is the
 // fake above, at a path that is not /usr/bin/date — the Alpine layout.
-func runClockSyncScript(t *testing.T, frozen, now int64, refuse bool) (stdout, stderr string) {
+func runClockSyncScript(t *testing.T, frozen, now, minDrift int64, refuse bool) (stdout, stderr string) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "date"), []byte(fakeBusyboxDate), 0o755); err != nil {
@@ -41,7 +96,7 @@ func runClockSyncScript(t *testing.T, frozen, now int64, refuse bool) (stdout, s
 	if err := os.WriteFile(clock, []byte(strconv.FormatInt(frozen, 10)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("/bin/sh", "-c", clockSyncScript(now))
+	cmd := exec.Command("/bin/sh", "-c", clockSyncScript(now, minDrift))
 	cmd.Env = []string{"PATH=" + dir, "CLOCK_FILE=" + clock}
 	if refuse {
 		cmd.Env = append(cmd.Env, "REFUSE=1")
@@ -59,7 +114,7 @@ func runClockSyncScript(t *testing.T, frozen, now int64, refuse bool) (stdout, s
 func TestClockSyncScriptSetsAnAlpineGuest(t *testing.T) {
 	now := time.Now().Unix()
 	frozen := now - 58733
-	stdout, stderr := runClockSyncScript(t, frozen, now, false)
+	stdout, stderr := runClockSyncScript(t, frozen, now, 0, false)
 	before, after, ok := parseClockSync(stdout)
 	if !ok {
 		t.Fatalf("unparseable stdout %q (stderr %q)", stdout, stderr)
@@ -77,7 +132,7 @@ func TestClockSyncScriptSetsAnAlpineGuest(t *testing.T) {
 func TestClockSyncScriptRefusedSetIsNotSynced(t *testing.T) {
 	now := time.Now().Unix()
 	frozen := now - 58733
-	stdout, stderr := runClockSyncScript(t, frozen, now, true)
+	stdout, stderr := runClockSyncScript(t, frozen, now, 0, true)
 	_, after, ok := parseClockSync(stdout)
 	if !ok {
 		t.Fatalf("unparseable stdout %q", stdout)
@@ -87,6 +142,42 @@ func TestClockSyncScriptRefusedSetIsNotSynced(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "Operation not permitted") {
 		t.Fatalf("stderr %q: the refusal reason must reach the log", stderr)
+	}
+}
+
+// The periodic pass steps a drifted guest and leaves an in-sync one alone:
+// `date -s` takes whole seconds, so resetting a guest that is already within
+// a second would knock its clock backward on every pass.
+func TestClockSyncScriptDriftThreshold(t *testing.T) {
+	now := time.Now().Unix()
+	for _, tc := range []struct {
+		name    string
+		offset  int64 // guest minus host
+		stepped bool
+	}{
+		{"in sync", 0, false},
+		{"a second slow", -1, false},
+		{"a second fast", 1, false},
+		{"at the threshold, slow", -guestClockDriftMax, true},
+		{"a minute slow (prod, 53 days up)", -63, true},
+		{"fast past the threshold", guestClockDriftMax + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr := runClockSyncScript(t, now+tc.offset, now, guestClockDriftMax, false)
+			before, after, ok := parseClockSync(stdout)
+			if !ok {
+				t.Fatalf("unparseable stdout %q (stderr %q)", stdout, stderr)
+			}
+			if before != now+tc.offset {
+				t.Fatalf("before = %d, want %d", before, now+tc.offset)
+			}
+			if stepped := after != before; stepped != tc.stepped {
+				t.Fatalf("stepped = %t (before %d after %d), want %t", stepped, before, after, tc.stepped)
+			}
+			if tc.stepped && after != now {
+				t.Fatalf("after = %d, want host now %d", after, now)
+			}
+		})
 	}
 }
 

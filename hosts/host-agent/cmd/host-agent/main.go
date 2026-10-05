@@ -1097,6 +1097,18 @@ func main() {
 			ensureNetKeepalives()
 		}
 	}()
+	// 1.652. Keep every running guest's wall clock on the host's (see
+	// resyncDriftedGuestClocks). Once at start, which also corrects every guest
+	// that drifted before this shipped, then hourly: ~50 ms of drift an hour,
+	// so a guest stays within guestClockDriftMax.
+	go func() {
+		defer guard("resyncDriftedGuestClocks")
+		resyncDriftedGuestClocks()
+		t := time.NewTicker(time.Hour)
+		for range t.C {
+			resyncDriftedGuestClocks()
+		}
+	}()
 	// 1.655. Install and self-heal the always-on metadata/link-local guard chain
 	// (see egress.go). The agent is AUTHORITATIVE for this chain: the installer
 	// scripts only cover the window before the agent runs and after a reboot.

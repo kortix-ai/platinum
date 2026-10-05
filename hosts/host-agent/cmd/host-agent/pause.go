@@ -1244,6 +1244,10 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 				log.Printf("[host-agent] sandbox %s: fs_thaw after an abandoned stop snapshot failed (%v); the guest's own %dms watchdog thaws it", sandboxID, terr, stopFreezeHoldMs)
 			}
 		}
+		// The guest's clock stood still for the whole abandoned snapshot.
+		if err == nil {
+			go guestSyncClock(sandboxID)
+		}
 		return out, err
 	}
 
