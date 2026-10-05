@@ -51,6 +51,8 @@ test('expose({ protocol: "tcp" }) sends the protocol and returns the raw TCP add
   expect(sbx.exposedUrl(25565)).toBe('tcp://25565-x.sbx.platinum.dev:20001');
   await sbx.expose(8080);
   expect(JSON.parse(calls[1].body as string)).toEqual({ port: 8080 });
+  await sbx.expose(25565, { protocol: 'tcp', proxyProtocol: true });
+  expect(JSON.parse(calls[2].body as string)).toEqual({ port: 25565, protocol: 'tcp', proxy_protocol: true });
 });
 
 describe('resource ids stay inside one URL segment', () => {

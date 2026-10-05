@@ -25,10 +25,15 @@ type Upstream = Awaited<ReturnType<typeof resolveSandboxTcpUpstream>>;
 
 export type TcpIngressDeps = {
   listBindings(): Promise<TcpBinding[]>;
-  resolve(sbxId: string, port: number, clientIp: string): Promise<Upstream>;
+  resolve(sbxId: string, port: number, publicPort: number, clientIp: string): Promise<Upstream>;
   /** One connection is one metered request, like one WebSocket. */
   reserve?(u: Extract<Upstream, { ok: true }>): { served(): void; release(): void };
   hostname?: string;
+  /** Concurrent connections one public port may hold (PT_TCP_MAX_CONNS_PER_PORT). */
+  maxConnsPerPort?: number;
+  /** …and how many of them one client address may hold (PT_TCP_MAX_CONNS_PER_IP),
+   *  so one source cannot fill a port and lock everyone else out. */
+  maxConnsPerIp?: number;
   log?: (line: string) => void;
 };
 
@@ -40,7 +45,10 @@ const HIGH_WATER = 1024 * 1024;
 const MAX_QUEUED = 16 * 1024 * 1024;
 
 type Conn = { binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket };
-type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean };
+type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; ending?: boolean };
+
+/** `::ffff:1.2.3.4` → `1.2.3.4`: the address the guest's PROXY line names. */
+const plainIp = (a: string) => a.replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/, '$1');
 
 export function createTcpIngress(deps: TcpIngressDeps) {
   const log = deps.log ?? ((l: string) => console.log(l));
@@ -48,12 +56,27 @@ export function createTcpIngress(deps: TcpIngressDeps) {
   const conns = new Set<Conn>();
   let stopped = false;
 
+  const maxConns = deps.maxConnsPerPort ?? 256;
+  const maxPerIp = deps.maxConnsPerIp ?? 64;
+  const connsOn = (publicPort: number, ip?: string) => {
+    let n = 0;
+    for (const c of conns) if (c.binding.publicPort === publicPort && (ip === undefined || c.socket.remoteAddress === ip)) n++;
+    return n;
+  };
+
   const close = (c: Conn, why: string) => {
     if (c.socket.data.closed) return;
     c.socket.data.closed = true;
     conns.delete(c);
     try { c.ws?.close(1000, why.slice(0, 120)); } catch {}
     try { c.socket.end(); } catch {}
+  };
+  // The guest finished: deliver what is still queued for the client, then end.
+  // Ending at once dropped the tail of a response the guest sent right before
+  // closing (tcpIngress.test.ts: "a guest that writes and closes").
+  const endAfterFlush = (c: Conn, why: string) => {
+    if (c.socket.data.queue.length === 0) return close(c, why);
+    c.socket.data.ending = true;
   };
 
   // Guest → client bytes. A short write keeps the tail; drain() resumes it.
@@ -76,6 +99,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
       if (n < head.byteLength) { st.queue[0] = head.subarray(Math.max(n, 0)); st.queued -= Math.max(n, 0); return; }
       st.queue.shift(); st.queued -= head.byteLength;
     }
+    if (st.ending) close(c, 'guest closed');
   };
 
   // Client → guest: pause the client socket while the WebSocket is backed up.
@@ -89,21 +113,25 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     }, 25);
   };
 
-  async function connect(c: Conn, clientIp: string) {
-    const u = await deps.resolve(c.binding.sbxId, c.binding.port, clientIp).catch((e) => ({ ok: false as const, reason: `resolve failed: ${e?.message ?? e}` }));
+  async function connect(c: Conn) {
+    const s = c.socket;
+    const u = await deps.resolve(c.binding.sbxId, c.binding.port, c.binding.publicPort, plainIp(s.remoteAddress)).catch((e) => ({ ok: false as const, reason: `resolve failed: ${e?.message ?? e}` }));
     if (c.socket.data.closed) return;
     if (!u.ok) { log(`[tcp-ingress] :${c.binding.publicPort} → ${c.binding.sbxId}:${c.binding.port} refused (${u.reason})`); return close(c, u.reason); }
     let meter: { served(): void; release(): void } | undefined;
     try { meter = deps.reserve?.(u); } catch { return close(c, 'request meter overloaded'); }
     let ws: WebSocket;
-    try { ws = new WebSocket(u.url, { headers: u.headers } as any); }
+    // Who connected, and to which address: the edge writes them into a PROXY
+    // line for exposures that ask for one (tcpTunnel.ts).
+    const headers = { ...u.headers, 'x-pt-client': `${plainIp(s.remoteAddress)} ${s.remotePort}`, 'x-pt-dst': `${plainIp(s.localAddress)} ${s.localPort}` };
+    try { ws = new WebSocket(u.url, { headers } as any); }
     catch (e: any) { meter?.release(); return close(c, `edge unavailable: ${e?.message ?? e}`); }
     ws.binaryType = 'arraybuffer';
     c.ws = ws;
     let opened = false;
     ws.onopen = () => { opened = true; meter?.served(); if (!c.socket.data.closed) c.socket.resume(); };
     ws.onmessage = (ev) => { if (typeof ev.data !== 'string') writeToClient(c, new Uint8Array(ev.data as ArrayBuffer)); };
-    ws.onclose = (ev) => { if (!opened) meter?.release(); close(c, `edge closed ${ev.code} ${ev.reason}`); };
+    ws.onclose = (ev) => { if (!opened) meter?.release(); endAfterFlush(c, `edge closed ${ev.code} ${ev.reason}`); };
     ws.onerror = () => { if (!opened) meter?.release(); close(c, 'edge error'); };
   }
 
@@ -121,10 +149,15 @@ export function createTcpIngress(deps: TcpIngressDeps) {
           socket.pause();
           socket.data = { queue: [], queued: 0, closed: false };
           const live = listeners.get(binding.publicPort)?.binding ?? binding;
+          // A flood of held connections on one port is bounded here, before
+          // any lookup or edge socket is spent on it.
+          if (connsOn(live.publicPort) >= maxConns || connsOn(live.publicPort, socket.remoteAddress) >= maxPerIp) {
+            socket.data.closed = true; socket.end(); return;
+          }
           const c: Conn = { binding: live, socket };
           socket.data.conn = c;
           conns.add(c);
-          void connect(c, socket.remoteAddress);
+          void connect(c);
         },
         data(socket, bytes) {
           const c = socket.data.conn;
@@ -185,8 +218,13 @@ async function listBindingsFromDb(): Promise<TcpBinding[]> {
   const rows = await sql`
     SELECT s.id AS sbx_id, s.region AS region, e.key AS port, (e.value->>'public_port')::int AS public_port
       FROM sandboxes s, jsonb_each(coalesce(s.metadata->'exposures', '{}'::jsonb)) e
-     WHERE s.deleted_at IS NULL AND e.value->>'protocol' = 'tcp'` as Array<{ sbx_id: string; region: string | null; port: string; public_port: number | null }>;
+     WHERE s.deleted_at IS NULL AND e.value->>'protocol' = 'tcp'
+     ORDER BY s.created_at, s.id` as Array<{ sbx_id: string; region: string | null; port: string; public_port: number | null }>;
+  // The allocator never hands one port to two sandboxes; if rows ever disagree,
+  // the oldest claim keeps it rather than whichever row the scan saw last.
+  const seen = new Set<number>();
   return rows
+    .filter((r) => !seen.has(Number(r.public_port)) && (seen.add(Number(r.public_port)), true))
     .filter((r) => !PT_REGION || !r.region || publicRegionForDatacenter(r.region) === PT_REGION)
     .filter((r) => Number(r.public_port) > 0)
     .map((r) => ({ sbxId: r.sbx_id, port: Number(r.port), publicPort: Number(r.public_port) }));
@@ -201,6 +239,8 @@ export function startTcpIngress(): void {
     listBindings: listBindingsFromDb,
     resolve: resolveSandboxTcpUpstream,
     reserve: (u) => reserveRequest(u.sbxId, u.orgId, u.userId, u.internalOrg),
+    maxConnsPerPort: Number(process.env.PT_TCP_MAX_CONNS_PER_PORT ?? 256),
+    maxConnsPerIp: Number(process.env.PT_TCP_MAX_CONNS_PER_IP ?? 64),
   });
   const tick = () => instance?.refresh().catch((e) => console.error('[tcp-ingress] refresh failed:', e?.message ?? e));
   tick();

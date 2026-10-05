@@ -16,7 +16,7 @@ import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
-import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel } from './tcpTunnel';
+import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel, proxyV1Line } from './tcpTunnel';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -366,12 +366,16 @@ const server = Bun.serve<WSData>({
     // ── Raw TCP tunnel (tcpTunnel.ts) ──
     if (tcpTunnel) {
       const target = { hostname: route.internalIp!, port: parsed.port };
+      // PROXY v1 for exposures that asked for it: the guest sees the player's
+      // address instead of the host's (Paper/Velocity proxy-protocol).
+      const wantsProxy = (route.exposures[String(parsed.port)] as { proxy_protocol?: boolean } | undefined)?.proxy_protocol === true;
+      const proxyLine = wantsProxy ? proxyV1Line(req.headers.get('x-pt-client'), req.headers.get('x-pt-dst')) : undefined;
       // A sandbox this connection just woke may not be listening yet: retry a
       // refused dial for up to 15 s, as wakeRetry.ts does for a GET.
       const deadline = Date.now() + (justWoke ? 15_000 : 0);
       let prepared: Awaited<ReturnType<typeof prepareTcpTunnel>>;
       for (;;) {
-        try { prepared = await prepareTcpTunnel(target); break; }
+        try { prepared = await prepareTcpTunnel(target, { proxyLine }); break; }
         catch (e: any) {
           if (Date.now() >= deadline || req.signal.aborted) {
             console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} ${e?.message ?? e}`);

@@ -381,7 +381,8 @@ Roadmap, ordered by priority:
 9. Raw TCP exposures (`protocol: 'tcp'`) have no UDP counterpart, no source-IP
    allowlist, and drop open connections on a control-plane deploy: the old
    colour's sockets end when it exits. Clients reconnect to the same address.
-   Each connection is metered as one request; bytes are not metered.
+   Each connection is metered as one request; bytes are not metered. Without
+   `proxy_protocol` the guest sees every client as the host's address.
 9. gRPC wire (currently framed-JSON over vsock — functionally equivalent;
    gRPC adds proto-gen ergonomics).
 10. Per-org Postgres roles + per-org rate limits (one org can drain the warm

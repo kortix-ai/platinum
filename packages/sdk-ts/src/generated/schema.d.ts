@@ -1138,6 +1138,8 @@ export interface components {
             host?: string;
             /** @description tcp only: the port to connect to. Stable across re-exposes of the same port. */
             public_port?: number;
+            /** @description tcp only: the guest receives a PROXY v1 line with the client address. */
+            proxy_protocol?: boolean;
         };
         ExecResult: {
             stdout: string;
@@ -2677,6 +2679,8 @@ export interface operations {
                          * @enum {string}
                          */
                         protocol?: "http" | "tcp";
+                        /** @description tcp only: prepend a PROXY v1 line with the client address. */
+                        proxy_protocol?: boolean;
                     }[];
                     /** @description Volume mounts keyed by absolute guest path, e.g. {"/data": {"volume": "data"}}. At most 8; paths must not nest. The legacy array [{volume_id, mount_path, subpath, mode}] is also accepted. */
                     volumes?: {
@@ -4020,6 +4024,8 @@ export interface operations {
                      * @enum {string}
                      */
                     protocol?: "http" | "tcp";
+                    /** @description tcp only: the guest receives a HAProxy PROXY v1 line with the client address before the first byte, so it sees the real player IP instead of the host (Paper `proxies.proxy-protocol`, Velocity `haproxy-protocol`). Only enable it for a server that expects the line. */
+                    proxy_protocol?: boolean;
                 };
             };
         };

@@ -5,7 +5,8 @@
 ### Added
 - `sandbox.expose(port, protocol="tcp")` publishes a raw TCP port (a game server,
   a database, SSH) at `host:public_port`; the result carries `protocol`, `host` and
-  `public_port`. A tcp exposure is always public. Same on `AsyncSandbox`.
+  `public_port`. A tcp exposure is always public. `proxy_protocol=True` hands the guest a
+  PROXY v1 line with the client address. Same on `AsyncSandbox`.
 
 ## 0.6.0
 

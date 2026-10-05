@@ -17,6 +17,22 @@ const MAX_QUEUED = 16 * 1024 * 1024;
 
 export type TcpTunnelTarget = { hostname: string; port: number };
 
+/** The HAProxy PROXY v1 line for one connection, from the CP's `x-pt-client`
+ *  and `x-pt-dst` headers (`<ip> <port>`). Anything malformed is UNKNOWN,
+ *  which a PROXY-aware server accepts and treats as a local connection. */
+export function proxyV1Line(client: string | null, dst: string | null): string {
+  const parse = (v: string | null) => {
+    const m = (v ?? '').trim().match(/^(\S+) (\d{1,5})$/);
+    if (!m || Number(m[2]) > 65535) return null;
+    const v4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(m[1]!);
+    const v6 = !v4 && /^[0-9a-f:]+$/i.test(m[1]!) && m[1]!.includes(':');
+    return v4 || v6 ? { ip: m[1]!, port: m[2]!, fam: v4 ? 'TCP4' : 'TCP6' } : null;
+  };
+  const src = parse(client), dstA = parse(dst);
+  if (!src || !dstA || src.fam !== dstA.fam) return 'PROXY UNKNOWN\r\n';
+  return `PROXY ${src.fam} ${src.ip} ${dstA.ip} ${src.port} ${dstA.port}\r\n`;
+}
+
 /** Is this upgrade a raw TCP tunnel? Only the CP's ingress sends the header. */
 export function isTcpTunnelRequest(headers: Headers): boolean {
   return headers.get('x-pt-tcp') === '1' && headers.get('upgrade')?.toLowerCase() === 'websocket';
@@ -28,11 +44,11 @@ export function isTcpExposure(exposures: Record<string, unknown>, port: number):
   return (exposures[String(port)] as { protocol?: string } | undefined)?.protocol === 'tcp';
 }
 
-type GuestState = { queue: Uint8Array[]; queued: number };
+type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean };
 
 export function prepareTcpTunnel(
   target: TcpTunnelTarget,
-  opts: { log?: (line: string) => void; connect?: typeof Bun.connect } = {},
+  opts: { log?: (line: string) => void; connect?: typeof Bun.connect; proxyLine?: string } = {},
 ): Promise<PreparedWsProxy & { drain(): void }> {
   const log = opts.log ?? ((l: string) => console.log(l));
   const connect = opts.connect ?? Bun.connect;
@@ -56,6 +72,9 @@ export function prepareTcpTunnel(
       socket: {
         open(guest) {
           settled = true;
+          if (opts.proxyLine) guest.write(opts.proxyLine);
+          // The client finished: hand the guest what is still queued, then end.
+          const endGuest = () => { if (guest.data.queue.length === 0) guest.end(); else guest.data.ending = true; };
           const writeToGuest = (bytes: Uint8Array) => {
             const st = guest.data;
             if (st.queue.length === 0) {
@@ -74,13 +93,13 @@ export function prepareTcpTunnel(
               ws.data.upstream = {
                 readyState: WebSocket.OPEN,
                 send: (m: string | Uint8Array | ArrayBuffer) => writeToGuest(typeof m === 'string' ? new TextEncoder().encode(m) : new Uint8Array(m as ArrayBuffer)),
-                close: () => guest.end(),
+                close: endGuest,
               } as unknown as WebSocket;
               for (const b of early) client!.send(b);
               early.length = 0; earlyBytes = 0;
               if (ended) endClient(ended.code, ended.reason);
             },
-            close() { try { guest.end(); } catch {} },
+            close() { try { endGuest(); } catch {} },
             // The client leg drained: resume reading the guest.
             drain() { if (guestPaused) { guestPaused = false; guest.resume(); } },
           });
@@ -102,6 +121,7 @@ export function prepareTcpTunnel(
             if (n < head.byteLength) { st.queue[0] = head.subarray(Math.max(n, 0)); st.queued -= Math.max(n, 0); return; }
             st.queue.shift(); st.queued -= head.byteLength;
           }
+          if (st.ending) guest.end();
         },
         close() { endClient(1000, 'guest closed'); },
         error(_guest, e) { endClient(1011, `guest error: ${e?.message ?? e}`); },

@@ -105,7 +105,7 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 | `pt sandbox fs replace <id> <find> <replace> [--path p] [--glob g]` | Regex find/replace across files. |
 | `pt sandbox fs watch <id> [path] [--interval ms] [--max-seconds s]` | Stream file-change events (SSE). Ends after `--max-seconds` (default 300). |
 | `pt sandbox expose <id> <port>` | Expose a port and print its preview URL (signed unless exposed publicly). |
-| `pt sandbox expose <id> <port> --tcp` | Expose a raw TCP port (game server, database, SSH) and print its public `host:port`. Always public. |
+| `pt sandbox expose <id> <port> --tcp [--proxy-protocol]` | Expose a raw TCP port (game server, database, SSH) and print its public `host:port`. Always public. `--proxy-protocol` sends the guest a PROXY v1 line with the client address. |
 | `pt sandbox unexpose <id> <port>` | Remove a port exposure. Kills every token minted for it. |
 | `pt sandbox revoke <id> <token> [--reason r]` | Revoke one preview token. The exposure stays up. |
 | `pt sandbox egress <id> --mode allow\|deny [--cidrs c1,c2]` | Set the outbound network policy. `allow` = allowlist, `deny` = denylist. |

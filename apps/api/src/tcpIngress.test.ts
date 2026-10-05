@@ -8,7 +8,7 @@ import type { Server, TCPSocketListener } from 'bun';
 import { createTcpIngress, type TcpBinding } from './tcpIngress';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange } from './tcpExpose';
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
-import { prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest } from '../../edge/src/tcpTunnel';
+import { prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line } from '../../edge/src/tcpTunnel';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
@@ -25,19 +25,20 @@ function echoGuest(): TCPSocketListener<{ q: Uint8Array[] }> {
   return g;
 }
 
-/** A host edge reduced to its TCP-tunnel branch. */
-function edge(guestPort: number): Server {
+/** A host edge reduced to its TCP-tunnel branch (apps/edge/src/server.ts). */
+function edge(guestPort: number, opts: { proxyProtocol?: boolean } = {}): Server<any> {
   const srv = Bun.serve({
     port: 0, hostname: '127.0.0.1',
-    async fetch(req, s) {
+    async fetch(req: Request, s: any) {
       if (!isTcpTunnelRequest(req.headers)) return new Response('not a tunnel', { status: 400 });
-      const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guestPort }).catch(() => null);
+      const proxyLine = opts.proxyProtocol ? proxyV1Line(req.headers.get('x-pt-client'), req.headers.get('x-pt-dst')) : undefined;
+      const prepared = await prepareTcpTunnel({ hostname: '127.0.0.1', port: guestPort }, { proxyLine }).catch(() => null);
       if (!prepared) return new Response('guest down', { status: 502 });
       s.upgrade(req, { data: { upstreamUrl: 'tcp://guest', upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared } });
       return undefined as any;
     },
     websocket: makeWsProxyHandlers({ pendingBufferBytes: 4 << 20, log: () => {} }) as any,
-  });
+  } as any);
   cleanups.push(() => srv.stop(true));
   return srv;
 }
@@ -47,9 +48,10 @@ async function freePort(): Promise<number> {
   const p = l.port; l.stop(true); return p;
 }
 
-function ingress(bindings: TcpBinding[], edgeUrl: string | null) {
+function ingress(bindings: TcpBinding[], edgeUrl: string | null, maxConnsPerPort?: number, maxConnsPerIp?: number) {
   const ing = createTcpIngress({
     hostname: '127.0.0.1',
+    maxConnsPerPort, maxConnsPerIp,
     listBindings: async () => bindings,
     resolve: async (sbxId) => edgeUrl
       ? { ok: true, url: edgeUrl, headers: { 'x-pt-tcp': '1' }, sbxId, orgId: 'org_t', userId: null, internalOrg: false }
@@ -169,6 +171,8 @@ test('a tcp exposure is public; asking for a private one is refused', () => {
   expect(exposeReqSchema.parse({ port: 8080 })).toEqual({ port: 8080, protocol: 'http' });
   expect(exposeReqSchema.safeParse({ port: 25565, protocol: 'tcp', public: false }).success).toBe(false);
   expect(exposeReqSchema.safeParse({ port: 25565, protocol: 'udp' }).success).toBe(false);
+  expect(exposeReqSchema.parse({ port: 25565, protocol: 'tcp', proxy_protocol: true }).proxy_protocol).toBe(true);
+  expect(exposeReqSchema.safeParse({ port: 8080, proxy_protocol: true }).success).toBe(false);
 });
 
 test('public ports come from PT_TCP_PORT_RANGE, lowest free first', () => {
@@ -178,7 +182,144 @@ test('public ports come from PT_TCP_PORT_RANGE, lowest free first', () => {
   expect(() => tcpPublicPortRange('5-x')).toThrow();
   expect(tcpPublicPortRange('')).toEqual({ min: 20000, max: 29999 });
   const r = { min: 30000, max: 30002 };
-  expect(pickTcpPublicPort(r, new Set())).toBe(30000);
-  expect(pickTcpPublicPort(r, new Set([30000, 30001]))).toBe(30002);
+  expect(pickTcpPublicPort(r, new Set(), () => 0)).toBe(30000);
+  expect(pickTcpPublicPort(r, new Set(), () => 0.99)).toBe(30002);
+  // Random start, then wraps: every free port is reachable from any start.
+  expect(pickTcpPublicPort(r, new Set([30002, 30000]), () => 0.99)).toBe(30001);
   expect(pickTcpPublicPort(r, new Set([30000, 30001, 30002]))).toBeNull();
+  const picks = new Set(Array.from({ length: 200 }, () => pickTcpPublicPort({ min: 20000, max: 29999 }, new Set())));
+  expect(picks.size).toBeGreaterThan(150); // not lowest-first: a freed port is not handed straight back
+});
+
+/** A guest that writes `bytes` the moment a client connects, then closes. */
+function burstGuest(bytes: Uint8Array) {
+  const g = Bun.listen<{ off: number }>({ hostname: '127.0.0.1', port: 0, socket: {
+    open(s) { s.data = { off: s.write(bytes) }; if (s.data.off >= bytes.byteLength) s.end(); },
+    drain(s) { s.data.off += s.write(bytes.subarray(s.data.off)); if (s.data.off >= bytes.byteLength) s.end(); },
+    data() {},
+  } });
+  cleanups.push(() => g.stop(true));
+  return g;
+}
+
+/** A guest that counts what it receives until the client side closes. With
+ *  `slowStartMs` it reads nothing at first, so bytes queue at the edge. */
+function sinkGuest(slowStartMs = 0) {
+  const got = { bytes: 0, chunks: [] as Uint8Array[], closed: false, first: '' };
+  const g = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: {
+    open(s) { if (slowStartMs) { s.pause(); setTimeout(() => s.resume(), slowStartMs); } },
+    data(_s, b) { if (!got.first) got.first = new TextDecoder().decode(b.slice(0, 80)); got.chunks.push(b.slice()); got.bytes += b.byteLength; },
+    close() { got.closed = true; },
+  } });
+  cleanups.push(() => g.stop(true));
+  return { g, got };
+}
+
+const pattern = (n: number) => { const u = new Uint8Array(n); for (let i = 0; i < n; i++) u[i] = (i * 7 + (i >> 9)) & 0xff; return u; };
+const concat = (cs: Uint8Array[]) => { const n = cs.reduce((a, c) => a + c.byteLength, 0); const u = new Uint8Array(n); let o = 0; for (const c of cs) { u.set(c, o); o += c.byteLength; } return u; };
+
+test('a guest that writes 8 MiB and closes at once: the client still receives every byte, then EOF', async () => {
+  const body = pattern(8 << 20);
+  const e = edge(burstGuest(body).port);
+  const publicPort = await freePort();
+  const ing = ingress([{ sbxId: 'sbx_a', port: 80, publicPort }], `ws://127.0.0.1:${e.port}/`);
+  await ing.refresh();
+  // Read slowly at first so the CP queue is non-empty when the guest's close arrives.
+  const r = await new Promise<{ got: Uint8Array; closed: boolean }>((resolve, reject) => {
+    const cs: Uint8Array[] = [];
+    setTimeout(() => reject(new Error('timeout')), 30_000);
+    Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+      open(s) { s.pause(); setTimeout(() => s.resume(), 500); },
+      data(_s, b) { cs.push(b.slice()); },
+      close() { resolve({ got: concat(cs), closed: true }); },
+    } }).catch(reject);
+  });
+  expect(r.got.byteLength).toBe(body.byteLength);
+  expect(Bun.hash(r.got)).toBe(Bun.hash(body));
+}, 40_000);
+
+test('a client that writes 8 MiB and closes at once: the guest still receives every byte', async () => {
+  const body = pattern(8 << 20);
+  const { g, got } = sinkGuest(1000);
+  const e = edge(g.port);
+  const publicPort = await freePort();
+  const ing = ingress([{ sbxId: 'sbx_a', port: 5432, publicPort }], `ws://127.0.0.1:${e.port}/`);
+  await ing.refresh();
+  await new Promise<void>((resolve, reject) => {
+    let off = 0;
+    Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+      open(s) { off = s.write(body); if (off >= body.byteLength) { s.end(); resolve(); } },
+      drain(s) { off += s.write(body.subarray(off)); if (off >= body.byteLength) { s.end(); resolve(); } },
+      data() {},
+    } }).catch(reject);
+  });
+  for (let i = 0; i < 300 && !(got.closed && got.bytes >= body.byteLength); i++) await Bun.sleep(50);
+  expect(got.bytes).toBe(body.byteLength);
+  expect(Bun.hash(concat(got.chunks))).toBe(Bun.hash(body));
+  expect(got.closed).toBe(true);
+}, 40_000);
+
+test('one public port holds at most maxConnsPerPort connections; the next is closed before any lookup', async () => {
+  const guest = echoGuest();
+  const e = edge(guest.port);
+  const publicPort = await freePort();
+  const ing = ingress([{ sbxId: 'sbx_a', port: 25565, publicPort }], `ws://127.0.0.1:${e.port}/`, 2);
+  await ing.refresh();
+  const a = roundTrip(publicPort, new TextEncoder().encode('a'), 1 << 20);
+  const b = roundTrip(publicPort, new TextEncoder().encode('b'), 1 << 20);
+  await Bun.sleep(300);
+  expect(ing.stats().connections).toBe(2);
+  expect(await roundTrip(publicPort, new TextEncoder().encode('c'), 1)).toEqual({ got: new Uint8Array(0), closed: true });
+  ing.stop(); for (const x of [a, b]) void x.catch(() => {});
+});
+
+test('one client address holds at most maxConnsPerIp connections on a port', async () => {
+  const guest = echoGuest();
+  const e = edge(guest.port);
+  const publicPort = await freePort();
+  const ing = ingress([{ sbxId: 'sbx_a', port: 25565, publicPort }], `ws://127.0.0.1:${e.port}/`, 100, 3);
+  await ing.refresh();
+  const held = [1, 2, 3].map((i) => roundTrip(publicPort, new TextEncoder().encode(String(i)), 1 << 20));
+  await Bun.sleep(300);
+  expect(ing.stats().connections).toBe(3);
+  expect(await roundTrip(publicPort, new TextEncoder().encode('4'), 1)).toEqual({ got: new Uint8Array(0), closed: true });
+  ing.stop(); for (const x of held) void x.catch(() => {});
+});
+
+test('proxy_protocol: the guest reads the client address in a PROXY v1 line before any client byte', async () => {
+  const { g, got } = sinkGuest();
+  const e = edge(g.port, { proxyProtocol: true });
+  const publicPort = await freePort();
+  const ing = ingress([{ sbxId: 'sbx_a', port: 25565, publicPort }], `ws://127.0.0.1:${e.port}/`);
+  await ing.refresh();
+  let clientPort = 0;
+  await new Promise<void>((resolve, reject) => Bun.connect({ hostname: '127.0.0.1', port: publicPort, socket: {
+    open(s) { clientPort = s.localPort; s.write('\x10\x00handshake'); setTimeout(() => { s.end(); resolve(); }, 300); }, data() {},
+  } }).catch(reject));
+  const text = () => new TextDecoder().decode(concat(got.chunks));
+  for (let i = 0; i < 40 && !text().includes('handshake'); i++) await Bun.sleep(25);
+  expect(text()).toBe(`PROXY TCP4 127.0.0.1 127.0.0.1 ${clientPort} ${publicPort}\r\n\x10\x00handshake`);
+});
+
+test('the PROXY v1 line is exact for v4 and v6, and UNKNOWN for anything malformed', () => {
+  expect(proxyV1Line('203.0.113.7 51234', '51.158.243.127 20001')).toBe('PROXY TCP4 203.0.113.7 51.158.243.127 51234 20001\r\n');
+  expect(proxyV1Line('2001:db8::1 443', '2001:db8::2 20001')).toBe('PROXY TCP6 2001:db8::1 2001:db8::2 443 20001\r\n');
+  expect(proxyV1Line(null, '1.2.3.4 1')).toBe('PROXY UNKNOWN\r\n');
+  expect(proxyV1Line('1.2.3.4 1\r\nGET / HTTP/1.1', '1.2.3.4 2')).toBe('PROXY UNKNOWN\r\n');
+  expect(proxyV1Line('1.2.3.4 99999', '1.2.3.4 2')).toBe('PROXY UNKNOWN\r\n');
+  expect(proxyV1Line('1.2.3.4 1', '2001:db8::2 2')).toBe('PROXY UNKNOWN\r\n');
+});
+
+test('the ingress asks the resolver for the public port the connection arrived on', async () => {
+  const publicPort = await freePort();
+  const asked: unknown[] = [];
+  const ing = createTcpIngress({
+    hostname: '127.0.0.1', log: () => {},
+    listBindings: async () => [{ sbxId: 'sbx_a', port: 25565, publicPort }],
+    resolve: async (...args) => { asked.push(args); return { ok: false, reason: 'public-port-moved' }; },
+  });
+  cleanups.push(() => ing.stop());
+  await ing.refresh();
+  await roundTrip(publicPort, new TextEncoder().encode('x'), 1);
+  expect(asked).toEqual([['sbx_a', 25565, publicPort, '127.0.0.1']]);
 });

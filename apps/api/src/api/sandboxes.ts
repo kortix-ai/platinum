@@ -68,7 +68,7 @@ import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { PT_REGION } from '../cpRegion';
-import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, usedTcpPublicPorts, TcpPortsExhausted } from '../tcpExpose';
+import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit } from '../tcpExpose';
 import { refreshTcpIngress } from '../tcpIngress';
 import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
@@ -1336,7 +1336,7 @@ type ExposeReq = z.input<typeof exposeReqSchema>;
 type ExposedPort = {
   port: number; url: string; token?: string; public: boolean; protocol: 'http' | 'tcp';
   /** tcp only: connect to `host:public_port`. */
-  host?: string; public_port?: number;
+  host?: string; public_port?: number; proxy_protocol?: boolean;
 };
 // Read, mint and write are ONE unit, under a row lock taken at the top.
 //
@@ -1427,6 +1427,7 @@ async function exposePorts(
       metadata: sandboxes.metadata,
       exposedPorts: sandboxes.exposedPorts,
       region: sandboxes.region,
+      orgId: sandboxes.orgId,
     }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('no key update');
     const resolvedRegion = publicRegionForDatacenter(row?.region ?? null);
     const regionLabel = resolvedRegion && isPublicRegion(resolvedRegion) ? `.${resolvedRegion}` : '';
@@ -1437,7 +1438,7 @@ async function exposePorts(
     // One allocator lock per transaction, taken only when a tcp port is asked
     // for: two concurrent tcp exposes on different sandboxes must not pick the
     // same free public port.
-    let usedTcpPorts: Set<number> | null = null;
+    let alloc: { used: Set<number>; perOrg: Map<string, number> } | null = null;
     for (const req of reqs) {
       ports.add(req.port);
       const prev = meta.exposures[String(req.port)] ?? {};
@@ -1450,16 +1451,26 @@ async function exposePorts(
         // Re-exposing keeps the address: a game server's players keep theirs.
         let publicPort: number | undefined = prev.protocol === 'tcp' ? prev.public_port : undefined;
         if (!publicPort) {
-          if (!usedTcpPorts) {
+          const mine = Object.values(meta.exposures as Record<string, { protocol?: string }>).filter((e) => e?.protocol === 'tcp').length;
+          if (mine >= TCP_EXPOSURES_PER_SANDBOX) throw new TcpExposureLimit(`a sandbox can hold at most ${TCP_EXPOSURES_PER_SANDBOX} tcp exposures`);
+          if (!alloc) {
             await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext('pt_tcp_public_ports'))`);
-            usedTcpPorts = await usedTcpPublicPorts(tx);
+            alloc = await tcpAllocationState(tx);
           }
-          publicPort = pickTcpPublicPort(tcpPublicPortRange(), usedTcpPorts) ?? undefined;
+          const orgId = row?.orgId ?? '';
+          const perOrg = tcpExposuresPerOrg();
+          if ((alloc.perOrg.get(orgId) ?? 0) >= perOrg) throw new TcpExposureLimit(`an organization can hold at most ${perOrg} tcp exposures in a region`);
+          publicPort = pickTcpPublicPort(tcpPublicPortRange(), alloc.used) ?? undefined;
           if (!publicPort) throw new TcpPortsExhausted();
-          usedTcpPorts.add(publicPort);
+          alloc.used.add(publicPort);
+          alloc.perOrg.set(orgId, (alloc.perOrg.get(orgId) ?? 0) + 1);
         }
-        meta.exposures[String(req.port)] = { public: true, has_token: false, generation, protocol: 'tcp', public_port: publicPort };
-        out.push({ port: req.port, url: `tcp://${host}:${publicPort}`, public: true, protocol: 'tcp', host, public_port: publicPort });
+        const proxyProtocol = req.proxy_protocol ?? (prev.protocol === 'tcp' ? prev.proxy_protocol === true : false);
+        meta.exposures[String(req.port)] = {
+          public: true, has_token: false, generation, protocol: 'tcp', public_port: publicPort,
+          ...(proxyProtocol ? { proxy_protocol: true } : {}),
+        };
+        out.push({ port: req.port, url: `tcp://${host}:${publicPort}`, public: true, protocol: 'tcp', host, public_port: publicPort, ...(proxyProtocol ? { proxy_protocol: true } : {}) });
         continue;
       }
       const isPublic = req.public ?? false;
@@ -3726,8 +3737,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       catch (e) {
         // The sandbox exists; only its ports did not open. Say so and let the
         // caller retry POST /:id/expose rather than 500 a successful create.
-        if (!(e instanceof TcpPortsExhausted)) throw e;
-        return err(c, 503, 'tcp_ports_exhausted', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
+        if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
+        if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
+        throw e;
       }
       if (exposed.some((x) => x.protocol === 'tcp')) refreshTcpIngress();
     }
@@ -7514,6 +7526,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try { [out] = await exposePorts(id, [body]); }
     catch (e) {
       if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', e.message);
+      if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', e.message);
       throw e;
     }
     await audit(auth, 'sandbox.expose', id, c);

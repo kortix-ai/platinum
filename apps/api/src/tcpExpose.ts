@@ -16,18 +16,35 @@ import { sql } from 'drizzle-orm';
 
 // `protocol: 'tcp'` is always public: a raw TCP client cannot carry a preview
 // token. An explicit `public: false` is refused rather than silently ignored.
+// `proxy_protocol: true` prepends a PROXY v1 line so the guest sees the real
+// client address (Paper `proxies.proxy-protocol`, Velocity `haproxy-protocol`);
+// without it every connection arrives from the host.
 export const exposeReqSchema = z.object({
-  port:        z.number().int().min(1).max(65535),
-  public:      z.boolean().optional(),
-  ttl_seconds: z.number().int().positive().max(31536000).optional(),
-  protocol:    z.enum(['http', 'tcp']).default('http'),
+  port:           z.number().int().min(1).max(65535),
+  public:         z.boolean().optional(),
+  ttl_seconds:    z.number().int().positive().max(31536000).optional(),
+  protocol:       z.enum(['http', 'tcp']).default('http'),
+  proxy_protocol: z.boolean().optional(),
 }).refine((r) => r.protocol !== 'tcp' || r.public !== false, {
   message: 'a tcp exposure is always public: a raw TCP client cannot carry a preview token. Omit `public` or send true.',
   path: ['public'],
+}).refine((r) => r.protocol === 'tcp' || r.proxy_protocol === undefined, {
+  message: '`proxy_protocol` applies to `protocol: "tcp"` only.',
+  path: ['proxy_protocol'],
 });
 
 export class TcpPortsExhausted extends Error {
   constructor() { super('no free public TCP port in this region (PT_TCP_PORT_RANGE)'); }
+}
+export class TcpExposureLimit extends Error {}
+
+/** One sandbox's tcp exposures, and one organization's across its sandboxes.
+ *  The range is shared by every tenant of a region: without a cap, one
+ *  organization can take all of it. */
+export const TCP_EXPOSURES_PER_SANDBOX = 8;
+export function tcpExposuresPerOrg(raw = process.env.PT_TCP_EXPOSURES_PER_ORG): number {
+  const n = Number(raw ?? 32);
+  return Number.isInteger(n) && n > 0 ? n : 32;
 }
 
 /** `PT_TCP_PORT_RANGE=20000-29999` (the default). Inclusive. */
@@ -40,17 +57,31 @@ export function tcpPublicPortRange(raw = process.env.PT_TCP_PORT_RANGE): { min: 
   return { min, max };
 }
 
-/** The lowest free port in the range, or null when every one is taken. */
-export function pickTcpPublicPort(range: { min: number; max: number }, used: Set<number>): number | null {
-  for (let p = range.min; p <= range.max; p++) if (!used.has(p)) return p;
+/** A random free port in the range, or null when every one is taken. Random,
+ *  not lowest-first: a port one sandbox just released must not go straight to
+ *  the next caller while clients still have the old address saved. */
+export function pickTcpPublicPort(range: { min: number; max: number }, used: Set<number>, rand = Math.random): number | null {
+  const size = range.max - range.min + 1;
+  const start = Math.floor(rand() * size);
+  for (let i = 0; i < size; i++) {
+    const p = range.min + ((start + i) % size);
+    if (!used.has(p)) return p;
+  }
   return null;
 }
 
-/** Every public port a live sandbox holds. Call under the allocator lock. */
-export async function usedTcpPublicPorts(tx: { execute: (q: any) => Promise<unknown> }): Promise<Set<number>> {
+/** Every public port a live sandbox holds, and how many each organization
+ *  holds. Call under the allocator lock. */
+export async function tcpAllocationState(tx: { execute: (q: any) => Promise<unknown> }): Promise<{ used: Set<number>; perOrg: Map<string, number> }> {
   const rows = await tx.execute(sql`
-    SELECT (e.value->>'public_port')::int AS public_port
+    SELECT s.org_id AS org_id, (e.value->>'public_port')::int AS public_port
       FROM sandboxes s, jsonb_each(coalesce(s.metadata->'exposures', '{}'::jsonb)) e
-     WHERE s.deleted_at IS NULL AND e.value->>'protocol' = 'tcp'`) as Array<{ public_port: number | null }>;
-  return new Set(rows.map((r) => Number(r.public_port)).filter((p) => p > 0));
+     WHERE s.deleted_at IS NULL AND e.value->>'protocol' = 'tcp'`) as Array<{ org_id: string; public_port: number | null }>;
+  const used = new Set<number>();
+  const perOrg = new Map<string, number>();
+  for (const r of rows) {
+    if (Number(r.public_port) > 0) used.add(Number(r.public_port));
+    perOrg.set(r.org_id, (perOrg.get(r.org_id) ?? 0) + 1);
+  }
+  return { used, perOrg };
 }

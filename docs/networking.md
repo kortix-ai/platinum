@@ -108,12 +108,16 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
 
 `expose: [{ port: 25565, protocol: "tcp" }]` works at create too.
 
+For a server that understands the HAProxy PROXY protocol (Paper with `proxies.proxy-protocol: true`, Velocity with `haproxy-protocol = true`), add `proxy_protocol: true` (`--proxy-protocol` in the CLI). Bans, logs and connection throttles then see each player's address. A server that does not expect the line rejects the connection, so leave it off for vanilla.
+
 Warning: a TCP port is public. Anyone who knows the address can connect, so the service must do its own authentication. `public: false` with `protocol: "tcp"` is refused with `400`.
 
 | Rule | Behavior |
 |---|---|
-| Address | `<port>-<sbxid-short>.<region>.sbx.platinum.dev:<public_port>`, in the sandbox's region |
-| `public_port` | Assigned from the region's range. Re-exposing the same port keeps it. |
+| Address | `<port>-<sbxid-short>.<region>.sbx.platinum.dev:<public_port>`. The name resolves to the region's control plane. |
+| `public_port` | A random free port from the region's range. Re-exposing the same port keeps it. |
+| Client address | The guest sees the host's address. Set `proxy_protocol: true` to receive a PROXY v1 line with the player's address first. |
+| Limits | 8 tcp exposures per sandbox, 32 per organization per region. 256 open connections per port, 64 of them from one address. |
 | Stopped sandbox | A new connection auto-resumes it, unless `auto_resume` is `false` |
 | Unexpose | Closes the port and every open connection on it |
 | UDP | Not supported. Bedrock Edition and other UDP games cannot be exposed. |

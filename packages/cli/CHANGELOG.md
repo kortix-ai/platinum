@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Added
-- `pt sandbox expose <id> <port> --tcp` exposes a raw TCP port and prints its public `host:port`.
+- `pt sandbox expose <id> <port> --tcp` exposes a raw TCP port and prints its public `host:port`; `--proxy-protocol` sends the guest the client address.
 
 ## 0.6.0
 

@@ -552,6 +552,8 @@ def test_expose_tcp_sends_protocol_and_caches_the_tcp_address():
     assert bodies[0] == {"port": 25565, "protocol": "tcp"}
     assert (out["host"], out["public_port"]) == ("25565-x.sbx.platinum.dev", 20001)
     assert sbx.exposed_url(25565) == "tcp://25565-x.sbx.platinum.dev:20001"
+    sbx.expose(25565, protocol="tcp", proxy_protocol=True)
+    assert bodies[1] == {"port": 25565, "protocol": "tcp", "proxy_protocol": True}
 
 
 def test_files_watch_parses_sse():

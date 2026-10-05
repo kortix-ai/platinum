@@ -74,6 +74,7 @@ export const COMPONENTS: Record<string, JSON> = {
       protocol: { type: 'string', enum: ['http', 'tcp'] },
       host: { type: 'string', description: 'tcp only: the hostname to connect to.' },
       public_port: { type: 'integer', description: 'tcp only: the port to connect to. Stable across re-exposes of the same port.' },
+      proxy_protocol: { type: 'boolean', description: 'tcp only: the guest receives a PROXY v1 line with the client address.' },
     },
     required: ['port', 'url', 'public'],
   },
@@ -580,6 +581,7 @@ const CreateRequest: JSON = {
           public: { type: 'boolean' },
           ttl_seconds: { type: 'integer' },
           protocol: { type: 'string', enum: ['http', 'tcp'], default: 'http', description: '`tcp` publishes a raw TCP port on its own public port; always public.' },
+          proxy_protocol: { type: 'boolean', description: 'tcp only: prepend a PROXY v1 line with the client address.' },
         },
         required: ['port'],
       },
@@ -781,6 +783,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       protocol: {
         type: 'string', enum: ['http', 'tcp'], default: 'http',
         description: '`http`: a preview URL routed by Host (HTTP and WebSocket). `tcp`: raw TCP (game servers, databases, SSH) on a dedicated public port of the region\'s control plane — connect to `host:public_port`. A tcp exposure is always public.',
+      },
+      proxy_protocol: {
+        type: 'boolean',
+        description: 'tcp only: the guest receives a HAProxy PROXY v1 line with the client address before the first byte, so it sees the real player IP instead of the host (Paper `proxies.proxy-protocol`, Velocity `haproxy-protocol`). Only enable it for a server that expects the line.',
       },
     },
     required: ['port'],
