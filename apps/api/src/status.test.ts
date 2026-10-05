@@ -94,11 +94,16 @@ test('renderStatusHtml: one unbroken line per metric even across quiet buckets; 
   expect(line.split('L').length).toBe(3);
   // An unquoted attribute value swallows a following "/" and leaves the element open.
   expect(html).not.toMatch(/=[^"\s>]+\/>/);
-  // hover: one strip per point, tiling the graph without overlap, each titled with its bucket's median
-  expect(html.match(/<g><title>[^<]*<\/title>/g)!.map((t) => t.slice(10, -8))).toEqual(
-    [[100, '1.0s'], [101, '2.0s'], [140, '3.0s']].map(([b, v]) => `${bucketLabel(iso(b as number), 3)} · ${v}`));
-  const strips = [...html.matchAll(/<rect x="([\d.-]+)" y="0" width="([\d.]+)"/g)].map((r) => [Number(r[1]), Number(r[2])]);
-  for (let i = 1; i < strips.length; i++) expect(strips[i][0]).toBeCloseTo(strips[i - 1][0] + strips[i - 1][1], 0);
+  // hover: one strip per point, each carrying its bucket's readout; the spacer
+  // plus the strips reach exactly the last strip's right edge, never past 100%
+  expect([...html.matchAll(/<em><b>([^<]*)<\/b><small> ([^<]*)<\/small><\/em>/g)].map((r) => `${r[1]} ${r[2]}`)).toEqual(
+    [[100, '1.0s'], [101, '2.0s'], [140, '3.0s']].map(([b, v]) => `${v} ${bucketLabel(iso(b as number), 3)}`));
+  const bases = [...html.matchAll(/flex-basis:([\d.]+)%/g)].map((r) => Number(r[1]));
+  expect(bases).toHaveLength(4);
+  const total = bases.reduce((a, b) => a + b, 0);
+  expect(total).toBeGreaterThan(70);
+  expect(total).toBeLessThanOrEqual(100.01);
+  expect(html).not.toContain('<title>Jan');                       // no native tooltips left
   expect(html).toContain('<b>2.0s</b><small> median</small>');
   expect(html).toContain('<b>1.5s</b><small> median</small>');
   expect(html).toContain('<b>—</b><small> median</small>');

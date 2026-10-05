@@ -265,8 +265,13 @@ export const fmtSecs = (s: number | null): string =>
 // faint fill, 0 at the bottom. Quiet buckets (no completed operation) are
 // skipped rather than drawn as gaps or zeros, so a low-traffic lane still reads
 // as one line. Fewer than two points is not a graph; the number stands alone.
-// Hover needs no JS: each point owns the strip halfway to its neighbours, which
-// shows a guide line and a native tooltip with that bucket's median.
+//
+// Hover needs no JS. An HTML strip row sits over the SVG (HTML, so the text is
+// not stretched by preserveAspectRatio=none): each point owns the strip
+// halfway to its neighbours, and hovering it draws a guide line at the point
+// and swaps the row's "2.3s median" for that bucket's "1.9s Oct 3, 15:00–18:00
+// UTC". A native SVG <title> tooltip is not enough: it appears after a delay
+// in some browsers and never in others.
 const GW = 560, GH = 40;
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const hh = (h: number) => `${String(h % 24).padStart(2, '0')}:00`;
@@ -274,20 +279,22 @@ export const bucketLabel = (t: string, hours: number) => {
   const d = new Date(t);
   return `${MON[d.getUTCMonth()]} ${d.getUTCDate()}, ${hh(d.getUTCHours())}–${hh(d.getUTCHours() + hours)} UTC`;
 };
+const pct = (v: number) => `${+((Math.min(Math.max(v, 0), GW) / GW) * 100).toFixed(2)}%`;
 function perfGraph(m: PerfMetric, from: string, bucketHours: number): string {
   if (m.series.length < 2) return '';
   const top = Math.max(...m.series.map((p) => p.median_s)) * 1.25 || 1;
   const step = bucketHours * 3_600_000, t0 = Date.parse(from), w = GW / (PERF_BUCKETS - 1);
   const xs = m.series.map((p) => +(((Date.parse(p.t) - t0) / step) * w).toFixed(1));
   const pts = m.series.map((p, i) => `${xs[i]},${+(GH - (p.median_s / top) * GH).toFixed(1)}`);
-  const hover = m.series.map((p, i) => {
-    const l = i ? (xs[i - 1] + xs[i]) / 2 : xs[i] - w / 2, r = i < xs.length - 1 ? (xs[i] + xs[i + 1]) / 2 : xs[i] + w / 2;
-    return `<g><title>${bucketLabel(p.t, bucketHours)} · ${fmtSecs(p.median_s)}</title><rect x="${+l.toFixed(1)}" y="0" width="${+(r - l).toFixed(1)}" height="${GH}"/><line x1="${xs[i]}" x2="${xs[i]}" y1="0" y2="${GH}" vector-effect="non-scaling-stroke"/></g>`;
+  const edges = xs.map((x, i) => [i ? (xs[i - 1] + x) / 2 : x - w / 2, i < xs.length - 1 ? (x + xs[i + 1]) / 2 : x + w / 2].map((v) => Math.min(Math.max(v, 0), GW)));
+  const strips = m.series.map((p, i) => {
+    const [l, r] = edges[i];
+    return `<i style="flex-basis:${pct(r - l)};--p:${r > l ? +(((xs[i] - l) / (r - l)) * 100).toFixed(1) : 50}%"><em><b>${fmtSecs(p.median_s)}</b><small> ${bucketLabel(p.t, bucketHours)}</small></em></i>`;
   }).join('');
   // Every attribute quoted: an unquoted value swallows a following "/", so
   // vector-effect=non-scaling-stroke/> never closes the element.
-  return `<svg class="g" viewBox="0 0 ${GW} ${GH}" preserveAspectRatio="none" role="img" aria-label="${esc(m.name)} median over 7 days">
-<path d="M${xs[0]},${GH}L${pts.join('L')}L${xs[xs.length - 1]},${GH}Z" fill="#18181b"/><path d="M${pts.join('L')}" fill="none" stroke="#a1a1aa" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>${hover}</svg>`;
+  return `<div class="gw"><svg class="g" viewBox="0 0 ${GW} ${GH}" preserveAspectRatio="none" aria-hidden="true">
+<path d="M${xs[0]},${GH}L${pts.join('L')}L${xs[xs.length - 1]},${GH}Z" fill="#18181b"/><path d="M${pts.join('L')}" fill="none" stroke="#a1a1aa" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg><div class="hv"><span style="flex-basis:${pct(edges[0][0])}"></span>${strips}</div></div>`;
 }
 
 function renderPerformance(p: Performance | null | undefined): string {
@@ -328,9 +335,12 @@ body{margin:0;background:#09090b;color:#e4e4e7;font:14px/1.5 ui-monospace,'JetBr
 .u small{color:#52525b}
 .bars{display:flex;gap:2px;height:30px}
 .bars i{flex:1;min-width:2px;border-radius:1px}
-.u b{color:#e4e4e7;font-weight:400}
-.g{display:block;width:100%;height:40px}
-.g rect{opacity:0;pointer-events:all}.g line{stroke:#52525b;opacity:0}.g g:hover line{opacity:1}
+.u b,.hv b{color:#e4e4e7;font-weight:400}.hv small{color:#52525b;font-size:12px}
+.gw{position:relative}.g{display:block;width:100%;height:40px}
+.hv{position:absolute;inset:0;display:flex}.hv span,.hv i{flex-grow:0;flex-shrink:0}
+.hv em{display:none;position:absolute;right:0;bottom:calc(100% + 10px);font-size:12px;line-height:21px;padding-left:16px;background:#09090b;font-style:normal;color:#a1a1aa;white-space:nowrap}
+.hv i:hover em{display:block}.hv i:hover{background:linear-gradient(#52525b,#52525b) var(--p) 0/1px 100% no-repeat}
+.c:has(.hv i:hover) .u{visibility:hidden}
 footer{margin-top:28px;color:#52525b;font-size:11px;line-height:1.7}
 footer code{color:#71717a}
 </style></head><body><div class=wrap>
