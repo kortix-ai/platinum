@@ -69,8 +69,11 @@ export const COMPONENTS: Record<string, JSON> = {
   ExposedPort: {
     type: 'object',
     properties: {
-      port: { type: 'integer' }, url: { type: 'string' },
+      port: { type: 'integer' }, url: { type: 'string', description: 'http: the preview URL. tcp: `tcp://<host>:<public_port>`.' },
       token: { type: 'string' }, public: { type: 'boolean' },
+      protocol: { type: 'string', enum: ['http', 'tcp'] },
+      host: { type: 'string', description: 'tcp only: the hostname to connect to.' },
+      public_port: { type: 'integer', description: 'tcp only: the port to connect to. Stable across re-exposes of the same port.' },
     },
     required: ['port', 'url', 'public'],
   },
@@ -576,6 +579,7 @@ const CreateRequest: JSON = {
           port: { type: 'integer', minimum: 1, maximum: 65535 },
           public: { type: 'boolean' },
           ttl_seconds: { type: 'integer' },
+          protocol: { type: 'string', enum: ['http', 'tcp'], default: 'http', description: '`tcp` publishes a raw TCP port on its own public port; always public.' },
         },
         required: ['port'],
       },
@@ -770,7 +774,15 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/sandboxes/{id}/expose': {
     type: 'object',
-    properties: { port: { type: 'integer', minimum: 1, maximum: 65535 } },
+    properties: {
+      port: { type: 'integer', minimum: 1, maximum: 65535 },
+      public: { type: 'boolean', default: false, description: 'http: serve without a preview token. tcp: always true; false is refused.' },
+      ttl_seconds: { type: 'integer', minimum: 1, maximum: 31536000, description: 'http private exposures: token lifetime (default 1 day).' },
+      protocol: {
+        type: 'string', enum: ['http', 'tcp'], default: 'http',
+        description: '`http`: a preview URL routed by Host (HTTP and WebSocket). `tcp`: raw TCP (game servers, databases, SSH) on a dedicated public port of the region\'s control plane — connect to `host:public_port`. A tcp exposure is always public.',
+      },
+    },
     required: ['port'],
   },
   // Declarative set-REPLACE, not a merge: the body is the complete new set, and

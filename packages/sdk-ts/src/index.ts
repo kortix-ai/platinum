@@ -124,7 +124,7 @@ export interface SandboxSpec {
   /** Inline expose: same as POST /v1/sandboxes/:id/expose but folded into
    *  the create response, saving one round-trip. With `waitForRunning`,
    *  the spawn → reachable URL is a single Atlantic RTT. Max 8 entries. */
-  expose?:            Array<{ port: number; public?: boolean; ttl_seconds?: number }>;
+  expose?:            Array<{ port: number; public?: boolean; ttl_seconds?: number; protocol?: 'http' | 'tcp' }>;
   /** Outbound internet access. Default true. A falsy value is exactly
    *  `network: { denyOut: ['0.0.0.0/0'] }`. Applied to the VM's interface
    *  BEFORE it boots, so a sandbox created with `false` never had a route out. */
@@ -708,11 +708,16 @@ export class ExecResult {
 }
 
 export interface ExposeResult {
+  /** http: the preview URL. tcp: `tcp://<host>:<public_port>`. */
   url: string;
   port: number;
   sandbox_id: string;
   token?: string;   // present when public:false; undefined for public exposures
   public: boolean;
+  protocol?: 'http' | 'tcp';
+  /** tcp only: connect a raw TCP client to `host:public_port`. */
+  host?: string;
+  public_port?: number;
 }
 
 export interface SnapshotResult {
@@ -1635,11 +1640,14 @@ export class Sandbox {
   // ── networking ──
   /** POST /:id/expose — publish a port through the edge proxy. Default is a
    *  private HMAC-token URL; `public: true` skips the token. `ttlSeconds`
-   *  bounds how long the signed URL stays valid. */
-  async expose(port: number, opts?: { public?: boolean; ttlSeconds?: number }): Promise<ExposeResult> {
+   *  bounds how long the signed URL stays valid. `protocol: 'tcp'` publishes a
+   *  raw TCP port (a game server, a database) at `host:public_port` instead;
+   *  a tcp exposure is always public. */
+  async expose(port: number, opts?: { public?: boolean; ttlSeconds?: number; protocol?: 'http' | 'tcp' }): Promise<ExposeResult> {
     const body: Record<string, unknown> = { port };
     if (opts?.public !== undefined) body.public = opts.public;
     if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+    if (opts?.protocol !== undefined) body.protocol = opts.protocol;
     const res = await this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, body);
     // keep the local cache (and exposedUrl()) in sync with this post-create expose
     const entry = { port, url: res.url, token: res.token, public: res.token === undefined };

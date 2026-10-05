@@ -31,10 +31,16 @@ function client(path: string): ClientSocket & { sent: string[]; closed: null | [
 }
 const h = makeWsProxyHandlers({ pendingBufferBytes: 64, log: () => {} });
 
-test('edge server prepares the guest WebSocket before it upgrades the client', () => {
+test('edge server prepares the guest leg before it upgrades the client — tcp tunnel and WebSocket alike', () => {
   const source = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
-  expect(source.indexOf('await prepareWsProxy')).toBeGreaterThan(-1);
-  expect(source.indexOf('await prepareWsProxy')).toBeLessThan(source.indexOf('srv.upgrade(req, {'));
+  const upgrades = [...source.matchAll(/srv\.upgrade\(req, \{/g)].map((m) => m.index!);
+  expect(upgrades.length).toBe(2);
+  const tcp = source.indexOf('await prepareTcpTunnel');
+  const ws = source.indexOf('await prepareWsProxy');
+  expect(tcp).toBeGreaterThan(-1);
+  expect(tcp).toBeLessThan(upgrades[0]!);
+  expect(ws).toBeGreaterThan(upgrades[0]!);
+  expect(ws).toBeLessThan(upgrades[1]!);
 });
 
 test('frames sent before the upstream is open are delivered in order once it opens, and echoes come back to the client', async () => {

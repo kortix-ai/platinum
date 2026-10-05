@@ -54,6 +54,7 @@ with `failed-start` / `lost` / `migrating` / `resuming` branches. (`apps/api/src
 | **delete** | `DELETE /:id` | Soft-delete tombstone + capacity release + final billing fragment. |
 | **files** | `GET/PUT/DELETE /:id/files`, `/files/{list,stat,mkdir,find,grep,replace,watch}` | small file ops (`?path=`). watch = SSE; find/grep server-side. |
 | **expose / unexpose / revoke** | `POST /:id/expose`, `DELETE /:id/expose/:port`, `POST /:id/expose/revoke` | Mints HMAC URL; revoke bumps a per-port generation counter. Returns `{url,port,sandbox_id,token,public}`. |
+| **Raw TCP expose** | `POST /:id/expose {port, protocol:'tcp'}` | Allocates a public port from `PT_TCP_PORT_RANGE` (default 20000-29999) on the region's CP; `tcpIngress.ts` listens (reusePort) and pipes each connection over a signed `x-pt-tcp` WebSocket to the host edge, which dials the guest (`tcpTunnel.ts`). Always public. Returns `{url:'tcp://host:public_port', host, public_port, protocol}`. |
 | **ssh-keys / egress-policy** | `POST /:id/ssh-keys`, `/:id/egress-policy` | Inject keys; per-sandbox nft egress rules. |
 | **managed processes** | `POST/GET /:id/processes`, `GET/DELETE /:id/processes/:handle`, `/logs`, `/stdin`, `/signal`, `/resize`, `/stream` | Processes that outlive the request, owned by the guest agent's registry. Offset-addressed logs (base64 on the wire), SSE tail, PTY + resize, `?wait_ms=` server-side wait. 409 `managed_procs_unsupported` on a pre-`proc_*` guest. |
 | **terminal** | `GET /:id/terminal` (WS) | PTY over the guest RPC PTY upgrade. |

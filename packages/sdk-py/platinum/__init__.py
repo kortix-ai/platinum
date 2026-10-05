@@ -505,7 +505,7 @@ class _Sandboxes:
         run minutes — raise ``wait_timeout_ms`` accordingly (e.g. 600_000).
 
         Each ``expose`` entry: ``{"port": int, "public": bool=False,
-        "ttl_seconds": int?}``. Max 8; the URL(s) fold into the create response.
+        "ttl_seconds": int?, "protocol": "http"|"tcp"=http}``. Max 8; the URL(s) fold into the create response.
 
         ``allow_internet_access=False`` is exactly ``network={"deny_out":
         [ALL_TRAFFIC]}``. Either way the policy is applied to the VM's
@@ -1337,13 +1337,17 @@ class Sandbox:
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,
-               ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+               ttl_seconds: Optional[int] = None,
+               protocol: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/expose — publish a port through the edge proxy. Default is
         a private HMAC-token URL; ``public=True`` skips the token.
-        ``ttl_seconds`` bounds how long the signed URL stays valid."""
+        ``ttl_seconds`` bounds how long the signed URL stays valid.
+        ``protocol="tcp"`` publishes a raw TCP port (a game server, a database)
+        at ``res["host"]:res["public_port"]`` instead; always public."""
         res = cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose",
                                json=_compact({"port": port, "public": public,
-                                              "ttl_seconds": ttl_seconds})))
+                                              "ttl_seconds": ttl_seconds,
+                                              "protocol": protocol})))
         # keep the local cache (and exposed_url()) in sync with this post-create expose
         entry: dict[str, Any] = {"port": port, "url": res.get("url"),
                                  "token": res.get("token"), "public": res.get("token") is None}

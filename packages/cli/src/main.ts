@@ -96,6 +96,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt sandbox create', 'create + wait until running (--no-wait to return at once)'],
     ["pt sandbox exec <id> 'uname -a'", 'run a shell command inside'],
     ['pt sandbox expose <id> 8080', "expose a port, print its public URL"],
+    ['pt sandbox expose <id> 25565 --tcp', "expose a raw TCP port, print host:port"],
     ['pt sandbox cp ./app.py <id>:/workspace/', 'copy files in (or out: <id>:/path ./local)'],
     ['pt sandbox fork <id>', 'fork a running sandbox (snapshot + restore)'],
   ],

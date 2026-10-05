@@ -378,6 +378,10 @@ Roadmap, ordered by priority:
 7. Live migration (not just stopped migration). Active TCP sockets break on
    the IP swap today.
 8. HA story for the control plane. Single Bun process / Postgres today.
+9. Raw TCP exposures (`protocol: 'tcp'`) have no UDP counterpart, no source-IP
+   allowlist, and drop open connections on a control-plane deploy: the old
+   colour's sockets end when it exits. Clients reconnect to the same address.
+   Each connection is metered as one request; bytes are not metered.
 9. gRPC wire (currently framed-JSON over vsock — functionally equivalent;
    gRPC adds proto-gen ergonomics).
 10. Per-org Postgres roles + per-org rate limits (one org can drain the warm

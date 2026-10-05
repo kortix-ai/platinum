@@ -131,4 +131,22 @@ describe('T3.5 / T3.6 public-expose gate', () => {
     expect((exposeCall!.body as { public?: boolean }).public).toBe(true);
     await close();
   });
+
+  it('T3.7 protocol:tcp is public, so it needs allowPublicExpose too', async () => {
+    const tcp = { url: 'tcp://25565-x.sbx.test:20000', port: 25565, public: true, protocol: 'tcp', host: '25565-x.sbx.test', public_port: 20000 };
+    const blocked = routeMock([{ method: 'POST', path: EXPOSE, respond: () => ({ json: tcp }) }]);
+    const a = await connectServer(pt(blocked.fetch), { permissions: ALL_PERMISSIONS });
+    const denied = await callTool(a.client, 'sandbox_expose', { sandbox_id: S, port: 25565, protocol: 'tcp' });
+    expect(denied.isError).toBe(true);
+    expect(blocked.calls.length).toBe(0);
+    await a.close();
+
+    const m = routeMock([{ method: 'POST', path: EXPOSE, respond: () => ({ json: tcp }) }]);
+    const b = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS, allowPublicExpose: true });
+    const res = await callTool(b.client, 'sandbox_expose', { sandbox_id: S, port: 25565, protocol: 'tcp' });
+    expect(res.isError).toBeFalsy();
+    expect(res.text).toContain('25565-x.sbx.test:20000');
+    expect(m.calls.find((c) => c.method === 'POST' && c.path.endsWith('/expose'))!.body).toEqual({ port: 25565, protocol: 'tcp' });
+    await b.close();
+  });
 });

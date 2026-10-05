@@ -1,5 +1,10 @@
 # @platinum-dev/cli changelog
 
+## Unreleased
+
+### Added
+- `pt sandbox expose <id> <port> --tcp` exposes a raw TCP port and prints its public `host:port`.
+
 ## 0.6.0
 
 ### Added

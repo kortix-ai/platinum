@@ -1229,9 +1229,11 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (enabled('manage')) server.registerTool('sandbox_expose', {
     title: 'Expose port',
     description:
-      'Expose a TCP port from a sandbox through the edge proxy and get back the FULL preview URL, '
+      'Expose a port from a sandbox through the edge proxy and get back the FULL preview URL, '
       + 'ready to open. Default is a private tokenized URL; public=true makes it accessible without '
       + 'the token (anyone with the link). ttl_seconds bounds how long a private URL stays valid. '
+      + 'protocol="tcp" is for a service that does not speak HTTP (a game server, a database, SSH): '
+      + 'it returns host and public_port for a raw TCP client, and is always public. '
       + 'The service must be listening on that port inside the sandbox first (and remember: '
       + 'processes started by run_command die when the command returns — use setsid).',
     inputSchema: {
@@ -1239,13 +1241,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       port: z.number().int().min(1).max(65_535),
       public: z.boolean().default(false),
       ttl_seconds: z.number().int().min(1).max(2_592_000).optional(),
+      protocol: z.enum(['http', 'tcp']).default('http'),
     },
     outputSchema: {
       sandbox_id: z.string(), url: z.string(), port: z.number().int(), public: z.boolean(),
+      protocol: z.enum(['http', 'tcp']).optional(), host: z.string().optional(), public_port: z.number().int().optional(),
     },
     // Publishes a port to the internet through the edge proxy.
     annotations: { openWorldHint: true },
-  }, async ({ sandbox_id, port, public: isPublic, ttl_seconds }) => {
+  }, async ({ sandbox_id, port, public: requestedPublic, ttl_seconds, protocol }) => {
+    // A tcp exposure is public by construction, so it passes the same gate.
+    const isPublic = requestedPublic || protocol === 'tcp';
     const notes: string[] = [];
     try {
       // Confinement gate FIRST (rejects a foreign id before any SDK call and
@@ -1260,11 +1266,16 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         };
       }
       const { value: r } = await withRecovery(id, wasExplicit, true, notes, (sbx) =>
-        sbx.expose(port, { public: isPublic, ttlSeconds: ttl_seconds }));
+        sbx.expose(port, protocol === 'tcp' ? { protocol } : { public: isPublic, ttlSeconds: ttl_seconds }));
       const head = notes.map((n) => `[${n}]`);
       return {
-        content: [text([...head, `port ${port} exposed${isPublic ? ' (PUBLIC)' : ' (private, tokenized URL)'}: ${r.url}`].join('\n'))],
-        structuredContent: { sandbox_id: id, url: r.url, port: r.port, public: r.public },
+        content: [text([...head, r.protocol === 'tcp'
+          ? `port ${port} exposed as raw TCP (PUBLIC): connect to ${r.host}:${r.public_port}`
+          : `port ${port} exposed${isPublic ? ' (PUBLIC)' : ' (private, tokenized URL)'}: ${r.url}`].join('\n'))],
+        structuredContent: {
+          sandbox_id: id, url: r.url, port: r.port, public: r.public,
+          ...(r.protocol === 'tcp' ? { protocol: 'tcp' as const, host: r.host, public_port: r.public_port } : {}),
+        },
       };
     } catch (e) {
       return toolError(e, sandbox_id);

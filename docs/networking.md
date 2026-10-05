@@ -1,10 +1,10 @@
 ---
 icon: Globe
 title: Networking & ports
-description: Expose sandbox ports with signed preview URLs, revoke access, and filter outbound traffic per sandbox.
+description: Expose sandbox ports with signed preview URLs or as raw TCP, revoke access, and filter outbound traffic per sandbox.
 ---
 
-Networking controls traffic in and out of a sandbox. Expose ports through signed preview URLs. Filter outbound traffic per sandbox by address or hostname, and add headers to outbound requests.
+Networking controls traffic in and out of a sandbox. Expose HTTP ports through signed preview URLs and other TCP services on a public port. Filter outbound traffic per sandbox by address or hostname, and add headers to outbound requests.
 
 ## Expose ports at create
 
@@ -79,6 +79,57 @@ https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 - Private exposures need the token, as `?t=` or the `x-pt-preview-token` header. Public exposures need none.
 - The proxy passes WebSocket upgrades end-to-end.
 - A request to a `stopped` or `archived` sandbox auto-resumes it, then forwards the request. The token is checked first, so a request without a valid token never starts a sandbox. A sandbox created with `auto_resume: false` is not started; see [Auto-resume](sandboxes.md#auto-resume).
+
+## Expose a raw TCP port
+
+Use `protocol: "tcp"` for a service that does not speak HTTP: a game server, a database, SSH. The response gives a `host` and a `public_port` to connect to.
+
+```ts
+const { host, public_port } = await sbx.expose(25565, { protocol: "tcp" });
+// a Minecraft client joins host:public_port
+```
+
+```python
+res = sbx.expose(25565, protocol="tcp")
+print(f'{res["host"]}:{res["public_port"]}')
+```
+
+```bash
+pt sandbox expose $ID 25565 --tcp
+# 25565-01k0abc….sbx.platinum.dev:20001
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"port": 25565, "protocol": "tcp"}'
+# {"port":25565,"protocol":"tcp","public":true,"host":"25565-01k0abc….sbx.platinum.dev","public_port":20001,"url":"tcp://25565-01k0abc….sbx.platinum.dev:20001",…}
+```
+
+`expose: [{ port: 25565, protocol: "tcp" }]` works at create too.
+
+Warning: a TCP port is public. Anyone who knows the address can connect, so the service must do its own authentication. `public: false` with `protocol: "tcp"` is refused with `400`.
+
+| Rule | Behavior |
+|---|---|
+| Address | `<port>-<sbxid-short>.<region>.sbx.platinum.dev:<public_port>`, in the sandbox's region |
+| `public_port` | Assigned from the region's range. Re-exposing the same port keeps it. |
+| Stopped sandbox | A new connection auto-resumes it, unless `auto_resume` is `false` |
+| Unexpose | Closes the port and every open connection on it |
+| UDP | Not supported. Bedrock Edition and other UDP games cannot be exposed. |
+| Platform deploys | An open connection can drop; clients reconnect to the same address |
+
+### Run a Minecraft server
+
+```bash
+SBX=$(pt sandbox create -t <a template with Java 21> --ram 4096 -q)
+pt sandbox exec $SBX -- sh -c 'mkdir -p /srv/mc && cd /srv/mc &&
+  curl -fsSLo server.jar <server.jar URL from minecraft.net> && echo eula=true > eula.txt &&
+  setsid java -Xmx3G -jar server.jar nogui > log.txt 2>&1 < /dev/null &'
+pt sandbox expose $SBX 25565 --tcp
+```
+
+Add the printed `host:port` as a server in Minecraft: Java Edition.
 
 ## Revoke one token
 

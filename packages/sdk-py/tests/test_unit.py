@@ -540,6 +540,20 @@ def test_expose_optional_params():
     assert bodies[1] == {"port": 8080}
 
 
+def test_expose_tcp_sends_protocol_and_caches_the_tcp_address():
+    bodies = []
+    res = {"url": "tcp://25565-x.sbx.platinum.dev:20001", "port": 25565, "sandbox_id": "sbx_1", "public": True,
+           "protocol": "tcp", "host": "25565-x.sbx.platinum.dev", "public_port": 20001}
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json=res)
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    out = sbx.expose(25565, protocol="tcp")
+    assert bodies[0] == {"port": 25565, "protocol": "tcp"}
+    assert (out["host"], out["public_port"]) == ("25565-x.sbx.platinum.dev", 20001)
+    assert sbx.exposed_url(25565) == "tcp://25565-x.sbx.platinum.dev:20001"
+
+
 def test_files_watch_parses_sse():
     sse = (b"event: ready\nid: 1\ndata: ok\n\n"
            b"event: change\nid: 2\ndata: {\"ts\":1,\"type\":\"file\",\"path\":\"/w/a.txt\"}\n\n"

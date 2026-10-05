@@ -113,6 +113,7 @@ import {
 } from './sandboxProxy';
 import { tlsAsk } from './tlsAsk';
 import { workersRoute } from './api/workers';
+import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 
 type Variables = { auth: AuthCtx };
 
@@ -3124,6 +3125,8 @@ startVolumeLoops(() => regionLeader.isLeader());
 // only the bucket — and nothing else says so: the sandbox is running, its
 // health check passes, and requests are served. See cellPairingWatch.ts.
 startCellPairingWatch(() => globalLeader.isLeader());
+// Raw TCP exposures (tcpIngress.ts): every CP node binds its region's ports.
+startTcpIngress();
 
 const server = Bun.serve({
   port,
@@ -3733,6 +3736,8 @@ async function gracefulShutdown(signal: string) {
   // established keep-alive socket — which the gate above now serves rather
   // than rejecting.
   try { (server as any).stop?.(); } catch {}
+  // Same for raw TCP exposures: the new colour already holds every port.
+  try { stopTcpIngress(); } catch {}
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // Release held-open command polls immediately, or the swap sits behind up to

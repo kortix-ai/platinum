@@ -728,10 +728,12 @@ class AsyncSandbox:
 
     # ── networking ──
     async def expose(self, port: int, public: Optional[bool] = None,
-                     ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+                     ttl_seconds: Optional[int] = None,
+                     protocol: Optional[str] = None) -> dict[str, Any]:
         res = cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose",
                                      json=_compact({"port": port, "public": public,
-                                                    "ttl_seconds": ttl_seconds})))
+                                                    "ttl_seconds": ttl_seconds,
+                                                    "protocol": protocol})))
         # keep the local cache (and exposed_url()) in sync with this post-create expose
         entry: dict[str, Any] = {"port": port, "url": res.get("url"),
                                  "token": res.get("token"), "public": res.get("token") is None}

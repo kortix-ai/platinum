@@ -29,6 +29,8 @@ function closeUpstream(upstream: WebSocket, code?: number, reason?: string): voi
 export type PreparedWsProxy = {
   attach(ws: ClientSocket): void;
   close(code?: number, reason?: string): void;
+  /** The client leg drained its send buffer (tcpTunnel.ts resumes its guest). */
+  drain?(): void;
 };
 
 /**
@@ -190,6 +192,7 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
       ws.data.pendingFromClient.push(message);
       ws.data.pendingBytes += size;
     },
+    drain(ws: ClientSocket) { ws.data.prepared?.drain?.(); },
     close(ws: ClientSocket, code?: number, reason?: string) {
       // The upstream dies with the client — whether it is open or still
       // connecting. An upstream that outlived its client would be one guest

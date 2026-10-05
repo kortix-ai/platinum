@@ -385,12 +385,15 @@ const waitCmd = defineCommand({
 });
 
 const expose = defineCommand({
-  meta: { name: 'expose', description: 'Expose a port and print its public URL.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: true } },
+  meta: { name: 'expose', description: 'Expose a port and print its public URL (or, with --tcp, its host:port).' },
+  args: {
+    ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: true },
+    tcp: { type: 'boolean', description: 'Raw TCP (game server, database, SSH): always public, printed as host:port' },
+  },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port) });
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}) });
     if (ctx.output !== 'table') return render(r, ctx.output);
-    process.stdout.write((r.url || '') + '\n');
+    process.stdout.write((r.protocol === 'tcp' ? `${r.host}:${r.public_port}` : r.url || '') + '\n');
   }),
 });
 

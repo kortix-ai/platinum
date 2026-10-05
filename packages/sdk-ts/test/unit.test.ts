@@ -41,6 +41,18 @@ test('setEnv preserves null removals and the server application timing', async (
   expect(JSON.parse(calls[0].body as string)).toEqual({ env: { KEEP: 'fixture', REMOVE: null } });
 });
 
+test('expose({ protocol: "tcp" }) sends the protocol and returns the raw TCP address', async () => {
+  const res = { port: 25565, url: 'tcp://25565-x.sbx.platinum.dev:20001', public: true, protocol: 'tcp', host: '25565-x.sbx.platinum.dev', public_port: 20001, sandbox_id: 'sbx_1' };
+  const { dn, calls } = client(() => json(200, res));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  const out = await sbx.expose(25565, { protocol: 'tcp' });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ port: 25565, protocol: 'tcp' });
+  expect([out.host, out.public_port]).toEqual(['25565-x.sbx.platinum.dev', 20001]);
+  expect(sbx.exposedUrl(25565)).toBe('tcp://25565-x.sbx.platinum.dev:20001');
+  await sbx.expose(8080);
+  expect(JSON.parse(calls[1].body as string)).toEqual({ port: 8080 });
+});
+
 describe('resource ids stay inside one URL segment', () => {
   const invalid = ['.', '..', '../templates/tpl_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
 

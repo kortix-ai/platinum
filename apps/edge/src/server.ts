@@ -16,6 +16,7 @@ import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
+import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel } from './tcpTunnel';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -334,6 +335,10 @@ const server = Bun.serve<WSData>({
     );
     if (!route) route = await lookup(parsed.shortId);
     if (!route || route.deleted) return notFound('no-such-sandbox');
+    // A raw TCP tunnel from the CP's ingress reaches tcp exposures only, and is
+    // refused before the gate so it can never wake a sandbox for an http port.
+    const tcpTunnel = isTcpTunnelRequest(req.headers);
+    if (tcpTunnel && !isTcpExposure(route.exposures, parsed.port)) return notFound('port-not-tcp');
     // Port, then token (default-private; public exposures skip it), then — only
     // for a request that has earned access — auto-resume: a stopped/archived
     // sandbox is woken on the first inbound HTTP (E2B's "auto-resume on
@@ -357,6 +362,31 @@ const server = Bun.serve<WSData>({
     url.searchParams.delete('t');
     const cleanQs = url.searchParams.toString();
     const pathAndQs = url.pathname + (cleanQs ? '?' + cleanQs : '');
+
+    // ── Raw TCP tunnel (tcpTunnel.ts) ──
+    if (tcpTunnel) {
+      const target = { hostname: route.internalIp!, port: parsed.port };
+      // A sandbox this connection just woke may not be listening yet: retry a
+      // refused dial for up to 15 s, as wakeRetry.ts does for a GET.
+      const deadline = Date.now() + (justWoke ? 15_000 : 0);
+      let prepared: Awaited<ReturnType<typeof prepareTcpTunnel>>;
+      for (;;) {
+        try { prepared = await prepareTcpTunnel(target); break; }
+        catch (e: any) {
+          if (Date.now() >= deadline || req.signal.aborted) {
+            console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} ${e?.message ?? e}`);
+            return edgeVerdict('TCP upstream unavailable', 502, 'upstream-tcp-unavailable');
+          }
+          await Bun.sleep(500);
+        }
+      }
+      const ok = srv.upgrade(req, {
+        data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared },
+      });
+      if (!ok) { prepared.close(); return new Response('upgrade failed', { status: 500 }); }
+      console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} open ${(performance.now() - start).toFixed(1)}ms`);
+      return undefined as any;
+    }
 
     // ── WebSocket upgrade ──
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {

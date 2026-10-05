@@ -68,6 +68,8 @@ import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { PT_REGION } from '../cpRegion';
+import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, usedTcpPublicPorts, TcpPortsExhausted } from '../tcpExpose';
+import { refreshTcpIngress } from '../tcpIngress';
 import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 
@@ -493,11 +495,7 @@ const CreateBody = z.object({
   // is treated exactly the same as the standalone endpoint — same HMAC
   // token, same generation tracking, same metadata.exposures shape — so
   // SDKs can mix-and-match. Capped at 8 ports per spawn (abuse guard).
-  expose: z.array(z.object({
-    port:        z.number().int().min(1).max(65535),
-    public:      z.boolean().default(false),
-    ttl_seconds: z.number().int().positive().max(31536000).optional(),
-  })).max(8).optional(),
+  expose: z.array(exposeReqSchema).max(8).optional(),
   // A CREATE THAT NAMES PORTS THE WRONG WAY IS A 400, NOT A SHRUG. The field a
   // caller READS BACK on every sandbox row is `exposed_ports`, so that is what
   // they send on the next create — and zod, non-strict, dropped it in silence.
@@ -1334,8 +1332,12 @@ function asCaller(auth: AuthCtx) {
 // passes `expose: [...]`) and POST /v1/sandboxes/:id/expose. Keeps the
 // HMAC-token / generation / metadata.exposures contract identical across
 // both paths so SDKs can swap freely.
-type ExposeReq = { port: number; public: boolean; ttl_seconds?: number };
-type ExposedPort = { port: number; url: string; token?: string; public: boolean };
+type ExposeReq = z.input<typeof exposeReqSchema>;
+type ExposedPort = {
+  port: number; url: string; token?: string; public: boolean; protocol: 'http' | 'tcp';
+  /** tcp only: connect to `host:public_port`. */
+  host?: string; public_port?: number;
+};
 // Read, mint and write are ONE unit, under a row lock taken at the top.
 //
 // This used to accept `metadata` / `exposedPorts` as parameters — the caller's
@@ -1432,25 +1434,43 @@ async function exposePorts(
     meta.exposures = { ...(meta.exposures ?? {}) };
     const ports = new Set<number>(row?.exposedPorts ?? []);
     const out: ExposedPort[] = [];
+    // One allocator lock per transaction, taken only when a tcp port is asked
+    // for: two concurrent tcp exposes on different sandboxes must not pick the
+    // same free public port.
+    let usedTcpPorts: Set<number> | null = null;
     for (const req of reqs) {
       ports.add(req.port);
       const prev = meta.exposures[String(req.port)] ?? {};
       const revokedGen = meta.revoked_generations?.[String(req.port)] ?? 0;
       const generation = Math.max(prev.generation ?? 0, revokedGen);
-      let url: string;
-      if (sbxDomain) {
-        url = `${scheme}://${req.port}-${shortId}${regionLabel}.${sbxDomain}${portSuffix}/`;
-      } else {
-        const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
-        url = `http://${req.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+      const host = sbxDomain
+        ? `${req.port}-${shortId}${regionLabel}.${sbxDomain}`
+        : `${req.port}-${shortId}.${process.env.PUBLIC_HOST_IP ?? '127.0.0.1'}.nip.io`;
+      if (req.protocol === 'tcp') {
+        // Re-exposing keeps the address: a game server's players keep theirs.
+        let publicPort: number | undefined = prev.protocol === 'tcp' ? prev.public_port : undefined;
+        if (!publicPort) {
+          if (!usedTcpPorts) {
+            await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext('pt_tcp_public_ports'))`);
+            usedTcpPorts = await usedTcpPublicPorts(tx);
+          }
+          publicPort = pickTcpPublicPort(tcpPublicPortRange(), usedTcpPorts) ?? undefined;
+          if (!publicPort) throw new TcpPortsExhausted();
+          usedTcpPorts.add(publicPort);
+        }
+        meta.exposures[String(req.port)] = { public: true, has_token: false, generation, protocol: 'tcp', public_port: publicPort };
+        out.push({ port: req.port, url: `tcp://${host}:${publicPort}`, public: true, protocol: 'tcp', host, public_port: publicPort });
+        continue;
       }
+      const isPublic = req.public ?? false;
+      let url = sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
       let token: string | undefined;
-      if (!req.public) {
+      if (!isPublic) {
         token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
         url = `${url}?t=${token}`;
       }
-      meta.exposures[String(req.port)] = { public: req.public, has_token: !req.public, generation };
-      out.push({ port: req.port, url, token, public: req.public });
+      meta.exposures[String(req.port)] = { public: isPublic, has_token: !isPublic, generation };
+      out.push({ port: req.port, url, token, public: isPublic, protocol: 'http' });
     }
     // One UPDATE covers exposedPorts + metadata for all requested ports.
     await tx.update(sandboxes).set({
@@ -3702,7 +3722,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
-      exposed = await exposePorts(sbxId, body.expose);
+      try { exposed = await exposePorts(sbxId, body.expose); }
+      catch (e) {
+        // The sandbox exists; only its ports did not open. Say so and let the
+        // caller retry POST /:id/expose rather than 500 a successful create.
+        if (!(e instanceof TcpPortsExhausted)) throw e;
+        return err(c, 503, 'tcp_ports_exhausted', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
+      }
+      if (exposed.some((x) => x.protocol === 'tcp')) refreshTcpIngress();
     }
     // The create response carries the sandbox's region and the API origin that
     // owns it, like every other sandbox object (withPublicRegion). SDK handles
@@ -7477,20 +7504,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/expose', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const body = z.object({
-      port: z.number().int().min(1).max(65535),
-      // Default: HMAC-gated public link. public:true → no token required.
-      public: z.boolean().default(false),
-      ttl_seconds: z.number().int().positive().max(31536000).optional(),
-    }).parse(await c.req.json());
+    const body = exposeReqSchema.parse(await c.req.json());
 
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 
-    const [out] = await exposePorts(id, [body]);
+    let out: ExposedPort;
+    try { [out] = await exposePorts(id, [body]); }
+    catch (e) {
+      if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', e.message);
+      throw e;
+    }
     await audit(auth, 'sandbox.expose', id, c);
-    return c.json({ url: out.url, port: out.port, sandbox_id: id, token: out.token, public: out.public });
+    if (out.protocol === 'tcp') refreshTcpIngress();
+    return c.json({ ...out, sandbox_id: id });
   })
 
   // Revoke a previously-exposed port. Removes the port from exposed_ports + removes
@@ -7549,6 +7577,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            )`,
     }).where(eq(sandboxes.id, id)).returning({ exposedPorts: sandboxes.exposedPorts });
     await audit(auth, 'sandbox.unexpose', id, c);
+    refreshTcpIngress();
     return c.json({ ok: true, id, port, remaining: revoked?.exposedPorts ?? [] });
   })
 

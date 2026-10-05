@@ -1128,9 +1128,16 @@ export interface components {
         };
         ExposedPort: {
             port: number;
+            /** @description http: the preview URL. tcp: `tcp://<host>:<public_port>`. */
             url: string;
             token?: string;
             public: boolean;
+            /** @enum {string} */
+            protocol?: "http" | "tcp";
+            /** @description tcp only: the hostname to connect to. */
+            host?: string;
+            /** @description tcp only: the port to connect to. Stable across re-exposes of the same port. */
+            public_port?: number;
         };
         ExecResult: {
             stdout: string;
@@ -2664,6 +2671,12 @@ export interface operations {
                         port: number;
                         public?: boolean;
                         ttl_seconds?: number;
+                        /**
+                         * @description `tcp` publishes a raw TCP port on its own public port; always public.
+                         * @default http
+                         * @enum {string}
+                         */
+                        protocol?: "http" | "tcp";
                     }[];
                     /** @description Volume mounts keyed by absolute guest path, e.g. {"/data": {"volume": "data"}}. At most 8; paths must not nest. The legacy array [{volume_id, mount_path, subpath, mode}] is also accepted. */
                     volumes?: {
@@ -3994,6 +4007,19 @@ export interface operations {
             content: {
                 "application/json": {
                     port: number;
+                    /**
+                     * @description http: serve without a preview token. tcp: always true; false is refused.
+                     * @default false
+                     */
+                    public?: boolean;
+                    /** @description http private exposures: token lifetime (default 1 day). */
+                    ttl_seconds?: number;
+                    /**
+                     * @description `http`: a preview URL routed by Host (HTTP and WebSocket). `tcp`: raw TCP (game servers, databases, SSH) on a dedicated public port of the region's control plane — connect to `host:public_port`. A tcp exposure is always public.
+                     * @default http
+                     * @enum {string}
+                     */
+                    protocol?: "http" | "tcp";
                 };
             };
         };
