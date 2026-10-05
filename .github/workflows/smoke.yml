@@ -123,6 +123,32 @@ jobs:
             echo "::error::unauthenticated error is missing the machine code field"; exit 1;
           }
           echo "✓ $base auth gate alive ($code)"
+      - name: 'Public smoke: status page and its performance section'
+        run: |
+          # The first /status after a deploy may answer before the performance
+          # query lands (2 s first-load bound) and cache that for 15 s; 45 s of
+          # retries covers both. Each metric is checked by key, not by value: a
+          # quiet lane legitimately has no samples.
+          base="${{ steps.target.outputs.base }}"
+          ok=0
+          retry=0
+          while [ "$retry" -lt 15 ]; do
+            retry=$((retry + 1))
+            curl -sS -m 10 -o /tmp/status.json "$base/status.json" || true
+            if grep -q '"performance":{' /tmp/status.json \
+              && grep -q '"key":"create"' /tmp/status.json \
+              && grep -q '"key":"resume"' /tmp/status.json \
+              && grep -q '"key":"stop"' /tmp/status.json; then ok=1; break; fi
+            sleep 3
+          done
+          [ "$ok" = 1 ] || {
+            echo "::error::$base/status.json has no performance section with create/resume/stop"; exit 1;
+          }
+          code=$(curl -sS -m 10 -o /tmp/status.html -w '%{http_code}' "$base/status") || code=000
+          [ "$code" = 200 ] && grep -qF 'Performance · last 7 days' /tmp/status.html || {
+            echo "::error::$base/status did not render the performance section (status=$code)"; exit 1;
+          }
+          echo "✓ $base/status renders create/resume/stop performance"
 
       - name: Verify deployed version on every node
         if: inputs.want_version != ''
