@@ -349,7 +349,9 @@ func doVolMount(r req) resp {
 		}
 	}
 	for mp, s := range volMountPoints(mounts) {
-		if mp == view {
+		// The root disk of a sandbox that boots from a volume is mounted at /:
+		// every volume mount sits inside it, as on any other root filesystem.
+		if mp == view || mp == "/" {
 			continue
 		}
 		if pathWithin(r.MountPath, mp) || pathWithin(mp, r.MountPath) {
