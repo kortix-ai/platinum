@@ -56,12 +56,12 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('create, resume and stop latency per bucket, successful user commands only', async () => {
+dbTest('create, resume and stop median per bucket, successful user commands only', async () => {
   const perf = await queryPerformance();
   const point = (key: string) =>
     perf.metrics.find((m) => m.key === key)!.series.find((p) => Date.parse(p.t) === at - 60_000);
-  // create: {1, 2, 3, 4} → p50 2.5, p99 3.97. The failed 500 s and the warm 900 s would dominate either.
-  expect(point('create')).toMatchObject({ p50_s: 2.5, p99_s: 3.97 });
-  expect(point('resume')).toMatchObject({ p50_s: 7, p99_s: 7 });
-  expect(point('stop')).toMatchObject({ p50_s: 0.5, p99_s: 0.5 });
+  // create: {1, 2, 3, 4} → 2.5. With the failed 500 s and the warm 900 s it would be 3.5.
+  expect(point('create')?.median_s).toBe(2.5);
+  expect(point('resume')?.median_s).toBe(7);
+  expect(point('stop')?.median_s).toBe(0.5);
 });

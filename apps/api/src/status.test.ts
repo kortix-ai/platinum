@@ -2,7 +2,7 @@
 // trustworthy: it must go yellow/red when actually broken, at the right
 // thresholds. Pure functions, no DB. Run: `bun test src/status.test.ts`.
 import { test, expect } from 'bun:test';
-import { capacityStatus, provisioningStatus, overall, buildPerformance, fmtSecs, renderStatusHtml, type Level } from './status';
+import { capacityStatus, provisioningStatus, overall, buildPerformance, bucketLabel, fmtSecs, renderStatusHtml, type Level } from './status';
 
 test('capacityStatus: 0 reachable → major outage', () => {
   expect(capacityStatus(2, 0, 0).status).toBe('major_outage');
@@ -50,24 +50,27 @@ test('overall = worst component', () => {
 
 // ── performance section ───────────────────────────────────────────────────
 const B = 3 * 3600;
-const row = (metric: string, bucket: number | null, p: number[], p24: number[] | null = null) => ({ metric, bucket, p, p24 });
+const row = (metric: string, bucket: number | null, median: number) => ({ metric, bucket, median });
+const iso = (b: number) => new Date(b * B * 1000).toISOString();
 
-test('buildPerformance: 24h headline from the bucket-less row, series sorted, no counts', () => {
-  const perf = buildPerformance([
-    row('create', 102, [2.004, 6.5]), row('create', 100, [1.5, 4]), row('create', null, [9, 9], [1.849, 4.655]),
-  ], 100);
+test('buildPerformance: the bucket-less row is the 7-day median, series sorted, no counts', () => {
+  const perf = buildPerformance([row('create', 102, 2.004), row('create', 100, 1.5), row('create', null, 1.849)], 100);
   const create = perf.metrics.find((m) => m.key === 'create')!;
-  expect(perf.from).toBe(new Date(100 * B * 1000).toISOString());
-  expect([create.p50_s, create.p99_s]).toEqual([1.85, 4.66]);
-  expect(create.series.map((p) => p.t)).toEqual([100, 102].map((b) => new Date(b * B * 1000).toISOString()));
-  expect(create.series[1]).toEqual({ t: new Date(102 * B * 1000).toISOString(), p50_s: 2, p99_s: 6.5 });
-  expect(JSON.stringify(perf)).not.toMatch(/"n"|count/);
+  expect(perf.from).toBe(iso(100));
+  expect(create.median_s).toBe(1.85);
+  expect(create.series).toEqual([{ t: iso(100), median_s: 1.5 }, { t: iso(102), median_s: 2 }]);
+  expect(JSON.stringify(perf)).not.toMatch(/"n"|count|p99/);
 });
 
-test('buildPerformance: a metric with nothing in 24h or 7d is null/empty, never 0', () => {
-  const resume = buildPerformance([row('resume', null, [1, 2], null)], 0).metrics.find((m) => m.key === 'resume')!;
-  expect([resume.p50_s, resume.p99_s, resume.series]).toEqual([null, null, []]);
+test('buildPerformance: a metric with no samples is null/empty, never 0', () => {
+  const resume = buildPerformance([], 0).metrics.find((m) => m.key === 'resume')!;
+  expect([resume.median_s, resume.series]).toEqual([null, []]);
   expect(buildPerformance([], 0).metrics.map((m) => m.key)).toEqual(['create', 'resume', 'stop']);
+});
+
+test('bucketLabel: date and the 3 h span in UTC, wrapping midnight', () => {
+  expect(bucketLabel('2026-10-03T15:00:00.000Z', 3)).toBe('Oct 3, 15:00–18:00 UTC');
+  expect(bucketLabel('2026-10-03T21:00:00.000Z', 3)).toBe('Oct 3, 21:00–00:00 UTC');
 });
 
 test('fmtSecs', () => {
@@ -78,24 +81,32 @@ test('fmtSecs', () => {
   expect(fmtSecs(414)).toBe('6.9m');
 });
 
-test('renderStatusHtml: performance renders one graph per metric, a gap breaks the line', () => {
+test('renderStatusHtml: one unbroken line per metric even across quiet buckets; under 2 points no graph', () => {
   const performance = buildPerformance([
-    row('create', 100, [1, 2]), row('create', 101, [1, 3]), row('create', 105, [2, 4]), row('create', null, [0, 0], [1, 3]),
+    row('create', 100, 1), row('create', 101, 2), row('create', 140, 3), row('create', null, 2),
+    row('stop', 120, 1.5), row('stop', null, 1.5),
   ], 100);
   const html = renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance });
   expect(html).toContain('Performance · last 7 days');
-  expect(html.match(/<svg class=g/g)?.length).toBe(1); // create only; resume/stop have no data
-  expect(html.match(/no data in the last 7 days/g)?.length).toBe(2);
-  const line = html.match(/stroke="#e4e4e7"[^>]*/)![0];
-  const d = html.match(/<path d="([^"]*)" fill=none/)![1];
-  expect(d.match(/M/g)?.length).toBe(2); // 100-101 is one run, 105 is another
-  expect(d.endsWith('h0')).toBe(true);   // a lone point still draws
-  expect(line).toContain('vector-effect=non-scaling-stroke');
-  expect(html).toContain('<b>p50 1.0s</b> · p99 3.0s');
+  expect(html.match(/<svg class="g"/g)?.length).toBe(1);             // create only: stop has one point, resume none
+  const line = html.match(/<path d="(M[^"]*)" fill="none"/)![1];
+  expect(line.match(/M/g)?.length).toBe(1);                        // the 101 → 140 quiet stretch is not a break
+  expect(line.split('L').length).toBe(3);
+  // An unquoted attribute value swallows a following "/" and leaves the element open.
+  expect(html).not.toMatch(/=[^"\s>]+\/>/);
+  // hover: one strip per point, tiling the graph without overlap, each titled with its bucket's median
+  expect(html.match(/<g><title>[^<]*<\/title>/g)!.map((t) => t.slice(10, -8))).toEqual(
+    [[100, '1.0s'], [101, '2.0s'], [140, '3.0s']].map(([b, v]) => `${bucketLabel(iso(b as number), 3)} · ${v}`));
+  const strips = [...html.matchAll(/<rect x="([\d.-]+)" y="0" width="([\d.]+)"/g)].map((r) => [Number(r[1]), Number(r[2])]);
+  for (let i = 1; i < strips.length; i++) expect(strips[i][0]).toBeCloseTo(strips[i - 1][0] + strips[i - 1][1], 0);
+  expect(html).toContain('<b>2.0s</b><small> median</small>');
+  expect(html).toContain('<b>1.5s</b><small> median</small>');
+  expect(html).toContain('<b>—</b><small> median</small>');
 });
 
-test('renderStatusHtml: no performance → no section (the status part still renders)', () => {
+test('renderStatusHtml: footer is one line; no performance → no section', () => {
   const html = renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null });
   expect(html).not.toContain('Performance · last 7 days');
   expect(html).toContain('All systems operational');
+  expect(html).toMatch(/<footer>Updated <code>now<\/code> · <code>\/status.json<\/code><\/footer>/);
 });
