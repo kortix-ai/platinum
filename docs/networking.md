@@ -131,9 +131,12 @@ Build a template once. Its entrypoint starts the server on every boot, so a play
 cat > minecraft.json <<'EOF'
 {
   "name": "minecraft",
-  "base_image": "docker.io/library/eclipse-temurin:21-jre-noble",
-  "default_cpu": 2, "default_ram_mb": 4096, "default_disk_gb": 10, "size_mb": 2048,
-  "steps": [{"op": "run", "cmd": "mkdir -p /srv/mc && cd /srv/mc && curl -fsSLo server.jar https://piston-data.mojang.com/v1/objects/64bb6d763bed0a9f1d632ec347938594144943ed/server.jar && echo eula=true > eula.txt"}],
+  "base_image": "docker.io/library/eclipse-temurin:25-jre-noble",
+  "default_cpu": 2,
+  "default_ram_mb": 4096,
+  "default_disk_gb": 10,
+  "size_mb": 2048,
+  "steps": [{"op": "run", "cmd": "apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/* && mkdir -p /srv/mc && cd /srv/mc && curl -fsSLo server.jar https://piston-data.mojang.com/v1/objects/33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c/server.jar && echo eula=true > eula.txt && printf 'motd=Minecraft on Platinum\\nonline-mode=true\\nwhite-list=false\\nenforce-whitelist=false\\nview-distance=10\\n' > server.properties"}],
   "entrypoint": "sh -c 'cd /srv/mc && exec /opt/java/openjdk/bin/java -Xmx3G -jar server.jar nogui'"
 }
 EOF
@@ -147,7 +150,7 @@ SBX=$(pt sandbox create -t minecraft -q)
 pt sandbox expose $SBX 25565 --tcp
 ```
 
-The server is ready about 12 s after boot. Add the printed `host:port` as a server in Minecraft: Java Edition. The jar above is 1.21.11; take another version's server jar from its entry in Mojang's version manifest.
+The server is ready about 12 s after boot. Add the printed `host:port` as a server in Minecraft: Java Edition. The jar above is 26.3, which needs Java 25. `online-mode=true` checks each player's Minecraft account; `white-list=false` lets any account join, so turn the whitelist on (`/whitelist on`) for a private server. Take another version's server jar from its entry in Mojang's version manifest.
 
 ## Revoke one token
 

@@ -41,11 +41,20 @@ class WorkerActivation(BaseModel):
     restart_required: bool = Field(..., description='celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.')
 
 
+class Protocol(Enum):
+    http = 'http'
+    tcp = 'tcp'
+
+
 class ExposedPort(BaseModel):
     port: int
-    url: str
+    url: str = Field(..., description='http: the preview URL. tcp: `tcp://<host>:<public_port>`.')
     token: str | None = None
     public: bool
+    protocol: Protocol | None = None
+    host: str | None = Field(None, description='tcp only: the hostname to connect to.')
+    public_port: int | None = Field(None, description='tcp only: the port to connect to. Stable across re-exposes of the same port.')
+    proxy_protocol: bool | None = Field(None, description='tcp only: the guest receives a PROXY v1 line with the client address.')
 
 
 class ExecResult(BaseModel):
