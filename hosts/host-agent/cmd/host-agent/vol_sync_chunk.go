@@ -680,19 +680,28 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		defer release()
 	}
-	if len(adopt) > 0 {
-		if err := c.Adopt(ctx, mi.MountID, mi.Generation, adopt); err != nil {
+	if g.record != nil {
+		if err := g.record(adopt); err != nil {
 			cleanup(false, abs)
-			return n, fmt.Errorf("sync: adopt: %w", err)
+			return n, fmt.Errorf("sync: record: %w", err)
 		}
+	} else {
+		if len(adopt) > 0 {
+			if err := c.Adopt(ctx, mi.MountID, mi.Generation, adopt); err != nil {
+				cleanup(false, abs)
+				return n, fmt.Errorf("sync: adopt: %w", err)
+			}
+		}
+		volNoteAdopting(mi.MountID, adopt, true)
 	}
-	volNoteAdopting(mi.MountID, adopt, true)
 	res, err := g.renameChunk(ctx, ops)
 	if err != nil {
 		cleanup(false, abs)
 		return n, err
 	}
-	volNoteAdopting(mi.MountID, adopt, false)
+	if g.record == nil {
+		volNoteAdopting(mi.MountID, adopt, false)
+	}
 	// Renamed, or removed by the batch. The temp files of the files left
 	// out of it (no stat came back) are removed below, and forgotten only
 	// once they are.
@@ -711,7 +720,9 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
 		placed = append(placed, adopt[k])
 	}
-	volPlaced(ctx, c, mi.MountID, mi.Generation, placed)
+	if g.record == nil {
+		volPlaced(ctx, c, mi.MountID, mi.Generation, placed)
+	}
 	if len(ops) < len(items) {
 		// The temp files whose stat did not come back.
 		inBatch := make(map[string]bool, len(ops))

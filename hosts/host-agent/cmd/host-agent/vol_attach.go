@@ -780,6 +780,9 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 	if _, err := c.Close(ctx, p.MountID, mi.Generation, discard, false); err != nil {
 		log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, err)
 	}
+	if mi.ReadOnly {
+		volViewLogForget(p.MountID)
+	}
 	volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unmounted"})
 	return map[string]any{"finalCommit": final}, nil
 }
@@ -1397,6 +1400,9 @@ func volCloseAll(sandboxID string, orphan bool) {
 			for _, m := range ms {
 				if m.Closed && m.View {
 					_, _ = c.Close(ctx, m.MountID, m.Generation, true, false)
+				}
+				if m.ReadOnly {
+					volViewLogForget(m.MountID)
 				}
 			}
 		}

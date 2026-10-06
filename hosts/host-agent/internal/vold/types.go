@@ -69,8 +69,10 @@ type Policy struct {
 // sync before a freeze. 3 adds volume.sync (drive mode) and adopted files.
 // 4: sandbox.restore commits and closes the old guest's mounts and boots
 // the restored guest with the volMounts it carries. 5 adds the drive change
-// log (volume.logapply, policy.driveLog).
-const VolCapability = 5
+// log (volume.logapply, policy.driveLog). 6: read-only drive views apply the
+// change log too (volume.logapply on a view), and drive log entries may carry
+// small files' bytes inline.
+const VolCapability = 6
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's

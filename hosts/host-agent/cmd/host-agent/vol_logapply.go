@@ -530,8 +530,8 @@ func volLogSlots(effs []*volLogEff) [][]*volLogEff {
 	return slots
 }
 
-// volLogApply applies folded entries to a live read/write drive mount, a
-// batch at a time. Between batches, stop (new entries arrived) ends it: rest
+// volLogApply applies folded entries to a live read/write drive mount, or a
+// read-only view (vol_logapply_view.go), a batch at a time. Between batches, stop (new entries arrived) ends it: rest
 // are the entries it did not get to, and on an error, the failed batch's too.
 //
 // fresh is the cursor before this round read the log: an entry past it
@@ -573,19 +573,29 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		return effs, n, err
 	}
 	volLogRestore(mi)
-	if mi.SandboxID != sandboxID || mi.Closed || mi.ReadOnly || mi.View || mi.SubPath != "" {
+	root := mi.MountPath
+	view := volLogViewMount(mi)
+	if view {
+		// A read-only view: the log goes where its catch-ups go
+		// (vol_logapply_view.go).
+		root = volViewLogPath(ctx, sandboxID, mi)
+	}
+	if mi.SandboxID != sandboxID || mi.Closed || mi.SubPath != "" || (mi.ReadOnly || mi.View) && !view || root == "" {
 		n["skipped"] += len(effs) - skipped
-		return nil, n, nil // not a live read/write drive mount here: nothing to do
+		return nil, n, nil // not a live drive mount here the log applies to: nothing to do
 	}
 	a := st.a
 	if a != nil && len(a.srcs) > volLogSrcsMax {
 		a.srcs = map[string]*volLogSrc{} // a long run: drop the writers' commits read so far
 	}
-	if a == nil || a.gen != mi.Generation || a.g.root != mi.MountPath {
+	if a == nil || a.gen != mi.Generation || a.g.root != root {
 		// The run's first round, or the mount moved to a new disk since.
 		a = &volLogApplier{c: c, gw: gw, sandboxID: sandboxID, mountID: mountID, gen: mi.Generation, org: mi.OrgID, volumeID: mi.VolumeID,
-			srcs: map[string]*volLogSrc{}, gate: &st.gate}
-		a.g = volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: a.hold, logApplied: true}
+			srcs: map[string]*volLogSrc{}, gate: &st.gate, view: view}
+		a.g = volGuestFS{sandboxID: sandboxID, root: root, stepHold: a.hold, logApplied: true}
+		if view {
+			a.g.stepHold, a.g.record = nil, a.recordView
+		}
 		a.g.noReplace, a.g.batchStage = volGuestStageCaps(ctx, sandboxID)
 		st.a = a
 	}
@@ -603,6 +613,9 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		step := a.step
 		if s.ns != nil {
 			step = a.stepNS
+		}
+		if a.view {
+			step = a.stepView
 		}
 		if err := step(ctx, s); err != nil {
 			st.gate.drop()
@@ -700,6 +713,7 @@ type volLogApplier struct {
 	n                  map[string]int
 	srcs               map[string]*volLogSrc // commitID ->
 	gate               *volLogGate           // nil: each batch takes the gate itself
+	view               bool                  // a read-only view (stepView)
 	// lag: for each entry applied since the last [perf] line, how long
 	// after its append it landed in the guest (ms).
 	lag []int64

@@ -970,8 +970,12 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	}
 	// Temp files of a catch-up a killed host agent was staging are on no
 	// record: the search finds them. Only one catch-up of a view runs at a
-	// time (volCmdSync), so none of this process's is in flight.
-	volSweepTempsDue(ctx, volGuestFS{sandboxID: sandboxID, root: view}, mountID, mi.Generation)
+	// time (volCmdSync), and a change-log batch stages only under the file
+	// gate, so none of this process's is in flight.
+	func() {
+		defer volFileGate(mountID)()
+		volSweepTempsDue(ctx, volGuestFS{sandboxID: sandboxID, root: view}, mountID, mi.Generation)
+	}()
 	st := gw.BlockStore()
 	// The unfinished catch-ups to retrace (mountState.Toward). Too many, or
 	// one whose commit is gone (retention dropped it), and the view gets
@@ -1034,36 +1038,75 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			BaseCommitID: mi.BaseCommitID, DeviceID: mi.Device.CHID, Serial: mi.Device.Serial})
 	}
 	out := map[string]any{"mountedCommitId": shown.CommitID, "applied": 0, "conflicts": 0}
-	if len(mi.Toward) == 0 && (h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha) {
+	// The view's change-log state (vol_logapply_view.go): what the log
+	// applied here and has not seen head reach yet.
+	vl := volViewLogOf(mi)
+	if vl == nil {
+		return nil, &vold.CodedError{Code: "commit_failed", Msg: "sync: the mount changed device meanwhile; retrying", Retryable: true}
+	}
+	volViewLogSetPath(vl, view)
+	atHead := len(mi.Toward) == 0 && (h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha)
+	if atHead && !volViewLogOwes(mountID) {
 		report() // clears an error an earlier attempt left
 		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 		return out, nil
 	}
 
-	sIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(shown))
-	if err != nil {
-		return nil, fmt.Errorf("sync: view index: %w", err)
-	}
 	hIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(h))
 	if err != nil {
 		return nil, fmt.Errorf("sync: head index: %w", err)
 	}
-	var toward []*volimg.Index
-	for _, t := range mi.Toward {
-		if x := towardIdx[t.CommitID]; x != nil && t.CommitID != h.CommitID && t.CommitID != shown.CommitID {
-			toward = append(toward, x) // (head's and the shown commit's paths are in the diff already)
+	var changes []volimg.Change
+	sIdx := hIdx
+	if !atHead {
+		if sIdx, err = volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(shown)); err != nil {
+			return nil, fmt.Errorf("sync: view index: %w", err)
+		}
+		var toward []*volimg.Index
+		for _, t := range mi.Toward {
+			if x := towardIdx[t.CommitID]; x != nil && t.CommitID != h.CommitID && t.CommitID != shown.CommitID {
+				toward = append(toward, x) // (head's and the shown commit's paths are in the diff already)
+			}
+		}
+		if changes, err = volViewChanges(ctx, sIdx, hIdx, toward); err != nil {
+			return nil, fmt.Errorf("sync: diff: %w", err)
 		}
 	}
-	changes, err := volViewChanges(ctx, sIdx, hIdx, toward)
-	if err != nil {
-		return nil, fmt.Errorf("sync: diff: %w", err)
-	}
 	steps.mark("diff")
+	gfs := volGuestFS{sandboxID: sandboxID, root: view, noReplace: volGuestNoReplace(ctx, sandboxID)}
+	// From here to the view's commit the catch-up holds the file gate: a
+	// change-log batch (vol_logapply_view.go) never writes between what it
+	// decides and what it writes. Head's older version never goes over one
+	// the log brought further, nor brings back a file the log removed
+	// (volLogHoldBack); the paths it holds back, and every other one the log
+	// recorded, are brought to head once head has them (volViewOwed).
+	defer volFileGate(mountID)()
+	now := time.Now()
+	owed, settled, waiting, err := volViewOwed(ctx, mountID, hIdx, changes, now)
+	if err != nil {
+		return nil, fmt.Errorf("sync: log records: %w", err)
+	}
+	changes, held := volLogHoldBack(mountID, append(changes, owed...), now)
+	changes = volViewAtHead(ctx, gfs, vl.done, changes)
+	behind := held + waiting
+	if behind > 0 {
+		out["behind"] = behind
+	}
+	if atHead && len(changes) == 0 {
+		volViewLogSettle(mountID, mi.Generation, settled)
+		report()
+		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
+		return out, nil
+	}
 	// From the first write on the view is part way to head until the last
 	// lands: said first, so a catch-up that stops anywhere (an error, the
-	// host-agent going away) leaves the next one what to retrace.
-	if err := c.AddToward(ctx, mountID, mi.Generation, h); err != nil {
-		return nil, fmt.Errorf("sync: record the catch-up: %w", err)
+	// host-agent going away) leaves the next one what to retrace. (A view
+	// at head writing only what the log recorded keeps the records until it
+	// lands: they are what the next one retraces.)
+	if !atHead {
+		if err := c.AddToward(ctx, mountID, mi.Generation, h); err != nil {
+			return nil, fmt.Errorf("sync: record the catch-up: %w", err)
+		}
 	}
 
 	// Deletes deepest first, then directories shallowest first (batch 1);
@@ -1103,7 +1146,6 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		}
 		return x, nil
 	}
-	gfs := volGuestFS{sandboxID: sandboxID, root: view, noReplace: volGuestNoReplace(ctx, sandboxID)}
 	var staged []string
 	dropStaged := func() {
 		if len(staged) == 0 {
@@ -1232,6 +1274,8 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		return nil, fmt.Errorf("sync: record the view's commit: %w", err)
 	}
 	shown = h
+	volViewLogSettle(mountID, mi.Generation, settled)
+	volViewNoteWritten(ctx, gfs, vl.done, files)
 	report()
 	volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
@@ -1409,6 +1453,10 @@ type volGuestFS struct {
 	// batchStage: the guest agent has stage_files (vol1.stage), so a chunk
 	// of small files stages in one call (vol_logapply.go).
 	batchStage bool
+	// record (a change-log apply to a read-only view, vol_logapply_view.go):
+	// a chunk's copies are recorded through it before their renames instead
+	// of adopted with vold. A view never commits, so it has nothing to adopt.
+	record func(entries []vold.AdoptEntry) error
 }
 
 type volLocal struct {
