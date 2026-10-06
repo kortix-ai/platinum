@@ -397,13 +397,23 @@ const driveMergesInFlight = 3
 // may wait before the mount's commits slow to the merge's pace.
 const driveLogMergesInFlight = 64
 
-// driveLogFlushGap spaces a drive-log mount's flush commits. They no longer
-// wait for merges, and a busy guest flushes all the time: every commit
-// re-uploads the blocks the guest keeps rewriting, and a change-log batch
-// arriving from another mount waits out the commit in flight (HoldFor).
-// Half a second keeps an edit's way onto the log short while a commit runs
-// a few times a second at most.
-const driveLogFlushGap = 500 * time.Millisecond
+// driveLogFlushGap spaces a drive-log mount's flush commits by how far its
+// merges are behind: half a second per side commit still waiting for its
+// merge (at least one), at most driveLogFlushGapMax. They no longer stop
+// for the merge (driveLogMergesInFlight), and a busy guest flushes all the
+// time: committing at every flush doubled the volume's merge jobs, the merge
+// fell behind (6.8 s p50 from commit to head on the rig, against 1.5 s), and
+// every sync settling against head held the mount's commits longer. Spaced
+// by the backlog, a mount's commits keep its edits flowing onto the log
+// while the merge keeps up, and slow down with it when it does not.
+func (m *Mount) driveLogFlushGap() time.Duration {
+	return min(driveLogFlushGapMin*time.Duration(max(1, len(m.pendingJobs()))), driveLogFlushGapMax)
+}
+
+const (
+	driveLogFlushGapMin = 500 * time.Millisecond
+	driveLogFlushGapMax = 5 * time.Second
+)
 
 // mergeBehind reports whether a drive mount's background commits wait for
 // its merges (see driveMergesInFlight).
@@ -1736,7 +1746,7 @@ func (m *Mount) loop() {
 			if next := lastStart.Add(minInterval()); next.After(at) {
 				at = next
 			}
-			if next := lastStart.Add(driveLogFlushGap); m.st.Policy.DriveLog && next.After(at) {
+			if next := lastStart.Add(m.driveLogFlushGap()); m.st.Policy.DriveLog && next.After(at) {
 				at = next
 			}
 			if flushAt.IsZero() || at.Before(flushAt) {
@@ -1787,6 +1797,11 @@ func (m *Mount) loop() {
 				return
 			}
 			continue
+		}
+		if m.st.Policy.DriveLog && !m.closed.Load() && len(m.pendingJobs()) > 0 {
+			// A drive-log mount's flush gap follows its merges
+			// (driveLogFlushGap): its oldest one is followed as it lands.
+			m.awaitOldestJob()
 		}
 		due := false
 		reason := "background"
