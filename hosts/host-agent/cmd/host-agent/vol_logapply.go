@@ -68,6 +68,11 @@ const (
 	// volLogPendingMax bounds what a mount's runs keep deferred; past it the
 	// oldest are dropped (the merge and the next sync bring them).
 	volLogPendingMax = 20000
+	// Inline bytes a round reads, and a mount keeps deferred. Past the
+	// second the older entries drop theirs: they read the writer's commit
+	// instead, as entries without data do.
+	volLogReadDataMax    = 32 << 20
+	volLogPendingDataMax = 64 << 20
 )
 
 // volLogPending are, per mount, the folded entries a run read and has not
@@ -198,6 +203,15 @@ func volLogDefer(mountID string, effs []*volLogEff) {
 		}
 		all = kept
 	}
+	var data int
+	for _, e := range all {
+		if !e.Inline || e.Op != "put" {
+			continue
+		}
+		if data += len(e.Data); data > volLogPendingDataMax {
+			e.Inline, e.Data = false, nil
+		}
+	}
 	volLogPending[mountID] = all
 }
 
@@ -206,6 +220,7 @@ func volLogDefer(mountID string, effs []*volLogEff) {
 // entries remain.
 func volReadDriveLog(ctx context.Context, mountID string, after int64) (entries []volLogEntry, last int64, more bool, err error) {
 	last = after
+	data := 0
 	for {
 		page, err := volGetDriveLog(ctx, mountID, last)
 		if err != nil {
@@ -214,12 +229,13 @@ func volReadDriveLog(ctx context.Context, mountID string, after int64) (entries 
 		entries = append(entries, page.Entries...)
 		for _, e := range page.Entries {
 			last = max(last, e.Seq)
+			data += len(e.Data)
 		}
 		last = max(last, page.Last)
 		if !page.More || len(page.Entries) == 0 && page.Last <= after {
 			return entries, last, false, nil
 		}
-		if len(entries) >= volLogReadMax {
+		if len(entries) >= volLogReadMax || data >= volLogReadDataMax {
 			return entries, last, true, nil
 		}
 		after = last
@@ -771,6 +787,9 @@ func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 
 // sources loads the writers' commits the puts name, in parallel.
 func (a *volLogApplier) sources(ctx context.Context, puts []*volLogEff) {
+	if len(puts) == 0 {
+		return
+	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	st := a.gw.BlockStore()
@@ -810,12 +829,34 @@ type volLogPut struct {
 // prepare finds each put's version in its writer's commit, and reads the
 // small ones. A version that cannot be read or is a SQLite database is
 // left to the merge.
+//
+// An inline put carries its bytes and metadata: it needs no writer's commit
+// (which may not even be recorded yet), only the same SQLite check.
 func (a *volLogApplier) prepare(ctx context.Context, puts []*volLogEff) []*volLogPut {
-	a.sources(ctx, puts)
 	out := make([]*volLogPut, len(puts))
+	var load []*volLogEff
+	for i, e := range puts {
+		we := e.inlineEntry()
+		if we == nil {
+			load = append(load, e)
+			continue
+		}
+		if we.Size >= 16 && bytes.HasPrefix(e.Data, []byte(volSQLiteMagic)) {
+			continue
+		}
+		body := e.Data
+		if body == nil {
+			body = []byte{}
+		}
+		out[i] = &volLogPut{eff: e, we: we, body: body}
+	}
+	a.sources(ctx, load)
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	for i, e := range puts {
+		if e.inlineEntry() != nil {
+			continue
+		}
 		s := a.srcs[e.Commit.CommitID]
 		if s.err != nil {
 			log.Printf("[host-agent] %s: logapply %s: commit %s: %v (left to the merge)", a.sandboxID, a.mountID, e.Commit.CommitID, s.err)

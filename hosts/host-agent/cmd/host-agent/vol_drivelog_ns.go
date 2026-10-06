@@ -245,7 +245,7 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 	// its mode and owner. One that does not check out is the merge's.
 	var check []*volLogEff
 	for _, e := range s.ns {
-		if e.Op == "mv" || e.Op == "mkdir" {
+		if e.Op == "mv" || e.Op == "mkdir" && e.inlineEntry() == nil {
 			check = append(check, e)
 		}
 	}
@@ -260,7 +260,9 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 			n["skipped"]++
 			continue
 		}
-		if e.Op == "mv" || e.Op == "mkdir" {
+		if ie := e.inlineEntry(); ie != nil && e.Op == "mkdir" {
+			dirs[e.Path] = ie // its mode and owner came with it
+		} else if e.Op == "mv" || e.Op == "mkdir" {
 			src := a.srcs[e.Commit.CommitID]
 			var we *volimg.Entry
 			if src.err != nil {
