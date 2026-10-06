@@ -228,7 +228,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
 		noteUncappedVM()
-		cmd := exec.Command(chBinary, chArgs...)
+		cmd := exec.Command(setprivBinary, append(chPrivilegeArgs(), chArgs...)...)
 		// Cloud Hypervisor inherits its environment by default, so leaving Env
 		// nil would make the agent's credentials readable through the guest VMM.
 		cmd.Env = sandboxChildProcessEnv()
@@ -262,12 +262,47 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
-	args := append(wrap, chArgs...)
+	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", setprivBinary)
+	args := append(append(wrap, chPrivilegeArgs()...), chArgs...)
 	cmd := exec.Command("systemd-run", args...)
 	cmd.Env = sandboxChildProcessEnv()
 	return cmd
 }
+
+// setprivBinary drops privileges between systemd-run and Cloud Hypervisor.
+// util-linux ships it on every supported host image.
+const setprivBinary = "/usr/bin/setpriv"
+
+// chCapabilities is the capability bounding set Cloud Hypervisor runs with.
+//
+// CH runs as root in the host's namespaces. Before this it also held all 41
+// capabilities, and its main thread runs without a seccomp filter; code
+// executing in any CH thread shares that address space, so the per-thread
+// filters on the vCPU and device threads are not a boundary on their own. An
+// escaped CH could load kernel modules, mount filesystems, ptrace any process
+// or rewrite nftables.
+//
+// Kept: file access to the jail and /dev/kvm (chown, dac_*, fowner, fsetid),
+// TAP setup (net_admin), VFIO/GPU passthrough and pinned memory (ipc_lock,
+// sys_rawio, sys_resource), vCPU thread priority (sys_nice), and sys_ptrace
+// for userfaultfd on hosts where vm.unprivileged_userfaultfd is 0 (the
+// ondemand restore). Everything else is dropped, and no_new_privs stops a
+// setuid or file-capability binary from handing any of it back.
+var chCapabilities = []string{
+	"chown", "dac_override", "dac_read_search", "fowner", "fsetid",
+	"net_admin", "ipc_lock", "sys_rawio", "sys_resource", "sys_nice", "sys_ptrace",
+}
+
+func chPrivilegeArgsFor(binary string) []string {
+	return []string{
+		"--no-new-privs",
+		"--inh-caps=-all",
+		"--bounding-set=-all,+" + strings.Join(chCapabilities, ",+"),
+		"--", binary,
+	}
+}
+
+func chPrivilegeArgs() []string { return chPrivilegeArgsFor(chBinary) }
 
 // vmScopeArgs returns the systemd-run --scope arguments (unit + slice + all cgroup
 // --property flags) launchCH uses for a VM of the given spec — WITHOUT the trailing
@@ -335,7 +370,9 @@ func verifyLaunchScopeAccepted() error {
 	// A representative 1 vCPU / 512 MiB spec exercises every property NAME/format the
 	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
 	// exactly what systemd validates, independent of the numeric values.
-	args := append(vmScopeArgs(unit, 1, 512), "--", "/bin/true")
+	// The same privilege drop the launch uses, so a host whose setpriv rejects
+	// the capability list refuses readiness instead of failing every VM.
+	args := append(append(vmScopeArgs(unit, 1, 512), "--", setprivBinary), chPrivilegeArgsFor("/bin/true")...)
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()
 	msg := strings.TrimSpace(string(out))
 	if err != nil {

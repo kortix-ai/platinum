@@ -127,6 +127,12 @@ func TestLaunchCHArgvByMode(t *testing.T) {
 		t.Fatal("Cloud Hypervisor launch inherited the host-agent environment")
 	}
 	joined := strings.Join(cmd.Args, " ")
+	// CH must never start with the full capability set (see chCapabilities).
+	if !strings.Contains(joined, "-- "+setprivBinary+" --no-new-privs") ||
+		!strings.Contains(joined, "--bounding-set=-all,+") ||
+		strings.Contains(joined, "sys_admin") || strings.Contains(joined, "sys_module") {
+		t.Fatalf("CH must launch through setpriv with a reduced bounding set, got %v", cmd.Args)
+	}
 	if !strings.Contains(joined, "systemd-run") ||
 		!strings.Contains(joined, "--slice=pt-vms.slice") ||
 		!strings.Contains(joined, "--property=MemoryMax=") ||
@@ -140,13 +146,14 @@ func TestLaunchCHArgvByMode(t *testing.T) {
 	// Degrade: bare exec, and the VM is counted as permanently uncapped.
 	setLaunchMode(launchMode{SystemdRun: true, Reason: "pt-vms.slice not loaded"})
 	cmd = launchCH("sbx2", 2, 1024, []string{"--api-socket", "/tmp/y.sock"})
-	if cmd.Args[0] != chBinary {
-		t.Fatalf("degraded mode must exec CH directly, got %v", cmd.Args)
+	if cmd.Args[0] != setprivBinary {
+		t.Fatalf("degraded mode must exec CH through setpriv, got %v", cmd.Args)
 	}
 	if strings.Contains(strings.Join(cmd.Args, " "), "systemd-run") {
 		t.Fatalf("degraded mode must not use systemd-run, got %v", cmd.Args)
 	}
-	if cmd.Args[1] != "--api-socket" || cmd.Args[2] != "/tmp/y.sock" {
+	n := len(cmd.Args)
+	if cmd.Args[n-3] != chBinary || cmd.Args[n-2] != "--api-socket" || cmd.Args[n-1] != "/tmp/y.sock" {
 		t.Fatalf("degraded mode must pass the raw CH args through, got %v", cmd.Args)
 	}
 	m, ever, uncapped := currentLaunchMode()
