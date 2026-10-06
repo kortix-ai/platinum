@@ -1056,7 +1056,7 @@ func (g volGuestFS) stageFiles(ctx context.Context, abs []string, items []volSta
 		for _, x := range e.Extents {
 			data += x.Len
 		}
-		files[i] = volStageFileReq{Path: abs[i], Size: int64(e.Size), Mode: e.Mode & 0o7777, Own: e.UID != 0 || e.GID != 0,
+		files[i] = volStageFileReq{Path: abs[i], Size: int64(e.Size), Mode: volGuestMode(e.Mode), Own: e.UID != 0 || e.GID != 0,
 			UID: int(e.UID), GID: int(e.GID), MtimeNs: e.MtimeNs, Sparse: data < e.Size}
 		total += int64(e.Size)
 	}

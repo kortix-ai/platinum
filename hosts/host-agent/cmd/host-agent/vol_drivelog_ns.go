@@ -181,7 +181,7 @@ func volNSArgs(abs func(string) string, steps []volNSStep, dirs map[string]*voli
 		case 'K':
 			mode, owner := uint32(0o755), "-"
 			if d := dirs[s.e.Path]; d != nil {
-				if m := d.Mode & 0o7777; m != 0 {
+				if m := volGuestMode(d.Mode); m != 0 {
 					mode = m
 				}
 				if d.UID != 0 || d.GID != 0 {
