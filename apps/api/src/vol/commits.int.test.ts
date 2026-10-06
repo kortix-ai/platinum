@@ -264,6 +264,45 @@ dbTest('a deleted volume opens no upload intent', async () => {
   expect(n).toBe(0);
 });
 
+dbTest('the host a data-mount sandbox left is fenced once the sandbox moves again, not forbidden', async () => {
+  // Prod 2026-09-30: restore_from_backup moved a sandbox from host A to B, a
+  // second restore re-placed it on B (prev_host_id B), and A's generation of
+  // its /data mount got a 403 for good: vold retried every 30 s for a week
+  // and paged hourly, long after the volume was deleted and purged.
+  const { hostBeginIntent, hostSubmitCommit } = await import('./hostApi');
+  const v = await volume();
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const other = await makeHost(pg, { state: 'ready' });
+  try {
+    const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: other });
+    sandboxesMade.push(sbx);
+    await pg`UPDATE sandboxes SET prev_host_id = ${hostId} WHERE id = ${sbx}`;
+    const mount = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${other}, '/data', 5, ${v.head}, ${v.head}, 'mounted')`;
+    const body = () => ({ volumeId: v.id, mountId: mount, commitId: newCommitId(), baseCommitId: v.head, generation: 4,
+      imageSha: sha('7'), indexSha: sha('a'), sizeBytes: 1073741824 });
+    // The host the sandbox just left still lands its final commit.
+    expect((await hostBeginIntent(hostId, body())).status).toBe(200);
+    // The sandbox moved again: that host is no writer any more, and is told so for good.
+    await pg`UPDATE sandboxes SET prev_host_id = ${other} WHERE id = ${sbx}`;
+    for (const r of [await hostBeginIntent(hostId, body()), await hostSubmitCommit(hostId, body())]) {
+      expect([r.status, (r.body as any).code]).toEqual([409, 'mount_fenced']);
+    }
+    // Deleted (and later purged) changes nothing: still final.
+    await pg`UPDATE volumes SET deleted_at = now() WHERE id = ${v.id}`;
+    const r = await hostBeginIntent(hostId, body());
+    expect([r.status, (r.body as any).code]).toEqual([409, 'mount_fenced']);
+  } finally {
+    await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v.id}`;
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v.id}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE host_id = ${other})`;
+    await pg`DELETE FROM sandboxes WHERE host_id = ${other}`;
+    await pg`DELETE FROM hosts WHERE id = ${other}`;
+  }
+});
+
 dbTest('a pull that finishes inside a detach leaves the detach in charge, and a busy detach leaves a mount that parks at the next stop', async () => {
   const { onVolCommandComplete } = await import('./hostApi');
   const { reportMount } = await import('./mounts');

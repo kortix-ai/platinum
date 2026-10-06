@@ -22,18 +22,23 @@ import { scheduleMountSync } from './driveSync';
 export type HostReply = { status: number; body: Record<string, unknown> };
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
 const deny = (msg: string): HostReply => ({ status: 403, body: { error: msg, code: 'forbidden' } });
-const fencedReply = (why: string): HostReply => ({ status: 409, body: { error: `this root disk generation is no longer the writer: ${why}`, code: 'mount_fenced' } });
+const fencedReply = (why: string, what = 'root disk'): HostReply => ({ status: 409, body: { error: `this ${what} generation is no longer the writer: ${why}`, code: 'mount_fenced' } });
 
 /**
- * A host that lost a root disk's mount (the sandbox was started on another
- * host) is told its generation is fenced, not merely forbidden: a 403 keeps
- * vold retrying the commit for good, a fence ends that generation.
+ * A host that lost a mount (the sandbox was started, restored or migrated on
+ * another host, and this host is not the one it just left) is told its
+ * generation is fenced, not merely forbidden: a 403 keeps vold retrying the
+ * commit for good, a fence ends that generation. A data mount's departing
+ * host was a writer only until the sandbox moved again; its commits after
+ * that, like a root disk's, can never land.
  */
 async function denyMount(hostId: string, volumeId: string, mountId: string | null | undefined, msg: string): Promise<HostReply> {
   if (mountId) {
     const [m] = await db.select({ mountPath: volumeMounts.mountPath, hostId: volumeMounts.hostId }).from(volumeMounts)
       .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId))).limit(1);
-    if (m?.mountPath === '/' && m.hostId !== hostId) return fencedReply('the sandbox was started on another host');
+    if (m && m.hostId !== hostId) {
+      return m.mountPath === '/' ? fencedReply('the sandbox was started on another host') : fencedReply('the sandbox moved to another host', 'mount');
+    }
   }
   return deny(msg);
 }

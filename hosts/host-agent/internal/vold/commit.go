@@ -1811,7 +1811,8 @@ func (m *Mount) loop() {
 		if err != nil && mountFenced(err) {
 			// The control plane moved this mount to another generation (a
 			// root disk started on another host while this one was cut
-			// off). Nothing this generation holds can ever land: stop
+			// off, a sandbox restored or migrated away and then moved
+			// again). Nothing this generation holds can ever land: stop
 			// committing. Once the device is closed (the stale reap kills
 			// the VM and closes it) the overlays go.
 			if m.fenced.CompareAndSwap(false, true) {
@@ -1857,8 +1858,8 @@ func anyFinal(ws []*commitWaiter) bool {
 	return false
 }
 
-// mountFenced reports a control plane answer that this generation of a root
-// volume's mount is no longer its writer (409 mount_fenced).
+// mountFenced reports a control plane answer that this generation of a
+// mount is no longer its writer (409 mount_fenced).
 func mountFenced(err error) bool {
 	return err != nil && strings.Contains(err.Error(), `"mount_fenced"`)
 }
