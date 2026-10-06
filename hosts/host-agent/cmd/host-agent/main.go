@@ -1693,6 +1693,11 @@ func heartbeatLoop(ctx context.Context) {
 			// chHasHoleAwarePrefault). Every beat, so a replaced binary shows
 			// after the agent restarts, and the fleet view shows which hosts lag.
 			body["chPrefaultHoleAware"] = chHasHoleAwarePrefault()
+			// Which CH build this host would launch next (infra/ch/ch.pin pins
+			// it by sha256), so drift shows in the fleet view, not after a stop.
+			if id := installedCHIdentity(); id.SHA256 != "" {
+				body["chBinary"] = id
+			}
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
 			// Without this, the CP can't tell if `sandbox.fetch_snap` would

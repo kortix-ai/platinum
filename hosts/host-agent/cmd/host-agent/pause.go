@@ -433,6 +433,8 @@ var chHasHoleAwarePrefault = sync.OnceValue(func() bool {
 func reportCHCapabilities() {
 	prefault, holeAware := chHasPrefaultLog(), chHasHoleAwarePrefault()
 	log.Printf("[host-agent] CH capability probe: hole-aware-prefault=%v (%s)", holeAware, chBinary)
+	id := installedCHIdentity()
+	log.Printf("[host-agent] CH binary: version=%s sha256=%s (%s)", id.Version, id.SHA256, chBinary)
 	if prefault && !holeAware {
 		captureErr(fmt.Errorf("cloud-hypervisor at %s lacks the hole-aware prefault (infra/ch/patches/0004): every resumed VM on this host becomes fully resident, and under memory pressure stops discard guest RAM — reinstall the patched CH", chBinary),
 			"ch-capability", map[string]string{"host": hostID, "ch": chBinary, "cause": "no-hole-aware-prefault"})
@@ -639,6 +641,10 @@ type stopSnapMeta struct {
 	// memory snapshot, so the image holds no in-flight block I/O. The resume
 	// thaws it. See stop_quiesce.go.
 	FsFrozen bool `json:"fs_frozen,omitempty"`
+	// ChVersion: the upstream release of the CH process that wrote the memory
+	// image (vmm.ping). A resume under a different release cold-boots the kept
+	// disk instead of restoring (chSnapshotIncompatible).
+	ChVersion string `json:"ch_version,omitempty"`
 }
 
 // chRemoteCtx runs `ch-remote --api-socket <apiSock> <args...>` bounded by
@@ -1283,7 +1289,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return fmt.Errorf("strip snapshot fs devices: %w", err)
 	}
 
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, FsFrozen: fsFrozen}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, FsFrozen: fsFrozen, ChVersion: runningCHVersion(v.apiSock)}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		// Keep the guest runnable; returning while CH stays paused would strand
@@ -1838,6 +1844,15 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	if !meta.DiskOnly {
 		if img := guestKmodDiskMissing(filepath.Join(snapDir, "config.json")); img != "" {
 			log.Printf("[host-agent] sandbox %s: guest module disk %s is not on this host; cold-booting on head (memory image discarded)", sandboxID, img)
+			meta.DiskOnly = true
+		}
+	}
+	// A memory image from another CH release is not handed to this one. The
+	// fleet rolls CH with deploy-hosts, so a sandbox stopped before a release
+	// change resumes after it: cold-boot its kept disk rather than restore.
+	if !meta.DiskOnly {
+		if inst := installedCHIdentity().Version; chSnapshotIncompatible(meta.ChVersion, inst) {
+			log.Printf("[host-agent] sandbox %s: memory image written by cloud-hypervisor %s, this host runs %s; cold-booting on head (memory image discarded)", sandboxID, meta.ChVersion, inst)
 			meta.DiskOnly = true
 		}
 	}
