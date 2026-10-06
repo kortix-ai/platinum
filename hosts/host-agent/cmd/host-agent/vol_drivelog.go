@@ -328,6 +328,9 @@ type volLogEntry struct {
 	// mv: where the file was, and its version there.
 	SrcPath    string `json:"srcPath,omitempty"`
 	SrcBaseVid string `json:"srcBaseVid,omitempty"`
+	// At is when the entry was appended (unix ms; 0 from an older control
+	// plane): what the receiver's [perf] line measures its lag from.
+	At int64 `json:"at,omitempty"`
 }
 
 // volLogPage: Last is the last seq the page covers (served or not: this

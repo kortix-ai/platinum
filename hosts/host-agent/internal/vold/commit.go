@@ -1661,6 +1661,10 @@ func (m *Mount) loop() {
 		// probeAt is when a drive-log mount's guest is asked for its
 		// unsynced writes next (driveProbeEvery).
 		probeAt time.Time
+		// What a commit waited for since the device went dirty (the
+		// cadence line): a sync's hold, or the mount's merges.
+		waitFrom, lastIter time.Time
+		heldFor, behindFor time.Duration
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -1700,6 +1704,14 @@ func (m *Mount) loop() {
 		now := time.Now()
 		ls := m.ls.Load()
 		pending := len(ls.frozen) > 0
+		if !waitFrom.IsZero() {
+			if dt := now.Sub(lastIter); m.held(now) {
+				heldFor += dt
+			} else if m.mergeBehind() {
+				behindFor += dt
+			}
+		}
+		lastIter = now
 		activeDirty := ls.active != nil && !ls.active.bm.empty()
 		// A thaw rewrites the superblock, so every commit leaves that unit
 		// behind in the new epoch. Only more than that is worth a commit.
@@ -1708,6 +1720,9 @@ func (m *Mount) loop() {
 			dirtySince = time.Time{}
 		} else if dirtySince.IsZero() {
 			dirtySince = now
+		}
+		if realDirty && waitFrom.IsZero() {
+			waitFrom = now
 		}
 		if m.closed.Load() && len(waiters) == 0 && m.settled() {
 			m.closeStop()
@@ -1819,6 +1834,12 @@ func (m *Mount) loop() {
 		ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "c/"+m.key()), 10*time.Minute)
 		res, err := m.runCommit(ctx, o)
 		cancel()
+		if !waitFrom.IsZero() && m.st.Drive {
+			log.Printf("[perf] vold %s cadence %s: dirty=%s held=%s behind=%s commit=%s %s", m.key(), reason,
+				now.Sub(waitFrom).Round(time.Millisecond), heldFor.Round(time.Millisecond), behindFor.Round(time.Millisecond),
+				time.Since(now).Round(time.Millisecond), res.Outcome)
+		}
+		waitFrom, heldFor, behindFor = time.Time{}, 0, 0
 		if err != nil {
 			backoff = commitBackoff(backoff, treeTooLarge(err))
 			retryAt = time.Now().Add(backoff)

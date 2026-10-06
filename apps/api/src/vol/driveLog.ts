@@ -399,6 +399,7 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
   const last = page.length ? Number(page[page.length - 1].seq) : after;
   const entries = page.filter((r: typeof volumeDriveLog.$inferSelect) => !r.contested && r.mountId !== mountId).map((r: typeof volumeDriveLog.$inferSelect) => ({
     seq: Number(r.seq), path: r.path, op: r.op, vid: r.vid, baseVid: r.baseVid, size: Number(r.fileSize), mountId: r.mountId,
+    at: r.createdAt instanceof Date ? r.createdAt.getTime() : 0,
     ...(r.op === 'mv' ? { srcPath: r.srcPath, srcBaseVid: r.srcBaseVid } : {}),
     commit: { commitId: r.commitId, imageSha: r.imageSha, indexSha: r.indexSha, sizeBytes: Number(r.commitSizeBytes) },
   }));

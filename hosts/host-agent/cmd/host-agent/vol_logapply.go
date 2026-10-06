@@ -549,9 +549,13 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		if err != nil {
 			e = " err=" + err.Error()
 		}
-		log.Printf("[perf] %s volume.logapply %s paths=%d batches=%d/%d deferred=%d applied=%d kept=%d skipped=%d first=%s took=%s%s",
+		var lag []int64
+		if st.a != nil {
+			lag, st.a.lag = st.a.lag, nil
+		}
+		log.Printf("[perf] %s volume.logapply %s paths=%d batches=%d/%d deferred=%d applied=%d kept=%d skipped=%d first=%s took=%s%s%s",
 			sandboxID, mountID, len(effs), done, len(steps), len(rest), n["applied"], n["kept"], n["skipped"],
-			first.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), e)
+			first.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), volLogLagStat(lag), e)
 	}()
 	if len(steps) == 0 {
 		return nil, n, nil
@@ -696,6 +700,25 @@ type volLogApplier struct {
 	n                  map[string]int
 	srcs               map[string]*volLogSrc // commitID ->
 	gate               *volLogGate           // nil: each batch takes the gate itself
+	// lag: for each entry applied since the last [perf] line, how long
+	// after its append it landed in the guest (ms).
+	lag []int64
+}
+
+// noteLag records an applied entry's append-to-guest lag.
+func (a *volLogApplier) noteLag(e *volLogEff) {
+	if e.At > 0 {
+		a.lag = append(a.lag, time.Now().UnixMilli()-e.At)
+	}
+}
+
+// volLogLagStat is the [perf] line's lag summary: " lag=p50/max" in ms.
+func volLogLagStat(lag []int64) string {
+	if len(lag) == 0 {
+		return ""
+	}
+	slices.Sort(lag)
+	return fmt.Sprintf(" lag=%d/%dms", lag[len(lag)/2], lag[len(lag)-1])
 }
 
 // lockFiles takes the mount's file gate for a batch: through the run's hold
@@ -895,6 +918,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 
 	var dels []volGuardOp
 	delRec := map[string]volLogRec{}
+	delEff := map[string]*volLogEff{}
 	for _, e := range s.dels {
 		local := locals[e.Path]
 		if !over(e, local) {
@@ -907,6 +931,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 		bv, _ := volimg.ParseULID(e.BaseVid)
 		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.raw})
 		delRec[e.Path] = volLogRec{op: "del", vid: bv}
+		delEff[e.Path] = e
 	}
 	var items []volStageItem
 	byEntry := map[*volimg.Entry]*volLogPut{}
@@ -960,6 +985,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 				rec.at = time.Now()
 				applied[dels[i].path] = rec
 				delete(done, dels[i].path)
+				a.noteLag(delEff[dels[i].path])
 			} else {
 				n["kept"]++
 			}
@@ -985,6 +1011,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	for _, it := range items {
 		if d, ok := done[it.path]; ok && d.vid == it.e.Vid {
 			recs[it.path] = volLogRec{op: "put", vid: it.e.Vid, at: time.Now()}
+			a.noteLag(byEntry[it.e].eff)
 		}
 	}
 	volLogNote(a.mountID, recs)
