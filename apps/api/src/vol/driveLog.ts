@@ -41,6 +41,19 @@ type Tx = any;
 /** Hosts from this vol_v on run volume.logapply. */
 export const DRIVE_LOG_MIN_VOL_V = VOL_V_DRIVE_LOG;
 export const DRIVE_LOG_MAX_ENTRIES = 2000;
+/**
+ * The conflict check reads every entry path and each of its parent folders,
+ * so an append's cost is the sum of its paths' depths, not its entry count:
+ * 2000 entries at the 4096-byte path limit come to millions of ancestor
+ * strings and a query far past Postgres's 65,535 bind parameters. Both are
+ * counted before anything is built or locked, and an append over either
+ * bound is refused with 413 (the writer leaves that commit to the merge).
+ */
+export const DRIVE_LOG_MAX_PATH_KEYS = 32_000;
+export const DRIVE_LOG_MAX_PATH_BYTES = 8 << 20;
+/** Paths per conflict query: two IN lists of this many stay far under the bind-parameter limit. */
+const PATH_QUERY_CHUNK = 5000;
+const DIR_QUERY_CHUNK = 1000;
 export const DRIVE_LOG_READ_DEFAULT = 500;
 /** Rows older than this are compacted (the newest row of a volume stays). */
 export const DRIVE_LOG_TTL_MIN = 30;
@@ -79,7 +92,23 @@ function str(v: unknown, max: number): v is string {
   return typeof v === 'string' && v.length <= max;
 }
 
-export function parseAppend(body: any): { commit: DriveLogCommit; entries: DriveLogEntryIn[] } | string {
+/**
+ * What one path costs the conflict check: itself and each parent folder
+ * (keys), and their combined length (bytes). Counted without building them.
+ */
+export function pathKeyCost(p: string): { keys: number; bytes: number } {
+  let keys = 1;
+  let bytes = p.length;
+  for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) { keys++; bytes += i; }
+  return { keys, bytes };
+}
+
+/** An append refused as a whole: 413 when it is valid but too costly to check. */
+export class AppendTooLarge {
+  constructor(readonly error: string) {}
+}
+
+export function parseAppend(body: any): { commit: DriveLogCommit; entries: DriveLogEntryIn[] } | string | AppendTooLarge {
   if (!body || typeof body !== 'object') return 'body must be a JSON object';
   const c = body.commit;
   if (!c || typeof c !== 'object') return 'commit is required';
@@ -91,9 +120,21 @@ export function parseAppend(body: any): { commit: DriveLogCommit; entries: Drive
   if (!Array.isArray(body.entries)) return 'entries must be an array';
   if (body.entries.length > DRIVE_LOG_MAX_ENTRIES) return `at most ${DRIVE_LOG_MAX_ENTRIES} entries`;
   const entries: DriveLogEntryIn[] = [];
+  let keys = 0;
+  let bytes = 0;
+  const charge = (p: string): AppendTooLarge | null => {
+    const c = pathKeyCost(p);
+    keys += c.keys;
+    bytes += c.bytes;
+    return keys > DRIVE_LOG_MAX_PATH_KEYS || bytes > DRIVE_LOG_MAX_PATH_BYTES
+      ? new AppendTooLarge(`the entries' paths and parent folders exceed ${DRIVE_LOG_MAX_PATH_KEYS} paths or ${DRIVE_LOG_MAX_PATH_BYTES} bytes; leave this commit to the merge`)
+      : null;
+  };
   for (const [i, e] of body.entries.entries()) {
     if (!e || typeof e !== 'object') return `entries[${i}] must be an object`;
     if (!validLogPath(e.path)) return `entries[${i}].path must be relative, without '.' or '..' parts`;
+    const over = charge(e.path);
+    if (over) return over;
     if (!LOG_OPS.includes(e.op)) return `entries[${i}].op must be one of ${LOG_OPS.join(', ')}`;
     const vid = e.vid ?? '';
     const baseVid = e.baseVid ?? '';
@@ -103,6 +144,8 @@ export function parseAppend(body: any): { commit: DriveLogCommit; entries: Drive
     const out: DriveLogEntryIn = { path: e.path, op: e.op, vid, baseVid, size };
     if (e.op === 'mv') {
       if (!validLogPath(e.srcPath) || e.srcPath === e.path) return `entries[${i}].srcPath must be another relative path`;
+      const overSrc = charge(e.srcPath);
+      if (overSrc) return overSrc;
       const srcBaseVid = e.srcBaseVid ?? '';
       if (!str(srcBaseVid, MAX_VID) || !srcBaseVid) return `entries[${i}].srcBaseVid is required for mv`;
       out.srcPath = e.srcPath;
@@ -225,6 +268,9 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   if (await hostVolV(hostId) < DRIVE_LOG_MIN_VOL_V) return ok({ enabled: false });
   const parsed = parseAppend(body);
   if (typeof parsed === 'string') return bad(parsed);
+  if (parsed instanceof AppendTooLarge) {
+    return { status: 413, body: { error: parsed.error, code: 'log_append_too_large', max_entries: DRIVE_LOG_MAX_ENTRIES, max_path_keys: DRIVE_LOG_MAX_PATH_KEYS } };
+  }
   const { commit, entries } = parsed;
   // Every entry names a durable commit of this volume.
   const c = await commitById(commit.commitId);
@@ -234,29 +280,20 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   }
   if (!entries.length) return ok({ enabled: true, seqs: [], last: await maxSeq(v.id) });
 
+  // Everything the conflict check reads is worked out before the lock: each
+  // entry's paths and their parent folders (bounded by parseAppend), and an
+  // rmdir's folder, whose contents are read too.
+  const opIds = [...new Set(entries.map((e) => `${commit.commitId}:${e.path}`))];
+  const paths = [...new Set(entries.flatMap((e) => entryPaths(e).flatMap((p) => [p, ...ancestorsOf(p)])))];
+  const dirs = [...new Set(entries.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
   const res = await db.transaction(async (tx: Tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol_drive_log:${v.id}`}))`);
-    const opIds = [...new Set(entries.map((e) => `${commit.commitId}:${e.path}`))];
-    // Each entry's paths and their parent folders; an rmdir's folder contents
-    // are read below.
-    const paths = [...new Set(entries.flatMap((e) => entryPaths(e).flatMap((p) => [p, ...ancestorsOf(p)])))];
-    const dirs = [...new Set(entries.filter((e) => e.op === 'rmdir').map((e) => `${e.path}/`))];
     const existing = new Map<string, number>();
     for (const r of await tx.select({ opId: volumeDriveLog.opId, seq: volumeDriveLog.seq }).from(volumeDriveLog)
       .where(and(eq(volumeDriveLog.volumeId, v.id), inArray(volumeDriveLog.opId, opIds)))) existing.set(r.opId, Number(r.seq));
     const top = await maxSeq(v.id, tx);
     const state = new Map<string, PathState>();
-    // A move's row is keyed by where it went: one from a path is found by
-    // src_path.
-    const inDirs = dirs.length
-      ? sql` OR ${sql.join(dirs.map((d) => sql`starts_with(${volumeDriveLog.path}, ${d}) OR starts_with(${volumeDriveLog.srcPath}, ${d})`), sql` OR `)}`
-      : sql``;
-    const served = await tx.select({ path: volumeDriveLog.path, op: volumeDriveLog.op, vid: volumeDriveLog.vid, srcPath: volumeDriveLog.srcPath, mountId: volumeDriveLog.mountId })
-      .from(volumeDriveLog)
-      .where(and(eq(volumeDriveLog.volumeId, v.id), eq(volumeDriveLog.contested, false),
-        sql`(${inArray(volumeDriveLog.path, paths)} OR (${volumeDriveLog.srcPath} <> '' AND ${inArray(volumeDriveLog.srcPath, paths)})${inDirs})`))
-      .orderBy(volumeDriveLog.seq);
-    for (const r of served) applyServed(state, r.mountId, r);
+    for (const r of await servedAt(tx, v.id, paths, dirs)) applyServed(state, r.mountId, r);
     const plan = planAppend({ mountId, commitId: commit.commitId, entries, existing, maxSeq: top, paths: state });
     for (let i = 0; i < plan.rows.length; i += 500) {
       await tx.insert(volumeDriveLog).values(plan.rows.slice(i, i + 500).map((p) => ({
@@ -271,6 +308,32 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   });
   if (res.from) void fanOutLogApply(v.id, mountId, res.from);
   return ok({ enabled: true, seqs: res.seqs, last: res.last });
+}
+
+type ServedRow = { seq: number; path: string; op: string; vid: string; srcPath: string | null; mountId: string };
+
+/**
+ * The served rows at these paths (a move's row is keyed by where it went: one
+ * from a path is found by src_path) or inside these folders, in seq order.
+ * Read in chunks, so no query nears the bind-parameter limit.
+ */
+async function servedAt(tx: Tx, volumeId: string, paths: string[], dirs: string[]): Promise<ServedRow[]> {
+  const cols = { seq: volumeDriveLog.seq, path: volumeDriveLog.path, op: volumeDriveLog.op, vid: volumeDriveLog.vid, srcPath: volumeDriveLog.srcPath, mountId: volumeDriveLog.mountId };
+  const bySeq = new Map<number, ServedRow>();
+  const read = async (match: any) => {
+    const rows = await tx.select(cols).from(volumeDriveLog)
+      .where(and(eq(volumeDriveLog.volumeId, volumeId), eq(volumeDriveLog.contested, false), match));
+    for (const r of rows) bySeq.set(Number(r.seq), { ...r, seq: Number(r.seq) });
+  };
+  for (let i = 0; i < paths.length; i += PATH_QUERY_CHUNK) {
+    const part = paths.slice(i, i + PATH_QUERY_CHUNK);
+    await read(sql`(${inArray(volumeDriveLog.path, part)} OR (${volumeDriveLog.srcPath} <> '' AND ${inArray(volumeDriveLog.srcPath, part)}))`);
+  }
+  for (let i = 0; i < dirs.length; i += DIR_QUERY_CHUNK) {
+    const part = dirs.slice(i, i + DIR_QUERY_CHUNK);
+    await read(sql`(${sql.join(part.map((d) => sql`starts_with(${volumeDriveLog.path}, ${d}) OR starts_with(${volumeDriveLog.srcPath}, ${d})`), sql` OR `)})`);
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
 async function maxSeq(volumeId: string, ex: Tx = db): Promise<number> {
