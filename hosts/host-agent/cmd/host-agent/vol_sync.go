@@ -162,6 +162,26 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	return res, err
 }
 
+// volSyncShortHolds counts, per drive-log mount, the syncs in a row that
+// gave up on a short held wait (volSyncHeldWait).
+var volSyncShortHolds sync.Map // mountID -> *atomic.Int32
+
+// volSyncHeldWait is how long a sync's last settle try waits, with the
+// mount's commits held, for head to take the mount's newest commit. A
+// drive-log mount's commits are what carry its edits onto the change log,
+// and a busy writer always has one merging: waiting up to 20 s held at
+// every head move kept them back for 4-12 s at a time. It waits two seconds
+// and leaves the rest to the next head move; after three such syncs in a
+// row it waits the full 20 s, so the head sync still lands.
+func volSyncHeldWait(mountID string, driveLog bool) time.Duration {
+	if driveLog {
+		if n, ok := volSyncShortHolds.Load(mountID); !ok || n.(*atomic.Int32).Load() < 3 {
+			return 2 * time.Second
+		}
+	}
+	return 20 * time.Second
+}
+
 // volSyncRetries is, per mount, the follow-up sync of one that left a SQLite
 // database behind. A reader that opens the database once a second holds it
 // only now and then, so a retry soon after finds it free; one that keeps it
@@ -398,17 +418,22 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		// that landed after the sync's own is not waited for under a hold.
 		wait := time.Duration(0)
 		if try == volSyncSettleTries {
-			wait = 20 * time.Second
+			wait = volSyncHeldWait(mountID, mi.Policy.DriveLog)
 		}
 		hr, err = (volCP{}).AwaitSettledHead(ctx, mountID, wait)
 		if err != nil || hr.Head.ImageSha == "" {
 			return nil, fmt.Errorf("sync: head: %v", err)
 		}
 		if !hr.Unsettled {
+			volSyncShortHolds.Delete(mountID)
 			break
 		}
 		if try == volSyncSettleTries {
 			// The next head move or the minute reconcile retries.
+			if mi.Policy.DriveLog {
+				n, _ := volSyncShortHolds.LoadOrStore(mountID, new(atomic.Int32))
+				n.(*atomic.Int32).Add(1)
+			}
 			return nil, errVolSyncUnsettled
 		}
 		unhold()
