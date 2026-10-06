@@ -617,7 +617,7 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 	}
 	a.n = n
 	for k, s := range steps {
-		if k > 0 && time.Since(t0) >= volLogFreshEvery && stop() {
+		if k > 1 && time.Since(t0) >= volLogFreshEvery && stop() {
 			// New entries: the next round reads them and puts them first,
 			// still holding the gate if this round had it.
 			for _, r := range steps[k:] {
@@ -649,10 +649,12 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 }
 
 // volLogFreshEvery: how long a round applies its batches before it stops
-// for entries appended meanwhile. Stopping after every batch when the log
+// for entries appended meanwhile, and never before its second batch (the
+// first is short, volLogFirstBatch). Stopping after every batch when the log
 // never goes quiet (busy writers append several times a second) applied one
 // small batch per round, re-read and re-folded everything left each time,
-// and starved what was deferred: the backlog grew without bound.
+// and starved what was deferred: the backlog grew without bound. A first
+// batch slower than this (a sync holding the file gate) did the same.
 const volLogFreshEvery = 500 * time.Millisecond
 
 // volLogSrcsMax: writers' commits a run keeps loaded across its rounds.
