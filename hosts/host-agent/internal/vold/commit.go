@@ -397,6 +397,14 @@ const driveMergesInFlight = 3
 // may wait before the mount's commits slow to the merge's pace.
 const driveLogMergesInFlight = 64
 
+// driveLogFlushGap spaces a drive-log mount's flush commits. They no longer
+// wait for merges, and a busy guest flushes all the time: every commit
+// re-uploads the blocks the guest keeps rewriting, and a change-log batch
+// arriving from another mount waits out the commit in flight (HoldFor).
+// Half a second keeps an edit's way onto the log short while a commit runs
+// a few times a second at most.
+const driveLogFlushGap = 500 * time.Millisecond
+
 // mergeBehind reports whether a drive mount's background commits wait for
 // its merges (see driveMergesInFlight).
 func (m *Mount) mergeBehind() bool {
@@ -1726,6 +1734,9 @@ func (m *Mount) loop() {
 		case <-m.flushCh:
 			at := time.Now().Add(m.flushDebounce())
 			if next := lastStart.Add(minInterval()); next.After(at) {
+				at = next
+			}
+			if next := lastStart.Add(driveLogFlushGap); m.st.Policy.DriveLog && next.After(at) {
 				at = next
 			}
 			if flushAt.IsZero() || at.Before(flushAt) {
