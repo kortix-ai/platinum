@@ -452,6 +452,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// Paths the drive change log brought further than head has yet.
 	changes, logHeld := volLogHoldBack(mountID, changes, time.Now())
 	changes = volDropDirTimes(changes)
+	changes = volSyncIgnored(ctx, sandboxID, mi, gw, hIdx, h, changes)
 	if len(changes) == 0 && logHeld == 0 {
 		return out, nil
 	}
