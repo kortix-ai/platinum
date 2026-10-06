@@ -977,7 +977,17 @@ func handleWriteFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
 	}
-	if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil {
+	// Root (volume sync): no symlink below the mount is followed (beneath.go).
+	dir := plainDir()
+	if r.Root != "" {
+		d, err := beneathDir(r.Root, r.Path, true)
+		if err != nil {
+			_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+			return
+		}
+		defer d.close()
+		dir = d
+	} else if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
@@ -985,7 +995,7 @@ func handleWriteFile(c net.Conn, r req) {
 	if mode == 0 {
 		mode = 0644
 	}
-	f, err := os.OpenFile(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	f, err := dir.open(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
@@ -1101,7 +1111,18 @@ func handleReplaceFile(c net.Conn, r req) {
 		return
 	}
 	dir := filepathDir(r.Path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	// Root (volume sync): the temp file and the rename are both relative to
+	// the directory resolved beneath the mount, never through a symlink.
+	at := plainDir()
+	if r.Root != "" {
+		d, err := beneathDir(r.Root, r.Path, true)
+		if err != nil {
+			fail(err)
+			return
+		}
+		defer d.close()
+		at = d
+	} else if err := os.MkdirAll(dir, 0755); err != nil {
 		fail(err)
 		return
 	}
@@ -1122,7 +1143,7 @@ func handleReplaceFile(c net.Conn, r req) {
 			return
 		}
 		candidate := replaceTempName(dir, filepath.Base(r.Path), nonce)
-		f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		f, err := at.open(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 		if err == nil {
 			tmp, tmpPath = f, candidate
 			break
@@ -1143,7 +1164,7 @@ func handleReplaceFile(c net.Conn, r req) {
 	if r.Size > 0 {
 		if _, err := io.CopyN(tmp, c, r.Size); err != nil {
 			tmp.Close()
-			_ = os.Remove(tmpPath)
+			_ = at.remove(tmpPath)
 			fail(err)
 			return
 		}
@@ -1153,17 +1174,17 @@ func handleReplaceFile(c net.Conn, r req) {
 	// other order can leave a renamed file full of zeroes after a crash.
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		_ = os.Remove(tmpPath)
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}
-	if err := os.Rename(tmpPath, r.Path); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := at.rename(tmpPath, r.Path); err != nil {
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}

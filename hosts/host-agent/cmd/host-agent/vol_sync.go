@@ -1519,6 +1519,10 @@ type volGuestFileReq struct {
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []volStageFileReq `json:"files,omitempty"`
+	// Root: the mount the paths of a write lie under. The guest agent
+	// resolves every directory beneath it without following a symlink, so
+	// a guest process that swaps one for a link cannot redirect the write.
+	Root string `json:"root,omitempty"`
 }
 
 type volGuestFileResp struct {
@@ -1544,6 +1548,12 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 	}
 	if timeout <= 0 {
 		return out, context.DeadlineExceeded
+	}
+	switch r.Op {
+	case "write_file", "replace_file", "stage_files":
+		if r.Root == "" && strings.HasPrefix(g.root, "/") {
+			r.Root = path.Clean(g.root)
+		}
 	}
 	conn, err := dialGuestVsock(jailDirFor(g.sandboxID), guestPort, 3*time.Second)
 	if err != nil {
