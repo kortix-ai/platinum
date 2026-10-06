@@ -159,6 +159,11 @@ func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 	base := m.BaseRef().CommitID
 	res := CommitResult{CommitID: base, Outcome: "noop", HeadCommitID: base, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
 	for {
+		if m.tooLarge.Load() {
+			if err := m.foldStuck(); err != nil {
+				return res, err
+			}
+		}
 		e := m.oldestFrozen()
 		if e == nil {
 			if res.Ref == nil {
@@ -445,8 +450,15 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return CommitResult{Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base}, nil
 	}
 	res, err = m.drainFrozen(ctx)
+	var stuck error
 	if err != nil {
-		return res, err
+		if !treeTooLarge(err) || !o.syncsGuest() && m.activeClean(true) {
+			return res, err
+		}
+		// The oldest epoch holds a tree too large to index, and no newer
+		// one to fold it into: take the guest as it is now (it may have
+		// shrunk the tree), which drainFrozen then folds that epoch into.
+		stuck = err
 	}
 	// A background commit looks at the active epoch as it stands. An explicit
 	// one, and a drive sync's, must not: whatever the guest wrote may still
@@ -455,7 +467,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	// A clean device may still owe a removed copy (carrierWanted): only a
 	// guest sync or freeze can say it is clean as of now.
 	if !o.syncsGuest() && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
-		return res, nil
+		return res, stuck
 	}
 	t0 := time.Now()
 	if !o.cadenceCommit() && !o.NoFreeze && !o.Unmounted && !m.closed.Load() {
@@ -469,6 +481,13 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	if err != nil {
 		m.noteFailure(err)
 		return res, err
+	}
+	if stuck != nil {
+		if e == nil {
+			return res, stuck
+		}
+		e.pause = pause
+		return m.drainFrozen(ctx)
 	}
 	if e != nil {
 		e.pause = pause
@@ -896,6 +915,9 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	m.st.LastCommitAt = now
 	wasUnflushed := !m.st.UnflushedAt.IsZero()
 	m.st.UnflushedAt = time.Time{}
+	if m.tooLarge.Swap(false) {
+		log.Printf("[vold] %s commit %s saved the folder tree again: no longer degraded", m.key(), e.commitID)
+	}
 	baseImage := m.st.BaseRef.ImageSha
 	_ = m.saveStateLocked()
 	m.stMu.Unlock()
@@ -1476,14 +1498,23 @@ func (m *Mount) noteFailure(err error) {
 	since := time.Since(m.st.UnflushedAt)
 	m.stMu.Unlock()
 	log.Printf("[vold] %s commit failed (%s unflushed): %v", m.key(), since.Round(time.Second), err)
-	if since > time.Minute {
+	tooLarge := treeTooLarge(err)
+	first := tooLarge && m.tooLarge.CompareAndSwap(false, true)
+	if first {
+		// No retry fixes this on its own: say so now, once, not after 15
+		// minutes and every hour.
+		st := m.snapshotState()
+		m.d.alert("vold.mount_tree_too_large", fmt.Errorf("a volume mount's folder tree is too large to save; its changes are not saved until the tree shrinks: %w", err),
+			map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID})
+	}
+	if since > time.Minute || first {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			m.report(ctx)
 		}()
 	}
-	if since > 15*time.Minute {
+	if since > 15*time.Minute && !tooLarge {
 		// One alert an hour per mount, under a message that does not change
 		// with the duration, so it groups instead of paging per retry.
 		now := time.Now().UnixNano()
@@ -1539,6 +1570,10 @@ func (m *Mount) report(ctx context.Context) {
 	}
 	s := m.Stats()
 	r := MountReport{DirtyBytes: s.DirtyBytes, LastCommitID: s.LastCommitID, Error: s.LastError, Generation: s.Generation}
+	if m.tooLarge.Load() {
+		r.Code = TreeTooLargeCode
+		r.Error = treeTooLargeMsg + ": " + r.Error
+	}
 	if len(r.Error) > 1000 {
 		r.Error = r.Error[:1000]
 	}
@@ -1546,6 +1581,11 @@ func (m *Mount) report(ctx context.Context) {
 		r.LastCommitAt = s.LastCommitAt.UTC().Format(time.RFC3339Nano)
 	}
 	switch {
+	case s.Unflushed && m.tooLarge.Load() && !s.Closed:
+		// Degraded, still attached: the error says so, and the mount stays
+		// one an API commit (the way out once the guest shrank the tree)
+		// is taken for.
+		r.State = "mounted"
 	case s.Unflushed:
 		r.State = "unflushed"
 	case s.Closed:
@@ -1690,6 +1730,14 @@ func (m *Mount) loop() {
 		reason := "background"
 		o := CommitOpts{NoFreeze: m.closed.Load()}
 		switch {
+		case m.tooLarge.Load() && !m.closed.Load() && now.Before(retryAt) && !anyExplicit(waiters):
+			// Backing off a tree too large to index: only an explicit
+			// commit (the API, a pull, a detach or stop) tries before
+			// retryAt. A sync's waiter is answered now, not held for minutes.
+			for _, w := range waiters {
+				w.done <- commitOutcome{err: ErrTreeTooLarge}
+			}
+			waiters = nil
 		case m.held(now):
 			// A sync is writing into the guest; the waiters keep.
 		case len(waiters) > 0 && (now.After(lastStart.Add(minInterval())) || anyFinal(waiters)):
@@ -1701,6 +1749,9 @@ func (m *Mount) loop() {
 				o.NoFreeze = o.NoFreeze || w.opts.NoFreeze
 				o.Unmounted = o.Unmounted || w.opts.Unmounted
 			}
+		case m.closed.Load() && m.tooLarge.Load():
+			// Closed: one more try now, then the changes are dropped below.
+			due, reason = true, "close"
 		case pending && !retryAt.IsZero() && now.After(retryAt):
 			due, reason = true, "retry"
 		case pending && retryAt.IsZero():
@@ -1769,7 +1820,7 @@ func (m *Mount) loop() {
 		res, err := m.runCommit(ctx, o)
 		cancel()
 		if err != nil {
-			backoff = min(max(2*backoff, time.Second), 30*time.Second)
+			backoff = commitBackoff(backoff, treeTooLarge(err))
 			retryAt = time.Now().Add(backoff)
 			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, backoff)
 		} else {
@@ -1815,6 +1866,23 @@ func (m *Mount) loop() {
 				return
 			}
 		}
+		if err != nil && m.closed.Load() && treeTooLarge(err) {
+			// The VM is gone and the tree still cannot be indexed: no retry
+			// will save these changes, and keeping them kept the volume busy
+			// for good. The volume stays at its last commit.
+			msg := m.dropTooLarge()
+			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if m.d.cfg.CP != nil && !m.reopened.Load() {
+				st := m.snapshotState()
+				if rerr := m.d.cfg.CP.ReportMount(rctx, st.MountID, MountReport{State: "unmounted", Generation: st.Generation, Code: TreeTooLargeCode, Error: msg}); rerr != nil {
+					log.Printf("[vold] %s report the drop: %v", m.key(), rerr)
+				}
+			}
+			rcancel()
+			m.closeStop()
+			m.d.retire(m)
+			return
+		}
 		if err != nil && m.closed.Load() && volumeGone(err) {
 			// The control plane deleted the volume: this closed mount's data
 			// has nowhere to land, ever. Retrying kept its overlays on disk,
@@ -1828,6 +1896,57 @@ func (m *Mount) loop() {
 			return
 		}
 	}
+}
+
+// TreeTooLargeCode classifies a mount whose folder tree is too large to index.
+const TreeTooLargeCode = "tree_too_large"
+
+const treeTooLargeMsg = "tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover)"
+
+// ErrTreeTooLarge answers a sync's commit while the mount backs off.
+var ErrTreeTooLarge = coded(TreeTooLargeCode, "the volume's folder tree is too large to save")
+
+// treeTooLarge reports a commit the index refused because the folder tree is
+// too large to walk (volimg.ErrWalkTooLarge, whose text crosses the index).
+func treeTooLarge(err error) bool {
+	return err != nil && (errors.Is(err, ErrTreeTooLarge) || strings.Contains(err.Error(), "too large to index"))
+}
+
+// commitBackoff is the wait before retrying a failed commit: up to 30 s,
+// or, for a tree too large to index (which only the guest deleting files
+// fixes), 30 s doubling to 15 minutes.
+func commitBackoff(prev time.Duration, tooLarge bool) time.Duration {
+	if tooLarge {
+		return min(max(2*prev, 30*time.Second), 15*time.Minute)
+	}
+	return min(max(2*prev, time.Second), 30*time.Second)
+}
+
+func anyExplicit(ws []*commitWaiter) bool {
+	for _, w := range ws {
+		if w.opts.explicit() {
+			return true
+		}
+	}
+	return false
+}
+
+// dropTooLarge records that the changes since the last commit are dropped
+// because the tree is too large to save, and returns the warning.
+func (m *Mount) dropTooLarge() string {
+	st := m.snapshotState()
+	msg := fmt.Sprintf("tree_too_large: the folder tree was too large to save; the changes since commit %s were dropped and the volume keeps that commit", st.LastCommitID)
+	m.dropped.Store(&msg)
+	log.Printf("[vold] %s WARNING: %s", m.key(), msg)
+	return msg
+}
+
+// Dropped is the warning of a close that dropped unsaveable changes, or "".
+func (m *Mount) Dropped() string {
+	if p := m.dropped.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // volumeGone reports a control plane answer that the mount's volume no
@@ -1973,6 +2092,13 @@ func (m *Mount) makeDurable() error {
 // Close stops the device. A clean (or discarded) mount's state is removed;
 // a dirty one keeps its overlays and its commit loop until it flushes.
 func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
+	if !o.Discard && !o.KeepView && !m.st.ReadOnly && m.tooLarge.Load() {
+		// The last commit (a detach's or a stop's final one) could not index
+		// the tree: keeping the overlays would retry for good and hold the
+		// volume busy. They go; the volume keeps its last commit.
+		m.dropTooLarge()
+		o.Discard = true
+	}
 	if o.Discard && !m.closed.Load() {
 		// Stop the commit loop before the mount reads as closed: a closed
 		// mount is never held, so a flush left by the guest unmount's

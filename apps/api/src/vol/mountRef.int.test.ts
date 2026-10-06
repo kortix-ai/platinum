@@ -68,3 +68,22 @@ dbTest('a read-only mount at a tag stays on the tagged commit across boots and p
   const head = await hostMountHead(hostId, row!.id, { waitMs: '0' });
   expect((head.body as any).head.commitId).toBe(oldId);
 });
+
+// Mounting a commit retention let go must not take it back out of retention:
+// the mount is refused and the commit stays expired. A mount row naming
+// another volume's commit serves nothing.
+dbTest('an expired commit is refused as a ref and stays expired; a pinned commit must be the mount\'s volume\'s', async () => {
+  const { parseSandboxVolumes, prepareMounts, pinnedRefFor } = await import('./mounts');
+  await pg`UPDATE volume_commits SET expired_at = now() WHERE id = ${oldId}`;
+  try {
+    const specs = parseSandboxVolumes({ '/a': { volume: volId, read_only: true, ref: oldId } });
+    await expect(prepareMounts(orgId, specs, { subimageWaitMs: 0, mayCreateSubdirs: false })).rejects.toMatchObject({ status: 409, code: 'ref_expired' });
+    const [c] = await pg`SELECT expired_at FROM volume_commits WHERE id = ${oldId}`;
+    expect(c!.expired_at).not.toBeNull();
+  } finally {
+    await pg`UPDATE volume_commits SET expired_at = NULL WHERE id = ${oldId}`;
+  }
+  const row = { volumeId: newVolumeId(), pinnedCommitId: oldId, subPath: '' } as any;
+  expect(await pinnedRefFor(row)).toBeNull();
+  expect((await pinnedRefFor({ ...row, volumeId: volId }))!.ref.commitId).toBe(oldId);
+});

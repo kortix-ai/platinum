@@ -3,6 +3,7 @@ package volimg
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 )
 
@@ -118,5 +119,34 @@ func TestReadEntryBounds(t *testing.T) {
 		if !r.err {
 			t.Errorf("%s: no error", name)
 		}
+	}
+}
+
+// A guest picks the shape of the tree a walk builds paths for: a deep chain
+// costs the square of its depth. A path the index cannot hold is refused
+// before it is built, and a walk fails once its paths outgrow the budget.
+func TestPathBudget(t *testing.T) {
+	b := NewPathBudget()
+	dir := ""
+	for i := 0; i < 100000; i++ {
+		p, ok, err := b.Join(dir, "d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		dir = p
+	}
+	if len(dir) > MaxPathLen || len(dir) < MaxPathLen-1 || b.Skipped != 1 {
+		t.Fatalf("deepest path %d bytes, skipped %d", len(dir), b.Skipped)
+	}
+	b = &PathBudget{limit: 1 << 20}
+	var err error
+	for i := 0; err == nil && i < 1<<20; i++ {
+		_, _, err = b.Join(dir[:4000], "f")
+	}
+	if !errors.Is(err, ErrWalkTooLarge) {
+		t.Fatalf("budget: %v", err)
 	}
 }

@@ -87,12 +87,48 @@ func TestStageFilesRefusesNonTempPaths(t *testing.T) {
 	if err := os.Symlink(dir+"/real", dir+"/.pt-repl.l.tmp"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stageOpen(stagedCopy{Path: dir + "/.pt-repl.l.tmp"}); err == nil {
+	if _, err := stageOpen(stagedCopy{Path: dir + "/.pt-repl.l.tmp"}, ""); err == nil {
 		t.Error("opened through a symlink")
 	}
 	if b, _ := os.ReadFile(dir + "/real"); string(b) != "keep" {
 		t.Errorf("real = %q", b)
 	}
+}
+
+// A directory on the way that a guest process swapped for a symlink never
+// carries a volume write out of the mount, with or without openat2.
+func TestBeneathRefusesParentSymlink(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		root, out := t.TempDir(), t.TempDir()
+		if err := os.Symlink(out, root+"/lnk"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(root+"/a/b", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		forceOpenat2Fallback = fallback
+		if f, err := stageOpen(stagedCopy{Path: root + "/lnk/.pt-repl.x.tmp"}, root); err == nil {
+			f.Close()
+			t.Errorf("fallback=%v: staged through a symlink", fallback)
+		}
+		if _, err := beneathDir(root, root+"/lnk/sub/f", true); err == nil {
+			t.Errorf("fallback=%v: mkdir through a symlink", fallback)
+		}
+		if ents, _ := os.ReadDir(out); len(ents) != 0 {
+			t.Errorf("fallback=%v: wrote outside the mount: %v", fallback, ents)
+		}
+		f, err := stageOpen(stagedCopy{Path: root + "/a/b/.pt-repl.y.tmp"}, root)
+		if err != nil {
+			t.Fatalf("fallback=%v: a real path: %v", fallback, err)
+		}
+		f.Close()
+		if d, err := beneathDir(root, root+"/a/new/deeper/f", true); err != nil {
+			t.Errorf("fallback=%v: mkdir beneath: %v", fallback, err)
+		} else {
+			d.close()
+		}
+	}
+	forceOpenat2Fallback = false
 }
 
 // A host that gave up on a stage_files call (its timeout) has already
