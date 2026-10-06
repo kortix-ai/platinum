@@ -388,13 +388,26 @@ func (m *Mount) probeGuest() {
 // with the merge's pace instead of queueing behind it.
 const driveMergesInFlight = 3
 
+// driveLogMergesInFlight is the same bound for a mount on the drive change
+// log. Its commits are what put its edits on the log, so pacing them by the
+// merge put the merge's latency (seconds, and minutes while a gateway
+// restarts or S3 is away) back in front of every edit the log carries. The
+// gateway folds a mount's chain of jobs into one apply, so the merge's work
+// grows with the paths changed, not with the commits: one merge batch's worth
+// may wait before the mount's commits slow to the merge's pace.
+const driveLogMergesInFlight = 64
+
 // mergeBehind reports whether a drive mount's background commits wait for
 // its merges (see driveMergesInFlight).
 func (m *Mount) mergeBehind() bool {
 	if !m.st.Drive || m.closed.Load() {
 		return false
 	}
-	return len(m.pendingJobs()) >= driveMergesInFlight
+	limit := driveMergesInFlight
+	if m.st.Policy.DriveLog {
+		limit = driveLogMergesInFlight
+	}
+	return len(m.pendingJobs()) >= limit
 }
 
 // awaitOldestJob follows the mount's oldest queued side commit until its
