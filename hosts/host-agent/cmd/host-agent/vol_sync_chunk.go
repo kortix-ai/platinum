@@ -286,6 +286,32 @@ func volLogTrack(mountID string) (has func(p string) bool, some func() bool, sto
 	return has, some, stop
 }
 
+// volLogTrackExact is volLogTrack for a read-only view's catch-up: it tells
+// only whether a batch changed exactly path p (a file it wrote or removed),
+// not one of p's folders, since a view's catch-up records nothing per path
+// and must not leave a file behind for a batch that only made its folder.
+func volLogTrackExact(mountID string) (has func(p string) bool, stop func()) {
+	g := volFileGateOf(mountID)
+	t := &volTouched{paths: map[string]bool{}, under: map[string]bool{}}
+	g.mu.Lock()
+	g.touched = t
+	t.add(g.logCur)
+	g.mu.Unlock()
+	has = func(p string) bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return t.paths[p]
+	}
+	stop = func() {
+		g.mu.Lock()
+		if g.touched == t {
+			g.touched = nil
+		}
+		g.mu.Unlock()
+	}
+	return has, stop
+}
+
 // volLogTouch reports the paths a change-log batch is about to change in
 // mountID to the sync tracking it, if any. Called holding the file gate.
 func volLogTouch(mountID string, paths []string) {

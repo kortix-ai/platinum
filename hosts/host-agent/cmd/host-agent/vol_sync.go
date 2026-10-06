@@ -162,6 +162,10 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 	return res, err
 }
 
+// volViewYieldEvery: files a read-only view's catch-up stages between two
+// yields of its file gate to the change log.
+const volViewYieldEvery = 32
+
 // volSyncShortHolds counts, per drive-log mount, the syncs in a row that
 // gave up on a short held wait (volSyncHeldWait).
 var volSyncShortHolds sync.Map // mountID -> *atomic.Int32
@@ -1261,7 +1265,17 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if err := apply(first); err != nil {
 		return nil, fmt.Errorf("sync: %w", err)
 	}
-	for _, e := range files {
+	// Staging writes only temp files, so a change-log batch waiting for the
+	// gate goes in between (a 20k-file catch-up held it for most of a
+	// minute). A file a batch wrote or removed meanwhile is the batch's: its
+	// rename below is dropped, and its record brings it to head once head
+	// has it (volViewOwed).
+	logWrote, untrack := volLogTrackExact(mountID)
+	defer untrack()
+	for i, e := range files {
+		if i > 0 && i%volViewYieldEvery == 0 {
+			volFileGateYield(mountID)
+		}
 		m, err := headImg()
 		if err == nil {
 			var tmp string
@@ -1284,6 +1298,20 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		second = append(second, op)
 	}
 	steps.mark("stage")
+	kept := second[:0]
+	var dropped []volApplyOp
+	for _, op := range second {
+		if op.Op == "rename" && logWrote(op.Path) {
+			dropped = append(dropped, volApplyOp{Op: "rm", Path: op.From})
+			*applied--
+			continue
+		}
+		kept = append(kept, op)
+	}
+	second = kept
+	if len(dropped) > 0 {
+		_ = apply(dropped) // only temp files; a leftover is swept
+	}
 	if err := apply(second); err != nil {
 		dropStaged()
 		return nil, fmt.Errorf("sync: %w", err)
@@ -1300,7 +1328,13 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	}
 	shown = h
 	volViewLogSettle(mountID, mi.Generation, settled)
-	volViewNoteWritten(ctx, gfs, vl.done, files)
+	written := files[:0:0]
+	for _, e := range files {
+		if !logWrote(e.Path) {
+			written = append(written, e)
+		}
+	}
+	volViewNoteWritten(ctx, gfs, vl.done, written)
 	report()
 	volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied

@@ -399,7 +399,8 @@ const driveLogMergesInFlight = 64
 
 // driveLogFlushGap spaces a drive-log mount's flush commits by how far its
 // merges are behind: half a second per side commit still waiting for its
-// merge (at least one), at most driveLogFlushGapMax. They no longer stop
+// merge (at least one), at most driveLogFlushGapMax (a merge outage, when
+// the jobs pile up, costs an edit at most two seconds more). They no longer stop
 // for the merge (driveLogMergesInFlight), and a busy guest flushes all the
 // time: committing at every flush doubled the volume's merge jobs, the merge
 // fell behind (6.8 s p50 from commit to head on the rig, against 1.5 s), and
@@ -412,7 +413,7 @@ func (m *Mount) driveLogFlushGap() time.Duration {
 
 const (
 	driveLogFlushGapMin = 500 * time.Millisecond
-	driveLogFlushGapMax = 5 * time.Second
+	driveLogFlushGapMax = 2 * time.Second
 )
 
 // mergeBehind reports whether a drive mount's background commits wait for
