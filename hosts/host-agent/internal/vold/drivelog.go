@@ -22,7 +22,9 @@ import (
 //   - In commit order, one append at a time per mount: a later commit's
 //     entry for a path never gets a lower log position than an earlier one.
 //   - Retried a few times; the control plane keys each entry by commit and
-//     path, so a retry after a lost answer adds nothing twice.
+//     path, so a retry after a lost answer adds nothing twice. A request the
+//     control plane refused (a 4xx: malformed, too large, a mount or commit
+//     it does not take) gets the same answer again: never retried.
 //   - Never blocks or fails the commit. An append that gives up only costs
 //     the receivers the merge's latency.
 
@@ -71,7 +73,7 @@ func (d *Daemon) queueDriveLog(mountID string, r DriveLogReq) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				err = cp.AppendDriveLog(ctx, mountID, job)
 				cancel()
-				if err == nil || i >= len(driveLogRetry) {
+				if err == nil || i >= len(driveLogRetry) || driveLogRefused(err) {
 					break
 				}
 				time.Sleep(driveLogRetry[i])
@@ -83,4 +85,12 @@ func (d *Daemon) queueDriveLog(mountID string, r DriveLogReq) {
 			log.Printf("[vold] %s drive log: commit %s appended %d entries in %s", mountID, job.Commit.CommitID, len(job.Entries), time.Since(t0).Round(time.Millisecond))
 		}
 	}()
+}
+
+// driveLogRefused: the control plane answered and refused the request itself
+// (a 4xx other than a timeout or a rate limit). Sending it again changes
+// nothing.
+func driveLogRefused(err error) bool {
+	st := httpStatus(err)
+	return st >= 400 && st < 500 && st != 408 && st != 429
 }
