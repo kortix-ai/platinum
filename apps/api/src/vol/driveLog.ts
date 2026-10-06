@@ -42,7 +42,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { commitById } from './commits';
 import { hostVolV } from './fastack';
-import { VOL_V_DRIVE_LOG } from './meta';
+import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_VIEW } from './meta';
 import { normalizeVolPath, VolPathError } from './paths';
 import type { HostReply } from './hostApi';
 
@@ -408,7 +408,12 @@ async function maxSeq(volumeId: string, ex: Tx = db): Promise<number> {
   return Number(r?.s ?? 0);
 }
 
-/** Every other live writable drive mount gets a volume.logapply. Never throws. */
+/**
+ * Every other live whole-volume drive mount gets a volume.logapply: the
+ * writable ones, and the read-only ones (views) on hosts that apply the log
+ * to a view (vol_v >= VOL_V_DRIVE_LOG_VIEW). A read-only mount only ever
+ * reads the log: its appends are refused (hostAppendDriveLog). Never throws.
+ */
 export async function fanOutLogApply(volumeId: string, writerMountId: string, from: number): Promise<number> {
   try {
     const rows = await db.execute(sql`
@@ -418,9 +423,10 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
        WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
          AND m.unmounted_at IS NULL AND m.state = 'mounted'
-         AND NOT m.read_only AND m.sub_path = '' AND m.mount_path <> '/'
+         AND m.sub_path = '' AND m.mount_path <> '/'
          AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
+         AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
          AND NOT EXISTS (
            SELECT 1 FROM host_commands c
             WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'

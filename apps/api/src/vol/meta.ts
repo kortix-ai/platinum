@@ -24,6 +24,8 @@ import { captureMessage } from '../observability';
 export const VOL_V_INLINE_META = 2;
 /** Hosts from this vol_v on append and apply the drive change log (volume.logapply, policy.driveLog). */
 export const VOL_V_DRIVE_LOG = 5;
+/** Hosts from this vol_v on also apply the drive change log to read-only drive views. */
+export const VOL_V_DRIVE_LOG_VIEW = 6;
 /**
  * Most metadata bytes one commit may carry inline (decoded). A map segment is
  * 128 KiB raw (4096 x 32-byte shas), and a small ext4 change touches two or

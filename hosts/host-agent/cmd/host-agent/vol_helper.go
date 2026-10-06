@@ -232,7 +232,13 @@ func volStartup(ctx context.Context) {
 	var remount []vold.MountInfo
 	chProcs, chOK := scanCHProcs()
 	deadVMs := map[string]bool{}
-	for _, m := range volAllMounts() {
+	all := volAllMounts()
+	if all != nil {
+		// The change-log records of read-only views whose mounts ended
+		// while no host agent ran (vol_logapply_view.go).
+		volViewLogSweep(all)
+	}
+	for _, m := range all {
 		if m.Closed {
 			continue
 		}

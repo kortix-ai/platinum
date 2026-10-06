@@ -3,13 +3,15 @@
 // reader gets the other writers' entries with a cursor past what it skipped.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
 
 const pg = intPg();
 let orgId = '';
 let hostId = '';
 let volumeId = '';
+let templateId = '';
+const sandboxIds: string[] = [];
 const FP = 'f'.repeat(64);
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 
@@ -30,6 +32,11 @@ afterAll(async () => {
     await pg`DELETE FROM volumes WHERE id = ${volumeId}`;
   }
   await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  if (sandboxIds.length) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${sandboxIds})`;
+    await pg`DELETE FROM sandboxes WHERE id = ANY(${sandboxIds})`;
+  }
+  if (templateId) await pg`DELETE FROM templates WHERE id = ${templateId}`;
   await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, orgId);
   await pg.end();
@@ -233,4 +240,45 @@ dbTest('an inline append goes before its commit only when self-contained, and it
   expect(Buffer.from((p1.body.entries as any[])[0].data, 'base64').length).toBe(DRIVE_LOG_INLINE_MAX);
   const p2 = await hostReadDriveLog(hostId, c, { after: String(p1.body.last) });
   expect((p2.body.entries as any[]).map((e) => e.seq)).toEqual(mseqs.slice(perPage));
+});
+
+// A read-only drive mount (a view) applies the log only on a host that can
+// (vol_v 6); it never appends.
+dbTest('the fan-out wakes a read-only drive view only on a host that applies the log to views', async () => {
+  const { fanOutLogApply, hostAppendDriveLog } = await import('./driveLog');
+  if (!volumeId) {
+    volumeId = newVolumeId();
+    await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
+             VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+  }
+  templateId = await makeTemplate(pg);
+  const live = async (readOnly: boolean, subPath = '') => {
+    const sid = await makeSandbox(pg, { orgId, templateId, hostId });
+    sandboxIds.push(sid);
+    const id = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, state)
+             VALUES (${id}, ${volumeId}, ${orgId}, ${sid}, ${hostId}, '/data', ${subPath}, ${readOnly}, 1, 'mounted')`;
+    return id;
+  };
+  const writer = await live(false);
+  const rw = await live(false);
+  const ro = await live(true);
+  await live(true, 'sub'); // a part of the volume: never
+  const woken = async () => {
+    await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+    await fanOutLogApply(volumeId, writer, 1);
+    const rows = await pg`SELECT payload->>'mountId' AS m FROM host_commands WHERE host_id = ${hostId} AND op = 'volume.logapply'`;
+    return rows.map((r: any) => r.m).sort();
+  };
+  try {
+    await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
+    expect(await woken()).toEqual([rw]);
+    await pg`UPDATE hosts SET vol_v = 6 WHERE id = ${hostId}`;
+    expect(await woken()).toEqual([rw, ro].sort());
+    const c = await commit('ro');
+    const r = await hostAppendDriveLog(hostId, ro, { commit: c, entries: [{ path: 'ro.txt', op: 'put', vid: 'v', baseVid: '', size: 1 }] });
+    expect([r.status, r.body.code]).toEqual([409, 'not_drive_writer']);
+  } finally {
+    await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
+  }
 });
