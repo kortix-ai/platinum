@@ -561,9 +561,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0121 (sandboxes.region backfill for fork and clone rows):
   // 1791124606387.
   //
+  // Moved for 0122 (volume_drive_log inline_meta and inline_data, small files
+  // carried in the drive change log): 1791324348746.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791124606387);
+  expect(finalMigration.folderMillis).toBe(1791324348746);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

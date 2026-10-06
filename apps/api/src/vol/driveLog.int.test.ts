@@ -173,3 +173,64 @@ dbTest('an append is bounded by its paths and parent folders, not just its entry
   const contested = await pg`SELECT path FROM volume_drive_log WHERE commit_id = ${ca.commitId} AND contested`;
   expect(contested.map((r: any) => r.path)).toEqual([at(last)]);
 });
+
+// Inline entries: a writer appends what a receiver applies from the entry
+// alone before its commit is recorded (anything else then is refused), the
+// bytes and metadata come back exactly, the append after the commit reuses
+// those rows, and a read page stops at its inline byte bound.
+dbTest('an inline append goes before its commit only when self-contained, and its bytes come back in bounded pages', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog, DRIVE_LOG_INLINE_MAX, DRIVE_LOG_PAGE_INLINE_MAX } = await import('./driveLog');
+  const a = await mount();
+  const c = await mount();
+  const pending = { commitId: newCommitId(), imageSha: sha('q'), indexSha: sha('r'), sizeBytes: 1073741824 };
+  const meta = { inline: true, mode: 0o100644, uid: 1000, gid: 1001, mtimeNs: '1700000000123456789' };
+  const put = { path: 'in/a.txt', op: 'put', vid: 'va', baseVid: '', size: 5, ...meta, data: Buffer.from('hello').toString('base64') };
+  const mkdir = { path: 'in', op: 'mkdir', vid: 'va', baseVid: '', size: 0, inline: true, mode: 0o40755, uid: 0, gid: 0, mtimeNs: '5' };
+  const del = { path: 'gone', op: 'del', vid: '', baseVid: 'old', size: 0 };
+  const plainPut = { path: 'big', op: 'put', vid: 'va', baseVid: '', size: 1 << 20 };
+
+  // Not recorded yet: only self-contained entries are taken.
+  const early = await hostAppendDriveLog(hostId, a, { commit: pending, entries: [mkdir, put, del, plainPut] });
+  expect([early.status, early.body.code]).toEqual([409, 'commit_unknown']);
+  expect((await hostAppendDriveLog(hostId, a, { commit: pending, entries: [{ ...put, data: Buffer.from('hell').toString('base64') }] })).status).toBe(400);
+  expect((await hostAppendDriveLog(hostId, a, { commit: pending, entries: [{ ...del, inline: true }] })).status).toBe(400);
+  expect((await hostAppendDriveLog(hostId, a, { commit: pending, entries: [{ ...plainPut, data: 'AA==' }] })).status).toBe(400);
+  const r1 = await hostAppendDriveLog(hostId, a, { commit: pending, entries: [mkdir, put, del] });
+  expect(r1.status).toBe(200);
+  const seqs = r1.body.seqs as number[];
+
+  const read = await hostReadDriveLog(hostId, c, { after: String(seqs[0] - 1) });
+  const got = (read.body.entries as any[]).filter((e) => seqs.includes(e.seq));
+  expect(got.map((e) => [e.path, e.op, e.inline, e.data, e.mtimeNs, e.mode, e.uid, e.gid])).toEqual([
+    ['in', 'mkdir', true, undefined, '5', 0o40755, 0, 0],
+    ['in/a.txt', 'put', true, 'aGVsbG8=', '1700000000123456789', 0o100644, 1000, 1001],
+    ['gone', 'del', undefined, undefined, undefined, undefined, undefined, undefined],
+  ]);
+
+  // The commit lands; the append after it names every entry again, plain.
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes)
+           VALUES (${pending.commitId}, ${volumeId}, ${orgId}, 'side', 'sandbox', ${pending.imageSha}, ${pending.indexSha}, ${pending.sizeBytes})`;
+  const strip = (e: any) => ({ path: e.path, op: e.op, vid: e.vid, baseVid: e.baseVid, size: e.size });
+  const late = await hostAppendDriveLog(hostId, a, { commit: pending, entries: [mkdir, put, del, plainPut].map(strip) });
+  expect(late.status).toBe(200);
+  expect((late.body.seqs as number[]).slice(0, 3)).toEqual(seqs);
+  const again = (await hostReadDriveLog(hostId, c, { after: String(seqs[0] - 1) })).body.entries as any[];
+  expect(again.find((e) => e.path === 'in/a.txt').data).toBe('aGVsbG8=');
+  expect(again.find((e) => e.path === 'big').inline).toBeUndefined();
+  expect((await hostAppendDriveLog(hostId, a, { commit: { ...pending, indexSha: sha('s') }, entries: [del] })).body.code).toBe('commit_mismatch');
+
+  // Bounds: an append's inline bytes (413), a page's (stops at the row that reaches it).
+  const full = Buffer.alloc(DRIVE_LOG_INLINE_MAX, 7).toString('base64');
+  const files = (n: number, dir: string) => Array.from({ length: n }, (_, i) => ({ ...meta, path: `${dir}/${i}`, op: 'put', vid: 'vb', baseVid: '', size: DRIVE_LOG_INLINE_MAX, data: full }));
+  const tooMuch = await hostAppendDriveLog(hostId, a, { commit: { ...pending, commitId: newCommitId() }, entries: files(130, 'x') });
+  expect([tooMuch.status, tooMuch.body.code]).toEqual([413, 'log_append_too_large']);
+  const perPage = DRIVE_LOG_PAGE_INLINE_MAX / DRIVE_LOG_INLINE_MAX;
+  const many = await hostAppendDriveLog(hostId, a, { commit: { ...pending, commitId: newCommitId() }, entries: files(perPage + 6, 'p') });
+  expect(many.status).toBe(200);
+  const mseqs = many.body.seqs as number[];
+  const p1 = await hostReadDriveLog(hostId, c, { after: String(mseqs[0] - 1) });
+  expect([(p1.body.entries as any[]).length, p1.body.more, p1.body.last]).toEqual([perPage, true, mseqs[perPage - 1]]);
+  expect(Buffer.from((p1.body.entries as any[])[0].data, 'base64').length).toBe(DRIVE_LOG_INLINE_MAX);
+  const p2 = await hostReadDriveLog(hostId, c, { after: String(p1.body.last) });
+  expect((p2.body.entries as any[]).map((e) => e.seq)).toEqual(mseqs.slice(perPage));
+});
