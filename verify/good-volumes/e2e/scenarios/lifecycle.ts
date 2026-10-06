@@ -4,6 +4,7 @@
 // other runs can tell them apart.
 import { ApiError, type Volume } from '../lib/api';
 import { Sandbox, type Ctx, type Scenario } from '../lib/harness';
+import { hostctl } from '../lib/hostctl';
 import { sha256 } from '../lib/util';
 
 const D = '/data';
@@ -211,4 +212,71 @@ const refusals: Scenario = {
   },
 };
 
-export const lifecycleScenarios: Scenario[] = [restoreFromBackup, deleteFreesVolume, slowDetach, refusals];
+// ---------------------------------------------------------------- bug: a stranded generation retried for good
+const strandedGeneration: Scenario = {
+  id: 'lc05-stranded-generation-is-fenced',
+  title: 'a host cut off while its sandbox is restored away twice is fenced once, not retried for good',
+  tags: ['guest', 'multi-host', 'chaos'], minHosts: 2,
+  async run(ctx) {
+    // Prod 2026-09-30: restore-from-backup moved a sandbox off a host, a
+    // second restore re-placed it, and the first host's generation of the
+    // /data mount was refused 403 on every commit for a week, paging hourly.
+    const old = ctx.rig.hosts[0]!;
+    const v = await volume(ctx, 'sg', 'drive');
+    const s = await sandbox(ctx, 0, { [D]: { volume: v.name } });
+    await s.sh(`echo seed > ${D}/seed.txt && sync`);
+    await ctx.until('the seed reaches the volume', async () => (await volumeSha(ctx, v.id, '/seed.txt')) !== null, 30_000, 500);
+    const [m] = await liveMounts(ctx, v.id);
+    ctx.check(m, 'the sandbox has a live mount');
+    await ctx.api.http.json('POST', `/v1/sandboxes/${s.id}/backup`, { body: {} });
+    await ctx.until('the backup completes', async () => {
+      const r = await ctx.api.getSandbox(s.id);
+      const st = r.backup_state ?? r.backupState;
+      if (st === 'failed') throw new Error(`backup failed: ${JSON.stringify(r).slice(0, 300)}`);
+      return st === 'completed';
+    }, 300_000, 2000);
+
+    // Cut the host off from the control plane only: the guest stays
+    // reachable, and its next write cannot commit.
+    const cut = `cp=$(grep -h '^CONTROL_PLANE_URL=' /etc/platinum/host.env | cut -d= -f2- | tr -d '"')
+      hp=\${cp#*://}; hp=\${hp%%/*}; ip=\${hp%:*}; port=\${hp##*:}
+      nft add table inet gv_cpcut
+      nft add chain inet gv_cpcut out '{ type filter hook output priority 0 ; }'
+      nft add rule inet gv_cpcut out ip daddr $ip tcp dport $port drop`;
+    const heal = 'nft delete table inet gv_cpcut 2>/dev/null || true';
+    await hostctl.sh(old.alias, heal);
+    await hostctl.sh(old.alias, cut);
+    let healed = false;
+    ctx.defer(async () => { if (!healed) await hostctl.sh(old.alias, heal); });
+    await s.sh(`head -c 2097152 /dev/urandom > ${D}/stranded.bin && sync`);
+    await hostctl.awaitLog(old.alias, new RegExp(`${m.id}/g[0-9]+ .*commit failed`), 90_000);
+    // The scheduler skips a host whose heartbeat is older than 30 s.
+    await Bun.sleep(35_000);
+
+    // Restored away, then restored again: the host the sandbox left is no
+    // longer the one it just left.
+    for (let i = 1; i <= 2; i++) {
+      const r = await ctx.api.http.json<any>('POST', `/v1/sandboxes/${s.id}/restore-from-backup`, { body: {} });
+      ctx.log(`   restore ${i}: ${r.prev_host_id} -> ${r.host_id}`);
+      ctx.check(r.host_id !== old.id, `restore ${i} placed the sandbox off the cut-off host`);
+      await ctx.waitState(s.id, 'running', 300_000);
+    }
+    const seed = await s.out(`cat ${D}/seed.txt`);
+    ctx.eq(seed, 'seed', 'the restored sandbox reads the volume');
+
+    // Reconnected: the host reaps the old VM and finds a generation that can
+    // never land. One fence, then silence and no overlay left behind.
+    await hostctl.sh(old.alias, heal);
+    healed = true;
+    const fenced = await hostctl.awaitLog(old.alias, new RegExp(`vold\\.mount_fenced.*${m.id}`), 240_000).catch(() => null);
+    const tail = await hostctl.sh(old.alias, `journalctl -u platinum-host-agent --since -4min -o cat --no-pager | grep '${m.id}/' | grep -E 'commit failed|forbidden' | tail -3`);
+    ctx.check(fenced, `the cut-off host fences its old generation of ${m.id} (last errors: ${tail.trim().slice(0, 600)})`);
+    await Bun.sleep(90_000);
+    const after = await hostctl.sh(old.alias, `journalctl -u platinum-host-agent --since -80s -o cat --no-pager | grep -c '${m.id}/.*commit failed' || true`);
+    ctx.eq(after.trim(), '0', 'no commit of the fenced generation is retried');
+    const left = await hostctl.sh(old.alias, `find /var/platinum/data -maxdepth 5 -name '${m.id}*' 2>/dev/null | head -3`);
+    ctx.eq(left.trim(), '', 'the fenced generation leaves no overlay on the host');
+  },
+};
+
+export const lifecycleScenarios: Scenario[] = [restoreFromBackup, deleteFreesVolume, slowDetach, refusals, strandedGeneration];
