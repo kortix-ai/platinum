@@ -27,6 +27,7 @@ package main
 // with kmod. /etc/modprobe.d is not read.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -159,31 +160,22 @@ func runModprobe(args, dirs []string, load func(path, params string) error, stde
 	return rc
 }
 
+// probeModule scans the index files in place on every call rather than
+// parsing them: the kernel waits on each request, and a miss (a socket family
+// or filesystem nobody provides) is never cached, so it repeats.
 func probeModule(name, params string, dirs []string, load func(path, params string) error) error {
 	err := fmt.Errorf("not found in %s", strings.Join(dirs, " or "))
 	for _, dir := range dirs {
-		dep, rerr := os.ReadFile(filepath.Join(dir, "modules.dep"))
+		dep, rerr := readIndex(filepath.Join(dir, "modules.dep"))
 		if rerr != nil {
 			continue
 		}
-		deps := map[string][]string{}
-		for _, line := range strings.Split(string(dep), "\n") {
-			p, rest, ok := strings.Cut(line, ":")
-			if ok {
-				deps[modName(filepath.Base(p))] = append([]string{p}, strings.Fields(rest)...)
-			}
-		}
-		builtin, _ := os.ReadFile(filepath.Join(dir, "modules.builtin"))
+		builtin, _ := readIndex(filepath.Join(dir, "modules.builtin"))
 		isBuiltin := func(m string) bool {
-			for _, l := range strings.Fields(string(builtin)) {
-				if modName(filepath.Base(l)) == m {
-					return true
-				}
-			}
-			return false
+			return eachLine(builtin, func(l []byte) bool { return isModule(l, m) })
 		}
 		mods := []string{modName(name)}
-		if _, ok := deps[mods[0]]; !ok {
+		if depEntry(dep, mods[0]) == nil {
 			if isBuiltin(mods[0]) {
 				return nil
 			}
@@ -191,8 +183,8 @@ func probeModule(name, params string, dirs []string, load func(path, params stri
 		}
 		loaded, failed := 0, error(nil)
 		for _, m := range mods {
-			paths, ok := deps[m]
-			if !ok {
+			paths := depEntry(dep, m)
+			if paths == nil {
 				if isBuiltin(m) {
 					loaded++
 				}
@@ -210,6 +202,19 @@ func probeModule(name, params string, dirs []string, load func(path, params stri
 		}
 	}
 	return err
+}
+
+// depEntry is module m's modules.dep entry: its path, then its dependencies.
+func depEntry(dep []byte, m string) []string {
+	var entry []string
+	eachLine(dep, func(l []byte) bool {
+		p, rest, ok := bytes.Cut(l, []byte(":"))
+		if ok && isModule(p, m) {
+			entry = append([]string{string(p)}, strings.Fields(string(rest))...)
+		}
+		return entry != nil
+	})
+	return entry
 }
 
 // loadChain loads a modules.dep entry: dependencies right to left, then the
@@ -235,22 +240,97 @@ func loadChain(dir string, paths []string, params string, load func(path, params
 }
 
 func resolveAlias(dir, name string) []string {
-	b, err := os.ReadFile(filepath.Join(dir, "modules.alias"))
+	b, err := readIndex(filepath.Join(dir, "modules.alias"))
 	if err != nil {
 		return nil
 	}
 	want := normAlias(name)
 	var mods []string
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 3 || f[0] != "alias" || rareNetModules[modName(f[2])] {
-			continue
+	eachLine(b, func(l []byte) bool {
+		rest, ok := bytes.CutPrefix(l, []byte("alias "))
+		pat, mod, _ := bytes.Cut(rest, []byte(" "))
+		if !ok || !literalPrefixMatches(pat, want) {
+			return false
 		}
-		if ok, _ := path.Match(normAlias(f[1]), want); ok {
-			mods = append(mods, modName(f[2]))
+		m := modName(string(bytes.TrimSpace(mod)))
+		if ok, _ := path.Match(normAlias(string(pat)), want); ok && !rareNetModules[m] {
+			mods = append(mods, m)
+		}
+		return false
+	})
+	return mods
+}
+
+// literalPrefixMatches compares pattern with name up to the pattern's first
+// wildcard. Most patterns (pci:, usb:, of:) fail on their first byte, so the
+// full match runs on only a handful of lines.
+func literalPrefixMatches(pattern []byte, name string) bool {
+	for i, c := range pattern {
+		if c == '*' || c == '?' || c == '[' {
+			return true
+		}
+		if c == '-' {
+			c = '_'
+		}
+		if i >= len(name) || c != name[i] {
+			return false
 		}
 	}
-	return mods
+	return len(pattern) == len(name)
+}
+
+// readIndex maps an index file rather than copying it: the files are
+// megabytes, every request reads them, and the process exits right after.
+func readIndex(p string) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return nil, err
+	}
+	return unix.Mmap(int(f.Fd()), 0, int(st.Size()), unix.PROT_READ, unix.MAP_SHARED)
+}
+
+// eachLine calls f on each line of b until f returns true, and says whether it did.
+func eachLine(b []byte, f func(line []byte) bool) bool {
+	for len(b) > 0 {
+		line := b
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			line, b = b[:i], b[i+1:]
+		} else {
+			b = nil
+		}
+		if f(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// isModule reports whether the file at p (a modules.dep or modules.builtin
+// path) is module m: modName of its base name, without allocating.
+func isModule(p []byte, m string) bool {
+	p = p[bytes.LastIndexByte(p, '/')+1:]
+	if i := bytes.IndexByte(p, '.'); i >= 0 {
+		p = p[:i]
+	}
+	return len(p) == len(m) && sameName(p, m)
+}
+
+// sameName compares a with b, reading '-' in a as '_'.
+func sameName(a []byte, b string) bool {
+	for i, c := range a {
+		if c == '-' {
+			c = '_'
+		}
+		if c != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // modName is kmod's module name: everything before the first '.', '-' read as

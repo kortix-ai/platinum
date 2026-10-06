@@ -26,7 +26,7 @@ func modprobeTrees(t *testing.T) (template, shared string) {
 		"kernel/net/netfilter/nfnetlink.ko.zst:",
 		"",
 	}, "\n")
-	alias := "alias fs-overlay overlay\nalias rtnl-link-bridge bridge\nalias net-pf-21 rds\nalias nfnetlink-subsys-10 nf_tables\nalias crypto-sha256 sha256_generic\n"
+	alias := "# Aliases extracted from modules themselves.\nalias fs-overlay overlay\nalias rtnl-link-bridge bridge\nalias net-pf-21 rds\nalias nfnetlink-subsys-10 nf_tables\nalias crypto-sha256 sha256_generic\n"
 	for _, dir := range []string{template, shared} {
 		mustWrite(t, filepath.Join(dir, "modules.dep"), dep)
 		mustWrite(t, filepath.Join(dir, "modules.alias"), alias)
