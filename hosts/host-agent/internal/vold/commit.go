@@ -1562,6 +1562,11 @@ func (m *Mount) report(ctx context.Context) {
 		r.LastCommitAt = s.LastCommitAt.UTC().Format(time.RFC3339Nano)
 	}
 	switch {
+	case s.Unflushed && m.tooLarge.Load() && !s.Closed:
+		// Degraded, still attached: the error says so, and the mount stays
+		// one an API commit (the way out once the guest shrank the tree)
+		// is taken for.
+		r.State = "mounted"
 	case s.Unflushed:
 		r.State = "unflushed"
 	case s.Closed:
