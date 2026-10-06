@@ -5494,7 +5494,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
-		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestCmdlineExtra(),
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestTmpArg()+guestCmdlineExtra(),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -7058,6 +7058,20 @@ func guestCmdlineExtra() string {
 		return ""
 	}
 	return " " + v
+}
+
+// guestTmpArg keeps a guest's /tmp on tmpfs. pt-init puts /tmp on a disk image
+// (/var/lib/pt-tmp.ext4, #1255) only when a loop device exists under
+// $PT_TMP_DEV; naming a directory that cannot exist sends every template, old
+// or new, back to tmpfs. The image corrupted root filesystems in production on
+// 2026-10-06: ext4 double-freed its blocks 15 s into a clean boot, live files
+// were then given blocks it still held, and the backup gate refused every
+// capture. PT_GUEST_TMP_DISK=1 lets the image back.
+func guestTmpArg() string {
+	if os.Getenv("PT_GUEST_TMP_DISK") == "1" {
+		return ""
+	}
+	return " PT_TMP_DEV=/proc/pt-tmp-off"
 }
 
 func guestQuietArg() string {
