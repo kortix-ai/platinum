@@ -514,7 +514,7 @@ type LogChange struct {
 	Mode    uint32 `json:"mode,omitempty"`
 	UID     uint32 `json:"uid,omitempty"`
 	GID     uint32 `json:"gid,omitempty"`
-	MtimeNs int64  `json:"mtimeNs,omitempty"`
+	MtimeNs int64  `json:"mtimeNs,string,omitempty"` // a string: past 2^53
 	Holes   bool   `json:"holes,omitempty"`
 	Data    []byte `json:"data,omitempty"`
 }
