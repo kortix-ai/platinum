@@ -1,0 +1,26 @@
+# The Cloud Hypervisor binary every host runs. Sourced by
+# infra/build-host-binaries.sh (fetch + verify into dist/), infra/deploy-hosts.sh
+# (pre-flight) and infra/ch/roll-ch.sh (on the host: verify, downgrade gate,
+# atomic install).
+#
+# Every Platinum build of CH reports the same `--version` (cloud-hypervisor
+# v52.0.0) whatever patches it carries, so the version string cannot tell two
+# builds apart. Hosts are therefore pinned by SHA-256 and ordered by CH_BUILD.
+#
+# CH_BUILD only ever increases. roll-ch.sh refuses to replace a host's CH with
+# a lower build. To roll back, pin the older binary again under a NEW, higher
+# build number; that keeps "what is this host running" answerable from this file.
+#
+# CH_UPSTREAM is the upstream release the build is based on. Memory snapshots
+# do not restore across upstream releases: a stop snapshot taken under another
+# upstream version cold-boots its kept disk instead (host-agent, stop-meta
+# ch_version). Changing it means every stopped sandbox loses its RAM on resume.
+#
+# Build 1 is the binary prod node-2-repl and the em-trusting-jang rig host ran
+# from 2026-09-23: kortix-ai/cloud-hypervisor@ae713bde (v52.0 + background
+# prefault) with infra/ch/patches 0001 (RX stall), 0002 (tsc) and 0004
+# (hole-aware prefault) applied by build-patched-ch.sh.
+CH_BUILD=1
+CH_SHA256=69cda6d7c491a9798228fc5cfb883248151bf45af3fde3704b484298dc1b2d20
+CH_UPSTREAM=52.0.0
+CH_URL=https://github.com/kortix-ai/platinum/releases/download/ch-build-1/cloud-hypervisor

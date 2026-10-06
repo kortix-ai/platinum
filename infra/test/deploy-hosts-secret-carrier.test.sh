@@ -73,6 +73,11 @@ trap 'rm -rf "$fixture"' EXIT
 mkdir -p "$fixture/repo/infra" "$fixture/repo/dist" "$fixture/bin"
 cp "$DEPLOY" "$fixture/repo/infra/deploy-hosts.sh"
 touch "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
+mkdir -p "$fixture/repo/infra/ch"
+printf 'fake-ch\n' > "$fixture/repo/dist/cloud-hypervisor"
+printf 'CH_BUILD=1\nCH_SHA256=%s\nCH_UPSTREAM=52.0.0\n' \
+  "$( { sha256sum "$fixture/repo/dist/cloud-hypervisor" 2>/dev/null || shasum -a 256 "$fixture/repo/dist/cloud-hypervisor"; } | cut -d' ' -f1)" \
+  > "$fixture/repo/infra/ch/ch.pin"
 chmod +x "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
 printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "ELF 64-bit LSB executable, x86-64"' > "$fixture/bin/file"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$fixture/bin/rsync"

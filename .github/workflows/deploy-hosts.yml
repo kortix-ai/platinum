@@ -58,6 +58,8 @@ on:
       # THAT here — do not re-add the route file.
       - 'infra/build-host-binaries.sh'
       - 'infra/deploy-hosts.sh'
+      - 'infra/ch/ch.pin'        # a CH pin bump must roll the fleet
+      - 'infra/ch/roll-ch.sh'
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-cas-env.sh'
       - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
@@ -320,6 +322,9 @@ jobs:
 
       - name: Build host binaries (linux/amd64, version-stamped)
         if: ${{ github.event.inputs.edge_only != 'true' }}
+        env:
+          # Fetches the pinned cloud-hypervisor release asset (infra/ch/ch.pin).
+          GH_TOKEN: ${{ github.token }}
         run: infra/build-host-binaries.sh
 
       - name: Verify exact control-plane candidate before host mutation

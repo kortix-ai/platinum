@@ -60,5 +60,29 @@ for binary in host-agent cache-agent invm-agent pt-ka pt-volfs; do
   mv "$BUILD_OUT/$binary" "dist/$binary"
 done
 
+# Cloud Hypervisor is not built here: every host runs the one binary pinned in
+# infra/ch/ch.pin, fetched and checked against its SHA-256. A copy already in
+# dist/ (or PT_CH_BINARY, a local file) is used when it matches, so an operator
+# can roll without network access to the release.
+# shellcheck disable=SC1091
+. infra/ch/ch.pin
+sha256_of() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
+ch_out="dist/cloud-hypervisor"
+if [ -n "${PT_CH_BINARY:-}" ]; then
+  cp "$PT_CH_BINARY" "$BUILD_OUT/cloud-hypervisor"
+elif [ -s "$ch_out" ] && [ "$(sha256_of "$ch_out")" = "$CH_SHA256" ]; then
+  cp "$ch_out" "$BUILD_OUT/cloud-hypervisor"
+else
+  # The release lives in a private repository; gh carries the credentials
+  # (GH_TOKEN in CI, the operator's login on a laptop).
+  command -v gh >/dev/null 2>&1 || { echo "cloud-hypervisor: no dist copy, no PT_CH_BINARY, and no gh to fetch $CH_URL"; exit 2; }
+  tag="${CH_URL%/*}"; tag="${tag##*/}"
+  gh release download "$tag" --repo kortix-ai/platinum --pattern cloud-hypervisor --dir "$BUILD_OUT" --clobber
+fi
+got="$(sha256_of "$BUILD_OUT/cloud-hypervisor")"
+[ "$got" = "$CH_SHA256" ] || { echo "cloud-hypervisor sha256 $got does not match infra/ch/ch.pin ($CH_SHA256)"; exit 2; }
+chmod 0755 "$BUILD_OUT/cloud-hypervisor"
+mv "$BUILD_OUT/cloud-hypervisor" "$ch_out"
+
 sz() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
-echo "✓ host-agent ($(sz dist/host-agent) bytes), cache-agent ($(sz dist/cache-agent) bytes), invm-agent ($(sz dist/invm-agent) bytes), pt-ka ($(sz dist/pt-ka) bytes), pt-volfs ($(sz dist/pt-volfs) bytes)"
+echo "✓ host-agent ($(sz dist/host-agent) bytes), cache-agent ($(sz dist/cache-agent) bytes), invm-agent ($(sz dist/invm-agent) bytes), pt-ka ($(sz dist/pt-ka) bytes), pt-volfs ($(sz dist/pt-volfs) bytes), cloud-hypervisor build $CH_BUILD (${CH_SHA256:0:12})"

@@ -113,6 +113,22 @@ fi
 echo "▶ dist/host-agent matches HEAD (${want})"
 fi
 
+# Cloud Hypervisor ships with every roll. Before this, CH was built once on each
+# host at install time and never replaced, so hosts drifted apart: on
+# 2026-09-23 prod node-1 and node-4 still ran builds without the hole-aware
+# prefault and discarded guest RAM on stop. dist/cloud-hypervisor must be the
+# binary infra/ch/ch.pin names; build-host-binaries.sh fetches and verifies it.
+# The host re-verifies it and refuses a downgrade (infra/ch/roll-ch.sh).
+[ -f infra/ch/ch.pin ] || { echo "infra/ch/ch.pin missing"; exit 2; }
+ch_pin_sha="$(sed -n 's/^CH_SHA256=//p' infra/ch/ch.pin)"
+ch_dist_sha="$({ sha256sum dist/cloud-hypervisor 2>/dev/null || shasum -a 256 dist/cloud-hypervisor 2>/dev/null; } | cut -d' ' -f1)"
+if [ -z "$ch_pin_sha" ] || [ "$ch_dist_sha" != "$ch_pin_sha" ]; then
+  echo "dist/cloud-hypervisor (${ch_dist_sha:-missing}) is not the pinned build (${ch_pin_sha:-none})."
+  echo "  Fetch it with: infra/build-host-binaries.sh"
+  exit 2
+fi
+echo "▶ dist/cloud-hypervisor matches infra/ch/ch.pin (${ch_pin_sha:0:12})"
+
 # Roll one host at a time, HEALTH-GATED and ABORT-ON-FAILURE. The invariant a
 # host-agent restart must preserve: it does NOT kill running VMs (KillMode=process
 # + cloud-hypervisor in its own systemd-run scope) and the agent re-adopts them
@@ -190,6 +206,16 @@ for H in "${HOSTS[@]}"; do
     # there last — the freshly-built laptop binaries land in /tmp/pt-staging
     # only. Reading from there is the only way the new binaries actually
     # ship to the host.
+    # Cloud Hypervisor first, so a refusal leaves every binary on this host as
+    # it was. roll-ch.sh verifies the pinned sha256, refuses a downgrade, and
+    # renames the new binary over the path: running VMs keep the process they
+    # have; new VMs, starts and restores exec the new one. A memory snapshot
+    # from another upstream CH version cold-boots instead of restoring
+    # (host-agent stop-meta ch_version).
+    ch_line=\$(sudo bash /tmp/pt-staging/infra/ch/roll-ch.sh /tmp/pt-staging/dist/cloud-hypervisor /tmp/pt-staging/infra/ch/ch.pin) \
+      || { echo \"    GATE FAIL: cloud-hypervisor roll refused (see above)\"; exit 33; }
+    ch_sha_pinned=\$(sed -n 's/^CH_SHA256=//p' /tmp/pt-staging/infra/ch/ch.pin)
+    echo \"    \$ch_line\"
     if [ -s /tmp/pt-staging/dist/invm-agent ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/invm-agent /var/platinum/data/builds/invm-agent
     fi
@@ -655,6 +681,17 @@ for H in "${HOSTS[@]}"; do
       echo \"    secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation\"
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
+    # Post-roll CH report: the binary on the path is still the pin, and the
+    # restarted agent probed that same binary (it logs version and sha256).
+    ch_sha_now=\$(sha256sum /usr/local/bin/cloud-hypervisor | cut -d' ' -f1)
+    if [ \"\$ch_sha_now\" != \"\$ch_sha_pinned\" ]; then
+      echo \"    GATE FAIL: /usr/local/bin/cloud-hypervisor is \${ch_sha_now:0:12}, pinned \${ch_sha_pinned:0:12}\"; exit 34
+    fi
+    ch_probe=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null | grep -o 'CH binary: .*' | tail -1)
+    case \"\$ch_probe\" in
+      *\"sha256=\${ch_sha_pinned:0:12}\"*) echo \"    ch gate: agent probed \$ch_probe; \$(pgrep -fc '^/usr/local/bin/cloud-hypervisor' || true) CH proc(s) live\" ;;
+      *) echo \"    GATE FAIL: host-agent did not report the pinned CH after restart (got: \${ch_probe:-nothing})\"; exit 35 ;;
+    esac
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"
   ok "$H rolled and gated healthy"
