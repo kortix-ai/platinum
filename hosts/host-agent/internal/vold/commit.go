@@ -769,6 +769,23 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		stats.ChangedPaths, stats.DeletedPaths = idx.ChangedPaths, idx.DeletedPaths
 		return nil
 	}()
+	if idxErr == nil && st.Policy.DriveLog && st.SubPath == "" && !e.carrier && e.logEarly != indexSha {
+		// The entries a receiver applies from the entry alone (a small
+		// file's bytes, a removal, a folder made or removed) go on the log
+		// now, while the blocks still upload: the control plane holds them
+		// durably, and takes them before the commit it has not recorded yet.
+		// Everything else waits for the commit, below.
+		var early []LogChange
+		for _, c := range idx.LogChanges {
+			if c.SelfContained() {
+				early = append(early, c)
+			}
+		}
+		if len(early) > 0 {
+			e.logEarly = indexSha
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}, Entries: early})
+		}
+	}
 	var meta []MetaObject // sent inline
 	if idxErr == nil && e.carrier && len(idx.Removed) == 0 {
 		// The guest still has every copy: settled, and nothing to carry.
@@ -948,7 +965,13 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			// Only on L1/L2 until the PUTs land: the merge carries it.
 			log.Printf("[vold] %s drive log: commit %s has %d blocks not yet in S3: not appended", m.key(), e.commitID, len(req.PendingBlocks))
 		} else {
-			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: idx.LogChanges})
+			// The early append's rows are reused (keyed by commit and path);
+			// one it could not deliver lands now, through the commit.
+			entries := make([]LogChange, len(idx.LogChanges))
+			for i, c := range idx.LogChanges {
+				entries[i] = c.plain()
+			}
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: entries})
 		}
 	}
 	return res, nil
