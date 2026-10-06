@@ -349,6 +349,34 @@ func startVolSupervisor(ctx context.Context) {
 	}()
 }
 
+// volHoldsReleased: this process released the holds its predecessor left.
+var volHoldsReleased atomic.Bool
+
+// volReleaseOrphanHolds ends, once per process, the commit holds the agent
+// that ran before this one left on the daemon's mounts: that process is gone
+// (killed mid-sync or mid-apply), so they would last their whole lease (up to
+// vold.MaxHold) with nothing behind them. Runs before this process takes a
+// hold of its own (the client is installed after it).
+func volReleaseOrphanHolds(ctx context.Context, c *vold.Client) {
+	lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ms, err := c.Mounts(lctx, "")
+	if err != nil {
+		log.Printf("[host-agent] volumes: release the previous agent's holds: %v", err)
+		return
+	}
+	n := 0
+	for _, m := range ms {
+		if m.ReadOnly || m.Closed {
+			continue
+		}
+		if err := c.ReleaseHolds(lctx, m.MountID, m.Generation); err == nil {
+			n++
+		}
+	}
+	log.Printf("[host-agent] volumes: released the previous agent's commit holds on %d mounts", n)
+}
+
 func volSetClient(c *vold.Client) {
 	volClientMu.Lock()
 	volClientV = c
@@ -368,6 +396,9 @@ func volEnsureDaemon(ctx context.Context) error {
 	if err == nil && ver == want && !voldBinaryReplaced(pid) {
 		log.Printf("[host-agent] volumes: adopted running daemon pid=%d", pid)
 		volDaemonPid.Store(int64(pid))
+		if volHoldsReleased.CompareAndSwap(false, true) {
+			volReleaseOrphanHolds(ctx, c) // before any command of this process can hold
+		}
 		volSetClient(c)
 		return volPushConfig(ctx)
 	}

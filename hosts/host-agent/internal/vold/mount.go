@@ -1196,6 +1196,25 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 	m.holdMu.Unlock()
 }
 
+// ReleaseHolds ends every holder's hold. The host agent calls it once when it
+// adopts this daemon after a restart: every hold was taken by the process
+// that died, and none of them is ever released otherwise, so the mount's
+// commits (and the change-log edits they carry) waited out the full lease,
+// a minute after every agent kill.
+func (m *Mount) ReleaseHolds() {
+	m.holdMu.Lock()
+	defer m.holdMu.Unlock()
+	if m.holdSeq == nil {
+		m.holdSeq = map[string]uint64{}
+	}
+	for h := range m.holds {
+		m.holdSeq[h]++ // a hold still waiting for the commit in flight does not come back
+		delete(m.holds, h)
+		delete(m.stepping, h)
+	}
+	m.storeHoldUntilLocked()
+}
+
 // StepHolderPrefix names the holds of a step that records copies and then
 // renames (or removes) them in the guest (a change-log batch). A commit that
 // freezes the running guest waits for such a step to end: frozen between
