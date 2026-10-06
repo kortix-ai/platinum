@@ -229,6 +229,8 @@ func main() {
 	// The same binary is the in-guest `pt vol` helper (volhelper.go). Also
 	// answered before any side effect: it is a short-lived client, not an agent.
 	maybeRunVolHelper()
+	// The guest's module loader (modprobe.go), run by the kernel itself.
+	maybeRunModprobe()
 	// Short-lived helpers the host runs through an older agent's exec
 	// (legacy.go). Also before any side effect.
 	maybeRunLegacyEntry()
@@ -279,6 +281,9 @@ func main() {
 // coldListen is the ordinary boot path: prepare the guest, then bind the vsock
 // control port.
 func coldListen() net.Listener {
+	// The host's module disk, if attached (modprobe.go). Beside the listen
+	// path, never in it: nothing here may delay or stop the agent.
+	go setupModuleDisk()
 	// Load the vsock module chain ourselves before listening. This works for
 	// any base image (alpine, ubuntu, webtop, scratch) — no dependency on
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are

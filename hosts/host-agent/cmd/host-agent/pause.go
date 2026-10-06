@@ -1832,6 +1832,15 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// Volume mounts of a memory image reopen at the same node paths before CH
 	// restores. One whose final commit failed on another host cannot be paired
 	// with this image here, so the start cold-boots on head instead.
+	//
+	// Same for a guest module disk this host lacks (guestkmod_disk.go). Decided
+	// first, so volumes are never prepared for a restore that will not happen.
+	if !meta.DiskOnly {
+		if img := guestKmodDiskMissing(filepath.Join(snapDir, "config.json")); img != "" {
+			log.Printf("[host-agent] sandbox %s: guest module disk %s is not on this host; cold-booting on head (memory image discarded)", sandboxID, img)
+			meta.DiskOnly = true
+		}
+	}
 	if !meta.DiskOnly {
 		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		cold, verr := volPrepareForRestore(vctx, sandboxID, snapDir)

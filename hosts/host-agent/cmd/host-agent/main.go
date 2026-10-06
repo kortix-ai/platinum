@@ -1453,6 +1453,12 @@ func runSelfTestAndMarkReady() error {
 		} else if healed {
 			log.Printf("[host-agent] self-test: self-healed guest-kmod canonical dir for guest kver %s (host runs %s)", guestKver, strings.TrimSpace(func() string { o, _ := exec.Command("uname", "-r").Output(); return string(o) }()))
 		}
+		// The module disk is optional: without an image, VMs boot as before.
+		if img, err := ensureGuestKmodImage(guestKver); err != nil {
+			log.Printf("[host-agent] self-test: no guest module disk for %s: %v", guestKver, err)
+		} else {
+			log.Printf("[host-agent] self-test: guest module disk %s (attached: %v)", img, guestKmodDiskSpec() != "")
+		}
 	} else {
 		// vmlinux unreadable is already fatal at check #6 above; if we somehow
 		// reach here, don't wedge readiness on kver introspection.
@@ -5443,6 +5449,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// Volume disks follow the rootfs (and the guest finds them by serial, not
 	// by vd letter). Only a cold boot that opened them carries any.
 	diskArgs = append(diskArgs, volDiskSpecs(sandboxID, blkQueues)...)
+	if spec := guestKmodDiskSpec(); spec != "" {
+		diskArgs = append(diskArgs, spec) // guestkmod_disk.go
+	}
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
 	// Serial console. Default is "null" (a DRAINING sink), NOT "off". The guest

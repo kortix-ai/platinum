@@ -76,7 +76,7 @@ KREL="$(uname -r)"
 # the CH fork) fails "could not find netavark" and the build can't fetch crates.
 # List them explicitly so the CH build works on a truly fresh host.
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 nftables qemu-utils podman netavark aardvark-dns zstd \
+  golang-1.22 nftables qemu-utils podman netavark aardvark-dns zstd squashfs-tools \
   "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
