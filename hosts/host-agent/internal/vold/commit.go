@@ -595,7 +595,17 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		defer lazy.Stop()
 	}
 	failIntent := func(err error) (CommitResult, error) {
-		_, _ = intent.wait()
+		if errors.Is(err, fs.ErrNotExist) {
+			// The base's files are in neither S3 nor the control plane: the
+			// volume was deleted and purged. The local failure alone never
+			// reached the control plane, so the loop never heard the volume
+			// was gone and retried (and paged) for good. The intent asks.
+			intent.begin(ctx, cp, intentReq)
+		}
+		if _, ierr := intent.wait(); ierr != nil && (volumeGone(ierr) || mountFenced(ierr)) {
+			// The control plane's answer is final; the loop acts on it.
+			err = fmt.Errorf("%w (control plane: %w)", err, ierr)
+		}
 		return fail(err)
 	}
 	m.d.commitUploads.Add(1)
