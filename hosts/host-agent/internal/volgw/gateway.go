@@ -490,6 +490,7 @@ func (s *session) walkFS(root string, vid [16]byte, ops *[]volimg.EntryOp) error
 		ino  uint32
 	}
 	stack := []item{{root, uint32(e.Ino)}}
+	paths := volimg.NewPathBudget()
 	for len(stack) > 0 {
 		it := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -509,8 +510,15 @@ func (s *session) walkFS(root string, vid [16]byte, ops *[]volimg.EntryOp) error
 			if ents[i] == nil {
 				continue
 			}
+			p, ok, err := paths.Join(it.path, d.Name)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue // too long for the index: neither it nor its subtree is built
+			}
 			ce := ents[i]
-			ce.Path, ce.Vid = volimg.Join(it.path, d.Name), vid
+			ce.Path, ce.Vid = p, vid
 			*ops = append(*ops, volimg.EntryOp{Entry: ce})
 			if ce.Type == volimg.TypeDir {
 				stack = append(stack, item{ce.Path, d.Ino})
