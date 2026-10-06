@@ -159,6 +159,11 @@ func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 	base := m.BaseRef().CommitID
 	res := CommitResult{CommitID: base, Outcome: "noop", HeadCommitID: base, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}
 	for {
+		if m.tooLarge.Load() {
+			if err := m.foldStuck(); err != nil {
+				return res, err
+			}
+		}
 		e := m.oldestFrozen()
 		if e == nil {
 			if res.Ref == nil {
@@ -445,8 +450,15 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return CommitResult{Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base}, nil
 	}
 	res, err = m.drainFrozen(ctx)
+	var stuck error
 	if err != nil {
-		return res, err
+		if !treeTooLarge(err) || !o.syncsGuest() && m.activeClean(true) {
+			return res, err
+		}
+		// The oldest epoch holds a tree too large to index, and no newer
+		// one to fold it into: take the guest as it is now (it may have
+		// shrunk the tree), which drainFrozen then folds that epoch into.
+		stuck = err
 	}
 	// A background commit looks at the active epoch as it stands. An explicit
 	// one, and a drive sync's, must not: whatever the guest wrote may still
@@ -455,7 +467,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	// A clean device may still owe a removed copy (carrierWanted): only a
 	// guest sync or freeze can say it is clean as of now.
 	if !o.syncsGuest() && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
-		return res, nil
+		return res, stuck
 	}
 	t0 := time.Now()
 	if !o.cadenceCommit() && !o.NoFreeze && !o.Unmounted && !m.closed.Load() {
@@ -469,6 +481,13 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	if err != nil {
 		m.noteFailure(err)
 		return res, err
+	}
+	if stuck != nil {
+		if e == nil {
+			return res, stuck
+		}
+		e.pause = pause
+		return m.drainFrozen(ctx)
 	}
 	if e != nil {
 		e.pause = pause

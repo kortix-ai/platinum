@@ -78,16 +78,25 @@ func TestTreeTooLargeAlertsOnceRecoversAndNeverJamsAClose(t *testing.T) {
 		t.Fatalf("degraded=%v alerts=%d, want degraded and one alert", m.tooLarge.Load(), alerts.Load())
 	}
 
-	idx.big.Store(false) // the guest deleted the tree
-	if _, err := m.commitEpoch(ctx, e); err != nil {
+	// The guest deletes the tree: its writes since land in a newer epoch.
+	// The stuck epoch (the big image) can never index alone; it is folded
+	// into the newer one, and the commit of both lands.
+	before := m.ls.Load().base.Clone()
+	write(2 * BlockSize)
+	idx.big.Store(false)
+	if _, err := m.drainFrozen(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m.tooLarge.Load() {
-		t.Fatal("a commit that landed left the mount degraded")
+	if m.tooLarge.Load() || len(m.ls.Load().frozen) != 0 {
+		t.Fatalf("degraded=%v frozen=%d after a commit that landed", m.tooLarge.Load(), len(m.ls.Load().frozen))
+	}
+	after := m.ls.Load().base
+	if after.Blocks[1] == before.Blocks[1] || after.Blocks[2] == before.Blocks[2] {
+		t.Fatal("the folded commit lost the stuck epoch's writes or the newer ones")
 	}
 
 	idx.big.Store(true)
-	e = write(2 * BlockSize)
+	e = write(3 * BlockSize)
 	if _, err := m.commitEpoch(ctx, e); !treeTooLarge(err) {
 		t.Fatal(err)
 	}
