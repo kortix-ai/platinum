@@ -22,6 +22,7 @@ import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
+import { cachedOpLatencySeries } from '../adminMetrics';
 import { isPublicRegion, listRegions, publicRegionForDatacenter, regionKeys, bucketForRegion } from '../regions';
 import { replicateTemplate } from '../templateResidency';
 import { PT_HOME_REGION, PT_REGION } from '../cpRegion';
@@ -1542,6 +1543,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        LIMIT 100
     `);
     return c.json(camelizeAll(rows as any[]));
+  })
+
+  // Daily avg/p99 per host-command op, for the Metrics tab. See adminMetrics.ts.
+  .get('/metrics.json', async (c) => {
+    const days = Math.min(Math.max(parseInt(c.req.query('days') ?? '30') || 30, 1), 90);
+    return c.json({ days, ops: await cachedOpLatencySeries(days) });
   })
 
   // Per-org activity + storage attribution. The byte columns are deliberately

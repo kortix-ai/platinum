@@ -18,7 +18,7 @@ import { groupHostsByDatacenter } from './datacenter-groups';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
-import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
+import { ResponsiveContainer, BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
   Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
@@ -6188,6 +6188,140 @@ const InvitesTab = ({ token }) => {
     </div>`;
 };
 
+// ── metrics ──────────────────────────────────────────────────────────────
+// Daily avg + p99 per host-command op (GET /internal/admin/metrics.json). Each
+// op row expands into its two halves: queue wait (created → picked) and time
+// on the host (picked → finished), so a slow day says WHERE it was slow.
+const METRIC_OPS = [
+  ['sandbox.create',              'Create'],
+  ['sandbox.start',               'Start / resume'],
+  ['sandbox.stop',                'Stop'],
+  ['sandbox.archive',             'Archive'],
+  ['sandbox.unarchive',           'Unarchive'],
+  ['sandbox.snapshot',            'Snapshot'],
+  ['sandbox.clone',               'Clone'],
+  ['sandbox.backup',              'Backup'],
+  ['sandbox.restore_from_backup', 'Restore from backup'],
+  ['sandbox.delete',              'Delete'],
+  ['template.build_from_image',   'Template build · image'],
+  ['template.build_from_spec',    'Template build · spec'],
+  ['template.build_from_context', 'Template build · context'],
+  ['template.build_from_git',     'Template build · git'],
+  ['volume.create',               'Volume create'],
+  ['volume.attach',               'Volume attach'],
+  ['volume.detach',               'Volume detach'],
+];
+const METRIC_LABEL = Object.fromEntries(METRIC_OPS);
+const METRIC_RANK = Object.fromEntries(METRIC_OPS.map(([op], i) => [op, i]));
+
+const fmtLatency = (ms) => {
+  if (ms == null) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s`;
+  if (ms < 3_600_000) return `${(ms / 60_000).toFixed(1)}m`;
+  return `${(ms / 3_600_000).toFixed(1)}h`;
+};
+const fmtMetricDay = (d) => new Date(d + 'T00:00:00Z')
+  .toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+
+// Every UTC day in the window, oldest first, so a quiet day is a gap the line
+// bridges rather than a day that silently vanishes from the x-axis.
+const metricDays = (days) => {
+  const today = new Date();
+  const out = [];
+  for (let i = days - 1; i >= 0; i--) {
+    out.push(new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i)).toISOString().slice(0, 10));
+  }
+  return out;
+};
+
+const MetricChart = ({ data, avgKey, p99Key }) => {
+  const theme = React.useContext(ChartThemeCtx);
+  const ct = chartTheme(theme);
+  const avgColor = theme === 'light' ? '#18181b' : '#e4e4e7';
+  const first = data[0]?.day, last = data[data.length - 1]?.day, mid = data[Math.floor(data.length / 2)]?.day;
+  return html`
+    <div style=${{ width: '100%', height: 110 }}>
+      <${ResponsiveContainer} width="100%" height="100%">
+        <${LineChart} data=${data} margin=${{ top: 6, right: 28, left: 0, bottom: 0 }}>
+          <${CartesianGrid} stroke=${ct.grid} vertical=${false} />
+          <${XAxis} dataKey="day" ticks=${[first, mid, last]} interval=${0} tickFormatter=${fmtMetricDay}
+            tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} />
+          <${YAxis} tickCount=${3} tickFormatter=${fmtLatency} width=${56}
+            tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} />
+          <${Tooltip} cursor=${{ stroke: ct.grid }}
+            contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12 }}
+            labelStyle=${{ color: ct.ttLabel }} labelFormatter=${fmtMetricDay}
+            formatter=${(v, name) => [fmtLatency(v), name]} />
+          <${Line} type="linear" dataKey=${p99Key} name="p99" stroke="#a8902f" strokeWidth=${1.5} dot=${false} connectNulls isAnimationActive=${false} />
+          <${Line} type="linear" dataKey=${avgKey} name="avg" stroke=${avgColor} strokeWidth=${1.5} dot=${false} connectNulls isAnimationActive=${false} />
+        <//>
+      <//>
+    </div>`;
+};
+
+const MetricRow = ({ title, sub, data, avgKey, p99Key, onClick, open }) => {
+  const latest = [...data].reverse().find((p) => p.n > 0);
+  const failed = latest?.failed || 0;
+  return html`
+    <div class=${'grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,5fr)] gap-x-6 gap-y-2 px-4 py-4 border-b border-zinc-800 '
+      + (onClick ? 'cursor-pointer hover:bg-zinc-900/40' : '')} onClick=${onClick}>
+      <div class="min-w-0 self-center">
+        <div class=${'text-[14px] text-zinc-100 flex items-center gap-1.5 ' + (sub ? 'pl-4' : '')}>
+          ${onClick ? html`<${ChevronRight} size=${13} className=${'text-zinc-500 transition-transform ' + (open ? 'rotate-90' : '')} />` : html`<span class="text-zinc-500">↳</span>`}
+          <span class="truncate">${title}</span>
+        </div>
+        <div class=${'text-[12px] text-zinc-500 mt-1 tabular-nums ' + (sub ? 'pl-9' : 'pl-5')}>
+          ${latest
+            ? html`${fmtMetricDay(latest.day)} · avg ${fmtLatency(latest[avgKey])} · p99 ${fmtLatency(latest[p99Key])} · ${latest.n} sample${latest.n === 1 ? '' : 's'}${!sub && failed ? html` · <span class="text-red-400">${failed} failed</span>` : null}`
+            : 'no samples in window'}
+        </div>
+      </div>
+      <${MetricChart} data=${data} avgKey=${avgKey} p99Key=${p99Key} />
+    </div>`;
+};
+
+const MetricsView = ({ token }) => {
+  const [days, setDays] = useState(30);
+  const [open, setOpen] = useState({});
+  const { data, err, loading } = useFetch(`/internal/admin/metrics.json?days=${days}`, token, 60_000);
+  const series = useMemo(() => {
+    const win = metricDays(days);
+    return (data?.ops || [])
+      .map((o) => {
+        const byDay = Object.fromEntries(o.points.map((p) => [p.day, p]));
+        return { op: o.op, data: win.map((day) => byDay[day] || { day, n: 0, failed: 0 }) };
+      })
+      .sort((a, b) => (METRIC_RANK[a.op] ?? 999) - (METRIC_RANK[b.op] ?? 999) || a.op.localeCompare(b.op));
+  }, [data, days]);
+  return html`
+    <div>
+      <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-zinc-800 text-[12px]">
+        <div class="flex items-center gap-4 text-zinc-400">
+          <span class="flex items-center gap-1.5"><span class="inline-block w-2.5 h-2.5 bg-zinc-100"></span>avg</span>
+          <span class="flex items-center gap-1.5"><span class="inline-block w-2.5 h-2.5" style=${{ background: '#a8902f' }}></span>p99</span>
+          <span class="text-zinc-600">host command created → finished · daily, UTC</span>
+        </div>
+        <${PlatinumSelect} value=${days} onChange=${(e) => setDays(parseInt(e.target.value))} className="input" style=${{ width: 'auto' }}>
+          <option value=${7}>last 7d</option>
+          <option value=${30}>last 30d</option>
+          <option value=${90}>last 90d</option>
+        <//>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && !data ? html`<div class="p-4 space-y-3">${[0, 1, 2, 3].map((i) => html`<${SkelChart} key=${i} height=${110} />`)}</div>` :
+        series.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no finished commands in this window.</div>` :
+        series.map((s) => html`
+          <div key=${s.op}>
+            <${MetricRow} title=${METRIC_LABEL[s.op] || s.op} data=${s.data} avgKey="avgMs" p99Key="p99Ms"
+              open=${!!open[s.op]} onClick=${() => setOpen((o) => ({ ...o, [s.op]: !o[s.op] }))} />
+            ${open[s.op] ? html`
+              <${MetricRow} sub title="queue (created → picked)" data=${s.data} avgKey="queueAvgMs" p99Key="queueP99Ms" />
+              <${MetricRow} sub title="host (picked → done)" data=${s.data} avgKey="runAvgMs" p99Key="runP99Ms" />` : null}
+          </div>`)}
+    </div>`;
+};
+
 const SETTINGS_SUBS = [
   { id: 'runtime', label: 'runtime config', hint: 'flags · limits · pricing' },
 ];
@@ -6200,6 +6334,7 @@ const NAV = [
     { id: 'templates', label: 'templates' },
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
+  { id: 'metrics',       label: 'metrics',       icon: Activity },
   { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
     { id: 'activity',    label: 'activity' },
     { id: 'invites',     label: 'invites' },
@@ -6356,6 +6491,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
+      case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'settings': {
         // One page, one section per sub, reachable horizontally. The sidebar and the
