@@ -142,3 +142,34 @@ dbTest('a reader following its cursor gets every entry appended while it reads',
   await writer;
   expect([...seen].sort((x, y) => x - y)).toEqual([...appended].sort((x, y) => x - y));
 });
+
+// An append's conflict check reads every path and parent folder it names:
+// one too costly to check is refused before anything is read or locked, and
+// one at the bound is checked across chunked queries, a race in the last
+// chunk still found.
+dbTest('an append is bounded by its paths and parent folders, not just its entry count', async () => {
+  const { hostAppendDriveLog, DRIVE_LOG_MAX_ENTRIES, DRIVE_LOG_MAX_PATH_KEYS } = await import('./driveLog');
+  const a = await mount();
+  const b = await mount();
+  const deep = 'd/'.repeat(2000) + 'f';
+  const cd = await commit('deep');
+  const t0 = performance.now();
+  const huge = await hostAppendDriveLog(hostId, a, { commit: cd, entries: Array.from({ length: DRIVE_LOG_MAX_ENTRIES }, (_, i) => ({ path: `${deep}${i}`, op: 'put', vid: 'v', baseVid: '', size: 1 })) });
+  expect(huge.status).toBe(413);
+  expect(huge.body.code).toBe('log_append_too_large');
+  expect(performance.now() - t0).toBeLessThan(2000);
+  expect(Number((await pg`SELECT count(*)::int AS n FROM volume_drive_log WHERE commit_id = ${cd.commitId}`)[0].n)).toBe(0);
+
+  const depth = DRIVE_LOG_MAX_PATH_KEYS / DRIVE_LOG_MAX_ENTRIES;
+  const at = (i: number) => `b${i}/` + Array.from({ length: depth - 2 }, (_, k) => `l${k}`).join('/') + '/f';
+  // B put a file where the last entry needs a folder.
+  const last = DRIVE_LOG_MAX_ENTRIES - 1;
+  const cb = await commit('deepb');
+  expect((await hostAppendDriveLog(hostId, b, { commit: cb, entries: [{ path: `b${last}/l0`, op: 'put', vid: 'vb', baseVid: '', size: 1 }] })).status).toBe(200);
+  const ca = await commit('deepa');
+  const ok = await hostAppendDriveLog(hostId, a, { commit: ca, entries: Array.from({ length: DRIVE_LOG_MAX_ENTRIES }, (_, i) => ({ path: at(i), op: 'put', vid: 'va', baseVid: '', size: 1 })) });
+  expect(ok.status).toBe(200);
+  expect((ok.body.seqs as number[]).length).toBe(DRIVE_LOG_MAX_ENTRIES);
+  const contested = await pg`SELECT path FROM volume_drive_log WHERE commit_id = ${ca.commitId} AND contested`;
+  expect(contested.map((r: any) => r.path)).toEqual([at(last)]);
+});

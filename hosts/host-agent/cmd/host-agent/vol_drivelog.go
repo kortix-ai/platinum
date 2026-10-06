@@ -50,6 +50,37 @@ import (
 // tree landing) is left to the merge whole.
 const volLogMaxChanges = 2000
 
+// The control plane checks each entry's paths and every parent folder of
+// them, and refuses an append whose paths and parent folders come to more
+// than this many, or this many bytes (driveLog.ts DRIVE_LOG_MAX_PATH_KEYS,
+// DRIVE_LOG_MAX_PATH_BYTES). A commit over either is left to the merge whole.
+const (
+	volLogMaxPathKeys  = 32000
+	volLogMaxPathBytes = 8 << 20
+)
+
+// volLogWithinBudget: whether the control plane would check these changes.
+func volLogWithinBudget(out []vold.LogChange) bool {
+	keys, n := 0, 0
+	add := func(p string) {
+		keys++
+		n += len(p)
+		for i := 1; i < len(p); i++ {
+			if p[i] == '/' {
+				keys++
+				n += i
+			}
+		}
+	}
+	for _, c := range out {
+		add(c.Path)
+		if c.Op == "mv" {
+			add(c.SrcPath)
+		}
+	}
+	return keys <= volLogMaxPathKeys && n <= volLogMaxPathBytes
+}
+
 // volLogChanges picks the changes of a commit's delta (ops, against base) the
 // drive change log may carry. commitID's vid marks what the commit wrote
 // itself; anything else in ops is a copy a sync adopted.
@@ -258,7 +289,7 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 			out = append(out, vold.LogChange{Path: p, Op: "rmdir", BaseVid: volimg.VidString(lookup(p).Vid)})
 		}
 	}
-	if len(out) > volLogMaxChanges {
+	if len(out) > volLogMaxChanges || !volLogWithinBudget(out) {
 		return nil
 	}
 	return out

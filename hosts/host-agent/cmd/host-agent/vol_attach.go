@@ -756,8 +756,15 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (any, error) {
 					log.Printf("[host-agent] %s: %v", p.SandboxID, rerr)
 				}
 			}
-			if _, cerr := c.Close(ctx, p.MountID, mi.Generation, false, false); cerr != nil {
+			cr, cerr := c.CloseFull(ctx, p.MountID, mi.Generation, false, false, false)
+			if cerr != nil {
 				log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, cerr)
+			}
+			if cr.Dropped != "" {
+				// A tree too large to index: no retry saves it, so the detach
+				// goes through and the volume keeps its last commit.
+				volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unmounted", Code: vold.TreeTooLargeCode, Error: cr.Dropped})
+				return map[string]any{"finalCommit": nil, "warning": cr.Dropped}, nil
 			}
 			volReport(p.SandboxID, p.MountID, vold.MountReport{State: "unflushed", Error: "final commit failed; retrying: " + err.Error()})
 			return nil, &vold.CodedError{Code: "commit_failed", Msg: err.Error(), Retryable: true}
@@ -1269,13 +1276,16 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			// has it: the overlay stays here, and only this host resumes it.
 			portable = false
 		}
+		dropped := ""
 		if c != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			var err error
 			if m.View {
 				_, err = c.CloseStoppedForResume(ctx, m.MountID, m.Generation)
 			} else {
-				_, err = c.CloseStopped(ctx, m.MountID, m.Generation, false)
+				var cr vold.CloseResult
+				cr, err = c.CloseFull(ctx, m.MountID, m.Generation, false, false, true)
+				dropped = cr.Dropped
 			}
 			cancel()
 			if err != nil {
@@ -1289,6 +1299,12 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		// that no commit holds: the memory image cannot be paired with any
 		// commit of it, here or anywhere (resume cold-boots).
 		notFrozen := s.notFrozen[m.MountID]
+		if dropped != "" {
+			// The close dropped the writes no commit could save (a tree too
+			// large to index): the memory image holds them, the volume does
+			// not, so the resume cold-boots.
+			notFrozen, flushed = true, true
+		}
 		if notFrozen {
 			portable = false
 		}
@@ -1300,6 +1316,9 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 		// already retired), and only the memory image is unusable, which
 		// vol-meta's NotFrozen says. Reported unflushed, the row stayed so
 		// for good, refusing the volume's delete and paging.
+		if dropped != "" {
+			volReport(s.sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation, Code: vold.TreeTooLargeCode, Error: dropped})
+		}
 		if !flushed {
 			why := "final commit at stop failed; retrying"
 			if notFrozen {
@@ -1351,10 +1370,15 @@ func volCloseAll(sandboxID string, orphan bool) {
 	}
 	for _, m := range volSandboxMounts(sandboxID) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		flushed, err := c.CloseStopped(ctx, m.MountID, m.Generation, orphan)
+		cr, err := c.CloseFull(ctx, m.MountID, m.Generation, false, orphan, true)
 		cancel()
+		flushed := cr.Flushed
 		if err != nil {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)
+		}
+		if cr.Dropped != "" {
+			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation, Code: vold.TreeTooLargeCode, Error: cr.Dropped})
+			continue
 		}
 		// The generation rides along: a boot that already re-pointed the
 		// mount at the next one (restore_from_backup on this host) must not

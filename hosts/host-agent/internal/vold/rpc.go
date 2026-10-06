@@ -391,7 +391,7 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"flushed": m.isClean()})
+		writeJSON(w, 200, map[string]any{"flushed": m.isClean(), "dropped": m.Dropped()})
 	default:
 		writeJSON(w, 404, rpcError{Error: "no such route"})
 	}
@@ -648,11 +648,26 @@ func (c *Client) AddToward(ctx context.Context, id string, gen int, ref CommitRe
 }
 
 func (c *Client) close(ctx context.Context, req genReq, id string) (bool, error) {
-	var out struct {
-		Flushed bool `json:"flushed"`
-	}
+	r, err := c.closeFull(ctx, req, id)
+	return r.Flushed, err
+}
+
+// CloseResult is a close's answer. Dropped is the warning of a close that
+// dropped changes no commit could save (a tree too large to index).
+type CloseResult struct {
+	Flushed bool   `json:"flushed"`
+	Dropped string `json:"dropped,omitempty"`
+}
+
+// CloseFull is Close or, with noGuest, CloseStopped, with the full answer.
+func (c *Client) CloseFull(ctx context.Context, id string, gen int, discard, orphan, noGuest bool) (CloseResult, error) {
+	return c.closeFull(ctx, genReq{Gen: gen, Discard: discard, Orphan: orphan, NoGuest: noGuest}, id)
+}
+
+func (c *Client) closeFull(ctx context.Context, req genReq, id string) (CloseResult, error) {
+	var out CloseResult
 	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/close", req, &out)
-	return out.Flushed, err
+	return out, err
 }
 
 // Stats is the daemon's overview.

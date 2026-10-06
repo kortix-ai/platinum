@@ -1,0 +1,65 @@
+//go:build linux
+
+package vold
+
+import (
+	"fmt"
+	"log"
+)
+
+// foldStuck runs while the mount is degraded by a tree too large to index.
+// Its oldest frozen epoch can never commit on its own: that image is the tree
+// that was too large. Once a newer epoch exists, the old one is folded into
+// it (the newer epoch's units win, the older one's fill the rest) and
+// dropped, so the next commit indexes the volume as the guest has it now and
+// lands once the guest has shrunk the tree. Every reader sees the same bytes
+// before and after: a unit is copied up before it is marked. Callers hold
+// commitMu.
+func (m *Mount) foldStuck() error {
+	for {
+		ls := m.ls.Load()
+		n := len(ls.frozen)
+		if n < 2 {
+			return nil
+		}
+		old, next := ls.frozen[n-1], ls.frozen[n-2]
+		if old.crash || old.replay != nil || old.carrier || next.carrier {
+			return nil
+		}
+		buf := make([]byte, UnitSize)
+		for _, blk := range old.bm.dirtyBlocks() {
+			changed := false
+			for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u++ {
+				if next.bm.state(u) != unitNone {
+					continue
+				}
+				switch old.bm.state(u) {
+				case unitWritten:
+					if _, err := old.ovl.ReadAt(buf, u*UnitSize); err != nil {
+						return fmt.Errorf("fold epoch %d: %w", old.id, err)
+					}
+					if _, err := next.ovl.WriteAt(buf, u*UnitSize); err != nil {
+						return fmt.Errorf("fold epoch %d: %w", old.id, err)
+					}
+					next.bm.setWritten(u, u+1)
+					changed = true
+				case unitZero:
+					next.bm.setZero(u, u+1)
+					changed = true
+				}
+			}
+			if changed {
+				next.bm.bump(blk, blk) // what the write-behind stored of it is stale
+			}
+		}
+		if err := next.ovl.Sync(); err != nil {
+			return fmt.Errorf("fold epoch %d: %w", old.id, err)
+		}
+		if err := next.bm.sync(); err != nil {
+			return fmt.Errorf("fold epoch %d: %w", old.id, err)
+		}
+		m.mergeDown(old, ls.base)
+		_ = m.saveState()
+		log.Printf("[vold] %s folded epoch %d (a tree too large to save) into epoch %d", m.key(), old.id, next.id)
+	}
+}

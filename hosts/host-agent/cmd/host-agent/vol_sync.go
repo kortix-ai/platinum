@@ -1122,7 +1122,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		n++
 		tmp := volimg.Join(volimg.ParentOf(p), fmt.Sprintf(".pt-repl.view%x-%d.tmp", time.Now().UnixNano(), n))
 		timeout := 30*time.Second + time.Duration(size/(8<<20))*time.Second
-		r, err := gfs.call(ctx, volGuestFileReq{Op: gfs.stageOp(), Path: gfs.abs(tmp), Size: size, Mode: e.Mode & 0o7777}, body, timeout)
+		r, err := gfs.call(ctx, volGuestFileReq{Op: gfs.stageOp(), Path: gfs.abs(tmp), Size: size, Mode: volGuestMode(e.Mode)}, body, timeout)
 		if err == nil && !r.OK {
 			err = fmt.Errorf("guest write %s: %s", p, r.Error)
 		}
@@ -1162,7 +1162,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		e := ch.M
 		switch e.Type {
 		case volimg.TypeDir:
-			first = append(first, volApplyOp{Op: "mkdir", Path: ch.Path, Mode: e.Mode & 0o7777, UID: int(e.UID), GID: int(e.GID)})
+			first = append(first, volApplyOp{Op: "mkdir", Path: ch.Path, Mode: volGuestMode(e.Mode), UID: int(e.UID), GID: int(e.GID)})
 		case volimg.TypeSymlink:
 			second = append(second, volApplyOp{Op: "symlink", Path: ch.Path, Target: e.Target, UID: int(e.UID), GID: int(e.GID)})
 		case volimg.TypeFile:
@@ -1200,7 +1200,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			var tmp string
 			tmp, err = stage(e.Path, e, int64(e.Size), func(w io.Writer) error { return gw.Read(ctx, mi.OrgID, m, e, 0, int64(e.Size), w) })
 			if err == nil {
-				second = append(second, volApplyOp{Op: "rename", Path: e.Path, From: tmp, Mode: e.Mode & 0o7777, UID: int(e.UID), GID: int(e.GID), MtimeNs: e.MtimeNs})
+				second = append(second, volApplyOp{Op: "rename", Path: e.Path, From: tmp, Mode: volGuestMode(e.Mode), UID: int(e.UID), GID: int(e.GID), MtimeNs: e.MtimeNs})
 			}
 		}
 		if err != nil {
@@ -1304,7 +1304,7 @@ func volViewSQLite(f *volSQLiteFam, src volSQLiteSrc, stage func(p string, e *vo
 		// Sidecars head has without their database: nothing SQLite opens.
 		return volApplyOp{Op: "sqlite", Path: f.key}, nil
 	}
-	op := volApplyOp{Op: "sqlite", Path: f.key, Mode: h0.Mode & 0o7777, UID: int(h0.UID), GID: int(h0.GID)}
+	op := volApplyOp{Op: "sqlite", Path: f.key, Mode: volGuestMode(h0.Mode), UID: int(h0.UID), GID: int(h0.GID)}
 	for _, e := range f.h {
 		if e != nil {
 			op.MtimeNs = max(op.MtimeNs, e.MtimeNs)
@@ -1519,6 +1519,10 @@ type volGuestFileReq struct {
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []volStageFileReq `json:"files,omitempty"`
+	// Root: the mount the paths of a write lie under. The guest agent
+	// resolves every directory beneath it without following a symlink, so
+	// a guest process that swaps one for a link cannot redirect the write.
+	Root string `json:"root,omitempty"`
 }
 
 type volGuestFileResp struct {
@@ -1544,6 +1548,12 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 	}
 	if timeout <= 0 {
 		return out, context.DeadlineExceeded
+	}
+	switch r.Op {
+	case "write_file", "replace_file", "stage_files":
+		if r.Root == "" && strings.HasPrefix(g.root, "/") {
+			r.Root = path.Clean(g.root)
+		}
 	}
 	conn, err := dialGuestVsock(jailDirFor(g.sandboxID), guestPort, 3*time.Second)
 	if err != nil {
@@ -1620,7 +1630,7 @@ func (g volGuestFS) remove(ctx context.Context, p string, dir bool) error {
 }
 
 func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error {
-	r, err := g.call(ctx, volGuestFileReq{Op: "mkdir", Path: g.abs(p), Mode: e.Mode & 0o7777}, nil, 10*time.Second)
+	r, err := g.call(ctx, volGuestFileReq{Op: "mkdir", Path: g.abs(p), Mode: volGuestMode(e.Mode)}, nil, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -1632,19 +1642,24 @@ func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error 
 
 // chown gives p head's owner, and head's mode where the guest agent's
 // umask (022: it is the guest's init) narrowed it: a group- or
-// other-writable mode, or setuid, setgid and sticky. A chown clears setuid
-// and setgid, so the mode goes after it.
+// other-writable mode, or sticky (setuid and setgid never apply:
+// volGuestMode). The mode goes after the chown.
 // dirMeta gives an existing directory head's mode and owner, and leaves a
 // path that is no longer a directory alone.
 func (g volGuestFS) dirMeta(ctx context.Context, p string, e *volimg.Entry) error {
-	mode := e.Mode & 0o7777
+	mode := volGuestMode(e.Mode)
 	own := e.UID != 0 || e.GID != 0
-	if !own && (mode == 0 || mode&0o7022 == 0) {
+	if !own && (mode == 0 || mode&0o1022 == 0) {
 		return nil
 	}
 	script := `[ -d "$3" ] && [ ! -L "$3" ] || exit 0; ` + volMetaScript(own, mode)
 	return g.exec(ctx, "sh", "-c", script, "sh", fmt.Sprintf("%d:%d", e.UID, e.GID), fmt.Sprintf("%o", mode), g.abs(p))
 }
+
+// volGuestMode is the part of head's mode written into a guest: permission
+// and sticky bits. A volume is shared across sandboxes, so setuid and setgid
+// never travel with a file, as the gateway never grants them (uploadMode).
+func volGuestMode(m uint32) uint32 { return m & 0o1777 }
 
 // volMetaScript sets "$3"'s owner ("$1") and mode ("$2").
 func volMetaScript(own bool, mode uint32) string {
@@ -1659,9 +1674,9 @@ func volMetaScript(own bool, mode uint32) string {
 }
 
 func (g volGuestFS) chown(ctx context.Context, p string, e *volimg.Entry) error {
-	mode := e.Mode & 0o7777
+	mode := volGuestMode(e.Mode)
 	own := e.UID != 0 || e.GID != 0
-	if !own && mode&0o7022 == 0 {
+	if !own && mode&0o1022 == 0 {
 		return nil
 	}
 	return g.exec(ctx, "sh", "-c", volMetaScript(own, mode), "sh", fmt.Sprintf("%d:%d", e.UID, e.GID), fmt.Sprintf("%o", mode), g.abs(p))
@@ -1713,7 +1728,7 @@ func volGuestNoReplace(ctx context.Context, sandboxID string) bool {
 // agent's replace_file, or on an agent that predates it, write_file to a temp
 // name beside p and a rename by the staged agent (vol_legacy.go).
 func (g volGuestFS) replaceFile(ctx context.Context, p string, e *volimg.Entry, body func(io.Writer) error, timeout time.Duration) (volGuestFileResp, error) {
-	mode := e.Mode & 0o7777
+	mode := volGuestMode(e.Mode)
 	if !g.noReplace {
 		return g.call(ctx, volGuestFileReq{Op: "replace_file", Path: g.abs(p), Size: int64(e.Size), Mode: mode}, body, timeout)
 	}
@@ -1816,7 +1831,7 @@ func (g volGuestFS) stage(ctx context.Context, p string, e *volimg.Entry, body f
 	timeout := 30*time.Second + time.Duration(e.Size/(8<<20))*time.Second
 	var r volGuestFileResp
 	var err error
-	r, err = g.call(ctx, volGuestFileReq{Op: g.stageOp(), Path: g.abs(tmp), Size: int64(e.Size), Mode: e.Mode & 0o7777}, body, timeout)
+	r, err = g.call(ctx, volGuestFileReq{Op: g.stageOp(), Path: g.abs(tmp), Size: int64(e.Size), Mode: volGuestMode(e.Mode)}, body, timeout)
 	if err != nil {
 		return "", err
 	}

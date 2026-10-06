@@ -44,7 +44,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		now[ino] = ents[i]
 	}
 
-	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: now, emitted: map[string]bool{}}
+	d := &deltaRun{ctx: ctx, fs: fs, base: base, vid: vid, now: now, emitted: map[string]bool{}, paths: NewPathBudget()}
 
 	// Directories that changed and still sit where the base had them.
 	type dirAt struct {
@@ -148,6 +148,7 @@ type deltaRun struct {
 	rescanned map[uint32]bool
 	emitted   map[string]bool
 	ops       []EntryOp
+	paths     *PathBudget
 }
 
 func isNotFound(err error) bool {
@@ -214,7 +215,13 @@ func (d *deltaRun) rescan(dir string, ino uint32) error {
 	var fresh []DirEnt
 	for _, de := range cur {
 		seen[de.Name] = true
-		p := Join(dir, de.Name)
+		p, ok, err := d.paths.Join(dir, de.Name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue // too long for the index, which never held it
+		}
 		old := byName[de.Name]
 		e, known := d.now[de.Ino]
 		if old != nil && uint64(de.Ino) == old.Ino && (!known || (e != nil && e.Igen == old.Igen)) {
@@ -267,7 +274,13 @@ func (d *deltaRun) addNew(dir string, des []DirEnt) error {
 		if e == nil {
 			continue // a dirent to a free inode: skip it rather than index garbage
 		}
-		p := Join(dir, de.Name)
+		p, ok, err := d.paths.Join(dir, de.Name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue // too long for the index: neither it nor its subtree is built
+		}
 		d.put(p, e)
 		if e.Type == TypeDir && !d.rescanned[de.Ino] {
 			d.rescanned[de.Ino] = true // guards against dir cycles in a damaged image
@@ -343,6 +356,7 @@ func FullIndex(fs *Volfs, vid [16]byte) ([]EntryOp, error) {
 	}
 	stack := []item{{"", uint32(root.Ino)}}
 	seen := map[uint32]bool{uint32(root.Ino): true}
+	paths := NewPathBudget()
 	for len(stack) > 0 {
 		it := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -363,7 +377,14 @@ func FullIndex(fs *Volfs, vid [16]byte) ([]EntryOp, error) {
 			if e == nil {
 				continue
 			}
-			e.Path, e.Vid = Join(it.path, d.Name), vid
+			p, ok, err := paths.Join(it.path, d.Name)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue // too long for the index: neither it nor its subtree is built
+			}
+			e.Path, e.Vid = p, vid
 			ops = append(ops, EntryOp{Entry: e})
 			if e.Type == TypeDir && !seen[d.Ino] {
 				seen[d.Ino] = true

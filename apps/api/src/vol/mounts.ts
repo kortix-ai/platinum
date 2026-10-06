@@ -6,7 +6,7 @@
 import { and, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeSubimages } from '../db/schema';
+import { hosts, sandboxes, templates, volumes, volumeMounts, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { newMountId, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -229,8 +229,13 @@ async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: nu
   const c = await resolveRef(vol, s.ref);
   if (!c) throw new VolConflict(404, 'ref_not_found', `${s.ref} is not a tag or commit of volume ${vol.name}`, { volume: vol.name, ref: s.ref });
   if (c.subPath) throw new VolConflict(409, 'conflict', `commit ${c.id} holds only a sub_path mount's subdirectory; mount a tag or a commit of the whole volume`);
-  // An expired commit is still whole until it is purged: a mount pins it again.
-  if (c.expiredAt) await db.update(volumeCommits).set({ expiredAt: null }).where(eq(volumeCommits.id, c.id));
+  // A commit retention let go is refused, not revived: mounting it would take
+  // it back out of retention (and storage billing) before any mount exists,
+  // and the sweep may already have reclaimed its blocks. A tag or a restore
+  // claims its data back first and keeps it on purpose.
+  if (c.expiredAt) {
+    throw new VolConflict(409, 'ref_expired', `commit ${c.id} has expired under volume ${vol.name}'s retention; tag or restore it to mount it again`, { volume: vol.name, ref: s.ref });
+  }
   let commit: CommitRef = refOf(c);
   if (s.subdir) {
     const derived = await ensureSubimage(vol, c, s.subdir, subimageWaitMs);
@@ -570,7 +575,7 @@ async function headRefFor(row: MountRow, ex: Tx): Promise<{ ref: CommitRef; base
 /** A pinned mount's image: its own commit (the derived image for a sub_path mount), never the head. */
 export async function pinnedRefFor(row: MountRow, ex: Tx = db): Promise<{ ref: CommitRef; base: string } | null> {
   const c = row.pinnedCommitId ? await commitById(row.pinnedCommitId, ex) : null;
-  if (!c || c.purgedAt) return null;
+  if (!c || c.volumeId !== row.volumeId || c.purgedAt) return null;
   if (!row.subPath) return { ref: refOf(c), base: c.id };
   const derived = await subimageOf(row.volumeId, c.id, row.subPath, ex);
   return derived ? { ref: derived, base: c.id } : null;

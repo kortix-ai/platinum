@@ -76,7 +76,7 @@ func handleStageFiles(c net.Conn, r req) {
 	var writtenIdx []int
 	fail := func(i int, err error) { results[i] = err.Error() }
 	for i, sf := range r.Files {
-		f, err := stageOpen(sf)
+		f, err := stageOpen(sf, r.Root)
 		if err != nil {
 			fail(i, err)
 			if _, err := io.CopyN(io.Discard, c, sf.Size); err != nil {
@@ -151,9 +151,17 @@ func stagePeerGone(c net.Conn) bool {
 }
 
 // stageOpen creates a temp file that must not exist yet; it never follows a
-// symlink at the name.
-func stageOpen(sf stagedCopy) (*os.File, error) {
-	return os.OpenFile(sf.Path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0o600)
+// symlink at the name, nor, given the mount (root), at any directory below it.
+func stageOpen(sf stagedCopy, root string) (*os.File, error) {
+	if root == "" {
+		return os.OpenFile(sf.Path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0o600)
+	}
+	d, err := beneathDir(root, sf.Path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer d.close()
+	return d.open(sf.Path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 }
 
 // stageCopy reads sf.Size bytes off the connection into f. werr: the file
