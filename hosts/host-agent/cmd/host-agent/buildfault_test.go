@@ -27,6 +27,7 @@ package main
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -184,5 +185,70 @@ func TestSourceGuardBothSuppressionsAreWired(t *testing.T) {
 	}
 	if !strings.Contains(code.String(), "!isTenantBuildInputFault(c.Op, errMsg, result)") {
 		t.Fatal("the tenant-build suppression was lost")
+	}
+}
+
+// A tenant's RUN step that fails on its own logic is theirs, not an incident.
+//
+// PROD 2026-10-07, node-1, three pages for one build (each retry paged):
+// the Dockerfile downloaded a release zip to /tmp/tool.zip, then checked it
+// with `sha256sum -c` against the checksum file's name for it, which was never
+// written. Every download succeeded. The control plane filed it warn
+// (buildRetry.ts TENANT_RUN_STEP_FAILURE); the host paged.
+func runStepLog(output string, exit int) string {
+	run := `RUN set -eux; ver="$(curl -fsSL https://api.example.com/latest)"; curl -fsSL -o /tmp/tool.zip "https://dl.example.com/tool_${ver}.zip"; (cd /tmp && grep " tool_${ver}.zip$" sums.txt | sha256sum -c -)`
+	return "STEP 5/46: " + run + "\n" +
+		"+ curl -fsSL https://api.example.com/latest\n+ ver=3.11.1\n" + output + "\n" +
+		`Error: building at STEP "` + run + `": while running runtime: exit status ` + strconv.Itoa(exit)
+}
+
+func TestATenantsFailingRunStepDoesNotPage(t *testing.T) {
+	logs := runStepLog("sha256sum: tool_3.11.1.zip: No such file or directory\ntool_3.11.1.zip: FAILED open or read", 1)
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 1 — Error: building at STEP \"RUN set -eux; ver=…", res(logs)) {
+		t.Fatal("a tenant's own failing RUN step still pages — the 2026-10-07 noise")
+	}
+}
+
+func TestARunStepTheHostBrokePages(t *testing.T) {
+	// The tenant cannot fix our DNS, our route or our disk, and a killed step
+	// (137) may be our build limits: those stay loud.
+	for name, c := range map[string]struct {
+		out  string
+		exit int
+	}{
+		"dns":     {"curl: (6) Could not resolve host: api.example.com", 6},
+		"apt dns": {"Temporary failure resolving 'archive.ubuntu.com'", 100},
+		"route":   {"curl: (7) Failed to connect to dl.example.com port 443: Network is unreachable", 7},
+		"timeout": {"curl: (28) Connection timed out after 30001 milliseconds", 28},
+		"pip":     {"Failed to establish a new connection: [Errno -3] Temporary failure in name resolution", 1},
+		"npm":     {"npm error code EAI_AGAIN", 1},
+		"go":      {"dial tcp: lookup proxy.golang.org: i/o timeout", 1},
+		"disk":    {"write /usr/lib/x: no space left on device", 1},
+		"killed":  {"", 137},
+	} {
+		if isTenantBuildInputFault("template.build_from_context", "podman build: exit status 1", res(runStepLog(c.out, c.exit))) {
+			t.Fatalf("%s: a RUN step that failed under the host was suppressed — that must page", name)
+		}
+	}
+}
+
+func TestADockerfileThatMentionsANetworkErrorDoesNotSilenceItself(t *testing.T) {
+	// The STEP header, the set -x trace and the builder's closing line all
+	// quote the tenant's own source; only real output counts.
+	// The guard never ran: the download worked and the tenant's build script failed.
+	run := `RUN set -x; curl -fsS -o /tmp/a https://x.example || { echo "could not resolve host" >&2; exit 9; }; ./build.sh`
+	logs := "STEP 2/9: " + run + "\n+ curl -fsS -o /tmp/a https://x.example\n+ ./build.sh\nbuild.sh: missing config.yml\n" +
+		`Error: building at STEP "` + run + `": while running runtime: exit status 2`
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 1", res(logs)) {
+		t.Fatal("text echoed from the tenant's Dockerfile was read as the host's network failing")
+	}
+}
+
+func TestAnEarlierStepsNetworkChatterDoesNotMakeATenantFailurePage(t *testing.T) {
+	// Step 3 retried a mirror and went on; step 5 failed on the tenant's logic.
+	logs := "STEP 3/46: RUN pip install x\nWARNING: Retrying after connection broken by 'NewConnectionError(Temporary failure in name resolution)'\nSuccessfully installed x\n" +
+		runStepLog("sha256sum: tool_3.11.1.zip: No such file or directory", 1)
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 1", res(logs)) {
+		t.Fatal("a network warning from a step that succeeded made the tenant's own failure page")
 	}
 }
