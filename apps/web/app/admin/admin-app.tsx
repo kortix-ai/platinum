@@ -3771,6 +3771,82 @@ const CAP_FIELDS = [
   ['maxCpu', 'max vCPU'], ['maxRamMb', 'max RAM·MB'], ['maxDiskGb', 'max disk·GB'],
 ];
 
+// ── one org's volume limits: tier value vs override, editable per field ──
+// A blank override uses the tier. 0 means unlimited where the field allows it.
+const VOL_LIMIT_ROWS = [
+  { f: 'volMaxCount', label: 'volumes', unlimited: true, hint: '0 = unlimited' },
+  { f: 'volMaxStoredGiB', label: 'stored GiB', unlimited: true, hint: 'all volumes, history included · 0 = unlimited' },
+  { f: 'volMaxGiB', label: 'GiB per volume', hint: 'rounds up to 10, 50 or 100' },
+  { f: 'volMaxMountsPerSandbox', label: 'mounts per sandbox', hint: 'at most 8' },
+  { f: 'volCommitsPerMinute', label: 'commits per minute' },
+];
+const fmtVolLimit = (v) => (v === null || v === undefined ? 'unlimited' : Number(v).toLocaleString());
+
+const OrgVolumeLimits = ({ token, orgId, onSaved }) => {
+  const { data, err, loading, reload } = useFetch(orgId ? `/internal/admin/orgs/${encodeURIComponent(orgId)}/volume-limits` : null, token, 0);
+  const [draft, setDraft] = useState({});
+  const [busy, setBusy] = useState(null);
+  const [msg, setMsg] = useState(null);
+  useEffect(() => { setDraft({}); setMsg(null); }, [orgId]);
+  if (!orgId) return null;
+  if (loading && !data) return html`<div class="text-xs text-zinc-500 px-1 py-2">loading…</div>`;
+  if (err) return html`<div class="text-xs text-red-400 px-1 py-2">${err}</div>`;
+  if (!data) return null;
+  const ov = data.override || {};
+  const save = async (f, set, unset) => {
+    setBusy(f); setMsg(null);
+    try {
+      await patchOrgOverride(apiFetch, token, orgId, { set, unset });
+      setDraft((d) => { const n = { ...d }; delete n[f]; return n; });
+      await reload();
+      onSaved?.();
+    } catch (e) { setMsg(e.message); }
+    finally { setBusy(null); }
+  };
+  return html`
+    <div class="space-y-1">
+      <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1 text-[11px] text-zinc-500">
+        <span>tier <span class="font-mono text-zinc-300">${data.tier}</span></span>
+        <span>${data.used.volumes.toLocaleString()} volumes · ${fmtBytes(data.used.stored_bytes)} stored</span>
+      </div>
+      <div class="table-scroll">
+      <table class="w-full text-xs data-table">
+        <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+          <th>limit</th><th>tier</th><th>override</th><th>effective</th><th></th>
+        </tr></thead>
+        <tbody class="divide-y divide-zinc-900">
+          ${VOL_LIMIT_ROWS.map(({ f, label, unlimited, hint }) => {
+            const has = Object.hasOwn(ov, f);
+            const value = Object.hasOwn(draft, f) ? draft[f] : (has ? String(ov[f]) : '');
+            const dirty = value !== (has ? String(ov[f]) : '');
+            const valid = value === '' || (/^\d+$/.test(value) && (unlimited || Number(value) > 0));
+            return html`
+              <tr key=${f} class="group">
+                <td class="text-zinc-300">${label}${hint && html`<div class="text-[10px] text-zinc-600">${hint}</div>`}</td>
+                <td class="tabular-nums text-zinc-500">${fmtVolLimit(data.tier_defaults[f])}</td>
+                <td>
+                  <${Input} type="number" min=${unlimited ? '0' : '1'} style=${{ width: '7rem' }}
+                    placeholder="tier"
+                    value=${value}
+                    onInput=${(e) => setDraft((d) => ({ ...d, [f]: e.target.value }))} />
+                </td>
+                <td class=${'tabular-nums ' + (has ? 'text-zinc-100' : 'text-zinc-400')}>${fmtVolLimit(data.effective[f])}</td>
+                <td class="text-right whitespace-nowrap">
+                  ${dirty && html`<button class="btn-primary" style=${{ height: '24px', padding: '0 .6rem', fontSize: '11px' }}
+                    disabled=${!valid || busy === f}
+                    onClick=${() => value === '' ? save(f, {}, [f]) : save(f, { [f]: Number(value) }, [])}>${busy === f ? '…' : 'Set'}</button>`}
+                  ${!dirty && has && html`<button class="text-[11px] text-zinc-600 hover:text-zinc-300 opacity-0 group-hover:opacity-100 focus:opacity-100"
+                    disabled=${busy === f} onClick=${() => save(f, {}, [f])}>reset</button>`}
+                </td>
+              </tr>`;
+          })}
+        </tbody>
+      </table>
+      </div>
+      ${msg && html`<div class="text-[11px] text-red-400 px-1">${msg}</div>`}
+    </div>`;
+};
+
 const OrgTiersView = ({ token }) => {
   const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
   const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
@@ -3792,10 +3868,13 @@ const OrgTiersView = ({ token }) => {
   const [msg, setMsg]     = useState(null);
   const [addOrg, setAddOrg]   = useState('');
   const [addTier, setAddTier] = useState('');
+  const [volOrg, setVolOrg]   = useState('');
 
   useEffect(() => {
     if (!cfgData) return;
-    if (tiers === null) setTiers(getCfg('limits.tiers')?.value || {});
+    // Built-in tiers always exist (the server falls back to their code default),
+    // so a stored map saved before one was added still lists it.
+    if (tiers === null) setTiers({ ...(getCfg('limits.tiers')?.default || {}), ...(getCfg('limits.tiers')?.value || {}) });
     if (ovr === null)   setOvr(getCfg('limits.org_overrides')?.value || {});
   }, [cfgData]);
 
@@ -3807,6 +3886,7 @@ const OrgTiersView = ({ token }) => {
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
 
   const tierNames = Object.keys(tiers);
+  const builtInTiers = new Set(Object.keys(getCfg('limits.tiers')?.default || {}));
   const resolveCaps = (entry) => {
     if (!entry) return defaults;
     const base = (entry.tier && tiers[entry.tier]) ? tiers[entry.tier] : {};
@@ -3907,7 +3987,9 @@ const OrgTiersView = ({ token }) => {
                 <td class="font-mono text-zinc-200">${name}</td>
                 ${CAP_FIELDS.map(([f]) => html`
                   <td key=${f}><${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${tiers[name]?.[f] ?? ''} onInput=${(e) => setTierField(name, f, e.target.value)} /></td>`)}
-                <td class="text-right"><button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeTier(name)}>remove</button></td>
+                <td class="text-right">${builtInTiers.has(name)
+                  ? html`<span class="text-[10px] text-zinc-700">built-in</span>`
+                  : html`<button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeTier(name)}>remove</button>`}</td>
               </tr>`)}
           </tbody>
         </table>
@@ -3969,6 +4051,19 @@ const OrgTiersView = ({ token }) => {
           <//>
           <button class="btn-secondary" style=${{ height: '28px', padding: '0 .7rem', fontSize: '11px' }} disabled=${!addOrg} onClick=${addOvrRow}>add</button>
         </div>
+      </div>
+
+      <div>
+        <div class="flex flex-wrap items-center gap-2 mb-2 px-1 md:pl-4">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-400">volume limits</div>
+          <span class="text-[10px] text-zinc-600">an org override wins over its tier</span>
+          <${Select} className="max-w-full ml-auto" style=${{ width: '16rem' }} value=${volOrg} onChange=${(e) => setVolOrg(e.target.value)}>
+            <option value="">choose org…</option>
+            ${(orgsData || []).map((o) => html`<option key=${o.id} value=${o.id}>${o.name ? `${o.name} · ` : ''}${o.id}</option>`)}
+          <//>
+        </div>
+        <${OrgVolumeLimits} token=${token} orgId=${volOrg}
+          onSaved=${() => apiJSON('/internal/admin/config.json', token).then((j) => setOvr((j?.config || []).find((c) => c.key === 'limits.org_overrides')?.value || {})).catch(() => {})} />
       </div>
 
       <div class="text-[10px] text-zinc-600 px-1">effective cap per field = explicit number on the org › its tier › global default · changes apply fleet-wide within ~20s · every write is validated + audited</div>
