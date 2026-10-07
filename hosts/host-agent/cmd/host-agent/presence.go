@@ -1,13 +1,21 @@
 package main
 
-// Template-presence reporter. Once every ~30s the host-agent scans
-// /var/platinum/data/templates/ to figure out which template rootfs files
-// exist locally + how big the local CAS chunk cache is. Sent in the
-// heartbeat metadata so the admin dashboard's topology view can
-// answer "which hosts have which templates materialized?" without
-// having to SSH and ls.
+// Template-presence reporter. The host-agent reports which template rootfs
+// files exist locally, which snapshot templates are usable, how big the local
+// CAS chunk cache is, and a per-category storage breakdown. Sent in the
+// heartbeat metadata so placement and the admin dashboard can answer "which
+// hosts have which templates materialized?" without having to SSH and ls.
+//
+// None of it is scanned on the heartbeat path. presenceRefreshLoop keeps the
+// latest snapshot of each in an atomic pointer and the beat sends whatever is
+// there. The chunk cache holds millions of files (4M+ per prod host), and
+// lstat-ing all of them inside the beat stalled every sixth heartbeat by
+// 13-30 s (max 114 s), against a 5-minute lost threshold. With the scans off
+// the path, a saturated disk or a 10M-chunk cache makes the numbers older,
+// never the beat later.
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync"
@@ -101,9 +109,9 @@ var diskCategoryCache sync.Map // string (category name) → diskCategoryCacheEn
 // assign each one a stable colour without having to handle new arbitrary
 // subdirs that some operator's manual debugging left behind.
 //
-// The heartbeat caller only invokes this every 60th tick (5 min); each
-// invocation additionally checks per-category mtimes + entry counts and
-// returns cached numbers when nothing's changed.
+// presenceRefreshLoop runs this every 30 s, off the heartbeat path; each
+// run checks per-category mtimes + entry counts and reuses cached numbers
+// when nothing's changed, so most runs are a statfs and a few readdirs.
 func scanDiskUsage() diskUsageSnapshot {
 	out := diskUsageSnapshot{DataRoot: dataRoot}
 
@@ -116,6 +124,13 @@ func scanDiskUsage() diskUsageSnapshot {
 	now := time.Now().Unix()
 	// Stable order — dashboard relies on this for colour assignment.
 	for _, name := range []string{"templates", "cas-chunks", "vms", "snapshots", "volumes", "builds", "logs", "snapshot-templates"} {
+		if name == "cas-chunks" {
+			// Never walked here: the chunk store is the one category with
+			// millions of files. currentDiskUsage fills it from the chunk
+			// totals at read time.
+			out.Categories = append(out.Categories, diskBreakdownCategory{Name: name})
+			continue
+		}
 		p := filepath.Join(dataRoot, name)
 		fi, err := os.Stat(p)
 		if err != nil {
@@ -184,12 +199,11 @@ func scanSnapshotTemplates() []snapshotTemplateEntry {
 	return out
 }
 
-// scanPresence walks the templates dir + cas-chunks dir. Cheap (one
-// stat per template + recursive du-like walk of the chunk shards).
+// scanPresence lists the templates dir: one readdir plus one stat per
+// template. The chunk totals come from currentChunkTotals, never from a walk.
 // We skip the kernel subdir from the template list (it's not a template).
 func scanPresence() presenceSnapshot {
 	templatesRoot := filepath.Join(dataRoot, "templates")
-	chunksRoot := filepath.Join(dataRoot, "cas-chunks")
 
 	out := presenceSnapshot{Templates: []presenceEntry{}}
 
@@ -222,31 +236,129 @@ func scanPresence() presenceSnapshot {
 		}
 	}
 
-	// cas-chunks/<2>/<sha> — walk both levels.
-	var chunkCount int64
-	var chunkBytes int64
+	c := currentChunkTotals()
+	out.CasChunksCount = c.count
+	out.CasChunksBytes = c.bytes
+	return out
+}
+
+// chunkTotals is the size of the local chunk cache as of `at`.
+type chunkTotals struct {
+	count int
+	bytes int64
+	at    time.Time
+}
+
+var latestChunkTotals atomic.Pointer[chunkTotals]
+
+func currentChunkTotals() chunkTotals {
+	if c := latestChunkTotals.Load(); c != nil {
+		return *c
+	}
+	return chunkTotals{}
+}
+
+// publishChunkTotals records a fresh count of the chunk cache. casGCRun calls
+// it after every sweep, since its walk already stats every chunk; walking the
+// cache a second time just to count it doubled the metadata I/O.
+func publishChunkTotals(count int, bytes int64) {
+	latestChunkTotals.Store(&chunkTotals{count: count, bytes: bytes, at: time.Now()})
+}
+
+// chunkTotalsMaxAge is how stale the chunk totals may get before the refresher
+// walks the cache itself. A host whose GC runs (every 6 h at most, and far more
+// often under disk pressure) mostly never needs to.
+const chunkTotalsMaxAge = 30 * time.Minute
+
+// walkChunkTotals counts cas-chunks/<2>/<sha>. Slow on a big cache (one lstat
+// per chunk), so it only ever runs in presenceRefreshLoop's chunk goroutine.
+func walkChunkTotals() (int, int64) {
+	chunksRoot := filepath.Join(dataRoot, "cas-chunks")
+	var count int
+	var bytes int64
 	shardEntries, err := os.ReadDir(chunksRoot)
-	if err == nil {
-		for _, shard := range shardEntries {
-			if !shard.IsDir() {
+	if err != nil {
+		return 0, 0
+	}
+	for _, shard := range shardEntries {
+		if !shard.IsDir() {
+			continue
+		}
+		files, ferr := os.ReadDir(filepath.Join(chunksRoot, shard.Name()))
+		if ferr != nil {
+			continue
+		}
+		for _, f := range files {
+			if !f.Type().IsRegular() {
 				continue
 			}
-			files, ferr := os.ReadDir(filepath.Join(chunksRoot, shard.Name()))
-			if ferr != nil {
-				continue
-			}
-			for _, f := range files {
-				if !f.Type().IsRegular() {
-					continue
-				}
-				atomic.AddInt64(&chunkCount, 1)
-				if info, ierr := f.Info(); ierr == nil {
-					atomic.AddInt64(&chunkBytes, info.Size())
-				}
+			count++
+			if info, ierr := f.Info(); ierr == nil {
+				bytes += info.Size()
 			}
 		}
 	}
-	out.CasChunksCount = int(chunkCount)
-	out.CasChunksBytes = chunkBytes
-	return out
+	return count, bytes
+}
+
+// The latest inventory snapshots, read by the heartbeat. nil until the first
+// scan lands, and the beat then omits the field: the CP merges metadata, so an
+// omitted key keeps the last reported value rather than reading as empty.
+var (
+	latestPresence      atomic.Pointer[presenceSnapshot]
+	latestSnapTemplates atomic.Pointer[[]snapshotTemplateEntry]
+	latestDiskUsage     atomic.Pointer[diskUsageSnapshot]
+)
+
+// currentDiskUsage is the latest storage panel with its cas-chunks category
+// taken from the current chunk totals, which refresh on their own schedule.
+func currentDiskUsage() *diskUsageSnapshot {
+	du := latestDiskUsage.Load()
+	if du == nil {
+		return nil
+	}
+	out := *du
+	out.Categories = append([]diskBreakdownCategory(nil), du.Categories...)
+	c := currentChunkTotals()
+	for i := range out.Categories {
+		if out.Categories[i].Name == "cas-chunks" {
+			out.Categories[i].Bytes, out.Categories[i].Count = c.bytes, c.count
+		}
+	}
+	return &out
+}
+
+// presenceRefreshLoop keeps the snapshots above current. Three independent
+// goroutines, so a chunk walk that takes minutes on a saturated disk delays
+// neither the shallow template scans (which placement reads) nor the statfs
+// numbers (which the disk-pressure gates read).
+func presenceRefreshLoop(ctx context.Context) {
+	every := func(d time.Duration, fn func()) {
+		for {
+			fn()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(d):
+			}
+		}
+	}
+	go every(time.Minute, func() {
+		if c := latestChunkTotals.Load(); c == nil || time.Since(c.at) >= chunkTotalsMaxAge {
+			publishChunkTotals(walkChunkTotals())
+		}
+	})
+	go every(30*time.Second, func() {
+		du := scanDiskUsage()
+		latestDiskUsage.Store(&du)
+	})
+	// Shallow scans at the heartbeat's own 5 s period, so the beat sends a
+	// template list at most one period old (a freshly baked snapshot template
+	// is visible to placement as soon as it was before).
+	every(5*time.Second, func() {
+		p := scanPresence()
+		latestPresence.Store(&p)
+		st := scanSnapshotTemplates()
+		latestSnapTemplates.Store(&st)
+	})
 }

@@ -1327,7 +1327,8 @@ func main() {
 		go func() { defer guard("casWarmer"); casWarm.Run(ctx) }()
 	}
 
-	// 4. Heartbeat loop
+	// 4. Heartbeat loop, and the inventory scans it reports (off its path).
+	go func() { defer guard("presenceRefresh"); presenceRefreshLoop(ctx) }()
 	go func() { defer guard("heartbeat"); heartbeatLoop(ctx) }()
 
 	// Freeze in-flight template builds while any guest is in its cold-boot window
@@ -1790,12 +1791,14 @@ func heartbeatLoop(ctx context.Context) {
 			if tick%6 == 0 {
 				// diskJailDirs is filled at send time, against the same owned
 				// set the beat reports.
-				// Template-presence snapshot for the admin dashboard's
-				// topology view. Cheap (one stat per template + walk of
-				// cas-chunks shards) so 30 s cadence is plenty. Sent under
-				// `templatePresence` to keep the top-level heartbeat shape
-				// untouched for older CPs.
-				body["templatePresence"] = scanPresence()
+				// Template-presence snapshot for placement and the admin
+				// dashboard's topology view. Read from presenceRefreshLoop's
+				// latest scan, never scanned here: the chunk cache it reports
+				// on holds millions of files. Sent under `templatePresence` to
+				// keep the top-level heartbeat shape untouched for older CPs.
+				if p := latestPresence.Load(); p != nil {
+					body["templatePresence"] = *p
+				}
 				// Per-VM cgroup isolation state. Near-immutable, so it rides the
 				// 30s branch. everDegraded/uncappedVMs are sticky: scopes are
 				// assigned at spawn and never re-parented, so a VM launched while
@@ -1837,8 +1840,10 @@ func heartbeatLoop(ctx context.Context) {
 				// Without this, the CP can't tell whether a host has built
 				// e.g. warm-base-256 yet — it would enqueue restore_clone on
 				// any candidate, causing failed-start when the snapshot
-				// isn't there. Cheap: stat + readdir of one shallow dir.
-				body["snapshotTemplates"] = scanSnapshotTemplates()
+				// isn't there. From presenceRefreshLoop's latest scan.
+				if st := latestSnapTemplates.Load(); st != nil {
+					body["snapshotTemplates"] = *st
+				}
 				// Where this host's CAS chunks came from (L1 / L2 / S3 / trash)
 				// plus L2 request outcomes, cumulative since the agent started.
 				// The CP diffs consecutive beats into hourly rows, using
@@ -1850,21 +1855,18 @@ func heartbeatLoop(ctx context.Context) {
 					body["casTierTotals"] = cas.TierTotalsSnapshot()
 				}
 			}
-			// Per-host storage breakdown (macOS-style storage panel).
-			// Decoupled from the 30 s tick above because the recursive
-			// walk is the dominant cost on a busy host (cas-chunks can
-			// be 50k+ files). Default cadence is every 60th tick = 5 min;
-			// scanDiskUsage's per-category mtime cache makes most of
-			// those a no-op anyway when nothing changed at the immediate-
-			// children level. Operator can override via PT_DISK_USAGE_TICKS.
+			// Per-host storage breakdown (macOS-style storage panel), from
+			// presenceRefreshLoop's latest scan (refreshed every 30 s).
+			// Default cadence is every 60th tick = 5 min. Operator can
+			// override via PT_DISK_USAGE_TICKS.
 			diskUsageEveryN := 60
 			if v := os.Getenv("PT_DISK_USAGE_TICKS"); v != "" {
 				if n, err := strconv.Atoi(v); err == nil && n > 0 {
 					diskUsageEveryN = n
 				}
 			}
-			if tick%diskUsageEveryN == 0 {
-				body["diskUsage"] = scanDiskUsage()
+			if du := currentDiskUsage(); du != nil && tick%diskUsageEveryN == 0 {
+				body["diskUsage"] = *du
 			}
 			// Per-sandbox in-VM rootfs % (statfs over vsock). Sampled every
 			// 6th tick (~30 s) so the CP can detect a guest going ENOSPC well

@@ -306,7 +306,7 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	// internal/cas/materialize.go. Deferring this sweep would have bought that
 	// 0.3% and put a disk leak behind it.
 	cutoff := time.Now().Add(-safetyWindow)
-	var localN, orphanN, skippedFresh, skippedTmp, staleTmpN int
+	var localN, orphanN, skippedFresh, skippedTmp, staleTmpN, removedN int
 	var localBytes, orphanBytes, freedBytes, staleTmpBytes int64
 	if err := filepath.WalkDir(cas.LocalChunkDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -372,6 +372,7 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 			if rmErr := os.Remove(p); rmErr != nil {
 				log.Printf("[cas-gc] remove %s: %v", name, rmErr)
 			} else {
+				removedN++
 				freedBytes += info.Size()
 			}
 		}
@@ -379,6 +380,10 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	}); err != nil {
 		return casGCStats{}, fmt.Errorf("walk %s: %w", cas.LocalChunkDir, err)
 	}
+
+	// This walk already stat'd every chunk, so it doubles as the heartbeat's
+	// chunk-cache count (see publishChunkTotals). Stale temps are not chunks.
+	publishChunkTotals(localN-removedN, localBytes-freedBytes)
 
 	mode := "DELETED orphans"
 	if dryRun {
