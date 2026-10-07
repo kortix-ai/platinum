@@ -1,0 +1,1 @@
+CREATE INDEX IF NOT EXISTS "volumes_vold_org_live_id_idx" ON "volumes" USING btree ("org_id","id") WHERE "volumes"."driver" = 'vold' and "volumes"."deleted_at" is null;

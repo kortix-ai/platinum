@@ -1308,6 +1308,9 @@ export const volumes = pgTable('volumes', {
     .on(t.orgId, sql`lower(${t.name})`)
     .where(sql`${t.deletedAt} is null and ${t.driver} is distinct from 'vold'`),
   volOrgLiveIdx: index('volumes_vold_org_live_idx').on(t.orgId, t.createdAt).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
+  // The list pages by id within an org: this walks one page instead of
+  // sorting the whole org.
+  volOrgLiveIdIdx: index('volumes_vold_org_live_id_idx').on(t.orgId, t.id).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared', 'vol')`),
   driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs')) or (${t.type} = 'vol' and ${t.driver} = 'vold')`),
   inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
