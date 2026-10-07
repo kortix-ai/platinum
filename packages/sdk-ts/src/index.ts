@@ -1562,8 +1562,8 @@ export class Sandbox {
   }
 
   /** POST /:id/resize — change cpu/ram_mb/disk_gb of a STOPPED sandbox and
-   *  cold-boot it at the new size. Disk survives; in-memory state does not.
-   *  disk_gb can only grow. */
+   *  cold-boot it at the new size (disk survives; in-memory state does not), or
+   *  grow disk_gb of a RUNNING sandbox in place. disk_gb can only grow. */
   async resize(spec: { cpu?: number; ram_mb?: number; disk_gb?: number }): Promise<{ id: string; state: string; cpu: number; ram_mb: number; disk_gb: number; host_id?: string }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/resize`, spec);
   }

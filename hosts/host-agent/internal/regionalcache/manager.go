@@ -328,6 +328,21 @@ func (m *Manager) PutProducer(ctx context.Context, sha string, blob []byte) erro
 	return err
 }
 
+// Demote is Client.Demote on the active client. It does not count toward the
+// producer-dead alert: an eviction pass is not the producer path.
+func (m *Manager) Demote(ctx context.Context, sha string, blob []byte) error {
+	if m == nil {
+		return ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return ErrDisabled
+	}
+	return c.Demote(ctx, sha, blob)
+}
+
 // PutPinned writes a volume block the node keeps from eviction until until.
 func (m *Manager) PutPinned(ctx context.Context, sha string, blob []byte, until time.Time) (string, error) {
 	if m == nil {

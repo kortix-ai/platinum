@@ -388,3 +388,43 @@ dbTest('a merge that died with the gateway\'s agent goes back to the FIFO at the
   expect(next).toBeTruthy();
   expect(next).not.toBe(cmd);
 });
+
+dbTest('concurrent writers on one base: one lands on head, the rest merge in one batch, and no job is left behind', async () => {
+  const { submitCommit, completeMerge } = await import('./commits');
+  const v = await volume();
+  const mounts = [newMountId(), newMountId(), newMountId(), newMountId()];
+  for (const m of mounts) {
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+             VALUES (${m}, ${v.id}, ${orgId}, ${'sbx_' + m.slice(3)}, ${hostId}, '/data', 1, ${v.head}, ${v.head}, 'mounted')`;
+  }
+  const ids = mounts.map(() => newCommitId());
+  const rs = await Promise.all(mounts.map((m, i) => submitCommit({
+    volumeId: v.id, commitId: ids[i]!, baseCommitId: v.head, mountId: m, hostId, imageSha: sha(String(i + 1)), indexSha: sha('f'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox',
+  })));
+  expect(rs.map((r) => r.outcome).sort()).toEqual(['fast', 'queued', 'queued', 'queued']);
+  for (const [i, m] of mounts.entries()) {
+    const [row] = await pg`SELECT base_commit_id FROM volume_mounts WHERE id = ${m}`;
+    expect(row!.base_commit_id).toBe(ids[i]);
+  }
+  // Hand back every batch the dispatcher sends, as the gateway would.
+  for (let spin = 0; ; spin++) {
+    const left = await pg`SELECT id, state, command_id FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state IN ('pending', 'running') ORDER BY seq`;
+    if (!left.length) break;
+    const running = left.filter((j: any) => j.state === 'running');
+    if (!running.length) {
+      expect(spin).toBeLessThan(100); // a pending job nothing will dispatch is data that never reaches head
+      await new Promise((r) => setTimeout(r, 20));
+      continue;
+    }
+    const [{ head }] = await pg`SELECT head_commit_id AS head FROM volumes WHERE id = ${v.id}`;
+    await completeMerge(hostId, { commandId: running[0].command_id, headCommitId: head, commitId: newCommitId(),
+      imageSha: sha('c'), indexSha: sha('d'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0,
+      jobs: running.map((j: any) => ({ jobId: j.id, overwritten: [{ path: 'f', reason: 'conflict' }] })) });
+    await pg`UPDATE host_commands SET status = 'done' WHERE id = ${running[0].command_id}`;
+  }
+  const jobs = await pg`SELECT j.state, c.overwritten_count FROM volume_merge_jobs j JOIN volume_commits c ON c.id = j.side_commit_id WHERE j.volume_id = ${v.id}`;
+  expect(jobs.map((j: any) => [j.state, j.overwritten_count])).toEqual([['done', 1], ['done', 1], ['done', 1]]);
+  const [vol] = await pg`SELECT commit_seq FROM volumes WHERE id = ${v.id}`;
+  expect(Number(vol!.commit_seq)).toBeGreaterThanOrEqual(3);
+});

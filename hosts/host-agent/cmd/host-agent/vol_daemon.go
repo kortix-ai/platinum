@@ -105,8 +105,72 @@ func voldBuildID(version, envFP string) string {
 	return version + "+env." + envFP
 }
 
-func volDataDir() string    { return filepath.Join(dataRoot, "vol") }
-func volSocketPath() string { return filepath.Join(volDataDir(), "vold.sock") }
+func volDataDir() string { return filepath.Join(dataRoot, "vol") }
+
+// volRunDir holds the daemon's socket and lock. It is on tmpfs, not the data
+// disk: binding a unix socket creates an inode, and on a full data disk that
+// failed with ENOSPC, so a daemon that died while the disk was full could not
+// come back to serve its mounts until an operator freed space (rig,
+// 2026-10-07: "bind: no space left on device" 120 times per 30 s). Everything
+// else the daemon touches at startup only opens existing files or tolerates
+// a failed write. A data root other than the default gets its own directory,
+// so two agents on one machine keep separate daemons.
+func volRunDir() string {
+	if dataRoot == "/var/platinum/data" {
+		return filepath.Join(volRunBase, "vol")
+	}
+	sum := sha256.Sum256([]byte(dataRoot))
+	return filepath.Join(volRunBase, "vol-"+hex.EncodeToString(sum[:4]))
+}
+
+// volRunBase is the tmpfs directory volRunDir lives under (a var for tests).
+var volRunBase = "/run/platinum"
+
+func volSocketPath() string { return filepath.Join(volRunDir(), "vold.sock") }
+func volLockPath() string   { return filepath.Join(volRunDir(), "vold.lock") }
+
+// volLegacySocketPath and volLegacyLockPath are where builds before the move
+// kept them. The agent still looks for a daemon there, so it can adopt or hand
+// off a daemon started by an older build, and the daemon still answers and
+// locks there, so an older agent (a rollback) finds it too and two daemons
+// never serve the same mounts.
+func volLegacySocketPath() string { return filepath.Join(volDataDir(), "vold.sock") }
+func volLegacyLockPath() string   { return filepath.Join(volDataDir(), "vold.lock") }
+
+// volLockDaemon takes the daemon's locks: the runtime one, created if needed,
+// and the legacy one when it exists (never created, so a full disk cannot
+// fail it). Holding both keeps a daemon of either layout from starting next to
+// this one. The files stay open for the life of the process.
+func volLockDaemon() error {
+	if err := os.MkdirAll(volRunDir(), 0o700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(volLockPath(), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("lock: %w", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("another daemon holds %s: %w", lock.Name(), err)
+	}
+	volDaemonLocks = append(volDaemonLocks, lock)
+	legacy, err := os.OpenFile(volLegacyLockPath(), os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("legacy lock: %w", err)
+	}
+	if err := syscall.Flock(int(legacy.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("another daemon holds %s: %w", legacy.Name(), err)
+	}
+	volDaemonLocks = append(volDaemonLocks, legacy)
+	return nil
+}
+
+// volDaemonLocks keeps the daemon's lock files open, and so locked, for the
+// life of the process: an unreferenced *os.File is closed by its finalizer at
+// the next GC, and the flock goes with it.
+var volDaemonLocks []*os.File
 
 func volClient() *vold.Client {
 	volClientMu.RLock()
@@ -136,12 +200,8 @@ func runVoldChild() {
 	if err := os.MkdirAll(volDataDir(), 0o700); err != nil {
 		log.Fatalf("[vold] %v", err)
 	}
-	lock, err := os.OpenFile(filepath.Join(volDataDir(), "vold.lock"), os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		log.Fatalf("[vold] lock: %v", err)
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		log.Fatalf("[vold] another daemon holds %s: %v", lock.Name(), err)
+	if err := volLockDaemon(); err != nil {
+		log.Fatalf("[vold] %v", err)
 	}
 	hostID = loadHostID()
 	if k := loadHostKey(); k != "" {
@@ -251,6 +311,14 @@ func runVoldChild() {
 		log.Printf("[vold] %v: exiting; devices stay quiesced until the next daemon recovers them", s)
 		d.Shutdown()
 		os.Exit(0)
+	}()
+	// The legacy socket is best effort: it is how an older agent finds this
+	// daemon, and on a full data disk it cannot be bound, which only the new
+	// path has to survive.
+	go func() {
+		if err := srv.Serve(ctx, volLegacySocketPath()); err != nil {
+			log.Printf("[vold] legacy socket %s not served: %v", volLegacySocketPath(), err)
+		}
 	}()
 	if err := srv.Serve(ctx, volSocketPath()); err != nil {
 		log.Fatalf("[vold] serve: %v", err)
@@ -396,6 +464,28 @@ func volEnsureDaemon(ctx context.Context) error {
 	vctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	ver, pid, err := c.Version(vctx)
 	cancel()
+	if err != nil {
+		// A daemon started by a build from before the socket moved answers
+		// only on the legacy path: hand it off from there (adopting it would
+		// leave the new path unserved).
+		lc := vold.NewClient(volLegacySocketPath())
+		vctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		lver, lpid, lerr := lc.Version(vctx)
+		cancel()
+		if lerr == nil {
+			log.Printf("[host-agent] volumes: daemon pid=%d (%s) answers only on %s; handing off", lpid, lver, volLegacySocketPath())
+			hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			_ = lc.Handoff(hctx)
+			cancel()
+			waitPidGone(lpid, 30*time.Second)
+		} else if len(voldPids()) > 0 {
+			// A daemon runs but did not answer: one more, longer chance
+			// before it counts as wedged.
+			vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ver, pid, err = c.Version(vctx)
+			cancel()
+		}
+	}
 	if err == nil && ver == want && !voldBinaryReplaced(pid) {
 		log.Printf("[host-agent] volumes: adopted running daemon pid=%d", pid)
 		volDaemonPid.Store(int64(pid))
@@ -411,6 +501,9 @@ func volEnsureDaemon(ctx context.Context) error {
 		_ = c.Handoff(hctx)
 		cancel()
 		waitPidGone(pid, 30*time.Second)
+	}
+	if err := volKillStrayDaemons(); err != nil {
+		return err
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -459,6 +552,59 @@ func voldBinaryReplaced(pid int) bool {
 	}
 	self, err := os.Executable()
 	return err == nil && exe != self
+}
+
+// voldPids lists the running daemon processes (any build), zombies aside.
+func voldPids() []int {
+	ents, _ := os.ReadDir("/proc")
+	var out []int
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err != nil {
+			continue
+		}
+		args := strings.Split(string(cmdline), "\x00")
+		if len(args) < 2 || args[1] != voldSubcommand {
+			continue
+		}
+		if st, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+			if i := strings.LastIndexByte(string(st), ')'); i > 0 && i+2 < len(st) && st[i+2] == 'Z' {
+				continue
+			}
+		}
+		out = append(out, pid)
+	}
+	return out
+}
+
+// volKillStrayDaemons kills every daemon still running before a new one
+// starts, and waits for each to exit. Only a daemon that did not answer (or
+// did not hand off) is left at this point. Started beside it, the new daemon
+// would find the devices still served and re-create them under running VMs.
+// Killed, the old one's devices are quiesced by the kernel (user recovery)
+// and the new daemon re-attaches them, as after a crash.
+func volKillStrayDaemons() error {
+	pids := voldPids()
+	for _, pid := range pids {
+		log.Printf("[host-agent] volumes: daemon pid=%d is not answering; killing it before starting another", pid)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for len(pids) > 0 {
+		left := voldPids()
+		if len(left) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("daemon pids %v did not exit after SIGKILL", left)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil
 }
 
 func waitPidGone(pid int, d time.Duration) {

@@ -249,25 +249,17 @@ func volYieldToLine() {
 	}
 }
 
-// heartbeat disk usage: the category walk is expensive and stays on its own
-// cadence; total and free are one statfs and go out on every beat, because the
-// control plane's placement gate and disk cordon read them.
-var lastDiskUsage struct {
-	sync.Mutex
-	snap *diskUsageSnapshot
-}
-
-func heartbeatDiskUsage(rescan bool) diskUsageSnapshot {
-	lastDiskUsage.Lock()
-	defer lastDiskUsage.Unlock()
-	if rescan || lastDiskUsage.snap == nil {
-		s := scanDiskUsage()
-		lastDiskUsage.snap = &s
-		return s
+// heartbeatDiskUsage is the latest storage panel (its category walk runs on
+// its own cadence) with total and free from a fresh statfs, which is cheap
+// and goes out on every beat because the control plane's placement gate and
+// disk cordon read it.
+func heartbeatDiskUsage() *diskUsageSnapshot {
+	du := currentDiskUsage()
+	if du == nil {
+		return nil
 	}
-	s := *lastDiskUsage.snap
 	if avail, total, ok := dataDiskStatfs(); ok {
-		s.FsTotalBytes, s.FsAvailBytes = total, avail
+		du.FsTotalBytes, du.FsAvailBytes = total, avail
 	}
-	return s
+	return du
 }

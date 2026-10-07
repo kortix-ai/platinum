@@ -974,6 +974,23 @@ func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) er
 	return err
 }
 
+// Demote stores a chunk the host is about to evict from its local cache, so
+// the next read of it is an L2 hit instead of an S3 GET. It is synchronous:
+// the caller deletes its copy only after this returns nil. It waits for a
+// write slot on the node (that wait is the backpressure for an eviction pass)
+// instead of going through the background fill queue, which drops when full.
+// A fill already queued for the same chunk counts as demoted.
+func (c *Client) Demote(ctx context.Context, sha string, encoded []byte) error {
+	c.fillMu.Lock()
+	_, pending := c.fillPending[sha]
+	c.fillMu.Unlock()
+	if pending {
+		c.metrics.fillsCoalesced.Add(1)
+		return nil
+	}
+	return c.PutProducer(ctx, sha, encoded)
+}
+
 // PutPinned is PutProducer for a volume block acknowledged before its S3
 // copy exists: the node keeps it from eviction until until (or Unpin). It
 // returns the node written to.

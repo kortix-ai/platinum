@@ -101,17 +101,19 @@ func TestGuestKmodImageNeedsAStagedTree(t *testing.T) {
 	}
 }
 
-func TestGuestKmodDiskSpecIsGated(t *testing.T) {
+func TestGuestKmodDiskIsOnUnlessSwitchedOff(t *testing.T) {
 	guestKmodTree(t, "k")
 	guestKmodImage.Store("/img/kmod-k-0123456789abcdef.sqfs")
-	t.Setenv("PT_GUEST_KMOD", "")
+	t.Setenv("PT_GUEST_KMOD", "0")
 	if spec := guestKmodDiskSpec(); spec != "" {
-		t.Fatalf("attached %q with the flag off", spec)
+		t.Fatalf("attached %q with the kill switch on", spec)
 	}
-	t.Setenv("PT_GUEST_KMOD", "1")
 	want := "path=/img/kmod-k-0123456789abcdef.sqfs,readonly=on,image_type=raw,num_queues=1,serial=pt-kmod"
-	if spec := guestKmodDiskSpec(); spec != want {
-		t.Fatalf("spec %q, want %q", spec, want)
+	for _, v := range []string{"", "1"} { // on by default; the old opt-in still reads as on
+		t.Setenv("PT_GUEST_KMOD", v)
+		if spec := guestKmodDiskSpec(); spec != want {
+			t.Fatalf("PT_GUEST_KMOD=%q: spec %q, want %q", v, spec, want)
+		}
 	}
 }
 
