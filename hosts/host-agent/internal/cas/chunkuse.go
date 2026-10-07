@@ -64,13 +64,15 @@ func noteL1Use(sha string) {
 	}
 	if touchStart.CompareAndSwap(false, true) {
 		go func() {
-			for s := range touchQueue {
-				touchChunkAtime(LocalChunkPath(s))
+			for p := range touchQueue {
+				touchChunkAtime(p)
 			}
 		}()
 	}
+	// The path is resolved here, not in the toucher, which outlives any one
+	// caller: it must touch the cache this hit came from.
 	select {
-	case touchQueue <- sha:
+	case touchQueue <- LocalChunkPath(sha):
 		slot.Store(v)
 	default:
 	}
