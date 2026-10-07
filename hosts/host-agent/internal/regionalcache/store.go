@@ -134,6 +134,13 @@ type entry struct {
 	lastAccess time.Time
 	generation uint64
 	heapItem   *evictionItem
+	// written is when this object was published (unix seconds); hits is how
+	// many times it has been served since. An entry indexed by the startup
+	// scan has an unknown read history, so scanned keeps it out of the
+	// never-read counters rather than counting it as unread.
+	written int64
+	hits    uint32
+	scanned bool
 }
 
 // evictionHeap keeps exactly one item per indexed object. Open uses heap.Fix,
@@ -237,6 +244,9 @@ type Store struct {
 	lastDiskErrorMu sync.RWMutex
 	lastDiskError   string
 	lastDiskErrorAt time.Time
+
+	// ins is the content profile behind Insight, kept incrementally under mu.
+	ins insightCounters
 
 	startupStarted        time.Time
 	startupFilesSeen      int
@@ -667,6 +677,7 @@ func (s *Store) Open(sha string) (*os.File, int64, error) {
 		// ran; in that case its own publication time remains authoritative.
 		if current, exists := s.entries[sha]; exists && current.generation == e.generation {
 			current.lastAccess = s.now()
+			s.ins.onRead(&current, current.lastAccess)
 			s.entries[sha] = current
 			current.heapItem.lastAccess = current.lastAccess
 			heap.Fix(&s.lru, current.heapItem.index)
@@ -951,12 +962,15 @@ func (s *Store) nextGenerationLocked() uint64 {
 func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time) {
 	item := &evictionItem{sha: sha, lastAccess: lastAccess}
 	heap.Push(&s.lru, item)
-	s.entries[sha] = entry{
+	e := entry{
 		size:       size,
 		lastAccess: lastAccess,
 		generation: s.nextGenerationLocked(),
 		heapItem:   item,
+		written:    lastAccess.Unix(),
 	}
+	s.entries[sha] = e
+	s.ins.onAdd(e)
 }
 
 // addEntryForLoad is valid only before the Store is published. heap.Init is
@@ -969,12 +983,15 @@ func (s *Store) addEntryForLoad(sha string, size int64, lastAccess time.Time) {
 		lastAccess: lastAccess,
 		generation: s.nextGenerationLocked(),
 		heapItem:   item,
+		written:    lastAccess.Unix(),
+		scanned:    true,
 	}
 }
 
 func (s *Store) removeEntryLocked(sha string, e entry) {
 	heap.Remove(&s.lru, e.heapItem.index)
 	delete(s.entries, sha)
+	s.ins.onDrop(e)
 }
 
 func (s *Store) reserveLocked(ctx context.Context, incomingBytes int64, incomingEntries int) error {
@@ -1218,6 +1235,7 @@ func (s *Store) runEviction(run *evictionRun) {
 		}
 		s.used -= e.size
 		s.evicted.Add(1)
+		s.ins.onEvict(e, s.now())
 		delete(s.evicting, item.sha)
 		close(done)
 	}

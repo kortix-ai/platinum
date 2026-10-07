@@ -582,7 +582,18 @@ type controlPlaneConfig struct {
 	startup                   *startupStatus
 	now                       func() time.Time
 	interval, failClosedAfter time.Duration
+	// lastInsight is when the content profile last reached the control
+	// plane. It rides one beat in insightEvery, not all of them.
+	lastInsight time.Time
 }
+
+// The content profile is a sample, not a scan, but it is still ~100 KB of
+// JSON: once every few minutes is enough for an hours-scale picture.
+const (
+	insightEvery      = 5 * time.Minute
+	insightSampleSize = 4096
+	insightShipSize   = 512
+)
 
 var cacheNodeIDPattern = regexp.MustCompile(`^cache_[A-Za-z0-9_-]{8,80}$`)
 
@@ -837,6 +848,15 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		}
 		heartbeat["last_disk_error"] = string(runes)
 	}
+	sendInsight := c.lastInsight.IsZero() || c.now().Sub(c.lastInsight) >= insightEvery
+	if sendInsight {
+		ins := store.Insight(insightSampleSize, insightShipSize)
+		heartbeat["insight"] = map[string]any{
+			"profile":      ins,
+			"bytes_stored": sm.BytesStored, "bytes_served": sm.BytesServed,
+			"puts": sm.Puts, "gets": sm.Gets,
+		}
+	}
 	body, err := json.Marshal(heartbeat)
 	if err != nil {
 		return false, err
@@ -873,6 +893,9 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 	}
 	if err := c.adoptGrantKeyring(decoded.GrantKeyring, server); err != nil {
 		return false, fmt.Errorf("%w: %v", errAuthenticatedHeartbeatInvalid, err)
+	}
+	if sendInsight {
+		c.lastInsight = c.now()
 	}
 	// Capacity is a budget, not a security control: a control plane that
 	// pushes something unusable must not be able to turn this node dark, so a

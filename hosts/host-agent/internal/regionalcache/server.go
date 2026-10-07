@@ -133,6 +133,9 @@ type ServerMetrics struct {
 	RejectedPutCapacity  uint64
 	RejectedPutFloor     uint64
 	ClientAborts         uint64
+	Gets, Puts           uint64
+	BytesServed          uint64
+	BytesStored          uint64
 }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -241,6 +244,10 @@ func (s *Server) Metrics() ServerMetrics {
 		RejectedPutCapacity: s.rejectedPutCapacity.Load(),
 		RejectedPutFloor:    s.rejectedPutFloor.Load(),
 		ClientAborts:        s.clientAborts.Load(),
+		Gets:                s.gets.Load(),
+		Puts:                s.puts.Load(),
+		BytesServed:         s.bytesServed.Load(),
+		BytesStored:         s.bytesStored.Load(),
 	}
 }
 
