@@ -2008,6 +2008,9 @@ func heartbeatLoop(ctx context.Context) {
 				// would never be leased again.
 				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
 				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
+				// One L2 node's object sample to check against the local
+				// chunk cache (l2probe.go). Absent on most beats.
+				L2Probe *l2ProbeWire `json:"l2Probe"`
 				// Public keys the volume gateway verifies X-Pt-Vol-Grant with.
 				VolGrantKeys *volGrantKeyring `json:"volGrantKeys"`
 				// Sandbox groups the CP authorises to talk to each other on the
@@ -2024,6 +2027,11 @@ func heartbeatLoop(ctx context.Context) {
 			// 60 s that is missing from the list is marked failed-start and its
 			// VM reaped as stale on the next beat (prod 2026-09-16 and
 			// 2026-09-23: healthy VMs created while a beat was still building).
+			var l2ProbeSent *l2ProbeAnswer
+			if a := pendingL2ProbeAnswer(); a != nil {
+				body["l2Probe"] = a
+				l2ProbeSent = a
+			}
 			sendOwned, sendInMap := ownedSandboxSnapshot()
 			ownedAt := time.Now()
 			body["ownedSandboxes"] = sendOwned
@@ -2046,6 +2054,7 @@ func heartbeatLoop(ctx context.Context) {
 				// route from the same process still works. Say it out loud,
 				// rate-limited so a CP outage cannot flood the journal.
 				noteHeartbeatPostFailure(err)
+				requeueL2ProbeAnswer(l2ProbeSent)
 				continue
 			}
 			heartbeatFailureState.Lock()
@@ -2063,6 +2072,7 @@ func heartbeatLoop(ctx context.Context) {
 				}
 			}
 			volNoteGrantKeys(resp.VolGrantKeys)
+			takeL2Probe(resp.L2Probe)
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 			// Only a CHANGED answer costs a reconcile. A cell ensemble that has
 			// to re-form is the expensive failure mode here (PEERING.md), so the

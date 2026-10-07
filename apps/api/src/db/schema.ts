@@ -133,6 +133,25 @@ export const cacheNodes = pgTable('cache_nodes', {
   stateCk: check('cache_nodes_state_ck', sql`${t.state} in ('registering','ready','draining','disabled')`),
 }));
 
+// What one L2 cache node holds: its latest content profile (age, idle and hit
+// distributions, never-read and wasted-eviction counters) and a sample of its
+// objects. `prev_profile` is the profile before it, so rates come from two
+// readings the node itself took. `dead` is filled by the CAS sweep, which
+// checks the sample against its own live chunk set; `l1` collects, per compute
+// host, which sampled objects that host already holds locally. Both are about
+// the sample as of `sampled_at` and `l1` is reset whenever it is replaced.
+export const cacheNodeInsight = pgTable('cache_node_insight', {
+  nodeId:        text('node_id').primaryKey().references(() => cacheNodes.id, { onDelete: 'cascade' }),
+  sampledAt:     timestamp('sampled_at', { withTimezone: true }).notNull(),
+  profile:       jsonb('profile').$type<Record<string, unknown>>().notNull(),
+  prevProfile:   jsonb('prev_profile').$type<Record<string, unknown>>(),
+  sample:        jsonb('sample').$type<unknown[]>().notNull(),
+  l1:            jsonb('l1').$type<Record<string, unknown>>().notNull().default({}),
+  dead:          jsonb('dead').$type<Record<string, unknown>>(),
+  deadCheckedAt: timestamp('dead_checked_at', { withTimezone: true }),
+  updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 // One-time cache enrollment credentials. The CP pre-allocates node identity
 // and configuration before returning the plaintext `ctok_…` once. Only its
 // SHA-256 hash is persisted. Registration atomically consumes the token and

@@ -29,6 +29,7 @@ import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
 import { cacheNodeDepoolDecision } from '../cacheTopology';
 import { CACHE_NODE_STALE_AFTER_MS } from '../cacheNodeStaleWatch';
 import { CAS_TIER_WINDOWS, readCasTierStats, type CasTierWindow } from '../hostCasTierStats';
+import { ingestCacheNodeInsight, readCacheNodeInsight } from '../cacheNodeInsight';
 
 const TOKEN_TTL_S = 24 * 60 * 60;
 const TOKEN_MAX_TTL_S = 7 * 24 * 60 * 60;
@@ -758,6 +759,13 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `window must be one of ${Object.keys(CAS_TIER_WINDOWS).join(', ')}` }, 400);
     }
     return c.json(await readCasTierStats(window as CasTierWindow));
+  })
+
+  // What each node holds: age and idle profile, never-read and dead shares,
+  // and how much of it compute hosts already hold in L1 (cacheNodeInsight.ts).
+  .get('/cache-nodes/insight', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    return c.json(await readCacheNodeInsight());
   })
 
   // Mint an enrollment token. The response intentionally returns no shell
@@ -1529,6 +1537,9 @@ const HeartbeatBody = z.object({
   // so that convergence is observable instead of assumed. Optional, so an
   // agent that predates capacity adoption keeps heartbeating unchanged.
   capacity_bytes: CACHE_NODE_CAPACITY_SCHEMA.optional(),
+  // What the store holds (cacheNodeInsight.ts), on one beat every few
+  // minutes. Validated there; a malformed one is dropped, never the beat.
+  insight: z.unknown().optional(),
 });
 
 export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -1936,6 +1947,10 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       updatedAt: new Date(),
     }).where(eq(cacheNodes.id, id)).returning();
     if (!row) return c.json({ error: 'cache node is not registered' }, 404);
+    if (body.insight !== undefined) {
+      await ingestCacheNodeInsight(id, body.insight)
+        .catch((e: unknown) => console.warn(`[cache-insight] ingest failed for node ${id}: ${e instanceof Error ? e.message : 'unknown error'}`));
+    }
     return c.json({
       ok: true,
       node: nodeView(row),

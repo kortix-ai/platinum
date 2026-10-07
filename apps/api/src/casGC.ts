@@ -57,6 +57,7 @@ import { sql } from './db/client';
 import { isLeader } from './leader';
 import { readOwnMemory } from './memoryWatch';
 import { myDatacenters } from './regions';
+import { classifyCacheNodeSamples } from './cacheNodeInsight';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
@@ -1797,6 +1798,9 @@ async function runCasChunkGcInner(
   if (live.size === 0) {
     return { ...base, liveManifests: manifests.length, reason: 'live chunk set empty — refusing to sweep', ms: Date.now() - t0 };
   }
+  // The same live set, asked of the L2 cache nodes' object samples: which
+  // cached chunks nothing references any more. Telemetry; never throws.
+  await classifyCacheNodeSamples(live, t0);
   // 3) List the single configured chunk store and classify orphans. Sweep ONLY
   //    PT_S3_BUCKET/<prefix>/chunks/ — the authoritative location every host
   //    writes to. The whitelist is SHA-keyed, so a chunk here referenced by a
