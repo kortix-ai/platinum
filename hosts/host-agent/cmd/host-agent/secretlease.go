@@ -1494,7 +1494,7 @@ func cpPostStatusCtx(ctx context.Context, path string, body, out any, timeout ti
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := (&http.Client{Transport: cpTransport}).Do(req)
 	if err != nil {
 		return 0, err
 	}

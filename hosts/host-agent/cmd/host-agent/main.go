@@ -1597,7 +1597,7 @@ func republishVsockCert() {
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/x-pem-file")
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	resp, err := (&http.Client{Transport: cpTransport, Timeout: 10 * time.Second}).Do(req)
 	if err != nil {
 		log.Printf("[host-agent] vsock cert republish: %v (host may stay unschedulable until CP trusts the cert)", err)
 		return
@@ -2332,10 +2332,12 @@ const (
 // Dedicated transport for the command poll. Cloned from the default so TLS, proxy and
 // dial settings are unchanged; only ResponseHeaderTimeout is added, and only here —
 // every other call keeps DefaultTransport, where a short header timeout would be wrong.
+// The header timeout fails one request; withHTTP2Health is what retires the dead
+// connection under it (cp_http2.go).
 var pollTransport = func() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.ResponseHeaderTimeout = pollHeaderTimeout
-	return t
+	return withHTTP2Health(t)
 }()
 
 var pollClient = &http.Client{Transport: pollTransport, Timeout: pollTimeout}
@@ -6919,7 +6921,7 @@ var cpTransport = func() *http.Transport {
 	// an idle connection before the CP does. Otherwise a POST reused at the
 	// moment the CP closes it fails with a bare EOF.
 	t.IdleConnTimeout = 30 * time.Second
-	return t
+	return withHTTP2Health(t)
 }()
 
 func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
