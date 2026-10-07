@@ -473,6 +473,8 @@ func handle(c net.Conn) {
 			out = doDiskStats()
 		case "free_temp_space":
 			out = doFreeTempSpace()
+		case "grow_rootfs":
+			out = doGrowRootfs() // growfs.go
 		// Managed processes. Unlike exec, these outlive the connection that
 		// started them — the registry owns them, not this socket. See
 		// procmgr.go and docs/internal/guest-proc-protocol.md.

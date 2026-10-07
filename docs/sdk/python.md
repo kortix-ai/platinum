@@ -97,7 +97,7 @@ The `Sandbox` handle carries `id`, `name`, and `exposed` (ports exposed at creat
 | `stop(wait_for_stopped=False)` | stop the sandbox; identity and disk persist |
 | `start(wait_for_running=False)` | start a stopped or archived sandbox |
 | `pause()` / `resume()` | suspend and resume the running sandbox |
-| `resize(cpu=, ram_mb=, disk_gb=)` | stopped sandboxes only; `disk_gb` can only grow |
+| `resize(cpu=, ram_mb=, disk_gb=)` | stopped sandboxes, or `disk_gb` alone on a running one (grows in place); `disk_gb` can only grow |
 | `rename(name)` | set or clear the name |
 | `delete()` / `kill()` | `kill` is an alias |
 

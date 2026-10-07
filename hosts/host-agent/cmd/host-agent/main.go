@@ -4192,6 +4192,18 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "sandbox.grow_disk":
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+			DiskGb    int    `json:"diskGb"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if r, err := growSandboxDisk(p.SandboxID, p.DiskGb); err != nil { // disk_grow.go
+			errMsg = err.Error()
+		} else {
+			result = r
+		}
+
 	case "sandbox.stop":
 		var p struct {
 			SandboxID string `json:"sandboxId"`

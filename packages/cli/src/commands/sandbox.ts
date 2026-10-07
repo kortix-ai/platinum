@@ -752,7 +752,7 @@ const clone = defineCommand({
 
 // ── resize / lifecycle / metrics ──────────────────────────────────────────
 const resize = defineCommand({
-  meta: { name: 'resize', description: 'Resize a stopped sandbox (cpu / ram / disk).' },
+  meta: { name: 'resize', description: 'Resize a stopped sandbox (cpu / ram / disk), or grow a running sandbox\'s disk in place.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' }, disk: { type: 'string', description: 'Disk in GB' } },
   run: handler(async (ctx, args) => {
     const body: Record<string, number> = {};

@@ -409,7 +409,10 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // for a single stopped sandbox. The backup arm of this predicate had covered
   // the identical message since it was written; egress_policy simply was not in
   // the list, so the same race paged on one op and was silent on the other.
-  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy') return false;
+  // A live disk grow the guest cannot take is final for that box (diskGrow.ts
+  // stops asking), and one whose box stopped first is the same race as above.
+  if (op === 'sandbox.grow_disk' && msg.startsWith('grow_disk unsupported: ')) return true;
+  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy' && op !== 'sandbox.grow_disk') return false;
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
 }
 

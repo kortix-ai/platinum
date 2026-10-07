@@ -3759,6 +3759,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // but couldn't be restored (DB had no manifest entry). Now the row
     // appears as soon as the host-agent reports success, regardless of
     // whether the original HTTP request is still waiting.
+    if (origCmd?.op === 'sandbox.grow_disk' && origCmd.sandboxId) {
+      const { settleDiskGrow } = await import('../diskGrow');
+      await settleDiskGrow(origCmd as any, body.status, body.errorMessage, body.result)
+        .catch((e: any) => console.warn(`[hosts] grow_disk settle ${origCmd.sandboxId}: ${e?.message ?? e}`));
+    }
+
     if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {
       const r = (body.result ?? {}) as any;
       const payload = (origCmd.payload ?? {}) as any;

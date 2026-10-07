@@ -88,6 +88,7 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.migrate':              { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'sandbox.expose':               { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.unexpose':             { visibilityTimeoutS: 60,  maxAttempts: 1 },
+  'sandbox.grow_disk':            { visibilityTimeoutS: 120, maxAttempts: 1 }, // diskGrow.ts; re-sent by the reconciler
   'sandbox.ssh-keys':             { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
   // ── template builds (user is NOT waiting; the HOST is the authority) ─
@@ -706,6 +707,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'sandbox.expose':               'no-tap',
   'sandbox.unexpose':             'no-tap',
   'sandbox.ssh-keys':             'no-tap',
+  'sandbox.grow_disk':            'no-tap',
 
   // ── host-scoped ops: no sandbox at all (sandboxId is null) ──
   'template.snapshot':            'no-tap',

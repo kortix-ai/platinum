@@ -181,7 +181,7 @@ await sbx.restore();                        // roll back to the latest snapshot
 | `waitRunning(opts?)` / `waitState(target, opts?)` | Poll until `running`, or a target state (a failed/terminal state throws) |
 | `stop(opts?)` / `start(opts?)` | Stop keeps disk and identity; start boots it again |
 | `pause()` / `resume()` | Pause and resume |
-| `resize({ cpu?, ram_mb?, disk_gb? })` | Resize a stopped sandbox and cold-boot it (`disk_gb` grows only) |
+| `resize({ cpu?, ram_mb?, disk_gb? })` | Resize a stopped sandbox and cold-boot it, or grow a running sandbox's `disk_gb` in place (`disk_gb` grows only) |
 | `rename(name)` / `archive()` | Relabel, or archive to free resources |
 | `delete()` / `kill()` | Destroy (`kill` is an alias) |
 | `metrics()` / `usage({ sinceMs? })` | Live cpu/mem/disk, and billed usage |

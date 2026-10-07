@@ -289,7 +289,12 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Au
 
 ## Resize
 
-Resize a `stopped` sandbox only. `disk_gb` can only grow. The resize cold-boots the sandbox: the disk survives, in-memory state does not.
+`disk_gb` can only grow.
+
+- A `running` sandbox can grow `disk_gb` in place, without a restart: the guest sees the bigger disk within a second. Changing `cpu` or `ram_mb` needs a stopped sandbox.
+- A `stopped` sandbox resizes by cold-booting: the disk survives, in-memory state does not.
+
+A running sandbox whose own disk passes 90% used can also grow by itself, by half and at least 10 GB, when the platform enables it (`limits.disk_autogrow_max_gb`). It is billed at the new size. A guest that cannot grow its filesystem online keeps its size.
 
 ```ts
 await sbx.resize({ cpu: 4, ram_mb: 8192, disk_gb: 8 });

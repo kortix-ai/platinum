@@ -86,7 +86,7 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 | `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
 | `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Stops early on failure states. |
 | `pt sandbox metrics <id>` | Live CPU / memory / disk. |
-| `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resize a stopped sandbox. |
+| `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resize a stopped sandbox, or grow a running sandbox's disk in place. |
 | `pt sandbox stop\|start\|pause\|resume <id>` | Lifecycle transitions. |
 | `pt sandbox archive <id>` | Archive a stopped sandbox to cold storage. `start` restores it. |
 | `pt sandbox rm <id>` | Delete (`delete` works too). |

@@ -6127,8 +6127,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // crashed) is otherwise PERMANENTLY STRANDED: it can't /start (no snapshot to
     // resume) and, pre-this, couldn't /resize either. Allow it so a cold boot
     // from the intact overlay recovers the workspace instead of stranding it.
-    if (sbx.state !== 'stopped' && sbx.state !== 'failed-start') {
-      return err(c, 409, 'sandbox_not_resizable', `resize requires a stopped or failed-start sandbox (state=${sbx.state})`, { state: sbx.state });
+    // A RUNNING box can only grow its disk, and does so live (diskGrow.ts).
+    const live = sbx.state === 'running';
+    if (live && ((body.cpu != null && body.cpu !== sbx.cpu) || (body.ram_mb != null && body.ram_mb !== sbx.ramMb))) {
+      return err(c, 409, 'sandbox_not_resizable', 'a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb', { state: sbx.state });
+    }
+    if (!live && sbx.state !== 'stopped' && sbx.state !== 'failed-start') {
+      return err(c, 409, 'sandbox_not_resizable', `resize requires a running, stopped or failed-start sandbox (state=${sbx.state})`, { state: sbx.state });
     }
     // Credit gate. /resize is a full COLD BOOT (it claims stopped -> starting,
     // reserves capacity and enqueues sandbox.resize_boot), so leaving it ungated
@@ -6152,7 +6157,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // A same-size request is a no-op for a stopped box, but for a failed-start
     // box it's a valid RECOVERY: cold-boot the intact overlay at the same size to
     // un-strand it. So only reject the no-op when the box is already stopped.
-    if (sbx.state === 'stopped' && newCpu === sbx.cpu && newRam === sbx.ramMb && newDisk === sbx.diskGb) {
+    if ((live || sbx.state === 'stopped') && newCpu === sbx.cpu && newRam === sbx.ramMb && newDisk === sbx.diskGb) {
       return err(c, 400, 'no_change', 'resize is a no-op — requested size equals current size');
     }
     // disk can only grow: the host grows the ext4 offline (resize2fs), which
@@ -6197,6 +6202,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       invalidateSbx(id);
       await audit(auth, 'sandbox.resize', id, c);
       return c.json({ id, state: sbx.state, cpu: newCpu, ram_mb: newRam, disk_gb: newDisk, applies_at: 'next_start' });
+    }
+    if (live) {
+      if ((sbx.metadata as any)?.diskGrow?.unsupported) {
+        return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${(sbx.metadata as any).diskGrow.unsupported}); stop it and resize`);
+      }
+      const { growRunningDisk } = await import('../diskGrow');
+      const r = await growRunningDisk({
+        id, orgId: sbx.orgId, hostId: sbx.hostId!, cpu: sbx.cpu, ramMb: sbx.ramMb,
+        diskGb: sbx.diskGb, createdBy: sbx.createdBy ?? null,
+      }, newDisk, 'api');
+      invalidateSbx(id);
+      if (!r.ok) return err(c, r.code === 'capacity' ? 503 : 409, r.code, r.message);
+      await audit(auth, 'sandbox.resize', `${id} disk ${sbx.diskGb}g -> ${newDisk}g live`, c);
+      return c.json({ id, state: 'running', cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: newDisk, host_id: sbx.hostId, applies_at: 'now' });
     }
     // Atomically claim stopped|failed-start → starting so a concurrent /start or
     // /resize can't both reserve capacity + boot (same race the /start claim guards).

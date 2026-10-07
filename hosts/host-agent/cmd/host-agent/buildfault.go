@@ -66,7 +66,12 @@ func isDeferredNotFailed(op, errMsg string) bool {
 // above. Narrow like the CP's rule: only the background-copy ops a user never
 // waits on; a failed exec or archive still pages.
 func isSubjectGoneFailure(op, errMsg string) bool {
-	if op != "sandbox.backup" && op != "sandbox.egress_policy" {
+	// A live disk grow the guest cannot take is final for that box, and the
+	// control plane stops asking (disk_grow.go); nobody can act on a page.
+	if op == "sandbox.grow_disk" && strings.HasPrefix(errMsg, growDiskUnsupported) {
+		return true
+	}
+	if op != "sandbox.backup" && op != "sandbox.egress_policy" && op != "sandbox.grow_disk" {
 		return false
 	}
 	return strings.Contains(errMsg, "not running on this host")
