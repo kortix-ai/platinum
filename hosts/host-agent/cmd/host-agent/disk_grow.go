@@ -20,6 +20,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,11 +61,18 @@ func growSandboxDisk(sandboxID string, diskGb int) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("grow_disk: %w", err)
 	}
+	target := int64(diskGb) << 30
+	// Before the guest is asked anything: its grow_rootfs probe resizes a
+	// filesystem smaller than its device, and that is the step that fails.
+	if sb, err := readExt4Superblock(path); err == nil {
+		if why := onlineGrowJournalBlocker(sb, target); why != "" {
+			return nil, errors.New(growDiskUnsupported + why)
+		}
+	}
 	grow, err := guestFSGrower(sandboxID)
 	if err != nil {
 		return nil, err
 	}
-	target := int64(diskGb) << 30
 	t := time.Now()
 	if fi.Size() < target {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -182,3 +190,58 @@ func guestCall(sandboxID string, req guestReq, timeout time.Duration) (guestResp
 	err = readJSON(conn, &r, timeout)
 	return r, err
 }
+
+// onlineGrowJournalBlocker says why the guest kernel cannot grow this ext4
+// filesystem to targetBytes while it is mounted, or "" when it can (or when
+// the superblock does not say). A journal too small for the resize makes the
+// guest roll the grow back after the device has already grown (prod
+// 2026-10-07, "JBD2: resize2fs wants too many credits credits:1028
+// rsv_credits:0 max:1018"; rootfs_journal.go has the arithmetic), so the
+// grow is refused before anything changes and nobody is billed for it. The
+// cold boot of a /resize gives the filesystem a 64 MB journal.
+//
+// Kernel 6.8: ext4_flex_group_add starts one handle of
+// 3 + 1 + DIV_ROUND_UP(groups in the batch, descriptors per block)
+// + s_reserved_gdt_blocks credits. start_this_handle refuses more than
+// j_max_transaction_buffers: a quarter of the journal, less the descriptor
+// blocks a transaction needs (Ubuntu's 6.8.0-88 reported 1018 for a 4096-block
+// journal). The batch is bounded here by every group the grow adds, and the
+// overhead by 16-byte tags, so the estimate errs towards refusing.
+func onlineGrowJournalBlocker(sb ext4Superblock, targetBytes int64) string {
+	jb, ok := sb.journalBytes()
+	bs := sb.blockSize()
+	if !ok || bs == 0 {
+		return ""
+	}
+	le := binary.LittleEndian
+	perGroup := int64(le.Uint32(sb[0x20:]))
+	blocks := int64(le.Uint32(sb[0x04:]))
+	descSize := int64(32)
+	if le.Uint32(sb[0x60:])&0x80 != 0 { // INCOMPAT_64BIT
+		blocks |= int64(le.Uint32(sb[0x150:])) << 32
+		if d := int64(le.Uint16(sb[0xFE:])); d >= 32 {
+			descSize = d
+		}
+	}
+	if perGroup <= 0 {
+		return ""
+	}
+	added := ceilDiv(targetBytes/bs, perGroup) - ceilDiv(blocks, perGroup)
+	if added <= 0 {
+		return ""
+	}
+	if added > 16384 { // MAX_RESIZE_BG
+		added = 16384
+	}
+	need := 3 + 1 + ceilDiv(added, bs/descSize) + int64(le.Uint16(sb[0xCE:]))
+	quarter := jb / bs / 4
+	allow := quarter - 1 - ceilDiv(quarter, (bs-48)/16)
+	if need <= allow {
+		return ""
+	}
+	return fmt.Sprintf("its root filesystem's %d MB journal is too small to grow it online "+
+		"(the resize needs %d journal credits, the journal allows %d); a stopped resize "+
+		"cold-boots it with a journal that can", jb>>20, need, allow)
+}
+
+func ceilDiv(a, b int64) int64 { return (a + b - 1) / b }

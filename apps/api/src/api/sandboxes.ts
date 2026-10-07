@@ -6289,10 +6289,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // If the cold boot fails, the heartbeat completion handler reads this to
       // revert the sandbox to its old size + 'stopped' (recoverable) instead of
       // stranding it in failed-start with a now-mismatched row.
+      // The cold boot also gives the root filesystem a journal that can grow
+      // online (host-agent rootfs_journal.go), so a live grow refused before
+      // it (diskGrow.unsupported) may be tried again.
       await db.execute(sqlExpr`
         UPDATE ${sandboxes}
            SET cpu = ${newCpu}, ram_mb = ${newRam}, disk_gb = ${newDisk},
-               metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+               metadata = (COALESCE(metadata, '{}'::jsonb) - 'diskGrow') || jsonb_build_object(
                  'resize_prev', jsonb_build_object('cpu', ${sbx.cpu}::int, 'ramMb', ${sbx.ramMb}::int, 'diskGb', ${sbx.diskGb}::int))
          WHERE id = ${id}`);
       await enqueueHostCommand({
