@@ -144,6 +144,12 @@ export type AccrualFinding = {
    *                    until those periods age out of the window.
    */
   kind: 'over_debited' | 'ledger_mismatch';
+  /**
+   * Which meter's counters disagree. Volumes are metered into daily receipts
+   * (volume_billing_usage) and debited on their own, never through
+   * billing_usage_period_org, so they are reconciled against their own rows.
+   */
+  meter: 'sandbox' | 'volume';
 };
 
 /**
@@ -191,6 +197,9 @@ export async function reconcileAccruals(
              -SUM(amount_micros)::bigint AS usage
         FROM credit_ledger
        WHERE type = 'usage'
+         -- Volume debits never touch billing_usage_period_org; they are
+         -- reconciled against their receipts below.
+         AND metadata->>'meter' IS DISTINCT FROM 'volume_storage'
          -- Exact lower bound: a usage row is never created BEFORE the period it
          -- pays for. Deliberately no upper bound — a settlement that lands in
          -- the following month is exactly the case this rewrite exists for.
@@ -227,7 +236,55 @@ export async function reconcileAccruals(
      LIMIT ${limit}
   `)) as any[];
 
-  const findings: AccrualFinding[] = rows.map((r) => {
+  // Volumes: the receipts' debited_micros against the ledger rows that paid
+  // for them, per accrual period. A settlement debits exactly the sum of the
+  // receipt deltas it wrote, in the same transaction, so this is an equality
+  // too. FULL JOIN: a debit with no receipts behind it is as wrong as the
+  // reverse. Rounding cannot over-debit here (both columns are floors of the
+  // same numerator, the chargeable one no larger), so no allowance is made.
+  const volRows = (await ex.execute(sql`
+    WITH bound AS (
+      SELECT (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+             - (${periods} || ' months')::interval AS at
+    ), led AS (
+      SELECT org_id,
+             COALESCE(
+               CASE WHEN metadata->>'period' ~ '^[1-9][0-9]{3}-(0[1-9]|1[0-2])-01T00:00:00(\\.[0-9]{3})?Z$'
+                    THEN (metadata->>'period')::timestamptz END,
+               date_trunc('month', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+             ) AS period_start,
+             -SUM(amount_micros)::bigint AS usage
+        FROM credit_ledger
+       WHERE type = 'usage' AND metadata->>'meter' = 'volume_storage'
+         AND created_at >= (SELECT at FROM bound)
+       GROUP BY 1, 2
+    ), rec AS (
+      SELECT org_id,
+             -- A plain timestamp: date_trunc on a date would truncate in the session zone.
+             date_trunc('month', usage_day::timestamp) AT TIME ZONE 'UTC' AS period_start,
+             SUM(amount_micros)::bigint  AS accrued,
+             SUM(debited_micros)::bigint AS debited
+        FROM volume_billing_usage
+       WHERE usage_day >= to_char((SELECT at FROM bound) AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+       GROUP BY 1, 2
+    ), p AS (
+      SELECT COALESCE(rec.org_id, led.org_id) AS org_id,
+             COALESCE(rec.period_start, led.period_start) AS period_start,
+             COALESCE(rec.accrued, 0) AS accrued_micros,
+             COALESCE(rec.debited, 0) AS debited_micros,
+             COALESCE(led.usage, 0)   AS ledger_usage
+        FROM rec FULL JOIN led ON led.org_id = rec.org_id AND led.period_start = rec.period_start
+       WHERE COALESCE(rec.period_start, led.period_start) >= (SELECT at FROM bound)
+    )
+    SELECT org_id, period_start, accrued_micros, debited_micros, ledger_usage,
+           (SELECT count(*)::bigint FROM p) AS checked
+      FROM p
+     WHERE debited_micros <> ledger_usage OR debited_micros > accrued_micros
+     ORDER BY ABS(debited_micros - ledger_usage) DESC, period_start DESC
+     LIMIT ${limit}
+  `)) as any[];
+
+  const finding = (meter: AccrualFinding['meter']) => (r: any): AccrualFinding => {
     const debited = Number(r.debited_micros);
     const ledger = Number(r.ledger_usage);
     return {
@@ -237,10 +294,16 @@ export async function reconcileAccruals(
       debitedMicros: debited,
       ledgerUsageMicros: ledger,
       kind: debited !== ledger ? 'ledger_mismatch' : 'over_debited',
+      meter,
     };
-  });
-  const checked = Number(rows[0]?.checked ?? 0);
-  return { checked, findings, findingCount: findings.length, truncated: findings.length >= limit };
+  };
+  const findings = [...rows.map(finding('sandbox')), ...volRows.map(finding('volume'))]
+    .sort((a, b) => Math.abs(b.debitedMicros - b.ledgerUsageMicros) - Math.abs(a.debitedMicros - a.ledgerUsageMicros)
+      || b.periodStart.localeCompare(a.periodStart))
+    .slice(0, limit);
+  const checked = Number(rows[0]?.checked ?? 0) + Number(volRows[0]?.checked ?? 0);
+  return { checked, findings, findingCount: findings.length,
+           truncated: rows.length >= limit || volRows.length >= limit };
 }
 
 // ── 3. provider vs grants ──────────────────────────────────────────────────

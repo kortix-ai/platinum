@@ -37,6 +37,7 @@ beforeAll(async () => {
   __setPolicyForTest(K.MAX_ARREARS_SECS, 86_400);
   await loadConfig();
   ORG = await makeOrg(pg);
+  await makeCreditAccount(pg, ORG, 100_000_000);
   TPL = await makeTemplate(pg);
 });
 
@@ -139,7 +140,6 @@ dbTest('volume spend counts in the org usage readers, the org spend limit and th
   const { getUsageLimits } = await import('./spendLimits');
   const { getLedger } = await import('./credits');
   const { getVolumeUsage } = await import('./volumeMeteringUsage');
-  await makeCreditAccount(pg!, ORG, 100_000_000);
   const { micros } = await meteredVolume();
   // 2 GiB x 2 h x $1, give or take the settlement's millisecond edges.
   expect(Math.abs(micros - 4_000_000)).toBeLessThan(10_000);
@@ -171,4 +171,25 @@ dbTest('volume spend counts in the org usage readers, the org spend limit and th
   const ledger = await getLedger(ORG, 10, { types: ['usage'] });
   expect(ledger.length).toBeGreaterThan(0);
   expect(ledger.every((r) => r.meter === 'volume_storage')).toBe(true);
+}, 60_000);
+
+dbTest('the reconciler matches volume debits to volume receipts, not to the sandbox period counter', async () => {
+  const { reconcileAccruals } = await import('./billingReconcile');
+  const { db } = await import('./db/client');
+  const { vol } = await meteredVolume();
+  // The org's sandbox counter for the month: metered, nothing debited. The
+  // volume debits in the ledger must not be read as debits against it.
+  const period = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+  await pg!`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count)
+            VALUES (${ORG}, ${period}::timestamptz, 1000, 0, 1) ON CONFLICT DO NOTHING`;
+  const clean = await reconcileAccruals(db, { limit: 1000 });
+  expect(clean.findings.filter((f) => f.orgId === ORG)).toEqual([]);
+
+  // A receipt that claims a debit the ledger never took is caught, on the volume side.
+  const [day] = await pg!`SELECT max(usage_day) AS d FROM volume_billing_usage WHERE resource_id = ${vol}` as any[];
+  await pg!`UPDATE volume_billing_usage SET debited_micros = debited_micros + 7 WHERE resource_id = ${vol} AND usage_day = ${day.d}`;
+  const drift = (await reconcileAccruals(db, { limit: 1000 })).findings.filter((f) => f.orgId === ORG);
+  expect(drift.length).toBe(1);
+  expect(drift[0]).toMatchObject({ meter: 'volume', kind: 'ledger_mismatch' });
+  expect(drift[0].debitedMicros - drift[0].ledgerUsageMicros).toBe(7);
 }, 60_000);
