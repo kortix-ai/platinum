@@ -39,6 +39,9 @@ import (
 
 const voldSubcommand = "__vold"
 
+// voldLock is the daemon's single-instance lock, held until it exits.
+var voldLock *os.File
+
 var (
 	volHelperPath = "/usr/local/bin/pt-volfs"
 
@@ -143,6 +146,9 @@ func runVoldChild() {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		log.Fatalf("[vold] another daemon holds %s: %v", lock.Name(), err)
 	}
+	// Held for the life of the process: an unreferenced *os.File is closed
+	// by its finalizer at the next GC, and the flock goes with it.
+	voldLock = lock
 	hostID = loadHostID()
 	if k := loadHostKey(); k != "" {
 		adminToken = k
@@ -393,6 +399,13 @@ func volEnsureDaemon(ctx context.Context) error {
 	vctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	ver, pid, err := c.Version(vctx)
 	cancel()
+	if err != nil && len(voldPids()) > 0 {
+		// A daemon runs but did not answer: one more, longer chance
+		// before it counts as wedged.
+		vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ver, pid, err = c.Version(vctx)
+		cancel()
+	}
 	if err == nil && ver == want && !voldBinaryReplaced(pid) {
 		log.Printf("[host-agent] volumes: adopted running daemon pid=%d", pid)
 		volDaemonPid.Store(int64(pid))
@@ -408,6 +421,9 @@ func volEnsureDaemon(ctx context.Context) error {
 		_ = c.Handoff(hctx)
 		cancel()
 		waitPidGone(pid, 30*time.Second)
+	}
+	if err := volKillStrayDaemons(); err != nil {
+		return err
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -456,6 +472,59 @@ func voldBinaryReplaced(pid int) bool {
 	}
 	self, err := os.Executable()
 	return err == nil && exe != self
+}
+
+// voldPids lists the running daemon processes (any build), zombies aside.
+func voldPids() []int {
+	ents, _ := os.ReadDir("/proc")
+	var out []int
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err != nil {
+			continue
+		}
+		args := strings.Split(string(cmdline), "\x00")
+		if len(args) < 2 || args[1] != voldSubcommand {
+			continue
+		}
+		if st, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+			if i := strings.LastIndexByte(string(st), ')'); i > 0 && i+2 < len(st) && st[i+2] == 'Z' {
+				continue
+			}
+		}
+		out = append(out, pid)
+	}
+	return out
+}
+
+// volKillStrayDaemons kills every daemon still running before a new one
+// starts, and waits for each to exit. Only a daemon that did not answer (or
+// did not hand off) is left at this point. Started beside it, the new daemon
+// would find the devices still served and re-create them under running VMs.
+// Killed, the old one's devices are quiesced by the kernel (user recovery)
+// and the new daemon re-attaches them, as after a crash.
+func volKillStrayDaemons() error {
+	pids := voldPids()
+	for _, pid := range pids {
+		log.Printf("[host-agent] volumes: daemon pid=%d is not answering; killing it before starting another", pid)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for len(pids) > 0 {
+		left := voldPids()
+		if len(left) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("daemon pids %v did not exit after SIGKILL", left)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil
 }
 
 func waitPidGone(pid int, d time.Duration) {
