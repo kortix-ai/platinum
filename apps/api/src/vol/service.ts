@@ -178,6 +178,7 @@ export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string)
 export async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
   const max = volLimits(orgId).volMaxCount;
+  if (max === null) return;
   const [{ n }] = await tx.execute(sql`
     SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
        AND mount_path IS DISTINCT FROM '/'
@@ -537,7 +538,7 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
 /**
  * Refuse a file-API write or upload plan that would take a volume past its
  * stored-bytes budget (vol.stored_bytes_factor x its size cap), or its org
- * past the sum of its tier's volumes. History, tags and pending uploads all
+ * past its stored-bytes budget (volLimits().volMaxStoredGiB). History, tags and pending uploads all
  * count, which is what keeps a small volume from holding terabytes of
  * history. Mount commits are never refused here: they carry a guest's writes.
  */
@@ -550,8 +551,9 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
       `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`,
       { limit: 'stored_bytes', max: cap, bytes: est });
   }
-  const l = volLimits(vol.orgId);
-  const orgCap = l.volMaxCount * l.volMaxGiB * GIB * factor;
+  const storedGiB = volLimits(vol.orgId).volMaxStoredGiB;
+  if (storedGiB === null) return;
+  const orgCap = storedGiB * GIB;
   const [o] = await ex.execute(sql`
     SELECT (SELECT COALESCE(sum(unique_bytes), 0)::bigint FROM volumes
              WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL
