@@ -58,6 +58,7 @@ import { isLeader } from './leader';
 import { readOwnMemory } from './memoryWatch';
 import { myDatacenters } from './regions';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
+import { TEMPLATE_HOT_HOURS } from './templateHot';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
@@ -766,20 +767,6 @@ export async function readManifestTextWithRetry(
 // Templates are written once per id (a rebuild mints a new id and renames the
 // old row `__deleted_`), so for them a new key IS the new reference and this
 // stays null.
-// How long a template's chunks stay pinned on a host's disk after it was last
-// used (or built). The host sweep keeps a template only while it is HOT; a cold
-// one is still LISTED, so the S3 sweep keeps protecting it, and a create that
-// needs it again fetches the chunks from L2/S3 once.
-//
-// Measured on prod 2026-10-07: ready templates pinned on every host forever,
-// and the warmer had copied every new one to all five hosts. 8.66 TiB of the
-// EU fleet's chunk caches (~1.7 TiB a host, a quarter of each 6.8 TB disk)
-// belonged only to templates nobody had started a sandbox from in 3+ days,
-// mostly one Kortix Dev CI template per commit. Of 11,680 creates that week,
-// 5 came from a template idle that long. 72 h matches the host's own idle
-// eviction of a template's rootfs (sweepUnusedTemplateRootfs).
-export const TEMPLATE_HOT_HOURS = 72;
-
 export type LiveManifest = {
   bucket: string | null; key: string; pinLocal: boolean;
   // 'template' is written ONCE per id — a rebuild mints a new id and renames

@@ -26,7 +26,8 @@ import { expect, beforeAll, afterAll, describe, test } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { liveManifestKeys, localGcHostId, TEMPLATE_HOT_HOURS } from './casGC';
+import { liveManifestKeys, localGcHostId } from './casGC';
+import { TEMPLATE_HOT_HOURS } from './templateHot';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let hostId = '';
