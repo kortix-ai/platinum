@@ -5275,6 +5275,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// reflink CoW sharing of the template's data blocks is preserved. The
 	// scheduler already reserves disk_gb in host accounting, so this makes that
 	// reservation real instead of a no-op. Skipped for diskGb==0 (warm/restore).
+	// Before the grow: an unclean root would otherwise reach resize2fs's
+	// `e2fsck -fy` fallback below, or boot unchecked when it does not grow.
+	preenRootfs(sandboxID, overlayPath) // rootfs_journal.go
 	var msFsck, msResize int64
 	if diskGb > 0 {
 		if fi, serr := os.Stat(overlayPath); serr == nil && int64(diskGb)*1024*1024*1024 > fi.Size() {

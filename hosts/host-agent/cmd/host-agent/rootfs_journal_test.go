@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -72,5 +73,93 @@ func TestRootfsJournalLeavesOtherImagesAlone(t *testing.T) {
 	ensureRootfsJournal("sbx_test", junk) // not ext4: must not panic or write
 	if b, _ := os.ReadFile(junk); len(b) != 4096 {
 		t.Fatal("touched a non-ext4 file")
+	}
+}
+
+// debugfsW runs one debugfs write request against img.
+func debugfsW(t *testing.T, img, req string) string {
+	t.Helper()
+	out, err := exec.Command("debugfs", "-w", "-R", req, img).CombinedOutput()
+	if err != nil {
+		t.Fatalf("debugfs %q: %v: %s", req, err, out)
+	}
+	return string(out)
+}
+
+// firstBlock returns the physical block that holds logical block 0 of path.
+func firstBlock(t *testing.T, img, path string) string {
+	t.Helper()
+	out, err := exec.Command("debugfs", "-R", "bmap "+path+" 0", img).Output()
+	if err != nil {
+		t.Fatalf("debugfs bmap %s: %v", path, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// A journal-less image with a file on it, in the state a reset leaves: the
+// bitmaps call the file's inode and block free and the superblock is unclean.
+func resetImage(t *testing.T) string {
+	img := journalTestImage(t, "-O", "^has_journal")
+	src := filepath.Join(t.TempDir(), "data")
+	os.WriteFile(src, []byte(strings.Repeat("x", 8192)), 0o644)
+	debugfsW(t, img, "write "+src+" data")
+	debugfsW(t, img, "freeb "+firstBlock(t, img, "data"))
+	debugfsW(t, img, "freei data")
+	debugfsW(t, img, "ssv state 0")
+	return img
+}
+
+// #1450: the stopped-sandbox case. Every stop kills the VM with its root
+// mounted, so a journal-less root is always unclean at its next cold boot.
+// Preen repairs the bitmaps, which makes it clean, so it then gets a journal.
+func TestRootfsPreenRepairsAnUncleanImageThenItGetsAJournal(t *testing.T) {
+	img := resetImage(t)
+	if out, err := exec.Command("e2fsck", "-fn", img).CombinedOutput(); err == nil {
+		t.Fatalf("fixture is not damaged: %s", out)
+	}
+	preenRootfs("sbx_test", img)
+	if !superblockOf(t, img).clean() {
+		t.Fatal("still unclean after preenRootfs")
+	}
+	ensureRootfsJournal("sbx_test", img)
+	if !superblockOf(t, img).hasJournal() {
+		t.Fatal("no journal after preen + ensureRootfsJournal")
+	}
+	if out, err := exec.Command("e2fsck", "-fn", img).CombinedOutput(); err != nil {
+		t.Fatalf("e2fsck after preen + journal: %v: %s", err, out)
+	}
+	if out, err := exec.Command("debugfs", "-R", "cat data", img).Output(); err != nil || len(out) != 8192 {
+		t.Fatalf("file lost by the repair: err=%v len=%d", err, len(out))
+	}
+}
+
+// Two files claiming one block: preen mode refuses to choose (exit 4). The
+// image keeps its damage and its unclean state, gets no journal, and the
+// boot goes ahead as before.
+func TestRootfsPreenLeavesDamageItMayNotRepair(t *testing.T) {
+	img := journalTestImage(t, "-O", "^has_journal")
+	src := filepath.Join(t.TempDir(), "data")
+	os.WriteFile(src, []byte(strings.Repeat("x", 8192)), 0o644)
+	debugfsW(t, img, "write "+src+" a")
+	debugfsW(t, img, "write "+src+" b")
+	debugfsW(t, img, "sif b block[0] "+firstBlock(t, img, "a"))
+	debugfsW(t, img, "ssv state 0")
+	preenRootfs("sbx_test", img)
+	if superblockOf(t, img).clean() {
+		t.Fatal("preen marked a multiply-claimed filesystem clean")
+	}
+	ensureRootfsJournal("sbx_test", img)
+	if superblockOf(t, img).hasJournal() {
+		t.Fatal("journaled a filesystem preen could not repair")
+	}
+}
+
+// The create hot path: a clean clone of a template is not checked at all.
+func TestRootfsPreenLeavesACleanImageAlone(t *testing.T) {
+	img := journalTestImage(t, "-O", "^has_journal")
+	before, _ := os.ReadFile(img)
+	preenRootfs("sbx_test", img)
+	if after, _ := os.ReadFile(img); string(after) != string(before) {
+		t.Fatal("preenRootfs wrote to a clean image")
 	}
 }

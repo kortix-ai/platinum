@@ -20,6 +20,11 @@ package main
 // restored from memory holds the old superblock and would write it back over
 // the new one; a filesystem left unclean may already have the damage above,
 // and allocating a journal from its bitmaps could hand out a live block.
+//
+// So an unclean filesystem is checked first (preenRootfs, #1450). Without
+// that, a journal-less disk never got its journal: every stop kills the VM
+// with the root mounted, so its next cold boot always saw it unclean, and the
+// kernel mounted it unchecked with whatever damage the last reset left.
 
 import (
 	"encoding/binary"
@@ -27,6 +32,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -45,6 +51,40 @@ func ensureRootfsJournal(sandboxID, img string) {
 		return
 	}
 	log.Printf("[host-agent] %s rootfs journal added (%s MB, %dms)", sandboxID, rootfsJournalMB, time.Since(t).Milliseconds())
+}
+
+// preenRootfs runs `e2fsck -p` on an unmounted root image whose superblock is
+// not clean, before its cold boot. A clean image costs one superblock read.
+// A journaled filesystem that went down mid-write stays clean (the kernel
+// sets needs_recovery instead) and the kernel replays its journal at mount.
+// -E no_optimize_extents: without it every check rewrites sound extent trees
+// and reports a repair (see fsckExt4). Exit 4 means preen mode refused to
+// repair without a person; the boot goes ahead unchecked, as it always did.
+// It never fails a boot.
+func preenRootfs(sandboxID, img string) {
+	sb, err := readExt4Superblock(img)
+	if err != nil || sb.clean() {
+		return
+	}
+	t := time.Now()
+	cmd := exec.Command("e2fsck", "-p", "-E", "no_optimize_extents", img)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	ms := time.Since(t).Milliseconds()
+	if cmd.ProcessState == nil {
+		log.Printf("[host-agent] %s rootfs preen: e2fsck did not run: %v (booting unchecked)", sandboxID, err)
+		return
+	}
+	said := strings.Join(strings.Fields(truncateBytes(out, 400)), " ")
+	switch code := cmd.ProcessState.ExitCode(); code {
+	case 0:
+		log.Printf("[host-agent] %s rootfs preen: unclean filesystem checked, no errors (%dms)", sandboxID, ms)
+	case 1, 2:
+		log.Printf("[host-agent] %s rootfs preen: e2fsck repaired the filesystem (%dms): %s", sandboxID, ms, said)
+	default:
+		log.Printf("[host-agent] WARN %s rootfs preen: e2fsck exit=%d, damage needs a manual e2fsck (%dms, booting unchecked): %s",
+			sandboxID, code, ms, said)
+	}
 }
 
 type ext4Superblock []byte
