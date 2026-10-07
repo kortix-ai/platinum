@@ -5,7 +5,7 @@
  * is the normal state while a price is being trialled — collapsing them into
  * one "cost" would make a dry run indistinguishable from a real charge.
  */
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 
 export type VolumeUsageRow = {
@@ -66,21 +66,115 @@ export async function getVolumeUsage(
     days: Number(r.days ?? 0),
   }));
 
-  // Totals come from the same query result, so a truncated `resources` list can
-  // never disagree with the totals shown beside it.
-  const byKind = new Map<string, { resource_kind: string; gib_hours: number; metered_micros: number; debited_micros: number }>();
-  for (const r of resources) {
-    const k = byKind.get(r.resource_kind) ?? { resource_kind: r.resource_kind, gib_hours: 0, metered_micros: 0, debited_micros: 0 };
-    k.gib_hours += r.gib_hours; k.metered_micros += r.metered_micros; k.debited_micros += r.debited_micros;
-    byKind.set(r.resource_kind, k);
-  }
+  // Totals are over EVERY row in the window, not the LIMITed page above: a
+  // truncated `resources` list must never shrink the org's total.
+  const kinds = await db.execute(sql`
+    SELECT resource_kind,
+           SUM(gib_hours)::float8      AS gib_hours,
+           SUM(amount_micros)::bigint  AS metered_micros,
+           SUM(debited_micros)::bigint AS debited_micros
+      FROM volume_billing_usage
+     WHERE org_id = ${orgId} AND usage_day >= ${from} AND usage_day <= ${to}
+     GROUP BY resource_kind
+  `) as any[];
+  const byKind = kinds.map((k) => ({
+    resource_kind: k.resource_kind,
+    gib_hours: Number(k.gib_hours ?? 0),
+    metered_micros: Number(k.metered_micros ?? 0),
+    debited_micros: Number(k.debited_micros ?? 0),
+  }));
   return {
     from_day: resources.length ? from : null,
     to_day: resources.length ? to : null,
-    total_gib_hours: resources.reduce((a, r) => a + r.gib_hours, 0),
-    total_metered_micros: resources.reduce((a, r) => a + r.metered_micros, 0),
-    total_debited_micros: resources.reduce((a, r) => a + r.debited_micros, 0),
-    by_kind: [...byKind.values()].sort((a, b) => b.metered_micros - a.metered_micros),
+    total_gib_hours: byKind.reduce((a, k) => a + k.gib_hours, 0),
+    total_metered_micros: byKind.reduce((a, k) => a + k.metered_micros, 0),
+    total_debited_micros: byKind.reduce((a, k) => a + k.debited_micros, 0),
+    by_kind: byKind.sort((a, b) => b.metered_micros - a.metered_micros),
     resources,
   };
+}
+
+// ── volume spend for the org-wide usage readers ──────────────────────────
+// billing.ts's getOrgUsage / getOrgPeriodUsage / getOrgUsageSeries add these to
+// what the sandbox meters report, so "spent", the usage chart, cost by resource
+// and the org spend limit all see volumes. METERED, like the sandbox rows those
+// readers sum: what was debited is the ledger's business, not the report's.
+// Volumes have no member attribution, so per-member caps never see them.
+
+type Ex = { execute: (q: any) => Promise<any> };
+
+/** The by_event key a volume kind reports under, beside "sandbox.uptime/cpu". */
+export const volumeUsageKey = (kind: string) => `volume.storage/${kind}`;
+
+export type VolumeSpend = { resource_kind: string; gib_hours: number; micros: number; days: number };
+
+const spendRows = (rows: any[]): VolumeSpend[] => rows.map((r) => ({
+  resource_kind: r.resource_kind,
+  gib_hours: Number(r.gib_hours ?? 0),
+  micros: Number(r.micros ?? 0),
+  days: Number(r.days ?? 0),
+}));
+
+/**
+ * One UTC month, EXACT: a receipt is one UTC day, so a month is a whole set of
+ * them and the sum needs no apportioning. The spend-limit read.
+ */
+export async function volumePeriodSpend(orgId: string, periodStartMs: number, ex: Ex = db): Promise<VolumeSpend[]> {
+  const d = new Date(periodStartMs);
+  const from = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+  const to = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+  return spendRows(await ex.execute(sql`
+    SELECT resource_kind, SUM(gib_hours)::float8 AS gib_hours, SUM(amount_micros)::float8 AS micros, COUNT(*)::int AS days
+      FROM volume_billing_usage
+     WHERE org_id = ${orgId} AND usage_day >= ${from} AND usage_day < ${to}
+     GROUP BY resource_kind
+  `) as any[]);
+}
+
+/** Share of a receipt's settled span that lies at or after `from`. */
+const tail = (from: SQL) => sql`CASE WHEN u.started_at >= ${from} THEN 1
+       ELSE EXTRACT(EPOCH FROM (u.settled_through - ${from}))::numeric
+            / NULLIF(EXTRACT(EPOCH FROM (u.settled_through - u.started_at))::numeric, 0) END`;
+
+/** Since `sinceMs` up to now, the day the window opens on apportioned by its settled span. */
+export async function volumeWindowSpend(orgId: string, sinceMs: number, ex: Ex = db): Promise<VolumeSpend[]> {
+  const from = sql`${new Date(sinceMs).toISOString()}::timestamptz`;
+  return spendRows(await ex.execute(sql`
+    SELECT resource_kind,
+           SUM(u.gib_hours * ${tail(from)})::float8     AS gib_hours,
+           SUM(u.amount_micros * ${tail(from)})::float8 AS micros,
+           COUNT(*)::int                                AS days
+      FROM volume_billing_usage u
+     WHERE u.org_id = ${orgId} AND u.usage_day >= ${utcDay(sinceMs)} AND u.settled_through > ${from}
+     GROUP BY resource_kind
+  `) as any[]);
+}
+
+/**
+ * Metered volume µ$ per UTC bucket from `sinceMs`, each receipt spread evenly
+ * over its settled span. Keyed by the bucket's ISO start, the series reader's
+ * own key.
+ */
+export async function volumeSeriesSpend(orgId: string, sinceMs: number, step: 'hour' | 'day', ex: Ex = db): Promise<Map<string, number>> {
+  const from = sql`${new Date(sinceMs).toISOString()}::timestamptz`;
+  const iv = sql.raw(step === 'hour' ? `interval '1 hour'` : `interval '1 day'`);
+  // The walk is in plain UTC timestamps (see usageSeries): a timestamptz plus
+  // an interval is DST-aware in the session zone.
+  const bstart = sql`(b.bucket_utc AT TIME ZONE 'UTC')`;
+  const bend = sql`((b.bucket_utc + ${iv}) AT TIME ZONE 'UTC')`;
+  const rows = await ex.execute(sql`
+    SELECT to_char(b.bucket_utc, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
+           SUM(u.amount_micros
+               * EXTRACT(EPOCH FROM (LEAST(u.settled_through, ${bend}) - GREATEST(u.started_at, ${bstart}, ${from})))::numeric
+               / EXTRACT(EPOCH FROM (u.settled_through - u.started_at))::numeric)::float8 AS micros
+      FROM volume_billing_usage u
+      CROSS JOIN LATERAL generate_series(
+             date_trunc(${step}, GREATEST(u.started_at, ${from}) AT TIME ZONE 'UTC'),
+             u.settled_through AT TIME ZONE 'UTC', ${iv}) AS b(bucket_utc)
+     WHERE u.org_id = ${orgId} AND u.usage_day >= ${utcDay(sinceMs)}
+       AND u.settled_through > ${from} AND u.settled_through > u.started_at
+       AND ${bstart} < u.settled_through
+     GROUP BY 1
+  `) as any[];
+  return new Map(rows.map((r) => [new Date(r.bucket).toISOString(), Number(r.micros ?? 0)]));
 }

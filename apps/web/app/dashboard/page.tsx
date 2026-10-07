@@ -4724,6 +4724,9 @@ const LEDGER_TYPE_LABEL = {
   purchase: 'Credit purchase', topup: 'Auto top-up', usage: 'Sandbox usage', grant: 'Free credits',
   promotion: 'Promo code', admin_adjustment: 'Account adjustment', refund: 'Refund', dispute: 'Payment dispute',
 };
+// A usage debit names the meter it settles; volumes are debited apart from sandboxes.
+const ledgerLabel = (r) => r.type === 'usage' && r.meter === 'volume_storage'
+  ? 'Volume storage' : (LEDGER_TYPE_LABEL[r.type] || 'Other');
 const fmtLedgerWhen = (v) => {
   const ms = parseTsMs(v);
   if (!Number.isFinite(ms)) return '—';
@@ -4798,7 +4801,7 @@ function LedgerPanel({ api, authedAt, reloadKey }) {
                   h('tbody', { className: 'divide-y divide-zinc-900' },
                     list.map(r => h('tr', { key: r.id },
                       h('td', { className: 'text-zinc-400 text-[12px] whitespace-nowrap' }, fmtLedgerWhen(r.created_at)),
-                      h('td', { className: 'text-zinc-300 text-[13px] whitespace-nowrap' }, LEDGER_TYPE_LABEL[r.type] || 'Other'),
+                      h('td', { className: 'text-zinc-300 text-[13px] whitespace-nowrap' }, ledgerLabel(r)),
                       h('td', { className: 'text-right tabular-nums whitespace-nowrap ' + (Number(r.amount_usd) >= 0 ? 'text-emerald-400' : 'text-zinc-300') },
                         fmtLedgerUsd(r.amount_usd, r.type)),
                       h('td', { className: 'text-right tabular-nums whitespace-nowrap text-zinc-500' },
@@ -6460,6 +6463,9 @@ const USAGE_RESOURCES = [
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
+  // Volume lines already carry GiB-hours.
+  { match: k => k === 'volume.storage/volume',          label: 'Volumes',          unit: 'GiB-hours', qty: u => u },
+  { match: k => k === 'volume.storage/volume_snapshot', label: 'Volume snapshots', unit: 'GiB-hours', qty: u => u },
 ];
 // Anything newer than this map still shows, named from its event, never as a raw key.
 const usageResourceOf = (k) => USAGE_RESOURCES.find(r => r.match(k)) || {

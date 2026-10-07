@@ -7,7 +7,7 @@
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 
 const ACTOR = 'volumeBilling.int';
@@ -18,7 +18,10 @@ const VOLS: string[] = [];
 const RUN = `${process.pid}_${Date.now().toString(36)}`;
 let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_RESUME_AT, K.COMPACT_READ_FROM, K.STORAGE_PRICE,
-                  K.BILL_STORAGE, K.BILLING_ENFORCED, 'billing.max_arrears_secs'] as const;
+                  K.BILL_STORAGE, K.BILLING_ENFORCED, 'billing.max_arrears_secs',
+                  K.BILL_VOLUMES, K.VOLUME_PRICE, K.ENFORCE_ORG_ALLOWLIST] as const;
+const GIB = 1024 ** 3;
+const HOUR = 3_600_000;
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -107,4 +110,65 @@ dbTest('a root-volume sandbox is not billed for disk_gb: the volume meter owns i
   });
   expect(res.storageSecs).toBeGreaterThan(0);
   expect(await storageRows(gone)).toBe(0);
+}, 60_000);
+
+/**
+ * Meter and DEBIT a 2 GiB volume for two hours at $1 per GiB-hour, through the
+ * real settlement. Returns the volume id and what its receipts metered.
+ */
+async function meteredVolume(): Promise<{ vol: string; micros: number }> {
+  const { sampleVolumeBilling } = await import('./volumeMetering');
+  await setConfig(K.BILL_VOLUMES, true, ACTOR);
+  await setConfig(K.VOLUME_PRICE, 1_000_000, ACTOR);
+  await setConfig(K.ENFORCE_ORG_ALLOWLIST, [], ACTOR);
+  await setConfig(K.BILLING_ENFORCED, true, ACTOR);
+  await loadConfig();
+  const vol = `vol_vb_${RUN}_${VOLS.length}`;
+  VOLS.push(vol);
+  await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes)
+            VALUES (${vol}, ${ORG}, ${'data-' + vol.slice(-12)}, 10, 'available', 'vol', 'vold', ${2 * GIB})`;
+  // Settle two hours ahead rather than backdating: the meter never bills
+  // before the epoch that turned it on.
+  for (let i = 0; i < 3; i++) await sampleVolumeBilling({ now: new Date(Date.now() + 2 * HOUR) });
+  const [r] = await pg!`SELECT COALESCE(SUM(amount_micros), 0)::bigint AS m FROM volume_billing_usage WHERE resource_id = ${vol}` as any[];
+  return { vol, micros: Number(r.m) };
+}
+
+dbTest('volume spend counts in the org usage readers, the org spend limit and the activity list', async () => {
+  const { getOrgUsage, getOrgPeriodUsage, getOrgUsageSeries } = await import('./billing');
+  const { getUsageLimits } = await import('./spendLimits');
+  const { getLedger } = await import('./credits');
+  const { getVolumeUsage } = await import('./volumeMeteringUsage');
+  await makeCreditAccount(pg!, ORG, 100_000_000);
+  const { micros } = await meteredVolume();
+  // 2 GiB x 2 h x $1, give or take the settlement's millisecond edges.
+  expect(Math.abs(micros - 4_000_000)).toBeLessThan(10_000);
+
+  const monthStart = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1);
+  const [inMonth] = await pg!`SELECT COALESCE(SUM(amount_micros), 0)::bigint AS m FROM volume_billing_usage
+                               WHERE org_id = ${ORG} AND usage_day >= ${new Date(monthStart).toISOString().slice(0, 10)}` as any[];
+  const period = await getOrgPeriodUsage(ORG, monthStart);
+  expect(period.by_event['volume.storage/volume'].micros).toBe(Number(inMonth.m));
+  // The first test's stopped sandbox metered some disk in this org too.
+  const sandboxMicros = Object.entries(period.by_event)
+    .filter(([k]) => k.startsWith('sandbox.')).reduce((a, [, v]: any) => a + v.micros, 0);
+  expect(period.total_micros).toBeCloseTo(sandboxMicros + Number(inMonth.m), 6);
+  // The org cap reads the same number.
+  expect((await getUsageLimits(ORG)).periodSpendMicros).toBe(Math.round(period.total_micros));
+
+  const window = await getOrgUsage(ORG, Date.now() - 30 * 86_400_000);
+  expect(window.by_event['volume.storage/volume'].micros).toBeCloseTo(micros, 3);
+  expect(window.by_event['volume.storage/volume'].units).toBeCloseTo(4, 2);
+  const series = await getOrgUsageSeries(ORG, Date.now() - 86_400_000, 'hour');
+  const charted = series.points.reduce((a: number, p: any) => a + p.cost_usd, 0);
+  expect(Math.abs(charted * 1e6 - (micros + sandboxMicros))).toBeLessThan(10);
+
+  // A second, smaller resource and a page of one: totals still cover both.
+  const vols = await getVolumeUsage(ORG, { limit: 1, untilMs: Date.now() + 2 * 86_400_000 });
+  expect(vols.resources.length).toBe(1);
+  expect(vols.total_metered_micros).toBe(micros);
+
+  const ledger = await getLedger(ORG, 10, { types: ['usage'] });
+  expect(ledger.length).toBeGreaterThan(0);
+  expect(ledger.every((r) => r.meter === 'volume_storage')).toBe(true);
 }, 60_000);

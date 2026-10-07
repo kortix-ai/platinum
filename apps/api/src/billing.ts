@@ -34,6 +34,7 @@ import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFina
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
 import { sampleVolumeBilling } from './volumeMetering';
+import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
@@ -1546,8 +1547,19 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
     out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
     out.total_micros += Number(r.micros_total ?? 0);
   }
+  addVolumeSpend(out, await volumeWindowSpend(orgId, since.getTime(), ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
+}
+
+// Volumes keep their own receipts (volumeMetering.ts) and never write
+// usage_events, so the org readers add them as their own resource lines:
+// `units` is GiB-hours, `rows` is receipt-days.
+function addVolumeSpend(out: { by_event: Record<string, any>; total_micros: number }, spend: VolumeSpend[]): void {
+  for (const v of spend) {
+    out.by_event[volumeUsageKey(v.resource_kind)] = { units: v.gib_hours, micros: v.micros, rows: v.days };
+    out.total_micros += v.micros;
+  }
 }
 
 // EXACT period-to-date usage — the enforcement/invoice counterpart of
@@ -1577,6 +1589,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
     out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
     out.total_micros += Number(r.micros_total ?? 0);
   }
+  addVolumeSpend(out, await volumePeriodSpend(orgId, periodStartMs, ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
 }
@@ -1738,15 +1751,23 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
      GROUP BY 1
      ORDER BY 1
   `);
-  return {
-    since: since.toISOString(),
-    bucket: b,
-    points: (rows as any[]).map((r) => ({
-      bucket: new Date(r.bucket).toISOString(),
+  // Volume cost joins the cost line only; it has no cpu/ram/request shape.
+  const vols = await volumeSeriesSpend(orgId, since.getTime(), b);
+  const points = (rows as any[]).map((r) => {
+    const bucketIso = new Date(r.bucket).toISOString();
+    const micros = Number(r.micros ?? 0) + (vols.get(bucketIso) ?? 0);
+    vols.delete(bucketIso);
+    return {
+      bucket: bucketIso,
       cpu_seconds: Number(r.cpu_seconds ?? 0),
       ram_gib_seconds: +Number(r.ram_gib_seconds ?? 0).toFixed(2),
       requests: Number(r.requests ?? 0),
-      cost_usd: +(Number(r.micros ?? 0) / 1_000_000).toFixed(6),
-    })),
-  };
+      cost_usd: +(micros / 1_000_000).toFixed(6),
+    };
+  });
+  for (const [bucketIso, micros] of vols) {
+    points.push({ bucket: bucketIso, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, cost_usd: +(micros / 1_000_000).toFixed(6) });
+  }
+  points.sort((x, y) => x.bucket.localeCompare(y.bucket));
+  return { since: since.toISOString(), bucket: b, points };
 }

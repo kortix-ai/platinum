@@ -345,7 +345,7 @@ export async function getLedger(
     : sql``;
   const rows = await db.execute(sql`
     SELECT id, amount_micros, balance_after_micros, type, description, reason,
-           external_ref, created_at
+           external_ref, created_at, metadata->>'meter' AS meter
       FROM credit_ledger
      WHERE org_id = ${orgId} ${typeFilter}
      ORDER BY created_at DESC, id DESC
@@ -361,6 +361,9 @@ export async function getLedger(
     description: r.description,
     reason: r.reason ?? null,
     external_ref: r.external_ref ?? null,
+    // Which meter a usage debit settles ('volume_storage' for volumes); null
+    // for sandbox usage and every other type.
+    meter: r.meter ?? null,
     created_at: r.created_at,
   }));
 }
