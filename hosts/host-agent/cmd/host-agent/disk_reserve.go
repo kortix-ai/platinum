@@ -195,10 +195,12 @@ func stopSnapshotReserveRefusal(ramMb int) string {
 }
 
 // reserveGuardLoop runs in the agent (not vold). Past the volume-cache line it
-// drops the volume block cache entirely (volumes yield first); on entering the
-// core reserve it also starts the reclaim valve now instead of on the valve's
-// 90 s tick. The valve has its own TryLock, so this never piles a second
-// reclaim on a running one.
+// evicts the volume block cache, coldest first, by just enough to put the disk
+// back above that line plus 1% of the disk (the hysteresis that keeps it from
+// re-crossing on the next block). Volumes yield first: this runs before the
+// core reserve is reached. Entering the core reserve also starts the reclaim
+// valve at once instead of on its 90 s tick; the valve has its own TryLock, so
+// this never piles a second reclaim on a running one.
 func reserveGuardLoop() {
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
@@ -207,24 +209,43 @@ func reserveGuardLoop() {
 		inside := dataDiskInReserve()
 		entered := inside && !wasInside
 		wasInside = inside
-		if !volumeYield.insideLine() {
-			continue
-		}
-		if c := volClient(); c != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			freed, err := c.EvictL1(ctx, 0)
-			cancel()
-			if err != nil {
-				log.Printf("[disk-reserve] volume block cache eviction: %v", err)
-			} else if freed > 0 {
-				log.Printf("[disk-reserve] past the volume-cache line: dropped the volume block cache (%d MiB)", freed>>20)
-			}
+		if volumeYield.insideLine() {
+			volYieldToLine()
 		}
 		// Once per entry: the valve then keeps its own 90 s cadence, and a
 		// back-to-back cas-gc walk every 10 s would cost more than it frees.
 		if entered {
 			reclaimUnderDiskPressure()
 		}
+	}
+}
+
+// volYieldToLine shrinks the volume block cache so the disk is back above the
+// volume-cache line with a 1% margin.
+func volYieldToLine() {
+	c := volClient()
+	if c == nil {
+		return
+	}
+	avail, total, ok := dataDiskStatfs()
+	if !ok {
+		return
+	}
+	need := volumeCacheReserveBytes(total) + total/100 - avail
+	if need <= 0 {
+		return
+	}
+	target := max(volL1Bytes.Load()-need, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	freed, err := c.EvictL1(ctx, target)
+	if err != nil {
+		log.Printf("[disk-reserve] volume block cache eviction: %v", err)
+		return
+	}
+	if freed > 0 {
+		volL1Bytes.Add(-freed)
+		log.Printf("[disk-reserve] past the volume-cache line: evicted %d MiB of volume block cache (needed %d MiB, cache now ~%d MiB)", freed>>20, need>>20, target>>20)
 	}
 }
 
