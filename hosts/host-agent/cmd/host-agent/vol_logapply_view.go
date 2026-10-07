@@ -272,15 +272,38 @@ func volLogOverBase(e *volLogEff, cur string, known bool, local volLocal) (apply
 	return true, false
 }
 
+// volViewMoveSources turns a run of moves and folder ops into what a view
+// applies of it: the removal of each moved file's source, based on the
+// version the move took from there. skipped counts the rest.
+func volViewMoveSources(ns []*volLogEff) (srcs []*volLogEff, skipped int) {
+	for _, e := range ns {
+		if e.Op == "mv" && e.SrcPath != "" && e.SrcBaseVid != "" && volimg.ValidIndexPath(e.SrcPath) && !volLogNeverFast(e.SrcPath) {
+			srcs = append(srcs, &volLogEff{volLogEntry: volLogEntry{Seq: e.Seq, Path: e.SrcPath, Op: "del", BaseVid: e.SrcBaseVid, At: e.At},
+				bases: map[string]bool{e.SrcBaseVid: true}, last: e.last})
+		} else {
+			skipped++
+		}
+	}
+	return srcs, skipped
+}
+
 // stepView applies one batch to a read-only view under the mount's file
 // gate: step's guarded removals and staged copies, with the records kept by
 // volViewLogRecord instead of adopted.
 func (a *volLogApplier) stepView(ctx context.Context, s volLogStep) error {
 	if s.ns != nil {
-		// Moves and folder ops: the catch-up brings them. An entry after one
-		// that depends on it finds its base missing here and waits too.
-		a.n["skipped"] += len(s.ns)
-		return nil
+		// Folder ops, and where a moved file went: the catch-up brings them.
+		// An entry after one that depends on it finds its base missing here
+		// and waits too. Where a moved file was is removed now (guarded,
+		// recorded like any removal): nothing else ever removes it from a
+		// view whose head never held it (a put and its move folded into one
+		// merge), so left to the catch-up it stayed for good.
+		srcs, skipped := volViewMoveSources(s.ns)
+		a.n["skipped"] += skipped
+		if len(srcs) == 0 {
+			return nil
+		}
+		s = volLogStep{dels: srcs}
 	}
 	puts := a.prepare(ctx, s.puts)
 	var paths []string
@@ -419,6 +442,15 @@ func (a *volLogApplier) stepView(ctx context.Context, s volLogStep) error {
 		}
 	}
 	return nil
+}
+
+// volViewLogPending: mountID is a read-only view this process applies the
+// log to, with records still to settle.
+func volViewLogPending(mountID string) bool {
+	volViewLogMu.Lock()
+	_, view := volViewLogs[mountID]
+	volViewLogMu.Unlock()
+	return view && volViewLogOwes(mountID)
 }
 
 // volViewLogOwes: the view has log records still to settle.

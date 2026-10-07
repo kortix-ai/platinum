@@ -151,3 +151,31 @@ func TestVolViewLogHoldsBackThenConverges(t *testing.T) {
 		t.Fatal("an older generation's read reset the view's state")
 	}
 }
+
+// A file the log put on a view and its writer then moved away (the put and
+// the move folded into one merge, so head never held it): the view removes
+// the source on the move, guarded by the version the move took from it, and
+// never one the view holds at another version.
+func TestVolViewLogMoveRemovesItsSource(t *testing.T) {
+	ctx := context.Background()
+	const mountID = "mnt_viewlog_mv"
+	v1, v2 := viewTestVid(1), viewTestVid(2)
+	shown := viewTestIndex(t, volimg.NewMemStore(), map[string][16]byte{"keep": v1})
+	logged := volLocal{exists: true, size: 1, ino: 99, mtimeNs: 5, raw: "1|99|regular file|y"}
+	done := map[string]volSyncedFile{"w/a": {vid: v2, raw: logged.raw}}
+	mv := &volLogEff{volLogEntry: volLogEntry{Seq: 7, Path: "w/b", Op: "mv", SrcPath: "w/a", SrcBaseVid: volimg.VidString(v2)}}
+	mkdir := &volLogEff{volLogEntry: volLogEntry{Seq: 8, Path: "w/d", Op: "mkdir"}}
+	srcs, skipped := volViewMoveSources([]*volLogEff{mv, mkdir})
+	if len(srcs) != 1 || skipped != 1 || srcs[0].Path != "w/a" || srcs[0].Op != "del" {
+		t.Fatalf("move sources = %+v (skipped %d), want the removal of w/a", srcs, skipped)
+	}
+	cur, known := volLogCurOf(ctx, mountID, shown, done, "w/a", logged)
+	if apply, _ := volLogOverBase(srcs[0], cur, known, logged); !apply {
+		t.Fatalf("the view holds the log's copy of w/a (cur %q known %v) but the move does not remove it", cur, known)
+	}
+	other := volLocal{exists: true, size: 1, ino: 5, mtimeNs: 9, raw: "1|5|regular file|z"}
+	cur, known = volLogCurOf(ctx, mountID, shown, done, "w/a", other)
+	if apply, _ := volLogOverBase(srcs[0], cur, known, other); apply {
+		t.Fatal("the move removed a source the view holds at another version")
+	}
+}

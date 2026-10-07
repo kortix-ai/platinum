@@ -151,6 +151,12 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		return map[string]any{"skipped": "mount_ended"}, nil
 	}
 	behind = err == nil && res["behind"] != nil
+	if err != nil && volViewLogPending(p.MountID) {
+		// A read-only view still owes paths the log recorded: nothing but
+		// its own catch-ups settles them (head may never move again), so a
+		// failed one is retried like one that came back behind.
+		behind = true
+	}
 	if errors.Is(err, errVolSyncUnsettled) {
 		// The mount's own commit is still merging. When it lands the head
 		// moves and the CP sends this mount another sync (and the minute
