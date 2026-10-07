@@ -125,3 +125,15 @@ func TestModprobeWithoutTheModuleDisk(t *testing.T) {
 		t.Fatalf("rc = %d, want 1", rc)
 	}
 }
+
+// The template's own tree is the upper layer, so its files win and writes
+// (depmod, dpkg) land on the root disk; a read-only root still shows both.
+func TestModuleOverlayKeepsTheTemplateTreeOnTop(t *testing.T) {
+	dir, work := "/lib/modules/6.8.0-88-generic", "/lib/modules/.pt-kmod-work"
+	if got, want := moduleOverlayOpts(dir, work, false), "lowerdir=/lib/modules/.pt-kmod,upperdir="+dir+",workdir="+work; got != want {
+		t.Errorf("rw opts = %q, want %q", got, want)
+	}
+	if got, want := moduleOverlayOpts(dir, work, true), "lowerdir="+dir+":/lib/modules/.pt-kmod"; got != want {
+		t.Errorf("ro opts = %q, want %q", got, want)
+	}
+}

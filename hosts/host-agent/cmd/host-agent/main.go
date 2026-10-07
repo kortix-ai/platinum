@@ -5499,6 +5499,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// by the boot-watchdog below) and a rare recoverable panic self-heals.
 		// Behaviour-only — does NOT change MMIO/PCI layout, so the snapshot-restore
 		// determinism guaranteed by max_phys_bits/clocksource is untouched.
+		// guestSysctlArgs: the kernel limits a normal VM has (guest_baseline.go),
+		// behaviour-only as well.
 		// quiet loglevel=1: the guest formats every printk and writes it to the
 		// 8250 UART. Measured on prod (2026-07-25), boot stalls 146ms at the line
 		// right after `printk: legacy console [ttyS0] enabled` and keeps paying
@@ -5507,7 +5509,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
-		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestCmdlineExtra(),
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestSysctlArgs()+guestCmdlineExtra(),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -7221,6 +7223,7 @@ func markBootReady(sandboxID string) {
 		// answered. Finish that deferred public-trust install after readiness;
 		// secretsHealthy keeps the lease fail-closed while caPending is true.
 		go syncGuestCA(sandboxID)
+		go applyGuestBaseline(sandboxID) // guest_baseline.go
 	}
 }
 

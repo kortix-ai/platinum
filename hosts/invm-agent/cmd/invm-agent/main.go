@@ -289,6 +289,7 @@ func coldListen() net.Listener {
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
 	// pre-decompressed to plain .ko by template-from-docker.sh).
 	loadKernelModules()
+	openFuseDevice()
 	// Bring up eth0 from the kernel cmdline if pt-init's userland tools
 	// (ip / pt-ip / python) all failed — slim images ship none of them.
 	// Native netlink, idempotent (no-op when an IPv4 is already present).
@@ -373,6 +374,15 @@ func loadKernelModules() {
 			// (e.g. ENOEXEC means we got a .ko.zst that wasn't pre-decompressed).
 			log.Printf("[invm-agent] init_module %s: %v", p, errno)
 		}
+	}
+}
+
+// openFuseDevice gives /dev/fuse the 0666 udev gives it on every distribution;
+// devtmpfs creates it 0600, so a non-root user could not mount FUSE (sshfs,
+// rclone mount, AppImage). Only a node still at the devtmpfs mode is touched.
+func openFuseDevice() {
+	if st, err := os.Stat("/dev/fuse"); err == nil && st.Mode()&os.ModeCharDevice != 0 && st.Mode().Perm() == 0o600 {
+		_ = os.Chmod("/dev/fuse", 0o666)
 	}
 }
 

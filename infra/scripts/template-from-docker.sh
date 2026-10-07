@@ -891,6 +891,57 @@ grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "12
 nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
 AGENT_PID=$!
 
+# The host's module disk, when attached: the agent shows its module tree under
+# /lib/modules/<kver> and makes pt-modprobe the kernel's loader, setting
+# kernel.modprobe last (invm-agent modprobe.go). Wait for that, at most 3 s,
+# so the entrypoint's own `modprobe` and everything below can load any module.
+for _s in /sys/block/vd*/serial; do
+  [ "$(cat "$_s" 2>/dev/null)" = pt-kmod ] || continue
+  _i=0
+  while [ "$(cat /proc/sys/kernel/modprobe 2>/dev/null)" != /usr/local/bin/pt-modprobe ] && [ "$_i" -lt 150 ]; do
+    sleep 0.02; _i=$((_i + 1))
+  done
+done
+# modules-load.d, which systemd-modules-load reads before sysctl.d: a
+# Kubernetes node lists br_netfilter there and sets net.bridge.* in sysctl.d.
+if [ "$(cat /proc/sys/kernel/modprobe 2>/dev/null)" = /usr/local/bin/pt-modprobe ]; then
+  cat /etc/modules-load.d/*.conf /run/modules-load.d/*.conf /usr/lib/modules-load.d/*.conf 2>/dev/null \
+    | sed 's/[#;].*//' | while read -r _m _rest; do [ -n "$_m" ] && /usr/local/bin/pt-modprobe -q "$_m"; done
+fi
+# >>> pt-vm-baseline — keep byte-identical in build-guest-rootfs.sh and
+# template-from-docker.sh (infra/test/guest-vm-baseline.test.sh enforces it).
+#
+# What systemd and udev do on a normal VM before its services start
+# (platinum#1444). The host puts the kernel's limits on its command line
+# (host-agent guest_baseline.go); the image's sysctl.d still wins, as on any VM.
+#
+# binfmt_misc, which systemd mounts: multi-arch builds and emulation (docker
+# buildx --platform, qemu-user-static). Without the module in the template,
+# the kernel loads it through the module disk's loader.
+pt_r=${PT_VM_ROOT:-}
+mount -t binfmt_misc binfmt_misc "$pt_r/proc/sys/fs/binfmt_misc" 2>/dev/null
+# The image's sysctl.d: procps `sysctl --system`, or, for a busybox sysctl,
+# which has no --system, the same files in the same order (a name in /etc
+# hides the same name further down; files sorted by name; sysctl.conf last).
+# kernel.panic is the host's, so it is put back: it reboots a panicked guest
+# into the host's boot watchdog, and alpine's 00-alpine.conf would make the
+# guest wait 120 s first.
+pt_panic=$(cat "$pt_r/proc/sys/kernel/panic" 2>/dev/null)
+if sysctl --help 2>&1 | grep -q -- --system; then
+  sysctl -q --system >/dev/null 2>&1
+elif command -v sysctl >/dev/null 2>&1; then
+  for _f in $(for _d in /etc/sysctl.d /run/sysctl.d /usr/local/lib/sysctl.d /usr/lib/sysctl.d /lib/sysctl.d; do
+                ls "$pt_r$_d"/*.conf 2>/dev/null
+              done | awk -F/ '!seen[$NF]++ {print $NF "\t" $0}' | LC_ALL=C sort | cut -f2) "$pt_r/etc/sysctl.conf"; do
+    [ -f "$_f" ] && sysctl -q -p "$_f" >/dev/null 2>&1
+  done
+fi
+[ -n "$pt_panic" ] && echo "$pt_panic" > "$pt_r/proc/sys/kernel/panic" 2>/dev/null
+# /dev/fuse: devtmpfs creates it 0600 and udev makes it 0666, so a non-root
+# user can mount FUSE (sshfs, rclone mount, AppImage).
+[ -e "$pt_r/dev/fuse" ] && chmod 0666 "$pt_r/dev/fuse" 2>/dev/null
+# <<< pt-vm-baseline
+
 # Launch the image's baked entrypoint (if any) as a SUPERVISED CHILD — never as
 # PID 1. The old code did `exec /sbin/pt-app`, handing PID 1 to the image CMD.
 # That's fatal for the common case: base images (python, bun, node, debian,

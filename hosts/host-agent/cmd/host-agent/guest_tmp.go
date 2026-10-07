@@ -62,8 +62,9 @@ func guestTmpMigrateChanged(out string) bool {
 	return strings.Contains(out, "pt-init: patched") || strings.Contains(out, "sweeper: swept now")
 }
 
-// migrateAllGuestsTmp runs migrateGuestTmp once for every local guest, so a
-// host agent deployed onto a host with running guests converges them too.
+// migrateAllGuestsTmp runs migrateGuestTmp and applyGuestBaseline once for
+// every local guest, so a host agent deployed onto a host with running guests
+// converges them too.
 func migrateAllGuestsTmp() {
 	vmsMu.Lock()
 	ids := make([]string, 0, len(vms))
@@ -73,5 +74,6 @@ func migrateAllGuestsTmp() {
 	vmsMu.Unlock()
 	for _, id := range ids {
 		go migrateGuestTmp(id)
+		go applyGuestBaseline(id)
 	}
 }
