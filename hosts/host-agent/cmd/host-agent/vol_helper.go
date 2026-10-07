@@ -223,6 +223,7 @@ func volGuestDataMount(mountPath string) bool {
 // volStartup runs before command polling: it brings up the daemon (which
 // recovers every device) and the helper sockets of running VMs with mounts.
 func volStartup(ctx context.Context) {
+	volSeedKnownFromDisk()
 	volGatewayInit()
 	startVolSupervisor(ctx)
 	if volClient() == nil {
@@ -239,6 +240,7 @@ func volStartup(ctx context.Context) {
 		volViewLogSweep(all)
 	}
 	for _, m := range all {
+		volNoteSandbox(m.SandboxID)
 		if m.Closed {
 			continue
 		}

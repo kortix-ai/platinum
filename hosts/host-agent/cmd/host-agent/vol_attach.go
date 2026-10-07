@@ -77,6 +77,7 @@ func volPrepareBoot(ctx context.Context, sandboxID string, mounts []vold.VolMoun
 	if c == nil {
 		return errVolUnavailable
 	}
+	volNoteSandbox(sandboxID)
 	disks := make([]volBootDisk, 0, len(mounts))
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volPrepareBoot mounts=%d%s", sandboxID, len(mounts), steps) }()
@@ -617,6 +618,7 @@ func volCmdMount(ctx context.Context, payload json.RawMessage) (any, error) {
 	}
 	steps := newVolSteps()
 	defer func() { log.Printf("[perf] %s volume.mount %s%s", p.SandboxID, p.Mount.MountID, steps) }()
+	volNoteSandbox(p.SandboxID)
 	mi, err := c.Open(ctx, volSpec(p.SandboxID, p.Mount))
 	steps.mark("open")
 	if err != nil {
@@ -974,6 +976,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	next := vold.VolMount{MountID: mountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
 		ReadOnly: mi.ReadOnly, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
 		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.ReadOnly && (mi.View || view), Drive: mi.Drive}
+	volNoteSandbox(sandboxID)
 	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
 	if err != nil {
 		remount()
@@ -1020,6 +1023,7 @@ func volSwapReadOnly(ctx context.Context, sandboxID, apiSock string, mi vold.Mou
 	next := vold.VolMount{MountID: mi.MountID, VolumeID: mi.VolumeID, OrgID: mi.OrgID, MountPath: mi.MountPath,
 		ReadOnly: true, SubPath: mi.SubPath, Generation: mi.Generation + 1, Commit: *h,
 		BaseCommitID: h.CommitID, Policy: mi.Policy, View: mi.View || view}
+	volNoteSandbox(sandboxID)
 	nmi, err := c.Open(ctx, volSpec(sandboxID, next))
 	if err != nil {
 		return nmi, next, err
@@ -1117,17 +1121,28 @@ type volPauseState struct {
 	notFrozen map[string]bool
 }
 
+// volSandboxMounts lists the sandbox's open mounts. A sandbox this agent
+// never opened a device for is answered without asking the daemon.
 func volSandboxMounts(sandboxID string) []vold.MountInfo {
+	mark, known := volKnownMark(sandboxID)
+	if !known {
+		return nil
+	}
 	c := volClient()
 	if c == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), volListTimeout())
 	defer cancel()
 	ms, err := c.Mounts(ctx, sandboxID)
 	if err != nil {
+		volDaemonSlow.Store(true)
 		log.Printf("[host-agent] %s: list volume mounts: %v", sandboxID, err)
 		return nil
+	}
+	volDaemonSlow.Store(false)
+	if len(ms) == 0 {
+		volForget(sandboxID, mark)
 	}
 	out := ms[:0]
 	for _, m := range ms {
@@ -1368,7 +1383,8 @@ func volFinalCommit(sandboxID string, guestAlive bool) map[string]bool {
 // gone, so the retry goes through the merge path.
 func volCloseAll(sandboxID string, orphan bool) {
 	c := volClient()
-	if c == nil {
+	if c == nil || !volMayHaveMounts(sandboxID) {
+		volStopHelperListener(sandboxID)
 		return
 	}
 	for _, m := range volSandboxMounts(sandboxID) {
@@ -1395,7 +1411,7 @@ func volCloseAll(sandboxID string, orphan bool) {
 	if orphan {
 		// The sandbox is gone: a read-only view kept closed for its memory
 		// resume never will be.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), volListTimeout())
 		if ms, err := c.Mounts(ctx, sandboxID); err == nil {
 			for _, m := range ms {
 				if m.Closed && m.View {
@@ -1472,6 +1488,7 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 	if c == nil {
 		return false, errVolUnavailable
 	}
+	volNoteSandbox(sandboxID)
 	var opened []vold.VolMount
 	// Mounts reopened before one refused are closed again, never discarded:
 	// a reopened generation may carry overlays still waiting for S3.
