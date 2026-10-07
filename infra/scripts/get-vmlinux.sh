@@ -49,13 +49,21 @@ set -euo pipefail
 # kernel without it is caught at STAGING, not silently at guest boot.
 GUEST_REQ_MODS="vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtiofs"
 
-# has_all_req: true iff EVERY required .ko (or .ko.zst) exists under <dir>/kernel.
-# The old check keyed off vsock.ko alone — a tree that had vsock but was missing a
-# transport or virtiofs would pass, then brick at boot. Check the whole set.
+# is_builtin: <dir>/modules.builtin lists the module — compiled into the kernel,
+# so there is no .ko to stage (the Platinum guest kernel, infra/kernel/).
+is_builtin() {
+  grep -Eq "(^|/)$2\.ko$" "$1/modules.builtin" 2>/dev/null
+}
+
+# has_all_req: true iff EVERY required module is a .ko (or .ko.zst) under
+# <dir>/kernel or built into the kernel. The old check keyed off vsock.ko alone —
+# a tree that had vsock but was missing a transport or virtiofs would pass, then
+# brick at boot. Check the whole set.
 has_all_req() {
   local kdir="$1" m
   [ -d "$kdir" ] || return 1
   for m in $GUEST_REQ_MODS; do
+    is_builtin "$(dirname "$kdir")" "$m" && continue
     find "$kdir" -name "$m.ko*" 2>/dev/null | grep -q . || return 1
   done
   return 0
@@ -83,6 +91,7 @@ dep_resolves_all() {
   dep="$dst/modules.dep"
   [ -f "$dep" ] || { echo "ERROR: no modules.dep under $dst for $KVER" >&2; return 1; }
   for m in $GUEST_REQ_MODS; do
+    is_builtin "$dst" "$m" && continue
     grep -Eq "(^|/)$m\.ko" "$dep" \
       || { echo "ERROR: required guest module '$m' for $KVER not resolved in $dep — staged tree is incomplete" >&2; return 1; }
   done

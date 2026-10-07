@@ -2639,7 +2639,9 @@ class Template:
         return self
 
     def container_runtime(self) -> "Template":
-        """Include the complete guest kernel module tree for nested containers."""
+        """Include the guest kernel's remaining loadable modules (drivers outside
+        the built-in set). Not needed for dockerd, Podman or kind: the guest
+        kernel builds container networking, overlayfs and netfilter in."""
         self.steps.append({"op": "kernel_modules", "profile": "container"})
         return self
 

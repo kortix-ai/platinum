@@ -1,0 +1,40 @@
+# Options the Platinum guest kernel MUST build in. make-guest-config.sh fails
+# when any of these is not =y. Each line: CONFIG symbol, then what needs it.
+CONFIG_BRIDGE                          docker/podman default network
+CONFIG_BRIDGE_NETFILTER                kube-proxy, docker inter-container rules
+CONFIG_VETH                            every container network namespace
+CONFIG_VXLAN                           docker swarm overlay, flannel, cilium
+CONFIG_MACVLAN                         docker macvlan networks
+CONFIG_IPVLAN                          docker ipvlan networks
+CONFIG_DUMMY                           CNI plugins, network tests
+CONFIG_TUN                             VPN clients, slirp4netns, gVisor
+CONFIG_WIREGUARD                       wireguard / tailscale kernel mode
+CONFIG_OVERLAY_FS                      overlay2 / overlayfs snapshotters
+CONFIG_BINFMT_MISC                     multi-arch builds (qemu-user, buildx)
+CONFIG_SQUASHFS                        snaps, AppImage
+CONFIG_BLK_DEV_NBD                     qemu-nbd, image tooling
+CONFIG_NETFILTER_XTABLES               iptables (legacy and nft compat)
+CONFIG_NF_TABLES                       iptables-nft, nft, firewalld
+CONFIG_NFT_COMPAT                      iptables-nft xt matches
+CONFIG_NFT_NAT                         nft NAT
+CONFIG_NFT_MASQ                        nft masquerade
+CONFIG_NFT_CT                          nft conntrack expressions
+CONFIG_NF_CONNTRACK                    stateful filtering, NAT
+CONFIG_NF_NAT                          port publishing, masquerade
+CONFIG_IP_NF_IPTABLES                  iptables-legacy
+CONFIG_IP_NF_FILTER                    iptables filter table
+CONFIG_IP_NF_NAT                       iptables nat table
+CONFIG_IP6_NF_IPTABLES                 ip6tables
+CONFIG_IP6_NF_NAT                      ip6tables nat (docker ipv6)
+CONFIG_NETFILTER_XT_MATCH_ADDRTYPE     docker port publishing
+CONFIG_NETFILTER_XT_MATCH_CONNTRACK    docker, kube-proxy
+CONFIG_NETFILTER_XT_TARGET_MASQUERADE  docker, kube-proxy
+CONFIG_IP_SET                          kube-proxy, calico, fail2ban
+CONFIG_IP_VS                           kube-proxy ipvs mode
+CONFIG_NET_SCH_INGRESS                 tc ingress (cilium, netem tests)
+CONFIG_NET_SCH_NETEM                   network fault injection
+CONFIG_NET_CLS_BPF                     tc BPF classifiers
+CONFIG_VSOCKETS                        the in-VM agent's control channel
+CONFIG_VIRTIO_VSOCKETS                 the in-VM agent's control channel
+CONFIG_VIRTIO_FS                       Platinum volumes
+CONFIG_HW_RANDOM_VIRTIO                guest entropy

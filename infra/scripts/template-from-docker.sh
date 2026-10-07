@@ -515,9 +515,11 @@ GUEST_MODROOT="${GUEST_MODROOT%/}"
 log "Embedding kernel modules for GUEST kernel $GUEST_KVER (from $GUEST_MODROOT; build host runs $(uname -r))"
 HOST_MOD_DIR="$GUEST_MODROOT/kernel"
 GUEST_MOD_DIR="$WORK/rfs/lib/modules/$GUEST_KVER/kernel"
-# Hard guard: without a vsock module for the guest kernel the template is DOA
-# (agent never binds). Fail the build loudly instead of shipping a brick.
-if ! find "$HOST_MOD_DIR" -name 'vsock.ko*' 2>/dev/null | grep -q .; then
+# Hard guard: without vsock (a module, or built into the kernel as in the
+# Platinum guest kernel, infra/kernel/) the template is DOA (agent never binds).
+# Fail the build loudly instead of shipping a brick.
+if ! find "$HOST_MOD_DIR" -name 'vsock.ko*' 2>/dev/null | grep -q . \
+   && ! grep -Eq '(^|/)vsock\.ko$' "$GUEST_MODROOT/modules.builtin" 2>/dev/null; then
   echo "ERROR: no vsock module for guest kernel $GUEST_KVER under $HOST_MOD_DIR (this build host runs $(uname -r)). Ship the guest kernel's modules to /var/platinum/data/templates/_kernel/modules/$GUEST_KVER, or build on a host running the guest kernel." >&2
   exit 1
 fi
@@ -668,6 +670,10 @@ pt_tmp_on_disk >/dev/null 2>&1 \
 # if the image's init re-mounts, that's fine.
 mkdir -p /sys/fs/cgroup
 mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
+
+# binfmt_misc, which systemd mounts on a normal VM: multi-arch builds and
+# emulation (docker buildx --platform, tonistiigi/binfmt, qemu-user-static).
+mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
 
 # Pick a network-config tool. Order:
 #   1. image's own `ip` (apt-installed or shipped)
@@ -884,6 +890,14 @@ grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "12
 # Default locale so Unicode-handling tools don't fall back to C and corrupt I/O
 # (respects an image/sandbox-supplied LANG exported just above).
 [ -n "$LANG" ] || export LANG=C.UTF-8
+# The image's own sysctl.d files, which systemd-sysctl applies on a normal VM
+# (Ubuntu's 10-map-count.conf, an image's tuning). The host already sets the
+# development floors on the kernel command line (guestSysctlArgs); a file here
+# wins, as on any VM.
+sysctl --system >/dev/null 2>&1 || true
+# devtmpfs creates /dev/fuse 0600; udev makes it 0666 on a normal VM, so a
+# non-root user can mount FUSE (sshfs, rclone mount, AppImage).
+[ -c /dev/fuse ] && chmod 0666 /dev/fuse 2>/dev/null || true
 
 # Background invm-agent. It loads vsock modules itself via init_module(2) and
 # binds AF_VSOCK :18047. It is the ONE load-bearing guest process: a sandbox is

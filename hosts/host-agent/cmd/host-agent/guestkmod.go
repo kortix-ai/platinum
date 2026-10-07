@@ -144,10 +144,27 @@ func koPresent(kernelDir, mod string) bool {
 	return found
 }
 
-// hasAllReq: every required .ko present under <kernelDir>.
+// builtinMod reports whether <modulesDir>/modules.builtin lists <mod>: the
+// kernel has it compiled in, so there is no .ko to ship or load. The Platinum
+// guest kernel (infra/kernel) builds the vsock chain and virtiofs in.
+func builtinMod(modulesDir, mod string) bool {
+	data, err := os.ReadFile(filepath.Join(modulesDir, "modules.builtin"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == mod+".ko" || strings.HasSuffix(line, "/"+mod+".ko") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasAllReq: every required module is either a .ko under <kernelDir> or built
+// into the kernel (<kernelDir>/../modules.builtin).
 func hasAllReq(kernelDir string) bool {
 	for _, m := range guestReqMods {
-		if !koPresent(kernelDir, m) {
+		if !koPresent(kernelDir, m) && !builtinMod(filepath.Dir(kernelDir), m) {
 			return false
 		}
 	}
@@ -188,6 +205,9 @@ func depResolvesAll(canonicalDir, guestKver string) error {
 	}
 	body := string(data)
 	for _, m := range guestReqMods {
+		if builtinMod(canonicalDir, m) {
+			continue // compiled in: nothing to resolve
+		}
 		// match "<...>/<mod>.ko" or "<mod>.ko" at a path boundary in modules.dep.
 		if !strings.Contains(body, "/"+m+".ko") && !strings.HasPrefix(body, m+".ko") &&
 			!strings.Contains(body, "\n"+m+".ko") {

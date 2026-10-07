@@ -1,0 +1,6 @@
+# The reviewed Platinum guest kernel artifact (build-guest-kernel.sh output for
+# guest-kernel.inputs). install-guest-kernel.sh refuses any byte that differs.
+GUEST_KVER=6.8.12-88-platinum
+GUEST_VMLINUX_SHA256=17fe34255c86a6450ef6fb719b51dcc4c3c16765dd83988accfc3afe7951bf9a
+GUEST_MODULES_SHA256=e2ad0423227f1c74cb9ec8cafef5b8017b1cdd8aec37d5c535347f7594531974
+GUEST_CONFIG_SHA256=50f06bd91ae4932fb495ba3f4e9b22210f7a7e898cd0de5eab995cc4baa10c67

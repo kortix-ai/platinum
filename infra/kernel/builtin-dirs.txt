@@ -1,0 +1,48 @@
+# Module directories (relative to /lib/modules/<kver>/kernel) whose modules
+# the Platinum guest kernel builds in. Ubuntu builds them as loadable modules;
+# a guest rootfs never carries them, so as modules they do not exist at all.
+# Built in, every template on every image gets them with no rebuild.
+#
+# Container and VM networking: Docker, Podman, containerd, kind/k3s, CNI.
+net/netfilter
+net/ipv4/netfilter
+net/ipv6/netfilter
+net/bridge
+net/sched
+net/8021q
+net/802
+net/llc
+net/ipv4
+net/ipv6
+net/xfrm
+net/key
+net/openvswitch
+net/packet
+net/unix
+net/vmw_vsock
+drivers/net/veth.ko
+drivers/net/vxlan
+drivers/net/macvlan.ko
+drivers/net/macvtap.ko
+drivers/net/ipvlan
+drivers/net/dummy.ko
+drivers/net/tun.ko
+drivers/net/tap.ko
+drivers/net/wireguard
+drivers/net/geneve.ko
+drivers/net/ifb.ko
+drivers/net/nlmon.ko
+drivers/net/vrf.ko
+drivers/net/bonding
+# Storage: overlay2/overlayfs snapshotters, FUSE, images, loop and nbd disks.
+fs/overlayfs
+fs/fuse
+fs/binfmt_misc.ko
+fs/squashfs
+fs/isofs
+fs/erofs
+fs/autofs
+drivers/block/loop.ko
+drivers/block/nbd.ko
+# Virtio devices the guest uses (vsock transport, entropy).
+drivers/char/hw_random/virtio-rng.ko

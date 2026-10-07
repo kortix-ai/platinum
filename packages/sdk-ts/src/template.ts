@@ -94,8 +94,9 @@ export class Template {
   pipInstall(packages: string[]): this   { this.steps.push({ op: 'pip',  packages }); return this; }
   npmInstall(packages: string[]): this   { this.steps.push({ op: 'npm',  packages }); return this; }
   aptInstall(packages: string[]): this   { this.steps.push({ op: 'apt',  packages }); return this; }
-  /** Include the guest kernel's complete module tree so dockerd or Podman can
-   * run inside sandboxes built from this template. */
+  /** Include the guest kernel's remaining loadable modules (drivers outside the
+   * built-in set). Not needed for dockerd, Podman or kind: the guest kernel
+   * builds container networking, overlayfs and netfilter in. */
   containerRuntime(): this { this.steps.push({ op: 'kernel_modules', profile: 'container' }); return this; }
   /** Inline copy. For small files only (<256 KiB). Pass a path to read it from disk. */
   copy(src: string | Uint8Array, dst: string, mode?: string): this {

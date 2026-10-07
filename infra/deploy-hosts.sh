@@ -227,6 +227,22 @@ for H in "${HOSTS[@]}"; do
           || echo \"    WARN: guest-kernel conversion failed — still booting the bzImage\"
       fi
     fi
+    # Guest kernel choice, per host (docs/guest-kernel.md). host.env's
+    # PT_GUEST_KERNEL=platinum stages the locked artifact from
+    # PT_GUEST_KERNEL_URL and activates it; =stock rolls back; unset changes
+    # nothing. A failure leaves the active kernel as it was and does not fail
+    # the roll: every guest keeps booting.
+    gk=\$(sudo sed -n 's/^PT_GUEST_KERNEL=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+    gk_url=\$(sudo sed -n 's/^PT_GUEST_KERNEL_URL=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+    case \"\$gk\" in
+      platinum)
+        if sudo bash /opt/platinum/infra/kernel/install-guest-kernel.sh stage \"\$gk_url\" \\
+           && sudo bash /opt/platinum/infra/kernel/install-guest-kernel.sh activate; then :
+        else echo \"    WARN: guest kernel not switched — the active kernel is unchanged\"; fi ;;
+      stock)
+        sudo bash /opt/platinum/infra/kernel/install-guest-kernel.sh rollback || true ;;
+    esac
+    echo \"    guest kernel: \$(sudo bash /opt/platinum/infra/kernel/install-guest-kernel.sh status 2>/dev/null)\"
     # Loud assertion: the tmpfs fix is actually present in the template
     # build scripts. If count==0 this host will bake the old wrapper.
     tmpfs_a=\$(sudo grep -c 'mount -t tmpfs -o size=50' /opt/platinum/infra/scripts/template-from-docker.sh)

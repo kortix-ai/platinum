@@ -165,6 +165,12 @@ fi
 # /dev/pts for terminal pty support (lazy — only matters when terminal opens)
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
+# VM baseline (same as template-from-docker.sh's pt-init): binfmt_misc as
+# systemd mounts it, the image's sysctl.d files, and /dev/fuse 0666 as udev sets
+# it. The host puts the development sysctl floors on the kernel command line.
+mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+sysctl --system >/dev/null 2>&1 || true
+[ -c /dev/fuse ] && chmod 0666 /dev/fuse 2>/dev/null || true
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 
 # Hand off to invm-agent (it logs to its own file; no tee fork)

@@ -84,10 +84,12 @@ const built = await Template
 console.log(built.state);   // "ready" or "failed"
 ```
 
-Add `.containerRuntime()` in TypeScript or `.container_runtime()` in Python
-before `.build()` when the sandbox must run dockerd or Podman. This opt-in
-includes the full guest kernel module tree. Normal templates keep the smaller
-runtime-only module set.
+A sandbox is a VM: install dockerd or Podman in the image and it runs, with
+bridge networks, port publishing, overlayfs, Compose, BuildKit and nested
+Docker. The guest kernel builds those features in, so no build option is
+needed. `.containerRuntime()` (TypeScript) / `.container_runtime()` (Python)
+adds the kernel's remaining loadable modules, only for drivers outside the
+built-in set. See docs/guest-kernel.md.
 
 ## MCP integration
 

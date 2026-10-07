@@ -99,7 +99,7 @@ Every step returns the builder, so calls chain. TS is camelCase, Python is snake
 | `.pipInstall(pkgs)` / `.pip_install` | `RUN pip install …` | `.pipInstall(["pandas"])` |
 | `.npmInstall(pkgs)` / `.npm_install` | `RUN npm install -g …` | `.npmInstall(["typescript"])` |
 | `.aptInstall(pkgs)` / `.apt_install` | `RUN apt-get install -y …` | `.aptInstall(["curl"])` |
-| `.containerRuntime()` / `.container_runtime()` | full guest kernel module tree | `.containerRuntime()` |
+| `.containerRuntime()` / `.container_runtime()` | the guest kernel's loadable module tree | `.containerRuntime()` |
 | `.env(key, value)` | `ENV` | `.env("LOG_LEVEL", "info")` |
 | `.workdir(path)` | `WORKDIR` | `.workdir("/app")` |
 | `.user(user)` | `USER` | `.user("app")` |
@@ -109,10 +109,12 @@ Every step returns the builder, so calls chain. TS is camelCase, Python is snake
 
 `copy` inlines a local file into the spec, up to 256 KiB. For larger files, write them after create with the [filesystem API](filesystem.md), or use a build context (see [Templates](templates.md)).
 
-Use `containerRuntime()` or `container_runtime()` only when the sandbox must run dockerd or Podman. It
-adds the complete module tree for the Platinum guest kernel. The default
-runtime profile includes only the transport modules required by Platinum and
-keeps the template smaller.
+Docker, Podman, containerd, kind and k3s need no build step: the Platinum
+guest kernel builds container networking, overlayfs, netfilter, WireGuard and
+binfmt_misc in (see [Guest kernel](guest-kernel.md)). Install the engine in
+your image and start it. `containerRuntime()` / `container_runtime()` adds the
+guest kernel's remaining loadable modules — drivers outside the built-in set —
+and makes the template larger. Use it only when you need such a module.
 
 The equivalent REST step is:
 

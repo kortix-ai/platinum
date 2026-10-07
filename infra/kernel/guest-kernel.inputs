@@ -1,0 +1,14 @@
+# Pinned inputs of the Platinum guest kernel (build-guest-kernel.sh).
+# Bump all of these together, rebuild, and update guest-kernel.lock.
+#
+# Base: the same Ubuntu kernel the hosts pin (infra/pin-host-kernel.sh) and the
+# guest booted before, so behaviour and security fixes match Ubuntu's 6.8.0-88.
+UBUNTU_KVER=6.8.0-88-generic
+UBUNTU_TAG=Ubuntu-6.8.0-88.89
+UBUNTU_COMMIT=a725164d3fd4d736a4404597f67d41dca0c44471
+UBUNTU_GIT=https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/noble
+UBUNTU_MODULES_DEB=linux-modules-6.8.0-88-generic_6.8.0-88.89_amd64.deb
+UBUNTU_MODULES_URL=https://launchpad.net/ubuntu/+archive/primary/+files/linux-modules-6.8.0-88-generic_6.8.0-88.89_amd64.deb
+UBUNTU_MODULES_SHA256=33517219eb7b4a86709b6863c74005596b57e37829fafc4f41d99f199de42745
+# Build metadata baked into the image (reproducibility).
+GUEST_KERNEL_TIMESTAMP="2026-10-06 00:00:00 UTC"

@@ -83,6 +83,7 @@ on:
       - 'infra/test/promote-host-secret-carrier.test.sh'
       - 'infra/scripts/template-from-docker.sh'
       - 'infra/scripts/build-guest-rootfs.sh'
+      - 'infra/kernel/**'                   # guest kernel lock + install (docs/guest-kernel.md)
       - 'infra/systemd/platinum-host-agent.service'
       - 'infra/systemd/platinum-edge-proxy.service'
       - '.github/workflows/deploy-hosts.yml'

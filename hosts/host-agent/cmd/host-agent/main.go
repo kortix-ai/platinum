@@ -5495,7 +5495,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
 		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
 		// full verbosity, so nothing is lost when you actually want the log.
-		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestCmdlineExtra(),
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+guestSysctlArgs+guestCmdlineExtra(),
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -7053,6 +7053,25 @@ func lastSSHProbe() (ok bool, known bool) {
 // every cold boot's command line, for measuring boot-time knobs on one host
 // (e.g. "pci=lastbus=0 i8042.nokbd") without a rebuild per experiment. Empty
 // in production; a value is a deliberate, per-host choice.
+// guestSysctlArgs sets the kernel tunables a normal Linux VM gets from
+// systemd-sysctl and the distribution's sysctl.d, for every guest at boot. The
+// kernel applies `sysctl.<key>=<value>` parameters itself (5.8+), so they reach
+// every template — including ones built before pt-init applied sysctl.d — with
+// no rebuild. A template's own sysctl.d still wins (pt-init runs
+// `sysctl --system` later). Measured stock values on a 4 GiB guest: 30476
+// watches, 128 instances, 65530 maps, pid_max 32768.
+//   - fs.inotify: Next.js/Vite/webpack and IDE servers hit ENOSPC on large repos.
+//   - vm.max_map_count: Elasticsearch/OpenSearch refuse to start below 262144;
+//     1048576 is Ubuntu's own default since 23.04 (10-map-count.conf).
+//   - kernel.pid_max: systemd's 50-pid-max.conf value.
+//
+// Behaviour-only: no device or memory-layout change, so snapshot restore is
+// unaffected.
+const guestSysctlArgs = " sysctl.fs.inotify.max_user_watches=524288" +
+	" sysctl.fs.inotify.max_user_instances=8192" +
+	" sysctl.vm.max_map_count=1048576" +
+	" sysctl.kernel.pid_max=4194304"
+
 func guestCmdlineExtra() string {
 	v := strings.TrimSpace(os.Getenv("PT_GUEST_CMDLINE_EXTRA"))
 	if v == "" {
