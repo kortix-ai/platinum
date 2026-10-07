@@ -265,9 +265,8 @@ type chunkEvictResult struct {
 	note                                string
 }
 
-// evictColdChunks deletes up to need bytes of chunks, coldest first: every
-// chunk whose last use falls in an hour bucket at or past the cutoff is a
-// candidate, and the pass stops as soon as need is freed. With demote set,
+// evictColdChunks deletes up to need bytes of chunks, coldest first by hour
+// of last use, and stops as soon as need is freed. With demote set,
 // each chunk is written to the L2 first and deleted only once that succeeded.
 func evictColdChunks(dir string, need int64, hist *chunkAgeHist, demote demoteFunc, now time.Time) chunkEvictResult {
 	var r chunkEvictResult
@@ -350,23 +349,33 @@ func evictColdChunks(dir string, need int64, hist *chunkAgeHist, demote demoteFu
 		return r.freed < need
 	}
 
-	walkChunks(dir, func(p, name string, fi fs.FileInfo) bool {
-		if age := now.Sub(chunkLastUse(fi)); age < chunkEvictMinAge || chunkAgeBucket(age) < cut {
-			return true
-		}
-		batch = append(batch, cand{p, name, fi.Size()})
-		queued += fi.Size()
-		// Never queue more than the pass still needs.
-		if len(batch) >= batchSize || r.freed+queued >= need {
-			if !flush() {
-				stopped = true
-				return false
+	// Two walks: every bucket colder than the cutoff first (together they are
+	// less than need), then the cutoff bucket only for the remainder. A
+	// single walk would take the cutoff bucket's chunks in directory order,
+	// mixed with colder ones.
+	for _, inCutoff := range []bool{false, true} {
+		walkChunks(dir, func(p, name string, fi fs.FileInfo) bool {
+			age := now.Sub(chunkLastUse(fi))
+			if age < chunkEvictMinAge || (chunkAgeBucket(age) == cut) != inCutoff || chunkAgeBucket(age) < cut {
+				return true
 			}
+			batch = append(batch, cand{p, name, fi.Size()})
+			queued += fi.Size()
+			// Never queue more than the pass still needs.
+			if len(batch) >= batchSize || r.freed+queued >= need {
+				if !flush() {
+					stopped = true
+					return false
+				}
+			}
+			return true
+		})
+		if !stopped {
+			stopped = !flush()
 		}
-		return true
-	})
-	if !stopped {
-		flush()
+		if stopped {
+			break
+		}
 	}
 	return r
 }

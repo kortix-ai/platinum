@@ -110,6 +110,38 @@ func TestEvictColdChunksStopsAtTargetColdestFirst(t *testing.T) {
 	_ = cold
 }
 
+// The pass takes every colder chunk before any chunk of the hour it stops in.
+func TestEvictColdChunksTakesColderBucketsFirst(t *testing.T) {
+	dir := t.TempDir()
+	const sz = 1024
+	var oldest, middle []testChunk
+	for i := 0; i < 40; i++ {
+		middle = append(middle, writeChunk(t, dir, i, sz, 10*24*time.Hour))
+	}
+	for i := 40; i < 50; i++ {
+		oldest = append(oldest, writeChunk(t, dir, i, sz, 40*24*time.Hour))
+	}
+	now := time.Now()
+	r := evictColdChunks(dir, 15*sz, scanChunkAges(dir, now), nil, now)
+	if r.freed != 15*sz {
+		t.Fatalf("freed %d, want %d", r.freed, 15*sz)
+	}
+	for _, c := range oldest {
+		if exists(c.path) {
+			t.Fatalf("oldest chunk %s kept while younger ones were evicted", c.path)
+		}
+	}
+	left := 0
+	for _, c := range middle {
+		if exists(c.path) {
+			left++
+		}
+	}
+	if left != 35 {
+		t.Fatalf("%d of the 10-day chunks left, want 35", left)
+	}
+}
+
 // With an L2 configured, a chunk is deleted only after it was demoted, and a
 // chunk whose demote failed stays.
 func TestEvictColdChunksDemotesBeforeDelete(t *testing.T) {
