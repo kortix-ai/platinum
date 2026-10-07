@@ -144,9 +144,19 @@ export type SubmitArgs = {
  * commit is either before the re-point (and the new boot sees it) or fenced.
  */
 export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: string | null }, args: Pick<SubmitArgs, 'mountId' | 'hostId' | 'generation' | 'baseCommitId' | 'subPath'>): Promise<void> {
+  checkRootWriter(await rootMountOf(tx, vol.id), vol, args);
+}
+
+/** The mount a sandbox boots from on this volume, if any (see assertRootWriter). */
+async function rootMountOf(tx: Tx, volumeId: string): Promise<{ id: string; hostId: string; generation: number } | null> {
   const [root] = await tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation })
     .from(volumeMounts)
-    .where(and(eq(volumeMounts.volumeId, vol.id), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt))).limit(1);
+    .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt))).limit(1);
+  return root ?? null;
+}
+
+function checkRootWriter(root: { id: string; hostId: string; generation: number } | null, vol: { headCommitId: string | null },
+  args: Pick<SubmitArgs, 'mountId' | 'hostId' | 'generation' | 'baseCommitId' | 'subPath'>): void {
   if (!root) return;
   if (!args.mountId || args.mountId !== root.id) {
     throw new VolConflict(409, 'root_volume_in_use', 'this volume is the root disk of a sandbox; only that sandbox writes to it');
@@ -204,7 +214,16 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, args.volumeId)).limit(1).for('update');
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
 
-    const prior = await commitById(args.commitId, tx);
+    // Every read the decision below needs, sent together once the lock is
+    // held: the volume is serialized on this lock, so each round trip spent
+    // here is spent by every writer queued behind it.
+    const [prior, root, base, [busy]] = await Promise.all([
+      commitById(args.commitId, tx),
+      rootMountOf(tx, vol.id),
+      args.baseCommitId ? commitById(args.baseCommitId, tx) : Promise.resolve(null),
+      tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
+        .where(and(eq(volumeMergeJobs.volumeId, vol.id), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1),
+    ]);
     if (prior) {
       if (prior.volumeId !== vol.id) throw new VolConflict(409, 'conflict', 'commit id belongs to another volume');
       if (prior.onHead) return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id };
@@ -212,7 +231,7 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
-    await assertRootWriter(tx, vol, args);
+    checkRootWriter(root, vol, args);
     if (args.requireActiveIntent && args.intentId) {
       const [it] = await tx.select({ state: volumeCommitIntents.state }).from(volumeCommitIntents)
         .where(eq(volumeCommitIntents.id, args.intentId)).limit(1).for('update');
@@ -221,12 +240,9 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       }
     }
 
-    const base = args.baseCommitId ? await commitById(args.baseCommitId, tx) : null;
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
       throw new VolConflict(409, 'conflict', `base commit ${args.baseCommitId} is not a commit of this volume`);
     }
-    const [busy] = await tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
-      .where(and(eq(volumeMergeJobs.volumeId, vol.id), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1);
     // A commit that carries removed copies is merged even when its image is
     // the base's, unless head is that base with nothing queued (head lacks
     // the copies then, and nothing on its way can bring them).
@@ -248,16 +264,19 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       logicalBytes: args.logicalBytes, fileCount: args.fileCount, stats: args.stats ?? {}, createdAt: now,
       metaFlushed: meta.length === 0,
     };
+    // The commit row first (the rows below reference it), then every other
+    // write in one round trip: none of them reads what another writes.
+    const writes: Array<PromiseLike<unknown>> = [];
     let out: SubmitResult;
     if (vol.headCommitId === args.baseCommitId && !busy && subPath === '' && !foreignOnly) {
       const seq = Number(vol.commitSeq) + 1;
       [written] = await tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
       }).returning();
-      await tx.update(volumes).set({
+      writes.push(tx.update(volumes).set({
         headCommitId: args.commitId, commitSeq: seq, logicalBytes: args.logicalBytes, fileCount: args.fileCount,
         lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(vol.id, seq, pending.length > 0),
-      }).where(eq(volumes.id, vol.id));
+      }).where(eq(volumes.id, vol.id)));
       out = { outcome: 'fast', headCommitId: args.commitId, seq, commitId: args.commitId };
     } else {
       [written] = await tx.insert(volumeCommits).values({
@@ -265,36 +284,37 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
       }).returning();
       const jobId = newMergeJobId();
       const settled = foreignOnly && subPath === '';
-      await tx.insert(volumeMergeJobs).values({
+      writes.push(tx.insert(volumeMergeJobs).values({
         id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath,
         ...(settled ? { state: 'done', resultCommitId: vol.headCommitId, finishedAt: now } : {}),
-      });
+      }));
       out = { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: jobId, commitId: args.commitId };
     }
     // Held with the commit, in the same transaction: a commit row never
     // exists without the metadata and pending-block records it depends on.
-    await insertCommitMeta(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId }, meta);
+    writes.push(insertCommitMeta(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId }, meta));
     if (pending.length) {
-      await insertPendingBlocks(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending, args.pendingNodes);
+      writes.push(insertPendingBlocks(tx, { commitId: args.commitId, volumeId: vol.id, orgId: vol.orgId, hostId: args.hostId!, l2Node: args.l2Node ?? null }, pending, args.pendingNodes));
     }
-    if (args.intentId) await finishIntent(args.intentId, 'done', tx);
+    if (args.intentId) writes.push(finishIntent(args.intentId, 'done', tx));
     // A mount whose job was parked rebases onto that side commit's own base
     // and commits the same changes again (contract section 18). Once that
     // commit exists the parked job is superseded: its data is on its way to
     // the head again, the alert stops counting it, and an admin retry (which
     // would re-apply stale changes over newer ones) refuses it.
     if (args.mountId && args.baseCommitId) {
-      await tx.execute(sql`
+      writes.push(tx.execute(sql`
         UPDATE volume_merge_jobs j SET superseded_at = now()
           FROM volume_commits s
          WHERE j.volume_id = ${vol.id} AND j.state = 'failed' AND j.superseded_at IS NULL
            AND s.id = j.side_commit_id AND s.mount_id = ${args.mountId} AND s.base_id = ${args.baseCommitId}
-           AND s.id <> ${args.commitId}`);
+           AND s.id <> ${args.commitId}`));
     }
     if (args.mountId) {
-      await tx.update(volumeMounts).set({ baseCommitId: args.commitId, lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
-        .where(and(eq(volumeMounts.id, args.mountId), eq(volumeMounts.volumeId, vol.id)));
+      writes.push(tx.update(volumeMounts).set({ baseCommitId: args.commitId, lastCommitId: args.commitId, lastCommitAt: now, updatedAt: now })
+        .where(and(eq(volumeMounts.id, args.mountId), eq(volumeMounts.volumeId, vol.id))));
     }
+    await Promise.all(writes);
     return out;
   });
   if (written) void writeCommitJson(written);
@@ -380,13 +400,21 @@ type JobAuthor = { kind: string; id: string | null; mountId?: string | null };
  * hand-off (or the command's failure) dispatches the next one.
  */
 export async function dispatchMerge(volumeId: string): Promise<string | null> {
-  const [volPeek] = await db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1);
+  // The unlocked look first, in one round trip. A batch already running means
+  // nothing to do (its hand-off, or its command's failure, dispatches the next
+  // batch after it commits), so the volume lock is not taken: every queued
+  // commit calls this, and each lock taken here delays the volume's writers.
+  const [[volPeek], [head], [running]] = await Promise.all([
+    db.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1),
+    // Nothing to send (or the FIFO head is backing off): skip the gateway pick.
+    db.select({ notBefore: volumeMergeJobs.notBefore }).from(volumeMergeJobs)
+      .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
+      .orderBy(asc(volumeMergeJobs.seq)).limit(1),
+    db.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
+      .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1),
+  ]);
   if (!volPeek || volPeek.driver !== 'vold' || volPeek.deletedAt) return null; // a deleted volume's jobs never merge
-  // Nothing to send (or the FIFO head is backing off): skip the gateway pick.
-  const [head] = await db.select({ notBefore: volumeMergeJobs.notBefore }).from(volumeMergeJobs)
-    .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
-    .orderBy(asc(volumeMergeJobs.seq)).limit(1);
-  if (!head) return null;
+  if (!head || running) return null;
   if (head.notBefore && new Date(head.notBefore).getTime() > Date.now()) {
     scheduleRedispatch(volumeId, new Date(head.notBefore).getTime());
     return null;
@@ -417,12 +445,16 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
   const commandId = await db.transaction(async (tx: Tx) => {
     const [vol] = await tx.select().from(volumes).where(eq(volumes.id, volumeId)).limit(1).for('update');
     if (!vol || !vol.headCommitId || vol.deletedAt) return null; // a deleted volume's jobs end in the reaper
-    const running = await tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
-      .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1);
+    // Reads under the lock go out together: the volume's writers wait on it.
+    const [running, pending, head] = await Promise.all([
+      tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
+        .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'running'))).limit(1),
+      tx.select().from(volumeMergeJobs)
+        .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
+        .orderBy(asc(volumeMergeJobs.seq)).limit(MERGE_BATCH_MAX),
+      commitById(vol.headCommitId, tx),
+    ]);
     if (running.length) return null;
-    const pending = await tx.select().from(volumeMergeJobs)
-      .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
-      .orderBy(asc(volumeMergeJobs.seq)).limit(MERGE_BATCH_MAX);
     const now = Date.now();
     const pick = selectMergeBatch(pending.map((j: any) => ({
       id: j.id, seq: Number(j.seq), attempts: Number(j.attempts), failures: Number(j.failures),
@@ -432,29 +464,36 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     const picked = new Set(pick.batch.map((b) => b.id));
     const jobs = pending.filter((j: any) => picked.has(j.id));
     if (!jobs.length) return null;
-    const head = await commitById(vol.headCommitId, tx);
     if (!head) throw new Error(`volume ${volumeId} head ${vol.headCommitId} has no commit row`);
     const sideIds = jobs.map((j: any) => j.sideCommitId);
-    const sides = await tx.select().from(volumeCommits).where(inArray(volumeCommits.id, sideIds));
+    // The side commits, their bases and (drive mode) the head each writing
+    // mount last synced to, in one round trip: the later sets are reached
+    // through the earlier ones in SQL rather than in a second query.
+    const drive = vol.syncMode === 'drive';
+    const sideMounts = tx.select({ id: volumeCommits.mountId }).from(volumeCommits).where(inArray(volumeCommits.id, sideIds));
+    const [sides, bases, mounts, given] = await Promise.all([
+      tx.select().from(volumeCommits).where(inArray(volumeCommits.id, sideIds)),
+      tx.select().from(volumeCommits).where(inArray(volumeCommits.id,
+        tx.select({ id: volumeCommits.baseId }).from(volumeCommits).where(inArray(volumeCommits.id, sideIds)))),
+      drive
+        ? tx.select({ id: volumeMounts.id, mounted: volumeMounts.mountedCommitId }).from(volumeMounts).where(inArray(volumeMounts.id, sideMounts))
+        : Promise.resolve([]),
+      drive
+        ? tx.select().from(volumeCommits).where(inArray(volumeCommits.id,
+          tx.select({ id: volumeMounts.mountedCommitId }).from(volumeMounts).where(inArray(volumeMounts.id, sideMounts))))
+        : Promise.resolve([]),
+    ]);
     const byId = new Map<string, CommitRecord>(sides.map((s: CommitRecord) => [s.id, s]));
-    const baseIds = [...new Set(sides.map((s: CommitRecord) => s.baseId).filter(Boolean))] as string[];
-    const bases = baseIds.length ? await tx.select().from(volumeCommits).where(inArray(volumeCommits.id, baseIds)) : [];
     const baseById = new Map<string, CommitRecord>(bases.map((b: CommitRecord) => [b.id, b]));
     // Drive mode: the head each writing mount last synced to. A mount's side
     // commit can hold a SQLite database the sync gave it that a reader's
     // connection then checkpointed; compared with this version, the gateway
     // sees that no transaction was made and drops it.
     const givenByMount = new Map<string, CommitRecord>();
-    if (vol.syncMode === 'drive') {
-      const mountIds = [...new Set(sides.map((s: CommitRecord) => s.mountId).filter(Boolean))] as string[];
-      const mounts = mountIds.length
-        ? await tx.select({ id: volumeMounts.id, mounted: volumeMounts.mountedCommitId }).from(volumeMounts).where(inArray(volumeMounts.id, mountIds))
-        : [];
-      const givenIds = [...new Set(mounts.map((m: any) => m.mounted).filter(Boolean))] as string[];
-      const given = givenIds.length ? await tx.select().from(volumeCommits).where(inArray(volumeCommits.id, givenIds)) : [];
-      const byId = new Map<string, CommitRecord>(given.map((c: CommitRecord) => [c.id, c]));
-      for (const m of mounts) {
-        const c = m.mounted ? byId.get(m.mounted) : undefined;
+    if (drive) {
+      const givenById = new Map<string, CommitRecord>(given.map((c: CommitRecord) => [c.id, c]));
+      for (const m of mounts as Array<{ id: string; mounted: string | null }>) {
+        const c = m.mounted ? givenById.get(m.mounted) : undefined;
         if (c?.imageSha && c.indexSha) givenByMount.set(m.id, c);
       }
     }
@@ -578,15 +617,7 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       if (!h || h.imageSha !== body.imageSha || h.indexSha !== body.indexSha) {
         throw new VolConflict(400, 'bad_request', 'an unchanged merge must report the head it merged onto');
       }
-      for (const j of body.jobs) {
-        const job = jobs.find((x: any) => x.id === j.jobId)!;
-        const overwritten = [...(j.overwritten ?? []), ...(j.skipped ?? [])];
-        await tx.update(volumeMergeJobs).set({ state: 'done', resultCommitId: vol.headCommitId, finishedAt: now, error: null })
-          .where(eq(volumeMergeJobs.id, j.jobId));
-        await tx.update(volumeCommits).set({
-          overwritten: overwritten.slice(0, OVERWRITTEN_CAP), overwrittenCount: overwritten.length, s3Written: false,
-        }).where(eq(volumeCommits.id, job.sideCommitId));
-      }
+      await Promise.all(settleJobs(tx, jobs, body.jobs, vol.headCommitId!, now));
       return { headCommitId: vol.headCommitId!, seq: Number(vol.commitSeq), moved: false, unchanged: true };
     }
     const seq = Number(vol.commitSeq) + 1;
@@ -597,19 +628,14 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
       imageSha: body.imageSha, indexSha: body.indexSha, sizeBytes: body.sizeBytes,
       logicalBytes: body.logicalBytes, fileCount: body.fileCount, stats: body.stats ?? {}, createdAt: now,
     }).returning();
-    for (const j of body.jobs) {
-      const job = jobs.find((x: any) => x.id === j.jobId)!;
-      const overwritten = [...(j.overwritten ?? []), ...(j.skipped ?? [])];
-      await tx.update(volumeMergeJobs).set({ state: 'done', resultCommitId: body.commitId, finishedAt: now, error: null })
-        .where(eq(volumeMergeJobs.id, j.jobId));
-      await tx.update(volumeCommits).set({
-        overwritten: overwritten.slice(0, OVERWRITTEN_CAP), overwrittenCount: overwritten.length, s3Written: false,
-      }).where(eq(volumeCommits.id, job.sideCommitId));
-    }
-    await tx.update(volumes).set({
-      headCommitId: body.commitId, commitSeq: seq, logicalBytes: body.logicalBytes, fileCount: body.fileCount,
-      lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(volumeId, seq, false),
-    }).where(eq(volumes.id, volumeId));
+    // The merged commit first (the rows below reference it), then the rest in one round trip.
+    await Promise.all([
+      ...settleJobs(tx, jobs, body.jobs, body.commitId, now),
+      tx.update(volumes).set({
+        headCommitId: body.commitId, commitSeq: seq, logicalBytes: body.logicalBytes, fileCount: body.fileCount,
+        lastCommitAt: now, updatedAt: now, durableSeq: durableSeqOnAdvance(volumeId, seq, false),
+      }).where(eq(volumes.id, volumeId)),
+    ]);
     return { headCommitId: body.commitId, seq, moved: false };
   });
   if (written) void writeCommitJson(written);
@@ -620,6 +646,21 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     throw new VolConflict(409, 'conflict', 'the head moved while the merge ran; the jobs were requeued', { head_commit_id: res.headCommitId });
   }
   return { headCommitId: res.headCommitId, seq: res.seq };
+}
+
+/** Mark each merged job done on `resultCommitId` and record its side commit's overwritten paths. */
+function settleJobs(tx: Tx, jobs: any[], done: MergeCompleteBody['jobs'], resultCommitId: string, now: Date): Array<PromiseLike<unknown>> {
+  return done.flatMap((j) => {
+    const job = jobs.find((x: any) => x.id === j.jobId)!;
+    const overwritten = [...(j.overwritten ?? []), ...(j.skipped ?? [])];
+    return [
+      tx.update(volumeMergeJobs).set({ state: 'done', resultCommitId, finishedAt: now, error: null })
+        .where(eq(volumeMergeJobs.id, j.jobId)),
+      tx.update(volumeCommits).set({
+        overwritten: overwritten.slice(0, OVERWRITTEN_CAP), overwrittenCount: overwritten.length, s3Written: false,
+      }).where(eq(volumeCommits.id, job.sideCommitId)),
+    ];
+  });
 }
 
 /**

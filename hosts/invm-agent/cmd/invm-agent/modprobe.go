@@ -14,8 +14,12 @@ package main
 // Most images ship no modprobe (ubuntu:24.04 and debian need `kmod`), and the
 // host's tree is Ubuntu's zstd-compressed .ko that busybox and older kmod cannot
 // read. finit_module(2) with MODULE_INIT_COMPRESSED_FILE has the kernel
-// decompress them itself, so this needs neither. An image's own modprobe sees
-// only the template's tree; `pt-modprobe NAME` sees both.
+// decompress them itself, so this needs neither. The host's tree also shows
+// through the template's own /lib/modules/<kver> (overlayModuleTree), so an
+// image's modprobe finds every module as well: a script that runs
+// `set -e; modprobe br_netfilter` needs kmod with zstd, which ubuntu and debian
+// have. kernel.modprobe is set last, so a boot script that waits for it (pt-init
+// does) finds both loaders ready.
 //
 // A name is looked up first in the template's own /lib/modules/<kver> (a GPU
 // driver or a DKMS build lives there), then in the host's tree. Resolution
@@ -86,11 +90,58 @@ func setupModuleDisk() {
 		log.Printf("[invm-agent] module disk: %v", err)
 		return
 	}
+	overlayModuleTree(kernelRelease(), mounts)
 	if err := os.WriteFile("/proc/sys/kernel/modprobe", []byte(modprobeLink+"\n"), 0o644); err != nil {
 		log.Printf("[invm-agent] module disk: %v", err)
 		return
 	}
 	log.Printf("[invm-agent] module disk %s on %s; kernel.modprobe=%s", d.node(), sharedModDir, modprobeLink)
+}
+
+// overlayModuleTree mounts the host's tree under the template's own
+// /lib/modules/<kver> as an overlay whose upper layer is that same directory:
+// the template's files win, and whatever writes there (depmod, dpkg, DKMS)
+// lands on the root disk as it always did. A read-only root gets a read-only
+// overlay. Skipped when the template has no tree for this kernel, or already
+// shows the host's (a respawned agent).
+func overlayModuleTree(kver string, mounts []mountEntry) {
+	dir := "/lib/modules/" + kver
+	if st, err := os.Stat(dir); kver == "" || err != nil || !st.IsDir() {
+		return
+	}
+	for _, m := range mounts {
+		if m.mountPoint == dir {
+			return
+		}
+	}
+	if err := probeModule("overlay", "", []string{dir, sharedModDir}, finitModule); err != nil {
+		log.Printf("[invm-agent] module disk: overlay: %v", err)
+		return
+	}
+	work := "/lib/modules/.pt-kmod-work"
+	err := os.MkdirAll(work, 0o700)
+	if err == nil {
+		err = unix.Mount("overlay", dir, "overlay", 0, moduleOverlayOpts(dir, work, false))
+	}
+	if err != nil {
+		err = unix.Mount("overlay", dir, "overlay", unix.MS_RDONLY, moduleOverlayOpts(dir, work, true))
+	}
+	if err != nil {
+		log.Printf("[invm-agent] module disk: overlay on %s: %v", dir, err)
+	}
+}
+
+func moduleOverlayOpts(dir, work string, readOnly bool) string {
+	if readOnly {
+		return "lowerdir=" + dir + ":" + sharedModDir
+	}
+	return "lowerdir=" + sharedModDir + ",upperdir=" + dir + ",workdir=" + work
+}
+
+func kernelRelease() string {
+	var u unix.Utsname
+	_ = unix.Uname(&u)
+	return unix.ByteSliceToString(u.Release[:])
 }
 
 func maybeRunModprobe() {
@@ -99,9 +150,7 @@ func maybeRunModprobe() {
 	}
 	switch filepath.Base(os.Args[0]) {
 	case "pt-modprobe", "modprobe":
-		var u unix.Utsname
-		_ = unix.Uname(&u)
-		dirs := []string{"/lib/modules/" + unix.ByteSliceToString(u.Release[:]), sharedModDir}
+		dirs := []string{"/lib/modules/" + kernelRelease(), sharedModDir}
 		os.Exit(runModprobe(os.Args[1:], dirs, finitModule, os.Stderr))
 	}
 }

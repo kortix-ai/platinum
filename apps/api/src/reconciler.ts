@@ -2169,6 +2169,10 @@ async function cycle(): Promise<void> {
   // ENOSPC → 500 on every endpoint → kortix-master proxy stuck "starting"
   // → admin saw a green "running" badge for hours. With this step the
   // operator sees vm_disk_pressure in the events tab before the cascade.
+  // Grow nearly-full running disks live, and re-send grows that have not
+  // landed (diskGrow.ts). The /tmp sweep below cannot free a tenant's own data.
+  try { await (await import('./diskGrow')).autoGrowDisks(); }
+  catch (e: any) { console.warn(`[reconciler] disk grow err: ${e?.message ?? e}`); }
   const vmWarnPct = parseInt(process.env.PT_VM_DISK_WARN_PCT ?? '85');
   const vmCritPct = parseInt(process.env.PT_VM_DISK_CRIT_PCT ?? '95');
   const vmPressureRows = await db.execute(sql`

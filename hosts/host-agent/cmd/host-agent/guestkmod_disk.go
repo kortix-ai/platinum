@@ -20,9 +20,12 @@ package main
 // resume naming a file this host lacks cold-boots instead (loadAndResumeLocked).
 // Images are never deleted, because old snapshots keep naming them.
 //
-// PT_GUEST_KMOD=1 attaches the disk. Every host builds the image regardless, so
-// the flag goes on only after every host in the lane has one: a snapshot taken
-// with the disk must never reach a host that cannot open it.
+// The disk is attached unless PT_GUEST_KMOD=0. Every host builds the image at
+// start, before it takes a guest, so a snapshot taken with the disk finds it on
+// every host. It was opt-in (=1) until every lane ran with it (2026-10-07:
+// both dev hosts, the 5 EU prod hosts and the US host); on by default, a new
+// host cannot come up as the one host whose guests lose Docker. =0 is the kill
+// switch.
 
 import (
 	"crypto/sha256"
@@ -44,11 +47,11 @@ var guestKmodImage atomic.Value
 
 func guestKmodDir() string { return filepath.Join(dataRoot, "templates", "_kernel") }
 
-// guestKmodDiskSpec is the CH --disk spec for the module disk, or "" when the
-// lane has not enabled it or this host has no image.
+// guestKmodDiskSpec is the CH --disk spec for the module disk, or "" when it
+// is switched off or this host has no image.
 func guestKmodDiskSpec() string {
 	path, _ := guestKmodImage.Load().(string)
-	if os.Getenv("PT_GUEST_KMOD") != "1" || path == "" {
+	if os.Getenv("PT_GUEST_KMOD") == "0" || path == "" {
 		return ""
 	}
 	return fmt.Sprintf("path=%s,readonly=on,image_type=raw,num_queues=1,serial=%s", path, guestKmodSerial)

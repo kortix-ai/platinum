@@ -605,6 +605,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		guestSyncClock(sandboxID)
 		go startGuestNetKeepalive(sandboxID)
 		go migrateGuestTmp(sandboxID)
+		go applyGuestBaseline(sandboxID)
 	}
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
@@ -1224,6 +1225,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		guestSyncClock(sandboxID)
 		go startGuestNetKeepalive(sandboxID)
 		go migrateGuestTmp(sandboxID)
+		go applyGuestBaseline(sandboxID)
 	}()
 
 	// clone= is broken out of ch= because the two cannot be told apart from the

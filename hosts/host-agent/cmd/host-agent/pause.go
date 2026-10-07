@@ -2154,6 +2154,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	go startGuestNetKeepalive(sandboxID)
 	// A guest booted before the disk-backed /tmp moves onto it (guest_tmp.go).
 	go migrateGuestTmp(sandboxID)
+	go applyGuestBaseline(sandboxID)
 	timing.begin("post_ready")
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
 	return meta.IP, nil

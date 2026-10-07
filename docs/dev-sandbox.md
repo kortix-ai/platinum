@@ -57,18 +57,15 @@ You can grow the disk later, so this is recoverable. See [Grow the disk](#grow-t
 
 ## Grow the disk
 
-Disk can grow at any time. It cannot shrink: the host grows the filesystem offline with `resize2fs`, and shrinking a populated filesystem risks data loss.
+Disk can grow at any time. It cannot shrink, because shrinking a populated filesystem risks data loss.
 
-The sandbox must be stopped. The resize then cold-boots it.
+A running sandbox grows in place. Its processes and terminal sessions keep running:
 
 ```bash
-pt sandbox stop <id>
 pt sandbox resize <id> --disk 35
 ```
 
-Measured on a real box, 20 GB to 35 GB took about 30 seconds end to end, including the stop and the boot. Every file survived.
-
-**Warning:** stopping ends every process in the sandbox. Terminal sessions are lost, though the disk and its files are not. Commit your work first.
+The guest sees the bigger disk within a second; `df -h /` shows it. A sandbox whose template was built before October 2026 needs `resize2fs` (e2fsprogs) in its image to grow while running. Without it, stop the sandbox first: the resize then cold-boots it, which ends every process in the sandbox. The disk and its files survive.
 
 ## Run the agent as a non-root user
 
