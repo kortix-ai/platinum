@@ -286,6 +286,32 @@ func volLogTrack(mountID string) (has func(p string) bool, some func() bool, sto
 	return has, some, stop
 }
 
+// volLogTrackExact is volLogTrack for a read-only view's catch-up: it tells
+// only whether a batch changed exactly path p (a file it wrote or removed),
+// not one of p's folders, since a view's catch-up records nothing per path
+// and must not leave a file behind for a batch that only made its folder.
+func volLogTrackExact(mountID string) (has func(p string) bool, stop func()) {
+	g := volFileGateOf(mountID)
+	t := &volTouched{paths: map[string]bool{}, under: map[string]bool{}}
+	g.mu.Lock()
+	g.touched = t
+	t.add(g.logCur)
+	g.mu.Unlock()
+	has = func(p string) bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return t.paths[p]
+	}
+	stop = func() {
+		g.mu.Lock()
+		if g.touched == t {
+			g.touched = nil
+		}
+		g.mu.Unlock()
+	}
+	return has, stop
+}
+
 // volLogTouch reports the paths a change-log batch is about to change in
 // mountID to the sync tracking it, if any. Called holding the file gate.
 func volLogTouch(mountID string, paths []string) {
@@ -680,19 +706,28 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		}
 		defer release()
 	}
-	if len(adopt) > 0 {
-		if err := c.Adopt(ctx, mi.MountID, mi.Generation, adopt); err != nil {
+	if g.record != nil {
+		if err := g.record(adopt); err != nil {
 			cleanup(false, abs)
-			return n, fmt.Errorf("sync: adopt: %w", err)
+			return n, fmt.Errorf("sync: record: %w", err)
 		}
+	} else {
+		if len(adopt) > 0 {
+			if err := c.Adopt(ctx, mi.MountID, mi.Generation, adopt); err != nil {
+				cleanup(false, abs)
+				return n, fmt.Errorf("sync: adopt: %w", err)
+			}
+		}
+		volNoteAdopting(mi.MountID, adopt, true)
 	}
-	volNoteAdopting(mi.MountID, adopt, true)
 	res, err := g.renameChunk(ctx, ops)
 	if err != nil {
 		cleanup(false, abs)
 		return n, err
 	}
-	volNoteAdopting(mi.MountID, adopt, false)
+	if g.record == nil {
+		volNoteAdopting(mi.MountID, adopt, false)
+	}
 	// Renamed, or removed by the batch. The temp files of the files left
 	// out of it (no stat came back) are removed below, and forgotten only
 	// once they are.
@@ -711,7 +746,9 @@ func (g volGuestFS) applyChunk(ctx context.Context, c *vold.Client, mi vold.Moun
 		done[items[opItem[k]].path] = volSyncedFile{vid: items[opItem[k]].e.Vid, raw: ops[k].id}
 		placed = append(placed, adopt[k])
 	}
-	volPlaced(ctx, c, mi.MountID, mi.Generation, placed)
+	if g.record == nil {
+		volPlaced(ctx, c, mi.MountID, mi.Generation, placed)
+	}
 	if len(ops) < len(items) {
 		// The temp files whose stat did not come back.
 		inBatch := make(map[string]bool, len(ops))

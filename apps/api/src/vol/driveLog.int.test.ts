@@ -3,13 +3,15 @@
 // reader gets the other writers' entries with a cursor past what it skipped.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
 
 const pg = intPg();
 let orgId = '';
 let hostId = '';
 let volumeId = '';
+let templateId = '';
+const sandboxIds: string[] = [];
 const FP = 'f'.repeat(64);
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 
@@ -30,6 +32,11 @@ afterAll(async () => {
     await pg`DELETE FROM volumes WHERE id = ${volumeId}`;
   }
   await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  if (sandboxIds.length) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${sandboxIds})`;
+    await pg`DELETE FROM sandboxes WHERE id = ANY(${sandboxIds})`;
+  }
+  if (templateId) await pg`DELETE FROM templates WHERE id = ${templateId}`;
   await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, orgId);
   await pg.end();
@@ -172,4 +179,106 @@ dbTest('an append is bounded by its paths and parent folders, not just its entry
   expect((ok.body.seqs as number[]).length).toBe(DRIVE_LOG_MAX_ENTRIES);
   const contested = await pg`SELECT path FROM volume_drive_log WHERE commit_id = ${ca.commitId} AND contested`;
   expect(contested.map((r: any) => r.path)).toEqual([at(last)]);
+});
+
+// Inline entries: a writer appends what a receiver applies from the entry
+// alone before its commit is recorded (anything else then is refused), the
+// bytes and metadata come back exactly, the append after the commit reuses
+// those rows, and a read page stops at its inline byte bound.
+dbTest('an inline append goes before its commit only when self-contained, and its bytes come back in bounded pages', async () => {
+  const { hostAppendDriveLog, hostReadDriveLog, DRIVE_LOG_INLINE_MAX, DRIVE_LOG_PAGE_INLINE_MAX } = await import('./driveLog');
+  const a = await mount();
+  const c = await mount();
+  const pending = { commitId: newCommitId(), imageSha: sha('q'), indexSha: sha('r'), sizeBytes: 1073741824 };
+  const meta = { inline: true, mode: 0o100644, uid: 1000, gid: 1001, mtimeNs: '1700000000123456789' };
+  const put = { path: 'in/a.txt', op: 'put', vid: 'va', baseVid: '', size: 5, ...meta, data: Buffer.from('hello').toString('base64') };
+  const mkdir = { path: 'in', op: 'mkdir', vid: 'va', baseVid: '', size: 0, inline: true, mode: 0o40755, uid: 0, gid: 0, mtimeNs: '5' };
+  const del = { path: 'gone', op: 'del', vid: '', baseVid: 'old', size: 0 };
+  const plainPut = { path: 'big', op: 'put', vid: 'va', baseVid: '', size: 1 << 20 };
+
+  // Not recorded yet: only self-contained entries are taken.
+  const early = await hostAppendDriveLog(hostId, a, { commit: pending, entries: [mkdir, put, del, plainPut] });
+  expect([early.status, early.body.code]).toEqual([409, 'commit_unknown']);
+  expect((await hostAppendDriveLog(hostId, a, { commit: pending, entries: [{ ...put, data: Buffer.from('hell').toString('base64') }] })).status).toBe(400);
+  expect((await hostAppendDriveLog(hostId, a, { commit: pending, entries: [{ ...del, inline: true }] })).status).toBe(400);
+  expect((await hostAppendDriveLog(hostId, a, { commit: pending, entries: [{ ...plainPut, data: 'AA==' }] })).status).toBe(400);
+  const r1 = await hostAppendDriveLog(hostId, a, { commit: pending, entries: [mkdir, put, del] });
+  expect(r1.status).toBe(200);
+  const seqs = r1.body.seqs as number[];
+
+  const read = await hostReadDriveLog(hostId, c, { after: String(seqs[0] - 1) });
+  const got = (read.body.entries as any[]).filter((e) => seqs.includes(e.seq));
+  expect(got.map((e) => [e.path, e.op, e.inline, e.data, e.mtimeNs, e.mode, e.uid, e.gid])).toEqual([
+    ['in', 'mkdir', true, undefined, '5', 0o40755, 0, 0],
+    ['in/a.txt', 'put', true, 'aGVsbG8=', '1700000000123456789', 0o100644, 1000, 1001],
+    ['gone', 'del', undefined, undefined, undefined, undefined, undefined, undefined],
+  ]);
+
+  // The commit lands; the append after it names every entry again, plain.
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes)
+           VALUES (${pending.commitId}, ${volumeId}, ${orgId}, 'side', 'sandbox', ${pending.imageSha}, ${pending.indexSha}, ${pending.sizeBytes})`;
+  const strip = (e: any) => ({ path: e.path, op: e.op, vid: e.vid, baseVid: e.baseVid, size: e.size });
+  const late = await hostAppendDriveLog(hostId, a, { commit: pending, entries: [mkdir, put, del, plainPut].map(strip) });
+  expect(late.status).toBe(200);
+  expect((late.body.seqs as number[]).slice(0, 3)).toEqual(seqs);
+  const again = (await hostReadDriveLog(hostId, c, { after: String(seqs[0] - 1) })).body.entries as any[];
+  expect(again.find((e) => e.path === 'in/a.txt').data).toBe('aGVsbG8=');
+  expect(again.find((e) => e.path === 'big').inline).toBeUndefined();
+  expect((await hostAppendDriveLog(hostId, a, { commit: { ...pending, indexSha: sha('s') }, entries: [del] })).body.code).toBe('commit_mismatch');
+
+  // Bounds: an append's inline bytes (413), a page's (stops at the row that reaches it).
+  const full = Buffer.alloc(DRIVE_LOG_INLINE_MAX, 7).toString('base64');
+  const files = (n: number, dir: string) => Array.from({ length: n }, (_, i) => ({ ...meta, path: `${dir}/${i}`, op: 'put', vid: 'vb', baseVid: '', size: DRIVE_LOG_INLINE_MAX, data: full }));
+  const tooMuch = await hostAppendDriveLog(hostId, a, { commit: { ...pending, commitId: newCommitId() }, entries: files(130, 'x') });
+  expect([tooMuch.status, tooMuch.body.code]).toEqual([413, 'log_append_too_large']);
+  const perPage = DRIVE_LOG_PAGE_INLINE_MAX / DRIVE_LOG_INLINE_MAX;
+  const many = await hostAppendDriveLog(hostId, a, { commit: { ...pending, commitId: newCommitId() }, entries: files(perPage + 6, 'p') });
+  expect(many.status).toBe(200);
+  const mseqs = many.body.seqs as number[];
+  const p1 = await hostReadDriveLog(hostId, c, { after: String(mseqs[0] - 1) });
+  expect([(p1.body.entries as any[]).length, p1.body.more, p1.body.last]).toEqual([perPage, true, mseqs[perPage - 1]]);
+  expect(Buffer.from((p1.body.entries as any[])[0].data, 'base64').length).toBe(DRIVE_LOG_INLINE_MAX);
+  const p2 = await hostReadDriveLog(hostId, c, { after: String(p1.body.last) });
+  expect((p2.body.entries as any[]).map((e) => e.seq)).toEqual(mseqs.slice(perPage));
+});
+
+// A read-only drive mount (a view) applies the log only on a host that can
+// (vol_v 6); it never appends.
+dbTest('the fan-out wakes a read-only drive view only on a host that applies the log to views', async () => {
+  const { fanOutLogApply, hostAppendDriveLog } = await import('./driveLog');
+  if (!volumeId) {
+    volumeId = newVolumeId();
+    await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, sync_mode)
+             VALUES (${volumeId}, ${orgId}, ${volumeId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, 1, 'drive')`;
+  }
+  templateId = await makeTemplate(pg);
+  const live = async (readOnly: boolean, subPath = '') => {
+    const sid = await makeSandbox(pg, { orgId, templateId, hostId });
+    sandboxIds.push(sid);
+    const id = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, state)
+             VALUES (${id}, ${volumeId}, ${orgId}, ${sid}, ${hostId}, '/data', ${subPath}, ${readOnly}, 1, 'mounted')`;
+    return id;
+  };
+  const writer = await live(false);
+  const rw = await live(false);
+  const ro = await live(true);
+  await live(true, 'sub'); // a part of the volume: never
+  const woken = async () => {
+    await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+    await fanOutLogApply(volumeId, writer, 1);
+    const rows = await pg`SELECT payload->>'mountId' AS m FROM host_commands WHERE host_id = ${hostId} AND op = 'volume.logapply'`;
+    return rows.map((r: any) => r.m).sort();
+  };
+  try {
+    await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
+    expect(await woken()).toEqual([rw]);
+    await pg`UPDATE hosts SET vol_v = 6 WHERE id = ${hostId}`;
+    expect(await woken()).toEqual([rw, ro].sort());
+    const c = await commit('ro');
+    const r = await hostAppendDriveLog(hostId, ro, { commit: c, entries: [{ path: 'ro.txt', op: 'put', vid: 'v', baseVid: '', size: 1 }] });
+    expect([r.status, r.body.code]).toEqual([409, 'not_drive_writer']);
+  } finally {
+    await pg`UPDATE hosts SET vol_v = 5 WHERE id = ${hostId}`;
+  }
 });

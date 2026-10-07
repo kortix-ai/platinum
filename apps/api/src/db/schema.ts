@@ -1492,6 +1492,12 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   srcBaseVid: text('src_base_vid').notNull().default(''),
   mountId: text('mount_id').notNull(),
   contested: boolean('contested').notNull().default(false),
+  // Inline entries (a small file's put, a new folder's mkdir): {mode, uid,
+  // gid, mtimeNs (a decimal string), holes}, and a put's bytes (at most
+  // 64 KiB). A receiver applies such a row without the writer's commit.
+  // NULL: it reads the commit.
+  inlineMeta: jsonb('inline_meta'),
+  inlineData: bytea('inline_data'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.volumeId, t.seq] }),

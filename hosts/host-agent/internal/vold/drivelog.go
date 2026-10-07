@@ -15,20 +15,33 @@ import (
 // the volume's other mounts at once. The merge still folds the same commit
 // into head as before: the log only gets the change there sooner.
 //
-//   - Appended after SubmitCommit answered, never before: the commit's blocks
-//     are in S3 by then (a commit with fast-acked blocks still pending in
-//     L1/L2 is not appended at all, the merge carries it), so a receiver
-//     never reads a version that could still be lost.
+//   - Two appends per commit. The entries a receiver applies from the entry
+//     alone (LogChange.SelfContained: a small file with its bytes inline, a
+//     removal, a folder made or removed) go as soon as the index is built,
+//     while the blocks still upload: the control plane stores them
+//     durably and takes them before it has recorded the commit. The rest
+//     go after SubmitCommit answered, never before: the commit's blocks are
+//     in S3 by then (a commit with fast-acked blocks still pending in L1/L2
+//     gets no second append, the merge carries it), so a receiver never
+//     reads a version that could still be lost. The second append names
+//     every entry again, without data: the control plane keys entries by
+//     commit and path, so the first append's rows stay as they were.
 //   - In commit order, one append at a time per mount: a later commit's
 //     entry for a path never gets a lower log position than an earlier one.
-//   - Retried a few times; the control plane keys each entry by commit and
-//     path, so a retry after a lost answer adds nothing twice. A request the
-//     control plane refused (a 4xx: malformed, too large, a mount or commit
-//     it does not take) gets the same answer again: never retried.
+//   - Retried through a control plane restart (driveLogRetry, ~30 s); a
+//     retry after a lost answer adds nothing twice. A request the control
+//     plane refused (a 4xx: malformed, too large, a mount or commit it does
+//     not take) gets the same answer again: never retried.
 //   - Never blocks or fails the commit. An append that gives up only costs
 //     the receivers the merge's latency.
 
-var driveLogRetry = []time.Duration{200 * time.Millisecond, time.Second, 3 * time.Second}
+var driveLogRetry = []time.Duration{200 * time.Millisecond, time.Second, 2 * time.Second, 3 * time.Second,
+	4 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second, 5 * time.Second}
+
+// driveLogQueueMax bounds a mount's waiting appends (a control plane away
+// for long while the mount keeps committing): past it new ones are dropped
+// and the merge carries them.
+const driveLogQueueMax = 256
 
 type driveLogQueue struct {
 	mu      sync.Mutex
@@ -49,6 +62,11 @@ func (d *Daemon) queueDriveLog(mountID string, r DriveLogReq) {
 	}
 	q := d.driveLogQ(mountID)
 	q.mu.Lock()
+	if len(q.jobs) >= driveLogQueueMax {
+		q.mu.Unlock()
+		log.Printf("[vold] %s drive log: commit %s: %d appends waiting: %d entries not appended (the merge carries them)", mountID, r.Commit.CommitID, driveLogQueueMax, len(r.Entries))
+		return
+	}
 	q.jobs = append(q.jobs, r)
 	if q.running {
 		q.mu.Unlock()

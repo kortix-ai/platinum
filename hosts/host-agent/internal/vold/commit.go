@@ -388,13 +388,45 @@ func (m *Mount) probeGuest() {
 // with the merge's pace instead of queueing behind it.
 const driveMergesInFlight = 3
 
+// driveLogMergesInFlight is the same bound for a mount on the drive change
+// log. Its commits are what put its edits on the log, so pacing them by the
+// merge put the merge's latency (seconds, and minutes while a gateway
+// restarts or S3 is away) back in front of every edit the log carries. The
+// gateway folds a mount's chain of jobs into one apply, so the merge's work
+// grows with the paths changed, not with the commits: one merge batch's worth
+// may wait before the mount's commits slow to the merge's pace.
+const driveLogMergesInFlight = 64
+
+// driveLogFlushGap spaces a drive-log mount's flush commits by how far its
+// merges are behind: half a second per side commit still waiting for its
+// merge (at least one), at most driveLogFlushGapMax (a merge outage, when
+// the jobs pile up, costs an edit at most two seconds more). They no longer stop
+// for the merge (driveLogMergesInFlight), and a busy guest flushes all the
+// time: committing at every flush doubled the volume's merge jobs, the merge
+// fell behind (6.8 s p50 from commit to head on the rig, against 1.5 s), and
+// every sync settling against head held the mount's commits longer. Spaced
+// by the backlog, a mount's commits keep its edits flowing onto the log
+// while the merge keeps up, and slow down with it when it does not.
+func (m *Mount) driveLogFlushGap() time.Duration {
+	return min(driveLogFlushGapMin*time.Duration(max(1, len(m.pendingJobs()))), driveLogFlushGapMax)
+}
+
+const (
+	driveLogFlushGapMin = 500 * time.Millisecond
+	driveLogFlushGapMax = 2 * time.Second
+)
+
 // mergeBehind reports whether a drive mount's background commits wait for
 // its merges (see driveMergesInFlight).
 func (m *Mount) mergeBehind() bool {
 	if !m.st.Drive || m.closed.Load() {
 		return false
 	}
-	return len(m.pendingJobs()) >= driveMergesInFlight
+	limit := driveMergesInFlight
+	if m.st.Policy.DriveLog {
+		limit = driveLogMergesInFlight
+	}
+	return len(m.pendingJobs()) >= limit
 }
 
 // awaitOldestJob follows the mount's oldest queued side commit until its
@@ -769,6 +801,23 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		stats.ChangedPaths, stats.DeletedPaths = idx.ChangedPaths, idx.DeletedPaths
 		return nil
 	}()
+	if idxErr == nil && st.Policy.DriveLog && st.SubPath == "" && !e.carrier && e.logEarly != indexSha {
+		// The entries a receiver applies from the entry alone (a small
+		// file's bytes, a removal, a folder made or removed) go on the log
+		// now, while the blocks still upload: the control plane holds them
+		// durably, and takes them before the commit it has not recorded yet.
+		// Everything else waits for the commit, below.
+		var early []LogChange
+		for _, c := range idx.LogChanges {
+			if c.SelfContained() {
+				early = append(early, c)
+			}
+		}
+		if len(early) > 0 {
+			e.logEarly = indexSha
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: CommitRef{CommitID: e.commitID, ImageSha: imageSha, IndexSha: indexSha, SizeBytes: newMap.SizeBytes}, Entries: early})
+		}
+	}
 	var meta []MetaObject // sent inline
 	if idxErr == nil && e.carrier && len(idx.Removed) == 0 {
 		// The guest still has every copy: settled, and nothing to carry.
@@ -948,7 +997,13 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			// Only on L1/L2 until the PUTs land: the merge carries it.
 			log.Printf("[vold] %s drive log: commit %s has %d blocks not yet in S3: not appended", m.key(), e.commitID, len(req.PendingBlocks))
 		} else {
-			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: idx.LogChanges})
+			// The early append's rows are reused (keyed by commit and path);
+			// one it could not deliver lands now, through the commit.
+			entries := make([]LogChange, len(idx.LogChanges))
+			for i, c := range idx.LogChanges {
+				entries[i] = c.plain()
+			}
+			m.d.queueDriveLog(st.MountID, DriveLogReq{Commit: ref, Entries: entries})
 		}
 	}
 	return res, nil
@@ -1661,6 +1716,10 @@ func (m *Mount) loop() {
 		// probeAt is when a drive-log mount's guest is asked for its
 		// unsynced writes next (driveProbeEvery).
 		probeAt time.Time
+		// What a commit waited for since the device went dirty (the
+		// cadence line): a sync's hold, or the mount's merges.
+		waitFrom, lastIter time.Time
+		heldFor, behindFor time.Duration
 	)
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
@@ -1688,6 +1747,9 @@ func (m *Mount) loop() {
 			if next := lastStart.Add(minInterval()); next.After(at) {
 				at = next
 			}
+			if next := lastStart.Add(m.driveLogFlushGap()); m.st.Policy.DriveLog && next.After(at) {
+				at = next
+			}
 			if flushAt.IsZero() || at.Before(flushAt) {
 				flushAt = at
 				// The tick is too coarse for the debounce: wake at flushAt.
@@ -1700,6 +1762,14 @@ func (m *Mount) loop() {
 		now := time.Now()
 		ls := m.ls.Load()
 		pending := len(ls.frozen) > 0
+		if !waitFrom.IsZero() {
+			if dt := now.Sub(lastIter); m.held(now) {
+				heldFor += dt
+			} else if m.mergeBehind() {
+				behindFor += dt
+			}
+		}
+		lastIter = now
 		activeDirty := ls.active != nil && !ls.active.bm.empty()
 		// A thaw rewrites the superblock, so every commit leaves that unit
 		// behind in the new epoch. Only more than that is worth a commit.
@@ -1708,6 +1778,9 @@ func (m *Mount) loop() {
 			dirtySince = time.Time{}
 		} else if dirtySince.IsZero() {
 			dirtySince = now
+		}
+		if realDirty && waitFrom.IsZero() {
+			waitFrom = now
 		}
 		if m.closed.Load() && len(waiters) == 0 && m.settled() {
 			m.closeStop()
@@ -1725,6 +1798,11 @@ func (m *Mount) loop() {
 				return
 			}
 			continue
+		}
+		if m.st.Policy.DriveLog && !m.closed.Load() && len(m.pendingJobs()) > 0 {
+			// A drive-log mount's flush gap follows its merges
+			// (driveLogFlushGap): its oldest one is followed as it lands.
+			m.awaitOldestJob()
 		}
 		due := false
 		reason := "background"
@@ -1819,6 +1897,12 @@ func (m *Mount) loop() {
 		ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "c/"+m.key()), 10*time.Minute)
 		res, err := m.runCommit(ctx, o)
 		cancel()
+		if !waitFrom.IsZero() && m.st.Drive {
+			log.Printf("[perf] vold %s cadence %s: dirty=%s held=%s behind=%s commit=%s %s", m.key(), reason,
+				now.Sub(waitFrom).Round(time.Millisecond), heldFor.Round(time.Millisecond), behindFor.Round(time.Millisecond),
+				time.Since(now).Round(time.Millisecond), res.Outcome)
+		}
+		waitFrom, heldFor, behindFor = time.Time{}, 0, 0
 		if err != nil {
 			backoff = commitBackoff(backoff, treeTooLarge(err))
 			retryAt = time.Now().Add(backoff)

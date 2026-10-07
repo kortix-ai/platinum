@@ -68,6 +68,11 @@ const (
 	// volLogPendingMax bounds what a mount's runs keep deferred; past it the
 	// oldest are dropped (the merge and the next sync bring them).
 	volLogPendingMax = 20000
+	// Inline bytes a round reads, and a mount keeps deferred. Past the
+	// second the older entries drop theirs: they read the writer's commit
+	// instead, as entries without data do.
+	volLogReadDataMax    = 32 << 20
+	volLogPendingDataMax = 64 << 20
 )
 
 // volLogPending are, per mount, the folded entries a run read and has not
@@ -198,6 +203,15 @@ func volLogDefer(mountID string, effs []*volLogEff) {
 		}
 		all = kept
 	}
+	var data int
+	for _, e := range all {
+		if !e.Inline || e.Op != "put" {
+			continue
+		}
+		if data += len(e.Data); data > volLogPendingDataMax {
+			e.Inline, e.Data = false, nil
+		}
+	}
 	volLogPending[mountID] = all
 }
 
@@ -206,6 +220,7 @@ func volLogDefer(mountID string, effs []*volLogEff) {
 // entries remain.
 func volReadDriveLog(ctx context.Context, mountID string, after int64) (entries []volLogEntry, last int64, more bool, err error) {
 	last = after
+	data := 0
 	for {
 		page, err := volGetDriveLog(ctx, mountID, last)
 		if err != nil {
@@ -214,12 +229,13 @@ func volReadDriveLog(ctx context.Context, mountID string, after int64) (entries 
 		entries = append(entries, page.Entries...)
 		for _, e := range page.Entries {
 			last = max(last, e.Seq)
+			data += len(e.Data)
 		}
 		last = max(last, page.Last)
 		if !page.More || len(page.Entries) == 0 && page.Last <= after {
 			return entries, last, false, nil
 		}
-		if len(entries) >= volLogReadMax {
+		if len(entries) >= volLogReadMax || data >= volLogReadDataMax {
 			return entries, last, true, nil
 		}
 		after = last
@@ -530,8 +546,8 @@ func volLogSlots(effs []*volLogEff) [][]*volLogEff {
 	return slots
 }
 
-// volLogApply applies folded entries to a live read/write drive mount, a
-// batch at a time. Between batches, stop (new entries arrived) ends it: rest
+// volLogApply applies folded entries to a live read/write drive mount, or a
+// read-only view (vol_logapply_view.go), a batch at a time. Between batches, stop (new entries arrived) ends it: rest
 // are the entries it did not get to, and on an error, the failed batch's too.
 //
 // fresh is the cursor before this round read the log: an entry past it
@@ -549,9 +565,13 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		if err != nil {
 			e = " err=" + err.Error()
 		}
-		log.Printf("[perf] %s volume.logapply %s paths=%d batches=%d/%d deferred=%d applied=%d kept=%d skipped=%d first=%s took=%s%s",
+		var lag []int64
+		if st.a != nil {
+			lag, st.a.lag = st.a.lag, nil
+		}
+		log.Printf("[perf] %s volume.logapply %s paths=%d batches=%d/%d deferred=%d applied=%d kept=%d skipped=%d first=%s took=%s%s%s",
 			sandboxID, mountID, len(effs), done, len(steps), len(rest), n["applied"], n["kept"], n["skipped"],
-			first.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), e)
+			first.Round(time.Millisecond), time.Since(t0).Round(time.Millisecond), volLogLagStat(lag), e)
 	}()
 	if len(steps) == 0 {
 		return nil, n, nil
@@ -569,25 +589,35 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		return effs, n, err
 	}
 	volLogRestore(mi)
-	if mi.SandboxID != sandboxID || mi.Closed || mi.ReadOnly || mi.View || mi.SubPath != "" {
+	root := mi.MountPath
+	view := volLogViewMount(mi)
+	if view {
+		// A read-only view: the log goes where its catch-ups go
+		// (vol_logapply_view.go).
+		root = volViewLogPath(ctx, sandboxID, mi)
+	}
+	if mi.SandboxID != sandboxID || mi.Closed || mi.SubPath != "" || (mi.ReadOnly || mi.View) && !view || root == "" {
 		n["skipped"] += len(effs) - skipped
-		return nil, n, nil // not a live read/write drive mount here: nothing to do
+		return nil, n, nil // not a live drive mount here the log applies to: nothing to do
 	}
 	a := st.a
 	if a != nil && len(a.srcs) > volLogSrcsMax {
 		a.srcs = map[string]*volLogSrc{} // a long run: drop the writers' commits read so far
 	}
-	if a == nil || a.gen != mi.Generation || a.g.root != mi.MountPath {
+	if a == nil || a.gen != mi.Generation || a.g.root != root {
 		// The run's first round, or the mount moved to a new disk since.
 		a = &volLogApplier{c: c, gw: gw, sandboxID: sandboxID, mountID: mountID, gen: mi.Generation, org: mi.OrgID, volumeID: mi.VolumeID,
-			srcs: map[string]*volLogSrc{}, gate: &st.gate}
-		a.g = volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: a.hold, logApplied: true}
+			srcs: map[string]*volLogSrc{}, gate: &st.gate, view: view}
+		a.g = volGuestFS{sandboxID: sandboxID, root: root, stepHold: a.hold, logApplied: true}
+		if view {
+			a.g.stepHold, a.g.record = nil, a.recordView
+		}
 		a.g.noReplace, a.g.batchStage = volGuestStageCaps(ctx, sandboxID)
 		st.a = a
 	}
 	a.n = n
 	for k, s := range steps {
-		if k > 0 && stop() {
+		if k > 1 && time.Since(t0) >= volLogFreshEvery && stop() {
 			// New entries: the next round reads them and puts them first,
 			// still holding the gate if this round had it.
 			for _, r := range steps[k:] {
@@ -599,6 +629,9 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 		step := a.step
 		if s.ns != nil {
 			step = a.stepNS
+		}
+		if a.view {
+			step = a.stepView
 		}
 		if err := step(ctx, s); err != nil {
 			st.gate.drop()
@@ -614,6 +647,15 @@ func volLogApply(ctx context.Context, st *volLogRunState, sandboxID, mountID str
 	}
 	return nil, n, nil
 }
+
+// volLogFreshEvery: how long a round applies its batches before it stops
+// for entries appended meanwhile, and never before its second batch (the
+// first is short, volLogFirstBatch). Stopping after every batch when the log
+// never goes quiet (busy writers append several times a second) applied one
+// small batch per round, re-read and re-folded everything left each time,
+// and starved what was deferred: the backlog grew without bound. A first
+// batch slower than this (a sync holding the file gate) did the same.
+const volLogFreshEvery = 500 * time.Millisecond
 
 // volLogSrcsMax: writers' commits a run keeps loaded across its rounds.
 const volLogSrcsMax = 64
@@ -696,6 +738,26 @@ type volLogApplier struct {
 	n                  map[string]int
 	srcs               map[string]*volLogSrc // commitID ->
 	gate               *volLogGate           // nil: each batch takes the gate itself
+	view               bool                  // a read-only view (stepView)
+	// lag: for each entry applied since the last [perf] line, how long
+	// after its append it landed in the guest (ms).
+	lag []int64
+}
+
+// noteLag records an applied entry's append-to-guest lag.
+func (a *volLogApplier) noteLag(e *volLogEff) {
+	if e.At > 0 {
+		a.lag = append(a.lag, time.Now().UnixMilli()-e.At)
+	}
+}
+
+// volLogLagStat is the [perf] line's lag summary: " lag=p50/max" in ms.
+func volLogLagStat(lag []int64) string {
+	if len(lag) == 0 {
+		return ""
+	}
+	slices.Sort(lag)
+	return fmt.Sprintf(" lag=%d/%dms", lag[len(lag)/2], lag[len(lag)-1])
 }
 
 // lockFiles takes the mount's file gate for a batch: through the run's hold
@@ -748,6 +810,9 @@ func (a *volLogApplier) hold(ctx context.Context) (func(), error) {
 
 // sources loads the writers' commits the puts name, in parallel.
 func (a *volLogApplier) sources(ctx context.Context, puts []*volLogEff) {
+	if len(puts) == 0 {
+		return
+	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	st := a.gw.BlockStore()
@@ -787,12 +852,34 @@ type volLogPut struct {
 // prepare finds each put's version in its writer's commit, and reads the
 // small ones. A version that cannot be read or is a SQLite database is
 // left to the merge.
+//
+// An inline put carries its bytes and metadata: it needs no writer's commit
+// (which may not even be recorded yet), only the same SQLite check.
 func (a *volLogApplier) prepare(ctx context.Context, puts []*volLogEff) []*volLogPut {
-	a.sources(ctx, puts)
 	out := make([]*volLogPut, len(puts))
+	var load []*volLogEff
+	for i, e := range puts {
+		we := e.inlineEntry()
+		if we == nil {
+			load = append(load, e)
+			continue
+		}
+		if we.Size >= 16 && bytes.HasPrefix(e.Data, []byte(volSQLiteMagic)) {
+			continue
+		}
+		body := e.Data
+		if body == nil {
+			body = []byte{}
+		}
+		out[i] = &volLogPut{eff: e, we: we, body: body}
+	}
+	a.sources(ctx, load)
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	for i, e := range puts {
+		if e.inlineEntry() != nil {
+			continue
+		}
 		s := a.srcs[e.Commit.CommitID]
 		if s.err != nil {
 			log.Printf("[host-agent] %s: logapply %s: commit %s: %v (left to the merge)", a.sandboxID, a.mountID, e.Commit.CommitID, s.err)
@@ -895,6 +982,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 
 	var dels []volGuardOp
 	delRec := map[string]volLogRec{}
+	delEff := map[string]*volLogEff{}
 	for _, e := range s.dels {
 		local := locals[e.Path]
 		if !over(e, local) {
@@ -907,6 +995,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 		bv, _ := volimg.ParseULID(e.BaseVid)
 		dels = append(dels, volGuardOp{del: true, path: e.Path, expect: local.raw})
 		delRec[e.Path] = volLogRec{op: "del", vid: bv}
+		delEff[e.Path] = e
 	}
 	var items []volStageItem
 	byEntry := map[*volimg.Entry]*volLogPut{}
@@ -960,6 +1049,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 				rec.at = time.Now()
 				applied[dels[i].path] = rec
 				delete(done, dels[i].path)
+				a.noteLag(delEff[dels[i].path])
 			} else {
 				n["kept"]++
 			}
@@ -985,6 +1075,7 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 	for _, it := range items {
 		if d, ok := done[it.path]; ok && d.vid == it.e.Vid {
 			recs[it.path] = volLogRec{op: "put", vid: it.e.Vid, at: time.Now()}
+			a.noteLag(byEntry[it.e].eff)
 		}
 	}
 	volLogNote(a.mountID, recs)

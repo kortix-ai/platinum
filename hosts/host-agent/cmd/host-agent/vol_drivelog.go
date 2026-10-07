@@ -295,6 +295,73 @@ func volLogChanges(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp
 	return out
 }
 
+// volLogInline fills in what a receiver needs to apply a logged small file
+// or new folder without the writer's commit (vold.LogChange.Inline): a
+// folder's mode, owner and mtime, and a regular file's too with its bytes,
+// read from the frozen image the commit indexes. Files up to
+// vold.LogInlineMax bytes, vold.LogInlineCommitMax per commit; the rest, a
+// file that reads as a SQLite database, and one the image cannot answer for
+// go without, through the commit as before.
+func volLogInline(ctx context.Context, img vold.ImageView, ops []volimg.EntryOp, changes []vold.LogChange) {
+	if len(changes) == 0 || img == nil {
+		return
+	}
+	ents := make(map[string]*volimg.Entry, len(ops))
+	for i := range ops {
+		if !ops[i].Del && ops[i].Entry != nil {
+			ents[ops[i].Entry.Path] = ops[i].Entry
+		}
+	}
+	budget := uint64(vold.LogInlineCommitMax)
+	for i := range changes {
+		c := &changes[i]
+		e := ents[c.Path]
+		if e == nil || volimg.VidString(e.Vid) != c.Vid {
+			continue
+		}
+		switch {
+		case c.Op == "mkdir" && e.Type == volimg.TypeDir:
+			c.Inline, c.Mode, c.UID, c.GID, c.MtimeNs = true, e.Mode, e.UID, e.GID, e.MtimeNs
+		case c.Op == "put" && e.Type == volimg.TypeFile && e.Nlink <= 1 && e.Size <= vold.LogInlineMax && e.Size <= budget && uint64(c.Size) == e.Size:
+			data, holes, err := volReadSmall(ctx, img, e)
+			if err != nil || bytes.HasPrefix(data, []byte(volSQLiteMagic)) {
+				continue
+			}
+			budget -= e.Size
+			c.Inline, c.Mode, c.UID, c.GID, c.MtimeNs, c.Holes, c.Data = true, e.Mode, e.UID, e.GID, e.MtimeNs, holes, data
+		}
+	}
+}
+
+const volSQLiteMagic = "SQLite format 3\x00"
+
+// volReadSmall reads a small file's bytes from a frozen image by its
+// extents (a hole reads as zeros, as the gateway reads it). holes: some of
+// the file is unallocated.
+func volReadSmall(ctx context.Context, img vold.ImageView, e *volimg.Entry) (data []byte, holes bool, err error) {
+	buf := make([]byte, e.Size)
+	var alloc uint64
+	for _, x := range e.Extents {
+		alloc += x.Len
+		if x.FileOff >= e.Size {
+			continue
+		}
+		n := x.Len
+		if rest := e.Size - x.FileOff; n > rest {
+			n = rest
+		}
+		if end := x.ImageOff + n; end < x.ImageOff || end > uint64(img.Size()) {
+			// The index describes a guest-written image: never trust an
+			// extent to lie inside it.
+			return nil, false, fmt.Errorf("extent of %s outside the image", e.Path)
+		}
+		if err := img.ReadAt(ctx, buf[x.FileOff:x.FileOff+n], int64(x.ImageOff)); err != nil {
+			return nil, false, err
+		}
+	}
+	return buf, alloc < e.Size, nil
+}
+
 // volLogSameData: e is b under another name, its data, mode, owner and
 // attributes untouched (a rename moves only the inode's change time).
 func volLogSameData(b, e *volimg.Entry) bool {
@@ -328,6 +395,48 @@ type volLogEntry struct {
 	// mv: where the file was, and its version there.
 	SrcPath    string `json:"srcPath,omitempty"`
 	SrcBaseVid string `json:"srcBaseVid,omitempty"`
+	// At is when the entry was appended (unix ms; 0 from an older control
+	// plane): what the receiver's [perf] line measures its lag from.
+	At int64 `json:"at,omitempty"`
+	// Inline (vold.LogChange.Inline): a put with its bytes and metadata, a
+	// mkdir with its metadata. Applied without the writer's commit, which
+	// may not be recorded yet. An older control plane never sends it.
+	Inline  bool   `json:"inline,omitempty"`
+	Mode    uint32 `json:"mode,omitempty"`
+	UID     uint32 `json:"uid,omitempty"`
+	GID     uint32 `json:"gid,omitempty"`
+	MtimeNs int64  `json:"mtimeNs,string,omitempty"` // a string: past 2^53
+	Holes   bool   `json:"holes,omitempty"`
+	Data    []byte `json:"data,omitempty"`
+}
+
+// inlineEntry is the writer's version an inline entry describes, as the
+// writer's index has it (what a sync stages: type, mode, owner, size, mtime,
+// holes, vid); nil when the entry is not inline or does not hold together.
+func (e volLogEntry) inlineEntry() *volimg.Entry {
+	if !e.Inline {
+		return nil
+	}
+	vid, err := volimg.ParseULID(e.Vid)
+	if err != nil {
+		return nil
+	}
+	we := &volimg.Entry{Path: e.Path, Mode: e.Mode, UID: e.UID, GID: e.GID, MtimeNs: e.MtimeNs, Nlink: 1, Vid: vid}
+	switch e.Op {
+	case "mkdir":
+		we.Type = volimg.TypeDir
+	case "put":
+		if e.Size < 0 || e.Size > vold.LogInlineMax || int64(len(e.Data)) != e.Size {
+			return nil
+		}
+		we.Type, we.Size = volimg.TypeFile, uint64(e.Size)
+		if !e.Holes && e.Size > 0 {
+			we.Extents = []volimg.Extent{{Len: uint64(e.Size)}}
+		}
+	default:
+		return nil
+	}
+	return we
 }
 
 // volLogPage: Last is the last seq the page covers (served or not: this

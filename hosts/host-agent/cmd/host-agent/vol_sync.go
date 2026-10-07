@@ -151,6 +151,12 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		return map[string]any{"skipped": "mount_ended"}, nil
 	}
 	behind = err == nil && res["behind"] != nil
+	if err != nil && volViewLogPending(p.MountID) {
+		// A read-only view still owes paths the log recorded: nothing but
+		// its own catch-ups settles them (head may never move again), so a
+		// failed one is retried like one that came back behind.
+		behind = true
+	}
 	if errors.Is(err, errVolSyncUnsettled) {
 		// The mount's own commit is still merging. When it lands the head
 		// moves and the CP sends this mount another sync (and the minute
@@ -160,6 +166,30 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		return map[string]any{"deferred": "unsettled"}, nil
 	}
 	return res, err
+}
+
+// volViewYieldEvery: files a read-only view's catch-up stages between two
+// yields of its file gate to the change log.
+const volViewYieldEvery = 32
+
+// volSyncShortHolds counts, per drive-log mount, the syncs in a row that
+// gave up on a short held wait (volSyncHeldWait).
+var volSyncShortHolds sync.Map // mountID -> *atomic.Int32
+
+// volSyncHeldWait is how long a sync's last settle try waits, with the
+// mount's commits held, for head to take the mount's newest commit. A
+// drive-log mount's commits are what carry its edits onto the change log,
+// and a busy writer always has one merging: waiting up to 20 s held at
+// every head move kept them back for 4-12 s at a time. It waits two seconds
+// and leaves the rest to the next head move; after three such syncs in a
+// row it waits the full 20 s, so the head sync still lands.
+func volSyncHeldWait(mountID string, driveLog bool) time.Duration {
+	if driveLog {
+		if n, ok := volSyncShortHolds.Load(mountID); !ok || n.(*atomic.Int32).Load() < 3 {
+			return 2 * time.Second
+		}
+	}
+	return 20 * time.Second
 }
 
 // volSyncRetries is, per mount, the follow-up sync of one that left a SQLite
@@ -398,17 +428,22 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		// that landed after the sync's own is not waited for under a hold.
 		wait := time.Duration(0)
 		if try == volSyncSettleTries {
-			wait = 20 * time.Second
+			wait = volSyncHeldWait(mountID, mi.Policy.DriveLog)
 		}
 		hr, err = (volCP{}).AwaitSettledHead(ctx, mountID, wait)
 		if err != nil || hr.Head.ImageSha == "" {
 			return nil, fmt.Errorf("sync: head: %v", err)
 		}
 		if !hr.Unsettled {
+			volSyncShortHolds.Delete(mountID)
 			break
 		}
 		if try == volSyncSettleTries {
 			// The next head move or the minute reconcile retries.
+			if mi.Policy.DriveLog {
+				n, _ := volSyncShortHolds.LoadOrStore(mountID, new(atomic.Int32))
+				n.(*atomic.Int32).Add(1)
+			}
 			return nil, errVolSyncUnsettled
 		}
 		unhold()
@@ -971,8 +1006,12 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	}
 	// Temp files of a catch-up a killed host agent was staging are on no
 	// record: the search finds them. Only one catch-up of a view runs at a
-	// time (volCmdSync), so none of this process's is in flight.
-	volSweepTempsDue(ctx, volGuestFS{sandboxID: sandboxID, root: view}, mountID, mi.Generation)
+	// time (volCmdSync), and a change-log batch stages only under the file
+	// gate, so none of this process's is in flight.
+	func() {
+		defer volFileGate(mountID)()
+		volSweepTempsDue(ctx, volGuestFS{sandboxID: sandboxID, root: view}, mountID, mi.Generation)
+	}()
 	st := gw.BlockStore()
 	// The unfinished catch-ups to retrace (mountState.Toward). Too many, or
 	// one whose commit is gone (retention dropped it), and the view gets
@@ -1035,36 +1074,75 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			BaseCommitID: mi.BaseCommitID, DeviceID: mi.Device.CHID, Serial: mi.Device.Serial})
 	}
 	out := map[string]any{"mountedCommitId": shown.CommitID, "applied": 0, "conflicts": 0}
-	if len(mi.Toward) == 0 && (h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha) {
+	// The view's change-log state (vol_logapply_view.go): what the log
+	// applied here and has not seen head reach yet.
+	vl := volViewLogOf(mi)
+	if vl == nil {
+		return nil, &vold.CodedError{Code: "commit_failed", Msg: "sync: the mount changed device meanwhile; retrying", Retryable: true}
+	}
+	volViewLogSetPath(vl, view)
+	atHead := len(mi.Toward) == 0 && (h.CommitID == shown.CommitID || h.IndexSha == shown.IndexSha)
+	if atHead && !volViewLogOwes(mountID) {
 		report() // clears an error an earlier attempt left
 		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 		return out, nil
 	}
 
-	sIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(shown))
-	if err != nil {
-		return nil, fmt.Errorf("sync: view index: %w", err)
-	}
 	hIdx, err := volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(h))
 	if err != nil {
 		return nil, fmt.Errorf("sync: head index: %w", err)
 	}
-	var toward []*volimg.Index
-	for _, t := range mi.Toward {
-		if x := towardIdx[t.CommitID]; x != nil && t.CommitID != h.CommitID && t.CommitID != shown.CommitID {
-			toward = append(toward, x) // (head's and the shown commit's paths are in the diff already)
+	var changes []volimg.Change
+	sIdx := hIdx
+	if !atHead {
+		if sIdx, err = volimg.LoadIndex(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(shown)); err != nil {
+			return nil, fmt.Errorf("sync: view index: %w", err)
+		}
+		var toward []*volimg.Index
+		for _, t := range mi.Toward {
+			if x := towardIdx[t.CommitID]; x != nil && t.CommitID != h.CommitID && t.CommitID != shown.CommitID {
+				toward = append(toward, x) // (head's and the shown commit's paths are in the diff already)
+			}
+		}
+		if changes, err = volViewChanges(ctx, sIdx, hIdx, toward); err != nil {
+			return nil, fmt.Errorf("sync: diff: %w", err)
 		}
 	}
-	changes, err := volViewChanges(ctx, sIdx, hIdx, toward)
-	if err != nil {
-		return nil, fmt.Errorf("sync: diff: %w", err)
-	}
 	steps.mark("diff")
+	gfs := volGuestFS{sandboxID: sandboxID, root: view, noReplace: volGuestNoReplace(ctx, sandboxID)}
+	// From here to the view's commit the catch-up holds the file gate: a
+	// change-log batch (vol_logapply_view.go) never writes between what it
+	// decides and what it writes. Head's older version never goes over one
+	// the log brought further, nor brings back a file the log removed
+	// (volLogHoldBack); the paths it holds back, and every other one the log
+	// recorded, are brought to head once head has them (volViewOwed).
+	defer volFileGate(mountID)()
+	now := time.Now()
+	owed, settled, waiting, err := volViewOwed(ctx, mountID, hIdx, changes, now)
+	if err != nil {
+		return nil, fmt.Errorf("sync: log records: %w", err)
+	}
+	changes, held := volLogHoldBack(mountID, append(changes, owed...), now)
+	changes = volViewAtHead(ctx, gfs, vl.done, changes)
+	behind := held + waiting
+	if behind > 0 {
+		out["behind"] = behind
+	}
+	if atHead && len(changes) == 0 {
+		volViewLogSettle(mountID, mi.Generation, settled)
+		report()
+		volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
+		return out, nil
+	}
 	// From the first write on the view is part way to head until the last
 	// lands: said first, so a catch-up that stops anywhere (an error, the
-	// host-agent going away) leaves the next one what to retrace.
-	if err := c.AddToward(ctx, mountID, mi.Generation, h); err != nil {
-		return nil, fmt.Errorf("sync: record the catch-up: %w", err)
+	// host-agent going away) leaves the next one what to retrace. (A view
+	// at head writing only what the log recorded keeps the records until it
+	// lands: they are what the next one retraces.)
+	if !atHead {
+		if err := c.AddToward(ctx, mountID, mi.Generation, h); err != nil {
+			return nil, fmt.Errorf("sync: record the catch-up: %w", err)
+		}
 	}
 
 	// Deletes deepest first, then directories shallowest first (batch 1);
@@ -1104,7 +1182,6 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		}
 		return x, nil
 	}
-	gfs := volGuestFS{sandboxID: sandboxID, root: view, noReplace: volGuestNoReplace(ctx, sandboxID)}
 	var staged []string
 	dropStaged := func() {
 		if len(staged) == 0 {
@@ -1195,7 +1272,17 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	if err := apply(first); err != nil {
 		return nil, fmt.Errorf("sync: %w", err)
 	}
-	for _, e := range files {
+	// Staging writes only temp files, so a change-log batch waiting for the
+	// gate goes in between (a 20k-file catch-up held it for most of a
+	// minute). A file a batch wrote or removed meanwhile is the batch's: its
+	// rename below is dropped, and its record brings it to head once head
+	// has it (volViewOwed).
+	logWrote, untrack := volLogTrackExact(mountID)
+	defer untrack()
+	for i, e := range files {
+		if i > 0 && i%volViewYieldEvery == 0 {
+			volFileGateYield(mountID)
+		}
 		m, err := headImg()
 		if err == nil {
 			var tmp string
@@ -1218,6 +1305,20 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		second = append(second, op)
 	}
 	steps.mark("stage")
+	kept := second[:0]
+	var dropped []volApplyOp
+	for _, op := range second {
+		if op.Op == "rename" && logWrote(op.Path) {
+			dropped = append(dropped, volApplyOp{Op: "rm", Path: op.From})
+			*applied--
+			continue
+		}
+		kept = append(kept, op)
+	}
+	second = kept
+	if len(dropped) > 0 {
+		_ = apply(dropped) // only temp files; a leftover is swept
+	}
 	if err := apply(second); err != nil {
 		dropStaged()
 		return nil, fmt.Errorf("sync: %w", err)
@@ -1233,6 +1334,14 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		return nil, fmt.Errorf("sync: record the view's commit: %w", err)
 	}
 	shown = h
+	volViewLogSettle(mountID, mi.Generation, settled)
+	written := files[:0:0]
+	for _, e := range files {
+		if !logWrote(e.Path) {
+			written = append(written, e)
+		}
+	}
+	volViewNoteWritten(ctx, gfs, vl.done, written)
 	report()
 	volViewEnsureWAL(ctx, sandboxID, mi, view, shown)
 	out["mountedCommitId"], out["applied"] = h.CommitID, *applied
@@ -1410,6 +1519,10 @@ type volGuestFS struct {
 	// batchStage: the guest agent has stage_files (vol1.stage), so a chunk
 	// of small files stages in one call (vol_logapply.go).
 	batchStage bool
+	// record (a change-log apply to a read-only view, vol_logapply_view.go):
+	// a chunk's copies are recorded through it before their renames instead
+	// of adopted with vold. A view never commits, so it has nothing to adopt.
+	record func(entries []vold.AdoptEntry) error
 }
 
 type volLocal struct {
