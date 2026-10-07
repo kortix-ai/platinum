@@ -1,0 +1,157 @@
+// The block sweep reads each volume's recorded reach instead of re-walking
+// unchanged commits. The costly regression is a record that hides a live
+// block (deleted) or that is used after the volume's roots changed. Real
+// Postgres, real gc.ts IO, an in-process S3 that counts its requests.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { cleanupOrg, makeOrg } from '../test/factories';
+
+type Obj = { body: Uint8Array; mtime: number };
+const store = new Map<string, Obj>();
+const gets: string[] = [];
+const server = Bun.serve({
+  port: 0,
+  async fetch(req) {
+    const u = new URL(req.url);
+    const key = u.pathname.split('/').slice(2).map(decodeURIComponent).join('/');
+    const nf = () => new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
+    const sec = () => Math.floor(Date.now() / 1000) * 1000;
+    if (req.method === 'GET' && !key) {
+      const prefix = u.searchParams.get('prefix') ?? '';
+      const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const items = keys.map((k) => `<Contents><Key>${k}</Key><LastModified>${new Date(store.get(k)!.mtime).toISOString()}</LastModified><ETag>"e"</ETag><Size>${store.get(k)!.body.length}</Size><StorageClass>STANDARD</StorageClass></Contents>`).join('');
+      return new Response(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><Prefix>${prefix}</Prefix><KeyCount>${keys.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${items}</ListBucketResult>`);
+    }
+    const o = store.get(key);
+    if (req.method === 'GET') { gets.push(key); return o ? new Response(o.body, { headers: { 'last-modified': new Date(o.mtime).toUTCString() } }) : nf(); }
+    if (req.method === 'HEAD') return o ? new Response(null, { headers: { 'last-modified': new Date(o.mtime).toUTCString(), 'content-length': String(o.body.length) } }) : new Response(null, { status: 404 });
+    if (req.method === 'DELETE') { store.delete(key); return new Response(null, { status: 204 }); }
+    if (req.method === 'PUT') {
+      const src = req.headers.get('x-amz-copy-source');
+      if (src) {
+        const s = store.get(decodeURIComponent(src.replace(/^\/[^/]+\//, '')));
+        if (!s) return nf();
+        store.set(key, { body: s.body, mtime: sec() });
+        return new Response('<CopyObjectResult></CopyObjectResult>');
+      }
+      store.set(key, { body: new Uint8Array(await req.arrayBuffer()), mtime: sec() });
+      return new Response(null);
+    }
+    return new Response(null, { status: 400 });
+  },
+});
+process.env.PT_S3_BUCKET = `sweep-${crypto.randomUUID()}`;
+process.env.PT_S3_ENDPOINT = `http://127.0.0.1:${server.port}`;
+process.env.PT_S3_REGION = 'test';
+process.env.PT_S3_PREFIX = 'it';
+process.env.PT_S3_ACCESS_KEY = 'test';
+process.env.PT_S3_SECRET_KEY = 'test';
+
+const pg = intPg();
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const OLD = Math.floor(Date.now() / 1000) * 1000 - 100 * 3_600_000;
+let org = '';
+const P = () => `it/vol/${org}/`;
+const ok = (kind: string, s: string) => `${P()}${kind}/${s.slice(0, 2)}/${s}`;
+const crock = (n: number) => n.toString(32).toUpperCase().replace(/I/g, 'X').replace(/L/g, 'Y').replace(/O/g, 'Z').replace(/U/g, 'W').padStart(26, '0');
+const volId = (v: number) => `vol_${crock(v + 7_000_000)}`;
+const commitId = (v: number, c: number) => `vc_${crock(v * 100 + c + 9_000_000)}`;
+
+function mapSeg(blocks: string[]) {
+  const b = Buffer.alloc(12 + blocks.length * 32);
+  b.write('PTVM', 0, 'latin1'); b.writeUInt16LE(1, 4); b.writeUInt32LE(blocks.length, 8);
+  blocks.forEach((s, i) => b.write(s, 12 + i * 32, 32, 'hex'));
+  return new Uint8Array(b);
+}
+function indexRoot(page: string) {
+  const b = Buffer.alloc(20 + 39 + 4);
+  b.write('PTVI', 0, 'latin1'); b.writeUInt16LE(1, 4); b.writeUInt32LE(1, 16);
+  b.writeUInt16LE(1, 20); b.write('k', 22); b.write(page, 23, 32, 'hex');
+  return new Uint8Array(b);
+}
+/** Commit c of volume v: shared base blocks plus two of its own. */
+const blocksOf = (v: number, c: number) => [sha(`base-${v % 3}`), sha(`own-${v}-${c}-0`), sha(`own-${v}-${c}-1`)];
+async function addCommit(v: number, c: number) {
+  const blocks = blocksOf(v, c);
+  const map = mapSeg(blocks);
+  const mapSha = sha(`map-${v}-${c}`);
+  const page = sha(`page-${v}-${c}`);
+  const image = new TextEncoder().encode(JSON.stringify({ v: 1, blockSize: 1048576, sizeBytes: 1073741824, segmentBlocks: 4096, segments: [mapSha] }));
+  const dir = `${P()}${volId(v)}/commits/${commitId(v, c)}/`;
+  store.set(`${dir}image.json`, { body: image, mtime: OLD });
+  store.set(`${dir}index.bin`, { body: indexRoot(page), mtime: OLD });
+  store.set(ok('maps', mapSha), { body: map, mtime: OLD });
+  store.set(ok('idx', page), { body: new Uint8Array(10), mtime: OLD });
+  for (const b of blocks) store.set(ok('blocks', b), { body: new Uint8Array(100), mtime: OLD });
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
+           VALUES (${commitId(v, c)}, ${volId(v)}, ${org}, ${c + 1}, true, 'fast', 'system', ${sha(`i-${v}-${c}`)}, ${sha(`x-${v}-${c}`)}, 1073741824, true, ${new Date(OLD + c * 1000)})`;
+}
+const rootReads = () => gets.filter((k) => k.endsWith('/image.json')).length;
+const N = 12;
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  org = await makeOrg(pg);
+  for (let v = 0; v < N; v++) {
+    await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, created_at)
+             VALUES (${volId(v)}, ${org}, ${`v${v}`}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, ${new Date(OLD + v * 1000)})`;
+    for (let c = 0; c < 3; c++) await addCommit(v, c);
+    store.set(ok('blocks', sha(`garbage-${v}`)), { body: new Uint8Array(100), mtime: OLD });
+  }
+});
+afterAll(async () => {
+  server.stop(true);
+  if (!DB_READY) return pg.end();
+  await pg`DELETE FROM volume_commits WHERE org_id = ${org}`;
+  await pg`DELETE FROM volumes WHERE org_id = ${org}`;
+  await pg`DELETE FROM region_state WHERE key = ${'vol.gc.block_sweep.org.' + org}`;
+  await cleanupOrg(pg, org);
+  await pg.end();
+});
+
+/** Every object a retained commit of `retained` reaches is still at its key. */
+function assertLive(retained: Array<[number, number]>) {
+  for (const [v, c] of retained) {
+    for (const b of blocksOf(v, c)) expect(store.has(ok('blocks', b))).toBe(true);
+    expect(store.has(ok('maps', sha(`map-${v}-${c}`)))).toBe(true);
+    expect(store.has(ok('idx', sha(`page-${v}-${c}`)))).toBe(true);
+  }
+}
+
+dbTest('the sweep re-walks only volumes whose roots changed, and a recorded reach never hides a live block', async () => {
+  const { sweepOrg } = await import('./gc');
+  const all = () => Array.from({ length: N }, (_, v) => [0, 1, 2].map((c) => [v, c] as [number, number])).flat();
+
+  // Cold: every root walked once (not once per pass), garbage quarantined, bills set.
+  const r1 = await sweepOrg(org);
+  expect(r1.reason).toBeUndefined();
+  expect(rootReads()).toBe(N * 3);
+  expect(r1.quarantined).toBe(N);
+  assertLive(all());
+  const billed = await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${org} AND unique_bytes > 0`;
+  expect(billed[0]!.n).toBe(N);
+
+  // Unchanged: no root is read again.
+  gets.length = 0;
+  const r2 = await sweepOrg(org, { now: Date.now() + 1000 });
+  expect(r2.reason).toBeUndefined();
+  expect(rootReads()).toBe(0);
+  assertLive(all());
+
+  // Volume 0 gains a commit, volume 1 loses its oldest, volume 2's record is torn.
+  await addCommit(0, 3);
+  await pg`UPDATE volume_commits SET expired_at = now() WHERE id = ${commitId(1, 0)}`;
+  const rk = `${P()}${volId(2)}/sweep-reach.bin`;
+  store.set(rk, { body: store.get(rk)!.body.slice(0, 40), mtime: OLD });
+  gets.length = 0;
+  const r3 = await sweepOrg(org, { now: Date.now() + 2000 });
+  expect(r3.reason).toBeUndefined();
+  // 1 new root on volume 0, volume 1's two left, volume 2's three.
+  expect(rootReads()).toBe(1 + 2 + 3);
+  assertLive([...all().filter(([v, c]) => !(v === 1 && c === 0)), [0, 3]]);
+  // What only the expired commit reached is reclaimed; the shared base is not.
+  expect(store.has(ok('blocks', sha('own-1-0-0')))).toBe(false);
+  expect(store.has(ok('maps', sha('map-1-0')))).toBe(false);
+  expect(store.has(ok('blocks', sha('base-1')))).toBe(true);
+}, 60_000);

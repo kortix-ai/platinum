@@ -88,8 +88,10 @@ function world(seed: number, nVols: number, blocksPerSeg: number): World {
 
 const clone = (w: World): World => ({ ...w, store: new Map([...w.store].map(([k, v]) => [k, { ...v }])) });
 
-function fakeIO(w: World, progress: { p: SweepProgress | null }, opts: { pageSize?: number; failAfterMapReads?: number } = {}): SweepIO & { mapReads: number } {
+function fakeIO(w: World, progress: { p: SweepProgress | null }, opts: { pageSize?: number; failAfterMapReads?: number; failAfterLists?: number } = {}): SweepIO & { mapReads: number } {
+  let lists = 0;
   const list = async function* (prefix: string) {
+    if (opts.failAfterLists !== undefined && ++lists > opts.failAfterLists) throw new Error('list page 503');
     for (const k of [...w.store.keys()].filter((k) => k.startsWith(prefix)).sort()) {
       const o = w.store.get(k);
       if (o) yield { key: k, size: o.size, mtimeMs: o.mtimeMs };
@@ -202,7 +204,7 @@ describe('sharded sweep equals the whole-org sweep', () => {
         const got = clone(base);
         const out = await sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: l.shards, shardsPerPass: l.perPass, mapCacheShas: l.cache, parallel: 4 });
         expect(keys(got)).toEqual(keys(want));
-        const { bill, complete, resumed, now, peakLive, peakMapCache, mapReads, ...counters } = out;
+        const { bill, complete, resumed, now, peakLive, peakMapCache, mapReads, rootReads, reachHits, ...counters } = out;
         expect(counters).toEqual(ref.res);
         expect(complete).toBe(true);
         expect(new Map([...bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
@@ -251,10 +253,10 @@ describe('fail closed, resume', () => {
     const ref = wholeOrg(want);
     const got = clone(base);
     const progress = { p: null as SweepProgress | null };
-    // Enough map reads for the first pass's walk, not the second's.
-    const perWalk = base.vols.reduce((n, v) => n + new Set(v.roots.flatMap((r) => r.segments)).size, 0);
+    // Enough listings for the first pass's four shards (three kinds and their
+    // trash each), not the second's.
     const opts = { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1 };
-    await expect(sweepSharded(fakeIO(got, progress, { failAfterMapReads: perWalk + 1 }), opts)).rejects.toThrow('503');
+    await expect(sweepSharded(fakeIO(got, progress, { failAfterLists: 4 * 6 }), opts)).rejects.toThrow('503');
     expect(progress.p!.done).toEqual([0, 1, 2, 3]);
     // Shards not done are untouched.
     for (const k of keys(base)) {
