@@ -76,6 +76,9 @@ export async function ingestCacheNodeInsight(nodeId: string, raw: unknown): Prom
     return;
   }
   const { profile, ...counters } = parsed.data;
+  // Millisecond precision on purpose: the sample is named by this instant in
+  // the L1 probe round trip (JSON dates), and a node sends nanoseconds.
+  profile.sampled_at = new Date(profile.sampled_at).toISOString();
   const { sample, ...rest } = profile;
   const stored = { ...rest, ...counters };
   // prev_profile keeps the reading before this one, so rates are the node's

@@ -45,6 +45,7 @@ import {
   cacheDeviceSignatureLabel,
 } from '@/lib/cache-device';
 import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
+import { bucketLabels, fmtDuration, fmtPct, histogram, HIT_LABELS, nodeHeadline } from '@/lib/l2-insight';
 import { patchOrgOverride } from './org-override-client';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
@@ -2700,9 +2701,98 @@ const CasTierPanel = ({ token }) => {
     </div>`;
 };
 
+
+// What each L2 node holds (GET /v1/admin/cache-nodes/insight): the node's own
+// sampled profile, the CAS sweep's verdict on which sampled chunks nothing
+// references, and how many of them compute hosts already hold in L1.
+const L2Histogram = ({ title, rows, empty = 'nothing yet' }) => html`
+  <div>
+    <div class="text-xs text-zinc-400 mb-4">${title}</div>
+    ${rows.every((r) => r.bytes === 0) ? html`<div class="h-28 flex items-center text-xs text-zinc-600">${empty}</div>` : html`<div class="flex items-end gap-1.5 h-28" role="img" aria-label=${`${title}: ${rows.map((r) => `${r.label} ${fmtPct(r.pct)}`).join(', ')}`}>
+      ${rows.map((r) => html`
+        <div key=${r.label} class="flex-1 min-w-0 h-full flex flex-col justify-end" title=${`${r.label}: ${fmtBytes(r.bytes)} (${fmtPct(r.pct)})`}>
+          <div class="text-[10px] text-zinc-500 tabular-nums text-center mb-1">${r.pct >= 0.5 ? fmtPct(r.pct) : ''}</div>
+          <div class="cas-source-l2 l2-col" style=${{ height: `${Math.max(r.pct, r.bytes > 0 ? 1 : 0)}%` }}></div>
+        </div>`)}
+    </div>
+    <div class="flex gap-1.5 mt-2">
+      ${rows.map((r) => html`<div key=${r.label} class="flex-1 min-w-0 text-[10px] text-zinc-500 text-center truncate">${r.label}</div>`)}
+    </div>`}
+  </div>`;
+
+const L2Stat = ({ label, value, sub, tone = 'text-zinc-100', hint }) => html`
+  <div class="py-5 px-5 sm:px-6" title=${hint || ''}>
+    <div class="text-xs text-zinc-400">${label}</div>
+    <div class=${`text-2xl tabular-nums mt-3 ${tone}`}>${value}</div>
+    ${sub && html`<div class="text-xs text-zinc-500 tabular-nums mt-2">${sub}</div>`}
+  </div>`;
+
+const L2ContentsPanel = ({ token }) => {
+  const { data, err, loading } = useFetch('/v1/admin/cache-nodes/insight', token, 60000);
+  const nodes = data?.nodes || [];
+  const [pick, setPick] = useState(null);
+  const node = nodes.find((n) => n.id === pick) || nodes.find((n) => n.profile) || nodes[0];
+  if (err) return html`<div class="p-8 text-red-400 text-sm">${err}</div>`;
+  if (loading && !data) return html`<div class="p-8"><${SkelLine} w=${100} /></div>`;
+  if (!node) return html`<div class="py-16 text-center text-zinc-500 text-sm">no cache nodes.</div>`;
+  const p = node.profile;
+  const h = nodeHeadline(node);
+  const labels = p ? bucketLabels(p.age_edges_s) : [];
+  const warnIf = (v, at) => (v !== null && v >= at ? 'text-amber-400' : 'text-zinc-100');
+  return html`
+    <div class="cas-statistics p-5 sm:p-8">
+      <div class="flex flex-wrap items-start justify-between gap-5 mb-8">
+        <div>
+          <h3 class="text-sm text-zinc-200">What L2 holds</h3>
+          <p class="text-xs leading-relaxed text-zinc-500 mt-2 max-w-md">Sampled on the node every 5 minutes${node.sampled_at ? html`, last <span class="tabular-nums">${ageStr(node.sampled_at)}</span> ago` : ''}.</p>
+        </div>
+        ${nodes.length > 1 && html`
+        <div class="inline-flex frame overflow-hidden shrink-0 max-w-full overflow-x-auto" role="group" aria-label="Cache node">
+          ${nodes.map((n, i) => html`
+            <button key=${n.id} onClick=${() => setPick(n.id)} aria-pressed=${n.id === node.id} class=${'px-4 py-2 text-xs leading-5 whitespace-nowrap transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:-outline-offset-2 ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (n.id === node.id ? 'bg-emerald-500/10 text-emerald-300 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${n.label}</button>`)}
+        </div>`}
+      </div>
+      ${!p ? html`<div class="py-12 text-center text-zinc-500 text-sm">this node has not reported its contents yet. it starts once its agent is rolled.</div>` : html`
+      <div class="space-y-8">
+        <div class="cas-statistics-outcomes l2-headline grid grid-cols-2 sm:grid-cols-4 border border-zinc-800">
+          <${L2Stat} label="never read" value=${fmtPct(h.neverReadPct)} tone=${warnIf(h.neverReadPct, 50)}
+            sub=${h.neverReadPct === null ? 'everything predates the last node restart' : `${fmtBytes(p.unread_bytes)} not served once`}
+            hint=${h.unknownHistoryPct ? `${fmtPct(h.unknownHistoryPct)} of bytes predate the node's last restart and are left out` : ''} />
+          <${L2Stat} label="dead" value=${fmtPct(h.deadPct)} tone=${warnIf(h.deadPct, 20)}
+            sub=${node.dead ? `no live manifest, checked ${ageStr(node.dead_checked_at)} ago` : 'after the next CAS sweep'} />
+          <${L2Stat} label="already in every L1" value=${fmtPct(h.inAllL1Pct)} tone=${warnIf(h.inAllL1Pct, 30)}
+            sub=${node.l1.hosts ? `${fmtPct(h.inAnyL1Pct)} in at least one of ${node.l1.hosts} hosts` : 'waiting for hosts to answer'} />
+          <${L2Stat} label="retention" value=${h.retentionS === null ? '—' : h.retentionS === Infinity ? `>${fmtDuration(p.age_edges_s[p.age_edges_s.length - 1])}` : `~${fmtDuration(h.retentionS)}`}
+            sub=${`median age at eviction · LRU tail idle ${fmtDuration(p.lru_idle_s)}`} />
+        </div>
+
+        <div class="flex flex-wrap gap-x-6 gap-y-2 text-xs text-zinc-500 tabular-nums leading-relaxed">
+          <span>fill <span class="text-zinc-300">${fmtPct(h.fillPct)}</span> of ${fmtBytes(node.capacity_bytes)}</span>
+          <span><span class="text-zinc-300">${p.entries.toLocaleString()}</span> objects</span>
+          ${h.writtenPerH !== null && html`<span>written <span class="text-zinc-300">${fmtBytes(h.writtenPerH)}/h</span></span>`}
+          ${h.servedPerH !== null && html`<span>served <span class="text-zinc-300">${fmtBytes(h.servedPerH)}/h</span></span>`}
+          ${h.evictionsPerH !== null && html`<span>evicting <span class="text-zinc-300">${Math.round(h.evictionsPerH).toLocaleString()}/h</span></span>`}
+          ${h.turnoverPerDay !== null && html`<span>rewrites capacity <span class="text-zinc-300">${h.turnoverPerDay.toFixed(2)}×/day</span></span>`}
+          <span>evicted before any read <span class="text-zinc-300">${fmtPct(h.evictedUnreadPct)}</span></span>
+          ${node.vol_bytes_share !== null && html`<span>volume blocks <span class="text-zinc-300">${fmtPct(node.vol_bytes_share * 100)}</span></span>`}
+        </div>
+
+        <div class="border-t border-zinc-800 pt-7 grid grid-cols-1 md:grid-cols-2 gap-x-10 gap-y-8">
+          <${L2Histogram} title="Age since written" rows=${histogram(p.age_bytes, labels)} />
+          <${L2Histogram} title="Idle since last read" rows=${histogram(p.idle_bytes, labels)} />
+        </div>
+        <div class="border-t border-zinc-800 pt-7 grid grid-cols-1 md:grid-cols-2 gap-x-10 gap-y-8">
+          <${L2Histogram} title="Times served" rows=${histogram(p.hit_bytes, HIT_LABELS)} empty="unknown: every object predates the node's last restart" />
+          <${L2Histogram} title="Age at eviction" rows=${histogram(p.evict_age_bytes, labels)} empty="no evictions since the node started" />
+        </div>
+      </div>`}
+    </div>`;
+};
+
 // Native dialog supplies focus containment, Escape dismissal, and focus return.
 const CacheStatisticsModal = ({ token, onClose }) => {
   const dialogRef = useRef(null);
+  const [view, setView] = useState('sources');
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     dialog.showModal();
@@ -2717,12 +2807,19 @@ const CacheStatisticsModal = ({ token, onClose }) => {
       onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="modal-shell" style=${{ maxWidth: 'none', maxHeight: 'calc(100dvh - 2rem)' }}>
         <div class="modal-head" style=${{ padding: '1.25rem 2rem' }}>
-          <h2 id="cache-statistics-title" class="text-sm text-zinc-200">Cache statistics</h2>
+          <div class="flex items-center gap-6 min-w-0">
+            <h2 id="cache-statistics-title" class="text-sm text-zinc-200 shrink-0">Cache statistics</h2>
+            <div class="flex gap-4 text-xs" role="tablist" aria-label="Cache statistics view">
+              ${[['sources', 'Chunk sources'], ['contents', 'L2 contents']].map(([k, l]) => html`
+                <button key=${k} role="tab" aria-selected=${view === k} onClick=${() => setView(k)}
+                  class=${'pb-0.5 border-b transition-colors ' + (view === k ? 'border-emerald-400 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-200')}>${l}</button>`)}
+            </div>
+          </div>
           <button type="button" onClick=${onClose} class="icon-btn" aria-label="Close cache statistics">
             <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
           </button>
         </div>
-        <div class="overflow-y-auto min-h-0"><${CasTierPanel} token=${token} /></div>
+        <div class="overflow-y-auto min-h-0">${view === 'sources' ? html`<${CasTierPanel} token=${token} />` : html`<${L2ContentsPanel} token=${token} />`}</div>
       </div>
     </dialog>`;
 };
