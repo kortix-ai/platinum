@@ -3114,6 +3114,13 @@ func handle(ctx context.Context, c hostCommand) {
 				log.Printf("[host-agent] sandbox %s archive: %s — writing the tarball", p.SandboxID, missing)
 			} else {
 				_ = os.RemoveAll(src)
+				// A tarball an earlier, interrupted attempt staged for this box is
+				// now dead weight: the refs just verified in S3 are the archive.
+				// archiveStagingSweep keeps a tarball with no S3 copy and no jail
+				// forever, by design, so nothing else would ever free it. Prod
+				// 2026-10-07: 139 of them, 320 GiB across five hosts, all staged
+				// during the 2026-09-25..27 archive storm.
+				_ = os.Remove(filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst"))
 				releaseStoppedIPHold(p.SandboxID) // the snapshot is off this host; the address must not stay pinned
 				log.Printf("[host-agent] sandbox %s archived WITHOUT a tarball (restores from snap_refs generation %s)",
 					p.SandboxID, p.SnapRefs.Generation)
