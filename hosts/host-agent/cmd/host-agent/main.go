@@ -1091,6 +1091,10 @@ func main() {
 	// later. Once per host-agent start: the script is idempotent, not free.
 	migrateAllGuestsTmp()
 	go func() {
+		defer guard("guestTrimLoop")
+		guestTrimLoop() // guest_trim.go
+	}()
+	go func() {
 		defer guard("ensureNetKeepalives")
 		t := time.NewTicker(30 * time.Second)
 		for range t.C {
