@@ -2,7 +2,7 @@
 
 A template carries only the modules a guest needs to reach its host (vsock,
 virtiofs). dockerd, Podman, k3s and WireGuard need more: bridge, veth, overlay,
-nf_tables and so on. With `PT_GUEST_KMOD=1` the host attaches its guest
+nf_tables and so on. The host attaches its guest
 kernel's whole module tree to every VM as one read-only disk, and the guest
 loads what a workload asks for. No template carries the tree, and no template
 needs a rebuild beyond picking up a current in-VM agent.
@@ -23,18 +23,15 @@ needs a rebuild beyond picking up a current in-VM agent.
 - A resume whose snapshot names an image this host lacks cold-boots instead
   (`loadAndResumeLocked`).
 
-## Enabling a lane
+## On by default
 
-1. Deploy a host agent that contains this change to every host in the lane.
-2. On every host, check the self-test line and that all hosts report the same name:
-   `journalctl -u platinum-host-agent | grep "guest module disk"`.
-3. Only then, on every host, add `PT_GUEST_KMOD=1` to `/etc/platinum/host.env`
-   and restart `platinum-host-agent`. The deploy keeps this line.
+Every lane ran with `PT_GUEST_KMOD=1` by 2026-10-07 (both dev hosts, the 5 EU
+prod hosts, the US host), so the disk is now attached unless
+`PT_GUEST_KMOD=0`. A host builds its image at start, before it takes a guest,
+so a new host can no longer come up as the one host whose guests lose Docker.
 
-Step 3 must come last. A snapshot taken with the disk must never reach a host
-that cannot open it.
-
-To roll back, remove the line and restart. Snapshots taken with the disk keep
+To switch it off on a host, set `PT_GUEST_KMOD=0` in `/etc/platinum/host.env`
+and restart `platinum-host-agent`. Snapshots taken with the disk keep
 restoring, because the image stays on disk.
 
 ## What the guest sees
