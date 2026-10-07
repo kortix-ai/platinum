@@ -15,9 +15,29 @@ import (
 
 const tib = int64(1) << 40
 
-func TestDataDiskHeadroomPctFence(t *testing.T) {
-	if dataDiskHeadroomPct != 5 {
-		t.Fatalf("dataDiskHeadroomPct = %d, want 5 (the room guest writes need under the 80/85/90/92%% ladder)", dataDiskHeadroomPct)
+// The reserve line must never sit below the control plane's 90% placement
+// line (hostHealthGate), or a host would keep receiving sandboxes while its
+// caches are already refused.
+func TestDataDiskReserveBytes(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		total, want int64
+	}{
+		{"prod 6.8 TiB: 6%", 68 * tib / 10, 68 * tib / 10 * 6 / 100},
+		{"rig 840 GiB: 6%", 840 * gib, 840 * gib * 6 / 100},
+		{"200 GiB: 16 GiB floor", 200 * gib, 16 * gib},
+		{"100 GiB: 10% cap", 100 * gib, 10 * gib},
+	} {
+		got := dataDiskReserveBytes(c.total)
+		if got != c.want {
+			t.Errorf("%s: reserve = %d, want %d", c.name, got, c.want)
+		}
+		if v := volumeCacheReserveBytes(c.total); v <= got {
+			t.Errorf("%s: volume caches must yield before core caches (volume line %d <= reserve %d)", c.name, v, got)
+		}
+		if got*100 > c.total*10 {
+			t.Errorf("%s: reserve %d is above 10%% of %d: its line would sit below the 90%% placement gate", c.name, got, c.total)
+		}
 	}
 }
 
@@ -27,11 +47,11 @@ func TestDataDiskHeadroomShortfall(t *testing.T) {
 		avail, total, need int64
 		refused            bool
 	}{
-		// prod host: 6.8 TiB, floor ~348 GiB
-		{"prod fits", 400 * gib, 68 * tib / 10, 50 * gib, false},
-		{"prod crosses floor", 380 * gib, 68 * tib / 10, 50 * gib, true},
+		// prod host: 6.8 TiB, reserve ~418 GiB
+		{"prod fits", 500 * gib, 68 * tib / 10, 50 * gib, false},
+		{"prod crosses floor", 450 * gib, 68 * tib / 10, 50 * gib, true},
 		{"prod already full", 28 << 10, 68 * tib / 10, 0, true},
-		// rig host: 840 GiB, floor 42 GiB
+		// rig host: 840 GiB, reserve ~50 GiB
 		{"rig fits", 60 * gib, 840 * gib, 2 * gib, false},
 		{"rig under floor", 40 * gib, 840 * gib, 0, true},
 	}
@@ -42,7 +62,7 @@ func TestDataDiskHeadroomShortfall(t *testing.T) {
 		}
 	}
 	// ~18 GiB short on the prod crossing case.
-	if got := dataDiskHeadroomShortfall(380*gib, 68*tib/10, 50*gib) / gib; got < 17 || got > 19 {
+	if got := dataDiskHeadroomShortfall(450*gib, 68*tib/10, 50*gib) / gib; got < 17 || got > 19 {
 		t.Errorf("prod crossing shortfall = %d GiB, want ~18", got)
 	}
 }
@@ -65,7 +85,7 @@ func TestDataDiskHeadroomErr_RealStatfs(t *testing.T) {
 	}
 	total := int64(st.Blocks) * int64(st.Bsize)
 	avail := int64(st.Bavail) * int64(st.Bsize)
-	if avail*100/total <= dataDiskHeadroomPct+1 {
+	if avail <= dataDiskReserveBytes(total)+gib {
 		t.Skipf("test filesystem already near the floor (%d of %d bytes free)", avail, total)
 	}
 	if err := dataDiskHeadroomErr(0, "backup sbx_x"); err != nil {

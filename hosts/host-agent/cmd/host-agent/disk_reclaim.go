@@ -71,20 +71,16 @@ func dataDiskUsedPct() (int, bool) {
 	return int(used * 100 / total), true
 }
 
-// dataDiskHeadroomPct is the share of the data disk kept free under running
-// guests. Hardcoded (project rule: no env knobs). It is the last line after 80%
-// CP archive, 85% host reclaim, 90% CP cordon and 92% page: the host itself
-// stops ADDING bytes (backup staging, cas-warmer prefetch) once taking them
-// would leave less than this free.
+// The headroom floor under running guests is the data-disk reserve
+// (disk_reserve.go): backups, cache writes, stop snapshots and upload staging
+// all stop adding bytes once taking them would leave less than it free.
 //
 // Why a floor at all (prod node-6, 2026-09-16/17): the data disk reached 100%
 // while guests were writing. Cloud Hypervisor failed their writes with
 // StorageFull, one guest's ext4 lost metadata writes, and from then on every
 // backup of it was refused by the frozen-capture integrity gate, which e2fsck
 // cannot heal because it only repairs the throwaway clone. The disk-full state
-// turned into a sandbox that can never be backed up again. The 5% is the room
-// guest copy-on-write writes need; nothing the host can defer should take it.
-const dataDiskHeadroomPct = 5
+// turned into a sandbox that can never be backed up again.
 
 // dataDiskHeadroomDeferralPrefix starts every backup refused for headroom. The
 // control plane mirrors it (isDataDiskHeadroomDeferral in apps/api/src/
@@ -103,10 +99,10 @@ func isDataDiskHeadroomDeferral(op, errMsg string) bool {
 
 var errDataDiskHeadroom = errors.New("data disk headroom below floor")
 
-// dataDiskHeadroomShortfall returns how many bytes short of the floor the data
-// disk would be after writing needBytes (0 when the write fits).
+// dataDiskHeadroomShortfall returns how many bytes short of the reserve the
+// data disk would be after writing needBytes (0 when the write fits).
 func dataDiskHeadroomShortfall(availBytes, totalBytes, needBytes int64) int64 {
-	floor := totalBytes * dataDiskHeadroomPct / 100
+	floor := dataDiskReserveBytes(totalBytes)
 	short := floor - (availBytes - needBytes)
 	if short < 0 {
 		return 0
@@ -117,7 +113,7 @@ func dataDiskHeadroomShortfall(availBytes, totalBytes, needBytes int64) int64 {
 var dataDiskHeadroomStatfsLogOnce sync.Once
 
 // dataDiskHeadroomErr refuses a write of needBytes onto the data disk when it
-// would leave less than dataDiskHeadroomPct free. Measured exactly like
+// would leave less than the data-disk reserve free. Measured exactly like
 // dataDiskUsedPct (Bavail: what actually ENOSPCs). An unreadable statfs allows
 // the write: an unknown disk is not evidence of pressure, and refusing every
 // backup on a statfs hiccup would be a worse outage than the one this prevents.
@@ -138,9 +134,9 @@ func dataDiskHeadroomErr(needBytes int64, what string) error {
 		return nil
 	}
 	const gib = 1 << 30
-	return fmt.Errorf("%s%s: %d GiB free, %d MiB needed, floor %d%% = %d GiB of %d GiB — not adding bytes under running guests: %w",
-		dataDiskHeadroomDeferralPrefix, what, avail/gib, needBytes/(1<<20), dataDiskHeadroomPct,
-		total*dataDiskHeadroomPct/100/gib, total/gib, errDataDiskHeadroom)
+	return fmt.Errorf("%s%s: %d GiB free, %d MiB needed, reserve %d GiB of %d GiB — not adding bytes under running guests: %w",
+		dataDiskHeadroomDeferralPrefix, what, avail/gib, needBytes/(1<<20),
+		dataDiskReserveBytes(total)/gib, total/gib, errDataDiskHeadroom)
 }
 
 // dataDiskBelowHeadroom reports whether the data disk already sits under the

@@ -188,6 +188,12 @@ func stageSnapUnderFence(sandboxID, jailDir string, mu *sync.Mutex) (string, fun
 	if err := os.RemoveAll(staging); err != nil {
 		return "", nil, fmt.Errorf("clear stale staging: %w", err)
 	}
+	// A clone shares its extents at birth and diverges as the guest writes,
+	// so inside the data-disk reserve it would spend the room running guests
+	// are keeping for exactly those writes (disk_reserve.go).
+	if dataDiskInReserve() {
+		return "", nil, errors.New("snap-upload staging deferred: data disk inside its reserve")
+	}
 	if err := os.MkdirAll(staging, 0o755); err != nil {
 		return "", nil, fmt.Errorf("mkdir staging: %w", err)
 	}

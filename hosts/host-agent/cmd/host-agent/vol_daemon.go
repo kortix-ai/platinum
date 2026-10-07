@@ -171,6 +171,9 @@ func runVoldChild() {
 			captureErr(err, where, tags)
 		},
 		Lane: volimg.WithLane,
+		// The block cache yields to running guests and core lifecycle before
+		// any core cache does (disk_reserve.go).
+		CacheAdmit: volumeCacheWriteAllowed,
 	}
 	if s3cfg := s3.FromEnv(); s3cfg.Enabled() {
 		c, err := s3.New(s3cfg)

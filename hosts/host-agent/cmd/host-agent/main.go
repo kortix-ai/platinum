@@ -1268,6 +1268,9 @@ func main() {
 			reclaimUnderDiskPressure()
 		}
 	}()
+	// Inside the data-disk reserve: drop the volume block cache and start the
+	// valve now (disk_reserve.go).
+	go func() { defer guard("diskReserveGuard"); reserveGuardLoop() }()
 	// The steady-state twin: a stopped sandbox's pushed memory image lives on
 	// this host for stopSnapLocalTTL and is then dropped, so the disk settles
 	// at an equilibrium instead of walking to the 85% line (stopsnap_evict.go).
@@ -1863,9 +1866,10 @@ func heartbeatLoop(ctx context.Context) {
 					diskUsageEveryN = n
 				}
 			}
-			if tick%diskUsageEveryN == 0 {
-				body["diskUsage"] = scanDiskUsage()
-			}
+			// Total and free ride every beat (one statfs): the CP's
+			// placement gate and disk cordon read them, and a 5-minute-old
+			// reading let a filling host keep taking sandboxes.
+			body["diskUsage"] = heartbeatDiskUsage(tick%diskUsageEveryN == 0)
 			// Per-sandbox in-VM rootfs % (statfs over vsock). Sampled every
 			// 6th tick (~30 s) so the CP can detect a guest going ENOSPC well
 			// before in-VM SQLite/log writers start failing. Cheap (one

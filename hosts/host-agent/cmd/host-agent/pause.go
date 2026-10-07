@@ -1185,6 +1185,18 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start", token)
 	}
 
+	// RESERVE GATE. A memory image is written in full to the data disk. Writing
+	// it into the reserve takes the space running guests need for their own
+	// writes, so a stop that would do that stops disk-only instead.
+	ramForSnap := v.ramMb
+	if ramForSnap <= 0 {
+		ramForSnap = ramMbFromStopMeta(v.jailDir)
+	}
+	if reason := stopSnapshotReserveRefusal(ramForSnap); reason != "" {
+		log.Printf("[host-agent] sandbox %s: %s", sandboxID, reason)
+		return stopDiskOnly(sandboxID, v, reason, token)
+	}
+
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	if err := os.RemoveAll(snapDir); err != nil {
 		return err
