@@ -1043,6 +1043,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			if cloneChunkInto(out, LocalChunkPath(sha), int64(expectedLen), offset) == nil {
 				c.l1Clone.Add(1)
 				c.cloned.Add(1)
+				noteL1Use(sha)
 				return
 			}
 
@@ -1273,6 +1274,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	if data, err := os.ReadFile(localPath); err == nil {
 		if len(data) == expectedLen {
 			tr.l1Read = true
+			noteL1Use(sha)
 			return data, ChunkSourceL1, tr, nil
 		}
 		// Length mismatch — local cache is corrupt. Fall through to S3
@@ -1307,6 +1309,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			}
 			if derr == nil {
 				tr.l2 = l2Hit
+				noteRefetch(sha, ChunkSourceL2)
 				return data, ChunkSourceL2, tr, nil
 			} else {
 				tr.l2 = l2Error
@@ -1359,6 +1362,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			continue
 		}
 		tr.fill = m.fillEncodedChunkCache(ctx, sha, blob)
+		noteRefetch(sha, ChunkSourceS3)
 		return data, ChunkSourceS3, tr, nil
 	}
 
@@ -1416,6 +1420,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			// and it must fall to zero on its own rather than be silenced.
 			reportQuarantineHit(sha, trashKey)
 			tr.trash = true
+			noteRefetch(sha, ChunkSourceTrash)
 			return data, ChunkSourceTrash, tr, nil
 		} else {
 			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
