@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // Unit states within one epoch.
@@ -23,8 +25,15 @@ var bitmapMagic = [4]byte{'P', 'T', 'V', 'B'}
 const bitmapHeader = 4096
 
 // epochBitmap is an epoch's dirty set at 4 KiB granularity, kept in a
-// MAP_SHARED mapping of a sparse file so it survives the death of the process
-// (the page cache keeps it) and is persisted with msync at the epoch switch.
+// MAP_SHARED mapping of a file so it survives the death of the process (the
+// page cache keeps it) and is persisted with msync at the epoch switch.
+//
+// Every byte of the file is allocated up front (fallocate), never left as a
+// hole. A store into a mapped hole makes the filesystem allocate a block in
+// the page fault, and on a full disk that fault is a SIGBUS: it killed vold,
+// every mount on the host with it, and the dirty bitmap pages that could not
+// be written back took their written bits along, so writes the guest had
+// already fsynced read back as zeros after the restart.
 //
 // Layout: 4 KiB header, one summary byte per 1 MiB block (non-zero once any
 // unit of the block is set), then the written bitset and the zero bitset as
@@ -99,6 +108,13 @@ func openBitmap(path string, nBlocks int64) (*epochBitmap, error) {
 			f.Close()
 			return nil, err
 		}
+	}
+	// Also for a file an older vold left sparse: once every block is
+	// allocated this is a no-op, and when the disk cannot hold it the open
+	// fails here, cleanly, instead of in a page fault later.
+	if err := unix.Fallocate(int(f.Fd()), 0, 0, total); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("bitmap %s: allocate %d bytes: %w", path, total, err)
 	}
 	mem, err := syscall.Mmap(int(f.Fd()), 0, int(total), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
