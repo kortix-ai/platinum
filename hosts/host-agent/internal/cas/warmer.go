@@ -222,7 +222,9 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 		}
 		// Pause inside the loop too — if a spawn burst starts we stop
 		// adding new S3 GETs but let in-flight ones finish.
-		if w.throttle() {
+		// A refused cache write would fetch the chunk and drop it, and the
+		// target would then be advertised as warmed with nothing cached.
+		if w.throttle() || (CacheAdmit != nil && !CacheAdmit()) {
 			throttled = true
 			break
 		}

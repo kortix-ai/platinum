@@ -47,6 +47,9 @@ type Config struct {
 	// Lane tags a context so the store queues its requests fairly per lane
 	// (volimg.WithLane). Optional.
 	Lane func(ctx context.Context, lane string) context.Context
+	// CacheAdmit is asked before a block enters the block cache (L1); a
+	// refusal serves the block without keeping it. Optional.
+	CacheAdmit func() bool
 }
 
 // lane tags ctx with a store lane.
@@ -123,6 +126,7 @@ func New(cfg Config) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
 		raSem: make(chan struct{}, 128), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
 		metaQ: make(chan string, 1024)}
@@ -631,7 +635,7 @@ func (d *Daemon) readBlock(ctx context.Context, org string, sha Sha, p []byte, o
 // prefetch warms one block from S3 in the background, bounded.
 func (d *Daemon) prefetch(org string, sha Sha) {
 	h := sha.String()
-	if d.l1.Has(org, h) {
+	if d.l1.Has(org, h) || !d.l1.admits() {
 		return
 	}
 	select {

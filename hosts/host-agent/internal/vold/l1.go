@@ -37,7 +37,14 @@ type L1 struct {
 	// not landed, for which this cache is one of only two copies.
 	pinned map[string]int
 
-	Hits, Misses, Fetches, Evictions atomic.Int64
+	// admit, when set, is asked before a block is stored. The daemon refuses
+	// while the data disk is inside the reserve kept for running guests; a
+	// refused block is served from the fetched bytes and not kept.
+	// InsertDurable never asks: a fast-acked block it stores is one of only
+	// two copies.
+	admit func() bool
+
+	Hits, Misses, Fetches, Evictions, Refused atomic.Int64
 }
 
 type l1Entry struct {
@@ -52,6 +59,9 @@ type l1Entry struct {
 type l1Call struct {
 	done chan struct{}
 	err  error
+	// raw is set when the fetched block was not stored (admit refused), so
+	// callers that joined this fetch can still serve it.
+	raw []byte
 }
 
 // NewL1 opens the cache at dir. The existing contents are indexed in the
@@ -281,6 +291,9 @@ func (l *L1) readEntry(e *l1Entry, p []byte, off int64) error {
 	return fmt.Errorf("l1 %s: fd kept closing", e.key)
 }
 
+// admits reports whether a new block may be stored now.
+func (l *L1) admits() bool { return l.admit == nil || l.admit() }
+
 // Has reports presence without fetching.
 func (l *L1) Has(org, sha string) bool { return l.lookup(l1Key(org, sha)) != nil }
 
@@ -331,6 +344,9 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 			l.mu.Unlock()
 			select {
 			case <-other.done:
+				if other.err == nil && other.raw != nil {
+					return other.raw, nil
+				}
 				if other.err == nil || joined >= 2 {
 					return nil, other.err
 				}
@@ -347,15 +363,19 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 
 	// The fetch outlives a cancelled first waiter, so others can still use it.
 	raw, err := fetch(context.WithoutCancel(ctx))
+	stored := false
 	if err == nil {
 		if len(raw) != BlockSize {
 			err = fmt.Errorf("block %s: %d bytes", sha, len(raw))
 		} else {
-			err = l.Insert(org, sha, raw)
+			stored, err = l.insert(org, sha, raw)
 		}
 	}
 	if err == nil {
 		l.Fetches.Add(1)
+		if !stored {
+			c.raw = raw
+		}
 	}
 	c.err = err
 	l.mu.Lock()
@@ -369,27 +389,39 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 }
 
 // Insert stores a block's raw bytes (commit keeps new blocks warm this way).
+// A block the admit hook refuses is skipped without an error: the cache is an
+// optimization and the block is already durable elsewhere.
 func (l *L1) Insert(org, sha string, raw []byte) error {
+	_, err := l.insert(org, sha, raw)
+	return err
+}
+
+// insert is Insert reporting whether the block is now in the cache.
+func (l *L1) insert(org, sha string, raw []byte) (bool, error) {
 	key := l1Key(org, sha)
 	if l.lookup(key) != nil {
-		return nil
+		return true, nil
+	}
+	if !l.admits() {
+		l.Refused.Add(1)
+		return false, nil
 	}
 	p := l.path(key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
+		return false, err
 	}
 	tmp := fmt.Sprintf("%s.tmp.%d", p, time.Now().UnixNano())
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return false, err
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return false, err
 	}
 	l.adopt(key, int64(len(raw)))
 	l.maybeEvict()
-	return nil
+	return true, nil
 }
 
 func (l *L1) drop(key string) {

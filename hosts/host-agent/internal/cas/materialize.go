@@ -204,6 +204,9 @@ func placeChunk(out *os.File, sha string, data []byte, offset int64) (bool, erro
 // swallow it (correctness comes from S3, the cache is an optimization), the
 // warmer reports it since populating the cache IS its job.
 func publishChunkFile(localPath string, data []byte) error {
+	if CacheAdmit != nil && !CacheAdmit() {
+		return ErrCacheWriteRefused
+	}
 	dir := filepath.Dir(localPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -238,6 +241,16 @@ func publishChunkFile(localPath string, data []byte) error {
 	}
 	return nil
 }
+
+// CacheAdmit, when set, is asked before every local chunk-cache write. The
+// host agent refuses them while the data disk is inside the reserve it keeps
+// for running guests. A refused write changes nothing for the caller's result:
+// assembly falls back from the extent clone to writing the bytes it already
+// holds, and the next reader fetches the chunk again.
+var CacheAdmit func() bool
+
+// ErrCacheWriteRefused is publishChunkFile's answer when CacheAdmit refuses.
+var ErrCacheWriteRefused = errors.New("local chunk cache write refused: data disk inside its reserve")
 
 // primeLocalCache writes `data` into /var/platinum/data/cas-chunks/<sha>
 // best-effort. Called from the uploader's worker goroutines for chunks
