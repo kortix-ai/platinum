@@ -766,6 +766,20 @@ export async function readManifestTextWithRetry(
 // Templates are written once per id (a rebuild mints a new id and renames the
 // old row `__deleted_`), so for them a new key IS the new reference and this
 // stays null.
+// How long a template's chunks stay pinned on a host's disk after it was last
+// used (or built). The host sweep keeps a template only while it is HOT; a cold
+// one is still LISTED, so the S3 sweep keeps protecting it, and a create that
+// needs it again fetches the chunks from L2/S3 once.
+//
+// Measured on prod 2026-10-07: ready templates pinned on every host forever,
+// and the warmer had copied every new one to all five hosts. 8.66 TiB of the
+// EU fleet's chunk caches (~1.7 TiB a host, a quarter of each 6.8 TB disk)
+// belonged only to templates nobody had started a sandbox from in 3+ days,
+// mostly one Kortix Dev CI template per commit. Of 11,680 creates that week,
+// 5 came from a template idle that long. 72 h matches the host's own idle
+// eviction of a template's rootfs (sweepUnusedTemplateRootfs).
+export const TEMPLATE_HOT_HOURS = 72;
+
 export type LiveManifest = {
   bucket: string | null; key: string; pinLocal: boolean;
   // 'template' is written ONCE per id — a rebuild mints a new id and renames
@@ -837,7 +851,10 @@ export async function liveManifestKeys(requestingHostId?: string | null): Promis
   // than risk sweeping chunks they may still be serving.
   const hostId = requestingHostId?.trim() || null;
   const tpls = (await sql`
-    SELECT manifest_s3_key AS key FROM templates
+    SELECT manifest_s3_key AS key,
+           (state = 'building'
+            OR COALESCE(last_used_at, created_at) >= now() - make_interval(hours => ${TEMPLATE_HOT_HOURS})) AS hot
+      FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
        AND name NOT LIKE '%__deleted%'
        AND (${dcs === null} OR region IS NULL OR region = ''
@@ -872,7 +889,7 @@ export async function liveManifestKeys(requestingHostId?: string | null): Promis
        AND (${dcs === null} OR s.region IS NULL OR s.region = ''
             OR s.region = ANY(${dcs ?? []}::text[]))`) as any[];
   const out: LiveManifest[] = [];
-  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true, kind: 'template', publishedAt: null });
+  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: t.hot !== false, kind: 'template', publishedAt: null });
   for (const s of snaps) {
     const pinLocal = s.pin_local !== false;
     // An unparseable/absent timestamp becomes null, which the revalidation
