@@ -1540,8 +1540,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // operator quarantine landing in that window is still clobbered by the
       // host's promotion — which is the whole bug. The predicate travels in the
       // WHERE, so the database decides and there is no window.
-      const promoted = await db.update(hosts).set({ state: 'ready' })
-        .where(and(eq(hosts.id, id), sql`${hosts.state} NOT IN ('draining', 'quarantined')`))
+      //
+      // The one quarantine a host may lift is its OWN: the capability probe
+      // quarantines on a runtime failure (a full data disk fails its write
+      // test) and posts ready once the probe passes again. Without this a
+      // transient ENOSPC left the host out of rotation until a human noticed.
+      const promoted = await db.update(hosts)
+        .set({ state: 'ready', metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'selfQuarantined'` })
+        .where(and(eq(hosts.id, id), sql`(${hosts.state} NOT IN ('draining', 'quarantined')
+          OR (${hosts.state} = 'quarantined' AND ${hosts.metadata}->>'selfQuarantined' = 'true'))`))
         .returning({ id: hosts.id, state: hosts.state });
       if (promoted[0]) return c.json({ id, state: promoted[0].state });
       // Matched no row: the host is either absent or in an operator-set state.
@@ -1552,6 +1559,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!cur) return c.json({ error: 'host not found' }, 404);
       console.log(`[hosts] ${id} self-reported ready; keeping operator-set state=${cur.state}`);
       return c.json({ id, state: cur.state, ignored: 'operator-set state preserved' });
+    }
+    if (auth.role === 'host' && body.state === 'quarantined') {
+      // Mark the quarantine as the host's own so its recovery above may lift
+      // it, unless an operator already holds the host (draining/quarantined):
+      // a self-quarantine must never become a way out of an operator's state.
+      await db.update(hosts).set({
+        state: 'quarantined',
+        metadata: sql`CASE WHEN state IN ('draining', 'quarantined') THEN metadata
+          ELSE COALESCE(metadata, '{}'::jsonb) || '{"selfQuarantined": true}'::jsonb END`,
+      }).where(eq(hosts.id, id));
+      return c.json({ id, state: 'quarantined' });
     }
     await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id));
     return c.json({ id, state: body.state });

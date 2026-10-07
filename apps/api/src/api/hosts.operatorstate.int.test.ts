@@ -173,3 +173,43 @@ dbTest('a quarantine racing a self-promotion is never lost', async () => {
   }
   expect(violations).toEqual([]);
 });
+
+// The capability probe quarantines a host on a runtime failure (a full data
+// disk fails its write test) and posts ready once the probe passes again. That
+// quarantine is the host's own, so the host may lift it; before, it stuck until
+// a human noticed, which turned a transient ENOSPC into a lost host.
+const readMeta = async (p: any) => {
+  const [r] = await p`SELECT metadata FROM hosts WHERE id = ${HOST}`;
+  return (r?.metadata ?? {}) as Record<string, unknown>;
+};
+
+dbTest('a host lifts its own quarantine once it recovers', async () => {
+  await setState(pg, 'ready');
+  await postState(AS_HOST, 'quarantined');
+  expect(await readState(pg)).toBe('quarantined');
+  const res = await postState(AS_HOST, 'ready');
+  expect((await res.json() as any).state).toBe('ready');
+  expect(await readState(pg)).toBe('ready');
+  expect((await readMeta(pg)).selfQuarantined).toBeUndefined();
+});
+
+dbTest('an operator quarantine over a self-quarantine stays sticky', async () => {
+  await setState(pg, 'ready');
+  await postState(AS_HOST, 'quarantined');
+  currentAuth = AS_ADMIN;
+  await adminApp.request(`/hosts/${HOST}/state`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ state: 'quarantined' }),
+  });
+  await postState(AS_HOST, 'ready');
+  expect(await readState(pg)).toBe('quarantined');
+});
+
+dbTest('a self-quarantine is never a way out of an operator state', async () => {
+  for (const held of ['draining', 'quarantined']) {
+    await setState(pg, held);
+    await postState(AS_HOST, 'quarantined');
+    await postState(AS_HOST, 'ready');
+    expect({ held, state: await readState(pg) }).toEqual({ held, state: 'quarantined' });
+  }
+});
