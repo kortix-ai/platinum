@@ -726,6 +726,12 @@ export async function sampleUptime(
   // their rootfs.ext4 still occupies host NVMe (standby storage).
   // Flag OFF == prior behavior exactly: running sandboxes, cpu+ram only.
   const billStorage = cfgBool(K.BILL_STORAGE);
+  // A sandbox that boots from a root volume (vol/rootVolume.ts) keeps its disk
+  // in that volume, which the volume meter already bills by stored bytes; its
+  // disk_gb is not billed a second time. The live root mount is the marker: it
+  // is written by the create itself and lasts until the sandbox is deleted.
+  const rootVolumeSbx = sql`EXISTS (SELECT 1 FROM volume_mounts m
+                                     WHERE m.sandbox_id = s.id AND m.mount_path = '/' AND m.unmounted_at IS NULL)`;
   // Prices read ONCE per cycle: a mid-cycle price change applies next cycle,
   // same as before. Rounded because quantity/unit_price_micros are bigint
   // columns and a fractional price would abort the whole insert.
@@ -846,7 +852,8 @@ export async function sampleUptime(
     // truth, so a flush and a sample can never bill overlapping intervals.
     // finalized_at excludes sandboxes that have been closed out for good.
     const found = await db.execute(sql`
-      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
+      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
+             CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
              s.started_at, s.created_at, s.billable_since,
              w.billed_through         AS anchor_ts,
              w.storage_billed_through AS storage_anchor_ts,
@@ -888,7 +895,7 @@ export async function sampleUptime(
          -- storage needs the flag AND a disk. A stopped box with vCPUs and no
          -- disk is billable for neither and is excluded by both.
          AND ((s.state IN ('running', 'stopping') AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0))
-              ${billStorage ? sql`OR COALESCE(s.disk_gb, 0) > 0` : sql``})
+              ${billStorage ? sql`OR (COALESCE(s.disk_gb, 0) > 0 AND NOT ${rootVolumeSbx})` : sql``})
          AND s.id > ${cursor}${only?.orgId ? sql` AND s.org_id = ${only.orgId}` : sql``}${only?.sandboxId ? sql` AND s.id = ${only.sandboxId}` : sql``}
        ORDER BY s.id
        LIMIT ${sampleBatch}

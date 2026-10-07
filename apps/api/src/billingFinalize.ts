@@ -527,8 +527,14 @@ export async function finalizeInterval(args: {
          WHERE sandbox_id = ${spec.sandboxId}
          FOR UPDATE
       `) as Promise<any[]>,
+      // root_volume: the sandbox boots from a root volume, whose bytes the
+      // volume meter bills, so its disk_gb is not billed here (see the sampler).
+      // Any root mount counts, ended or not: a delete may end the mount before
+      // this flush runs, and the disk was the volume's for the whole interval.
       tx.execute(sql`
-        SELECT 1 AS ok, billable_since FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
+        SELECT 1 AS ok, billable_since,
+               EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
+          FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
     ]);
     if (!generation) return DEFERRED;
     // A lifecycle flush can replan from the authoritative mode because it has
@@ -617,6 +623,7 @@ export async function finalizeInterval(args: {
         + 'finalized. Something is still holding this id — find it.');
       return NONE;
     }
+    const shape: Spec = alive.root_volume ? { ...spec, diskGb: 0 } : spec;
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are
@@ -753,7 +760,7 @@ export async function finalizeInterval(args: {
     // about which interval was settled. Deriving them a second time here is
     // exactly how the sampler and the flushes drifted apart before
     // billingMeter.ts existed, so they are read, not recomputed.
-    const rows = buildRows(spec, {
+    const rows = buildRows(shape, {
       computeSecs, storageSecs, prices,
       computeToMs: endMs, storageToMs: newStorageMs,
     });
@@ -823,7 +830,7 @@ export async function finalizeInterval(args: {
       // are separate.
       const billable = terminal
         ? { compute: false, storage: false }
-        : { compute: !computeUntil, storage: billStorage && num(spec.diskGb) > 0 };
+        : { compute: !computeUntil, storage: billStorage && num(shape.diskGb) > 0 };
       const plan = planSegments({
         sandboxId: spec.sandboxId,
         orgId: spec.orgId,
@@ -840,7 +847,7 @@ export async function finalizeInterval(args: {
           // Matches newStorageMs above. A segment whose settled_through ran past
           // the watermark would make the next settlement's base look like a gap.
           storageToMs: newStorageMs,
-          shape: { cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb },
+          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,
