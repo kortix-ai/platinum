@@ -5,6 +5,8 @@ import (
 	"io"
 	"os"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // What the cache holds, not just how it is used: how old its objects are,
@@ -51,26 +53,59 @@ type insightCounters struct {
 	evictedScanned     uint64
 	evictAgeBytes      [insightBuckets]uint64
 	firstRead          [insightBuckets]uint64
+	// Per class (chunkclass index): what is held now and what eviction took.
+	class [numClasses]classCounters
+}
+
+const numClasses = 7 // len(chunkclass.All)
+
+type classCounters struct {
+	entries, bytes, unreadBytes int64
+	evictedBytes, readBytes     uint64
 }
 
 func (c *insightCounters) onAdd(e entry) {
+	cc := &c.class[e.class%numClasses]
+	cc.entries++
+	cc.bytes += e.size
 	if !e.scanned {
 		c.unreadEntries++
 		c.unreadBytes += e.size
+		cc.unreadBytes += e.size
 	}
 }
 
 func (c *insightCounters) onDrop(e entry) {
+	cc := &c.class[e.class%numClasses]
+	cc.entries--
+	cc.bytes -= e.size
 	if !e.scanned && e.hits == 0 {
 		c.unreadEntries--
 		c.unreadBytes -= e.size
+		cc.unreadBytes -= e.size
+	}
+}
+
+// onReclass moves an entry's accounting from its class to class.
+func (c *insightCounters) onReclass(e entry, class uint8) {
+	c.onDrop(e)
+	e.class = class
+	c.onAdd(e)
+	if !e.scanned && e.hits > 0 {
+		// onAdd counted it unread; it was not.
+		c.unreadEntries--
+		c.unreadBytes -= e.size
+		c.class[class%numClasses].unreadBytes -= e.size
 	}
 }
 
 func (c *insightCounters) onRead(e *entry, now time.Time) {
+	cc := &c.class[e.class%numClasses]
+	cc.readBytes += uint64(e.size)
 	if e.hits == 0 && !e.scanned {
 		c.unreadEntries--
 		c.unreadBytes -= e.size
+		cc.unreadBytes -= e.size
 		c.firstRead[ageBucket(now.Unix()-e.written)]++
 	}
 	if e.hits < ^uint32(0) {
@@ -80,6 +115,7 @@ func (c *insightCounters) onRead(e *entry, now time.Time) {
 
 func (c *insightCounters) onEvict(e entry, now time.Time) {
 	c.onDrop(e)
+	c.class[e.class%numClasses].evictedBytes += uint64(e.size)
 	c.evictedBytes += uint64(e.size)
 	c.evictAgeBytes[ageBucket(now.Unix()-e.written)] += uint64(e.size)
 	switch {
@@ -103,6 +139,19 @@ type InsightSample struct {
 	// Vol marks a volume-block frame: its key is org-salted, so it can be
 	// matched against neither the CAS reference set nor a host's L1.
 	Vol bool `json:"vol"`
+	// Class is the object's chunk class ("" when unknown).
+	Class string `json:"class,omitempty"`
+}
+
+// ClassStat is the store's exact holding for one chunk class. Bytes read and
+// evicted are cumulative since the process started.
+type ClassStat struct {
+	Class        string `json:"class"`
+	Entries      int64  `json:"entries"`
+	Bytes        int64  `json:"bytes"`
+	UnreadBytes  int64  `json:"unread_bytes"`
+	ReadBytes    uint64 `json:"read_bytes"`
+	EvictedBytes uint64 `json:"evicted_bytes"`
 }
 
 // Insight is the node's content profile at one moment. Byte histograms are
@@ -133,7 +182,31 @@ type Insight struct {
 	EvictAgeBytes      []uint64        `json:"evict_age_bytes"`
 	FirstRead          []uint64        `json:"first_read"`
 	VolSampleBytes     int64           `json:"vol_sample_bytes"`
+	Classes            []ClassStat     `json:"classes"`
 	Sample             []InsightSample `json:"sample"`
+}
+
+// classStatsLocked snapshots the per-class counters. Callers hold s.mu.
+func (s *Store) classStatsLocked() []ClassStat {
+	out := make([]ClassStat, 0, numClasses)
+	for i := range s.ins.class {
+		cc := s.ins.class[i]
+		if cc.entries == 0 && cc.evictedBytes == 0 && cc.readBytes == 0 {
+			continue
+		}
+		out = append(out, ClassStat{
+			Class: chunkclass.Label(i), Entries: cc.entries, Bytes: cc.bytes,
+			UnreadBytes: cc.unreadBytes, ReadBytes: cc.readBytes, EvictedBytes: cc.evictedBytes,
+		})
+	}
+	return out
+}
+
+// ClassStats is the exact per-class holding right now.
+func (s *Store) ClassStats() []ClassStat {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.classStatsLocked()
 }
 
 // Insight samples up to sampleN objects (holding the store mutex only while
@@ -161,6 +234,7 @@ func (s *Store) Insight(sampleN, shipN int) Insight {
 		EvictedScanned:     s.ins.evictedScanned,
 		EvictAgeBytes:      append([]uint64(nil), s.ins.evictAgeBytes[:]...),
 		FirstRead:          append([]uint64(nil), s.ins.firstRead[:]...),
+		Classes:            s.classStatsLocked(),
 	}
 	if len(s.lru) > 0 {
 		out.LRUIdleS = int64(now.Sub(s.lru[0].lastAccess) / time.Second)
@@ -218,7 +292,7 @@ func (s *Store) Insight(sampleN, shipN int) Insight {
 			out.VolSampleBytes += p.e.size
 		}
 		out.Sample = append(out.Sample, InsightSample{
-			SHA: p.sha, Size: p.e.size, Hits: hits, Vol: vol,
+			SHA: p.sha, Size: p.e.size, Hits: hits, Vol: vol, Class: chunkclass.Name(int(p.e.class)),
 			AgeS:  now.Unix() - p.e.written,
 			IdleS: int64(now.Sub(p.e.lastAccess) / time.Second),
 		})
@@ -243,4 +317,10 @@ func (s *Store) isVolFrame(sha string) bool {
 		return false
 	}
 	return bytes.Equal(head[:], volFrameMagic[:])
+}
+
+func init() {
+	if len(chunkclass.All) != numClasses {
+		panic("regionalcache: numClasses does not match chunkclass.All")
+	}
 }

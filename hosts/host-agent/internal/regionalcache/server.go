@@ -3,6 +3,7 @@ package regionalcache
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 type ServerConfig struct {
@@ -120,6 +123,20 @@ type Server struct {
 	volGets, volHits, volMisses, volPuts atomic.Uint64
 	volBytesServed, volBytesStored       atomic.Uint64
 	rejectedVolPuts                      atomic.Uint64
+
+	// The same traffic split by every chunk class the request named
+	// (index 0: none or unrecognised).
+	byClass [numClasses]classTraffic
+}
+
+type classTraffic struct {
+	gets, hits, puts, bytesServed, bytesStored atomic.Uint64
+}
+
+// requestClass is the request's chunk class index. An unrecognised value is
+// unknown (0), never an error: the class only labels and ranks an object.
+func requestClass(r *http.Request) int {
+	return chunkclass.Index(r.Header.Get(cacheClassHeader))
 }
 
 // ServerMetrics is what leaves the box on the node heartbeat. The write-path
@@ -258,6 +275,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/metrics", loopbackOnly(s.metrics))
 	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
 	mux.HandleFunc("/v1/pins/", s.requireDataAuth(s.unpin))
+	mux.HandleFunc("/v1/stats", s.requireDataAuth(s.stats))
 	return securityHeaders(mux)
 }
 
@@ -478,6 +496,8 @@ func countVol(r *http.Request, c *atomic.Uint64, n uint64) {
 func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.gets.Add(1)
 	countVol(r, &s.volGets, 1)
+	ct := &s.byClass[requestClass(r)]
+	ct.gets.Add(1)
 	select {
 	case s.getSlots <- struct{}{}:
 		active := s.activeGets.Add(1)
@@ -509,6 +529,7 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	defer f.Close()
 	s.hits.Add(1)
 	countVol(r, &s.volHits, 1)
+	ct.hits.Add(1)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
@@ -528,11 +549,14 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	s.bytesServed.Add(uint64(n))
 	countVol(r, &s.volBytesServed, uint64(n))
+	ct.bytesServed.Add(uint64(n))
 }
 
 func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.puts.Add(1)
 	countVol(r, &s.volPuts, 1)
+	class := requestClass(r)
+	s.byClass[class].puts.Add(1)
 	if ct := r.Header.Get("Content-Type"); ct != "application/octet-stream" {
 		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "content type must be application/octet-stream", http.StatusUnsupportedMediaType)
@@ -590,7 +614,7 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		<-s.putSlots
 	}()
 	r.Body = http.MaxBytesReader(w, r.Body, s.store.maxObjectBytes+1)
-	created, size, err := s.store.Put(r.Context(), sha, r.Body)
+	created, size, err := s.store.PutClass(r.Context(), sha, r.Body, chunkclass.Name(class))
 	if err != nil {
 		if r.Context().Err() != nil {
 			// The body stopped arriving because the caller hung up. The status
@@ -606,6 +630,7 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	if created {
 		s.bytesStored.Add(uint64(size))
 		countVol(r, &s.volBytesStored, uint64(size))
+		s.byClass[class].bytesStored.Add(uint64(size))
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
@@ -797,4 +822,75 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_peak %d\n", s.peakWrites.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_limit %d\n", s.writeLimit)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_vol_write_limit %d\n", s.volWriteLimit)
+	for _, c := range s.ClassTraffic() {
+		for _, m := range []struct {
+			name  string
+			value uint64
+		}{
+			{"get_requests_total", c.Gets}, {"hits_total", c.Hits}, {"put_requests_total", c.Puts},
+			{"bytes_served_total", c.BytesServed}, {"bytes_stored_total", c.BytesStored},
+		} {
+			_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_%s{class=%q} %d\n", m.name, c.Class, m.value)
+		}
+	}
+	for _, c := range s.store.ClassStats() {
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_entries{class=%q} %d\n", c.Class, c.Entries)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_bytes{class=%q} %d\n", c.Class, c.Bytes)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_unread_bytes{class=%q} %d\n", c.Class, c.UnreadBytes)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_evicted_bytes_total{class=%q} %d\n", c.Class, c.EvictedBytes)
+	}
+}
+
+// ClassTrafficStat is one class's request counters since the process started.
+type ClassTrafficStat struct {
+	Class       string `json:"class"`
+	Gets        uint64 `json:"gets"`
+	Hits        uint64 `json:"hits"`
+	Puts        uint64 `json:"puts"`
+	BytesServed uint64 `json:"bytes_served"`
+	BytesStored uint64 `json:"bytes_stored"`
+}
+
+// ClassTraffic lists every class that has seen a request.
+func (s *Server) ClassTraffic() []ClassTrafficStat {
+	out := make([]ClassTrafficStat, 0, numClasses)
+	for i := range s.byClass {
+		c := &s.byClass[i]
+		st := ClassTrafficStat{Class: chunkclass.Label(i), Gets: c.gets.Load(), Hits: c.hits.Load(),
+			Puts: c.puts.Load(), BytesServed: c.bytesServed.Load(), BytesStored: c.bytesStored.Load()}
+		if st.Gets == 0 && st.Puts == 0 {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// NodeStats is GET /v1/stats: what this node holds and serves, per chunk
+// class, for hosts and operators. Hosts read it with their ordinary grant.
+type NodeStats struct {
+	Entries   int                `json:"entries"`
+	UsedBytes int64              `json:"used_bytes"`
+	HighBytes int64              `json:"high_bytes"`
+	Evictions uint64             `json:"evictions"`
+	Classes   []ClassStat        `json:"classes"`
+	Traffic   []ClassTrafficStat `json:"traffic"`
+}
+
+// Stats is the node's NodeStats now.
+func (s *Server) Stats() NodeStats {
+	st := s.store.Stats()
+	return NodeStats{
+		Entries: st.Entries, UsedBytes: st.UsedBytes, HighBytes: st.HighBytes, Evictions: st.Evictions,
+		Classes: s.store.ClassStats(), Traffic: s.ClassTraffic(),
+	}
+}
+
+func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
+	if !methodOnly(w, r, http.MethodGet) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(s.Stats())
 }

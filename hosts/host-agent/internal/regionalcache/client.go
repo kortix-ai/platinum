@@ -20,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 const (
@@ -412,6 +414,9 @@ type fillRequest struct {
 	// pinUntil (unix seconds, 0: none) asks the node to keep the object from
 	// eviction until then.
 	pinUntil int64
+	// class is sent as the request's X-Platinum-Cache-Class ("" falls back to
+	// the client's own class).
+	class string
 	// ownerOnly keeps the write on the chunk's owner even when the owner is
 	// not taking writes. A read-repair sets it: its bytes came from the
 	// runner-up, so the only useful destination is the owner.
@@ -756,7 +761,7 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 			c.metrics.hits.Add(1)
 			c.metrics.bytesRead.Add(uint64(len(blob)))
 			if ownerIndex > 0 {
-				c.repairOwner(order[0], sha, blob)
+				c.repairOwner(order[0], sha, blob, chunkclass.ForFill(c.classFor(ctx)))
 			}
 			return blob, verifiedPlaintext, nil
 		case err == nil && status == http.StatusNotFound:
@@ -791,12 +796,12 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 // owner), so it is bounded, coalesced and dropped under pressure like any
 // other fill, and never delays the read that found it. An owner that is
 // standing down would only refuse it, so it is not offered one.
-func (c *Client) repairOwner(owner *endpointState, sha string, blob []byte) {
+func (c *Client) repairOwner(owner *endpointState, sha string, blob []byte, class string) {
 	c.metrics.runnerUpHits.Add(1)
 	if !owner.availableForFill(time.Now()) {
 		return
 	}
-	if c.enqueueFill(c.ctx, fillRequest{sha: sha, blob: blob, ownerOnly: true}) == nil {
+	if c.enqueueFill(c.ctx, fillRequest{sha: sha, blob: blob, ownerOnly: true, class: class}) == nil {
 		c.metrics.readRepairs.Add(1)
 	}
 }
@@ -869,8 +874,8 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
 	}
-	if c.class != "" {
-		req.Header.Set(cacheClassHeader, c.class)
+	if class := c.classFor(parent); class != "" {
+		req.Header.Set(cacheClassHeader, class)
 	}
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
@@ -892,7 +897,16 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 }
 
 func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
-	return c.enqueueFill(ctx, fillRequest{sha: sha, blob: encoded})
+	return c.enqueueFill(ctx, fillRequest{sha: sha, blob: encoded, class: c.classFor(ctx)})
+}
+
+// classFor is the class a request made under ctx carries: the caller's label
+// when it set one, else this client's own (volume traffic), else none.
+func (c *Client) classFor(ctx context.Context) string {
+	if class := chunkclass.From(ctx).Class; class != "" {
+		return class
+	}
+	return c.class
 }
 
 func (c *Client) enqueueFill(ctx context.Context, fill fillRequest) error {
@@ -969,7 +983,7 @@ func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) er
 	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
 		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
 	}
-	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.fillTimeout)
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded, class: c.classFor(ctx)}, c.fillTimeout)
 	c.recordFillOutcome(err)
 	return err
 }
@@ -1011,7 +1025,7 @@ func (c *Client) PutPinned(ctx context.Context, sha string, encoded []byte, unti
 	if len(order) == 0 {
 		return "", ErrUnavailable
 	}
-	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded, pinUntil: until.Unix()}, c.fillTimeout)
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded, pinUntil: until.Unix(), class: c.classFor(ctx)}, c.fillTimeout)
 	c.recordFillOutcome(err)
 	if err != nil {
 		return "", err
@@ -1165,7 +1179,9 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
 	}
-	if c.class != "" {
+	if class := fill.class; class != "" {
+		req.Header.Set(cacheClassHeader, class)
+	} else if c.class != "" {
 		req.Header.Set(cacheClassHeader, c.class)
 	}
 	if fill.pinUntil > 0 {

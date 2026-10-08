@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 var (
@@ -141,6 +143,9 @@ type entry struct {
 	written int64
 	hits    uint32
 	scanned bool
+	// class is the object's chunkclass index (0: unknown). It is persisted
+	// in an xattr on the object's file (classxattr.go).
+	class uint8
 }
 
 // evictionHeap keeps exactly one item per indexed object. Open uses heap.Fix,
@@ -589,7 +594,7 @@ func (s *Store) load(ctx context.Context) error {
 			s.evicted.Add(1)
 			return nil
 		}
-		s.addEntryForLoad(d.Name(), info.Size(), info.ModTime())
+		s.addEntryForLoad(d.Name(), info.Size(), info.ModTime(), readClassXattr(path))
 		s.used += info.Size()
 		return nil
 	}); err != nil {
@@ -714,6 +719,15 @@ func (s *Store) reconcileInvalidSnapshot(sha string, generation uint64) bool {
 // replaced by the verified repair body. Concurrent equivalent PUTs converge on
 // one publication, and readers can observe only a complete old or new file.
 func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool, size int64, err error) {
+	return s.PutClass(ctx, sha, r, "")
+}
+
+// PutClass is Put recording what the object is for. A duplicate PUT of an
+// object already held keeps the stronger of the two classes, so a template
+// chunk first cached by a read-path fill is promoted when its producer writes
+// it, and is never demoted by a later fill.
+func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class string) (created bool, size int64, err error) {
+	classIdx := uint8(chunkclass.Index(class))
 	path, err := s.chunkPath(sha)
 	if err != nil {
 		return false, 0, err
@@ -790,7 +804,7 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 		return false, 0, err
 	}
 	if exists && valid {
-		if err := s.reconcileExisting(ctx, sha, existingSize); err != nil {
+		if err := s.reconcileExisting(ctx, sha, existingSize, classIdx); err != nil {
 			return false, 0, err
 		}
 		return false, existingSize, nil
@@ -833,6 +847,7 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 		tmp.Close()
 		return false, 0, fmt.Errorf("regional cache: chmod temporary chunk: %w", err)
 	}
+	writeClassXattr(tmp, classIdx)
 	if _, err := tmp.Write(encoded); err != nil {
 		s.noteDiskFailure(err)
 		tmp.Close()
@@ -866,7 +881,7 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 	reservedPhysicalBytes = 0
 	s.reservedEntries -= reservedIndexEntries
 	reservedIndexEntries = 0
-	s.addEntryLocked(sha, size, s.now())
+	s.addEntryLocked(sha, size, s.now(), classIdx)
 	s.used += size
 	created = true
 	s.mu.Unlock()
@@ -924,12 +939,18 @@ func (s *Store) waitForEviction(ctx context.Context, sha string) error {
 	}
 }
 
-func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64) error {
+func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, class uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old, ok := s.entries[sha]
 	if ok && old.size == size {
+		if chunkclass.Strength(chunkclass.Name(int(class))) > chunkclass.Strength(chunkclass.Name(int(old.class))) {
+			s.reclassLocked(sha, old, class)
+		}
 		return nil
+	}
+	if ok && chunkclass.Strength(chunkclass.Name(int(old.class))) >= chunkclass.Strength(chunkclass.Name(int(class))) {
+		class = old.class
 	}
 	additional := size
 	incomingIndexEntries := 1
@@ -949,9 +970,25 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64) e
 		s.removeEntryLocked(sha, old)
 		s.used -= old.size
 	}
-	s.addEntryLocked(sha, size, s.now())
+	s.addEntryLocked(sha, size, s.now(), class)
 	s.used += size
+	if path, err := s.chunkPath(sha); err == nil {
+		setClassXattr(path, class)
+	}
 	return nil
+}
+
+// reclassLocked moves an indexed object to a stronger class, in the index and
+// on disk. The xattr write is a metadata-only syscall on a path the caller
+// just verified, done under the mutex because it is cheap and keeps index and
+// file in step.
+func (s *Store) reclassLocked(sha string, e entry, class uint8) {
+	s.ins.onReclass(e, class)
+	e.class = class
+	s.entries[sha] = e
+	if path, err := s.chunkPath(sha); err == nil {
+		setClassXattr(path, class)
+	}
 }
 
 func (s *Store) nextGenerationLocked() uint64 {
@@ -959,7 +996,7 @@ func (s *Store) nextGenerationLocked() uint64 {
 	return s.nextGen
 }
 
-func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time) {
+func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time, class uint8) {
 	item := &evictionItem{sha: sha, lastAccess: lastAccess}
 	heap.Push(&s.lru, item)
 	e := entry{
@@ -968,6 +1005,7 @@ func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time) {
 		generation: s.nextGenerationLocked(),
 		heapItem:   item,
 		written:    lastAccess.Unix(),
+		class:      class,
 	}
 	s.entries[sha] = e
 	s.ins.onAdd(e)
@@ -975,17 +1013,20 @@ func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time) {
 
 // addEntryForLoad is valid only before the Store is published. heap.Init is
 // called once after the filesystem walk finishes.
-func (s *Store) addEntryForLoad(sha string, size int64, lastAccess time.Time) {
+func (s *Store) addEntryForLoad(sha string, size int64, lastAccess time.Time, class uint8) {
 	item := &evictionItem{sha: sha, lastAccess: lastAccess, index: len(s.lru)}
 	s.lru = append(s.lru, item)
-	s.entries[sha] = entry{
+	e := entry{
 		size:       size,
 		lastAccess: lastAccess,
 		generation: s.nextGenerationLocked(),
 		heapItem:   item,
 		written:    lastAccess.Unix(),
 		scanned:    true,
+		class:      class,
 	}
+	s.entries[sha] = e
+	s.ins.onAdd(e)
 }
 
 func (s *Store) removeEntryLocked(sha string, e entry) {

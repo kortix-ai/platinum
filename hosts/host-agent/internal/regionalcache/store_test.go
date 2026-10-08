@@ -552,10 +552,10 @@ func TestStoreLargeIndexEvictionKeepsReadsResponsive(t *testing.T) {
 	s.mu.Lock()
 	for i := 0; i < entries-len(live)-10; i++ {
 		sha := fmt.Sprintf("%064x", i+1)
-		s.addEntryLocked(sha, 1, old)
+		s.addEntryLocked(sha, 1, old, 0)
 		s.used++
 	}
-	s.addEntryLocked(liveSHA, int64(len(live)), time.Unix(2, 0))
+	s.addEntryLocked(liveSHA, int64(len(live)), time.Unix(2, 0), 0)
 	s.used += int64(len(live))
 	s.mu.Unlock()
 
