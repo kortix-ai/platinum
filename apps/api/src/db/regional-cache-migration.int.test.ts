@@ -564,12 +564,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0122 (volume_drive_log inline_meta and inline_data, small files
   // carried in the drive change log): 1791324348746.
   //
-  // Moved for 0123 (volumes.swept_bytes / swept_at, the last sweep's figure
-  // the hourly billed-bytes refresh adds uploads to): 1791442089688.
+  // Moved for 0127 (volumes.swept_bytes / swept_at, the last sweep's
+  // measurement and its clock): 1791467603349.
   //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791442089688);
+  expect(finalMigration.folderMillis).toBe(1791467603349);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
