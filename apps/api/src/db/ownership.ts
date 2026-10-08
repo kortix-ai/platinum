@@ -67,7 +67,7 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
 export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // the fleet
   'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
-  'cache_nodes', 'cache_node_bootstrap_tokens',
+  'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
   'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
@@ -75,7 +75,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',
   // storage
-  'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases',
+  'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases', 'volume_org_usage',
   'local_volume_quota_reservations', 'local_volume_rate_events',
   'shared_volume_quota_reservations', 'shared_volume_rate_events', 'shared_volume_rw_capabilities',
   'shared_volume_rw_multipart_parts', 'shared_volume_rw_multipart_uploads', 'shared_volume_rw_operations',

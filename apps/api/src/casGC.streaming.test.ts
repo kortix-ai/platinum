@@ -33,7 +33,7 @@ const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
   throw new Error(`unexpected fixture query: ${q}`);
 };
 const present = new Set(chunks.map((c) => c.key));
-mock.module('./db/client', () => ({ sql }));
+mock.module('./db/client', () => ({ sql, db: {} }));
 mock.module('./regions', () => ({ myDatacenters: () => null }));
 mock.module('./leader', () => ({ isLeader: () => true }));
 mock.module('./capabilityLoss', () => ({ capabilityLost: () => {} }));
