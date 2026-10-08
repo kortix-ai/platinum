@@ -37,6 +37,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/bootwatch"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/family"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
@@ -994,6 +995,12 @@ func main() {
 	// sandbox's TAP name and address — and BEFORE pollLoop (1.9), which starts
 	// running commands against these same sandboxes.
 	recoverEgressPolicies()
+	// Guest IPv6 waits for the line above (guestip6.go). Re-run the routed
+	// layer now rather than on the next 30s capability tick, so sandboxes
+	// created in that window are not booted without it.
+	if err := ensureL2Isolation(); err != nil {
+		log.Printf("[host-agent] WARN l2iso after egress recovery: %v", err)
+	}
 	// 1.52. PHASE B of cross-tenant isolation: seed the per-TAP anti-spoof sets
 	// from the VMs we just recovered, then arm the anti-spoof rules. This can
 	// only run HERE, never in the capability check: the check runs before
@@ -1710,6 +1717,7 @@ func heartbeatLoop(ctx context.Context) {
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
 			body["peering"] = peerStatsSnapshot()
+			body["guestIPv6"] = guestIP6Snapshot()
 			// Aggregate counters only: no endpoint, token path, certificate path,
 			// object key, tenant, or hash is ever placed in heartbeat metadata.
 			// Field absence means the optional cache is disabled.
@@ -1725,6 +1733,7 @@ func heartbeatLoop(ctx context.Context) {
 					"corruptions":     m.Corruptions, "slowResponses": m.SlowResponses,
 					"runnerUpHits": m.RunnerUpHits, "readRepairs": m.ReadRepairs,
 					"fillsRedirected": m.FillsRedirected,
+					"secondCopies":    m.SecondCopies, "secondCopyErrors": m.SecondCopyErrors,
 				}
 			}
 			// Org-secret DELIVERY capability. Every beat, because this is the
@@ -2012,6 +2021,9 @@ func heartbeatLoop(ctx context.Context) {
 				// would never be leased again.
 				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
 				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
+				// One L2 node's object sample to check against the local
+				// chunk cache (l2probe.go). Absent on most beats.
+				L2Probe *l2ProbeWire `json:"l2Probe"`
 				// Public keys the volume gateway verifies X-Pt-Vol-Grant with.
 				VolGrantKeys *volGrantKeyring `json:"volGrantKeys"`
 				// Sandbox groups the CP authorises to talk to each other on the
@@ -2028,6 +2040,11 @@ func heartbeatLoop(ctx context.Context) {
 			// 60 s that is missing from the list is marked failed-start and its
 			// VM reaped as stale on the next beat (prod 2026-09-16 and
 			// 2026-09-23: healthy VMs created while a beat was still building).
+			var l2ProbeSent *l2ProbeAnswer
+			if a := pendingL2ProbeAnswer(); a != nil {
+				body["l2Probe"] = a
+				l2ProbeSent = a
+			}
 			sendOwned, sendInMap := ownedSandboxSnapshot()
 			ownedAt := time.Now()
 			body["ownedSandboxes"] = sendOwned
@@ -2050,6 +2067,7 @@ func heartbeatLoop(ctx context.Context) {
 				// route from the same process still works. Say it out loud,
 				// rate-limited so a CP outage cannot flood the journal.
 				noteHeartbeatPostFailure(err)
+				requeueL2ProbeAnswer(l2ProbeSent)
 				continue
 			}
 			heartbeatFailureState.Lock()
@@ -2067,6 +2085,7 @@ func heartbeatLoop(ctx context.Context) {
 				}
 			}
 			volNoteGrantKeys(resp.VolGrantKeys)
+			takeL2Probe(resp.L2Probe)
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 			// Only a CHANGED answer costs a reconcile. A cell ensemble that has
 			// to re-form is the expensive failure mode here (PEERING.md), so the
@@ -2667,7 +2686,8 @@ func handle(ctx context.Context, c hostCommand) {
 			tMat := time.Now()
 			if err := heavyOp(func() error {
 				// Bucket from the payload; empty => this host's own (unchanged today).
-				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+				return casMat.MaterializeFrom(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseCreate}),
+					p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
 			}); err != nil {
 				errMsg = fmt.Sprintf("template materialize failed: %v", err)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -3329,7 +3349,7 @@ func handle(ctx context.Context, c hostCommand) {
 				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
 					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
 				} else {
-					fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+					fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseUnarchive}), 30*time.Minute)
 					derr := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
 					fcancel()
 					if derr == nil {
@@ -4146,7 +4166,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		t0 := time.Now()
-		fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseFetch}), 30*time.Minute)
 		ferr := downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs)
 		fcancel()
 		if ferr != nil {
@@ -4369,7 +4389,7 @@ func handle(ctx context.Context, c hostCommand) {
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		fetchAuthoritative := func() error {
 			log.Printf("[host-agent] sandbox %s: local stop-snap is missing or from another capture; fetching authoritative S3 snap_refs", p.SandboxID)
-			fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseResume}), 30*time.Minute)
 			defer fcancel()
 			return downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
 		}
@@ -4550,7 +4570,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// row's per-op visibility timeout cuts in around the same scale
 		// (1800 s default for background ops), so cap our context just
 		// under that.
-		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		wctx, wcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CausePrewarm}), 25*time.Minute)
 		ferr := downloadVMDirFromS3Background(wctx, p.SandboxID, jailDir, refs)
 		wcancel()
 		if ferr != nil {
@@ -4786,7 +4806,7 @@ func handle(ctx context.Context, c hostCommand) {
 		if casMat != nil {
 			materialize = casMat.MaterializeFrom
 		}
-		materialized, err := runTemplateMaterializeCommand(ctx, c.Payload, materialize)
+		materialized, err := runTemplateMaterializeCommand(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseMaterialize}), c.Payload, materialize)
 		if err != nil {
 			errMsg = err.Error()
 		} else {
@@ -5427,6 +5447,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 
 	// Network config passed via custom kernel cmdline tokens — pt-init parses these.
 	netCmdline := fmt.Sprintf("pt_ip=%s pt_gw=%s pt_mask=%d", ip, hostGwIP, netmaskBits)
+	// Guest IPv6 (guestip6.go): empty when the host has none or the sandbox has
+	// a restrictive egress policy.
+	netCmdline += guestIP6Cmdline(ip, egressRefusesIP6(egress))
 
 	// User env is injected via overlay file (above, just after rootfs clone),
 	// NOT via kernel cmdline — see writeEnvIntoOverlay. No env-related cmdline

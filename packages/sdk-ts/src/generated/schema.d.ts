@@ -3341,9 +3341,12 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        max_volumes: number;
+                        /** @description null = unlimited. */
+                        max_volumes: number | null;
                         max_bytes_per_volume: number;
                         commits_per_minute?: number;
+                        /** @description Organization budget for stored volume bytes, history and pending uploads included. null = unlimited. */
+                        max_stored_bytes?: number | null;
                         max_mounts_per_sandbox?: number;
                         subdir_max_bytes?: number;
                         used_volumes: number;

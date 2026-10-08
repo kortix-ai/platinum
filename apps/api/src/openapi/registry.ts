@@ -1131,7 +1131,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '200': {
       type: 'object',
       properties: {
-        max_volumes: { type: 'integer' }, max_bytes_per_volume: { type: 'integer' }, commits_per_minute: { type: 'integer' },
+        max_volumes: { type: ['integer', 'null'], description: 'null = unlimited.' }, max_bytes_per_volume: { type: 'integer' }, commits_per_minute: { type: 'integer' },
+        max_stored_bytes: { type: ['integer', 'null'], description: 'Organization budget for stored volume bytes, history and pending uploads included. null = unlimited.' },
         max_mounts_per_sandbox: { type: 'integer' }, subdir_max_bytes: { type: 'integer' }, used_volumes: { type: 'integer' },
       },
       required: ['max_volumes', 'max_bytes_per_volume', 'used_volumes'],

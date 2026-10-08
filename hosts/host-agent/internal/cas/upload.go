@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // S3Uploader is the minimal slice of an S3 client we need. The host-agent's
@@ -156,6 +158,10 @@ type UploadOptions struct {
 	// ChunkAndUpload for why re-offering content S3 already holds was ~99% of
 	// this host's L2 write traffic and stored almost nothing.
 	ProducerEncodedChunkCache ProducerEncodedChunkCache
+	// Class is the chunk class (chunkclass.Template, SnapMem, SnapRootfs) the
+	// producer PUTs carry to L2, so a node can tell what it holds. Empty
+	// sends none, as before.
+	Class string
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -216,6 +222,10 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	var firstErr atomic.Value // first error encountered, returned to caller
 	var producerFills, producerFillErrors atomic.Int64
 	var producerFillAttempted sync.Map
+	fillCtx := ctx
+	if opts.Class != "" {
+		fillCtx = chunkclass.WithClass(ctx, opts.Class)
+	}
 	fillProducerCache := func(sha string, encoded []byte) {
 		if opts.ProducerEncodedChunkCache == nil {
 			return
@@ -226,7 +236,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		if _, loaded := producerFillAttempted.LoadOrStore(sha, struct{}{}); loaded {
 			return
 		}
-		if err := opts.ProducerEncodedChunkCache.PutProducer(ctx, sha, encoded); err != nil {
+		if err := opts.ProducerEncodedChunkCache.PutProducer(fillCtx, sha, encoded); err != nil {
 			producerFillErrors.Add(1)
 			return
 		}

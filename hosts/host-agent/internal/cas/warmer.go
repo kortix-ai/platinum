@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // Warmer pre-fetches a chunked template's chunks into /var/platinum/data/cas-chunks/
@@ -271,6 +273,7 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 func (w *Warmer) fetchAndCache(ctx context.Context, chunkPrefix, sha string, expectedLen int) error {
 	gctx, gcancel := context.WithTimeout(ctx, 60*time.Second)
 	defer gcancel()
+	gctx = chunkclass.With(gctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseWarm})
 	_, _, err := w.materializer.fetchChunk(gctx, w.bucket, sha, expectedLen, chunkPrefix)
 	return err
 }

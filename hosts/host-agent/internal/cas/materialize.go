@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // followerWaitTimeout bounds how long a second caller waits on the first
@@ -836,9 +838,10 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// The process-wide tier totals are folded in unconditionally, failures
 	// included, so every caller shows up on the heartbeat.
 	c := &materializeCounters{}
+	labels := chunkclass.From(ctx)
 	outcome := materializeOutcomeFailed
 	defer func() {
-		c.addToTotals()
+		c.addToTotals(labels)
 		if stats != nil {
 			*stats = c.snapshot(outcome, time.Since(tStart))
 		}
@@ -1145,16 +1148,26 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// disabled, and slot_wait_ms/fetch_ms are wall-clock OCCUPIED time
 	// (union across concurrent workers), not a sum of per-chunk waits.
 	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d l2_hit=%d s3_hit=%d trash_hit=%d bytes_fetched=%d cloned=%d copied=%d zeroed=%d elapsed=%s path=%s "+
-		"l1_clone=%d l1_read=%d coalesced=%d l2_get=%d/%d/%d/%d/%d s3_get=%d/%d fill=%d/%d/%d/%d slot_wait_ms=%d fetch_ms=%d",
+		"l1_clone=%d l1_read=%d coalesced=%d l2_get=%d/%d/%d/%d/%d s3_get=%d/%d fill=%d/%d/%d/%d slot_wait_ms=%d fetch_ms=%d class=%s cause=%s snap_age_h=%d",
 		templateID, manifest.ChunkCount, c.localHits(), c.l2Hit.Load(), c.s3Hit.Load(), c.trashHit.Load(),
 		c.bytesFetched(), c.cloned.Load(), c.copied.Load(), c.zeroed.Load(), dur, rootfsPath,
 		c.l1Clone.Load(), c.l1Read.Load(), c.coalesced.Load(),
 		c.l2Attempts.Load(), c.l2Hit.Load(), c.l2Misses.Load(), c.l2Timeouts.Load(), c.l2Errors.Load(),
 		c.s3Attempts.Load(), c.s3Errors.Load(),
 		c.fillOffered.Load(), c.fillAccepted.Load(), c.fillDeclined.Load(), c.fillDisabled.Load(),
-		c.slotOcc.totalMS(), c.fetchOcc.totalMS())
+		c.slotOcc.totalMS(), c.fetchOcc.totalMS(),
+		logLabel(labels.Class), logLabel(labels.Cause), int64(labels.SnapshotAge/time.Hour))
 	outcome = materializeOutcomeMaterialized
 	return nil
+}
+
+// logLabel keeps a materialize line's label fields one token each, so the
+// line stays grep- and awk-able when a caller did not label its fetch.
+func logLabel(v string) string {
+	if v == "" {
+		return "-"
+	}
+	return v
 }
 
 func writeIdentitySidecar(filename string, data []byte) (retErr error) {
@@ -1544,6 +1557,7 @@ func (m *Materializer) fillEncodedChunkCache(ctx context.Context, sha string, bl
 	}
 	putCtx, cancel := context.WithTimeout(ctx, m.encodedChunkCacheTimeout)
 	defer cancel()
+	putCtx = chunkclass.WithClass(putCtx, chunkclass.ForFill(chunkclass.From(ctx).Class))
 	err := m.encodedChunkCache.Put(putCtx, sha, blob)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		// Reuse the outage limiter: a bounded client can reject thousands of

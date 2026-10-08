@@ -881,9 +881,10 @@ const _eaStyle = (fill, stroke, w) => ({
 // silhouette underlay (only its outer edge survives) below shaded faces with
 // no internal grid lines. Geometry is verbatim from the design project.
 // `extra` is painted last, in the same viewBox, for marks engraved onto a
-// finished face (see the padlock's keyhole).
-function eaVoxelSvg(cells, maxH, extra) {
-  const w = 13, vh2 = 7, z = 13;
+// finished face (see the padlock's keyhole). `z` is the cube height; a thinner
+// cell makes a slab (see the billing card).
+function eaVoxelSvg(cells, maxH, extra, z = 13) {
+  const w = 13, vh2 = 7;
   const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
   const faces = sorted.map((c) => {
@@ -949,15 +950,57 @@ const EaArt = {
     h('polygon', { points: '70,30 106,46 70,62 34,46', style: _eaStyle('--ea-mid', '--ea-line') }),
     h('polygon', { points: '70,10 106,26 70,42 34,26', style: _eaStyle('--ea-top', '--ea-p-line') }),
   ),
-  // billing — tilted card with masked lines and an accent dot
-  card: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('g', { transform: 'rotate(12 70 44)' },
-      h('rect', { x: 34, y: 20, width: 72, height: 46, rx: 6, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
-      h('rect', { x: 42, y: 30, width: 34, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
-      h('rect', { x: 42, y: 43, width: 56, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
-      h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
-    ),
-  ),
+  // billing — a voxel card in the key and padlock's family: an 8 x 5 slab of
+  // half-height cells with the chip inlaid one tonal step brighter, its
+  // contacts, a masked number and the accent dot engraved on the top face.
+  card: () => {
+    const cells = [];
+    for (let x = 0; x < 8; x++) for (let y = 0; y < 5; y++) {
+      cells.push({ x, y, p: x >= 1 && x <= 2 && y >= 1 && y <= 2 ? 1 : 0 });
+    }
+    // The top face is spanned by +x (13, 7) and +y (-13, 7) and sits z = 6
+    // above the origin, so one matrix maps cell units onto it.
+    const dots = [];
+    for (let k = 0; k < 4; k++) for (let d = 0; d < 3; d++) {
+      dots.push(h('circle', { key: `d${k}${d}`, cx: 1 + k * 1.62 + d * 0.36, cy: 3.85, r: 0.12 }));
+    }
+    const face = h('g', { key: 'face', transform: 'matrix(13 7 -13 7 0 -6)' },
+      h('g', { style: { fill: 'var(--ea-vox-edge-p)' } },
+        h('rect', { x: 1.15, y: 1.62, width: 1.7, height: 0.09 }),
+        h('rect', { x: 1.15, y: 2.29, width: 1.7, height: 0.09 }),
+        h('rect', { x: 1.96, y: 1.15, width: 0.09, height: 1.7 }),
+      ),
+      h('g', { style: { fill: 'var(--ea-vox-edge)' } }, dots),
+      h('circle', { cx: 6.75, cy: 1.25, r: 0.32, style: { fill: 'var(--ea-accent)' } }),
+    );
+    return eaVoxelSvg(cells, 118, [face], 6);
+  },
+  // invoices — a receipt slip from the card's half-height slab: line items,
+  // a tear line, the total and the accent dot engraved on its top face.
+  receipt: () => {
+    const cells = [];
+    for (let x = 0; x < 4; x++) for (let y = 0; y < 7; y++) cells.push({ x, y });
+    const lines = [[0.9, 1.6], [1.6, 2.6], [2.3, 2.0], [3.0, 2.4]].map(([y, w], i) =>
+      h('rect', { key: 'l' + i, x: 0.6, y, width: w, height: 0.14, rx: 0.07 }));
+    const tear = [];
+    for (let k = 0; k < 9; k++) tear.push(h('rect', { key: 't' + k, x: 0.25 + k * 0.4, y: 5.8, width: 0.22, height: 0.06 }));
+    const face = h('g', { key: 'face', transform: 'matrix(13 7 -13 7 0 -6)' },
+      h('g', { style: { fill: 'var(--ea-vox-edge)' } }, lines, tear,
+        h('rect', { x: 0.6, y: 4.1, width: 2.8, height: 0.06 })),
+      h('rect', { x: 0.6, y: 4.6, width: 1.4, height: 0.2, rx: 0.1, style: { fill: 'var(--ea-vox-edge-p)' } }),
+      h('circle', { cx: 3.1, cy: 4.7, r: 0.26, style: { fill: 'var(--ea-accent)' } }),
+    );
+    return eaVoxelSvg(cells, 118, [face], 6);
+  },
+  // cost by resource — a voxel bar chart, the tallest bar a tonal step
+  // brighter with the accent dot on its top.
+  meter: () => {
+    const cells = [];
+    [1, 3, 2, 4, 2].forEach((n, i) => { for (let l = 0; l < n; l++) cells.push({ x: i * 2, y: 0, l, p: i === 3 ? 1 : 0 }); });
+    // Top face centre of the cube at x = 6, l = 3: (78, 42 - 4 * 13 + 7).
+    const dot = h('ellipse', { key: 'dot', cx: 78, cy: -3, rx: 3.6, ry: 2, style: { fill: 'var(--ea-accent)' } });
+    return eaVoxelSvg(cells, 118, [dot]);
+  },
   // secrets — a shut padlock, cut from the same unit cubes as the key on API
   // keys so the two credential pages read as one family. One solid object: the
   // old piece stacked a flat plinth, a 2D padlock and the ground shadow into
@@ -4634,8 +4677,8 @@ function BillingCard({ title, desc, meta, actions, children, className = '', car
 
 // A labelled figure. `value == null` skeletons at the final height so the row
 // never jumps when the number lands.
-function BillingStat({ label, value, hint, tone = 'text-zinc-100' }) {
-  return h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0' },
+function BillingStat({ label, value, hint, tone = 'text-zinc-100', className = '' }) {
+  return h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0 ' + className },
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 truncate' }, label),
     value == null
       ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.5rem', marginTop: '0.35rem' } })
@@ -5077,7 +5120,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   const atErr = (() => {
     if (bothZero) return '';
     // The server REFUSES to enable without a saved card (409), so say it here.
-    if (noCardKnown) return 'Add credits once to save a card. Auto top-up cannot be turned on without one.';
+    if (noCardKnown) return 'Add a card under Payment methods first. Auto top-up needs one.';
     if (thrNum == null) return 'Set the balance threshold to top up below.';
     if (Number.isNaN(thrNum)) return 'Threshold must be a dollar amount.';
     if (!(thrNum > 0)) return 'Threshold must be above $0.';
@@ -5113,7 +5156,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       threshold = thrNum;
       target = tgtNum;
       if (!(threshold === 0 && target === 0)) {
-        if (noCardKnown) { toast.error('Add credits once to save a card. Auto top-up cannot be turned on without one.'); return; }
+        if (noCardKnown) { toast.error('Add a card under Payment methods first. Auto top-up needs one.'); return; }
         const gap = (threshold != null && target != null) ? target - threshold : NaN;
         const bad = threshold == null || Number.isNaN(threshold) || !(threshold > 0)
           || target == null || Number.isNaN(target) || Number.isNaN(gap)
@@ -5383,6 +5426,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       : atState === 'off' ? 'text-zinc-500' : 'text-amber-400';
   const showMoney = canManage && !payUnavailable;
   const spendTotal = spend?.total;
+  // Metered but not debited (billing not live here): the figure is an estimate,
+  // never money spent. An older server without the field keeps the old label.
+  const notCharged = account?.billing_live === false;
   const fmtSpend = (n) => '$' + (n > 0 && n < 1 ? n.toFixed(4) : fmtUsd(n));
   const cellLabel = (t, extra) => h('div', { className: 'flex items-center gap-2 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, t, extra);
   const skel = (w) => h('span', { className: 'skeleton', style: { display: 'inline-block', width: w, height: '0.9em', verticalAlign: 'bottom' } });
@@ -5401,8 +5447,10 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       acctErr && h('button', { type: 'button', onClick: loadAccount, className: 'text-[12px] text-amber-400/90 underline mt-2' }, 'Unavailable, retry'),
     ),
     h('div', { className: 'px-5 py-4 min-w-0' },
-      cellLabel('Spent, last 30 days', h('span', { className: 'normal-case tracking-normal text-zinc-600', title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'ⓘ')),
-      h('div', { className: 'text-3xl tabular-nums leading-none text-zinc-100' },
+      cellLabel(notCharged ? 'Usage, last 30 days' : 'Spent, last 30 days',
+        notCharged && h('span', { className: 'badge b-mut text-[10px] normal-case tracking-normal' }, 'not charged yet'),
+        h('span', { className: 'normal-case tracking-normal text-zinc-600', title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'ⓘ')),
+      h('div', { className: 'text-3xl tabular-nums leading-none ' + (notCharged ? 'text-zinc-400' : 'text-zinc-100') },
         spendTotal == null ? (spend?.err ? '—' : skel('120px')) : fmtSpend(spendTotal)),
       spend?.onView && h('button', { type: 'button', onClick: spend.onView, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2' }, 'View usage →'),
     ),
@@ -5474,7 +5522,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
           ),
         )),
     // ── promotional code (owner/admin only, like add-credits).
-    canManage && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
+    canManage && account?.promotions_available !== false && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
       !promoOpen && !promoErr
         ? h('button', { type: 'button', onClick: () => setPromoOpen(true), className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors' }, 'Have a promo code?')
         : h('div', { className: 'flex items-center gap-2' },
@@ -5771,7 +5819,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       h(BillingCard, {
         title: 'Usage limit',
         meta: data && h('span', { className: 'badge b-mut text-[10px]' }, limit != null ? 'hard stop' : 'not set'),
-        desc: 'Blocks new sandboxes and starts once reached.',
+        desc: 'Once reached, blocks changes (creates, starts, writes). Reads still work.',
       },
         data ? field('limit', limitInput, setLimitInput, 'no limit') : fieldSkel,
         h('div', { className: 'text-[11px] text-zinc-600 mt-2.5' }, 'Team is emailed at 50%, 80%, 90% and 100%.'),
@@ -6329,7 +6377,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // (`rows` is a record count for operators; the customer view never shows it.)
   // Roll up uptime events into per-resource totals, leave create as a count.
   const byEvent = (usage && (usage.by_event || usage.byEvent)) || {};
-  let cpuSec = 0, ramGibSec = 0, sbxCreated = 0;
+  let cpuSec = 0, ramGibSec = 0, diskGibSec = 0, sbxCreated = 0;
   for (const [k, v] of Object.entries(byEvent)) {
     if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
     if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
@@ -6337,6 +6385,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     // rows stored MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds.
     if (k.startsWith('sandbox.uptime/ram_gib')) ramGibSec += v.units || 0;
     if (k.startsWith('sandbox.uptime/ram_mb'))  ramGibSec += (v.units || 0) * 10 / 1024;
+    if (k === 'sandbox.uptime/storage') diskGibSec += v.units || 0;
   }
   const ready = usage != null;
 
@@ -6354,11 +6403,12 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
             h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'totals · last 30 days'),
             since && h('div', { className: 'text-[11px] text-zinc-600' },
               'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
-          h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame mb-4' },
-            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400' }),
+          h('div', { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 frame mb-4' },
+            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
             h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
             h(BillingStat, { label: 'Memory · GiB-hours', value: ready ? fmtQty(ramGibSec / 3600) : null }),
+            h(BillingStat, { label: 'Disk · GiB-hours', value: ready ? fmtQty(diskGibSec / 3600) : null }),
           ),
           h(BillingBySandboxTable, {
             rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr,
@@ -6379,6 +6429,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
     sandbox_name: r.sandbox_name || null,
     cpu_hours: r.cpu_hours || 0,
     ram_gb_hours: r.ram_gb_hours || 0,
+    disk_gb_hours: r.disk_gb_hours || 0,
     cost_usd: r.cost_usd || 0,
     requests: r.requests || 0,
   })), [rows]);
@@ -6390,18 +6441,18 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
   const { sorted, sort, onSort } = useSorted(filtered, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
   const exportCsv = () => downloadCsv(`sandbox-costs-${csvStamp()}.csv`,
-    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Network requests', 'Cost (USD)'],
-    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.requests, r.cost_usd]));
+    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', 'Network requests', 'Cost (USD)'],
+    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, r.requests, r.cost_usd]));
 
   const body = error
     ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, error)
     : rows == null
       ? h('table', { className: 'w-full data-table text-[12px] fade-in' },
           h('tbody', { className: 'divide-y divide-zinc-900' },
-            SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)))
+            SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)))
       : !list.length
         ? h('div', { className: 'py-8' }, h(EmptyState, {
-            art: EaArt.card(), delay: -3,
+            art: EaArt.cube(), delay: -3,
             title: 'No usage yet.',
             hint: 'per-sandbox costs appear here',
           }))
@@ -6416,6 +6467,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                       h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
                       h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu · core-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'memory · GiB-h', align: 'right' }),
+                      h(SortTh, { sort, onSort, k: 'disk_gb_hours', label: 'disk · GiB-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
                     ),
@@ -6429,6 +6481,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                           r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+                        h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.disk_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'network requests' }, r.requests.toLocaleString()),
                         h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
                       ),
@@ -6505,7 +6558,7 @@ function BillingByEventTable({ byEvent }) {
         SkelRows([{ w: 160 }, { w: 120, num: true }, { w: 80, num: true }], 4)))
     : !rows.length
       ? h('div', { className: 'py-8' }, h(EmptyState, {
-          art: EaArt.card(), delay: -1,
+          art: EaArt.meter(), delay: -1,
           title: 'Nothing metered yet.',
           hint: 'costs appear here once sandboxes run',
         }))
@@ -6666,7 +6719,7 @@ function InvoicesPanel({ api, authedAt }) {
               SkelRows([{ w: 150 }, { w: 90 }, { w: 90 }, { w: 70, num: true }, { w: 60 }, { w: 100 }], 5)))
           : !invoiceRows.length
             ? h('div', { className: 'py-8' }, h(EmptyState, {
-                art: EaArt.card(), delay: -2,
+                art: EaArt.receipt(), delay: -2,
                 title: q || status ? 'No invoices match.' : 'No invoices yet.',
                 hint: q || status ? 'try another status or the invoice number' : 'one is issued each time you add credits',
               }))

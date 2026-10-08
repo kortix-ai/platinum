@@ -145,8 +145,11 @@ export interface VolumeMount {
 export interface VolumeTag { name: string; commit_id: string; created_at: string; }
 
 export interface VolumeLimits {
-  max_volumes: number;
+  /** null = unlimited. */
+  max_volumes: number | null;
   max_bytes_per_volume: number;
+  /** Organization budget for stored volume bytes, history included. null = unlimited. */
+  max_stored_bytes?: number | null;
   commits_per_minute: number;
   max_mounts_per_sandbox: number;
   subdir_max_bytes: number;

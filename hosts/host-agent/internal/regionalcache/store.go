@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 var (
@@ -134,6 +136,30 @@ type entry struct {
 	lastAccess time.Time
 	generation uint64
 	heapItem   *evictionItem
+	// written is when this object was published (unix seconds); hits is how
+	// many times it has been served since. An entry indexed by the startup
+	// scan has an unknown read history, so scanned keeps it out of the
+	// never-read counters rather than counting it as unread.
+	written int64
+	hits    uint32
+	scanned bool
+	// class is the object's chunkclass index (0: unknown). It is persisted
+	// in an xattr on the object's file (classxattr.go).
+	class uint8
+	// Liveness, which only reorders eviction (rank.go). coldAt is when a
+	// host said the last manifest using this object was replaced (unix
+	// seconds, 0: never); liveEpoch is the last liveset that listed it
+	// (liveset.go);
+	// handedTo is set once the nodes that now own it have confirmed a copy:
+	// a hash of that set of nodes (0: not handed off), so a later ring with
+	// other owners is not covered by the old confirmation.
+	coldAt    int64
+	liveEpoch uint32
+	// deadEpoch is the liveset that checked this object and did not list it.
+	// An object no liveset has checked is never dead, only unknown, so an
+	// object a pass happened to miss can only be kept, never thrown out.
+	deadEpoch uint32
+	handedTo  uint64
 }
 
 // evictionHeap keeps exactly one item per indexed object. Open uses heap.Fix,
@@ -142,17 +168,20 @@ type entry struct {
 type evictionHeap []*evictionItem
 
 type evictionItem struct {
-	sha        string
-	lastAccess time.Time
-	index      int
+	sha string
+	// key orders the item within its rank: last access for every rank but
+	// live snapshots, which go oldest-written first.
+	key   time.Time
+	index int
+	rank  uint8
 }
 
 func (h evictionHeap) Len() int { return len(h) }
 func (h evictionHeap) Less(i, j int) bool {
-	if h[i].lastAccess.Equal(h[j].lastAccess) {
+	if h[i].key.Equal(h[j].key) {
 		return h[i].sha < h[j].sha
 	}
-	return h[i].lastAccess.Before(h[j].lastAccess)
+	return h[i].key.Before(h[j].key)
 }
 func (h evictionHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
@@ -203,9 +232,16 @@ type Store struct {
 	verify        VerifyFunc
 	now           func() time.Time
 
-	mu       sync.Mutex
-	entries  map[string]entry
-	lru      evictionHeap
+	mu      sync.Mutex
+	entries map[string]entry
+	// ranks holds one eviction heap per rank (rank.go); a victim comes from
+	// the lowest rank that has one.
+	ranks    [numRanks]evictionHeap
+	live     livesetState
+	// applying is the liveset being stamped. It becomes live only once its
+	// whole stream has applied, so a cut-off download is retried in full.
+	applying uint32
+	rankStat rankCounters
 	inflight map[string]*putCall
 	evicting map[string]chan struct{}
 	// pins holds volume blocks a fast-acked commit wrote here before their
@@ -237,6 +273,9 @@ type Store struct {
 	lastDiskErrorMu sync.RWMutex
 	lastDiskError   string
 	lastDiskErrorAt time.Time
+
+	// ins is the content profile behind Insight, kept incrementally under mu.
+	ins insightCounters
 
 	startupStarted        time.Time
 	startupFilesSeen      int
@@ -579,7 +618,7 @@ func (s *Store) load(ctx context.Context) error {
 			s.evicted.Add(1)
 			return nil
 		}
-		s.addEntryForLoad(d.Name(), info.Size(), info.ModTime())
+		s.addEntryForLoad(d.Name(), info.Size(), info.ModTime(), readClassXattr(path))
 		s.used += info.Size()
 		return nil
 	}); err != nil {
@@ -588,7 +627,9 @@ func (s *Store) load(ctx context.Context) error {
 	// WalkDir already visits every accepted file. Append heap items during the
 	// scan and establish heap order once in O(N), rather than paying O(log N)
 	// for each of millions of startup entries.
-	heap.Init(&s.lru)
+	for r := range s.ranks {
+		heap.Init(&s.ranks[r])
+	}
 	s.reportStartup("scanned", false, nil)
 	if s.used > s.highBytes {
 		s.reportStartup("trimming", false, nil)
@@ -667,9 +708,12 @@ func (s *Store) Open(sha string) (*os.File, int64, error) {
 		// ran; in that case its own publication time remains authoritative.
 		if current, exists := s.entries[sha]; exists && current.generation == e.generation {
 			current.lastAccess = s.now()
+			s.ins.onRead(&current, current.lastAccess)
 			s.entries[sha] = current
-			current.heapItem.lastAccess = current.lastAccess
-			heap.Fix(&s.lru, current.heapItem.index)
+			if rankByAccess(current.heapItem.rank) {
+				current.heapItem.key = current.lastAccess
+				heap.Fix(&s.ranks[current.heapItem.rank], current.heapItem.index)
+			}
 		}
 		s.mu.Unlock()
 		return f, info.Size(), nil
@@ -703,6 +747,15 @@ func (s *Store) reconcileInvalidSnapshot(sha string, generation uint64) bool {
 // replaced by the verified repair body. Concurrent equivalent PUTs converge on
 // one publication, and readers can observe only a complete old or new file.
 func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool, size int64, err error) {
+	return s.PutClass(ctx, sha, r, "")
+}
+
+// PutClass is Put recording what the object is for. A duplicate PUT of an
+// object already held keeps the stronger of the two classes, so a template
+// chunk first cached by a read-path fill is promoted when its producer writes
+// it, and is never demoted by a later fill.
+func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class string) (created bool, size int64, err error) {
+	classIdx := uint8(chunkclass.Index(class))
 	path, err := s.chunkPath(sha)
 	if err != nil {
 		return false, 0, err
@@ -717,6 +770,15 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 		s.mu.Unlock()
 		select {
 		case <-call.done:
+			if call.err == nil {
+				// The leader published under its own class. This caller's
+				// class still counts: the stronger of the two wins.
+				s.mu.Lock()
+				if e, ok := s.entries[sha]; ok {
+					s.notePutLocked(sha, e, classIdx)
+				}
+				s.mu.Unlock()
+			}
 			return false, call.size, call.err
 		case <-ctx.Done():
 			return false, 0, ctx.Err()
@@ -779,7 +841,7 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 		return false, 0, err
 	}
 	if exists && valid {
-		if err := s.reconcileExisting(ctx, sha, existingSize); err != nil {
+		if err := s.reconcileExisting(ctx, sha, existingSize, classIdx); err != nil {
 			return false, 0, err
 		}
 		return false, existingSize, nil
@@ -822,6 +884,7 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 		tmp.Close()
 		return false, 0, fmt.Errorf("regional cache: chmod temporary chunk: %w", err)
 	}
+	writeClassXattr(tmp, classIdx)
 	if _, err := tmp.Write(encoded); err != nil {
 		s.noteDiskFailure(err)
 		tmp.Close()
@@ -855,7 +918,7 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 	reservedPhysicalBytes = 0
 	s.reservedEntries -= reservedIndexEntries
 	reservedIndexEntries = 0
-	s.addEntryLocked(sha, size, s.now())
+	s.addEntryLocked(sha, size, s.now(), classIdx)
 	s.used += size
 	created = true
 	s.mu.Unlock()
@@ -913,12 +976,16 @@ func (s *Store) waitForEviction(ctx context.Context, sha string) error {
 	}
 }
 
-func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64) error {
+func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, class uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old, ok := s.entries[sha]
 	if ok && old.size == size {
+		s.notePutLocked(sha, old, class)
 		return nil
+	}
+	if ok && chunkclass.Strength(chunkclass.Name(int(old.class))) >= chunkclass.Strength(chunkclass.Name(int(class))) {
+		class = old.class
 	}
 	additional := size
 	incomingIndexEntries := 1
@@ -938,9 +1005,48 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64) e
 		s.removeEntryLocked(sha, old)
 		s.used -= old.size
 	}
-	s.addEntryLocked(sha, size, s.now())
+	s.addEntryLocked(sha, size, s.now(), class)
 	s.used += size
+	if path, err := s.chunkPath(sha); err == nil {
+		setClassXattr(path, class)
+	}
 	return nil
+}
+
+// notePutLocked applies a duplicate PUT of an indexed object: the stronger
+// class wins, and a producer write (a snapshot, demote or template, not a
+// read-path fill or volume block) is new evidence that a manifest uses the
+// object, so an earlier cold hint or dead verdict no longer applies.
+func (s *Store) notePutLocked(sha string, e entry, class uint8) {
+	name := chunkclass.Name(int(class))
+	if chunkclass.Strength(name) > chunkclass.Strength(chunkclass.Name(int(e.class))) {
+		s.reclassLocked(sha, e, class)
+		e = s.entries[sha]
+	}
+	if chunkclass.Strength(name) >= chunkclass.Strength(chunkclass.Demote) {
+		// Producer evidence is newer than any liveset built before it: the
+		// object counts as written now, so neither an earlier dead verdict nor
+		// a liveset built before this write can rank it dead.
+		e.coldAt = 0
+		e.deadEpoch = 0
+		e.written = max(e.written, s.now().Unix())
+		s.rerankLocked(&e)
+		s.entries[sha] = e
+	}
+}
+
+// reclassLocked moves an indexed object to a stronger class, in the index and
+// on disk. The xattr write is a metadata-only syscall on a path the caller
+// just verified, done under the mutex because it is cheap and keeps index and
+// file in step.
+func (s *Store) reclassLocked(sha string, e entry, class uint8) {
+	s.ins.onReclass(e, class)
+	e.class = class
+	s.rerankLocked(&e)
+	s.entries[sha] = e
+	if path, err := s.chunkPath(sha); err == nil {
+		setClassXattr(path, class)
+	}
 }
 
 func (s *Store) nextGenerationLocked() uint64 {
@@ -948,33 +1054,43 @@ func (s *Store) nextGenerationLocked() uint64 {
 	return s.nextGen
 }
 
-func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time) {
-	item := &evictionItem{sha: sha, lastAccess: lastAccess}
-	heap.Push(&s.lru, item)
-	s.entries[sha] = entry{
+func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time, class uint8) {
+	item := &evictionItem{sha: sha}
+	e := entry{
 		size:       size,
 		lastAccess: lastAccess,
 		generation: s.nextGenerationLocked(),
 		heapItem:   item,
+		written:    lastAccess.Unix(),
+		class:      class,
 	}
+	s.pushRankLocked(item, &e, true)
+	s.entries[sha] = e
+	s.ins.onAdd(e)
 }
 
 // addEntryForLoad is valid only before the Store is published. heap.Init is
 // called once after the filesystem walk finishes.
-func (s *Store) addEntryForLoad(sha string, size int64, lastAccess time.Time) {
-	item := &evictionItem{sha: sha, lastAccess: lastAccess, index: len(s.lru)}
-	s.lru = append(s.lru, item)
-	s.entries[sha] = entry{
+func (s *Store) addEntryForLoad(sha string, size int64, lastAccess time.Time, class uint8) {
+	item := &evictionItem{sha: sha}
+	e := entry{
 		size:       size,
 		lastAccess: lastAccess,
 		generation: s.nextGenerationLocked(),
 		heapItem:   item,
+		written:    lastAccess.Unix(),
+		scanned:    true,
+		class:      class,
 	}
+	s.pushRankLocked(item, &e, false)
+	s.entries[sha] = e
+	s.ins.onAdd(e)
 }
 
 func (s *Store) removeEntryLocked(sha string, e entry) {
-	heap.Remove(&s.lru, e.heapItem.index)
+	s.removeRankLocked(e.heapItem, &e)
 	delete(s.entries, sha)
+	s.ins.onDrop(e)
 }
 
 func (s *Store) reserveLocked(ctx context.Context, incomingBytes int64, incomingEntries int) error {
@@ -1208,16 +1324,17 @@ func (s *Store) runEviction(run *evictionRun) {
 		s.mu.Lock()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			e.lastAccess = s.now()
-			item.lastAccess = e.lastAccess
 			e.heapItem = item
 			s.entries[item.sha] = e
-			heap.Push(&s.lru, item)
+			s.pushRankLocked(item, &e, true)
 			delete(s.evicting, item.sha)
 			close(done)
 			continue
 		}
 		s.used -= e.size
 		s.evicted.Add(1)
+		s.ins.onEvict(e, s.now())
+		s.noteEvictionLocked(item.rank, e.size)
 		delete(s.evicting, item.sha)
 		close(done)
 	}
@@ -1229,35 +1346,6 @@ func (s *Store) runEviction(run *evictionRun) {
 	}
 	close(run.done)
 	s.mu.Unlock()
-}
-
-func (s *Store) popVictimLocked() (*evictionItem, entry, bool) {
-	pinned := make([]*evictionItem, 0)
-	defer func() {
-		for _, item := range pinned {
-			heap.Push(&s.lru, item)
-		}
-	}()
-	for len(s.lru) > 0 {
-		item := heap.Pop(&s.lru).(*evictionItem)
-		e, ok := s.entries[item.sha]
-		if !ok {
-			continue
-		}
-		if _, busy := s.inflight[item.sha]; busy {
-			pinned = append(pinned, item)
-			continue
-		}
-		if until, ok := s.pins[item.sha]; ok {
-			if s.now().Before(until) {
-				pinned = append(pinned, item)
-				continue
-			}
-			delete(s.pins, item.sha)
-		}
-		return item, e, true
-	}
-	return nil, entry{}, false
 }
 
 // MaxPinFor bounds how long one pin keeps an object from eviction.

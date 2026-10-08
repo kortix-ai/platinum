@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // redactSecrets best-effort masks credentials that podman / docker / git
@@ -232,6 +233,7 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
 		LowerIOPriority:           ioprioSetIdleSelf,
 		ProducerEncodedChunkCache: regionalProducerCache(),
+		Class:                     chunkclass.Template,
 	})
 	stopHB()
 	if err != nil {

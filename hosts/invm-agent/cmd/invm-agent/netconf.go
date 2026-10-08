@@ -18,7 +18,9 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"log"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"syscall"
@@ -265,30 +267,260 @@ func netconfApply(iface, ipStr string, prefix int, gwStr, macStr string) error {
 	return nil
 }
 
+// ── IPv6 ────────────────────────────────────────────────────────────
+//
+// The host derives a guest's IPv6 address from its IPv4 one, inside a private
+// /64 it masquerades to its own address (host-agent guestip6.go). It arrives as
+// pt_ip6=/pt_gw6= on a cold boot's command line and as ip6/gateway6 (or
+// clear_ip6) on reconfigure_net. IPv6 is strictly second: it is applied after
+// IPv4, and a failure here is logged and never fails the IPv4 path.
+
+const ifaFNodad = 0x02 // IFA_F_NODAD: the host guarantees the address is unique
+
+// parseIP6Config validates the host's IPv6 pair. ok is false (and nothing is
+// applied) unless both are real IPv6 values and the gateway is on-link.
+func parseIP6Config(cidr, gw string) (netip.Prefix, netip.Addr, bool) {
+	p, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+	if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() < 8 || p.Bits() > 128 {
+		return netip.Prefix{}, netip.Addr{}, false
+	}
+	g, err := netip.ParseAddr(strings.TrimSpace(gw))
+	if err != nil || !g.Is6() || g.Is4In6() || !p.Masked().Contains(g) || g == p.Addr() {
+		return netip.Prefix{}, netip.Addr{}, false
+	}
+	return p, g, true
+}
+
+// globalAddrs6 lists the interface's IPv6 addresses of global scope, as the
+// raw RTM_NEWADDR payloads (ifaddrmsg + attributes) so each can be echoed back
+// as its own delete. Link-local addresses are never touched.
+func globalAddrs6(index int) ([][]byte, []netip.Addr, error) {
+	tab, err := syscall.NetlinkRIB(syscall.RTM_GETADDR, syscall.AF_INET6)
+	if err != nil {
+		return nil, nil, err
+	}
+	msgs, err := syscall.ParseNetlinkMessage(tab)
+	if err != nil {
+		return nil, nil, err
+	}
+	var raws [][]byte
+	var addrs []netip.Addr
+	for _, m := range msgs {
+		if m.Header.Type != syscall.RTM_NEWADDR || len(m.Data) < 8 {
+			continue
+		}
+		if m.Data[0] != syscall.AF_INET6 || m.Data[3] != syscall.RT_SCOPE_UNIVERSE {
+			continue
+		}
+		if binary.LittleEndian.Uint32(m.Data[4:8]) != uint32(index) {
+			continue
+		}
+		attrs, err := syscall.ParseNetlinkRouteAttr(&m)
+		if err != nil {
+			continue
+		}
+		for _, a := range attrs {
+			if a.Attr.Type == syscall.IFA_ADDRESS && len(a.Value) == 16 {
+				addrs = append(addrs, netip.AddrFrom16([16]byte(a.Value)))
+				raws = append(raws, m.Data)
+				break
+			}
+		}
+	}
+	return raws, addrs, nil
+}
+
+func delAddrRaw(raw []byte) error {
+	var b nlBuilder
+	b.hdr(syscall.RTM_DELADDR, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK)
+	b.raw(raw)
+	return nlTalk(b.finish())
+}
+
+func addrAdd6(index int, p netip.Prefix) error {
+	var b nlBuilder
+	b.hdr(syscall.RTM_NEWADDR, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK|syscall.NLM_F_CREATE|syscall.NLM_F_REPLACE)
+	msg := ifaddrmsg(syscall.AF_INET6, byte(p.Bits()), syscall.RT_SCOPE_UNIVERSE, uint32(index))
+	msg[2] = ifaFNodad
+	b.raw(msg)
+	a := p.Addr().As16()
+	b.attr(syscall.IFA_LOCAL, a[:])
+	b.attr(syscall.IFA_ADDRESS, a[:])
+	return nlTalk(b.finish())
+}
+
+// route6Default replaces (or, with del, removes) the IPv6 default route.
+func route6Default(index int, gw netip.Addr, del bool) error {
+	var b nlBuilder
+	if del {
+		b.hdr(syscall.RTM_DELROUTE, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK)
+	} else {
+		b.hdr(syscall.RTM_NEWROUTE, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK|syscall.NLM_F_CREATE|syscall.NLM_F_REPLACE)
+	}
+	rt := make([]byte, 12)
+	rt[0] = syscall.AF_INET6
+	rt[4] = syscall.RT_TABLE_MAIN
+	rt[5] = syscall.RTPROT_BOOT
+	rt[6] = syscall.RT_SCOPE_UNIVERSE
+	rt[7] = syscall.RTN_UNICAST
+	b.raw(rt)
+	if gw.IsValid() {
+		g := gw.As16()
+		b.attr(syscall.RTA_GATEWAY, g[:])
+	}
+	oif := make([]byte, 4)
+	binary.LittleEndian.PutUint32(oif, uint32(index))
+	b.attr(syscall.RTA_OIF, oif)
+	return nlTalk(b.finish())
+}
+
+// netconf6Apply gives the interface exactly one global IPv6 address, cidr,
+// and a default route via gw. Any other global address goes first: a clone
+// restores holding its template's. Idempotent, so the host's retried
+// reconfigure_net does not bounce a working address.
+func netconf6Apply(iface, cidr, gw string) error {
+	p, g, ok := parseIP6Config(cidr, gw)
+	if !ok {
+		return fmt.Errorf("bad ipv6 config %q via %q", cidr, gw)
+	}
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil {
+		return fmt.Errorf("iface %s: %w", iface, err)
+	}
+	raws, addrs, err := globalAddrs6(ifi.Index)
+	if err != nil {
+		return fmt.Errorf("list: %w", err)
+	}
+	for i, a := range addrs {
+		if a != p.Addr() {
+			if err := delAddrRaw(raws[i]); err != nil {
+				return fmt.Errorf("del %s: %w", a, err)
+			}
+		}
+	}
+	if err := addrAdd6(ifi.Index, p); err != nil {
+		return fmt.Errorf("addr add: %w", err)
+	}
+	if err := route6Default(ifi.Index, g, false); err != nil {
+		return fmt.Errorf("route: %w", err)
+	}
+	return nil
+}
+
+// netconf6Clear removes every global IPv6 address and the IPv6 default route:
+// a clone whose host gives it no IPv6 must not keep its template's.
+func netconf6Clear(iface string) error {
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil {
+		return fmt.Errorf("iface %s: %w", iface, err)
+	}
+	raws, addrs, err := globalAddrs6(ifi.Index)
+	if err != nil {
+		return fmt.Errorf("list: %w", err)
+	}
+	for i, a := range addrs {
+		if err := delAddrRaw(raws[i]); err != nil {
+			return fmt.Errorf("del %s: %w", a, err)
+		}
+	}
+	if len(addrs) > 0 {
+		// The prefix route went with the address; the default may not have.
+		_ = route6Default(ifi.Index, netip.Addr{}, true)
+	}
+	return nil
+}
+
+// netconf6Reconfigure applies reconfigure_net's IPv6 half. An old host agent
+// sends neither field, and the guest's IPv6 is then left exactly as it was.
+func netconf6Reconfigure(iface string, r req) {
+	switch {
+	case r.IP6 != "":
+		if err := netconf6Apply(iface, r.IP6, r.Gateway6); err != nil {
+			log.Printf("[reconfigure_net] ipv6 %s via %s: %v", r.IP6, r.Gateway6, err)
+		}
+	case r.ClearIP6:
+		if err := netconf6Clear(iface); err != nil {
+			log.Printf("[reconfigure_net] ipv6 clear: %v", err)
+		}
+	}
+}
+
+// cmdlineNet is the network half of the kernel command line.
+type cmdlineNet struct {
+	ip, gw, ip6, gw6 string
+	mask             int
+}
+
+func parseCmdlineNet(cmdline string) cmdlineNet {
+	c := cmdlineNet{mask: 16}
+	for _, tok := range strings.Fields(cmdline) {
+		switch {
+		case strings.HasPrefix(tok, "pt_ip="):
+			c.ip = strings.TrimPrefix(tok, "pt_ip=")
+		case strings.HasPrefix(tok, "pt_gw="):
+			c.gw = strings.TrimPrefix(tok, "pt_gw=")
+		case strings.HasPrefix(tok, "pt_mask="):
+			fmt.Sscanf(strings.TrimPrefix(tok, "pt_mask="), "%d", &c.mask)
+		case strings.HasPrefix(tok, "pt_ip6="):
+			c.ip6 = strings.TrimPrefix(tok, "pt_ip6=")
+		case strings.HasPrefix(tok, "pt_gw6="):
+			c.gw6 = strings.TrimPrefix(tok, "pt_gw6=")
+		}
+	}
+	return c
+}
+
 // bootNetconf applies the kernel-cmdline network config (pt_ip / pt_mask /
 // pt_gw) at agent startup when eth0 has no IPv4 yet. pt-init tries the
 // same with `ip`/pt-ip/python — on images that ship none of those, THIS is
 // what brings the network up. Idempotent: skips when an address exists.
+//
+// IPv6 (pt_ip6 / pt_gw6) is applied here only, natively, after IPv4 and
+// whether or not pt-init configured IPv4: no image tool is involved.
 func bootNetconf() {
 	raw, err := os.ReadFile("/proc/cmdline")
 	if err != nil {
 		return
 	}
-	var ip, gw string
-	mask := 16
-	for _, tok := range strings.Fields(string(raw)) {
-		switch {
-		case strings.HasPrefix(tok, "pt_ip="):
-			ip = strings.TrimPrefix(tok, "pt_ip=")
-		case strings.HasPrefix(tok, "pt_gw="):
-			gw = strings.TrimPrefix(tok, "pt_gw=")
-		case strings.HasPrefix(tok, "pt_mask="):
-			fmt.Sscanf(strings.TrimPrefix(tok, "pt_mask="), "%d", &mask)
-		}
-	}
-	if ip == "" {
+	c := parseCmdlineNet(string(raw))
+	if c.ip == "" {
 		return // not a pt cold boot (e.g. memory-restored fork) — nothing to do
 	}
+	bootNetconf4(c)
+	if c.ip6 == "" {
+		return
+	}
+	// Only for the guest this command line describes. pt-init respawns a dead
+	// agent, and in a clone /proc/cmdline is still its TEMPLATE's: re-applying
+	// that address would replace the clone's own, which reconfigure_net set.
+	if !hasIPv4("eth0", c.ip) {
+		fmt.Fprintf(os.Stderr, "[invm-agent] boot ipv6 skipped: eth0 is not %s (a clone; reconfigure_net owns its address)\n", c.ip)
+		return
+	}
+	if err := netconf6Apply("eth0", c.ip6, c.gw6); err != nil {
+		fmt.Fprintf(os.Stderr, "[invm-agent] boot ipv6 netconf failed: %v\n", err)
+	} else {
+		fmt.Fprintf(os.Stderr, "[invm-agent] boot ipv6 applied natively: eth0 %s gw %s\n", c.ip6, c.gw6)
+	}
+}
+
+// hasIPv4 reports whether iface currently holds the IPv4 address ip.
+func hasIPv4(iface, ip string) bool {
+	want := net.ParseIP(ip)
+	ifi, err := net.InterfaceByName(iface)
+	if err != nil || want == nil {
+		return false
+	}
+	addrs, _ := ifi.Addrs()
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && ipn.IP.Equal(want) {
+			return true
+		}
+	}
+	return false
+}
+
+func bootNetconf4(c cmdlineNet) {
 	if ifi, err := net.InterfaceByName("eth0"); err == nil {
 		if addrs, _ := ifi.Addrs(); len(addrs) > 0 {
 			for _, a := range addrs {
@@ -298,9 +530,9 @@ func bootNetconf() {
 			}
 		}
 	}
-	if err := netconfApply("eth0", ip, mask, gw, ""); err != nil {
+	if err := netconfApply("eth0", c.ip, c.mask, c.gw, ""); err != nil {
 		fmt.Fprintf(os.Stderr, "[invm-agent] boot netconf failed: %v\n", err)
 	} else {
-		fmt.Fprintf(os.Stderr, "[invm-agent] boot netconf applied natively: eth0 %s/%d gw %s\n", ip, mask, gw)
+		fmt.Fprintf(os.Stderr, "[invm-agent] boot netconf applied natively: eth0 %s/%d gw %s\n", c.ip, c.mask, c.gw)
 	}
 }

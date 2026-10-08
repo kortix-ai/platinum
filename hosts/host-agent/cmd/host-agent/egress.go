@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/netguard"
 )
 
@@ -320,6 +321,20 @@ func applyEgressPolicyToTap(sandboxID, tapName, vmIP string, w egresspolicy.Wire
 	// chain, and every other ip-layer rule, never sees) and chain pt_xtenant at
 	// forward priority -20 for the routed path, ahead of every jump inserted
 	// here.
+	// No IPv6 for a sandbox whose policy restricts anything, first and
+	// unconditionally: every rule below is IPv4, and so is the proxy redirect,
+	// so forwarding its IPv6 at all would route around the policy. Refused
+	// rather than dropped, so an application's IPv6 attempt fails at once and
+	// it falls back to IPv4. The guest is normally given no IPv6 address in the
+	// first place (guestIP6For); this covers a policy applied to a sandbox that
+	// has one. An open policy (what clearing one sends) restricts nothing, so
+	// IPv6 stays.
+	if !pol.Unrestricted() {
+		if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain,
+			"meta", "nfproto", "ipv6", "counter", "reject", "with", "icmpv6", "type", "admin-prohibited").CombinedOutput(); err != nil {
+			return fmt.Errorf("ipv6 refusal: %w: %s", err, out)
+		}
+	}
 	for _, r := range pol.FilterRules() {
 		args := append([]string{"add", "rule", "inet", "platinum_filter", chain}, r...)
 		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil {
@@ -355,6 +370,15 @@ func applyEgressPolicyToTap(sandboxID, tapName, vmIP string, w egresspolicy.Wire
 	if out, err := exec.Command("nft", "insert", "rule", "inet", "platinum_filter", "forward",
 		"ip", "saddr", vmIP, "jump", chain).CombinedOutput(); err != nil {
 		return fmt.Errorf("hook chain: %w: %s", err, out)
+	}
+	// The same chain for the sandbox's IPv6 address, which is derived from the
+	// IPv4 one (l2iso.GuestIP6), so the refusal above sees its IPv6 too.
+	// removeEgressJumps finds this jump by its target chain like the IPv4 one.
+	if v6, ok := l2iso.GuestIP6(vmIP); ok {
+		if out, err := exec.Command("nft", "insert", "rule", "inet", "platinum_filter", "forward",
+			"ip6", "saddr", v6, "jump", chain).CombinedOutput(); err != nil {
+			return fmt.Errorf("hook chain (ipv6): %w: %s", err, out)
+		}
 	}
 
 	// 6. Proxy arming. The registry entry MUST exist before the redirect rule
@@ -718,17 +742,20 @@ func egressChainName(tapName string) string {
 // cleanExistingJumps removes any rules in the forward chain that match
 // either `iifname <tap> jump …` (legacy match — present on hosts upgraded
 // from before the IP-saddr fix) OR `ip saddr <ip> … jump …` (the current
-// match). Used before inserting a fresh jump so we don't accumulate
-// duplicates across re-applies of the policy.
+// match) OR `ip6 saddr <the ip's derived IPv6> jump …`. Used before inserting
+// a fresh jump so we don't accumulate duplicates across re-applies of the
+// policy.
 func cleanExistingJumps(tapName, ip string) {
 	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "platinum_filter", "forward").Output()
 	if err != nil {
 		return
 	}
+	v6, has6 := l2iso.GuestIP6(ip)
 	for _, line := range strings.Split(string(out), "\n") {
 		legacy := strings.Contains(line, "iifname \""+tapName+"\" jump ")
 		current := ip != "" && strings.Contains(line, "ip saddr "+ip+" jump ")
-		if !legacy && !current {
+		current6 := has6 && strings.Contains(line, "ip6 saddr "+v6+" jump ")
+		if !legacy && !current && !current6 {
 			continue
 		}
 		hi := strings.Index(line, "# handle ")
@@ -800,6 +827,9 @@ type canonicalPolicyResponse struct {
 // chain and then FLUSHES it, so re-applying a policy a sandbox already has is a
 // no-op with no window in which the chain is hooked but empty.
 func recoverEgressPolicies() {
+	// Guest IPv6 waits for this (guestip6.go): until a recovered sandbox's
+	// policy is re-applied, its chain may lack the IPv6 refusal.
+	defer egressRecovered.Store(true)
 	targets := recoveredTapTargets()
 	if len(targets) == 0 {
 		log.Printf("[host-agent] egress rehydrate: no recovered VMs")

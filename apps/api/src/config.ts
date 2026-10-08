@@ -149,7 +149,7 @@ const TIER_NUMERIC_FIELDS = new Set([
   // into a 1 MB cap that rejects every build the org attempts.
   'maxTemplateSizeMb',
   // Volumes v1 tier bundle (volLimits below).
-  'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox',
+  'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -172,7 +172,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox',
+  'volumes', 'volV1', 'rootVolume', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
 ]);
 
 /**
@@ -824,6 +824,9 @@ export const REGISTRY: Record<string, CfgDef> = {
     t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 },
     pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
     enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 },
+    // Manual top tier (never on the auto-ladder). Compute as enterprise; its
+    // volume bundle (VOL_TIER_DEFAULTS.ultra) has no volume-count cap.
+    ultra: { inflight: 100, templates: 1000, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 },
   }, validate: validateTiers, category: 'limits', description: 'Named resource tiers: per-sandbox and aggregate compute caps plus inflight/template/sandbox counts.' },
   'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
@@ -1283,6 +1286,21 @@ export function manualExpressesTier(entry: any): boolean {
   return false;
 }
 
+/**
+ * One tier's bundle: the stored limits.tiers entry, else the code default of a
+ * built-in tier. A stored map saved before a built-in tier existed (ultra) must
+ * not leave that tier without a bundle, which would resolve its orgs to free.
+ * Never throws; an unknown or empty name is {}.
+ */
+export function tierBundle(name: unknown): Record<string, any> {
+  if (typeof name !== 'string' || !name) return {};
+  let stored: unknown;
+  try { stored = (cfgJson<Record<string, unknown>>(K.TIERS) || {})[name]; } catch { stored = undefined; }
+  if (stored && typeof stored === 'object' && !Array.isArray(stored)) return stored as Record<string, any>;
+  const def = (REGISTRY[K.TIERS]?.default as Record<string, unknown> | undefined)?.[name];
+  return def && typeof def === 'object' ? def as Record<string, any> : {};
+}
+
 // The effective override entry for an org, MERGING the admin-owned manual override
 // (limits.org_overrides) with the engine-owned auto tier (org_auto_tier). Manual
 // ALWAYS wins: if it expresses a tier/limit it is returned as-is and the auto tier
@@ -1322,8 +1340,7 @@ export function orgLimits(orgId: string): { inflight: number; templates: number;
     type OvEntry = { tier?: string; inflight?: number; templates?: number; maxRetentionDays?: number; auditMaxRows?: number; auditMaxAgeDays?: number };
     const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
-    const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
-    const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
+    const base = tierBundle(o.tier) as OvEntry;
     const pick = (k: 'inflight' | 'templates' | 'maxRetentionDays' | 'auditMaxRows' | 'auditMaxAgeDays'): number => {
       const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit > 0) return explicit;
       const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
@@ -1375,8 +1392,7 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
     type OvEntry = { tier?: string; maxCpu?: number; maxRamMb?: number; maxDiskGb?: number };
     const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
-    const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
-    const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
+    const base = tierBundle(o.tier) as OvEntry;
     const pick = (k: 'maxCpu' | 'maxRamMb' | 'maxDiskGb'): number => {
       const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit > 0) return explicit;
       const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
@@ -1399,8 +1415,7 @@ export function orgTemplateSizeCapMb(orgId: string): number {
     if (!o) return def;
     const explicit = Number(o.maxTemplateSizeMb);
     if (Number.isFinite(explicit) && explicit > 0) return explicit;
-    const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
-    const fromTier = Number(o.tier && tiers[o.tier] ? tiers[o.tier].maxTemplateSizeMb : NaN);
+    const fromTier = Number((tierBundle(o.tier) as OvEntry).maxTemplateSizeMb ?? NaN);
     if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
     return def;
   } catch { return def; }
@@ -1424,8 +1439,7 @@ export function orgPoolLimits(orgId: string): { maxTotalCpu: number; maxTotalRam
     type OvEntry = { tier?: string; maxTotalCpu?: number; maxTotalRamMb?: number; maxTotalDiskGb?: number };
     const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
-    const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
-    const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
+    const base = tierBundle(o.tier) as OvEntry;
     // 0 is a valid value (unlimited), so accept any finite >= 0; absent → fall through.
     const pick = (k: 'maxTotalCpu' | 'maxTotalRamMb' | 'maxTotalDiskGb'): number => {
       const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit >= 0) return explicit;
@@ -1498,10 +1512,23 @@ export function rootVolumeEnabled(orgId: string): boolean {
   return cfgBool(K.VOL_ROOT_VOLUME);
 }
 
-export type VolLimits = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number };
+/**
+ * An org's volume limits. volMaxCount and volMaxStoredGiB are null when
+ * unlimited. volMaxStoredGiB is the org's stored-bytes budget across all its
+ * volumes, history, tags and pending uploads included.
+ */
+export type VolLimits = {
+  volMaxCount: number | null; volMaxGiB: number; volCommitsPerMinute: number;
+  volMaxMountsPerSandbox: number; volMaxStoredGiB: number | null;
+};
+type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number; volMaxStoredGiB?: number };
 
-/** Code defaults per tier. A tier not listed here falls back to `free`. */
-export const VOL_TIER_DEFAULTS: Record<string, VolLimits> = {
+/**
+ * Code defaults per tier. A tier not listed here falls back to `free`. 0 is
+ * unlimited for volMaxCount and volMaxStoredGiB. A tier without
+ * volMaxStoredGiB stores at most volMaxCount x volMaxGiB x vol.stored_bytes_factor.
+ */
+export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
   free:       { volMaxCount: 3,  volMaxGiB: 10,  volCommitsPerMinute: 30,  volMaxMountsPerSandbox: 8 },
   t1:         { volMaxCount: 10, volMaxGiB: 50,  volCommitsPerMinute: 120, volMaxMountsPerSandbox: 8 },
   t2:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
@@ -1509,9 +1536,43 @@ export const VOL_TIER_DEFAULTS: Record<string, VolLimits> = {
   t4:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
   pro:        { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
   enterprise: { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
+  // Count is metadata (a row and a few objects while idle), so it is uncapped;
+  // what an org can actually consume is bounded by stored bytes and mounts.
+  ultra:      { volMaxCount: 0,  volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 51200 },
 };
 /** The size classes an empty image exists for. volMaxGiB always resolves to one of them. */
 export const VOL_SIZE_CLASSES_GIB = [10, 50, 100] as const;
+/** Volume limit fields an org override may carry. */
+export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB'] as const;
+
+function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): VolLimits {
+  const tier = tierBundle(tierName);
+  const def = VOL_TIER_DEFAULTS[tierName] ?? VOL_TIER_DEFAULTS.free!;
+  const num = (v: unknown, zeroOk: boolean): number | undefined => {
+    if (v === undefined || v === null || v === '' || typeof v === 'boolean') return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) && (zeroOk ? n >= 0 : n > 0) ? n : undefined;
+  };
+  const pick = (k: keyof VolDefaults, zeroOk = false): number | undefined =>
+    num(explicit[k], zeroOk) ?? num(tier[k], zeroOk) ?? def[k];
+  const gib = pick('volMaxGiB')!;
+  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
+  const count = Math.floor(pick('volMaxCount', true)!);
+  let stored = pick('volMaxStoredGiB', true);
+  if (stored === undefined) {
+    // Derived budget. An uncapped count derives from the tier's own count, so
+    // lifting the count never lifts storage with it.
+    const n = count > 0 ? count : (def.volMaxCount > 0 ? def.volMaxCount : VOL_TIER_DEFAULTS.free!.volMaxCount);
+    stored = n * sizeClass * Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+  }
+  return {
+    volMaxCount: count > 0 ? count : null,
+    volMaxGiB: sizeClass,
+    volCommitsPerMinute: Math.floor(pick('volCommitsPerMinute')!),
+    volMaxMountsPerSandbox: Math.min(8, Math.floor(pick('volMaxMountsPerSandbox')!)),
+    volMaxStoredGiB: stored > 0 ? Math.floor(stored) : null,
+  };
+}
 
 /**
  * Volume limits for an org: explicit per-org override, then the org's tier
@@ -1523,22 +1584,17 @@ export function volLimits(orgId: string): VolLimits {
   let o: any;
   try { o = resolveOrgEntry(orgId); } catch { o = undefined; }
   const tierName = typeof o?.tier === 'string' ? o.tier : 'free';
-  let tierBundle: any = {};
-  try { tierBundle = (cfgJson<Record<string, any>>(K.TIERS) || {})[tierName] ?? {}; } catch { tierBundle = {}; }
-  const def = VOL_TIER_DEFAULTS[tierName] ?? VOL_TIER_DEFAULTS.free!;
-  const pick = (k: keyof VolLimits): number => {
-    const explicit = Number(o?.[k]); if (Number.isFinite(explicit) && explicit > 0) return explicit;
-    const fromTier = Number(tierBundle?.[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
-    return def[k];
-  };
-  const gib = pick('volMaxGiB');
-  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
-  return {
-    volMaxCount: Math.floor(pick('volMaxCount')),
-    volMaxGiB: sizeClass,
-    volCommitsPerMinute: Math.floor(pick('volCommitsPerMinute')),
-    volMaxMountsPerSandbox: Math.min(8, Math.floor(pick('volMaxMountsPerSandbox'))),
-  };
+  return resolveVolLimits(tierName, o && typeof o === 'object' ? o : {});
+}
+
+/** volLimits plus what produced it: the tier, the tier's limits alone, and the org's own override fields. */
+export function volLimitsDetail(orgId: string): { tier: string; effective: VolLimits; tierDefaults: VolLimits; override: Partial<Record<typeof VOL_LIMIT_FIELDS[number], number>> } {
+  let o: any;
+  try { o = resolveOrgEntry(orgId); } catch { o = undefined; }
+  const tierName = typeof o?.tier === 'string' ? o.tier : 'free';
+  const override: Partial<Record<typeof VOL_LIMIT_FIELDS[number], number>> = {};
+  for (const f of VOL_LIMIT_FIELDS) if (typeof o?.[f] === 'number') override[f] = o[f];
+  return { tier: tierName, effective: volLimits(orgId), tierDefaults: resolveVolLimits(tierName, {}), override };
 }
 
 /** The non-home regions this org may see and place into.
@@ -1581,8 +1637,7 @@ export function orgMaxApps(orgId: string): number {
     if (!o) return def;
     const explicit = Number(o.apps);
     if (Number.isFinite(explicit) && explicit >= 0) return explicit;
-    const tiers = cfgJson<Record<string, { apps?: number }>>(K.TIERS) || {};
-    const fromTier = Number(o.tier && tiers[o.tier] ? tiers[o.tier].apps : NaN);
+    const fromTier = Number(tierBundle(o.tier).apps ?? NaN);
     if (Number.isFinite(fromTier) && fromTier >= 0) return fromTier;
     return def;
   } catch { return def; }

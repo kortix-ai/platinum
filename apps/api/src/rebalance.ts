@@ -79,6 +79,24 @@ export const REBALANCE_MIGRATIONS_PER_CYCLE = 2;
 export const REBALANCE_GUEST_IP_OVERFETCH = 4;
 
 /**
+ * A box this close to its auto-archive deadline is not worth moving. The move
+ * fills the receiver's chunk cache, and the archive then throws the box off
+ * that host anyway, freeing the source's disk without any transfer. Coldest-
+ * first selection picked exactly these: of 174 boxes moved to prod node-1,
+ * 97 were archived about 11 hours later and 10 were ever started.
+ */
+export const REBALANCE_ARCHIVE_HORIZON_HOURS = 24;
+
+/**
+ * How long a box whose move failed sits out of the rebalance. Selection is
+ * coldest-first, so a box that fails for a lasting reason (a snapshot the
+ * target cannot fetch) is the first candidate again every cycle, and the cycle
+ * still records progress because the second candidate moves. Prod node-1 saw
+ * two boxes fetched 16 times each, about 130 s apart, that way.
+ */
+export const REBALANCE_FAILED_RETRY_SEC = 6 * 3600;
+
+/**
  * The critical safety property.
  *
  * hosts.metadata.diskUsage is refreshed by host HEARTBEAT, so a migration is NOT

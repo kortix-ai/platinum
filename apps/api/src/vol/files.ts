@@ -326,7 +326,7 @@ async function renewUploadLease(it: UploadIntent | undefined): Promise<void> {
 
 /**
  * End a plan without a commit. What it staged stays in the org's store until
- * the sweep, so that much stays reserved (for 48 h, PENDING_RESERVED); a
+ * the sweep, so that much stays reserved (for 48 h, pendingReserved); a
  * plan that staged nothing reserves nothing. `staged` null keeps the
  * reservation as planned (the gateway could not say). The gateway's count
  * includes blocks still being stored when the plan ended, and no block

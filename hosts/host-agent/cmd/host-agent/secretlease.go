@@ -2058,6 +2058,20 @@ func hydrationPendingLocked(id string) (bool, string) {
 	}
 }
 
+// policyHydrationPending reports whether any recovered sandbox is still waiting
+// for its egress policy. Only that half matters to the network: guest IPv6
+// stays off until it is false (guestip6.go).
+func policyHydrationPending() bool {
+	hydration.RLock()
+	defer hydration.RUnlock()
+	for _, st := range hydration.m {
+		if !st.policy {
+			return true
+		}
+	}
+	return false
+}
+
 // pendingHydrationIDs lists the sandboxes still waiting on either half.
 func pendingHydrationIDs() []string {
 	hydration.RLock()

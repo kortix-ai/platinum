@@ -582,9 +582,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		// applying so the connection survives the addr flush.
 		var rcfgErr error
 		for i := 0; i < 50; i++ {
-			rcfgErr = guestSendRaw(sandboxID, map[string]any{
+			rcfgErr = guestSendRaw(sandboxID, withGuestIP6(map[string]any{
 				"op": "reconfigure_net", "ip": ip, "mask": 16, "gateway": "10.42.0.1",
-			}, 1*time.Second)
+			}, ip, egressRefusesIP6(egress)), 1*time.Second)
 			if rcfgErr == nil {
 				break
 			}
@@ -596,7 +596,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		// Verify the guest actually owns the new IP on the bridge — a fire-and-
 		// forget reconfigure_net can silently leave it on the baked IP, which
 		// breaks ALL ingress (edge/proxy route to the row IP). See verifyGuestOnIP.
-		if verr := verifyGuestOnIP(sandboxID, ip, mac, 8*time.Second); verr != nil {
+		if verr := verifyGuestOnIP(sandboxID, ip, mac, egressRefusesIP6(egress), 8*time.Second); verr != nil {
 			stopVM(sandboxID)
 			return "", fmt.Errorf("clone IP verify: %w", verr)
 		}
@@ -807,7 +807,9 @@ func snapshotTemplate(sandboxID, templateName string) (_ any, err error) {
 // MAC; a phantom IP stays FAILED/INCOMPLETE. We re-send reconfigure_net each
 // round (the guest may not have applied it yet — or at all) until it lands or
 // the deadline blows, at which point the caller must NOT serve this VM.
-func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) error {
+//
+// refuseIP6 only shapes the re-issued request's IPv6 half (withGuestIP6).
+func verifyGuestOnIP(sandboxID, newIP, newMac string, refuseIP6 bool, deadline time.Duration) error {
 	end := time.Now().Add(deadline)
 	var last string
 	for round := 0; time.Now().Before(end); round++ {
@@ -836,9 +838,9 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 		// the caller sent it <100ms ago; a duplicate just wastes a vsock RTT)
 		// and re-probe.
 		if round > 0 {
-			_ = guestSendRaw(sandboxID, map[string]any{
+			_ = guestSendRaw(sandboxID, withGuestIP6(map[string]any{
 				"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac,
-			}, 1*time.Second)
+			}, newIP, refuseIP6), 1*time.Second)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -1140,7 +1142,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
-	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac}
+	cfg := withGuestIP6(map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac}, newIP, egressRefusesIP6(egress))
 	if err := guestSendRaw(sandboxID, cfg, 2*time.Second); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("reconfigure_net: %w", err)
@@ -1189,7 +1191,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// reconfigure leaves the guest on its snapshot-baked IP while the row/edge
 	// use newIP → every ingress request 502s. Fail the clone so the pool reaps +
 	// rebuilds rather than serving an unreachable spare.
-	if err := verifyGuestOnIP(sandboxID, newIP, newMac, 8*time.Second); err != nil {
+	if err := verifyGuestOnIP(sandboxID, newIP, newMac, egressRefusesIP6(egress), 8*time.Second); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("restoreClone IP verify: %w", err)
 	}

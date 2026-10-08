@@ -49,7 +49,7 @@ export const trashKey = (cfg: S3Cfg, org: string, kind: ObjKind, sha: string) =>
 
 // ── object operations ─────────────────────────────────────────────────────
 
-export async function putObject(s3: VolS3, key: string, body: string | Uint8Array, contentType = 'application/octet-stream'): Promise<void> {
+export async function putObject(s3: VolS3, key: string, body: string | Uint8Array | Blob, contentType = 'application/octet-stream'): Promise<void> {
   await s3.client.write(key, body, { type: contentType });
 }
 
@@ -62,6 +62,20 @@ export async function getObject(s3: VolS3, key: string): Promise<Uint8Array | nu
     return new Uint8Array(await withS3Retry(() => f.arrayBuffer()));
   } catch (e: any) {
     if (isNotFound(e)) return null;
+    throw e;
+  }
+}
+
+/**
+ * Bytes [start, end) of an object: null when it does not exist, empty when
+ * start is at or past its end. A server that ignores Range returns it whole.
+ */
+export async function getObjectRange(s3: VolS3, key: string, start: number, end: number): Promise<Uint8Array | null> {
+  try {
+    return new Uint8Array(await withS3Retry(() => s3.client.file(key).slice(start, end).arrayBuffer()));
+  } catch (e: any) {
+    if (isNotFound(e)) return null;
+    if (start > 0 && /416|InvalidRange|not satisfiable/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`)) return new Uint8Array(0);
     throw e;
   }
 }

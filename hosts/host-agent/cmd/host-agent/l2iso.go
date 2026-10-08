@@ -213,16 +213,56 @@ func ensureL2Isolation() error {
 		}
 		fdoc = &l2iso.Doc{}
 	}
-	if err := l2iso.VerifyL3(fdoc); err != nil {
-		if out, aerr := runNftScript(l2iso.L3Ruleset()); aerr != nil {
-			return fmt.Errorf("apply routed isolation (%v): %w: %s", err, aerr, bytes.TrimSpace(out))
-		}
-		if verr := l2iso.VerifyL3(listTable("inet", l2iso.FilterTable)); verr != nil {
-			return fmt.Errorf("routed isolation not present after apply: %w", verr)
-		}
-		log.Printf("[host-agent] l2iso: installed chain inet %s %s (routed guest-to-guest drop live)", l2iso.FilterTable, l2iso.XtenantChain)
+	// Guest IPv6 (guestip6.go): decide ON or OFF, and put the masquerade in
+	// place BEFORE the gate opens. None of it can fail this gate: anything
+	// that goes wrong lands on OFF, which is the state every host had before
+	// guest IPv6 existed.
+	ip6, why := wantGuestIP6()
+	if ip6.On() && !egressPoliciesSettled() && l2iso.VerifyL3(fdoc, ip6) != nil {
+		ip6, why = l2iso.IP6Egress{}, "waiting for recovered sandboxes' egress policies to be re-applied"
 	}
+	if ip6.On() {
+		if err := ensureNat6(ip6.Uplink); err != nil {
+			log.Printf("[host-agent] WARN guest IPv6: %v", err)
+			ip6, why = l2iso.IP6Egress{}, "masquerade could not be installed"
+		}
+	}
+	if err := ensureL3(fdoc, ip6); err != nil {
+		if !ip6.On() {
+			return err
+		}
+		// The routed drop is what gates schedulability, not IPv6: fall back
+		// to the ruleset every host already runs before failing the host.
+		log.Printf("[host-agent] WARN guest IPv6: %v; falling back to OFF", err)
+		ip6, why = l2iso.IP6Egress{}, "routed rules could not be installed"
+		if err := ensureL3(listTable("inet", l2iso.FilterTable), ip6); err != nil {
+			return err
+		}
+	}
+	if !ip6.On() {
+		removeNat6()
+	}
+	ensureBridgeGateway6(!guestIP6Disabled())
+	setGuestIP6Status(guestIP6Status{On: ip6.On(), Uplink: ip6.Uplink, Reason: why})
 	ignoreGuestRouterAdverts()
+	return nil
+}
+
+// ensureL3 verifies pt_xtenant for the guest IPv6 state ip6 and re-applies it
+// (one flush-and-add transaction) when it does not match. Caller holds l2Mu.
+func ensureL3(fdoc *l2iso.Doc, ip6 l2iso.IP6Egress) error {
+	err := l2iso.VerifyL3(fdoc, ip6)
+	if err == nil {
+		return nil
+	}
+	if out, aerr := runNftScript(l2iso.L3Ruleset(ip6)); aerr != nil {
+		return fmt.Errorf("apply routed isolation (%v): %w: %s", err, aerr, bytes.TrimSpace(out))
+	}
+	if verr := l2iso.VerifyL3(listTable("inet", l2iso.FilterTable), ip6); verr != nil {
+		return fmt.Errorf("routed isolation not present after apply: %w", verr)
+	}
+	log.Printf("[host-agent] l2iso: installed chain inet %s %s (routed guest-to-guest drop live, guest IPv6 %s)",
+		l2iso.FilterTable, l2iso.XtenantChain, map[bool]string{true: "ON via " + ip6.Uplink, false: "OFF"}[ip6.On()])
 	return nil
 }
 
@@ -265,6 +305,14 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 		if b.MAC != "" {
 			if out, err := runNft(l2iso.AddElementArgs(l2iso.SetTapMAC, l2iso.Elem{Tap: tap, Val: b.MAC})...); err != nil {
 				log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, b.MAC, err, bytes.TrimSpace(out))
+			}
+		}
+		// The IPv6 address is derived, never allocated, so it is bound for every
+		// TAP whether or not this guest was given IPv6: an unused binding permits
+		// nothing the guest could not already do with its IPv4 one.
+		if v6, ok := l2iso.GuestIP6(b.IP); ok {
+			if out, err := runNft(l2iso.AddElementArgs(l2iso.SetTapIP6, l2iso.Elem{Tap: tap, Val: v6})...); err != nil {
+				log.Printf("[host-agent] WARN l2iso: bind %s -> %s: %v: %s", tap, v6, err, bytes.TrimSpace(out))
 			}
 		}
 	}
@@ -360,7 +408,7 @@ func delPeerElems(tap string) {
 	}
 }
 
-// delTapElems drops every element belonging to a TAP from both sets. Takes only
+// delTapElems drops every element belonging to a TAP from all three sets. Takes only
 // the TAP name because teardownTAP does (network.go), and most of its call
 // sites have no IP in scope. Reconcile is the real reaper; this just keeps the
 // steady state clean.
@@ -369,7 +417,7 @@ func delTapElems(tap string) {
 		return
 	}
 	doc := listTable("bridge", l2iso.BridgeTable)
-	for _, set := range []string{l2iso.SetTapIP, l2iso.SetTapMAC} {
+	for _, set := range []string{l2iso.SetTapIP, l2iso.SetTapMAC, l2iso.SetTapIP6} {
 		for _, e := range doc.Elements(set) {
 			if e.Tap != tap {
 				continue
@@ -478,9 +526,16 @@ func reconcileL2Sets() (covered bool, err error) {
 	}
 	apply(l2iso.SetTapIP, plan.AddIP, plan.DelIP)
 	apply(l2iso.SetTapMAC, plan.AddMAC, plan.DelMAC)
-	if !plan.Empty() {
-		log.Printf("[host-agent] l2iso: sets reconciled (+%d/-%d ip, +%d/-%d mac)",
-			len(plan.AddIP), len(plan.DelIP), len(plan.AddMAC), len(plan.DelMAC))
+	// IPv6 failures are logged but never reported as uncovered: a TAP without
+	// its IPv6 binding loses IPv6 only, and disarming would take IPv4
+	// anti-spoof away from every guest on the host for it.
+	add6, del6 := l2iso.ReconcileIP6(desired, doc.Elements(l2iso.SetTapIP6), ports)
+	failedSoFar := applyFailed
+	apply(l2iso.SetTapIP6, add6, del6)
+	applyFailed = failedSoFar
+	if !plan.Empty() || len(add6)+len(del6) > 0 {
+		log.Printf("[host-agent] l2iso: sets reconciled (+%d/-%d ip, +%d/-%d mac, +%d/-%d ip6)",
+			len(plan.AddIP), len(plan.DelIP), len(plan.AddMAC), len(plan.DelMAC), len(add6), len(del6))
 	}
 	if applyFailed {
 		log.Printf("[host-agent] l2iso: set reconcile had failures — reporting UNCOVERED so anti-spoof disarms " +

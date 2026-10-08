@@ -3,6 +3,7 @@ package regionalcache
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 type ServerConfig struct {
@@ -120,6 +123,22 @@ type Server struct {
 	volGets, volHits, volMisses, volPuts atomic.Uint64
 	volBytesServed, volBytesStored       atomic.Uint64
 	rejectedVolPuts                      atomic.Uint64
+
+	// The same traffic split by every chunk class the request named
+	// (index 0: none or unrecognised).
+	byClass [numClasses]classTraffic
+	// coldHints counts objects hosts marked cold.
+	coldHints atomic.Uint64
+}
+
+type classTraffic struct {
+	gets, hits, puts, bytesServed, bytesStored atomic.Uint64
+}
+
+// requestClass is the request's chunk class index. An unrecognised value is
+// unknown (0), never an error: the class only labels and ranks an object.
+func requestClass(r *http.Request) int {
+	return chunkclass.Index(r.Header.Get(cacheClassHeader))
 }
 
 // ServerMetrics is what leaves the box on the node heartbeat. The write-path
@@ -133,6 +152,9 @@ type ServerMetrics struct {
 	RejectedPutCapacity  uint64
 	RejectedPutFloor     uint64
 	ClientAborts         uint64
+	Gets, Puts           uint64
+	BytesServed          uint64
+	BytesStored          uint64
 }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -241,6 +263,10 @@ func (s *Server) Metrics() ServerMetrics {
 		RejectedPutCapacity: s.rejectedPutCapacity.Load(),
 		RejectedPutFloor:    s.rejectedPutFloor.Load(),
 		ClientAborts:        s.clientAborts.Load(),
+		Gets:                s.gets.Load(),
+		Puts:                s.puts.Load(),
+		BytesServed:         s.bytesServed.Load(),
+		BytesStored:         s.bytesStored.Load(),
 	}
 }
 
@@ -251,6 +277,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/metrics", loopbackOnly(s.metrics))
 	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
 	mux.HandleFunc("/v1/pins/", s.requireDataAuth(s.unpin))
+	mux.HandleFunc("/v1/stats", s.requireDataAuth(s.stats))
+	mux.HandleFunc("/v1/cold", s.requireDataAuth(s.cold))
+	mux.HandleFunc("/v1/has", s.requireDataAuth(s.has))
 	return securityHeaders(mux)
 }
 
@@ -471,6 +500,8 @@ func countVol(r *http.Request, c *atomic.Uint64, n uint64) {
 func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.gets.Add(1)
 	countVol(r, &s.volGets, 1)
+	ct := &s.byClass[requestClass(r)]
+	ct.gets.Add(1)
 	select {
 	case s.getSlots <- struct{}{}:
 		active := s.activeGets.Add(1)
@@ -502,6 +533,7 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	defer f.Close()
 	s.hits.Add(1)
 	countVol(r, &s.volHits, 1)
+	ct.hits.Add(1)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
@@ -521,11 +553,14 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	s.bytesServed.Add(uint64(n))
 	countVol(r, &s.volBytesServed, uint64(n))
+	ct.bytesServed.Add(uint64(n))
 }
 
 func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.puts.Add(1)
 	countVol(r, &s.volPuts, 1)
+	class := requestClass(r)
+	s.byClass[class].puts.Add(1)
 	if ct := r.Header.Get("Content-Type"); ct != "application/octet-stream" {
 		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "content type must be application/octet-stream", http.StatusUnsupportedMediaType)
@@ -583,7 +618,7 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		<-s.putSlots
 	}()
 	r.Body = http.MaxBytesReader(w, r.Body, s.store.maxObjectBytes+1)
-	created, size, err := s.store.Put(r.Context(), sha, r.Body)
+	created, size, err := s.store.PutClass(r.Context(), sha, r.Body, chunkclass.Name(class))
 	if err != nil {
 		if r.Context().Err() != nil {
 			// The body stopped arriving because the caller hung up. The status
@@ -599,6 +634,7 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	if created {
 		s.bytesStored.Add(uint64(size))
 		countVol(r, &s.volBytesStored, uint64(size))
+		s.byClass[class].bytesStored.Add(uint64(size))
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
@@ -741,6 +777,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"platinum_regional_cache_vol_put_rejected_total", s.rejectedVolPuts.Load()},
 		{"platinum_regional_cache_vol_bytes_served_total", s.volBytesServed.Load()},
 		{"platinum_regional_cache_vol_bytes_stored_total", s.volBytesStored.Load()},
+		{"platinum_regional_cache_cold_hints_total", s.coldHints.Load()},
 	}
 	for _, m := range metrics {
 		_, _ = fmt.Fprintf(w, "%s %d\n", m.name, m.value)
@@ -790,4 +827,148 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_peak %d\n", s.peakWrites.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_limit %d\n", s.writeLimit)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_vol_write_limit %d\n", s.volWriteLimit)
+	for _, c := range s.ClassTraffic() {
+		for _, m := range []struct {
+			name  string
+			value uint64
+		}{
+			{"get_requests_total", c.Gets}, {"hits_total", c.Hits}, {"put_requests_total", c.Puts},
+			{"bytes_served_total", c.BytesServed}, {"bytes_stored_total", c.BytesStored},
+		} {
+			_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_%s{class=%q} %d\n", m.name, c.Class, m.value)
+		}
+	}
+	for _, c := range s.store.ClassStats() {
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_entries{class=%q} %d\n", c.Class, c.Entries)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_bytes{class=%q} %d\n", c.Class, c.Bytes)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_unread_bytes{class=%q} %d\n", c.Class, c.UnreadBytes)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_evicted_bytes_total{class=%q} %d\n", c.Class, c.EvictedBytes)
+	}
+	copied, handedOff, replFailed := ReplicationTotals()
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_replication_copied_total %d\n", copied)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_replication_handed_off_total %d\n", handedOff)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_replication_failed_total %d\n", replFailed)
+	ev := s.store.Eviction()
+	evictingLive := 0
+	if ev.EvictingLive {
+		evictingLive = 1
+	}
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_evicting_live %d\n", evictingLive)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_liveset_age_seconds %d\n", ev.LivesetAgeS)
+	for _, r := range ev.Ranks {
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_rank_entries{rank=%q} %d\n", r.Rank, r.Entries)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_rank_bytes{rank=%q} %d\n", r.Rank, r.Bytes)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_rank_evictions_total{rank=%q} %d\n", r.Rank, r.Evictions)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_rank_evicted_bytes_total{rank=%q} %d\n", r.Rank, r.EvictedBytes)
+	}
+}
+
+// ClassTrafficStat is one class's request counters since the process started.
+type ClassTrafficStat struct {
+	Class       string `json:"class"`
+	Gets        uint64 `json:"gets"`
+	Hits        uint64 `json:"hits"`
+	Puts        uint64 `json:"puts"`
+	BytesServed uint64 `json:"bytes_served"`
+	BytesStored uint64 `json:"bytes_stored"`
+}
+
+// ClassTraffic lists every class that has seen a request.
+func (s *Server) ClassTraffic() []ClassTrafficStat {
+	out := make([]ClassTrafficStat, 0, numClasses)
+	for i := range s.byClass {
+		c := &s.byClass[i]
+		st := ClassTrafficStat{Class: chunkclass.Label(i), Gets: c.gets.Load(), Hits: c.hits.Load(),
+			Puts: c.puts.Load(), BytesServed: c.bytesServed.Load(), BytesStored: c.bytesStored.Load()}
+		if st.Gets == 0 && st.Puts == 0 {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// NodeStats is GET /v1/stats: what this node holds and serves, per chunk
+// class, for hosts and operators. Hosts read it with their ordinary grant.
+type NodeStats struct {
+	Entries   int                `json:"entries"`
+	UsedBytes int64              `json:"used_bytes"`
+	HighBytes int64              `json:"high_bytes"`
+	Evictions uint64             `json:"evictions"`
+	Classes   []ClassStat        `json:"classes"`
+	Traffic   []ClassTrafficStat `json:"traffic"`
+	EvictionState
+}
+
+// Stats is the node's NodeStats now.
+func (s *Server) Stats() NodeStats {
+	st := s.store.Stats()
+	return NodeStats{
+		Entries: st.Entries, UsedBytes: st.UsedBytes, HighBytes: st.HighBytes, Evictions: st.Evictions,
+		Classes: s.store.ClassStats(), Traffic: s.ClassTraffic(),
+		EvictionState: s.store.Eviction(),
+	}
+}
+
+func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
+	if !methodOnly(w, r, http.MethodGet) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(s.Stats())
+}
+
+// shaBatch is the body of POST /v1/cold and /v1/has.
+type shaBatch struct {
+	SHAs []string `json:"shas"`
+}
+
+// readSHABatch decodes a bounded batch of valid SHAs, writing the error
+// response itself when it cannot.
+func readSHABatch(w http.ResponseWriter, r *http.Request) ([]string, bool) {
+	if !methodOnly(w, r, http.MethodPost) {
+		return nil, false
+	}
+	var body shaBatch
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, int64(MaxHintBatch)*72+1024))
+	if err := dec.Decode(&body); err != nil {
+		http.Error(w, "invalid body", http.StatusBadRequest)
+		return nil, false
+	}
+	if len(body.SHAs) > MaxHintBatch {
+		http.Error(w, "too many shas", http.StatusRequestEntityTooLarge)
+		return nil, false
+	}
+	for _, sha := range body.SHAs {
+		if !ValidSHA256(sha) {
+			http.Error(w, "invalid chunk id", http.StatusBadRequest)
+			return nil, false
+		}
+	}
+	return body.SHAs, true
+}
+
+// cold serves POST /v1/cold: a host replaced the manifest that last used
+// these objects. It only reorders eviction.
+func (s *Server) cold(w http.ResponseWriter, r *http.Request) {
+	shas, ok := readSHABatch(w, r)
+	if !ok {
+		return
+	}
+	marked := s.store.Cold(shas)
+	s.coldHints.Add(uint64(marked))
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]int{"marked": marked})
+}
+
+// has serves POST /v1/has: which of these objects this node holds, so a
+// caller can skip re-sending what is already here.
+func (s *Server) has(w http.ResponseWriter, r *http.Request) {
+	shas, ok := readSHABatch(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(shaBatch{SHAs: s.store.Has(shas)})
 }

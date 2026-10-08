@@ -51,6 +51,7 @@ import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
+import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNodeInsight';
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
@@ -519,6 +520,13 @@ const HeartbeatBody = z.object({
   // Whether the host's cloud-hypervisor skips snapshot holes on prefault
   // (infra/ch/patches/0004). False = resumed VMs end fully resident there.
   chPrefaultHoleAware: z.boolean().optional(),
+  // Whether this host forwards guest IPv6 (host-agent guestip6.go): on, the
+  // uplink it leaves by, or why it is off. Observability only.
+  guestIPv6: z.object({
+    on: z.boolean(),
+    uplink: z.string().max(32).optional(),
+    reason: z.string().max(200).optional(),
+  }).optional(),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.
   // Omission from an older agent preserves the last known version; unlike a
@@ -542,11 +550,14 @@ const HeartbeatBody = z.object({
   // since the agent started, on the 30 s branch. Absent = an agent that
   // predates it or has S3 off: no data, never zero. See hostCasTierStats.ts.
   casTierTotals: CasTierTotalsBody.optional(),
+  // Which objects of one L2 node's sample this host holds in its own chunk
+  // cache, answering an l2Probe from an earlier response. See cacheNodeInsight.ts.
+  l2Probe: L2ProbeResultBody.optional(),
 });
 
 // Pure telemetry blocks. A malformed one skips that beat's sample, and the
 // next well-formed cumulative beat carries everything it had.
-const HEARTBEAT_TELEMETRY_KEYS = ['casTierTotals'] as const;
+const HEARTBEAT_TELEMETRY_KEYS = ['casTierTotals', 'l2Probe'] as const;
 
 /** One warning per key per host per interval — a 5s beat would otherwise log
  * 720 identical lines an hour, and the point is to be noticed, not buried. */
@@ -1678,7 +1689,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.chPrefaultHoleAware !== undefined || body.volUnflushed !== undefined || body.guestIPv6 !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
@@ -1695,6 +1706,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Host can re-push a stopped sandbox's memory image on request (snapRepush.ts).
       if (body.snapRepushV !== undefined) md.snapRepushV = body.snapRepushV;
       if (body.chPrefaultHoleAware !== undefined) md.chPrefaultHoleAware = body.chPrefaultHoleAware;
+      if (body.guestIPv6 !== undefined) md.guestIPv6 = body.guestIPv6;
       if (body.volUnflushed !== undefined) {
         const { volUnflushedList } = await import('../vol/hostApi');
         md.volUnflushed = volUnflushedList(body.volUnflushed ?? []);
@@ -1842,6 +1854,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.casTierTotals && body.agentInstanceId) {
       await ingestHostCasTierTotals(id, body.agentInstanceId, body.casTierTotals)
         .catch((error: unknown) => console.warn(`[hosts] cas tier stats ingest failed for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
+    }
+    if (body.l2Probe) {
+      await ingestL1ProbeResult(id, body.l2Probe)
+        .catch((error: unknown) => console.warn(`[hosts] l2 probe ingest failed for host ${id}: ${error instanceof Error ? error.message : 'unknown error'}`));
     }
     // ROLLBACK. An agent that predates advertisedRunnerKinds() omits the field
     // entirely, and the metadata merge above only writes keys that are PRESENT —
@@ -2472,6 +2488,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) {
       console.warn(`[regional-cache] topology unavailable for host ${id}: ${e?.message ?? e}`);
     }
+    // One L2 node's object sample to check against this host's L1, at most
+    // once per sample. Telemetry only: any failure just skips it.
+    let l2Probe: Awaited<ReturnType<typeof nextL1Probe>> = null;
+    if (prevStateRow?.regionalCacheEnabled && prevStateRow.region) {
+      l2Probe = await nextL1Probe(id, prevStateRow.region)
+        .catch((e: any) => { console.warn(`[cache-insight] l1 probe unavailable for host ${id}: ${e?.message ?? e}`); return null; });
+    }
 
     // Peer groups: which sandboxes on THIS host the CP authorises to talk to
     // each other on the guest bridge (infra/celld/PEERING.md). Fleet-wide read,
@@ -2506,6 +2529,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ...(secretsEpochs === undefined ? {} : { secretsEpochs, secretsEpochsTruncated }),
       ...(regionalCacheConfig === undefined ? {} : { regionalCacheConfig }),
       ...(volGrantKeys === undefined ? {} : { volGrantKeys }),
+      ...(l2Probe ? { l2Probe } : {}),
     });
   })
 

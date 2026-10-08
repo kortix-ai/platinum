@@ -520,6 +520,9 @@ test('GET /account returns the full contract the dashboard codes against', async
     grace_minutes: 60,
     enforced: false,
     low_balance_warn_usd: 5,
+    // Shadow by default: metered, nothing debited, no promo redemption.
+    billing_live: false,
+    promotions_available: false,
   });
 });
 

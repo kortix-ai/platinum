@@ -133,6 +133,25 @@ export const cacheNodes = pgTable('cache_nodes', {
   stateCk: check('cache_nodes_state_ck', sql`${t.state} in ('registering','ready','draining','disabled')`),
 }));
 
+// What one L2 cache node holds: its latest content profile (age, idle and hit
+// distributions, never-read and wasted-eviction counters) and a sample of its
+// objects. `prev_profile` is the profile before it, so rates come from two
+// readings the node itself took. `dead` is filled by the CAS sweep, which
+// checks the sample against its own live chunk set; `l1` collects, per compute
+// host, which sampled objects that host already holds locally. Both are about
+// the sample as of `sampled_at` and `l1` is reset whenever it is replaced.
+export const cacheNodeInsight = pgTable('cache_node_insight', {
+  nodeId:        text('node_id').primaryKey().references(() => cacheNodes.id, { onDelete: 'cascade' }),
+  sampledAt:     timestamp('sampled_at', { withTimezone: true }).notNull(),
+  profile:       jsonb('profile').$type<Record<string, unknown>>().notNull(),
+  prevProfile:   jsonb('prev_profile').$type<Record<string, unknown>>(),
+  sample:        jsonb('sample').$type<unknown[]>().notNull(),
+  l1:            jsonb('l1').$type<Record<string, unknown>>().notNull().default({}),
+  dead:          jsonb('dead').$type<Record<string, unknown>>(),
+  deadCheckedAt: timestamp('dead_checked_at', { withTimezone: true }),
+  updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 // One-time cache enrollment credentials. The CP pre-allocates node identity
 // and configuration before returning the plaintext `ctok_…` once. Only its
 // SHA-256 hash is persisted. Registration atomically consumes the token and
@@ -1314,6 +1333,11 @@ export const volumes = pgTable('volumes', {
     .on(t.orgId, sql`lower(${t.name})`)
     .where(sql`${t.deletedAt} is null and ${t.driver} is distinct from 'vold'`),
   volOrgLiveIdx: index('volumes_vold_org_live_idx').on(t.orgId, t.createdAt).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
+  // The list pages by id within an org: this walks one page instead of
+  // sorting the whole org. Built CONCURRENTLY from the hand lane
+  // (migrations/2026-10-08-volumes-org-live-id-index.sql) so the build never
+  // blocks writes; declared here so the drizzle snapshot stays in sync.
+  volOrgLiveIdIdx: index('volumes_vold_org_live_id_idx').on(t.orgId, t.id).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared', 'vol')`),
   driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs')) or (${t.type} = 'vol' and ${t.driver} = 'vold')`),
   inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
@@ -1540,9 +1564,22 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // The stored-bytes budget sums the bytes plans and writes have reserved.
   pendingIdx: index('volume_commit_intents_pending_idx').on(t.orgId, t.volumeId).where(sql`${t.pendingBytes} > 0`),
   orgActiveIdx: index('volume_commit_intents_org_active_idx').on(t.orgId, t.createdAt).where(sql`${t.state} = 'active'`),
+  // Upload plans that ended without a commit hold their reservation for 48 h:
+  // the budget reads that window, not every finished intent of the org.
+  uploadHeldIdx: index('volume_commit_intents_upload_held_idx').on(t.orgId, sql`COALESCE(${t.finishedAt}, ${t.leaseExpiresAt})`)
+    .where(sql`${t.uploadId} is not null and ${t.state} <> 'done' and ${t.pendingBytes} > 0`),
   commitIdx: index('volume_commit_intents_commit_idx').on(t.commitId),
   finishedIdx: index('volume_commit_intents_finished_idx').on(t.finishedAt).where(sql`${t.state} <> 'active'`),
 }));
+
+// Sum of unique_bytes over each org's live v1 volumes (driver vold, not
+// deleted, not a root volume), kept by statement triggers on volumes (0124):
+// the stored-bytes budget reads one row instead of summing the org under its
+// per-org lock on every file write.
+export const volumeOrgUsage = pgTable('volume_org_usage', {
+  orgId: text('org_id').primaryKey(),
+  uniqueBytes: bigint('unique_bytes', { mode: 'number' }).notNull().default(0),
+});
 
 // FIFO of side commits waiting to be folded into the head, one actor per volume.
 export const volumeMergeJobs = pgTable('volume_merge_jobs', {
@@ -1747,6 +1784,21 @@ export const hostCasTierCursor = pgTable('host_cas_tier_cursor', {
   bytesL2: bigint('bytes_l2', { mode: 'number' }).notNull().default(0),
   bytesS3: bigint('bytes_s3', { mode: 'number' }).notNull().default(0),
   bytesTrash: bigint('bytes_trash', { mode: 'number' }).notNull().default(0),
+  l2Template: bigint('l2_template', { mode: 'number' }).notNull().default(0),
+  s3Template: bigint('s3_template', { mode: 'number' }).notNull().default(0),
+  l2SnapMem: bigint('l2_snap_mem', { mode: 'number' }).notNull().default(0),
+  s3SnapMem: bigint('s3_snap_mem', { mode: 'number' }).notNull().default(0),
+  l2SnapRootfs: bigint('l2_snap_rootfs', { mode: 'number' }).notNull().default(0),
+  s3SnapRootfs: bigint('s3_snap_rootfs', { mode: 'number' }).notNull().default(0),
+  s3Create: bigint('s3_create', { mode: 'number' }).notNull().default(0),
+  s3Resume: bigint('s3_resume', { mode: 'number' }).notNull().default(0),
+  s3Fetch: bigint('s3_fetch', { mode: 'number' }).notNull().default(0),
+  s3Prewarm: bigint('s3_prewarm', { mode: 'number' }).notNull().default(0),
+  s3Warm: bigint('s3_warm', { mode: 'number' }).notNull().default(0),
+  s3Other: bigint('s3_other', { mode: 'number' }).notNull().default(0),
+  s3SnapUnder1d: bigint('s3_snap_under_1d', { mode: 'number' }).notNull().default(0),
+  s3Snap1To3d: bigint('s3_snap_1_to_3d', { mode: 'number' }).notNull().default(0),
+  s3SnapOver3d: bigint('s3_snap_over_3d', { mode: 'number' }).notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -1768,6 +1820,21 @@ export const hostCasTierHourly = pgTable('host_cas_tier_hourly', {
   bytesL2: bigint('bytes_l2', { mode: 'number' }).notNull().default(0),
   bytesS3: bigint('bytes_s3', { mode: 'number' }).notNull().default(0),
   bytesTrash: bigint('bytes_trash', { mode: 'number' }).notNull().default(0),
+  l2Template: bigint('l2_template', { mode: 'number' }).notNull().default(0),
+  s3Template: bigint('s3_template', { mode: 'number' }).notNull().default(0),
+  l2SnapMem: bigint('l2_snap_mem', { mode: 'number' }).notNull().default(0),
+  s3SnapMem: bigint('s3_snap_mem', { mode: 'number' }).notNull().default(0),
+  l2SnapRootfs: bigint('l2_snap_rootfs', { mode: 'number' }).notNull().default(0),
+  s3SnapRootfs: bigint('s3_snap_rootfs', { mode: 'number' }).notNull().default(0),
+  s3Create: bigint('s3_create', { mode: 'number' }).notNull().default(0),
+  s3Resume: bigint('s3_resume', { mode: 'number' }).notNull().default(0),
+  s3Fetch: bigint('s3_fetch', { mode: 'number' }).notNull().default(0),
+  s3Prewarm: bigint('s3_prewarm', { mode: 'number' }).notNull().default(0),
+  s3Warm: bigint('s3_warm', { mode: 'number' }).notNull().default(0),
+  s3Other: bigint('s3_other', { mode: 'number' }).notNull().default(0),
+  s3SnapUnder1d: bigint('s3_snap_under_1d', { mode: 'number' }).notNull().default(0),
+  s3Snap1To3d: bigint('s3_snap_1_to_3d', { mode: 'number' }).notNull().default(0),
+  s3SnapOver3d: bigint('s3_snap_over_3d', { mode: 'number' }).notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.hostId, t.hour] }),

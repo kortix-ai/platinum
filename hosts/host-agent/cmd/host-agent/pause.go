@@ -1455,6 +1455,7 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 			}
 			defer release()
 			refs, err := uploadVMDirToS3(ctx, sandboxID, uploadDir)
+			uploaded, _ := takeUploadedChunks(refs.Generation)
 			if err != nil {
 				if errors.Is(ctx.Err(), context.Canceled) {
 					// Not a failure: a newer stop owns this sandbox now and our
@@ -1496,6 +1497,9 @@ func startSnapUploadWithLifecycleFence(sandboxID, jailDirSnap string, mu, fence 
 				return
 			}
 			snapPushRetryForget(sandboxID)
+			if len(uploaded.memory) > 0 {
+				publishColdHints(sandboxID, jailDirSnap, uploaded)
+			}
 		}()
 		return true
 	}

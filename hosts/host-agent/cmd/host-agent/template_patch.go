@@ -29,6 +29,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // defaultPatchMode is applied when a patchFile omits Mode (regular file, 0644).
@@ -82,7 +84,7 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 
 	// 1. Reassemble the predecessor's rootfs from CAS (chunk-cache-fast when this
 	//    host already carries the source chunks, else it downloads them once).
-	if err := casMat.Materialize(ctx, sourceTemplateID, sourceManifestS3Key, rootfs, sourceTotalSize); err != nil {
+	if err := casMat.Materialize(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CausePatch}), sourceTemplateID, sourceManifestS3Key, rootfs, sourceTotalSize); err != nil {
 		return nil, fmt.Errorf("template.patch: materialize source rootfs (template=%s): %w", sourceTemplateID, err)
 	}
 

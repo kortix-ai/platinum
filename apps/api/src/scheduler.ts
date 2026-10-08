@@ -731,6 +731,26 @@ async function tryAllocateOnAnyHost(
   return (result as any[])[0];
 }
 
+/** The on-disk template dir from a template's rootfsPath (".../templates/<dir>/rootfs.ext4"). */
+export function templateDirFromRootfsPath(rootfsPath: string | null | undefined): string | null {
+  const m = (rootfsPath || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
+  return m ? m[1] : null;
+}
+
+/**
+ * Template-locality hints for re-placing an existing sandbox. A stop
+ * snapshot's rootfs is mostly its template's chunks, so a host that already
+ * holds the template serves most of the fetch from its own cache.
+ */
+export async function templateLocalityFor(templateId: string | null | undefined): Promise<{
+  preferTemplateDir: string | null; preferTemplateId: string | null;
+}> {
+  if (!templateId) return { preferTemplateDir: null, preferTemplateId: null };
+  const [t] = await db.select({ rootfsPath: templates.rootfsPath })
+    .from(templates).where(eq(templates.id, templateId)).limit(1);
+  return { preferTemplateDir: templateDirFromRootfsPath(t?.rootfsPath), preferTemplateId: templateId };
+}
+
 export async function schedule(
   req: {
     cpu: number; ramMb: number; diskGb: number;
