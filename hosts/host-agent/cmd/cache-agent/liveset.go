@@ -24,6 +24,10 @@ const (
 	livesetFirstDelay = 2 * time.Minute
 	livesetFetchLimit = 30 * time.Minute
 	replicationLimit  = 45 * time.Minute
+	// A pass hashes every live object against the ring, so it runs when the
+	// liveset or the ring changed, and otherwise only this often (to retry
+	// what peers refused last time).
+	replicationEvery = 6 * time.Hour
 )
 
 // peerConfig is the heartbeat's `peers`: the same ring payload hosts get.
@@ -103,9 +107,16 @@ func (c *controlPlaneConfig) livesetOnce(ctx context.Context, store *regionalcac
 	if c.peers == nil || self == "" {
 		return
 	}
+	key := fmt.Sprintf("%d\x00%s\x00%s", store.LivesetEpoch(), self, c.peers.Topology())
+	if key == c.lastReplKey && time.Since(c.lastReplAt) < replicationEvery {
+		return
+	}
 	rctx, rcancel := context.WithTimeout(ctx, replicationLimit)
 	res, err := store.Replicate(rctx, c.peers, self)
 	rcancel()
+	if err == nil {
+		c.lastReplKey, c.lastReplAt = key, time.Now()
+	}
 	if res.Considered > 0 || err != nil {
 		log.Printf("cache-agent replication: considered=%d already_held=%d copied=%d handed_off=%d failed=%d err=%v",
 			res.Considered, res.AlreadyHeld, res.Copied, res.HandedOff, res.Failed, err)

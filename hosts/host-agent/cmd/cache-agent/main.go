@@ -595,6 +595,10 @@ type controlPlaneConfig struct {
 	// heartbeat; self is this node's endpoint as the ring names it.
 	peers *regionalcache.Manager
 	self  atomic.Pointer[string]
+	// What the last completed replication pass ran against (liveset loop
+	// goroutine only).
+	lastReplKey string
+	lastReplAt  time.Time
 }
 
 // The content profile is a sample, not a scan, but it is still ~100 KB of

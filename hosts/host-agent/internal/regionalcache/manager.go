@@ -496,3 +496,17 @@ func (m *Manager) PutTo(ctx context.Context, node, sha string, blob []byte, clas
 	}
 	return ErrDisabled
 }
+
+// Topology identifies the selected ring (endpoints, weights, pins); it changes
+// exactly when the ring does. Empty when there is no dynamic ring.
+func (m *Manager) Topology() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.selected() != m.dynamic {
+		return ""
+	}
+	return m.dynamicTopology
+}
