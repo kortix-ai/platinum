@@ -133,7 +133,7 @@ func TestVerifyL3RequiresIP6Gate(t *testing.T) {
 	if err := VerifyL3(mustParse(t, inOnly)); err == nil || !strings.Contains(err.Error(), "oifname") {
 		t.Fatalf("a pt_xtenant that only drops one direction must not verify, got %v", err)
 	}
-	accepting := strings.Replace(goodFilterJSON,`"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}`,
+	accepting := strings.Replace(goodFilterJSON, `"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}`,
 		`"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"accept":null}`, 1)
 	if err := VerifyL3(mustParse(t, accepting)); err == nil {
 		t.Fatal("an IPv6 rule that accepts instead of dropping must not verify")
