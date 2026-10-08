@@ -1,6 +1,6 @@
 {
   "id": "d47459f3-208f-4c9e-bf4e-b59f96e26540",
-  "prevId": "aa54bb55-67ff-4888-aedc-018e854826ff",
+  "prevId": "b4381f9f-388b-40d9-a496-c6e0fe891c23",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -3812,6 +3812,89 @@
       },
       "isRLSEnabled": false
     },
+    "public.cache_node_insight": {
+      "name": "cache_node_insight",
+      "schema": "",
+      "columns": {
+        "node_id": {
+          "name": "node_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "sampled_at": {
+          "name": "sampled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "profile": {
+          "name": "profile",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "prev_profile": {
+          "name": "prev_profile",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sample": {
+          "name": "sample",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "l1": {
+          "name": "l1",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "dead": {
+          "name": "dead",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "dead_checked_at": {
+          "name": "dead_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "cache_node_insight_node_id_cache_nodes_id_fk": {
+          "name": "cache_node_insight_node_id_cache_nodes_id_fk",
+          "tableFrom": "cache_node_insight",
+          "tableTo": "cache_nodes",
+          "columnsFrom": [
+            "node_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.cache_nodes": {
       "name": "cache_nodes",
       "schema": "",
@@ -4559,6 +4642,111 @@
           "notNull": true,
           "default": 0
         },
+        "l2_template": {
+          "name": "l2_template",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_template": {
+          "name": "s3_template",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_snap_mem": {
+          "name": "l2_snap_mem",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_mem": {
+          "name": "s3_snap_mem",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_snap_rootfs": {
+          "name": "l2_snap_rootfs",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_rootfs": {
+          "name": "s3_snap_rootfs",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_create": {
+          "name": "s3_create",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_resume": {
+          "name": "s3_resume",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_fetch": {
+          "name": "s3_fetch",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_prewarm": {
+          "name": "s3_prewarm",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_warm": {
+          "name": "s3_warm",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_other": {
+          "name": "s3_other",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_under_1d": {
+          "name": "s3_snap_under_1d",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_1_to_3d": {
+          "name": "s3_snap_1_to_3d",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_over_3d": {
+          "name": "s3_snap_over_3d",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp with time zone",
@@ -4705,6 +4893,111 @@
         },
         "bytes_trash": {
           "name": "bytes_trash",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_template": {
+          "name": "l2_template",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_template": {
+          "name": "s3_template",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_snap_mem": {
+          "name": "l2_snap_mem",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_mem": {
+          "name": "s3_snap_mem",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "l2_snap_rootfs": {
+          "name": "l2_snap_rootfs",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_rootfs": {
+          "name": "s3_snap_rootfs",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_create": {
+          "name": "s3_create",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_resume": {
+          "name": "s3_resume",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_fetch": {
+          "name": "s3_fetch",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_prewarm": {
+          "name": "s3_prewarm",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_warm": {
+          "name": "s3_warm",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_other": {
+          "name": "s3_other",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_under_1d": {
+          "name": "s3_snap_under_1d",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_1_to_3d": {
+          "name": "s3_snap_1_to_3d",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "s3_snap_over_3d": {
+          "name": "s3_snap_over_3d",
           "type": "bigint",
           "primaryKey": false,
           "notNull": true,
@@ -16206,6 +16499,28 @@
           "method": "btree",
           "with": {}
         },
+        "volume_commit_intents_upload_held_idx": {
+          "name": "volume_commit_intents_upload_held_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "COALESCE(\"finished_at\", \"lease_expires_at\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volume_commit_intents\".\"upload_id\" is not null and \"volume_commit_intents\".\"state\" <> 'done' and \"volume_commit_intents\".\"pending_bytes\" > 0",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "volume_commit_intents_commit_idx": {
           "name": "volume_commit_intents_commit_idx",
           "columns": [
@@ -18500,6 +18815,28 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "volumes_vold_org_live_id_idx": {
+          "name": "volumes_vold_org_live_id_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volumes\".\"driver\" = 'vold' and \"volumes\".\"deleted_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -20394,6 +20731,32 @@
           "with": {}
         }
       },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.volume_org_usage": {
+      "name": "volume_org_usage",
+      "schema": "",
+      "columns": {
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "unique_bytes": {
+          "name": "unique_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        }
+      },
+      "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
