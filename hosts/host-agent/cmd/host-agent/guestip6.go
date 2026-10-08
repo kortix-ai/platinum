@@ -40,6 +40,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
@@ -205,10 +206,21 @@ func ensureBridgeGateway6(want bool) {
 	}
 }
 
+// egressRefusesIP6 reports whether a sandbox's egress policy denies it IPv6:
+// every policy that restricts anything does (egress.go), an open one does not.
+// A policy that does not parse is treated as restrictive.
+func egressRefusesIP6(w *egresspolicy.Wire) bool {
+	if w == nil {
+		return false
+	}
+	pol, err := egresspolicy.Parse(*w)
+	return err != nil || !pol.Unrestricted()
+}
+
 // guestIP6For returns the IPv6 address and gateway a guest at ip4 is given, or
 // ok=false when it gets none: guest IPv6 is off on this host, or the sandbox
-// has an egress policy (every policy rule, and the secrets proxy, is IPv4, so
-// a policy sandbox gets no IPv6 at all).
+// has a restrictive egress policy (every policy rule, and the secrets proxy,
+// is IPv4, so such a sandbox gets no IPv6 at all).
 func guestIP6For(ip4 string, hasEgressPolicy bool) (addr, gw string, ok bool) {
 	if hasEgressPolicy || !guestIP6Snapshot().On {
 		return "", "", false

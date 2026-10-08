@@ -5435,8 +5435,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// Network config passed via custom kernel cmdline tokens — pt-init parses these.
 	netCmdline := fmt.Sprintf("pt_ip=%s pt_gw=%s pt_mask=%d", ip, hostGwIP, netmaskBits)
 	// Guest IPv6 (guestip6.go): empty when the host has none or the sandbox has
-	// an egress policy.
-	netCmdline += guestIP6Cmdline(ip, egress != nil)
+	// a restrictive egress policy.
+	netCmdline += guestIP6Cmdline(ip, egressRefusesIP6(egress))
 
 	// User env is injected via overlay file (above, just after rootfs clone),
 	// NOT via kernel cmdline — see writeEnvIntoOverlay. No env-related cmdline

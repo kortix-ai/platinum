@@ -321,15 +321,19 @@ func applyEgressPolicyToTap(sandboxID, tapName, vmIP string, w egresspolicy.Wire
 	// chain, and every other ip-layer rule, never sees) and chain pt_xtenant at
 	// forward priority -20 for the routed path, ahead of every jump inserted
 	// here.
-	// No IPv6 for a sandbox with a policy, first and unconditionally: every
-	// rule below is IPv4, and so is the proxy redirect, so forwarding its IPv6
-	// at all would route around the policy. Refused rather than dropped, so an
-	// application's IPv6 attempt fails at once and it falls back to IPv4. The
-	// guest is normally given no IPv6 address in the first place
-	// (guestIP6For); this covers a policy applied to a sandbox that has one.
-	if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain,
-		"meta", "nfproto", "ipv6", "counter", "reject", "with", "icmpv6", "type", "admin-prohibited").CombinedOutput(); err != nil {
-		return fmt.Errorf("ipv6 refusal: %w: %s", err, out)
+	// No IPv6 for a sandbox whose policy restricts anything, first and
+	// unconditionally: every rule below is IPv4, and so is the proxy redirect,
+	// so forwarding its IPv6 at all would route around the policy. Refused
+	// rather than dropped, so an application's IPv6 attempt fails at once and
+	// it falls back to IPv4. The guest is normally given no IPv6 address in the
+	// first place (guestIP6For); this covers a policy applied to a sandbox that
+	// has one. An open policy (what clearing one sends) restricts nothing, so
+	// IPv6 stays.
+	if !pol.Unrestricted() {
+		if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain,
+			"meta", "nfproto", "ipv6", "counter", "reject", "with", "icmpv6", "type", "admin-prohibited").CombinedOutput(); err != nil {
+			return fmt.Errorf("ipv6 refusal: %w: %s", err, out)
+		}
 	}
 	for _, r := range pol.FilterRules() {
 		args := append([]string{"add", "rule", "inet", "platinum_filter", chain}, r...)

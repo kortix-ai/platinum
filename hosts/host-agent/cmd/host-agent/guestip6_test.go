@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
@@ -310,6 +311,30 @@ func TestGuestIP6ForBootsAndClones(t *testing.T) {
 	}
 }
 
+// Clearing a policy sends an OPEN one; it must not cost the sandbox IPv6.
+func TestEgressRefusesIP6OnlyForRestrictivePolicies(t *testing.T) {
+	if egressRefusesIP6(nil) {
+		t.Fatal("no policy, no refusal")
+	}
+	open := egresspolicy.Wire{V: 2, Mode: "allow"}
+	if egressRefusesIP6(&open) {
+		t.Fatal("an open policy (unrestrictedNetworkPolicy, or a cleared one) must keep IPv6")
+	}
+	for name, w := range map[string]egresspolicy.Wire{
+		"deny one":       {V: 2, Mode: "allow", Deny: []string{"8.8.8.8/32"}},
+		"default deny":   {V: 2, Mode: "deny", Deny: []string{"0.0.0.0/0"}},
+		"allow list":     {V: 2, Mode: "deny", Allow: []string{"1.1.1.1/32"}, Deny: []string{"0.0.0.0/0"}},
+		"domains":        {V: 2, Deny: []string{"0.0.0.0/0"}, Domains: []string{"example.com"}, Proxy: true},
+		"v1 deny-all":    {V: 1, Mode: "deny", CIDRs: []string{"0.0.0.0/0"}},
+		"does not parse": {V: 2, Deny: []string{"not a cidr"}},
+	} {
+		w := w
+		if !egressRefusesIP6(&w) {
+			t.Fatalf("%s: a restrictive policy must refuse IPv6", name)
+		}
+	}
+}
+
 func TestAntispoofSeedsTheDerivedIPv6(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
@@ -363,8 +388,8 @@ func TestStageAndReleaseBindTheDerivedIPv6(t *testing.T) {
 
 func TestGuestIP6WiringFences(t *testing.T) {
 	mainSrc := srcOf(t, "main.go")
-	if !strings.Contains(mainSrc, "netCmdline += guestIP6Cmdline(ip, egress != nil)") {
-		t.Fatal("a cold boot must get its IPv6 tokens, and none with an egress policy")
+	if !strings.Contains(mainSrc, "netCmdline += guestIP6Cmdline(ip, egressRefusesIP6(egress))") {
+		t.Fatal("a cold boot must get its IPv6 tokens, and none with a restrictive egress policy")
 	}
 	if !strings.Contains(mainSrc, `body["guestIPv6"] = guestIP6Snapshot()`) {
 		t.Fatal("the heartbeat must say whether this host gives guests IPv6")
@@ -378,7 +403,13 @@ func TestGuestIP6WiringFences(t *testing.T) {
 	if n := strings.Count(snap, `"op": "reconfigure_net"`); n != strings.Count(snap, "withGuestIP6(map[string]any{") || n != 3 {
 		t.Fatalf("every reconfigure_net request (%d) must carry its IPv6 half via withGuestIP6", n)
 	}
+	if strings.Contains(snap, "egress != nil)") || strings.Contains(snap, "egress != nil,") {
+		t.Fatal("snapshot.go must decide IPv6 by egressRefusesIP6, not by the mere presence of a policy")
+	}
 	eg := srcOf(t, "egress.go")
+	if !strings.Contains(eg, "if !pol.Unrestricted() {") {
+		t.Fatal("the IPv6 refusal must be skipped only for an open policy")
+	}
 	refuse := strings.Index(eg, `"meta", "nfproto", "ipv6", "counter", "reject"`)
 	filters := strings.Index(eg, "for _, r := range pol.FilterRules() {")
 	if refuse < 0 || filters < 0 || refuse > filters {
