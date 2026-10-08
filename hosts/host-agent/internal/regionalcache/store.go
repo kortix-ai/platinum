@@ -765,6 +765,15 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 		s.mu.Unlock()
 		select {
 		case <-call.done:
+			if call.err == nil {
+				// The leader published under its own class. This caller's
+				// class still counts: the stronger of the two wins.
+				s.mu.Lock()
+				if e, ok := s.entries[sha]; ok {
+					s.notePutLocked(sha, e, classIdx)
+				}
+				s.mu.Unlock()
+			}
 			return false, call.size, call.err
 		case <-ctx.Done():
 			return false, 0, ctx.Err()
@@ -967,9 +976,7 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, c
 	defer s.mu.Unlock()
 	old, ok := s.entries[sha]
 	if ok && old.size == size {
-		if chunkclass.Strength(chunkclass.Name(int(class))) > chunkclass.Strength(chunkclass.Name(int(old.class))) {
-			s.reclassLocked(sha, old, class)
-		}
+		s.notePutLocked(sha, old, class)
 		return nil
 	}
 	if ok && chunkclass.Strength(chunkclass.Name(int(old.class))) >= chunkclass.Strength(chunkclass.Name(int(class))) {
@@ -999,6 +1006,23 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, c
 		setClassXattr(path, class)
 	}
 	return nil
+}
+
+// notePutLocked applies a duplicate PUT of an indexed object: the stronger
+// class wins, and a producer write (a snapshot, demote or template, not a
+// read-path fill or volume block) is new evidence that a manifest uses the
+// object, so an earlier cold hint no longer applies.
+func (s *Store) notePutLocked(sha string, e entry, class uint8) {
+	name := chunkclass.Name(int(class))
+	if chunkclass.Strength(name) > chunkclass.Strength(chunkclass.Name(int(e.class))) {
+		s.reclassLocked(sha, e, class)
+		e = s.entries[sha]
+	}
+	if e.coldAt != 0 && chunkclass.Strength(name) >= chunkclass.Strength(chunkclass.Demote) {
+		e.coldAt = 0
+		s.rerankLocked(&e)
+		s.entries[sha] = e
+	}
 }
 
 // reclassLocked moves an indexed object to a stronger class, in the index and

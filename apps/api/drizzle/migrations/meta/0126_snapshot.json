@@ -16499,6 +16499,28 @@
           "method": "btree",
           "with": {}
         },
+        "volume_commit_intents_upload_held_idx": {
+          "name": "volume_commit_intents_upload_held_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "COALESCE(\"finished_at\", \"lease_expires_at\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volume_commit_intents\".\"upload_id\" is not null and \"volume_commit_intents\".\"state\" <> 'done' and \"volume_commit_intents\".\"pending_bytes\" > 0",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "volume_commit_intents_commit_idx": {
           "name": "volume_commit_intents_commit_idx",
           "columns": [
@@ -18780,6 +18802,28 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "volumes_vold_org_live_id_idx": {
+          "name": "volumes_vold_org_live_id_idx",
+          "columns": [
+            {
+              "expression": "org_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"volumes\".\"driver\" = 'vold' and \"volumes\".\"deleted_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -20674,6 +20718,32 @@
           "with": {}
         }
       },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.volume_org_usage": {
+      "name": "volume_org_usage",
+      "schema": "",
+      "columns": {
+        "org_id": {
+          "name": "org_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "unique_bytes": {
+          "name": "unique_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        }
+      },
+      "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},

@@ -1,6 +1,7 @@
 package regionalcache
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http/httptest"
@@ -136,5 +137,38 @@ func TestTemplateProducerWritesBothReadNodes(t *testing.T) {
 	}
 	if count(storeTestSHA(tpl)) != 2 || count(storeTestSHA(snap)) != 1 {
 		t.Fatalf("copies: template=%d (want 2) snapshot=%d (want 1)", count(storeTestSHA(tpl)), count(storeTestSHA(snap)))
+	}
+}
+
+// A producer write of an object a host earlier hinted cold is new evidence
+// that a manifest uses it: the hint no longer applies. A read-path fill is
+// not producer evidence and leaves the hint in place.
+func TestProducerWriteClearsAnObsoleteColdHint(t *testing.T) {
+	s := newTestStore(t, 1<<20, 4096, nil)
+	ctx := context.Background()
+	rank := func(sha string) string {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return RankName(int(s.entries[sha].heapItem.rank))
+	}
+	body := []byte("rootfs block of a stopped sandbox")
+	sha := storeTestSHA(body)
+	if _, _, err := s.PutClass(ctx, sha, bytes.NewReader(body), chunkclass.SnapRootfs); err != nil {
+		t.Fatal(err)
+	}
+	if s.Cold([]string{sha}) != 1 || rank(sha) != "cold" {
+		t.Fatalf("cold hint not applied: rank %s", rank(sha))
+	}
+	if _, _, err := s.PutClass(ctx, sha, bytes.NewReader(body), chunkclass.Fill); err != nil {
+		t.Fatal(err)
+	}
+	if got := rank(sha); got != "cold" {
+		t.Fatalf("a fill cleared the cold hint: rank %s", got)
+	}
+	if _, _, err := s.PutClass(ctx, sha, bytes.NewReader(body), chunkclass.SnapRootfs); err != nil {
+		t.Fatal(err)
+	}
+	if got := rank(sha); got == "cold" {
+		t.Fatalf("a new producer write kept the object cold")
 	}
 }
