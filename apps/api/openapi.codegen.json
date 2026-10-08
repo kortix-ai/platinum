@@ -664,7 +664,7 @@
           },
           "unique_bytes": {
             "type": "integer",
-            "description": "Stored bytes billed to this volume, sampled daily."
+            "description": "Stored bytes billed to this volume, refreshed hourly."
           },
           "file_count": {
             "type": "integer"

@@ -230,7 +230,7 @@ export const COMPONENTS: Record<string, JSON> = {
       head_commit_id: { type: ['string', 'null'] },
       size_limit_bytes: { type: 'integer', description: 'The filesystem size; the tier cap.' },
       logical_bytes: { type: 'integer', description: 'Bytes used by files at the head.' },
-      unique_bytes: { type: 'integer', description: 'Stored bytes billed to this volume, sampled daily.' },
+      unique_bytes: { type: 'integer', description: 'Stored bytes billed to this volume, refreshed hourly.' },
       file_count: { type: 'integer' },
       region: { type: ['string', 'null'] },
       forked_from: { type: ['object', 'null'], properties: { volume_id: { type: 'string' }, commit_id: { type: 'string' } } },
