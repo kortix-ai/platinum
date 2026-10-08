@@ -936,6 +936,11 @@ const Ico = {
     h('rect', { width: 20, height: 14, x: 2, y: 5, rx: 2 }),
     h('line', { x1: 2, x2: 22, y1: 10, y2: 10 }),
   ]),
+  // wallet (Lucide "Wallet") — the credit balance
+  wallet: () => _icoSvg([
+    h('path', { d: 'M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1' }),
+    h('path', { d: 'M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4' }),
+  ]),
   // gauge (Lucide "Gauge") — Limits
   gauge: () => _icoSvg([
     h('path', { d: 'm12 14 4-4' }),
@@ -5550,7 +5555,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // calendar month (UTC): on the 2nd of the month the two differ by ~30x.
   const strip = h('div', { className: 'frame grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-zinc-900 mb-4' },
     h('div', { className: 'px-5 py-4 min-w-0' },
-      cellLabel('Credit balance', alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
+      cellLabel(h(React.Fragment, null, h('span', { className: 'text-zinc-400' }, Ico.wallet()), 'Credit balance'), alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
       h('div', { className: 'text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-zinc-100') },
         balanceUsd == null
           ? (acctErr ? '—' : skel('160px'))
@@ -6388,6 +6393,15 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // sitting there until the next full page load.
   const [cardSignal, setCardSignal] = useState(0);
   const onCardsChanged = useCallback(() => setCardSignal(n => n + 1), []);
+  // The balance for the tab bar. Re-read on every sub-tab switch: a purchase
+  // made on Overview has to show the moment you leave it.
+  const [wallet, setWallet] = useState(null);
+  useEffect(() => {
+    if (!canManage) return;
+    let alive = true;
+    api.get('/v1/billing/account').then(a => { if (alive) setWallet(a); }).catch(() => {});
+    return () => { alive = false; };
+  }, [api, authedAt, canManage, sub, cardSignal]);
   // The usage roll-up is light and needed by BOTH Overview (estimated cost) and
   // Usage (stat grid) — fetch on open. The per-sandbox breakdown (up to 200 rows)
   // is only shown on the Usage sub-tab, so fetch it LAZILY the first time that tab
@@ -6443,7 +6457,18 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   }
 
   // Sub-tabs. Only one section shows at a time so Billing isn't an
-  // overwhelming stack; each tab says in one line what lives behind it.
+  // overwhelming stack; each tab says in one line what lives behind it. The
+  // wallet balance rides on the right of the bar on every sub-tab except
+  // Overview, which already leads with it; clicking it goes there.
+  const balanceUsd = wallet ? Number(wallet.balance_usd || 0) : null;
+  const walletAlarm = !!wallet?.enforced && balanceUsd != null && balanceUsd <= 0;
+  const balanceChip = sub !== 'overview' && balanceUsd != null && h('button', {
+    type: 'button', onClick: () => setSub('overview'), title: 'Credit balance. Open Overview to add credits.',
+    className: 'ml-auto self-center flex items-center gap-2 px-2.5 py-1 text-[12px] tabular-nums whitespace-nowrap transition-colors '
+      + (walletAlarm ? 'text-red-400' : 'text-zinc-300 hover:text-zinc-100'),
+  },
+    h('span', { className: walletAlarm ? '' : 'text-zinc-500' }, Ico.wallet()),
+    balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd));
   const tabBar = h('div', { className: 'flex items-stretch gap-1 border-b border-zinc-900 mb-5 overflow-x-auto', role: 'tablist', 'aria-label': 'Billing sections' },
     BILLING_TABS.map(([id, label, hint]) =>
       h('button', {
@@ -6451,7 +6476,8 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
         onClick: () => setSub(id),
         className: 'px-3 py-2.5 text-[13px] whitespace-nowrap transition-colors ' + (sub === id ? 'text-zinc-100 font-medium' : 'text-zinc-500 hover:text-zinc-300'),
         style: sub === id ? { boxShadow: 'inset 0 -2px 0 currentColor' } : undefined,
-      }, label)));
+      }, label)),
+    balanceChip);
 
   // Two quiet, actionable strips ABOVE the sub-tabs, so they are the first thing
   // read on every Billing sub-tab and never scroll away under a section.
