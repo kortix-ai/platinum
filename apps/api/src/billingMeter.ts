@@ -259,15 +259,15 @@ export function settledThroughMs(
 }
 
 /**
- * Where a running sandbox's COMPUTE is settled through after a sampler cycle.
+ * Where the sampler settles a resource (compute or storage) through after a cycle.
  *
  * `secs` is floor(elapsed), so settling through the sample instant stepped over
  * the 0-999 ms remainder every cycle and it was never billed (measured locally:
- * ~0.45% of all metered compute). Advancing by exactly the seconds billed carries
- * the remainder into the next cycle instead, where it is billed. Compute only:
- * the flushes and storage keep their exact-to-the-instant settlement, which
+ * ~0.45% of metered compute, ~0.8% of storage). Advancing by exactly the seconds
+ * billed carries the remainder into the next cycle instead, where it is billed.
+ * Sampler only: the flushes keep their exact-to-the-instant settlement, which
  * the stop/crash paths and the cutover boundary depend on; a remainder still
- * open when the sandbox stops is settled by that stop's flush.
+ * open when the sandbox stops (or is archived) is settled by that flush.
  */
 export function computeSettledThroughMs(
   baseMs: number, secs: number, sampledAtMs: number, baseSubMs: 0 | 1 = 0,
