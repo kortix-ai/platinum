@@ -46,13 +46,10 @@ dbTest('volume_org_usage equals the live sum through inserts, batched updates, d
 
   // The budget refuses on the counted sum.
   const { assertStoredBudget } = await import('./service');
-  const { volLimits } = await import('../config');
   const [row] = await pg`SELECT * FROM volumes WHERE id = ${vol(7)}`;
   const v = { id: row!.id, orgId: org, name: row!.name, maxBytes: Number(row!.max_bytes), sizeGb: 1, uniqueBytes: Number(row!.unique_bytes) } as any;
   await expect(assertStoredBudget(v, 1)).resolves.toBeUndefined();
-  const l = volLimits(org);
-  // Past any factor the config allows (vol.stored_bytes_factor max 100).
-  const orgCap = l.volMaxCount * l.volMaxGiB * 1024 ** 3 * 100;
-  await pg`UPDATE volume_org_usage SET unique_bytes = ${orgCap} WHERE org_id = ${org}`;
+  // Past any finite org budget, however the tier derives it.
+  await pg`UPDATE volume_org_usage SET unique_bytes = ${'4000000000000000000'}::bigint WHERE org_id = ${org}`;
   await expect(assertStoredBudget(v, 1)).rejects.toMatchObject({ code: 'quota_exceeded' });
 });

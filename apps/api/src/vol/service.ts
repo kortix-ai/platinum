@@ -560,8 +560,8 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   }
   const l = volLimits(vol.orgId);
   const orgCap = l.volMaxCount * l.volMaxGiB * GIB * factor;
-  // The org's live volumes' unique_bytes, kept by triggers (volume_org_usage).
   const [o] = await ex.execute(sql`
+    -- b: the org's live volumes' unique_bytes, kept by triggers (volume_org_usage).
     SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${vol.orgId}) AS b,
            ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id <> ${vol.id}`)} AS p
   `) as any[];
