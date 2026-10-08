@@ -10,6 +10,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
+import { gather, readConfig } from '../scripts/alert-cron';
 
 const ACTOR = 'volumeBilling.int';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -112,6 +113,49 @@ dbTest('a root-volume sandbox is not billed for disk_gb: the volume meter owns i
   });
   expect(res.storageSecs).toBeGreaterThan(0);
   expect(await storageRows(gone)).toBe(0);
+}, 60_000);
+
+dbTest('a root-volume sandbox still settles its storage, at zero, so the unsettled alert stays quiet', async () => {
+  const { sampleUptime } = await import('./billing');
+  // Storage watermarks a week behind; compute current. Both sandboxes boot from
+  // a root volume, so nothing is owed for their disk, but it must be settled.
+  const behindSecs = 7 * 86_400;
+  const running = await makeSandbox(pg!, { orgId: ORG, templateId: TPL }, { state: 'running', diskGb: 10 });
+  const stopped = await makeSandbox(pg!, { orgId: ORG, templateId: TPL }, { state: 'stopped', diskGb: 10 });
+  SBX.push(running, stopped);
+  for (const id of [running, stopped]) {
+    await rootMount(id);
+    await pg!`UPDATE sandbox_billing_watermark
+                 SET billed_through = now() - interval '30 seconds',
+                     storage_billed_through = now() - (${behindSecs} || ' seconds')::interval
+               WHERE sandbox_id = ${id}`;
+  }
+  const storageAge = async (id: string) => Number((await pg!`
+    SELECT EXTRACT(EPOCH FROM now() - storage_billed_through)::float8 AS age
+      FROM sandbox_billing_watermark WHERE sandbox_id = ${id}` as any[])[0].age);
+  const storageWm = async (id: string) => String((await pg!`
+    SELECT storage_billed_through::text AS t FROM sandbox_billing_watermark WHERE sandbox_id = ${id}` as any[])[0].t);
+
+  await sampleUptime(undefined, { orgId: ORG });
+  const first = { running: await storageWm(running), stopped: await storageWm(stopped) };
+  expect(await storageAge(running)).toBeLessThan(60);
+  expect(await storageAge(stopped)).toBeLessThan(60);
+
+  await Bun.sleep(1100);
+  await sampleUptime(undefined, { orgId: ORG });
+  expect(Date.parse(await storageWm(running))).toBeGreaterThan(Date.parse(first.running));
+  expect(Date.parse(await storageWm(stopped))).toBeGreaterThan(Date.parse(first.stopped));
+
+  // Compute is still billed; disk storage is not, by the sandbox meter.
+  expect(await storageRows(running)).toBe(0);
+  expect(await storageRows(stopped)).toBe(0);
+  const [c] = await pg!`SELECT count(*)::int AS n FROM billing_events
+                         WHERE sandbox_id = ${running} AND size_class IN ('cpu', 'ram_gib')` as any[];
+  expect(c.n).toBeGreaterThan(0);
+
+  // The alert's own query: neither sandbox is the oldest unsettled watermark.
+  const { metrics } = await gather(pg!, readConfig({}));
+  expect(Number(metrics.billingUnsettledSec)).toBeLessThan(behindSecs);
 }, 60_000);
 
 /** The volume meter on, debiting, at $1 per GiB-hour. */
