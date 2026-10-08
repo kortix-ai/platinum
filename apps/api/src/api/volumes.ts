@@ -189,7 +189,7 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const page = await listVolumes(auth.orgId, {
       limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null,
-      includeTemporary: boolQ(c.req.query('include_temporary')),
+      includeTemporary: boolQ(c.req.query('include_temporary')), q: c.req.query('q') || null,
     });
     // Volumes of the retired engines, read-only, so an owner can see what
     // still awaits import. Never paginated with v1 rows: a separate list.

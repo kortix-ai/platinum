@@ -377,14 +377,18 @@ export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolea
 
 // ── list / history / tags ─────────────────────────────────────────────────
 
-export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean }) {
+export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null }) {
   // The cursor is a volume id; anything else used to page past nothing and
   // answer an empty list as if the org had no volumes.
   if (opts.before && !VOLUME_ID_RE.test(opts.before)) throw new VolConflict(400, 'bad_request', 'before must be a volume id (the next_cursor of a previous page)');
+  // q: a case-insensitive part of the name, or the start of the id.
+  const q = (opts.q ?? '').trim().slice(0, 100);
+  const like = q.replace(/[\\%_]/g, (m) => `\\${m}`);
   const rows = await db.select().from(volumes).where(and(
     eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
     opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
     opts.before ? lt(volumes.id, opts.before) : sql`true`,
+    q ? sql`(${volumes.name} ILIKE ${`%${like}%`} OR ${volumes.id} LIKE ${`${like}%`})` : sql`true`,
   )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
   const counts = await liveMountCounts(page.map((r) => r.id));
