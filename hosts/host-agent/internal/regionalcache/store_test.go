@@ -620,7 +620,7 @@ func TestStoreLargeIndexEvictionKeepsReadsResponsive(t *testing.T) {
 	if err := <-putDone; err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Stats(); got.UsedBytes > got.HighBytes || got.ReservedBytes != 0 || got.Entries != len(s.lru) {
+	if got := s.Stats(); got.UsedBytes > got.HighBytes || got.ReservedBytes != 0 || got.Entries != s.heapLen() {
 		t.Fatalf("large-index stats after eviction = %+v", got)
 	}
 }
@@ -640,8 +640,8 @@ func TestStoreEvictionFailurePreservesExactAccounting(t *testing.T) {
 		t.Fatalf("Put with failed eviction error = %v, want capacity", err)
 	}
 	stats := s.Stats()
-	if stats.UsedBytes != 80 || stats.ReservedBytes != 0 || stats.Entries != 2 || stats.Evictions != 0 || len(s.lru) != 2 {
-		t.Fatalf("stats after failed eviction = %+v, heap=%d", stats, len(s.lru))
+	if stats.UsedBytes != 80 || stats.ReservedBytes != 0 || stats.Entries != 2 || stats.Evictions != 0 || s.heapLen() != 2 {
+		t.Fatalf("stats after failed eviction = %+v, heap=%d", stats, s.heapLen())
 	}
 	for _, body := range [][]byte{a, b} {
 		f, _, err := s.Open(storeTestSHA(body))

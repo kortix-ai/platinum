@@ -183,6 +183,7 @@ type Insight struct {
 	FirstRead          []uint64        `json:"first_read"`
 	VolSampleBytes     int64           `json:"vol_sample_bytes"`
 	Classes            []ClassStat     `json:"classes"`
+	Eviction           *EvictionState  `json:"eviction,omitempty"`
 	Sample             []InsightSample `json:"sample"`
 }
 
@@ -236,8 +237,8 @@ func (s *Store) Insight(sampleN, shipN int) Insight {
 		FirstRead:          append([]uint64(nil), s.ins.firstRead[:]...),
 		Classes:            s.classStatsLocked(),
 	}
-	if len(s.lru) > 0 {
-		out.LRUIdleS = int64(now.Sub(s.lru[0].lastAccess) / time.Second)
+	if next, ok := s.nextVictimLocked(); ok {
+		out.LRUIdleS = int64(now.Sub(next.lastAccess) / time.Second)
 	}
 	sample := make([]picked, 0, min(sampleN, len(s.entries)))
 	for sha, e := range s.entries {
@@ -247,6 +248,8 @@ func (s *Store) Insight(sampleN, shipN int) Insight {
 		sample = append(sample, picked{sha, e})
 	}
 	s.mu.Unlock()
+	ev := s.Eviction()
+	out.Eviction = &ev
 
 	out.SampleEntries = len(sample)
 	out.AgeBytes = make([]int64, insightBuckets)

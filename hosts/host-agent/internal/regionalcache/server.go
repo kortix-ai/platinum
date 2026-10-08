@@ -127,6 +127,8 @@ type Server struct {
 	// The same traffic split by every chunk class the request named
 	// (index 0: none or unrecognised).
 	byClass [numClasses]classTraffic
+	// coldHints counts objects hosts marked cold.
+	coldHints atomic.Uint64
 }
 
 type classTraffic struct {
@@ -276,6 +278,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
 	mux.HandleFunc("/v1/pins/", s.requireDataAuth(s.unpin))
 	mux.HandleFunc("/v1/stats", s.requireDataAuth(s.stats))
+	mux.HandleFunc("/v1/cold", s.requireDataAuth(s.cold))
+	mux.HandleFunc("/v1/has", s.requireDataAuth(s.has))
 	return securityHeaders(mux)
 }
 
@@ -773,6 +777,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"platinum_regional_cache_vol_put_rejected_total", s.rejectedVolPuts.Load()},
 		{"platinum_regional_cache_vol_bytes_served_total", s.volBytesServed.Load()},
 		{"platinum_regional_cache_vol_bytes_stored_total", s.volBytesStored.Load()},
+		{"platinum_regional_cache_cold_hints_total", s.coldHints.Load()},
 	}
 	for _, m := range metrics {
 		_, _ = fmt.Fprintf(w, "%s %d\n", m.name, m.value)
@@ -839,6 +844,19 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_unread_bytes{class=%q} %d\n", c.Class, c.UnreadBytes)
 		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_evicted_bytes_total{class=%q} %d\n", c.Class, c.EvictedBytes)
 	}
+	ev := s.store.Eviction()
+	evictingLive := 0
+	if ev.EvictingLive {
+		evictingLive = 1
+	}
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_evicting_live %d\n", evictingLive)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_liveset_age_seconds %d\n", ev.LivesetAgeS)
+	for _, r := range ev.Ranks {
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_rank_entries{rank=%q} %d\n", r.Rank, r.Entries)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_rank_bytes{rank=%q} %d\n", r.Rank, r.Bytes)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_rank_evictions_total{rank=%q} %d\n", r.Rank, r.Evictions)
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_rank_evicted_bytes_total{rank=%q} %d\n", r.Rank, r.EvictedBytes)
+	}
 }
 
 // ClassTrafficStat is one class's request counters since the process started.
@@ -875,6 +893,7 @@ type NodeStats struct {
 	Evictions uint64             `json:"evictions"`
 	Classes   []ClassStat        `json:"classes"`
 	Traffic   []ClassTrafficStat `json:"traffic"`
+	EvictionState
 }
 
 // Stats is the node's NodeStats now.
@@ -883,6 +902,7 @@ func (s *Server) Stats() NodeStats {
 	return NodeStats{
 		Entries: st.Entries, UsedBytes: st.UsedBytes, HighBytes: st.HighBytes, Evictions: st.Evictions,
 		Classes: s.store.ClassStats(), Traffic: s.ClassTraffic(),
+		EvictionState: s.store.Eviction(),
 	}
 }
 
@@ -893,4 +913,58 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(s.Stats())
+}
+
+// shaBatch is the body of POST /v1/cold and /v1/has.
+type shaBatch struct {
+	SHAs []string `json:"shas"`
+}
+
+// readSHABatch decodes a bounded batch of valid SHAs, writing the error
+// response itself when it cannot.
+func readSHABatch(w http.ResponseWriter, r *http.Request) ([]string, bool) {
+	if !methodOnly(w, r, http.MethodPost) {
+		return nil, false
+	}
+	var body shaBatch
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, int64(MaxHintBatch)*72+1024))
+	if err := dec.Decode(&body); err != nil {
+		http.Error(w, "invalid body", http.StatusBadRequest)
+		return nil, false
+	}
+	if len(body.SHAs) > MaxHintBatch {
+		http.Error(w, "too many shas", http.StatusRequestEntityTooLarge)
+		return nil, false
+	}
+	for _, sha := range body.SHAs {
+		if !ValidSHA256(sha) {
+			http.Error(w, "invalid chunk id", http.StatusBadRequest)
+			return nil, false
+		}
+	}
+	return body.SHAs, true
+}
+
+// cold serves POST /v1/cold: a host replaced the manifest that last used
+// these objects. It only reorders eviction.
+func (s *Server) cold(w http.ResponseWriter, r *http.Request) {
+	shas, ok := readSHABatch(w, r)
+	if !ok {
+		return
+	}
+	marked := s.store.Cold(shas)
+	s.coldHints.Add(uint64(marked))
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]int{"marked": marked})
+}
+
+// has serves POST /v1/has: which of these objects this node holds, so a
+// caller can skip re-sending what is already here.
+func (s *Server) has(w http.ResponseWriter, r *http.Request) {
+	shas, ok := readSHABatch(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(shaBatch{SHAs: s.store.Has(shas)})
 }
