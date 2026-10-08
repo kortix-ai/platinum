@@ -222,7 +222,29 @@ func ensureL2Isolation() error {
 		}
 		log.Printf("[host-agent] l2iso: installed chain inet %s %s (routed guest-to-guest drop live)", l2iso.FilterTable, l2iso.XtenantChain)
 	}
+	ignoreGuestRouterAdverts()
 	return nil
+}
+
+// bridgeAcceptRA is the bridge's accept_ra sysctl. Swapped in tests.
+var bridgeAcceptRA = "/proc/sys/net/ipv6/conf/" + l2iso.BridgeIface + "/accept_ra"
+
+// ignoreGuestRouterAdverts stops the host learning IPv6 routes and addresses
+// from a guest. With accept_ra=1 the kernel honours router advertisements on
+// the bridge whenever IPv6 forwarding is off, which is the case on dev hosts
+// (measured 2026-10-08), so any guest could push routes into the host. The
+// host never needs one there. Best effort: the bridge does not exist until the
+// first TAP, and this runs every 30s.
+func ignoreGuestRouterAdverts() {
+	b, err := os.ReadFile(bridgeAcceptRA)
+	if err != nil || strings.TrimSpace(string(b)) == "0" {
+		return
+	}
+	if err := os.WriteFile(bridgeAcceptRA, []byte("0"), 0o644); err != nil {
+		log.Printf("[host-agent] WARN l2iso: could not set %s to 0: %v", bridgeAcceptRA, err)
+		return
+	}
+	log.Printf("[host-agent] l2iso: %s set to 0 (router advertisements from guests ignored)", bridgeAcceptRA)
 }
 
 // ---------------------------------------------------------------------------

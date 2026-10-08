@@ -25,6 +25,16 @@
 // On top of both, per-TAP anti-spoof sets bind each TAP to the IP and MAC the
 // allocator handed it, which is what makes the `ip saddr` match the per-sandbox
 // egress chains rely on trustworthy.
+//
+// pt_xtenant also refuses to FORWARD any IPv6 to or from the bridge. Sandboxes
+// have no IPv6 egress: there is no IPv6 NAT, and the provider drops any source
+// that is not the host's own address. But every prod host runs with
+// net.ipv6.conf.all.forwarding=1 and an accept-all forward path, so a guest
+// that gives itself the HOST's IPv6 address and a route via the bridge
+// link-local gets packets out (proven on dev 2026-10-08). That is one-way, and
+// it bypasses everything above: anti-spoof binds IPv4 and ARP only, and every
+// per-sandbox egress chain hooks on `ip saddr`. No guest flow can depend on it
+// (replies land on the host), so the drop removes nothing that works.
 package l2iso
 
 import (
@@ -109,6 +119,9 @@ const (
 	// like, and a nonzero c_peer on a host that should have no pairs is a bug.
 	CounterPeer       = "c_peer"
 	CounterPeerRouted = "c_peer_routed"
+	// CounterIP6Forward counts IPv6 the host refused to forward for a guest.
+	// Nonzero means a guest tried to route IPv6 through the host.
+	CounterIP6Forward = "c_ip6_fwd"
 	CounterSpoofIP    = "c_spoof_ip"
 	CounterSpoofARP   = "c_spoof_arp"
 	CounterSpoofMAC   = "c_spoof_mac"
@@ -199,12 +212,20 @@ func L3Ruleset() string {
 	p("add set inet %s %s { type ipv4_addr . ipv4_addr ; }", FilterTable, SetPeerIPs)
 	p("add counter inet %s %s", FilterTable, CounterXtenantRouted)
 	p("add counter inet %s %s", FilterTable, CounterPeerRouted)
+	p("add counter inet %s %s", FilterTable, CounterIP6Forward)
 	p("add chain inet %s %s { type filter hook forward priority %d ; policy accept ; }",
 		FilterTable, XtenantChain, XtenantPriority)
 	p("flush chain inet %s %s", FilterTable, XtenantChain)
 	// Same ordering rule as the bridge layer, and the same empty-set default.
 	p("add rule inet %s %s ip saddr . ip daddr @%s counter name %s accept",
 		FilterTable, XtenantChain, SetPeerIPs, CounterPeerRouted)
+	// No IPv6 is forwarded for a guest, in either direction (see the package
+	// comment). AFTER the peer accept, which matches IPv4 only, because
+	// hasSetAcceptBeforeDrop reads the first drop as the end of the allowlist.
+	for _, dir := range []string{"iifname", "oifname"} {
+		p("add rule inet %s %s meta nfproto ipv6 %s %q counter name %s drop",
+			FilterTable, XtenantChain, dir, BridgeIface, CounterIP6Forward)
+	}
 	p("add rule inet %s %s iifname %q oifname %q counter name %s drop",
 		FilterTable, XtenantChain, BridgeIface, BridgeIface, CounterXtenantRouted)
 	return b.String()
@@ -581,7 +602,54 @@ func VerifyL3(d *Doc) error {
 	if !d.hasSetAcceptBeforeDrop(XtenantChain, SetPeerIPs) {
 		return fmt.Errorf("chain inet %s %s has no @%s accept ahead of the drop (ruleset predates peering)", FilterTable, XtenantChain, SetPeerIPs)
 	}
+	for _, dir := range []string{"iifname", "oifname"} {
+		if !d.hasIP6BridgeDrop(XtenantChain, dir) {
+			return fmt.Errorf("chain inet %s %s does not drop forwarded IPv6 by %s %s (ruleset predates the IPv6 gate)", FilterTable, XtenantChain, dir, BridgeIface)
+		}
+	}
 	return nil
+}
+
+// hasIP6BridgeDrop reports whether CHAIN drops IPv6 whose DIR ("iifname" or
+// "oifname") is the bridge.
+func (d *Doc) hasIP6BridgeDrop(chain, dir string) bool {
+	for _, it := range d.Nftables {
+		if it.Rule == nil || it.Rule.Chain != chain {
+			continue
+		}
+		ip6, onBridge, drops := false, false, false
+		for _, e := range it.Rule.Expr {
+			var m map[string]json.RawMessage
+			if json.Unmarshal(e, &m) != nil {
+				continue
+			}
+			if _, ok := m["drop"]; ok {
+				drops = true
+			}
+			var match struct {
+				Op   string `json:"op"`
+				Left struct {
+					Meta *struct {
+						Key string `json:"key"`
+					} `json:"meta"`
+				} `json:"left"`
+				Right string `json:"right"`
+			}
+			if raw, ok := m["match"]; !ok || json.Unmarshal(raw, &match) != nil || match.Op != "==" || match.Left.Meta == nil {
+				continue
+			}
+			switch {
+			case match.Left.Meta.Key == "nfproto" && match.Right == "ipv6":
+				ip6 = true
+			case match.Left.Meta.Key == dir && match.Right == BridgeIface:
+				onBridge = true
+			}
+		}
+		if ip6 && onBridge && drops {
+			return true
+		}
+	}
+	return false
 }
 
 // NeedsRebuild reports whether the bridge table exists but in a shape `add`
