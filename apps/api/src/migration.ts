@@ -540,7 +540,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     fastPathOk = await waitCommand(fetchCmd, 600000);
     fetchMs = Date.now() - tFetch;
     if (!fastPathOk) {
-      console.warn(`[migrate] ${sandboxId}: S3 fast path failed (cmd=${fetchCmd} after=${fetchMs}ms), falling back to rsync`);
+      // Name the host's reason: without it a fetch that fails the same way on
+      // every retry is indistinguishable from a transient one.
+      const [f] = await db.execute(sql`SELECT error_message FROM ${hostCommands} WHERE id = ${fetchCmd} LIMIT 1`) as any[];
+      console.warn(`[migrate] ${sandboxId}: S3 fast path failed (cmd=${fetchCmd} after=${fetchMs}ms: ${f?.error_message ?? 'no result'}), falling back to rsync`);
     } else {
       // Pull the fetch_snap result for the warm-vs-cold breakdown.
       // Used in the summary log line below + future Grafana panels.
