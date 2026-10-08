@@ -41,7 +41,7 @@ export type L2Node = {
     served_bytes_per_h: number;
   };
   vol_bytes_share: number | null;
-  l1: { hosts: number; checked: number; checked_bytes: number; in_any_bytes: number; in_all_bytes: number };
+  l1: { hosts: number; expected: number; full: boolean; checked: number; checked_bytes: number; in_any_bytes: number; in_all_bytes: number };
   dead: null | {
     checked: number; checked_bytes: number; dead: number; dead_bytes: number; too_new: number; live_frozen_at: string;
     by_class?: Record<string, { checked_bytes: number; dead_bytes: number }>;
