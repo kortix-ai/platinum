@@ -14,19 +14,20 @@ import { reconcileDriveSync } from './driveSync';
 import { compactDriveLog } from './driveLog';
 import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
+import { open } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { db, sql as rawSql } from '../db/client';
 import { volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgNumber, K, VOL_SIZE_CLASSES_GIB } from '../config';
-import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
+import { volS3, commitDir, objKey, platformObjKey, trashKey, orgPrefix, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { VolConflict, type CommitRecord } from './commits';
-import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
+import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment } from './format';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, markHostMountsLost } from './mounts';
 import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
-import { eachLimit, sweepSharded, SweepAbort, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
+import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 
@@ -345,7 +346,7 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
     },
     async readMap(sha) {
       const body = await readObj('maps', sha);
-      return body ? parseMapSegment(body) : null;
+      return body ? mapSegmentRaw(body) : null;
     },
     // Held metadata and fast-acked blocks not in S3 yet are live whatever
     // the walk saw: a commit may reference them before they land.
@@ -379,8 +380,22 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
     },
     // A live volume's recorded reach, next to its commits. Outside the
     // blocks/maps/idx prefixes, so no sweep ever lists it as a candidate.
-    loadReach: (v) => getObject(s3, reachKey(s3, org, v.id)),
-    saveReach: (v, body) => withS3Retry(() => putObject(s3, reachKey(s3, org, v.id), body)),
+    // Streamed a part at a time: a big volume's record is tens of MiB.
+    async loadReach(v, dst) {
+      const key = reachKey(s3, org, v.id);
+      const fh = await open(dst, 'w');
+      try {
+        for (let at = 0; ;) {
+          const part = await getObjectRange(s3, key, at, at + REACH_PART_BYTES);
+          if (part === null) return false;
+          await fh.write(part);
+          // Short: the last part (or a server that ignored Range sent it whole).
+          if (part.length !== REACH_PART_BYTES) return true;
+          at += part.length;
+        }
+      } finally { await fh.close(); }
+    },
+    saveReach: (v, src) => withS3Retry(() => putObject(s3, reachKey(s3, org, v.id), Bun.file(src))),
     dropReach: (v) => deleteObject(s3, reachKey(s3, org, v.id)),
   };
 }

@@ -7,13 +7,16 @@
 // appended, with its owner, to the local spill file of the pass its shard
 // belongs to, and each pass then builds its slice of the live set from its own
 // file. Memory is one pass's live slice, one shard's sizes, the spill buffers
-// and a bounded cache of parsed map segments.
+// and a bounded cache of parsed map segments. The walk holds a fixed number of
+// bytes however much a volume reaches: each volume's shas are deduped by an
+// external sort (fixed-size runs on local disk, then merged), records stream
+// through local files, and the spill waits for the disk past a byte budget.
 //
 // Work is proportional to what changed. Commit roots, map segments and index
 // pages are immutable and content addressed, so what a set of roots reaches
 // never changes. Each live volume's reach (every page, segment and block sha
 // its retained roots name) is recorded with the ids of those roots
-// (encodeReach). The next run reads that one record instead of walking the
+// (ReachWriter). The next run reads that one record instead of walking the
 // volume; a volume that only gained roots walks just the new ones; one that
 // lost any is walked again from scratch. A record that is missing, torn or of
 // another version is ignored and the volume walked.
@@ -28,7 +31,7 @@
 // progress is kept so the next run resumes where this one stopped.
 
 import { createHash } from 'node:crypto';
-import { appendFile, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ObjKind } from './s3';
@@ -53,8 +56,8 @@ export interface SweepIO {
   roots(v: SweepVolume): Promise<SweepRoot[]>;
   /** null when the image or the index is missing. */
   readRoot(r: SweepRoot): Promise<ParsedRoot | null>;
-  /** A map segment's block shas; null when missing everywhere. */
-  readMap(sha: string): Promise<string[] | null>;
+  /** A map segment's block shas (hex, or raw 32-byte records); null when missing everywhere. */
+  readMap(sha: string): Promise<string[] | Uint8Array | null>;
   /** Held inline metadata and pending blocks: live whatever the walk saw. Small. */
   held(): Promise<Iterable<string>>;
   oldestIntentMs(): Promise<number | null>;
@@ -68,9 +71,14 @@ export interface SweepIO {
   del(key: string): Promise<void>;
   loadProgress(): Promise<SweepProgress | null>;
   saveProgress(p: SweepProgress): Promise<void>;
-  /** A live volume's recorded reach (encodeReach), or null. Without these every run walks every root. */
-  loadReach?(v: SweepVolume): Promise<Uint8Array | null>;
-  saveReach?(v: SweepVolume, body: Uint8Array): Promise<void>;
+  /**
+   * Copies a live volume's recorded reach to the local file `dst`, holding at
+   * most REACH_PART_BYTES of it at once; false when there is none. Without
+   * these every run walks every root.
+   */
+  loadReach?(v: SweepVolume, dst: string): Promise<boolean>;
+  /** Stores the record written to the local file `src`. */
+  saveReach?(v: SweepVolume, src: string): Promise<void>;
   /** Forget a deleted volume's record. */
   dropReach?(v: SweepVolume): Promise<void>;
 }
@@ -116,9 +124,11 @@ export type SweepOutcome = SweepCounters & {
   complete: boolean;
   resumed: boolean;
   now: number;
-  /** Memory accounting: the largest live slice and map cache held at once. */
+  /** Memory accounting: the largest live slice and map cache (shas) held at once. */
   peakLive: number;
   peakMapCache: number;
+  /** The most bytes the reach phase held at once: runs, merges, records, map reads and cache, spill buffers. */
+  peakReachBytes: number;
   mapReads: number;
   /** Roots parsed this call, and live volumes whose recorded reach was used unchanged. */
   rootReads: number;
@@ -127,7 +137,7 @@ export type SweepOutcome = SweepCounters & {
 
 export const DEFAULT_SHARDS = 256;
 export const DEFAULT_SHARDS_PER_PASS = 16;
-const DEFAULT_MAP_CACHE_SHAS = 2_000_000;
+const DEFAULT_MAP_CACHE_SHAS = 524_288;
 const KINDS: ObjKind[] = ['blocks', 'maps', 'idx'];
 
 /** Runs fn over items, at most `limit` at a time; the first failure rejects. */
@@ -152,68 +162,361 @@ export function shardPrefixes(n: number): string[] {
 }
 
 /** Parsed map segments, least recently used first out, bounded by the shas they hold. */
-export class MapCache {
-  private m = new Map<string, string[]>();
+export class MapCache<V extends { length: number } = string[]> {
+  private m = new Map<string, V>();
   size = 0;
   peak = 0;
-  constructor(private cap: number) {}
-  get(k: string): string[] | undefined {
+  /** weigh: a value's shas; moved: called with each change in shas held. */
+  constructor(private cap: number, private weigh: (v: V) => number = (v) => v.length, private moved: (d: number) => void = () => {}) {}
+  get(k: string): V | undefined {
     const v = this.m.get(k);
     if (v) { this.m.delete(k); this.m.set(k, v); }
     return v;
   }
-  set(k: string, v: string[]): void {
-    if (v.length > this.cap || this.m.has(k)) return;
+  set(k: string, v: V): void {
+    const w = this.weigh(v);
+    if (w > this.cap || this.m.has(k)) return;
     this.m.set(k, v);
-    this.size += v.length;
+    this.size += w;
+    this.moved(w);
     for (const [ek, ev] of this.m) {
       if (this.size <= this.cap) break;
       this.m.delete(ek);
-      this.size -= ev.length;
+      this.size -= this.weigh(ev);
+      this.moved(-this.weigh(ev));
     }
     this.peak = Math.max(this.peak, this.size);
   }
 }
 
+// ── what the reach phase holds ────────────────────────────────────────────
+// Walking the roots never holds a volume's reach in memory: each volume's
+// shas are deduped by an external sort (bounded runs on local disk, merged),
+// its record is streamed through local files, and spill writes wait for the
+// disk once too many bytes are queued. Every buffer is charged to a Meter so
+// the outcome reports what the phase held at its peak.
+
+/** Bytes held, and the most held at once. */
+class Meter {
+  cur = 0;
+  peak = 0;
+  add(n: number): void { this.cur += n; if (this.cur > this.peak) this.peak = this.cur; }
+}
+
+/** A byte budget: take() waits for room, charge() records bytes already held and settle() waits for them to drain. */
+class Pool {
+  used = 0;
+  private waiters: Array<() => void> = [];
+  constructor(private cap: number, private meter: Meter) {}
+  async take(n: number): Promise<void> {
+    while (this.used > 0 && this.used + n > this.cap) await new Promise<void>((r) => this.waiters.push(r));
+    this.charge(n);
+  }
+  charge(n: number): void { this.used += n; this.meter.add(n); }
+  give(n: number): void {
+    this.used -= n;
+    this.meter.add(-n);
+    for (const w of this.waiters.splice(0)) w();
+  }
+  async settle(): Promise<void> {
+    while (this.used > this.cap) await new Promise<void>((r) => this.waiters.push(r));
+  }
+}
+
+const SHA = 32;
+/** Shas one volume dedups in memory before writing a sorted run to disk. */
+const RUN_SHAS = 65_536;
+/** One volume's working memory: its run, the sort's keys and order, and staging. */
+const VOLUME_BYTES = RUN_SHAS * (SHA + 8 + 4) + 2 * 65_536;
+/** Map segments being read and parsed at once, over every volume. */
+const MAP_READ_BYTES = 12 + 4096 * SHA * 2;
+const MAP_READS_BYTES = 128 * MAP_READ_BYTES;
+/** Spill bytes queued for the disk before emitters wait. */
+const SPILL_PENDING_BYTES = 16 << 20;
+/** The spill's open buffers, over every pass. */
+const SPILL_OPEN_BYTES = 8 << 20;
+/** The most one loadReach call may hold at once (it streams the record in parts). */
+export const REACH_PART_BYTES = 1 << 20;
+/** A seen-segment entry (a 64-char key in a Set). */
+const SEEN_ENTRY_BYTES = 128;
+const STAGE = 65_536;
+
+/** One volume's working memory, reused volume to volume (VOLUME_BYTES). */
+type Workspace = { buf: Buffer; keys: Float64Array; out: Uint32Array; stageA: Buffer; stageB: Buffer };
+const workspace = (): Workspace => ({
+  buf: Buffer.allocUnsafe(RUN_SHAS * SHA), keys: new Float64Array(RUN_SHAS), out: new Uint32Array(RUN_SHAS),
+  stageA: Buffer.allocUnsafe(STAGE), stageB: Buffer.allocUnsafe(STAGE),
+});
+
+/** Indices of the distinct shas in ws.buf[0, n), in sha order. */
+function sortedUnique(ws: Workspace, n: number): Uint32Array {
+  // Sort by the leading 32 bits packed above the index (exact in a double),
+  // then order the rare ties by the whole sha.
+  const { buf, out } = ws;
+  const keys = ws.keys.subarray(0, n);
+  for (let i = 0; i < n; i++) keys[i] = buf.readUInt32BE(i * SHA) * RUN_SHAS + i;
+  keys.sort();
+  let m = 0;
+  for (let j = 0; j < n;) {
+    const hi = Math.floor(keys[j]! / RUN_SHAS);
+    let e = j + 1;
+    while (e < n && Math.floor(keys[e]! / RUN_SHAS) === hi) e++;
+    if (e - j === 1) out[m++] = keys[j]! % RUN_SHAS;
+    else {
+      const g: number[] = [];
+      for (let k = j; k < e; k++) g.push(keys[k]! % RUN_SHAS);
+      g.sort((a, b) => buf.compare(buf, b * SHA, b * SHA + SHA, a * SHA, a * SHA + SHA));
+      out[m++] = g[0]!;
+      for (let k = 1; k < g.length; k++) {
+        if (buf.compare(buf, g[k - 1]! * SHA, g[k - 1]! * SHA + SHA, g[k]! * SHA, g[k]! * SHA + SHA) !== 0) out[m++] = g[k]!;
+      }
+    }
+    j = e;
+  }
+  return out.subarray(0, m);
+}
+
+/** Receives one sha at b[at, at+32); a returned promise is backpressure. */
+type Sink = (b: Buffer, at: number) => Promise<void> | undefined;
+
+/** Reads 32-byte records from a file range, a buffer at a time. */
+class Reader {
+  buf: Buffer;
+  pos = 0;
+  len = 0;
+  private constructor(private fh: FileHandle, private at: number, private end: number, buf: Buffer) { this.buf = buf; }
+  static async open(path: string, start: number, end: number, buf: Buffer): Promise<Reader> {
+    return new Reader(await open(path, 'r'), start, end, buf);
+  }
+  /** False at the end. */
+  async fill(): Promise<boolean> {
+    this.pos = 0;
+    this.len = 0;
+    while (this.len < this.buf.length && this.at < this.end) {
+      const { bytesRead } = await this.fh.read(this.buf, this.len, Math.min(this.buf.length - this.len, this.end - this.at), this.at);
+      if (!bytesRead) throw new SweepAbort('torn sweep file');
+      this.len += bytesRead;
+      this.at += bytesRead;
+    }
+    if (this.len % SHA) throw new SweepAbort('torn sweep file');
+    return this.len > 0;
+  }
+  async close(): Promise<void> { await this.fh.close(); }
+}
+
+/**
+ * One volume's reach, deduplicated in bounded memory: shas collect in a run
+ * of at most RUN_SHAS; a full run is sorted, deduped and written to disk; the
+ * runs (and an earlier record) are merged into one sorted, distinct stream.
+ * Nothing is dropped but a repeat, so the stream is exactly the set added.
+ */
+class ShaRun {
+  private n = 0;
+  private runs: Array<{ path: string; bytes: number }> = [];
+  private lock: Promise<void> = Promise.resolve();
+  constructor(private base: string, private ws: Workspace) {}
+
+  /** Adds count shas from src at `at`; calls are serialized. */
+  add(src: Buffer, at: number, count: number): Promise<void> {
+    const run = this.lock.then(async () => {
+      for (let i = 0; i < count;) {
+        if (this.n === RUN_SHAS) await this.writeRun();
+        const k = Math.min(count - i, RUN_SHAS - this.n);
+        src.copy(this.ws.buf, this.n * SHA, at + i * SHA, at + (i + k) * SHA);
+        this.n += k;
+        i += k;
+      }
+    });
+    this.lock = run.catch(() => {});
+    return run;
+  }
+  addHex(shas: string[]): Promise<void> {
+    if (!shas.length) return Promise.resolve();
+    const b = Buffer.allocUnsafe(shas.length * SHA);
+    shas.forEach((s, i) => { if (s.length !== 64 || b.write(s, i * SHA, SHA, 'hex') !== SHA) throw new SweepAbort(`malformed sha ${s}`); });
+    return this.add(b, 0, shas.length);
+  }
+  private async writeRun(): Promise<void> {
+    const order = sortedUnique(this.ws, this.n);
+    const path = `${this.base}-r${this.runs.length}`;
+    const fh = await open(path, 'w');
+    try {
+      const stage = this.ws.stageA;
+      let o = 0;
+      for (let j = 0; j < order.length; j++) {
+        this.ws.buf.copy(stage, o, order[j]! * SHA, order[j]! * SHA + SHA);
+        o += SHA;
+        if (o === STAGE) { await fh.write(stage, 0, o); o = 0; }
+      }
+      if (o) await fh.write(stage, 0, o);
+    } finally { await fh.close(); }
+    this.runs.push({ path, bytes: order.length * SHA });
+    this.n = 0;
+  }
+  /** Frees the run and removes its files. */
+  async dispose(): Promise<void> {
+    await this.lock;
+    for (const r of this.runs) await rm(r.path, { force: true }).catch(() => {});
+    this.runs = [];
+  }
+
+  /**
+   * Every distinct sha added (plus the records in `extra`, a file range), to
+   * sink, in sha order. Returns how many.
+   */
+  async drain(sink: Sink, extra?: { path: string; start: number; end: number }): Promise<number> {
+    await this.lock;
+    let count = 0;
+    if (!this.runs.length && !extra) {
+      for (const i of sortedUnique(this.ws, this.n)) {
+        count++;
+        const w = sink(this.ws.buf, i * SHA);
+        if (w) await w;
+      }
+      return count;
+    }
+    if (this.n) await this.writeRun();
+    const inputs = this.runs.map((r) => ({ path: r.path, start: 0, end: r.bytes }));
+    if (extra) inputs.push(extra);
+    // The merge's buffers are slices of the run's (a volume never needs
+    // more than 2,048 runs: 134M distinct shas).
+    const size = Math.floor(RUN_SHAS / inputs.length) * SHA;
+    if (size < SHA) throw new SweepAbort(`a volume's reach needs ${inputs.length} runs`);
+    const readers: Reader[] = [];
+    try {
+      for (const [i, x] of inputs.entries()) readers.push(await Reader.open(x.path, x.start, x.end, this.ws.buf.subarray(i * size, (i + 1) * size)));
+      const heap: Reader[] = [];
+      const less = (a: Reader, b: Reader) => a.buf.compare(b.buf, b.pos, b.pos + SHA, a.pos, a.pos + SHA) < 0;
+      const up = (i: number) => {
+        while (i > 0) {
+          const p = (i - 1) >> 1;
+          if (!less(heap[i]!, heap[p]!)) break;
+          [heap[i], heap[p]] = [heap[p]!, heap[i]!];
+          i = p;
+        }
+      };
+      const down = (i: number) => {
+        for (;;) {
+          const l = 2 * i + 1, r = l + 1;
+          let m = i;
+          if (l < heap.length && less(heap[l]!, heap[m]!)) m = l;
+          if (r < heap.length && less(heap[r]!, heap[m]!)) m = r;
+          if (m === i) return;
+          [heap[i], heap[m]] = [heap[m]!, heap[i]!];
+          i = m;
+        }
+      };
+      for (const r of readers) if (await r.fill()) { heap.push(r); up(heap.length - 1); }
+      const last = Buffer.allocUnsafe(SHA);
+      let have = false;
+      while (heap.length) {
+        const r = heap[0]!;
+        if (!have || r.buf.compare(last, 0, SHA, r.pos, r.pos + SHA) !== 0) {
+          r.buf.copy(last, 0, r.pos, r.pos + SHA);
+          have = true;
+          count++;
+          const w = sink(last, 0);
+          if (w) await w;
+        }
+        r.pos += SHA;
+        if (r.pos === r.len && !(await r.fill())) {
+          heap[0] = heap[heap.length - 1]!;
+          heap.pop();
+        }
+        if (heap.length) down(0);
+      }
+    } finally {
+      for (const r of readers) await r.close().catch(() => {});
+    }
+    return count;
+  }
+}
+
 // ── a volume's recorded reach ─────────────────────────────────────────────
-// "PTVR" u16 version, u16 0 | u32 roots, 16 bytes each | u32 shas, 32 bytes
-// each | sha256 of everything before it.
+// "PTVR" u16 version 2, u16 0 | u32 roots, 16 bytes each | the distinct shas,
+// 32 bytes each, in sha order | u32 count | sha256 of everything before it.
+// Written and read as a stream, so a record is never held whole.
 
 const REACH_MAGIC = 0x52565450; // "PTVR" little endian
+const REACH_VERSION = 2;
 
 /** A root's identity: its keys and, when known, the shas of its content. */
 export function rootId(r: SweepRoot): string {
   return createHash('sha256').update(`${r.imageKey}\0${r.indexKey}\0${r.imageSha ?? ''}\0${r.indexSha ?? ''}`).digest('hex').slice(0, 32);
 }
 
-export function encodeReach(roots: string[], shas: Iterable<string>): Uint8Array {
-  const list = [...shas];
-  const body = Buffer.alloc(12 + roots.length * 16 + 4 + list.length * 32 + 32);
-  body.writeUInt32LE(REACH_MAGIC, 0);
-  body.writeUInt16LE(1, 4);
-  body.writeUInt32LE(roots.length, 8);
-  let o = 12;
-  for (const r of roots) { body.write(r, o, 16, 'hex'); o += 16; }
-  body.writeUInt32LE(list.length, o); o += 4;
-  for (const s of list) { if (s.length !== 64 || body.write(s, o, 32, 'hex') !== 32) throw new SweepAbort(`malformed sha ${s}`); o += 32; }
-  createHash('sha256').update(body.subarray(0, o)).digest().copy(body, o);
-  return new Uint8Array(body.buffer, body.byteOffset, o + 32);
+/** Writes a record to a local file, a sha at a time. */
+class ReachWriter {
+  private hash = createHash('sha256');
+  private o = 0;
+  private n = 0;
+  private constructor(private fh: FileHandle, private stage: Buffer) {}
+  static async open(path: string, roots: string[], stage: Buffer): Promise<ReachWriter> {
+    const w = new ReachWriter(await open(path, 'w'), stage);
+    const head = Buffer.alloc(12 + roots.length * 16);
+    head.writeUInt32LE(REACH_MAGIC, 0);
+    head.writeUInt16LE(REACH_VERSION, 4);
+    head.writeUInt32LE(roots.length, 8);
+    roots.forEach((r, i) => head.write(r, 12 + i * 16, 16, 'hex'));
+    w.hash.update(head);
+    await w.fh.write(head);
+    return w;
+  }
+  push(b: Buffer, at: number): Promise<void> | undefined {
+    b.copy(this.stage, this.o, at, at + SHA);
+    this.o += SHA;
+    this.n++;
+    return this.o === STAGE ? this.flush() : undefined;
+  }
+  private async flush(): Promise<void> {
+    const d = this.stage.subarray(0, this.o);
+    this.hash.update(d);
+    await this.fh.write(d);
+    this.o = 0;
+  }
+  async finish(): Promise<void> {
+    try {
+      if (this.o) await this.flush();
+      const tail = Buffer.alloc(4);
+      tail.writeUInt32LE(this.n, 0);
+      this.hash.update(tail);
+      await this.fh.write(Buffer.concat([tail, this.hash.digest()]));
+    } finally { await this.fh.close(); }
+  }
+  async abandon(): Promise<void> { await this.fh.close().catch(() => {}); }
 }
 
-/** The roots and raw 32-byte shas of a record, or null when it is not a whole, valid one. */
-export function decodeReach(raw: Uint8Array): { roots: Set<string>; shas: Buffer; n: number } | null {
-  const b = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-  if (b.length < 12 + 4 + 32 || b.readUInt32LE(0) !== REACH_MAGIC || b.readUInt16LE(4) !== 1) return null;
-  const nr = b.readUInt32LE(8);
-  let o = 12 + nr * 16;
-  if (o + 4 + 32 > b.length) return null;
-  const n = b.readUInt32LE(o); o += 4;
-  if (o + n * 32 + 32 !== b.length) return null;
-  const want = createHash('sha256').update(b.subarray(0, o + n * 32)).digest();
-  if (!want.equals(b.subarray(o + n * 32))) return null;
-  const roots = new Set<string>();
-  for (let i = 0; i < nr; i++) roots.add(b.toString('hex', 12 + i * 16, 28 + i * 16));
-  return { roots, shas: b.subarray(o, o + n * 32), n };
+/** A local record's roots and the byte range of its shas, or null when it is not a whole, valid one. */
+async function checkReach(path: string, buf: Buffer): Promise<{ roots: Set<string>; start: number; end: number; n: number } | null> {
+  const fh = await open(path, 'r');
+  try {
+    const size = (await fh.stat()).size;
+    const head = Buffer.alloc(12);
+    if (size < 12 + 36 || (await fh.read(head, 0, 12, 0)).bytesRead !== 12) return null;
+    if (head.readUInt32LE(0) !== REACH_MAGIC || head.readUInt16LE(4) !== REACH_VERSION) return null;
+    const nr = head.readUInt32LE(8);
+    const start = 12 + nr * 16;
+    const end = size - 36;
+    if (end < start || (end - start) % SHA) return null;
+    const tail = Buffer.alloc(36);
+    if ((await fh.read(tail, 0, 36, end)).bytesRead !== 36) return null;
+    const n = tail.readUInt32LE(0);
+    if (n * SHA !== end - start) return null;
+    const hash = createHash('sha256');
+    let ids: Buffer | null = null;
+    for (let at = 0; at < size - 32;) {
+      const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, size - 32 - at), at);
+      if (!bytesRead) return null;
+      hash.update(buf.subarray(0, bytesRead));
+      at += bytesRead;
+    }
+    if (!hash.digest().equals(tail.subarray(4))) return null;
+    ids = Buffer.alloc(nr * 16);
+    if (nr && (await fh.read(ids, 0, nr * 16, 12)).bytesRead !== nr * 16) return null;
+    const roots = new Set<string>();
+    for (let i = 0; i < nr; i++) roots.add(ids.toString('hex', i * 16, i * 16 + 16));
+    return { roots, start, end, n };
+  } finally { await fh.close(); }
 }
 
 // ── the per-pass spill ────────────────────────────────────────────────────
@@ -228,37 +531,50 @@ class Spill {
   private off: number[] = [];
   private chain: Promise<void>[] = [];
   private files: string[] = [];
-  private constructor(private dir: string) {}
-  static async open(passes: number, base?: string): Promise<Spill> {
-    const s = new Spill(await mkdtemp(join(base ?? tmpdir(), 'pt-vol-sweep-')));
+  private size = CHUNK;
+  /** Written buffers, reused: the spill allocates nothing once it is warm. */
+  private spare: Buffer[] = [];
+  private constructor(readonly dir: string, private pending: Pool, private meter: Meter) {}
+  static async open(passes: number, pending: Pool, meter: Meter, base?: string): Promise<Spill> {
+    const s = new Spill(await mkdtemp(join(base ?? tmpdir(), 'pt-vol-sweep-')), pending, meter);
+    // Every pass has a buffer open at once: they share SPILL_OPEN_BYTES.
+    s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / passes / REC) * REC));
     for (let p = 0; p < passes; p++) {
       s.files.push(join(s.dir, `pass-${p}`));
       await writeFile(s.files[p]!, '');
-      s.cur.push(Buffer.allocUnsafe(CHUNK));
+      s.cur.push(Buffer.allocUnsafe(s.size));
       s.off.push(0);
       s.chain.push(Promise.resolve());
     }
+    meter.add(passes * s.size);
     return s;
   }
-  add(p: number, owner: number, src: Buffer, at: number): void {
-    if (this.off[p]! + REC > CHUNK) this.flush(p);
+  /** A returned promise means too much is queued for the disk: await it before adding more. */
+  add(p: number, owner: number, src: Buffer, at: number): Promise<void> | undefined {
     const b = this.cur[p]!;
     b.writeUInt32LE(owner, this.off[p]!);
-    src.copy(b, this.off[p]! + 4, at, at + 32);
+    src.copy(b, this.off[p]! + 4, at, at + SHA);
     this.off[p]! += REC;
+    return this.off[p] === this.size ? this.flush(p) : undefined;
   }
-  private flush(p: number): void {
+  private flush(p: number): Promise<void> | undefined {
     if (!this.off[p]) return;
-    const data = this.cur[p]!.subarray(0, this.off[p]);
-    this.cur[p] = Buffer.allocUnsafe(CHUNK);
+    const full = this.cur[p]!;
+    const data = full.subarray(0, this.off[p]);
+    const n = this.size;
+    this.cur[p] = this.spare.pop() ?? Buffer.allocUnsafe(n);
     this.off[p] = 0;
-    this.chain[p] = this.chain[p]!.then(() => appendFile(this.files[p]!, data));
+    this.pending.charge(n);
+    this.chain[p] = this.chain[p]!.then(() => appendFile(this.files[p]!, data)).finally(() => { this.spare.push(full); this.pending.give(n); });
     this.chain[p]!.catch(() => {}); // surfaced by seal()
+    return this.pending.settle();
   }
   async seal(): Promise<void> {
     for (let p = 0; p < this.files.length; p++) this.flush(p);
     await Promise.all(this.chain);
+    if (this.cur.length) this.meter.add(-this.cur.length * this.size);
     this.cur = [];
+    this.spare = [];
   }
   async *read(p: number): AsyncGenerator<Buffer> {
     const fh = await open(this.files[p]!, 'r');
@@ -284,7 +600,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const plen = prefixes[0]!.length;
   const perPass = Math.max(1, Math.min(nShards, opts.shardsPerPass ?? DEFAULT_SHARDS_PER_PASS));
   const par = opts.parallel ?? 32;
-  const cache = new MapCache(opts.mapCacheShas ?? DEFAULT_MAP_CACHE_SHAS);
+  const meter = new Meter();
+  const cache = new MapCache<Buffer>(opts.mapCacheShas ?? DEFAULT_MAP_CACHE_SHAS, (b) => b.length / SHA, (d) => meter.add(d * SHA));
   const alive = opts.alive ?? (() => {});
 
   // Resume an unfinished run at its own clock: judged by a later `now`, the
@@ -321,111 +638,157 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const shardOfRaw = (b: Buffer, at: number) => plen === 0 ? 0 : plen === 1 ? b[at]! >> 4 : b[at]!;
 
   let peakLive = 0;
+  let peakReachBytes = 0;
   let mapReads = 0;
   let rootReads = 0;
   let reachHits = 0;
   if (!passes.length) {
     await saving;
-    return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, mapReads, rootReads, reachHits };
+    return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: 0, peakReachBytes: 0, mapReads, rootReads, reachHits };
   }
 
-  const spill = await Spill.open(passes.length, opts.tmpDir);
+  const volParallel = Math.max(1, opts.volumeParallel ?? 8);
+  const volumesPool = new Pool(volParallel * VOLUME_BYTES, meter);
+  const spare: Workspace[] = [];
+  const ioPool = new Pool(MAP_READS_BYTES, meter);
+  const spill = await Spill.open(passes.length, new Pool(SPILL_PENDING_BYTES, meter), meter, opts.tmpDir);
   try {
     // 1. Every sha every retained root reaches, once, into the spill of its
     //    pass. Owner: the index of the volume (live) or NONE (a deleted
     //    volume or held metadata: live, but billed to nobody).
     const ages: string[] = [];
     const ids: string[] = [];
-    const emitRaw = (owner: number, raw: Buffer, n: number) => {
-      for (let i = 0; i < n; i++) {
-        const p = passOf[shardOfRaw(raw, i * 32)]!;
-        if (p >= 0) spill.add(p, owner, raw, i * 32);
-      }
-    };
-    const tmp = Buffer.alloc(32);
-    const emitHex = (owner: number, sha: string) => {
-      if (sha.length !== 64 || tmp.write(sha, 0, 32, 'hex') !== 32) throw new SweepAbort(`malformed sha ${sha}`);
-      const p = passOf[shardOfRaw(tmp, 0)]!;
-      if (p >= 0) spill.add(p, owner, tmp, 0);
+    const toSpill = (owner: number): Sink => (b, at) => {
+      const p = passOf[shardOfRaw(b, at)]!;
+      return p >= 0 ? spill.add(p, owner, b, at) : undefined;
     };
     let rootsSeen = 0;
     let reached = 0;
+    let seq = 0;
     const missing = { n: 0 };
-    const readMap = async (sha: string): Promise<string[] | null> => {
+    const readMap = async (sha: string): Promise<Buffer | null> => {
       const hit = cache.get(sha);
       if (hit) return hit;
       mapReads++;
-      const shas = await io.readMap(sha);
-      if (shas) cache.set(sha, shas);
+      const got = await io.readMap(sha);
+      if (!got) return null;
+      let shas: Buffer;
+      if (Array.isArray(got)) {
+        shas = Buffer.allocUnsafe(got.length * SHA);
+        got.forEach((s, i) => { if (s.length !== 64 || shas.write(s, i * SHA, SHA, 'hex') !== SHA) throw new SweepAbort(`malformed sha ${s}`); });
+      } else {
+        if (got.length % SHA) throw new SweepAbort(`maps/${sha} is torn`);
+        shas = Buffer.from(got.buffer, got.byteOffset, got.byteLength);
+      }
+      cache.set(sha, shas);
       return shas;
     };
-    /** What `roots` of `v` reach, walked. Strict for a live volume; a deleted one's losses are counted. */
-    const walkRoots = async (v: SweepVolume, roots: SweepRoot[], into: Set<string>): Promise<boolean> => {
-      let whole = true;
+    /** Adds what `roots` of `v` reach to `into`. Strict for a live volume; a deleted one's losses are counted. */
+    const walkRoots = async (v: SweepVolume, roots: SweepRoot[], into: ShaRun): Promise<void> => {
       const seenMaps = new Set<string>();
       const walk = async (r: SweepRoot) => {
         rootReads++;
         const root = await io.readRoot(r);
         if (!root) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
-        for (const p of root.pages) into.add(p);
         const segs: string[] = [];
+        const named: string[] = [...root.pages];
         for (const seg of root.segments) {
           if (!seg) continue;
-          into.add(seg);
+          named.push(seg);
           if (seenMaps.has(seg)) continue;
           seenMaps.add(seg);
+          meter.add(SEEN_ENTRY_BYTES);
           segs.push(seg);
         }
+        await into.addHex(named);
         await eachLimit(segs, par, async (seg) => {
-          const blocks = await readMap(seg);
-          if (!blocks) {
-            if (!v.deleted) throw new SweepAbort(`maps/${seg} is referenced but missing`);
-            missing.n++;
-            whole = false;
-            return;
-          }
-          for (const b of blocks) into.add(b);
+          await ioPool.take(MAP_READ_BYTES);
+          try {
+            const blocks = await readMap(seg);
+            if (!blocks) {
+              if (!v.deleted) throw new SweepAbort(`maps/${seg} is referenced but missing`);
+              missing.n++;
+              return;
+            }
+            await into.add(blocks, 0, blocks.length / SHA);
+          } finally { ioPool.give(MAP_READ_BYTES); }
         });
       };
-      // A deleted volume's roots are kept only through the trash window and
-      // nothing live depends on them: one missing or torn must not stop the
-      // org's reclamation. What a live volume shares with it is protected by
-      // that volume's own walk.
-      await eachLimit(roots, par, v.deleted ? async (r) => { try { await walk(r); } catch { missing.n++; whole = false; } } : walk);
-      return whole;
+      try {
+        // A deleted volume's roots are kept only through the trash window and
+        // nothing live depends on them: one missing or torn must not stop the
+        // org's reclamation. What a live volume shares with it is protected by
+        // that volume's own walk.
+        await eachLimit(roots, par, v.deleted ? async (r) => { try { await walk(r); } catch { missing.n++; } } : walk);
+      } finally { meter.add(-seenMaps.size * SEEN_ENTRY_BYTES); }
     };
     const reach = async (v: SweepVolume, owner: number) => {
       alive();
       const roots = await io.roots(v);
       rootsSeen += roots.length;
-      if (v.deleted) {
-        const shas = new Set<string>();
-        await walkRoots(v, roots, shas);
-        for (const s of shas) emitHex(owner, s);
-        reached += shas.size;
-        if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
-        return;
+      const base = join(spill.dir, `v${seq++}`);
+      // The volume's working memory, held until its reach is in the spill.
+      await volumesPool.take(VOLUME_BYTES);
+      const ws = spare.pop() ?? workspace();
+      const into = new ShaRun(base, ws);
+      try {
+        if (v.deleted) {
+          await walkRoots(v, roots, into);
+          reached += await into.drain(toSpill(owner));
+          if (!opts.dryRun) await io.dropReach?.(v).catch(() => {});
+          return;
+        }
+        const rids = roots.map(rootId);
+        const cur = new Set(rids);
+        let rec: Awaited<ReturnType<typeof checkReach>> = null;
+        if (io.loadReach) {
+          await ioPool.take(REACH_PART_BYTES);
+          let got = false;
+          // A record is a cache: one that cannot be read is a walk, not an abort.
+          try { got = await io.loadReach(v, `${base}-old`).catch(() => false); } finally { ioPool.give(REACH_PART_BYTES); }
+          if (got) rec = await checkReach(`${base}-old`, ws.stageB);
+        }
+        const usable = rec !== null && [...rec.roots].every((r) => cur.has(r));
+        if (usable && rec!.roots.size === cur.size) {
+          // Unchanged: the record is the reach, streamed straight to the spill.
+          reachHits++;
+          const r = await Reader.open(`${base}-old`, rec!.start, rec!.end, ws.stageB);
+          const sink = toSpill(owner);
+          try {
+            while (await r.fill()) {
+              for (let at = 0; at < r.len; at += SHA) { const w = sink(r.buf, at); if (w) await w; }
+            }
+          } finally { await r.close(); }
+          reached += rec!.n;
+          return;
+        }
+        // Gained roots only: walk the new ones and merge in the record. Lost
+        // any (or no usable record): walk them all.
+        await walkRoots(v, usable ? roots.filter((_, i) => !rec!.roots.has(rids[i]!)) : roots, into);
+        const save = !opts.dryRun && io.saveReach ? await ReachWriter.open(`${base}-new`, [...cur], ws.stageB) : null;
+        const spillSink = toSpill(owner);
+        const sink: Sink = save
+          ? (b, at) => {
+            const a = save.push(b, at);
+            const s = spillSink(b, at);
+            return a && s ? Promise.all([a, s]).then(() => {}) : (a ?? s);
+          }
+          : spillSink;
+        try {
+          reached += await into.drain(sink, usable ? { path: `${base}-old`, start: rec!.start, end: rec!.end } : undefined);
+        } catch (e) { await save?.abandon(); throw e; }
+        if (save) {
+          await save.finish();
+          // A record is a cache: failing to write one only costs the next run a walk.
+          await io.saveReach!(v, `${base}-new`).catch(() => {});
+        }
+      } finally {
+        await into.dispose();
+        spare.push(ws);
+        volumesPool.give(VOLUME_BYTES);
+        await rm(`${base}-old`, { force: true }).catch(() => {});
+        await rm(`${base}-new`, { force: true }).catch(() => {});
       }
-      const rids = roots.map(rootId);
-      const cur = new Set(rids);
-      const raw = io.loadReach ? await io.loadReach(v) : null;
-      const rec = raw ? decodeReach(raw) : null;
-      const usable = rec !== null && [...rec.roots].every((r) => cur.has(r));
-      if (usable && rec!.roots.size === cur.size) {
-        reachHits++;
-        emitRaw(owner, rec!.shas, rec!.n);
-        reached += rec!.n;
-        return;
-      }
-      // Gained roots only: walk the new ones on top of the record. Lost any
-      // (or no usable record): walk them all.
-      const shas = new Set<string>();
-      if (usable) for (let i = 0; i < rec!.n; i++) shas.add(rec!.shas.toString('hex', i * 32, i * 32 + 32));
-      await walkRoots(v, usable ? roots.filter((_, i) => !rec!.roots.has(rids[i]!)) : roots, shas);
-      for (const s of shas) emitHex(owner, s);
-      reached += shas.size;
-      // A record is a cache: failing to write one only costs the next run a walk.
-      if (!opts.dryRun && io.saveReach) await io.saveReach(v, encodeReach([...cur], shas)).catch(() => {});
     };
     for await (const page of io.volumes()) {
       const owners = page.map((v) => {
@@ -434,12 +797,20 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         ids.push(v.id);
         return ids.length - 1;
       });
-      await eachLimit(page.map((v, i) => ({ v, owner: owners[i]! })), opts.volumeParallel ?? 8, ({ v, owner }) => reach(v, owner));
+      await eachLimit(page.map((v, i) => ({ v, owner: owners[i]! })), volParallel, ({ v, owner }) => reach(v, owner));
     }
-    for (const s of await io.held()) { reached++; emitHex(NONE, s); }
+    const heldSink = toSpill(NONE);
+    const one = Buffer.allocUnsafe(SHA);
+    for (const s of await io.held()) {
+      if (s.length !== 64 || one.write(s, 0, SHA, 'hex') !== SHA) throw new SweepAbort(`malformed sha ${s}`);
+      reached++;
+      const w = heldSink(one, 0);
+      if (w) await w;
+    }
     if (!reached && rootsSeen) throw new SweepAbort('empty live set while retained commits exist');
     if (!resumed) counters.deletedMissing = missing.n;
     await spill.seal();
+    peakReachBytes = meter.peak;
 
     for (let pi = 0; pi < passes.length; pi++) {
       if (pi > 0 && opts.deadline !== undefined && Date.now() > opts.deadline) break;
@@ -540,7 +911,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     await spill.close().catch(() => {});
   }
   await saving;
-  return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, mapReads, rootReads, reachHits };
+  return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, rootReads, reachHits };
 }
 
 /**
