@@ -1285,7 +1285,7 @@ export interface components {
             size_limit_bytes: number;
             /** @description Bytes used by files at the head. */
             logical_bytes?: number;
-            /** @description Stored bytes billed to this volume, refreshed hourly. */
+            /** @description Stored bytes billed to this volume, sampled daily. */
             unique_bytes?: number;
             file_count?: number;
             region?: string | null;

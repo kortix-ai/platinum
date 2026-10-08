@@ -175,7 +175,7 @@ class Volume(BaseModel):
     head_commit_id: str | None
     size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
     logical_bytes: int | None = Field(None, description='Bytes used by files at the head.')
-    unique_bytes: int | None = Field(None, description='Stored bytes billed to this volume, refreshed hourly.')
+    unique_bytes: int | None = Field(None, description='Stored bytes billed to this volume, sampled daily.')
     file_count: int | None = None
     region: str | None = None
     forked_from: ForkedFrom | None = None
