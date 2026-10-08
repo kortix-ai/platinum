@@ -1,10 +1,12 @@
 package regionalcache
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,4 +95,47 @@ func TestChunkClassTravelsFromHostToNodeAndSurvivesRestart(t *testing.T) {
 	ts.Close()
 	time.Sleep(10 * time.Millisecond)
 	check("after restart", open().ClassStats())
+}
+
+// A template PUT that arrives while a fill of the same object is in flight
+// waits for the fill and must still leave the object a template.
+func TestConcurrentStrongerPutWaitingOnFillKeepsItsClass(t *testing.T) {
+	body := []byte("template block")
+	sha := storeTestSHA(body)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var verifies atomic.Int32
+	verify := func(ctx context.Context, got string, encoded []byte) error {
+		if verifies.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return rawVerifier(ctx, got, encoded)
+	}
+	s, err := NewStore(StoreConfig{Root: t.TempDir(), CapacityBytes: 1 << 20, MaxObjectBytes: 4096, HighWatermark: 0.9, LowWatermark: 0.5}, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	leader := make(chan error, 1)
+	go func() { _, _, err := s.PutClass(ctx, sha, bytes.NewReader(body), chunkclass.Fill); leader <- err }()
+	<-entered
+	follower := make(chan error, 1)
+	go func() { _, _, err := s.PutClass(ctx, sha, bytes.NewReader(body), chunkclass.Template); follower <- err }()
+	time.Sleep(100 * time.Millisecond) // the template PUT is now waiting on the fill
+	close(release)
+	if err := <-leader; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-follower; err != nil {
+		t.Fatal(err)
+	}
+	if n := verifies.Load(); n != 1 {
+		t.Fatalf("verify ran %d times: the template PUT did not wait on the fill", n)
+	}
+	s.mu.Lock()
+	got := chunkclass.Name(int(s.entries[sha].class))
+	s.mu.Unlock()
+	if got != chunkclass.Template {
+		t.Fatalf("class after a template PUT waited on a fill = %q, want %q", got, chunkclass.Template)
+	}
 }

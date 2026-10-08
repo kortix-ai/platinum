@@ -760,6 +760,15 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 		s.mu.Unlock()
 		select {
 		case <-call.done:
+			if call.err == nil {
+				// The leader published under its own class. This caller's
+				// class still counts: the stronger of the two wins.
+				s.mu.Lock()
+				if e, ok := s.entries[sha]; ok && chunkclass.Strength(chunkclass.Name(int(classIdx))) > chunkclass.Strength(chunkclass.Name(int(e.class))) {
+					s.reclassLocked(sha, e, classIdx)
+				}
+				s.mu.Unlock()
+			}
 			return false, call.size, call.err
 		case <-ctx.Done():
 			return false, 0, ctx.Err()
