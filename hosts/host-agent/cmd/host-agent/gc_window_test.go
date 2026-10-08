@@ -5,28 +5,11 @@ import (
 	"time"
 )
 
-// The orphan sweep's age window shrinks only under disk pressure (gc.go).
-func TestCasGCSafetyWindowShrinksOnlyUnderDiskPressure(t *testing.T) {
-	if got := casGCSafetyWindowFor(60, true); got != 24*time.Hour {
-		t.Fatalf("a healthy disk keeps the day-long window, got %s", got)
-	}
-	if got := casGCSafetyWindowFor(74, true); got != 24*time.Hour {
-		t.Fatalf("below early reclaim keeps the day-long window, got %s", got)
-	}
-	if got := casGCSafetyWindowFor(75, true); got != 2*time.Hour {
-		t.Fatalf("early reclaim uses the two-hour window before emergency pressure, got %s", got)
-	}
-	if got := casGCSafetyWindowFor(96, true); got != 2*time.Hour {
-		t.Fatalf("under pressure the window is two hours, got %s", got)
-	}
-	if got := casGCSafetyWindowFor(0, false); got != 24*time.Hour {
-		t.Fatal("an unreadable disk usage must fail safe to the day-long window")
-	}
-	if got := casGCSafetyWindowFor(96, false); got != 24*time.Hour {
-		t.Fatal("an invalid high reading must not shorten the safety window")
-	}
-	if casGCSafetyWindowUnderPressure < 4*30*time.Minute {
-		t.Fatal("the pressured window must stay well above a push's 30-minute deadline")
+// The orphan window must outlast a push's 30-minute deadline, or a chunk primed
+// before its manifest is published is swept and refetched (gc.go).
+func TestCasGCSafetyWindowOutlastsAPush(t *testing.T) {
+	if casGCSafetyWindow < 4*30*time.Minute {
+		t.Fatalf("the orphan window must stay well above a push's 30-minute deadline, got %s", casGCSafetyWindow)
 	}
 }
 
