@@ -398,3 +398,18 @@ dbTest('an invoice-mode charge Stripe collected is granted even when the mirror 
   expect(stripeState.voided).toHaveLength(0);
   expect(await suspendedOf(org)).toBe(false);
 });
+
+dbTest('a 409 idempotency_key_in_use on the charge holds the slot instead of suspending', async () => {
+  reset();
+  const e: any = new Error('There is currently another in-progress request using this Idempotent Key');
+  e.type = 'StripeInvalidRequestError'; e.code = 'idempotency_key_in_use'; e.statusCode = 409;
+  e.raw = { type: 'invalid_request_error', code: 'idempotency_key_in_use' };
+  stripeState.piCreateThrow = e;
+  const { org } = await armedOrg(1 * M);
+
+  await sweepAutoTopups();
+
+  const [a] = (await pg!`SELECT state FROM topup_attempts WHERE org_id = ${org}`) as any[];
+  expect(a.state).toBe('processing');
+  expect(await suspendedOf(org)).toBe(false);
+});

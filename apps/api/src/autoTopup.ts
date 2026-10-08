@@ -947,7 +947,13 @@ async function handleChargeError(orgId: string, attemptId: string, cardId: strin
   // FRESH Stripe idempotency key, which Stripe cannot collapse: the customer paid
   // twice for one top-up. Keep the slot claimed and let the reaper settle it
   // against Stripe. Holding a slot is recoverable; double-charging is not.
-  if (type === 'StripeConnectionError' || type === 'StripeAPIError' || code === 'lock_timeout') {
+  //
+  // A 409 on the attempt's own idempotency key is the same case: another request
+  // under that key (the SDK's own retry of a call that timed out) is still in
+  // progress at Stripe and may yet charge. It arrives as an invalid request, which
+  // the decline policy would otherwise treat as our misconfiguration and suspend.
+  if (type === 'StripeConnectionError' || type === 'StripeAPIError' || code === 'lock_timeout'
+      || type === 'StripeIdempotencyError' || code === 'idempotency_key_in_use' || code === 'idempotency_error') {
     await db.execute(sql`
       UPDATE topup_attempts
          SET state = 'processing',
