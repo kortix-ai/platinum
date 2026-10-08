@@ -359,6 +359,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	}
 
 	refs.UploadedAtUnix = time.Now().Unix()
+	if memManifest != nil && rootManifest != nil {
+		rememberUploadedChunks(refs.Generation, memManifest.Chunks, rootManifest.Chunks)
+	}
 	log.Printf("[host-agent] sandbox %s snap → S3 elapsed=%dms rootfs=%dB mem=%dB sidecar=%dB",
 		sandboxID, time.Since(t0).Milliseconds(),
 		refs.RootfsSizeBytes, refs.MemSizeBytes, refs.SidecarSizeBytes)

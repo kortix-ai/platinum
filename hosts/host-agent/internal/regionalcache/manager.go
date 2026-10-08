@@ -420,7 +420,22 @@ func addMetrics(a, b Metrics) Metrics {
 		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
 		RunnerUpHits: a.RunnerUpHits + b.RunnerUpHits, ReadRepairs: a.ReadRepairs + b.ReadRepairs,
 		FillsRedirected: a.FillsRedirected + b.FillsRedirected,
+		SecondCopies:    a.SecondCopies + b.SecondCopies, SecondCopyErrors: a.SecondCopyErrors + b.SecondCopyErrors,
 	}
+}
+
+// Cold is Client.Cold on the selected client.
+func (m *Manager) Cold(ctx context.Context, shas []string) (int, error) {
+	if m == nil {
+		return 0, ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return 0, ErrDisabled
+	}
+	return c.Cold(ctx, shas)
 }
 func (m *Manager) Close() {
 	if m == nil {

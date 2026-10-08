@@ -1726,6 +1726,7 @@ func heartbeatLoop(ctx context.Context) {
 					"corruptions":     m.Corruptions, "slowResponses": m.SlowResponses,
 					"runnerUpHits": m.RunnerUpHits, "readRepairs": m.ReadRepairs,
 					"fillsRedirected": m.FillsRedirected,
+					"secondCopies":    m.SecondCopies, "secondCopyErrors": m.SecondCopyErrors,
 				}
 			}
 			// Org-secret DELIVERY capability. Every beat, because this is the
