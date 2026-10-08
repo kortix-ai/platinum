@@ -1537,9 +1537,22 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // The stored-bytes budget sums the bytes plans and writes have reserved.
   pendingIdx: index('volume_commit_intents_pending_idx').on(t.orgId, t.volumeId).where(sql`${t.pendingBytes} > 0`),
   orgActiveIdx: index('volume_commit_intents_org_active_idx').on(t.orgId, t.createdAt).where(sql`${t.state} = 'active'`),
+  // Upload plans that ended without a commit hold their reservation for 48 h:
+  // the budget reads that window, not every finished intent of the org.
+  uploadHeldIdx: index('volume_commit_intents_upload_held_idx').on(t.orgId, sql`COALESCE(${t.finishedAt}, ${t.leaseExpiresAt})`)
+    .where(sql`${t.uploadId} is not null and ${t.state} <> 'done' and ${t.pendingBytes} > 0`),
   commitIdx: index('volume_commit_intents_commit_idx').on(t.commitId),
   finishedIdx: index('volume_commit_intents_finished_idx').on(t.finishedAt).where(sql`${t.state} <> 'active'`),
 }));
+
+// Sum of unique_bytes over each org's live v1 volumes (driver vold, not
+// deleted, not a root volume), kept by statement triggers on volumes (0124):
+// the stored-bytes budget reads one row instead of summing the org under its
+// per-org lock on every file write.
+export const volumeOrgUsage = pgTable('volume_org_usage', {
+  orgId: text('org_id').primaryKey(),
+  uniqueBytes: bigint('unique_bytes', { mode: 'number' }).notNull().default(0),
+});
 
 // FIFO of side commits waiting to be folded into the head, one actor per volume.
 export const volumeMergeJobs = pgTable('volume_merge_jobs', {

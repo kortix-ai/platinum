@@ -567,9 +567,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0123 (volumes (org_id, id) index for the list's id paging):
   // 1791415652894.
   //
+  // Moved for 0124 (volume_org_usage, the trigger-kept per-org sum of
+  // unique_bytes the stored-bytes budget reads): 1791416526844.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791415652894);
+  expect(finalMigration.folderMillis).toBe(1791416526844);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

@@ -6,7 +6,7 @@
 // storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
 // NOT NULL holds; max_bytes is the real cap.
 
-import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
 import { cfgNumber, K, volLimits } from '../config';
@@ -511,9 +511,18 @@ export async function restorableCommit(vol: VolumeRecord, c: CommitRecord): Prom
  * plan reserves only the blocks the store lacked when it was planned, and a
  * cancelled or refused one only what it really stored (vol/files.ts).
  */
-const PENDING_RESERVED = sql`pending_bytes > 0 AND (
-      (state = 'active' AND lease_expires_at > now())
-   OR (upload_id IS NOT NULL AND state <> 'done' AND COALESCE(finished_at, lease_expires_at) > now() - interval '48 hours'))`;
+function pendingReserved(scope: SQL) {
+  // Two sums, each over an index that holds only rows it can count (open
+  // intents; upload plans not done), instead of one over every intent with
+  // bytes the org ever had: finished ones stay for weeks. A row counts once:
+  // the second sum skips what the first counted.
+  return sql`(SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
+              WHERE ${scope} AND state = 'active' AND pending_bytes > 0 AND lease_expires_at > now())
+         + (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
+              WHERE ${scope} AND upload_id IS NOT NULL AND state <> 'done' AND pending_bytes > 0
+                AND COALESCE(finished_at, lease_expires_at) > now() - interval '48 hours'
+                AND NOT (state = 'active' AND lease_expires_at > now()))`;
+}
 
 /**
  * What a volume holds in object storage, as far as the control plane can
@@ -528,8 +537,7 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
              WHERE volume_id = ${vol.id}
                AND created_at > COALESCE((SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0)
                                             FROM region_state WHERE key = 'vol.gc.block_sweep'), now() - interval '1 day')) AS b,
-           (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
-             WHERE org_id = ${vol.orgId} AND volume_id = ${vol.id} AND ${PENDING_RESERVED}) AS p
+           ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id = ${vol.id}`)} AS p
   `) as any[];
   return Number(vol.uniqueBytes ?? 0) + Number(r?.b ?? 0) + Number(r?.p ?? 0);
 }
@@ -552,12 +560,10 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   }
   const l = volLimits(vol.orgId);
   const orgCap = l.volMaxCount * l.volMaxGiB * GIB * factor;
+  // The org's live volumes' unique_bytes, kept by triggers (volume_org_usage).
   const [o] = await ex.execute(sql`
-    SELECT (SELECT COALESCE(sum(unique_bytes), 0)::bigint FROM volumes
-             WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL
-               AND mount_path IS DISTINCT FROM '/') AS b,
-           (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
-             WHERE org_id = ${vol.orgId} AND volume_id <> ${vol.id} AND ${PENDING_RESERVED}) AS p
+    SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${vol.orgId}) AS b,
+           ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id <> ${vol.id}`)} AS p
   `) as any[];
   const orgEst = Number(o?.b ?? 0) + Number(o?.p ?? 0) - Number(vol.uniqueBytes ?? 0) + est;
   if (orgEst + Math.max(0, adding) > orgCap) {
