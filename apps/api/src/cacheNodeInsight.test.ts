@@ -17,6 +17,7 @@ describe('cache node insight', () => {
     expect(DEAD_FRESH_GRACE_MS).toBe(3_600_000);
     expect(classifySample(sample, sampledAt, live, frozenAt)).toEqual({
       checked: 2, checked_bytes: 30, dead: 1, dead_bytes: 20, vol: 1, vol_bytes: 80, too_new: 1,
+      by_class: { unknown: { checked_bytes: 30, dead_bytes: 20 } },
     });
   });
 

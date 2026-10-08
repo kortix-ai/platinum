@@ -567,9 +567,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0123 (cache_node_insight, what each L2 cache node holds):
   // 1791413720669.
   //
+  // Moved for 0124 (host_cas_tier_hourly/_cursor per chunk class, fetch cause
+  // and snapshot age): 1791442624842.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791413720669);
+  expect(finalMigration.folderMillis).toBe(1791442624842);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

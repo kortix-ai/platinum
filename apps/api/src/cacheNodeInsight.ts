@@ -33,6 +33,20 @@ const SampleEntry = z.object({
   idle_s: z.number().int(),
   hits: z.number().int().min(-1),
   vol: z.boolean(),
+  // The object's chunk class on the node; absent from older agents and for
+  // objects whose class the node does not know.
+  class: z.string().max(32).optional(),
+});
+
+/** One chunk class's exact holding on a node (bytes read/evicted are since
+ *  the node process started). */
+const ClassStat = z.object({
+  class: z.string().max(32),
+  entries: z.number().int(),
+  bytes: z.number().int(),
+  unread_bytes: z.number().int(),
+  read_bytes: Count,
+  evicted_bytes: Count,
 });
 
 const Profile = z.object({
@@ -56,6 +70,7 @@ const Profile = z.object({
   evict_age_bytes: Buckets,
   first_read: Buckets,
   vol_sample_bytes: Count,
+  classes: z.array(ClassStat).max(16).optional(),
   sample: z.array(SampleEntry).max(INSIGHT_SAMPLE_MAX),
 });
 
@@ -107,6 +122,8 @@ export type DeadSummary = {
   dead: number; dead_bytes: number;
   vol: number; vol_bytes: number;
   too_new: number;
+  /** checked/dead bytes per chunk class, so dead share can be read per class. */
+  by_class?: Record<string, { checked_bytes: number; dead_bytes: number }>;
   sampled_at: string; live_frozen_at: string;
 };
 
@@ -116,13 +133,18 @@ export function classifySample(
   live: { has(sha: string): boolean },
   liveFrozenAtMs: number,
 ): Omit<DeadSummary, 'sampled_at' | 'live_frozen_at'> {
-  const out = { checked: 0, checked_bytes: 0, dead: 0, dead_bytes: 0, vol: 0, vol_bytes: 0, too_new: 0 };
+  const out = {
+    checked: 0, checked_bytes: 0, dead: 0, dead_bytes: 0, vol: 0, vol_bytes: 0, too_new: 0,
+    by_class: {} as Record<string, { checked_bytes: number; dead_bytes: number }>,
+  };
   for (const s of sample) {
     if (s.vol) { out.vol++; out.vol_bytes += s.size; continue; }
     const writtenAt = sampledAtMs - s.age_s * 1000;
     if (writtenAt > liveFrozenAtMs - DEAD_FRESH_GRACE_MS) { out.too_new++; continue; }
     out.checked++; out.checked_bytes += s.size;
-    if (!live.has(s.sha)) { out.dead++; out.dead_bytes += s.size; }
+    const c = (out.by_class[s.class || 'unknown'] ??= { checked_bytes: 0, dead_bytes: 0 });
+    c.checked_bytes += s.size;
+    if (!live.has(s.sha)) { out.dead++; out.dead_bytes += s.size; c.dead_bytes += s.size; }
   }
   return out;
 }

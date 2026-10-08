@@ -38,6 +38,23 @@ export const CasTierTotalsBody = z.object({
   bytesL2: Counter,
   bytesS3: Counter,
   bytesTrash: Counter,
+  // Per chunk class, cause and snapshot age. Optional: an agent that predates
+  // them sends none, and its rows carry zeros there.
+  l2Template: Counter.default(0),
+  s3Template: Counter.default(0),
+  l2SnapMem: Counter.default(0),
+  s3SnapMem: Counter.default(0),
+  l2SnapRootfs: Counter.default(0),
+  s3SnapRootfs: Counter.default(0),
+  s3Create: Counter.default(0),
+  s3Resume: Counter.default(0),
+  s3Fetch: Counter.default(0),
+  s3Prewarm: Counter.default(0),
+  s3Warm: Counter.default(0),
+  s3Other: Counter.default(0),
+  s3SnapUnder1d: Counter.default(0),
+  s3Snap1To3d: Counter.default(0),
+  s3SnapOver3d: Counter.default(0),
 });
 
 export type CasTierTotals = z.infer<typeof CasTierTotalsBody>;
@@ -60,6 +77,21 @@ export const CAS_TIER_COLUMNS = {
   bytesL2: 'bytes_l2',
   bytesS3: 'bytes_s3',
   bytesTrash: 'bytes_trash',
+  l2Template: 'l2_template',
+  s3Template: 's3_template',
+  l2SnapMem: 'l2_snap_mem',
+  s3SnapMem: 's3_snap_mem',
+  l2SnapRootfs: 'l2_snap_rootfs',
+  s3SnapRootfs: 's3_snap_rootfs',
+  s3Create: 's3_create',
+  s3Resume: 's3_resume',
+  s3Fetch: 's3_fetch',
+  s3Prewarm: 's3_prewarm',
+  s3Warm: 's3_warm',
+  s3Other: 's3_other',
+  s3SnapUnder1d: 's3_snap_under_1d',
+  s3Snap1To3d: 's3_snap_1_to_3d',
+  s3SnapOver3d: 's3_snap_over_3d',
 } as const satisfies Record<keyof CasTierTotals, string>;
 
 const FIELDS = Object.keys(CAS_TIER_COLUMNS) as (keyof CasTierTotals)[];
@@ -70,11 +102,13 @@ export function casTierDelta(
   agentInstanceId: string,
   totals: CasTierTotals,
 ): { delta: CasTierTotals; reset: boolean } {
+  // A field a caller did not carry (an older agent's shape) reads as zero.
+  const v = (t: Partial<CasTierTotals>, f: keyof CasTierTotals) => t[f] ?? 0;
   const reset = !cursor
     || cursor.agentInstanceId !== agentInstanceId
-    || FIELDS.some((f) => totals[f] < cursor.totals[f]);
+    || FIELDS.some((f) => v(totals, f) < v(cursor.totals, f));
   const delta = {} as CasTierTotals;
-  for (const f of FIELDS) delta[f] = reset ? totals[f] : totals[f] - cursor!.totals[f];
+  for (const f of FIELDS) delta[f] = reset ? v(totals, f) : v(totals, f) - v(cursor!.totals, f);
   return { delta, reset };
 }
 
