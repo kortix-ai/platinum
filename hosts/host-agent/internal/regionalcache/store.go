@@ -1016,15 +1016,20 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, c
 // notePutLocked applies a duplicate PUT of an indexed object: the stronger
 // class wins, and a producer write (a snapshot, demote or template, not a
 // read-path fill or volume block) is new evidence that a manifest uses the
-// object, so an earlier cold hint no longer applies.
+// object, so an earlier cold hint or dead verdict no longer applies.
 func (s *Store) notePutLocked(sha string, e entry, class uint8) {
 	name := chunkclass.Name(int(class))
 	if chunkclass.Strength(name) > chunkclass.Strength(chunkclass.Name(int(e.class))) {
 		s.reclassLocked(sha, e, class)
 		e = s.entries[sha]
 	}
-	if e.coldAt != 0 && chunkclass.Strength(name) >= chunkclass.Strength(chunkclass.Demote) {
+	if chunkclass.Strength(name) >= chunkclass.Strength(chunkclass.Demote) {
+		// Producer evidence is newer than any liveset built before it: the
+		// object counts as written now, so neither an earlier dead verdict nor
+		// a liveset built before this write can rank it dead.
 		e.coldAt = 0
+		e.deadEpoch = 0
+		e.written = max(e.written, s.now().Unix())
 		s.rerankLocked(&e)
 		s.entries[sha] = e
 	}

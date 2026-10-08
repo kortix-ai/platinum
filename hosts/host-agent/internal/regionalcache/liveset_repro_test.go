@@ -148,3 +148,47 @@ func TestHandoffIsRevalidatedWhenTheOwnersChange(t *testing.T) {
 		t.Fatalf("an unchanged ring reconsidered %d (err=%v)", res.Considered, err)
 	}
 }
+
+// A producer PUT of a chunk the liveset called dead is a fresh snapshot
+// reusing it: live evidence newer than that liveset. It leaves the dead rank,
+// and a liveset built before the PUT cannot put it back.
+func TestProducerPutOfADeadChunkIsNoLongerDead(t *testing.T) {
+	var mu sync.Mutex
+	clock := time.Unix(1_800_000_000, 0)
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	advance := func(d time.Duration) { mu.Lock(); clock = clock.Add(d); mu.Unlock() }
+	s, err := NewStore(StoreConfig{Root: t.TempDir(), CapacityBytes: 1 << 20, MaxObjectBytes: 4096, HighWatermark: 0.9, LowWatermark: 0.5, Now: now}, rawVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	body := []byte("rootfs block shared by two snapshots")
+	sha := storeTestSHA(body)
+	if _, _, err := s.PutClass(ctx, sha, bytes.NewReader(body), chunkclass.SnapRootfs); err != nil {
+		t.Fatal(err)
+	}
+	other := storeTestSHA([]byte("listed"))
+	advance(time.Minute)
+	if _, err := s.ApplyLiveset(ctx, bytes.NewReader(encodeTestLiveset(now().Unix(), []string{other}))); err != nil {
+		t.Fatal(err)
+	}
+	if got := rankEntries(s, "dead"); got != 1 {
+		t.Fatalf("dead rank holds %d before the new snapshot, want 1", got)
+	}
+	advance(time.Minute)
+	builtBeforePut := now().Unix()
+	advance(time.Minute)
+	if _, _, err := s.PutClass(ctx, sha, bytes.NewReader(body), chunkclass.SnapRootfs); err != nil {
+		t.Fatal(err)
+	}
+	if got := rankEntries(s, "dead"); got != 0 {
+		t.Fatalf("a chunk a new snapshot just wrote is still ranked dead (%d)", got)
+	}
+	// A list the sweep built before that write does not know about it.
+	if _, err := s.ApplyLiveset(ctx, bytes.NewReader(encodeTestLiveset(builtBeforePut, []string{other}))); err != nil {
+		t.Fatal(err)
+	}
+	if got := rankEntries(s, "dead"); got != 0 {
+		t.Fatalf("a liveset built before the new snapshot ranked its chunk dead again (%d)", got)
+	}
+}
