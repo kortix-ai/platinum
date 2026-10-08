@@ -177,3 +177,35 @@ dbTest('a regional volume settlement ships its debit and accrual home through th
   expect(Number(period.accrued_micros)).toBe(0);
   expect(Number(period.debited_micros)).toBe(0);
 }, 180_000);
+
+dbTest('the home region caps an org and a member on spend accrued in another region', async () => {
+  const { evaluateSpendLimits, isOverLimit, getUsageLimits } = await import('./spendLimits');
+  const { evaluateUserSpendLimits, isUserOverLimit, getUserLimit, listUserLimits } = await import('./userSpendLimits');
+
+  // $6 of requests by one member, settled in us-east.
+  const ts = new Date(); ts.setUTCMinutes(0, 0, 0);
+  const batch = {
+    id: `req_regbill_${SUFFIX}`, org_id: org, sandbox_id: `sbx_regbill_${SUFFIX}`, user_id: USER,
+    ts: ts.toISOString(), from: 0, quantity: 6_000_000, unit: 1,
+    rows_enabled: true, accumulators: true, enforced: true,
+  };
+  const out = await regionalPass(new Date(Date.now() + 2 * HOUR), batch);
+  expect(out.requests).toBe(6_000_000);
+
+  // The home database has no usage rows for this org at all: everything it
+  // knows came through the global period totals.
+  const [own] = await pg!`SELECT count(*)::int AS n FROM billing_events WHERE org_id = ${org}` as any[];
+  expect(own.n).toBe(0);
+  const [vol] = await pg!`SELECT volume_accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}` as any[];
+  const volumeMicros = Number(vol.volume_accrued_micros);
+  expect(volumeMicros).toBeGreaterThan(0);
+
+  await evaluateSpendLimits([org], { notify: false });
+  expect(isOverLimit(org)).toBe(true);
+  expect((await getUsageLimits(org)).periodSpendMicros).toBe(6_000_000 + volumeMicros);
+
+  await evaluateUserSpendLimits({ notify: false });
+  expect(isUserOverLimit(org, USER)).toBe(true);
+  expect((await getUserLimit(org, USER)).periodSpendMicros).toBe(6_000_000);
+  expect((await listUserLimits(org)).find((u) => u.userId === USER)?.periodSpendMicros).toBe(6_000_000);
+}, 180_000);

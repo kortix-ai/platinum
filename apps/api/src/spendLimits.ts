@@ -21,6 +21,7 @@ import type { Executor } from './billingFinalize';
 import { creditAccounts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { getOrgPeriodUsage } from './billing';
+import { volumeUsageKey } from './volumeMeteringUsage';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 import { fireWebhook } from './webhookEmitter';
@@ -238,6 +239,43 @@ export function isOverLimit(orgId: string, now = Date.now()): boolean {
   return true;
 }
 
+// THE PERIOD SPEND A CAP IS CHECKED AGAINST, across every region.
+//
+// getOrgPeriodUsage reads this control plane's own database: the usage rows
+// and volume receipts metered HERE. Spend metered in another region never
+// lands in it, so a cap read from it alone let an org spend past its limit
+// anywhere but where the limit was checked. Every region ships what it
+// accrues into the global billing_usage_period_org (billingSettlementShip),
+// read here from the local replicated copy: accrued_micros for the sandbox
+// meters, volume_accrued_micros for volume storage.
+//
+// Each side takes the larger of the two. The global total covers every
+// region but trails by an outbox ship (and, outside the home region, a
+// replication hop); the local total is current for this region. And the
+// sandbox side of the global row is only written while the accumulator sink
+// is on (billing.write_mode 'dual' or 'accumulators'); under 'events' it stays
+// 0 and the local rows remain the answer, as before.
+export async function orgPeriodSpendMicros(
+  orgId: string, periodStartMs: number, ex: Executor = db,
+): Promise<number> {
+  const [usage, rows] = await Promise.all([
+    getOrgPeriodUsage(orgId, periodStartMs, ex),
+    ex.execute(sql`
+      SELECT accrued_micros, volume_accrued_micros FROM billing_usage_period_org
+       WHERE org_id = ${orgId} AND period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+    `) as Promise<any[]>,
+  ]);
+  const volumePrefix = volumeUsageKey('');
+  let localVolume = 0;
+  for (const [k, v] of Object.entries(usage.by_event ?? {}) as [string, any][]) {
+    if (k.startsWith(volumePrefix)) localVolume += Number(v?.micros ?? 0);
+  }
+  const localSandbox = Number(usage.total_micros ?? 0) - localVolume;
+  const g = rows[0];
+  return Math.round(Math.max(localSandbox, Number(g?.accrued_micros ?? 0))
+    + Math.max(localVolume, Number(g?.volume_accrued_micros ?? 0)));
+}
+
 // Read an org's limits + its spend so far this period. Used by GET /limits.
 export async function getUsageLimits(orgId: string): Promise<UsageLimits> {
   const [row] = await db
@@ -246,14 +284,14 @@ export async function getUsageLimits(orgId: string): Promise<UsageLimits> {
     .where(sql`${creditAccounts.orgId} = ${orgId}`)
     .limit(1);
   const startMs = monthStartMs();
-  const usage = await getOrgPeriodUsage(orgId, startMs);
+  const spend = await orgPeriodSpendMicros(orgId, startMs);
   return {
     // A stored 0 reads back as null (see effectiveHardLimit): reporting it as a
     // real $0 cap would show a bricked org a "$0.00 limit" in the UI, and would
     // make the Σ(member caps) ≤ org cap check refuse every per-member cap.
     usageLimitMicros: effectiveHardLimit(row?.limit),
     usageAlertMicros: row?.alert == null ? null : Number(row.alert),
-    periodSpendMicros: Math.round(Number(usage.total_micros ?? 0)),
+    periodSpendMicros: spend,
     periodStart: new Date(startMs).toISOString(),
   };
 }
@@ -303,14 +341,13 @@ export async function setUsageLimits(
     overLimitCache.delete(orgId);
   } else {
     const startMs = monthStartMs();
-    const usage = await getOrgPeriodUsage(orgId, startMs).catch(() => null);
-    const spend = Math.round(Number(usage?.total_micros ?? 0));
+    const spend = await orgPeriodSpendMicros(orgId, startMs).catch(() => 0);
     overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
   }
 }
 
 // Per-cycle sweep over every org that has a limit OR alert set. Cheap when few
-// orgs opt in (the WHERE filters to them); each does one getOrgPeriodUsage aggregate.
+// orgs opt in (the WHERE filters to them); each does one orgPeriodSpendMicros read.
 // Never throws — the caller is the billing sampler loop, which must not die.
 export async function evaluateSpendLimits(only?: string[], opts?: { notify?: boolean; ex?: Executor }): Promise<void> {
   // `only` scopes the sweep to specific orgs. The sampler calls this with no
@@ -458,8 +495,7 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
     }
   }
 
-  const usage = await getOrgPeriodUsage(orgId, periodStartMs, ex);
-  const spend = Math.round(Number(usage.total_micros ?? 0));
+  const spend = await orgPeriodSpendMicros(orgId, periodStartMs, ex);
 
   // Refresh the gate cache (only meaningful when a hard limit exists). The
   // verdict is stamped with the period it was computed for, so it cannot be
@@ -576,7 +612,6 @@ export async function refreshOrgOverLimit(orgId: string): Promise<void> {
   const effective = effectiveHardLimit(rows[0]?.usage_limit_micros);
   if (effective == null) { overLimitCache.delete(orgId); return; }
   const startMs = monthStartMs();
-  const usage = await getOrgPeriodUsage(orgId, startMs).catch(() => null);
-  const spend = Math.round(Number(usage?.total_micros ?? 0));
+  const spend = await orgPeriodSpendMicros(orgId, startMs).catch(() => 0);
   overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
 }

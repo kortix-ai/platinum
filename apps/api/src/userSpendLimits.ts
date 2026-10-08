@@ -95,6 +95,26 @@ export function isUserOverLimit(orgId: string, userId: string, now = Date.now())
   return true;
 }
 
+// A member's period spend across every region: the larger of what this
+// database metered for them and the global billing_usage_period_user, which
+// every region's settlement outbox writes while the accumulator sink is on.
+// The org-level counterpart, and why it is the larger, is
+// spendLimits.orgPeriodSpendMicros. Volumes carry no member, so there is no
+// volume side here.
+export async function userPeriodSpendMicros(
+  orgId: string, userId: string, periodStartMs: number, ex: Executor = db,
+): Promise<number> {
+  const [local, rows] = await Promise.all([
+    getUserSpendMicros(orgId, userId, periodStartMs, ex),
+    ex.execute(sql`
+      SELECT accrued_micros FROM billing_usage_period_user
+       WHERE org_id = ${orgId} AND user_id = ${userId}
+         AND period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+    `) as Promise<any[]>,
+  ]);
+  return Math.round(Math.max(Number(local ?? 0), Number(rows[0]?.accrued_micros ?? 0)));
+}
+
 // Read a user's cap + their spend so far this period.
 export async function getUserLimit(orgId: string, userId: string): Promise<UserLimit> {
   const rows = (await db.execute(sql`
@@ -102,7 +122,7 @@ export async function getUserLimit(orgId: string, userId: string): Promise<UserL
      WHERE org_id = ${orgId} AND user_id = ${userId} LIMIT 1
   `)) as any[];
   const startMs = monthStartMs();
-  const spend = await getUserSpendMicros(orgId, userId, startMs);
+  const spend = await userPeriodSpendMicros(orgId, userId, startMs);
   const lim = rows[0]?.usage_limit_micros;
   return {
     usageLimitMicros: lim == null ? null : Number(lim),
@@ -168,7 +188,7 @@ export async function refreshUserOverLimit(
   }
   if (limit == null) { userOverLimitCache.delete(ck(orgId, userId)); return; }
   const startMs = monthStartMs();
-  const spend = await getUserSpendMicros(orgId, userId, startMs).catch(() => 0);
+  const spend = await userPeriodSpendMicros(orgId, userId, startMs).catch(() => 0);
   userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: startMs, at: Date.now() });
 }
 
@@ -208,17 +228,26 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
     // cpu/ram rows are not. A reader that forgets the divisor over-counts storage
     // by 3600x (see billing.storage.test.ts, which fences every reader). This is
     // enforcement (per-member cap), so it reads usagePeriod — EXACT, not
-    // apportioned — the same as getUserSpendMicros.
+    // apportioned — the same as getUserSpendMicros. Then, per member, the larger
+    // of that and every region's accruals, as userPeriodSpendMicros does.
     db.execute(sql`
-      SELECT user_id,
-             COALESCE(SUM(
-               CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                    ELSE quantity * unit_price_micros END
-             ), 0) AS micros
-        FROM ${usagePeriod(startMs)} usage_events
-       WHERE org_id = ${orgId}
-         AND user_id IS NOT NULL
-       GROUP BY user_id
+      WITH loc AS (
+        SELECT user_id,
+               COALESCE(SUM(
+                 CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+                      ELSE quantity * unit_price_micros END
+               ), 0) AS micros
+          FROM ${usagePeriod(startMs)} usage_events
+         WHERE org_id = ${orgId}
+           AND user_id IS NOT NULL
+         GROUP BY user_id
+      ), glob AS (
+        SELECT user_id, accrued_micros AS micros FROM billing_usage_period_user
+         WHERE org_id = ${orgId} AND period_start = ${new Date(startMs).toISOString()}::timestamptz
+      )
+      SELECT COALESCE(loc.user_id, glob.user_id) AS user_id,
+             GREATEST(COALESCE(loc.micros, 0), COALESCE(glob.micros, 0)) AS micros
+        FROM loc FULL JOIN glob ON glob.user_id = loc.user_id
     `) as Promise<any[]>,
   ]);
 
@@ -324,7 +353,7 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
     }
   }
 
-  const spend = await getUserSpendMicros(orgId, userId, periodStartMs, ex);
+  const spend = await userPeriodSpendMicros(orgId, userId, periodStartMs, ex);
   // Stamped with the period it was computed for, so it cannot be served against
   // a different one.
   userOverLimitCache.set(ck(orgId, userId), { over: spend >= limit, periodStart: periodStartMs, at: Date.now() });
