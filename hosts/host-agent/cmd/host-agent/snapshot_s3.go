@@ -51,6 +51,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -227,6 +228,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		m, uerr := cas.ChunkAndUpload(ctx, s3Client, rootfsPath, sandboxID, cas.UploadOptions{
 			ManifestKey:               mkey,
 			ProducerEncodedChunkCache: regionalProducerCache(),
+			Class:                     chunkclass.SnapRootfs,
 		})
 		if uerr != nil {
 			return refs, fmt.Errorf("rootfs cas upload: %w", uerr)
@@ -247,6 +249,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		m, uerr := cas.ChunkAndUpload(ctx, s3Client, memPath, sandboxID, cas.UploadOptions{
 			ManifestKey:               mkey,
 			ProducerEncodedChunkCache: regionalProducerCache(),
+			Class:                     chunkclass.SnapMem,
 		})
 		if uerr != nil {
 			return refs, fmt.Errorf("memory cas upload: %w", uerr)
@@ -506,7 +509,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		pending++
 		go func() {
 			phaseAt := time.Now()
-			err := casMat.MaterializeWith(ctx, cas.MaterializeRequest{
+			err := casMat.MaterializeWith(snapshotLabels(ctx, chunkclass.SnapRootfs, refs), cas.MaterializeRequest{
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
 				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
 				ManifestSHA256: rootfsManifestSHA, Stats: &rootfsStats,
@@ -518,7 +521,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		pending++
 		go func() {
 			phaseAt := time.Now()
-			err := casMat.MaterializeWith(ctx, cas.MaterializeRequest{
+			err := casMat.MaterializeWith(snapshotLabels(ctx, chunkclass.SnapMem, refs), cas.MaterializeRequest{
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":memory", ManifestS3Key: refs.MemManifestKey,
 				RootfsPath: filepath.Join(snapDir, "memory-ranges"), ExpectedSize: refs.MemSizeBytes,
 				ManifestSHA256: memoryManifestSHA, Stats: &memoryStats,
@@ -734,6 +737,19 @@ func validateResumeDescriptor(sandboxID string, refs SnapRefs, descriptor Resume
 // the host's configured bucket. Two-tier so a misconfigured target can
 // still pull from the source's bucket — the keys are absolute within
 // whatever bucket we point at.
+// snapshotLabels labels one object of a snapshot fetch with its class and the
+// snapshot's age, keeping the cause the command set.
+func snapshotLabels(ctx context.Context, class string, refs SnapRefs) context.Context {
+	l := chunkclass.From(ctx)
+	l.Class = class
+	if refs.UploadedAtUnix > 0 {
+		if age := time.Since(time.Unix(refs.UploadedAtUnix, 0)); age > 0 {
+			l.SnapshotAge = age
+		}
+	}
+	return chunkclass.With(ctx, l)
+}
+
 func refsBucket(r SnapRefs) string {
 	if r.S3Bucket != "" {
 		return r.S3Bucket

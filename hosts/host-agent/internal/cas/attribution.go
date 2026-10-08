@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // This file is the measurement layer for one doMaterialize call: which storage
@@ -546,6 +548,26 @@ type TierTotals struct {
 	BytesL2    int64 `json:"bytesL2"`
 	BytesS3    int64 `json:"bytesS3"`
 	BytesTrash int64 `json:"bytesTrash"`
+
+	// Chunk slots served from L2 and S3 by chunk class. Other classes
+	// (volume, unlabelled) are in the totals above only.
+	L2Template   int64 `json:"l2Template"`
+	S3Template   int64 `json:"s3Template"`
+	L2SnapMem    int64 `json:"l2SnapMem"`
+	S3SnapMem    int64 `json:"s3SnapMem"`
+	L2SnapRootfs int64 `json:"l2SnapRootfs"`
+	S3SnapRootfs int64 `json:"s3SnapRootfs"`
+	// S3 chunk slots by the operation that paid for them (chunkclass.Cause*).
+	S3Create  int64 `json:"s3Create"`
+	S3Resume  int64 `json:"s3Resume"`
+	S3Fetch   int64 `json:"s3Fetch"`
+	S3Prewarm int64 `json:"s3Prewarm"`
+	S3Warm    int64 `json:"s3Warm"`
+	S3Other   int64 `json:"s3Other"`
+	// S3 chunk slots of snapshots by how long ago the snapshot was uploaded.
+	S3SnapUnder1d int64 `json:"s3SnapUnder1d"`
+	S3Snap1To3d   int64 `json:"s3Snap1To3d"`
+	S3SnapOver3d  int64 `json:"s3SnapOver3d"`
 }
 
 var tierTotals struct {
@@ -553,12 +575,53 @@ var tierTotals struct {
 	l1, l2, s3, trash, zeroed                                        atomic.Int64
 	l2Attempts, l2Misses, l2Timeouts, l2Errors, s3Attempts, s3Errors atomic.Int64
 	bytesL2, bytesS3, bytesTrash                                     atomic.Int64
+
+	l2Template, s3Template, l2SnapMem, s3SnapMem, l2SnapRootfs, s3SnapRootfs atomic.Int64
+	s3Create, s3Resume, s3Fetch, s3Prewarm, s3Warm, s3Other                  atomic.Int64
+	s3SnapUnder1d, s3Snap1To3d, s3SnapOver3d                                 atomic.Int64
 }
 
 // addToTotals folds one finished materialize into the process totals. Called
 // once per doMaterialize, from its defer, after wg.Wait() — a handful of
 // atomic adds per materialize, never per chunk.
-func (c *materializeCounters) addToTotals() {
+func (c *materializeCounters) addToTotals(l chunkclass.Labels) {
+	l2, s3 := c.l2Hit.Load(), c.s3Hit.Load()
+	switch l.Class {
+	case chunkclass.Template:
+		tierTotals.l2Template.Add(l2)
+		tierTotals.s3Template.Add(s3)
+	case chunkclass.SnapMem:
+		tierTotals.l2SnapMem.Add(l2)
+		tierTotals.s3SnapMem.Add(s3)
+	case chunkclass.SnapRootfs:
+		tierTotals.l2SnapRootfs.Add(l2)
+		tierTotals.s3SnapRootfs.Add(s3)
+	}
+	switch l.Cause {
+	case chunkclass.CauseCreate:
+		tierTotals.s3Create.Add(s3)
+	case chunkclass.CauseResume:
+		tierTotals.s3Resume.Add(s3)
+	case chunkclass.CauseFetch:
+		tierTotals.s3Fetch.Add(s3)
+	case chunkclass.CausePrewarm:
+		tierTotals.s3Prewarm.Add(s3)
+	case chunkclass.CauseWarm:
+		tierTotals.s3Warm.Add(s3)
+	default:
+		tierTotals.s3Other.Add(s3)
+	}
+	if l.Class == chunkclass.SnapMem || l.Class == chunkclass.SnapRootfs {
+		switch age := l.SnapshotAge; {
+		case age <= 0:
+		case age < 24*time.Hour:
+			tierTotals.s3SnapUnder1d.Add(s3)
+		case age < 72*time.Hour:
+			tierTotals.s3Snap1To3d.Add(s3)
+		default:
+			tierTotals.s3SnapOver3d.Add(s3)
+		}
+	}
 	tierTotals.materializes.Add(1)
 	tierTotals.l1.Add(c.localHits())
 	tierTotals.l2.Add(c.l2Hit.Load())
@@ -597,5 +660,23 @@ func TierTotalsSnapshot() TierTotals {
 		BytesL2:      tierTotals.bytesL2.Load(),
 		BytesS3:      tierTotals.bytesS3.Load(),
 		BytesTrash:   tierTotals.bytesTrash.Load(),
+
+		L2Template:   tierTotals.l2Template.Load(),
+		S3Template:   tierTotals.s3Template.Load(),
+		L2SnapMem:    tierTotals.l2SnapMem.Load(),
+		S3SnapMem:    tierTotals.s3SnapMem.Load(),
+		L2SnapRootfs: tierTotals.l2SnapRootfs.Load(),
+		S3SnapRootfs: tierTotals.s3SnapRootfs.Load(),
+
+		S3Create:  tierTotals.s3Create.Load(),
+		S3Resume:  tierTotals.s3Resume.Load(),
+		S3Fetch:   tierTotals.s3Fetch.Load(),
+		S3Prewarm: tierTotals.s3Prewarm.Load(),
+		S3Warm:    tierTotals.s3Warm.Load(),
+		S3Other:   tierTotals.s3Other.Load(),
+
+		S3SnapUnder1d: tierTotals.s3SnapUnder1d.Load(),
+		S3Snap1To3d:   tierTotals.s3Snap1To3d.Load(),
+		S3SnapOver3d:  tierTotals.s3SnapOver3d.Load(),
 	}
 }

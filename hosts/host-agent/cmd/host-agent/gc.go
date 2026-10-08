@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -94,6 +95,21 @@ type gcManifest struct {
 // from the ones it need not. A nil PinLocal means PIN — the conservative
 // reading — so a new agent against an older CP that never sends the field
 // behaves exactly as before rather than treating the whole list as droppable.
+// manifestKeyClass is the chunk class of a manifest from its S3 key: a
+// template's templates/<id>/manifest.json, or a stop generation's
+// vms/<id>/generations/<g>/{memory,rootfs}.manifest.
+func manifestKeyClass(key string) string {
+	switch {
+	case strings.Contains(key, "/templates/") || strings.HasPrefix(key, "templates/"):
+		return chunkclass.Template
+	case strings.HasSuffix(key, "memory.manifest"):
+		return chunkclass.SnapMem
+	case strings.HasSuffix(key, "rootfs.manifest"):
+		return chunkclass.SnapRootfs
+	}
+	return ""
+}
+
 func splitLocallyPinned(all []gcManifest) (pinned []gcManifest, unpinnedN int) {
 	pinned = all[:0:0]
 	for _, m := range all {
@@ -184,7 +200,9 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	//    bounded worker pool. Any manifest that permanently fails aborts the
 	//    WHOLE run (fail-closed) — we cancel the context so in-flight workers
 	//    stop, and we NEVER proceed to the delete phase with a partial live set.
-	live := make(map[string]struct{}, 1<<20)
+	// Each live chunk remembers the strongest class of manifest that holds
+	// it, so the walk below can say what this host's disk is spent on.
+	live := make(map[string]uint8, 1<<20)
 	var liveMu sync.Mutex
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -220,6 +238,7 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 				return
 			}
 			shas, err := fetchManifestChunks(ctx, j.bucket, j.key)
+			class := uint8(chunkclass.Index(manifestKeyClass(j.key)))
 			if err != nil {
 				// Context-cancelled means someone else already failed; don't
 				// clobber the original error, just drain and exit.
@@ -231,7 +250,9 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 			}
 			liveMu.Lock()
 			for _, sha := range shas {
-				live[sha] = struct{}{}
+				if cur, ok := live[sha]; !ok || chunkclass.Strength(chunkclass.Name(int(class))) > chunkclass.Strength(chunkclass.Name(int(cur))) {
+					live[sha] = class
+				}
 			}
 			liveChunks := len(live)
 			liveMu.Unlock()
@@ -308,6 +329,7 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	cutoff := time.Now().Add(-safetyWindow)
 	var localN, orphanN, skippedFresh, skippedTmp, staleTmpN, removedN int
 	var localBytes, orphanBytes, freedBytes, staleTmpBytes int64
+	var classBytes [8]int64
 	if err := filepath.WalkDir(cas.LocalChunkDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
@@ -359,7 +381,8 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 			log.Printf("[cas-gc] progress: scanned %d local chunks (%d orphans, %d freed so far, %s elapsed)",
 				localN, orphanN, freedBytes>>20, time.Since(started).Round(time.Second))
 		}
-		if _, ok := live[name]; ok {
+		if class, ok := live[name]; ok {
+			classBytes[int(class)%len(classBytes)] += info.Size()
 			return nil // referenced — keep
 		}
 		if info.ModTime().After(cutoff) {
@@ -391,6 +414,13 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	}
 	log.Printf("[cas-gc] %s: liveManifests=%d (+%d archived unpinned) liveChunks=%d | local=%d (%d MiB) orphans=%d (%d MiB) freed=%d MiB | stale temps=%d (%d MiB) | skipped fresh=%d tmp=%d | took %s",
 		mode, len(resp.Manifests), unpinnedN, len(live), localN, localBytes>>20, orphanN, orphanBytes>>20, freedBytes>>20, staleTmpN, staleTmpBytes>>20, skippedFresh, skippedTmp, time.Since(started).Round(time.Second))
+	// What the kept chunks are, in MiB: live under a template manifest, a
+	// stop snapshot's memory or rootfs, and unreferenced but too fresh to go.
+	log.Printf("[cas-gc] l1_by_class template=%d snap-mem=%d snap-rootfs=%d unknown=%d fresh_unreferenced=%d (MiB)",
+		classBytes[chunkclass.Index(chunkclass.Template)]>>20, classBytes[chunkclass.Index(chunkclass.SnapMem)]>>20,
+		classBytes[chunkclass.Index(chunkclass.SnapRootfs)]>>20, classBytes[0]>>20,
+		(localBytes-orphanBytes-classBytes[0]-classBytes[chunkclass.Index(chunkclass.Template)]-
+			classBytes[chunkclass.Index(chunkclass.SnapMem)]-classBytes[chunkclass.Index(chunkclass.SnapRootfs)])>>20)
 	return casGCStats{
 		DryRun:           dryRun,
 		LiveManifests:    len(resp.Manifests),

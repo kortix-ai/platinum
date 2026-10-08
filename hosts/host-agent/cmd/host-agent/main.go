@@ -37,6 +37,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/bootwatch"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/family"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
@@ -2677,7 +2678,8 @@ func handle(ctx context.Context, c hostCommand) {
 			tMat := time.Now()
 			if err := heavyOp(func() error {
 				// Bucket from the payload; empty => this host's own (unchanged today).
-				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+				return casMat.MaterializeFrom(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseCreate}),
+					p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
 			}); err != nil {
 				errMsg = fmt.Sprintf("template materialize failed: %v", err)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -3339,7 +3341,7 @@ func handle(ctx context.Context, c hostCommand) {
 				if verr := validateImmutableResumeRefsEnvelope(p.SandboxID, *p.SnapRefs); verr != nil {
 					log.Printf("[host-agent] sandbox %s unarchive: refs rejected (%v) — falling back to the tarball", p.SandboxID, verr)
 				} else {
-					fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+					fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseUnarchive}), 30*time.Minute)
 					derr := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
 					fcancel()
 					if derr == nil {
@@ -4156,7 +4158,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		t0 := time.Now()
-		fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseFetch}), 30*time.Minute)
 		ferr := downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs)
 		fcancel()
 		if ferr != nil {
@@ -4379,7 +4381,7 @@ func handle(ctx context.Context, c hostCommand) {
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		fetchAuthoritative := func() error {
 			log.Printf("[host-agent] sandbox %s: local stop-snap is missing or from another capture; fetching authoritative S3 snap_refs", p.SandboxID)
-			fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseResume}), 30*time.Minute)
 			defer fcancel()
 			return downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
 		}
@@ -4560,7 +4562,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// row's per-op visibility timeout cuts in around the same scale
 		// (1800 s default for background ops), so cap our context just
 		// under that.
-		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		wctx, wcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CausePrewarm}), 25*time.Minute)
 		ferr := downloadVMDirFromS3Background(wctx, p.SandboxID, jailDir, refs)
 		wcancel()
 		if ferr != nil {
@@ -4796,7 +4798,7 @@ func handle(ctx context.Context, c hostCommand) {
 		if casMat != nil {
 			materialize = casMat.MaterializeFrom
 		}
-		materialized, err := runTemplateMaterializeCommand(ctx, c.Payload, materialize)
+		materialized, err := runTemplateMaterializeCommand(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseMaterialize}), c.Payload, materialize)
 		if err != nil {
 			errMsg = err.Error()
 		} else {
