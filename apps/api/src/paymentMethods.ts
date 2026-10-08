@@ -654,6 +654,12 @@ export async function detachPaymentMethod(orgId: string, card: SavedCard): Promi
     // or it was never attached. Our row is the thing that must end up consistent.
     if (e?.code === 'resource_missing' || e?.raw?.code === 'resource_missing') {
       alreadyGone = true;
+    } else if (await detachedAtStripe(card.stripePaymentMethodId)) {
+      // Stripe refuses to detach a method that is no longer attached to anyone:
+      // a second remove of the same card (a double click, two tabs) racing the
+      // first. The card IS gone, which is what the caller asked for; answering
+      // 502 told the customer the removal failed.
+      alreadyGone = true;
     } else {
       throw e;
     }
@@ -711,6 +717,17 @@ export async function detachPaymentMethod(orgId: string, card: SavedCard): Promi
     reason,
     alreadyGoneAtStripe: alreadyGone,
   };
+}
+
+/** True only when Stripe positively reports the method attached to no customer.
+ *  Any failure to find out is "not known to be detached". */
+async function detachedAtStripe(stripePaymentMethodId: string): Promise<boolean> {
+  try {
+    const pm: any = await getStripe().paymentMethods.retrieve(stripePaymentMethodId);
+    return !!pm && pm.customer == null;
+  } catch {
+    return false;
+  }
 }
 
 /** Mark a card unusable without a Stripe round-trip. Used by the sweep when
