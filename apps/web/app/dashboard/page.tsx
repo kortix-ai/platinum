@@ -4634,8 +4634,8 @@ function BillingCard({ title, desc, meta, actions, children, className = '', car
 
 // A labelled figure. `value == null` skeletons at the final height so the row
 // never jumps when the number lands.
-function BillingStat({ label, value, hint, tone = 'text-zinc-100' }) {
-  return h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0' },
+function BillingStat({ label, value, hint, tone = 'text-zinc-100', className = '' }) {
+  return h('div', { className: 'bg-zinc-950/40 px-4 py-3.5 min-w-0 ' + className },
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 truncate' }, label),
     value == null
       ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.5rem', marginTop: '0.35rem' } })
@@ -5074,7 +5074,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   const atErr = (() => {
     if (bothZero) return '';
     // The server REFUSES to enable without a saved card (409), so say it here.
-    if (noCardKnown) return 'Add credits once to save a card. Auto top-up cannot be turned on without one.';
+    if (noCardKnown) return 'Add a card under Payment methods first. Auto top-up needs one.';
     if (thrNum == null) return 'Set the balance threshold to top up below.';
     if (Number.isNaN(thrNum)) return 'Threshold must be a dollar amount.';
     if (!(thrNum > 0)) return 'Threshold must be above $0.';
@@ -5110,7 +5110,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       threshold = thrNum;
       target = tgtNum;
       if (!(threshold === 0 && target === 0)) {
-        if (noCardKnown) { toast.error('Add credits once to save a card. Auto top-up cannot be turned on without one.'); return; }
+        if (noCardKnown) { toast.error('Add a card under Payment methods first. Auto top-up needs one.'); return; }
         const gap = (threshold != null && target != null) ? target - threshold : NaN;
         const bad = threshold == null || Number.isNaN(threshold) || !(threshold > 0)
           || target == null || Number.isNaN(target) || Number.isNaN(gap)
@@ -5380,6 +5380,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       : atState === 'off' ? 'text-zinc-500' : 'text-amber-400';
   const showMoney = canManage && !payUnavailable;
   const spendTotal = spend?.total;
+  // Metered but not debited (billing not live here): the figure is an estimate,
+  // never money spent. An older server without the field keeps the old label.
+  const notCharged = account?.billing_live === false;
   const fmtSpend = (n) => '$' + (n > 0 && n < 1 ? n.toFixed(4) : fmtUsd(n));
   const cellLabel = (t, extra) => h('div', { className: 'flex items-center gap-2 text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, t, extra);
   const skel = (w) => h('span', { className: 'skeleton', style: { display: 'inline-block', width: w, height: '0.9em', verticalAlign: 'bottom' } });
@@ -5398,8 +5401,10 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       acctErr && h('button', { type: 'button', onClick: loadAccount, className: 'text-[12px] text-amber-400/90 underline mt-2' }, 'Unavailable, retry'),
     ),
     h('div', { className: 'px-5 py-4 min-w-0' },
-      cellLabel('Spent, last 30 days', h('span', { className: 'normal-case tracking-normal text-zinc-600', title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'ⓘ')),
-      h('div', { className: 'text-3xl tabular-nums leading-none text-zinc-100' },
+      cellLabel(notCharged ? 'Usage, last 30 days' : 'Spent, last 30 days',
+        notCharged && h('span', { className: 'badge b-mut text-[10px] normal-case tracking-normal' }, 'not charged yet'),
+        h('span', { className: 'normal-case tracking-normal text-zinc-600', title: 'A rolling 30-day window. The Limits tab counts the calendar month (UTC), so the two differ.' }, 'ⓘ')),
+      h('div', { className: 'text-3xl tabular-nums leading-none ' + (notCharged ? 'text-zinc-400' : 'text-zinc-100') },
         spendTotal == null ? (spend?.err ? '—' : skel('120px')) : fmtSpend(spendTotal)),
       spend?.onView && h('button', { type: 'button', onClick: spend.onView, className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors mt-2' }, 'View usage →'),
     ),
@@ -5471,7 +5476,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
           ),
         )),
     // ── promotional code (owner/admin only, like add-credits).
-    canManage && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
+    canManage && account?.promotions_available !== false && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
       !promoOpen && !promoErr
         ? h('button', { type: 'button', onClick: () => setPromoOpen(true), className: 'text-[12px] text-zinc-500 hover:text-zinc-200 transition-colors' }, 'Have a promo code?')
         : h('div', { className: 'flex items-center gap-2' },
@@ -5768,7 +5773,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       h(BillingCard, {
         title: 'Usage limit',
         meta: data && h('span', { className: 'badge b-mut text-[10px]' }, limit != null ? 'hard stop' : 'not set'),
-        desc: 'Blocks new sandboxes and starts once reached.',
+        desc: 'Once reached, blocks changes (creates, starts, writes). Reads still work.',
       },
         data ? field('limit', limitInput, setLimitInput, 'no limit') : fieldSkel,
         h('div', { className: 'text-[11px] text-zinc-600 mt-2.5' }, 'Team is emailed at 50%, 80%, 90% and 100%.'),
@@ -6326,7 +6331,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // (`rows` is a record count for operators; the customer view never shows it.)
   // Roll up uptime events into per-resource totals, leave create as a count.
   const byEvent = (usage && (usage.by_event || usage.byEvent)) || {};
-  let cpuSec = 0, ramGibSec = 0, sbxCreated = 0;
+  let cpuSec = 0, ramGibSec = 0, diskGibSec = 0, sbxCreated = 0;
   for (const [k, v] of Object.entries(byEvent)) {
     if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
     if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
@@ -6334,6 +6339,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     // rows stored MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds.
     if (k.startsWith('sandbox.uptime/ram_gib')) ramGibSec += v.units || 0;
     if (k.startsWith('sandbox.uptime/ram_mb'))  ramGibSec += (v.units || 0) * 10 / 1024;
+    if (k === 'sandbox.uptime/storage') diskGibSec += v.units || 0;
   }
   const ready = usage != null;
 
@@ -6351,11 +6357,12 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
             h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'totals · last 30 days'),
             since && h('div', { className: 'text-[11px] text-zinc-600' },
               'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))),
-          h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame mb-4' },
-            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400' }),
+          h('div', { className: 'grid grid-cols-2 lg:grid-cols-5 gap-px bg-zinc-900 frame mb-4' },
+            h(BillingStat, { label: 'Estimated cost', value: ready ? '$' + total.toFixed(4) : null, tone: 'text-brand-400', className: 'col-span-2 lg:col-span-1' }),
             h(BillingStat, { label: 'Sandboxes created', value: ready ? sbxCreated.toLocaleString() : null }),
             h(BillingStat, { label: 'CPU · core-hours', value: ready ? fmtQty(cpuSec / 3600) : null }),
             h(BillingStat, { label: 'Memory · GiB-hours', value: ready ? fmtQty(ramGibSec / 3600) : null }),
+            h(BillingStat, { label: 'Disk · GiB-hours', value: ready ? fmtQty(diskGibSec / 3600) : null }),
           ),
           h(BillingBySandboxTable, {
             rows: (bySandbox && bySandbox.by_sandbox) || null, error: bySandboxErr,
@@ -6376,6 +6383,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
     sandbox_name: r.sandbox_name || null,
     cpu_hours: r.cpu_hours || 0,
     ram_gb_hours: r.ram_gb_hours || 0,
+    disk_gb_hours: r.disk_gb_hours || 0,
     cost_usd: r.cost_usd || 0,
     requests: r.requests || 0,
   })), [rows]);
@@ -6387,15 +6395,15 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
   const { sorted, sort, onSort } = useSorted(filtered, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}:${query}`);
   const exportCsv = () => downloadCsv(`sandbox-costs-${csvStamp()}.csv`,
-    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Network requests', 'Cost (USD)'],
-    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.requests, r.cost_usd]));
+    ['Sandbox ID', 'Name', 'CPU (core-hours)', 'Memory (GiB-hours)', 'Disk (GiB-hours)', 'Network requests', 'Cost (USD)'],
+    sorted.map(r => [r.sandbox_id, r.sandbox_name || '', r.cpu_hours, r.ram_gb_hours, r.disk_gb_hours, r.requests, r.cost_usd]));
 
   const body = error
     ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, error)
     : rows == null
       ? h('table', { className: 'w-full data-table text-[12px] fade-in' },
           h('tbody', { className: 'divide-y divide-zinc-900' },
-            SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)))
+            SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)))
       : !list.length
         ? h('div', { className: 'py-8' }, h(EmptyState, {
             art: EaArt.card(), delay: -3,
@@ -6413,6 +6421,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                       h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
                       h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu · core-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'memory · GiB-h', align: 'right' }),
+                      h(SortTh, { sort, onSort, k: 'disk_gb_hours', label: 'disk · GiB-h', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'requests',     label: 'requests', align: 'right' }),
                       h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
                     ),
@@ -6426,6 +6435,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
                           r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+                        h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.disk_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
                         h('td', { className: 'text-right tabular-nums text-zinc-400', title: 'network requests' }, r.requests.toLocaleString()),
                         h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
                       ),
