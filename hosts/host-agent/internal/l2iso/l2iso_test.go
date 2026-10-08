@@ -103,6 +103,47 @@ func TestL3Ruleset(t *testing.T) {
 	}
 }
 
+// The host forwards no IPv6 for a guest, either way, and the drops sit after
+// the peer accept so the allowlist check still reads it as ahead of every drop.
+func TestL3RulesetDropsForwardedIPv6(t *testing.T) {
+	rs := L3Ruleset()
+	peer := strings.Index(rs, "@peer_ips counter name c_peer_routed accept")
+	in := strings.Index(rs, `pt_xtenant meta nfproto ipv6 iifname "pt-br0" counter name c_ip6_fwd drop`)
+	out := strings.Index(rs, `pt_xtenant meta nfproto ipv6 oifname "pt-br0" counter name c_ip6_fwd drop`)
+	xt := strings.Index(rs, "counter name c_xtenant_routed drop")
+	if in < 0 || out < 0 {
+		t.Fatalf("L3Ruleset must drop forwarded IPv6 in both directions:\n%s", rs)
+	}
+	if !(peer < in && in < out && out < xt) {
+		t.Fatalf("want peer accept < ipv6 in < ipv6 out < routed drop, got %d %d %d %d:\n%s", peer, in, out, xt, rs)
+	}
+	if !strings.Contains(rs, "add counter inet platinum_filter c_ip6_fwd") {
+		t.Fatalf("the IPv6 drops reference a named counter the ruleset must create:\n%s", rs)
+	}
+}
+
+// A host whose pt_xtenant predates the gate must fail verification, so
+// ensureL2Isolation re-applies L3Ruleset (one flush-and-add transaction).
+func TestVerifyL3RequiresIP6Gate(t *testing.T) {
+	old := goodFilterHead + filterPeerAcceptRule + ",\n" + filterDropRule + "\n]}"
+	if err := VerifyL3(mustParse(t, old)); err == nil || !strings.Contains(err.Error(), "IPv6") {
+		t.Fatalf("a pt_xtenant without the IPv6 drops must not verify, got %v", err)
+	}
+	inOnly := goodFilterHead + filterPeerAcceptRule + ",\n" + filterIP6InRule + ",\n" + filterDropRule + "\n]}"
+	if err := VerifyL3(mustParse(t, inOnly)); err == nil || !strings.Contains(err.Error(), "oifname") {
+		t.Fatalf("a pt_xtenant that only drops one direction must not verify, got %v", err)
+	}
+	accepting := strings.Replace(goodFilterJSON, `"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}`,
+		`"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"accept":null}`, 1)
+	if err := VerifyL3(mustParse(t, accepting)); err == nil {
+		t.Fatal("an IPv6 rule that accepts instead of dropping must not verify")
+	}
+	otherIf := strings.Replace(goodFilterJSON, `"oifname"}},"right":"pt-br0"`, `"oifname"}},"right":"eno1"`, 1)
+	if err := VerifyL3(mustParse(t, otherIf)); err == nil {
+		t.Fatal("an IPv6 drop on a different interface must not verify")
+	}
+}
+
 // pt_xtenant must run strictly BEFORE the metadata guard, which sits at -10 in
 // the same table and contains a terminal `ct state established,related accept`.
 func TestXtenantPriorityBeatsMetadataGuard(t *testing.T) {
@@ -286,7 +327,13 @@ const goodFilterHead = `{"nftables":[
  {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20,"policy":"accept"}},
 `
 
-var goodFilterJSON = goodFilterHead + filterPeerAcceptRule + ",\n" + filterDropRule + "\n]}"
+// Verbatim `nft -j` output for the two IPv6 rules (nft v1.0.9, dev host
+// 2026-10-08), so the verifier is tested against what the kernel echoes.
+const filterIP6InRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","handle":3,"expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}}`
+
+const filterIP6OutRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","handle":4,"expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}}`
+
+var goodFilterJSON = goodFilterHead + filterPeerAcceptRule + ",\n" + filterIP6InRule + ",\n" + filterIP6OutRule + ",\n" + filterDropRule + "\n]}"
 
 func TestVerifyL3(t *testing.T) {
 	if err := VerifyL3(mustParse(t, goodFilterJSON)); err != nil {

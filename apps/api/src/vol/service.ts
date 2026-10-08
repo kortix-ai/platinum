@@ -6,7 +6,7 @@
 // storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
 // NOT NULL holds; max_bytes is the real cap.
 
-import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
 import { cfgNumber, K, volLimits } from '../config';
@@ -178,6 +178,7 @@ export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string)
 export async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
   const max = volLimits(orgId).volMaxCount;
+  if (max === null) return;
   const [{ n }] = await tx.execute(sql`
     SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
        AND mount_path IS DISTINCT FROM '/'
@@ -377,14 +378,18 @@ export async function deleteVolume(vol: VolumeRecord, opts: { ownerReap?: boolea
 
 // ── list / history / tags ─────────────────────────────────────────────────
 
-export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean }) {
+export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null }) {
   // The cursor is a volume id; anything else used to page past nothing and
   // answer an empty list as if the org had no volumes.
   if (opts.before && !VOLUME_ID_RE.test(opts.before)) throw new VolConflict(400, 'bad_request', 'before must be a volume id (the next_cursor of a previous page)');
+  // q: a case-insensitive part of the name, or the start of the id.
+  const q = (opts.q ?? '').trim().slice(0, 100);
+  const like = q.replace(/[\\%_]/g, (m) => `\\${m}`);
   const rows = await db.select().from(volumes).where(and(
     eq(volumes.orgId, orgId), eq(volumes.driver, 'vold'), isNull(volumes.deletedAt),
     opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
     opts.before ? lt(volumes.id, opts.before) : sql`true`,
+    q ? sql`(${volumes.name} ILIKE ${`%${like}%`} OR ${volumes.id} LIKE ${`${like}%`})` : sql`true`,
   )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
   const counts = await liveMountCounts(page.map((r) => r.id));
@@ -511,9 +516,18 @@ export async function restorableCommit(vol: VolumeRecord, c: CommitRecord): Prom
  * plan reserves only the blocks the store lacked when it was planned, and a
  * cancelled or refused one only what it really stored (vol/files.ts).
  */
-const PENDING_RESERVED = sql`pending_bytes > 0 AND (
-      (state = 'active' AND lease_expires_at > now())
-   OR (upload_id IS NOT NULL AND state <> 'done' AND COALESCE(finished_at, lease_expires_at) > now() - interval '48 hours'))`;
+function pendingReserved(scope: SQL) {
+  // Two sums, each over an index that holds only rows it can count (open
+  // intents; upload plans not done), instead of one over every intent with
+  // bytes the org ever had: finished ones stay for weeks. A row counts once:
+  // the second sum skips what the first counted.
+  return sql`(SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
+              WHERE ${scope} AND state = 'active' AND pending_bytes > 0 AND lease_expires_at > now())
+         + (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
+              WHERE ${scope} AND upload_id IS NOT NULL AND state <> 'done' AND pending_bytes > 0
+                AND COALESCE(finished_at, lease_expires_at) > now() - interval '48 hours'
+                AND NOT (state = 'active' AND lease_expires_at > now()))`;
+}
 
 /**
  * What a volume holds in object storage, as far as the control plane can
@@ -528,8 +542,7 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
              WHERE volume_id = ${vol.id}
                AND created_at > COALESCE((SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0)
                                             FROM region_state WHERE key = 'vol.gc.block_sweep'), now() - interval '1 day')) AS b,
-           (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
-             WHERE org_id = ${vol.orgId} AND volume_id = ${vol.id} AND ${PENDING_RESERVED}) AS p
+           ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id = ${vol.id}`)} AS p
   `) as any[];
   return Number(vol.uniqueBytes ?? 0) + Number(r?.b ?? 0) + Number(r?.p ?? 0);
 }
@@ -537,7 +550,7 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
 /**
  * Refuse a file-API write or upload plan that would take a volume past its
  * stored-bytes budget (vol.stored_bytes_factor x its size cap), or its org
- * past the sum of its tier's volumes. History, tags and pending uploads all
+ * past its stored-bytes budget (volLimits().volMaxStoredGiB). History, tags and pending uploads all
  * count, which is what keeps a small volume from holding terabytes of
  * history. Mount commits are never refused here: they carry a guest's writes.
  */
@@ -550,14 +563,13 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
       `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`,
       { limit: 'stored_bytes', max: cap, bytes: est });
   }
-  const l = volLimits(vol.orgId);
-  const orgCap = l.volMaxCount * l.volMaxGiB * GIB * factor;
+  const storedGiB = volLimits(vol.orgId).volMaxStoredGiB;
+  if (storedGiB === null) return;
+  const orgCap = storedGiB * GIB;
   const [o] = await ex.execute(sql`
-    SELECT (SELECT COALESCE(sum(unique_bytes), 0)::bigint FROM volumes
-             WHERE org_id = ${vol.orgId} AND driver = 'vold' AND deleted_at IS NULL
-               AND mount_path IS DISTINCT FROM '/') AS b,
-           (SELECT COALESCE(sum(pending_bytes), 0)::bigint FROM volume_commit_intents
-             WHERE org_id = ${vol.orgId} AND volume_id <> ${vol.id} AND ${PENDING_RESERVED}) AS p
+    -- b: the org's live volumes' unique_bytes, kept by triggers (volume_org_usage).
+    SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${vol.orgId}) AS b,
+           ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id <> ${vol.id}`)} AS p
   `) as any[];
   const orgEst = Number(o?.b ?? 0) + Number(o?.p ?? 0) - Number(vol.uniqueBytes ?? 0) + est;
   if (orgEst + Math.max(0, adding) > orgCap) {

@@ -57,6 +57,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions,
   reconcileHostCapacity, newCapacityReconcileDeferral,
+  templateDirFromRootfsPath, templateLocalityFor,
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -3115,8 +3116,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // both the materialize delay AND replication storage cost across the
       // fleet — popular templates stay clustered on the hosts already
       // serving them; cold templates only land where actually needed.
-      const tplDirMatch = (tpl.rootfsPath || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
-      const preferTemplateDir = tplDirMatch ? tplDirMatch[1] : null;
+      const preferTemplateDir = templateDirFromRootfsPath(tpl.rootfsPath);
       // Warm-snapshot locality: a stateful template forks sub-second ONLY on
       // a host that already carries its warm snapshot — anywhere else it
       // cold-boots for seconds. While a (re)baked snapshot propagates host by
@@ -5871,6 +5871,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // This /start path has no rsync fallback: fetch_snap reads CAS refs
             // from S3. Filter capability before schedule() books capacity.
             requireS3Configured: true,
+            ...await templateLocalityFor(sbx.templateId),
             capacityReconcileExcludeSandboxId: id,
             requiredVsockCid: sbx.vsockCid,
           }, sbx, 'start');
@@ -7250,6 +7251,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // A dead source cannot provide the rsync fallback used by
             // migrateSandbox. In that case only an S3-capable target is valid.
             requireS3Configured: sourceUnavailable,
+            ...await templateLocalityFor(sbx.templateId),
             capacityReconcileExcludeSandboxId: id,
             requiredVsockCid: sbx.vsockCid,
           }, sbx, 'resume');

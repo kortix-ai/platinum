@@ -49,6 +49,23 @@ export function parseMapSegment(raw: Uint8Array): string[] {
   return out;
 }
 
+/** parseMapSegment's shas as raw 32-byte records, holes skipped: no hex strings. */
+export function mapSegmentRaw(raw: Uint8Array): Buffer {
+  const buf = Buffer.from(decodeEnvelope(raw));
+  expectMagic(buf, 'PTVM', 'map segment');
+  const n = buf.readUInt32LE(8);
+  if (n > SEGMENT_BLOCKS || buf.length < 12 + n * 32) throw new Error('map segment: truncated');
+  const out = Buffer.allocUnsafe(n * 32);
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    const at = 12 + i * 32;
+    let zero = true;
+    for (let j = 0; j < 32; j++) if (buf[at + j]) { zero = false; break; }
+    if (!zero) { buf.copy(out, m * 32, at, at + 32); m++; }
+  }
+  return out.subarray(0, m * 32);
+}
+
 /** Page and ino-page shas named by an index root ("PTVI"). */
 export function parseIndexRoot(raw: Uint8Array): { pages: string[]; inoPages: string[]; entryCount: number } {
   const buf = decodeEnvelope(raw);
