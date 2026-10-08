@@ -1033,6 +1033,24 @@ function eaVoxelSvg(cells, maxH, extra, z = 13) {
   }, under.concat(over, extra || []));
 }
 
+// The balance card's wallet is lit in the card's own colour: purple, or red
+// once an enforced org is out of credits. Same token names the renderer reads,
+// so this is a palette swap, not a second renderer.
+const WALLET_TONES = {
+  ok: {
+    '--ea-vox-l': '#24173f', '--ea-vox-r': '#2e1d52', '--ea-vox-t': '#43297a',
+    '--ea-vox-l-p': '#3a2766', '--ea-vox-r-p': '#46307d', '--ea-vox-t-p': '#6448a8',
+    '--ea-vox-rim': '#4e3590', '--ea-vox-rim-p': '#7a5cc8', '--ea-accent': '#c4b5fd',
+    '--ea-vox-edge': '#4e3590', '--ea-vox-edge-p': '#7a5cc8',
+  },
+  alarm: {
+    '--ea-vox-l': '#3b1515', '--ea-vox-r': '#4a1a1a', '--ea-vox-t': '#6b2424',
+    '--ea-vox-l-p': '#5a2020', '--ea-vox-r-p': '#6e2828', '--ea-vox-t-p': '#8f3434',
+    '--ea-vox-rim': '#7f2d2d', '--ea-vox-rim-p': '#a33c3c', '--ea-accent': '#fca5a5',
+    '--ea-vox-edge': '#7f2d2d', '--ea-vox-edge-p': '#a33c3c',
+  },
+};
+
 const EaArt = {
   // sandboxes — isometric cube, purple right face
   cube: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
@@ -1114,6 +1132,20 @@ const EaArt = {
     // Top face centre of the cube at x = 6, l = 3: (78, 42 - 4 * 13 + 7).
     const dot = h('ellipse', { key: 'dot', cx: 78, cy: -3, rx: 3.6, ry: 2, style: { fill: 'var(--ea-accent)' } });
     return eaVoxelSvg(cells, 118, [dot]);
+  },
+  // billing balance — a voxel wallet: two-cell-high body, the flap folded
+  // over its front half, a clasp over the front edge with the accent dot, and
+  // cards standing proud at the back. Half-height-ish cells (z = 8) keep it a
+  // wallet, not a crate. Tones come from the wrapper (see WALLET_TONES).
+  wallet: () => {
+    const cells = [];
+    for (let x = 0; x < 7; x++) for (let y = 0; y < 4; y++) for (let l = 0; l < 3; l++) cells.push({ x, y, l });
+    for (let x = 1; x < 5; x++) for (let l = 3; l < 5; l++) cells.push({ x, y: 0, l });
+    for (let x = 0; x < 7; x++) for (let y = 2; y < 4; y++) cells.push({ x, y, l: 3, p: 1 });
+    cells.push({ x: 3, y: 4, l: 2, p: 1 }, { x: 3, y: 4, l: 3, p: 1 });
+    // Top-face centre of the clasp's upper cube (3, 4, l = 3): (-13, 49 - 32 + 7).
+    const dot = h('ellipse', { key: 'dot', cx: -13, cy: 24, rx: 3.4, ry: 1.9, style: { fill: 'var(--ea-accent)' } });
+    return eaVoxelSvg(cells, 84, [dot], 8);
   },
   // secrets — a shut padlock, cut from the same unit cubes as the key on API
   // keys so the two credential pages read as one family. One solid object: the
@@ -5565,11 +5597,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
     },
       h('span', {
         'aria-hidden': 'true',
-        className: 'pointer-events-none absolute -right-3 -bottom-4 ' + (alarm ? 'text-red-400/15' : 'text-violet-300/20'),
-        style: { width: 96, height: 96 },
-      }, h('svg', { viewBox: '0 0 24 24', width: 96, height: 96, fill: 'none', stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-        h('path', { d: 'M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1' }),
-        h('path', { d: 'M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4' }))),
+        className: 'ea pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 hidden sm:block',
+        style: alarm ? WALLET_TONES.alarm : WALLET_TONES.ok,
+      }, EaArt.wallet()),
       cellLabel(h(React.Fragment, null, h('span', { className: alarm ? 'text-red-300' : 'text-violet-300' }, Ico.wallet()), h('span', { className: alarm ? 'text-red-200/80' : 'text-violet-200/80' }, 'Credit balance')), alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
       h('div', { className: 'relative text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-300' : 'text-white') },
         balanceUsd == null
