@@ -5554,9 +5554,24 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
   // cell names its window because it is ROLLING while Limits counts the
   // calendar month (UTC): on the 2nd of the month the two differ by ~30x.
   const strip = h('div', { className: 'frame grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-zinc-900 mb-4' },
-    h('div', { className: 'px-5 py-4 min-w-0' },
-      cellLabel(h(React.Fragment, null, h('span', { className: 'text-zinc-400' }, Ico.wallet()), 'Credit balance'), alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
-      h('div', { className: 'text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-zinc-100') },
+    // The wallet cell is the one the eye should land on: a purple wash (red
+    // when out of credits counts) with an oversized wallet mark bleeding off
+    // its right edge.
+    h('div', {
+      className: 'relative overflow-hidden px-5 py-4 min-w-0',
+      style: { background: alarm
+        ? 'linear-gradient(135deg, rgba(239,68,68,0.20), rgba(239,68,68,0.04))'
+        : 'linear-gradient(135deg, rgba(124,58,237,0.32), rgba(124,58,237,0.08))' },
+    },
+      h('span', {
+        'aria-hidden': 'true',
+        className: 'pointer-events-none absolute -right-3 -bottom-4 ' + (alarm ? 'text-red-400/15' : 'text-violet-300/20'),
+        style: { width: 96, height: 96 },
+      }, h('svg', { viewBox: '0 0 24 24', width: 96, height: 96, fill: 'none', stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('path', { d: 'M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1' }),
+        h('path', { d: 'M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4' }))),
+      cellLabel(h(React.Fragment, null, h('span', { className: alarm ? 'text-red-300' : 'text-violet-300' }, Ico.wallet()), h('span', { className: alarm ? 'text-red-200/80' : 'text-violet-200/80' }, 'Credit balance')), alarm && h('span', { className: 'badge b-err text-[10px] normal-case tracking-normal' }, balanceUsd < 0 ? 'overdrawn' : 'out of credits')),
+      h('div', { className: 'relative text-3xl tabular-nums leading-none ' + (alarm ? 'text-red-300' : 'text-white') },
         balanceUsd == null
           ? (acctErr ? '—' : skel('160px'))
           : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
