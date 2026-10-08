@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
+import { TEMPLATE_HOT_HOURS } from '../templateHot';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -856,9 +857,6 @@ async function warmCandidates(region: string | null): Promise<any[]> {
   if (c && Date.now() - c.at < 60_000) return c.rows;
   const rows = (await db.execute(sql`
     SELECT t.id, t.name, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
-           (SELECT count(*)::int FROM sandboxes s
-              WHERE s.template_id = t.id AND s.deleted_at IS NULL
-                AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,
            (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used
       FROM templates t
      WHERE t.state = 'ready' AND t.manifest_s3_key IS NOT NULL
@@ -2237,12 +2235,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Chunk-warmer feed: which chunked templates should this host pre-fetch?
     //
-    // Popularity filter: only pre-warm templates that are demonstrably USED.
-    // A template counts as popular if any of:
-    //   (a) at least one sandbox is currently active on it
-    //       (running|provisioning|stopped|paused)
-    //   (b) at least one sandbox was created from it in the last 7 days
-    //       (including soft-deleted ones — recent activity counts)
+    // Popularity filter: only pre-warm templates that are demonstrably USED:
+    // a sandbox was created from it within TEMPLATE_HOT_HOURS (casGC.ts), the
+    // same window the host sweep keeps a template's chunks for. A wider window
+    // here would warm what the sweep deletes, and the two would trade the same
+    // chunks back and forth. Prod 2026-10-07: the old rule (any stopped or
+    // running sandbox, or a create within 7 days) copied every Kortix Dev CI
+    // template to all five hosts and kept 8.66 TiB of cold template chunks
+    // across the fleet. A stopped box never needs its template's chunks; it
+    // resumes from its own snapshot.
     //
     // Cold/unused chunked templates are left alone — the spawn path can
     // still materialize them on demand if anyone actually tries to use
@@ -2275,10 +2276,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         for (const t of cand) {
           if (alreadyWarmed.has(t.id)) continue;
           // Popularity gate: skip unused templates.
-          const liveSbx = Number(t.live_sbx ?? 0);
           const lastUsedMs = t.last_used ? new Date(t.last_used as any).getTime() : 0;
-          const recent = lastUsedMs > Date.now() - 7 * 24 * 3600 * 1000;
-          if (liveSbx === 0 && !recent) continue;
+          if (lastUsedMs <= Date.now() - TEMPLATE_HOT_HOURS * 3600 * 1000) continue;
           // Pull the on-disk dir name out of rootfs_path so we can match
           // against the host's templatePresence heartbeat.
           const m = String(t.rootfs_path || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);

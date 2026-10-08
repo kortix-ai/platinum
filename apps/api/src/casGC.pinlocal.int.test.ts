@@ -27,6 +27,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { liveManifestKeys, localGcHostId } from './casGC';
+import { TEMPLATE_HOT_HOURS } from './templateHot';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let hostId = '';
@@ -35,6 +36,24 @@ let unrelatedHostId = '';
 let tplId = '';
 let orgId = '';
 const sbxIds: string[] = [];
+const extraTpls: string[] = [];
+
+/** A chunked template built `builtH` hours ago and last used `usedH` hours ago (null = never). */
+async function tplAged(state: string, builtH: number, usedH: number | null): Promise<string> {
+  const id = await makeTemplate(pg!, { state });
+  extraTpls.push(id);
+  await pg!`
+    UPDATE templates
+       SET manifest_s3_key = ${`templates/${id}/manifest.json`},
+           created_at      = now() - make_interval(hours => ${builtH}),
+           last_used_at    = CASE WHEN ${usedH}::int IS NULL THEN NULL
+                                  ELSE now() - make_interval(hours => ${usedH}::int) END
+     WHERE id = ${id}`;
+  return id;
+}
+
+const tplPin = async (id: string) =>
+  (await liveManifestKeys()).find((m) => m.key === `templates/${id}/manifest.json`);
 
 /** A sandbox in `state` carrying S3 stop-snap pointers, as a stop/archive leaves it. */
 async function snapped(state: string, o: { rootfs?: boolean; mem?: boolean } = {}): Promise<string> {
@@ -73,6 +92,7 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE id = ${id}`;
   }
   if (tplId) await pg`DELETE FROM templates WHERE id = ${tplId}`;
+  for (const id of extraTpls) await pg`DELETE FROM templates WHERE id = ${id}`;
   for (const id of [hostId, replicaHostId, unrelatedHostId]) {
     if (id) await pg`DELETE FROM hosts WHERE id = ${id}`;
   }
@@ -262,11 +282,9 @@ describe('the archived rows stay in the list — the S3 sweep still needs them',
 });
 
 describe('shape', () => {
-  dbTest('template manifests always pin and carry a null bucket', async () => {
-    const all = await liveManifestKeys();
-    const tpls = all.filter((m) => m.bucket === null);
-    expect(tpls.length).toBeGreaterThan(0);
-    expect(tpls.every((m) => m.pinLocal === true)).toBe(true);
+  dbTest('a template manifest carries a null bucket, and a fresh one pins', async () => {
+    const mine = (await liveManifestKeys()).find((m) => m.key === `templates/${tplId}/manifest.json`);
+    expect(mine).toMatchObject({ bucket: null, kind: 'template', pinLocal: true });
   });
 
   dbTest('a half-snapped sandbox lists only the pointer it has', async () => {
@@ -289,5 +307,29 @@ describe('shape', () => {
     // And it survives JSON, which is how the host actually receives it.
     const wire = JSON.parse(JSON.stringify({ manifests: all }));
     for (const m of wire.manifests) expect(typeof m.pinLocal).toBe('boolean');
+  });
+});
+
+// A host keeps a template's chunks only while the template is hot. Prod
+// 2026-10-07: pinning every ready template forever held 8.66 TiB of cold
+// template chunks across five hosts. Cold ones must stay LISTED: the S3 sweep
+// reads this same list, and an omitted template would lose its chunks in S3.
+describe('templates are cached on hosts only while hot', () => {
+  const cold = TEMPLATE_HOT_HOURS + 24;
+  dbTest('used within the window: pinned', async () => {
+    expect(await tplPin(await tplAged('ready', 24 * 10, 1))).toMatchObject({ pinLocal: true });
+    expect(await tplPin(await tplAged('ready', 24 * 10, TEMPLATE_HOT_HOURS - 1))).toMatchObject({ pinLocal: true });
+  });
+  dbTest('built within the window and never used: pinned (its builder host keeps it)', async () => {
+    expect(await tplPin(await tplAged('ready', 2, null))).toMatchObject({ pinLocal: true });
+  });
+  dbTest('last used before the window: listed for the S3 sweep, not pinned on hosts', async () => {
+    expect(await tplPin(await tplAged('ready', 24 * 10, cold))).toMatchObject({ pinLocal: false, kind: 'template' });
+  });
+  dbTest('built before the window and never used: listed, not pinned', async () => {
+    expect(await tplPin(await tplAged('ready', cold, null))).toMatchObject({ pinLocal: false, kind: 'template' });
+  });
+  dbTest('a build in progress always pins', async () => {
+    expect(await tplPin(await tplAged('building', cold, null))).toMatchObject({ pinLocal: true });
   });
 });
