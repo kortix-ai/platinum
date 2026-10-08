@@ -1,7 +1,7 @@
 // Volumes in the bill, against real rows: a root volume's disk is billed once
 // (by the volume meter), volume spend counts wherever spend is read, the
-// reconciler accounts for volume debits on their own, and billed bytes follow
-// commits between sweeps.
+// reconciler accounts for volume debits on their own, and only measured bytes
+// are billed, back to when their commits landed.
 //
 // Run:
 //   DATABASE_URL=... bun test src/volumeBilling.int.test.ts
@@ -223,7 +223,6 @@ async function commit(vol: string, bytes: number): Promise<number> {
   const [r] = await pg!`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes, stats)
             VALUES (${id}, ${vol}, ${ORG}, 'fast', 'mount', 'x', 'x', ${bytes}, ${pg!.json({ uploadedBytes: bytes })})
             RETURNING created_at` as any[];
-  // A refresh counts commits up to its own millisecond.
   await Bun.sleep(2);
   return new Date(r.created_at).getTime();
 }
@@ -240,27 +239,36 @@ const settle = async (at: number) => {
   for (let i = 0; i < 3; i++) await sampleVolumeBilling({ now: new Date(at) });
 };
 
-dbTest('bytes a commit uploads after the last sweep are billed from when it landed, by the hourly refresh', async () => {
-  const { refreshAllBilledBytes } = await import('./vol/gc');
+const recordSweep = async (vol: string, bytes: number, sweptAt = new Date()) =>
+  (await import('./vol/service')).recordSweep([{ id: vol, bytes }], sweptAt);
+
+dbTest('growth a sweep measures is billed from when its commits landed, once; estimates are not billed', async () => {
+  const { storedBytesEstimate } = await import('./vol/service');
   const vol = await sweptVolume(0, new Date(Date.now() - HOUR));
   const landed = await commit(vol, TIB);
+  // Between sweeps the upload is only an estimate: shown, not billed.
+  const [rec] = await pg!`SELECT * FROM volumes WHERE id = ${vol}` as any[];
+  expect(await storedBytesEstimate({ ...rec, id: vol, orgId: ORG } as any)).toBe(TIB);
+  expect(await billedBytes(vol)).toBe(0);
+
   await Bun.sleep(1000);
-  await refreshAllBilledBytes();
+  const sweptAt = new Date();
+  await recordSweep(vol, TIB, sweptAt);
   expect(await billedBytes(vol)).toBe(TIB);
-  // The catch-up: the new bytes from the commit to the refresh.
   const [catchUp] = await closed(vol);
   expect(catchUp.bytes).toBe(TIB);
-  expect(new Date(catchUp.started_at).getTime()).toBe(landed);
+  // From the commit, its microseconds rounded up to the millisecond.
+  expect(new Date(catchUp.started_at).getTime() - landed).toBeOneOf([0, 1]);
   const settledAt = Date.now();
   await settle(settledAt);
   expect(Math.abs(await receipts(vol) - micros(TIB, settledAt - landed))).toBeLessThan(1_000);
-  // Nothing new: the next refresh leaves the bill alone.
+  // The same run recorded again (a resumed sweep) bills nothing more.
   const n = await intervals(vol);
-  await refreshAllBilledBytes();
+  await recordSweep(vol, TIB, sweptAt);
   expect(await intervals(vol)).toBe(n);
 }, 60_000);
 
-dbTest('a volume created and deleted between sweeps is billed for its life', async () => {
+dbTest('a volume deleted between sweeps is billed for its life by the next sweep', async () => {
   const { deleteVolume } = await import('./vol/service');
   const vol = await sweptVolume();
   const landed = await commit(vol, TIB);
@@ -268,38 +276,70 @@ dbTest('a volume created and deleted between sweeps is billed for its life', asy
   const [rec] = await pg!`SELECT * FROM volumes WHERE id = ${vol}` as any[];
   expect(await deleteVolume({ ...rec, id: vol } as any)).toEqual({ ok: true });
   expect((await pg!`SELECT 1 FROM volume_billing_intervals WHERE resource_id = ${vol} AND ended_at IS NULL` as any[]).length).toBe(0);
+  // The sweep still measures it (deleted within the trash window): 512 GiB.
+  await recordSweep(vol, 512 * GIB);
   const [catchUp] = await closed(vol);
-  expect(catchUp.bytes).toBe(TIB);
-  const life = new Date(catchUp.ended_at).getTime() - landed;
+  expect(catchUp.bytes).toBe(512 * GIB);
+  const [{ deleted_at }] = await pg!`SELECT deleted_at FROM volumes WHERE id = ${vol}` as any[];
+  expect(new Date(catchUp.ended_at).getTime()).toBe(new Date(deleted_at).getTime());
+  const life = new Date(deleted_at).getTime() - landed;
   expect(life).toBeGreaterThanOrEqual(1000);
   await settle(Date.now());
-  expect(Math.abs(await receipts(vol) - micros(TIB, life))).toBeLessThan(1_000);
+  expect(Math.abs(await receipts(vol) - micros(512 * GIB, life))).toBeLessThan(1_000);
 }, 60_000);
 
-dbTest('the sweep corrects the estimate down and up, and uploads before it are not counted again', async () => {
-  const { recordSweptBytes, refreshBilledBytes, storedBytesEstimate } = await import('./vol/service');
-  const vol = await sweptVolume();
-  await commit(vol, TIB);
-  await refreshBilledBytes(vol);
-  expect(await billedBytes(vol)).toBe(TIB);
-
-  // Dedup: the sweep finds 600 GiB. The bill drops, nothing is refunded.
-  await recordSweptBytes(vol, 600 * GIB, new Date());
+dbTest('a fall bills nothing back; a rise with no commits since bills from the sweep on', async () => {
+  const vol = await sweptVolume(TIB, new Date(Date.now() - HOUR));
+  await recordSweep(vol, 600 * GIB);
   expect(await billedBytes(vol)).toBe(600 * GIB);
-  // A later upload adds to the sweep's figure, not to the old estimate.
-  await commit(vol, 100 * GIB);
-  await refreshBilledBytes(vol);
-  expect(await billedBytes(vol)).toBe(700 * GIB);
-  const [rec] = await pg!`SELECT * FROM volumes WHERE id = ${vol}` as any[];
-  expect(await storedBytesEstimate({ ...rec, id: vol, orgId: ORG } as any)).toBe(700 * GIB);
+  await recordSweep(vol, 900 * GIB);
+  expect(await billedBytes(vol)).toBe(900 * GIB);
+  // Only the level changes: 1 TiB, then 600 GiB, then 900 GiB open. No catch-up.
+  expect((await closed(vol)).map((i: any) => i.bytes / GIB).sort()).toEqual([1024, 600]);
+  expect(await intervals(vol)).toBe(3);
+}, 60_000);
 
-  // The sweep finds more than the estimate (an under-reported upload): billed
-  // from the sweep on, with no catch-up for commits it already measured.
-  const before = await intervals(vol);
-  await recordSweptBytes(vol, 900 * GIB, new Date());
-  expect(await billedBytes(vol)).toBe(900 * GIB);
-  // One new interval at 900 GiB (the 700 GiB one closed), no catch-up.
-  expect(await intervals(vol)).toBe(before + 1);
-  await refreshBilledBytes(vol);
-  expect(await billedBytes(vol)).toBe(900 * GIB);
+// ── estimates never become charges ────────────────────────────────────────
+
+/** Every interval of `vol` (open ones up to `endMs`), priced by the real planner. */
+async function plannedSlices(vol: string, endMs: number) {
+  const { planVolumeBillingSlices } = await import('./volumeMetering');
+  const rows = await pg!`SELECT id::text, org_id, resource_id, resource_kind, billable_bytes::text, started_at, ended_at, settled_through
+                           FROM volume_billing_intervals WHERE resource_id = ${vol}` as any[];
+  // One epoch, on since long before any of these, so a backdated interval is
+  // priced rather than dropped as predating the meter.
+  const epochs = [{ id: '1', effective_at: '2026-01-01T00:00:00Z', settings: { [K.BILL_VOLUMES]: true, [K.VOLUME_PRICE]: 1_000_000 } }];
+  return rows.flatMap((r) => planVolumeBillingSlices(r, epochs, r.ended_at ? new Date(r.ended_at).getTime() : endMs));
+}
+const gibHours = (slices: Array<{ from: number; to: number; bytes: string }>) =>
+  slices.reduce((a, s) => a + (Number(s.bytes) / GIB) * ((s.to - s.from) / HOUR), 0);
+
+/** A commit that uploaded `bytes` and landed at `at`. */
+async function commitAt(vol: string, bytes: number, at: Date): Promise<void> {
+  const id = `c_${vol}_${Math.random().toString(36).slice(2, 10)}`;
+  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes, stats, created_at)
+            VALUES (${id}, ${vol}, ${ORG}, 'fast', 'mount', 'x', 'x', ${bytes}, ${pg!.json({ uploadedBytes: bytes })}, ${at.toISOString()}::timestamptz)`;
+}
+
+dbTest('uploads either side of a month boundary bill each month its own hours', async () => {
+  const vol = await sweptVolume(0, new Date('2026-09-30T23:00:00Z'));
+  await commitAt(vol, GIB, new Date('2026-09-30T23:30:00Z'));
+  await commitAt(vol, GIB, new Date('2026-10-01T00:30:00Z'));
+  await recordSweep(vol, 2 * GIB, new Date('2026-10-01T01:00:00Z'));
+  const slices = await plannedSlices(vol, Date.now());
+  // 1 GiB for the last half hour of September.
+  expect(gibHours(slices.filter((s) => s.day.startsWith('2026-09')))).toBeCloseTo(0.5, 6);
+}, 60_000);
+
+dbTest('a compressible upload is billed at what the sweep measured, from when it landed, never above', async () => {
+  const t0 = Date.now() - 3 * HOUR;
+  const vol = await sweptVolume(0, new Date(t0));
+  const landed = t0 + HOUR;
+  await commitAt(vol, TIB, new Date(landed));
+  // The 1 TiB of raw blocks compress to 256 GiB.
+  await recordSweep(vol, 256 * GIB, new Date(t0 + 2 * HOUR));
+  const end = Date.now() + HOUR;
+  const billed = gibHours(await plannedSlices(vol, end));
+  expect(billed).toBeLessThanOrEqual(256 * ((end - landed) / HOUR) + 1e-6);
+  expect(billed).toBeCloseTo(256 * ((end - landed) / HOUR), 3);
 }, 60_000);
