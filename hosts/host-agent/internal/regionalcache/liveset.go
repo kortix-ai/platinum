@@ -94,7 +94,10 @@ func (s *Store) collectShard(q int) []shardItem {
 }
 
 // ApplyLiveset reads one liveset stream and stamps this node's objects.
-func (s *Store) ApplyLiveset(ctx context.Context, r io.Reader) (LivesetResult, error) {
+// The epoch is committed (what LivesetEpoch reports and ranks use) only once
+// the whole stream has been read and stamped; a failed or cut-off stream
+// leaves the previous one in charge and the next fetch retries it in full.
+func (s *Store) ApplyLiveset(ctx context.Context, r io.Reader) (res LivesetResult, err error) {
 	br := bufio.NewReaderSize(r, 1<<20)
 	var hdr [livesetHeader]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
@@ -108,15 +111,29 @@ func (s *Store) ApplyLiveset(ctx context.Context, r io.Reader) (LivesetResult, e
 	if builtAt <= 0 || builtAt > int64(^uint32(0)) || count == 0 || count > livesetMaxSize {
 		return LivesetResult{}, fmt.Errorf("%w: built_at=%d count=%d", ErrLivesetFormat, builtAt, count)
 	}
-	res := LivesetResult{Epoch: uint32(builtAt), BuiltAt: time.Unix(builtAt, 0).UTC(), Count: count}
+	res = LivesetResult{Epoch: uint32(builtAt), BuiltAt: time.Unix(builtAt, 0).UTC(), Count: count}
 
 	s.mu.Lock()
-	if res.Epoch <= s.live.epoch {
+	if res.Epoch <= s.live.epoch || (s.applying != 0 && res.Epoch <= s.applying) {
 		s.mu.Unlock()
-		return res, nil // already applied, or older than what is
+		return res, nil // already applied, older than what is, or being applied
 	}
-	s.live = livesetState{epoch: res.Epoch, builtAt: builtAt, appliedAt: s.now()}
+	s.applying = res.Epoch
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.applying == res.Epoch {
+			s.applying = 0
+			if err == nil {
+				s.live = livesetState{epoch: res.Epoch, builtAt: builtAt, appliedAt: s.now()}
+			}
+		}
+		s.mu.Unlock()
+		if err == nil {
+			// Ranks read the committed liveset, so re-file everything now.
+			s.RerankAll(ctx)
+		}
+	}()
 
 	var read uint64
 	var last uint64
@@ -172,6 +189,12 @@ func (s *Store) ApplyLiveset(ctx context.Context, r io.Reader) (LivesetResult, e
 	if havePending || read != count {
 		return res, fmt.Errorf("%w: %d of %d prefixes consumed", ErrLivesetFormat, read, count)
 	}
+	s.mu.Lock()
+	superseded := s.applying != res.Epoch
+	s.mu.Unlock()
+	if superseded {
+		return res, fmt.Errorf("regional cache: liveset %d superseded while applying", res.Epoch)
+	}
 	return res, nil
 }
 
@@ -179,7 +202,7 @@ func (s *Store) stampShard(items []shardItem, live []bool, epoch uint32, builtAt
 	for i := 0; i < len(items); i += livesetBatch {
 		end := min(i+livesetBatch, len(items))
 		s.mu.Lock()
-		if s.live.epoch != epoch {
+		if s.applying != epoch {
 			s.mu.Unlock()
 			return // a newer liveset started applying
 		}
@@ -198,7 +221,8 @@ func (s *Store) stampShard(items []shardItem, live []bool, epoch uint32, builtAt
 				res.Dead++
 				res.DeadBytes += e.size
 			}
-			s.rerankLocked(&e)
+			// Not reranked here: ranks follow the committed liveset, and
+			// ApplyLiveset re-files every object once this one commits.
 			s.entries[it.sha] = e
 		}
 		s.mu.Unlock()
@@ -207,30 +231,26 @@ func (s *Store) stampShard(items []shardItem, live []bool, epoch uint32, builtAt
 
 // RerankAll re-files every object under its current rank, in batches. Ranks
 // depend on the liveset's age as well as on each object, so an expired
-// liveset has to move objects that nothing else touched.
+// liveset has to move objects that nothing else touched. It walks a copy of
+// each prefix shard's items rather than heap positions: moving an item out of
+// a heap reorders that heap, which would skip whatever landed in a position
+// already visited.
 func (s *Store) RerankAll(ctx context.Context) {
-	for r := 0; r < int(numRanks); r++ {
-		for i := 0; ; i += livesetBatch {
+	for q := 0; q < livesetShards; q++ {
+		items := s.collectShard(q)
+		for i := 0; i < len(items); i += livesetBatch {
 			if ctx.Err() != nil {
 				return
 			}
+			end := min(i+livesetBatch, len(items))
 			s.mu.Lock()
-			n := len(s.ranks[r])
-			end := min(i+livesetBatch, n)
-			moved := make([]*evictionItem, 0)
-			for j := i; j < end; j++ {
-				moved = append(moved, s.ranks[r][j])
-			}
-			for _, it := range moved {
-				if e, ok := s.entries[it.sha]; ok && e.heapItem == it {
+			for _, it := range items[i:end] {
+				if e, ok := s.entries[it.item.sha]; ok && e.heapItem == it.item {
 					s.rerankLocked(&e)
-					s.entries[it.sha] = e
+					s.entries[it.item.sha] = e
 				}
 			}
 			s.mu.Unlock()
-			if end >= n {
-				break
-			}
 		}
 	}
 }

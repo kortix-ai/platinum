@@ -93,7 +93,7 @@ func (s *Store) rankOfLocked(e *entry) uint8 {
 		if e.coldAt != 0 && class != chunkclass.Template && !(stamped && s.live.builtAt > e.coldAt) {
 			return rankCold
 		}
-		if stamped && e.handedOff {
+		if stamped && e.handedTo != 0 {
 			return rankMoved
 		}
 		live = stamped
@@ -177,6 +177,14 @@ func (s *Store) popVictimLocked() (*evictionItem, entry, bool) {
 			item := heap.Pop(&s.ranks[r]).(*evictionItem)
 			e, ok := s.entries[item.sha]
 			if !ok {
+				continue
+			}
+			if want := s.rankOfLocked(&e); want != r {
+				// Filed under a rank that no longer holds (a rerank pass
+				// has not reached it yet): re-file it, never evict on it.
+				s.rankStat.entries[r]--
+				s.rankStat.bytes[r] -= e.size
+				s.pushRankLocked(item, &e, true)
 				continue
 			}
 			if _, busy := s.inflight[item.sha]; busy {

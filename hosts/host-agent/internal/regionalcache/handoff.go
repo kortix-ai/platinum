@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -93,7 +95,7 @@ func (s *Store) Replicate(ctx context.Context, ring PeerRing, self string) (Repl
 func (s *Store) replicationCandidates(q int, epoch uint32, ring PeerRing, self string) []replCandidate {
 	type held struct {
 		sha, class string
-		handedOff  bool
+		handedTo   uint64
 	}
 	var live []held
 	for _, it := range s.collectShard(q) {
@@ -107,7 +109,7 @@ func (s *Store) replicationCandidates(q int, epoch uint32, ring PeerRing, self s
 		if class == chunkclass.Vol {
 			continue
 		}
-		live = append(live, held{it.item.sha, class, e.handedOff})
+		live = append(live, held{it.item.sha, class, e.handedTo})
 	}
 	var out []replCandidate
 	for _, h := range live {
@@ -120,19 +122,20 @@ func (s *Store) replicationCandidates(q int, epoch uint32, ring PeerRing, self s
 			}
 		}
 		owned := pos >= 0 && pos < readNodes
-		if h.handedOff {
-			if owned {
-				s.setHandedOff(h.sha, false) // the ring moved back
-			} else {
-				continue // already with its owners
-			}
-		}
 		want := min(copiesFor(h.class), len(order))
 		var targets []string
 		for i := 0; i < want; i++ {
 			if i != pos {
 				targets = append(targets, order[i])
 			}
+		}
+		if h.handedTo != 0 {
+			if !owned && h.handedTo == ownersKey(targets) {
+				continue // already with its current owners
+			}
+			// The ring moved back, or picked owners that never confirmed a
+			// copy: live again until the new owners do.
+			s.setHandedOff(h.sha, 0)
 		}
 		if owned && copiesFor(h.class) < 2 {
 			continue // its one copy is here, where hosts read it
@@ -213,7 +216,7 @@ func (s *Store) replicateShard(ctx context.Context, ring PeerRing, cands []replC
 	}
 	for i, c := range cands {
 		if c.handoff && confirmed[i] == len(c.targets) {
-			s.setHandedOff(c.sha, true)
+			s.setHandedOff(c.sha, ownersKey(c.targets))
 			res.HandedOff++
 			replicationHandedOff.Add(1)
 		}
@@ -254,14 +257,29 @@ func (s *Store) readRaw(sha string) ([]byte, error) {
 	return blob, nil
 }
 
-func (s *Store) setHandedOff(sha string, v bool) {
+// ownersKey names the set of nodes a handoff was confirmed by. Never 0.
+func ownersKey(targets []string) uint64 {
+	sorted := append([]string(nil), targets...)
+	sort.Strings(sorted)
+	h := fnv.New64a()
+	for _, t := range sorted {
+		_, _ = h.Write([]byte(t))
+		_, _ = h.Write([]byte{0})
+	}
+	if k := h.Sum64(); k != 0 {
+		return k
+	}
+	return 1
+}
+
+func (s *Store) setHandedOff(sha string, to uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.entries[sha]
 	if !ok {
 		return
 	}
-	e.handedOff = v
+	e.handedTo = to
 	s.rerankLocked(&e)
 	s.entries[sha] = e
 }

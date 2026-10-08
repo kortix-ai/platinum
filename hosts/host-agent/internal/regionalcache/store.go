@@ -150,14 +150,16 @@ type entry struct {
 	// host said the last manifest using this object was replaced (unix
 	// seconds, 0: never); liveEpoch is the last liveset that listed it
 	// (liveset.go);
-	// handedOff is set once a node that now owns it has confirmed a copy.
+	// handedTo is set once the nodes that now own it have confirmed a copy:
+	// a hash of that set of nodes (0: not handed off), so a later ring with
+	// other owners is not covered by the old confirmation.
 	coldAt    int64
 	liveEpoch uint32
 	// deadEpoch is the liveset that checked this object and did not list it.
 	// An object no liveset has checked is never dead, only unknown, so an
 	// object a pass happened to miss can only be kept, never thrown out.
 	deadEpoch uint32
-	handedOff bool
+	handedTo  uint64
 }
 
 // evictionHeap keeps exactly one item per indexed object. Open uses heap.Fix,
@@ -236,6 +238,9 @@ type Store struct {
 	// the lowest rank that has one.
 	ranks    [numRanks]evictionHeap
 	live     livesetState
+	// applying is the liveset being stamped. It becomes live only once its
+	// whole stream has applied, so a cut-off download is retried in full.
+	applying uint32
 	rankStat rankCounters
 	inflight map[string]*putCall
 	evicting map[string]chan struct{}
