@@ -97,6 +97,9 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const [loadingMore, setLoadingMore] = useState(false);
   // With pages left to load, a search runs on the server over every volume.
   const [found, setFound] = useState<{ q: string; rows: any[]; cursor: string | null } | null>(null);
+  // Bumped by every reload: a reload drops the found rows, so the active
+  // search must run again even when api, q and serverSearch are unchanged.
+  const [listGen, setListGen] = useState(0);
   const q = query.trim();
   const serverSearch = !!more && !!q;
   const visible = useMemo(() => {
@@ -114,7 +117,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       } catch (e: any) { if (alive) setErr(volErrorText(e)); }
     }, 300);
     return () => { alive = false; clearTimeout(t); };
-  }, [api, q, serverSearch]);
+  }, [api, q, serverSearch, listGen]);
   const { sorted, sort, onSort } = useSorted(visible, 'created_at', 'desc');
   const pg = usePaged(sorted, 25, `${sort.key}:${sort.dir}:${query}`);
   if (vols) remRows('vol', vols.length);
@@ -126,7 +129,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     try {
       // The newest pages; the table sorts and searches them client-side.
       const r = await fetchVolumes(api, {});
-      setVols(r.rows); setMore(r.cursor); setFound(null); setErr('');
+      setVols(r.rows); setMore(r.cursor); setFound(null); setListGen(g => g + 1); setErr('');
     } catch (e: any) { setErr(volErrorText(e)); setVols(v => v ?? []); }
     finally { setRefreshing(false); }
   }, [api]);
