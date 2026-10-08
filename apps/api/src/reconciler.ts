@@ -2655,12 +2655,41 @@ const DRAIN_MIGRATIONS_PER_CYCLE = 3;
 // off again. Keyed by source host so a different host that needs relieving is
 // never suppressed. `force` (the manual button) bypasses it.
 let rebalanceAllBlocked: { hostId: string; until: number } | null = null;
+// Boxes whose move just failed, keyed to when they may be tried again
+// (REBALANCE_FAILED_RETRY_SEC). In-memory for the same reason as above: a swap
+// or leader change costs one more attempt per box, then they sit out again.
+const rebalanceFailedUntil = new Map<string, number>();
+
+/**
+ * The stopped boxes the rebalancer may move off `sourceHostId`, coldest first.
+ * See the selection notes in rebalanceFleet; exported so the filter runs
+ * against real Postgres in rebalance.int.test.ts.
+ */
+export async function rebalanceCandidates(sourceHostId: string, limit: number, skipIds: string[] = []): Promise<Array<{ id: string; internal_ip: string | null }>> {
+  const { REBALANCE_ARCHIVE_HORIZON_HOURS } = await import('./rebalance');
+  const skipArr = `{${skipIds.join(',')}}`;
+  return await db.execute(sql`
+    SELECT id, internal_ip FROM ${sandboxes}
+     WHERE host_id = ${sourceHostId} AND state = 'stopped' AND deleted_at IS NULL
+       AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
+       AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
+       AND snap_refs_descriptor_key IS NOT NULL AND snap_refs_sidecar_key IS NOT NULL
+       AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
+       AND COALESCE(snap_refs_generation, '') <> ''
+       -- Same deadline enforceAutoArchive uses. auto_archive_days = 0 never archives.
+       AND NOT (COALESCE(auto_archive_days, 0) > 0
+                AND COALESCE(stopped_at, created_at) + make_interval(days => auto_archive_days)
+                    < NOW() + make_interval(hours => ${REBALANCE_ARCHIVE_HORIZON_HOURS}))
+       AND id <> ALL(${skipArr}::text[])
+     ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
+     LIMIT ${limit}`) as any[];
+}
 export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   moved: number; reason: string;
   source?: string; target?: string; spreadPct?: number | null;
 }> {
   const { migrateSandbox } = await import('./migration');
-  const { planRebalance, rebalanceBackoffDecision, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { planRebalance, rebalanceBackoffDecision, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC, REBALANCE_FAILED_RETRY_SEC } = await import('./rebalance');
   const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
@@ -2793,16 +2822,10 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // Over-fetch: a candidate whose guest IP the target already claims is
   // skipped this cycle (the target would refuse its resume) and the next
   // candidate takes its slot, so one colliding address cannot stall a batch.
-  const movable = await db.execute(sql`
-    SELECT id, internal_ip FROM ${sandboxes}
-     WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
-       AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
-       AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
-       AND snap_refs_descriptor_key IS NOT NULL AND snap_refs_sidecar_key IS NOT NULL
-       AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
-       AND COALESCE(snap_refs_generation, '') <> ''
-     ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
-     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE * REBALANCE_GUEST_IP_OVERFETCH}`) as any[];
+  const now = Date.now();
+  for (const [id, until] of rebalanceFailedUntil) if (until <= now) rebalanceFailedUntil.delete(id);
+  const movable = await rebalanceCandidates(plan.source.id,
+    REBALANCE_MIGRATIONS_PER_CYCLE * REBALANCE_GUEST_IP_OVERFETCH, [...rebalanceFailedUntil.keys()]);
 
   if (!movable.length) {
     return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
@@ -2844,7 +2867,8 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
       // transient S3 hiccup simply retries. Logged at warn and NOT captured as an
       // exception — a failed optional optimisation must never page anyone.
       failed++;
-      console.warn(`[reconciler] rebalance: ${s.id} failed (will retry): ${e.message}`);
+      rebalanceFailedUntil.set(s.id as string, Date.now() + REBALANCE_FAILED_RETRY_SEC * 1000);
+      console.warn(`[reconciler] rebalance: ${s.id} failed (skipped for ${REBALANCE_FAILED_RETRY_SEC / 3600}h): ${e.message}`);
     }
   }
 
