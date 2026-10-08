@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -98,7 +101,59 @@ func (volCP) AwaitSettledHead(ctx context.Context, mountID string, wait time.Dur
 	return volCP{}.awaitHead(ctx, mountID, "", wait, true)
 }
 
+// volHeadDeriveBudget bounds how long one head read waits out the control
+// plane's "still being derived" answer: a sub_path mount's head is a folder
+// image the CP derives after every head move, a second or two after a write.
+// Past the budget the read fails with errVolHeadDeriving, which the sync
+// defers like an unsettled one. (Variables for tests.)
+var (
+	volHeadDeriveBudget = 15 * time.Second
+	volHeadDeriveDelay  = time.Second
+	volHeadDeriveMax    = 4 * time.Second
+)
+
+var errVolHeadDeriving = &vold.CodedError{Code: "unavailable", Msg: "sync: the sub_path image of the head is still being derived; retrying", Retryable: true}
+
+// volHeadUnavailable is a head read the CP marked retryable, with the wait
+// it asked for (retry_after in the body, or Retry-After).
+type volHeadUnavailable struct {
+	*httpStatusError
+	after time.Duration
+}
+
+func (e *volHeadUnavailable) Unwrap() error { return e.httpStatusError }
+
 func (volCP) awaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+	deadline := time.Now().Add(volHeadDeriveBudget)
+	delay := volHeadDeriveDelay
+	for {
+		out, err := volCP{}.headOnce(ctx, mountID, afterJob, wait, settled)
+		var un *volHeadUnavailable
+		if !errors.As(err, &un) {
+			return out, err
+		}
+		pause := delay
+		if un.after > pause {
+			pause = un.after
+		}
+		if time.Until(deadline) < pause {
+			log.Printf("[host-agent] volume head %s: still unavailable after %s: %v", mountID, volHeadDeriveBudget, err)
+			return out, fmt.Errorf("%w (%v)", errVolHeadDeriving, err)
+		}
+		t := time.NewTimer(pause)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return out, ctx.Err()
+		case <-t.C:
+		}
+		if delay *= 2; delay > volHeadDeriveMax {
+			delay = volHeadDeriveMax
+		}
+	}
+}
+
+func (volCP) headOnce(ctx context.Context, mountID, afterJob string, wait time.Duration, settled bool) (vold.HeadResp, error) {
 	var out vold.HeadResp
 	q := url.Values{}
 	if afterJob != "" {
@@ -123,7 +178,22 @@ func (volCP) awaitHead(ctx context.Context, mountID, afterJob string, wait time.
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return out, &httpStatusError{status: resp.StatusCode, body: string(b)}
+		se := &httpStatusError{status: resp.StatusCode, body: string(b)}
+		var e struct {
+			Retryable  bool    `json:"retryable"`
+			RetryAfter float64 `json:"retry_after"`
+		}
+		if resp.StatusCode >= 500 && json.Unmarshal(b, &e) == nil && e.Retryable {
+			after := time.Duration(e.RetryAfter * float64(time.Second))
+			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && after == 0 {
+				after = time.Duration(s) * time.Second
+			}
+			if after > volHeadDeriveMax {
+				after = volHeadDeriveMax
+			}
+			return out, &volHeadUnavailable{httpStatusError: se, after: after}
+		}
+		return out, se
 	}
 	return out, json.Unmarshal(b, &out)
 }
