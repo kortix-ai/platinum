@@ -206,16 +206,30 @@ export async function ingestL1ProbeResult(hostId: string, result: L2ProbeResult)
 // ── admin view ─────────────────────────────────────────────────────────────
 
 export type L1Summary = {
+  /** Hosts that answered, of the `expected` hosts the probe goes to. */
   hosts: number;
+  expected: number;
+  /** Every expected host answered: only then is in_all "in every L1". */
+  full: boolean;
   checked: number; checked_bytes: number;
   in_any: number; in_any_bytes: number;
   in_all: number; in_all_bytes: number;
 };
 
-/** For each CAS object in the sample, how many answering hosts hold it. */
-export function summariseL1(sample: Array<{ size: number; vol: boolean }>, l1: Record<string, any>): L1Summary {
-  const answers = Object.values(l1 ?? {}).filter((a: any) => Array.isArray(a?.present) && typeof a?.checked === 'number');
-  const out: L1Summary = { hosts: answers.length, checked: 0, checked_bytes: 0, in_any: 0, in_any_bytes: 0, in_all: 0, in_all_bytes: 0 };
+/**
+ * For each CAS object in the sample, how many answering hosts hold it. Only
+ * answers from `expected` (the region's L2-enabled hosts) count, so a host
+ * that left cannot stand in for one that has not answered yet.
+ */
+export function summariseL1(sample: Array<{ size: number; vol: boolean }>, l1: Record<string, any>, expected: string[]): L1Summary {
+  const want = new Set(expected);
+  const answers = Object.entries(l1 ?? {})
+    .filter(([id, a]: [string, any]) => want.has(id) && Array.isArray(a?.present) && typeof a?.checked === 'number')
+    .map(([, a]) => a);
+  const out: L1Summary = {
+    hosts: answers.length, expected: want.size, full: want.size > 0 && answers.length === want.size,
+    checked: 0, checked_bytes: 0, in_any: 0, in_any_bytes: 0, in_all: 0, in_all_bytes: 0,
+  };
   if (!answers.length) return out;
   const holders = new Array<number>(sample.length).fill(0);
   for (const a of answers) for (const i of a.present as number[]) if (i >= 0 && i < holders.length) holders[i]!++;
@@ -235,6 +249,12 @@ export async function readCacheNodeInsight() {
       FROM cache_nodes n LEFT JOIN cache_node_insight i ON i.node_id = n.id
      WHERE n.state <> 'disabled'
      ORDER BY n.region, n.label`) as any[];
+  // The hosts nextL1Probe sends samples to, per region.
+  const hostRows = await db.execute(sql`
+    SELECT region, array_agg(id) AS ids FROM hosts
+     WHERE regional_cache_enabled AND state IN ('ready', 'draining')
+     GROUP BY region`) as any[];
+  const expectedByRegion = new Map<string, string[]>(hostRows.map((h) => [String(h.region), (h.ids ?? []) as string[]]));
   return {
     nodes: rows.map((r) => {
       const p = r.profile as Record<string, any> | null;
@@ -266,7 +286,7 @@ export async function readCacheNodeInsight() {
         sample_size: sample.length,
         sample_bytes: sampleBytes,
         vol_bytes_share: sampleBytes > 0 ? Number(p?.vol_sample_bytes ?? 0) / sampleBytes : null,
-        l1: summariseL1(sample, r.l1 ?? {}),
+        l1: summariseL1(sample, r.l1 ?? {}, expectedByRegion.get(String(r.region)) ?? []),
         dead: r.dead ?? null,
         dead_checked_at: r.dead_checked_at ? new Date(r.dead_checked_at).toISOString() : null,
       };

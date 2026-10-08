@@ -27,8 +27,18 @@ describe('cache node insight', () => {
       h2: { checked: 3, present: [0] },
       h3: { sent_at: '2026-10-08T00:00:00Z' }, // asked, not answered: not a holder and not in the denominator
     };
-    expect(summariseL1(sample, l1)).toEqual({
-      hosts: 2, checked: 3, checked_bytes: 11, in_any: 2, in_any_bytes: 3, in_all: 1, in_all_bytes: 1,
+    expect(summariseL1(sample, l1, ['h1', 'h2'])).toEqual({
+      hosts: 2, expected: 2, full: true, checked: 3, checked_bytes: 11, in_any: 2, in_any_bytes: 3, in_all: 1, in_all_bytes: 1,
     });
+  });
+
+  test('one responding host of several is not "every L1": coverage is reported and full stays false', () => {
+    const sample = [{ size: 1, vol: false }, { size: 2, vol: false }];
+    const l1 = { h1: { checked: 2, present: [0, 1] }, gone: { checked: 2, present: [] } };
+    const s = summariseL1(sample, l1, ['h1', 'h2', 'h3']);
+    expect(s.hosts).toBe(1);
+    expect(s.expected).toBe(3);
+    expect(s.full).toBe(false);
+    expect(s.in_all_bytes).toBe(3); // all RESPONDING hosts, not every L1
   });
 });

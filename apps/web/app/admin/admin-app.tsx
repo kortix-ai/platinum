@@ -2760,8 +2760,8 @@ const L2ContentsPanel = ({ token }) => {
             hint=${h.unknownHistoryPct ? `${fmtPct(h.unknownHistoryPct)} of bytes predate the node's last restart and are left out` : ''} />
           <${L2Stat} label="dead" value=${fmtPct(h.deadPct)} tone=${warnIf(h.deadPct, 20)}
             sub=${node.dead ? `no live manifest, checked ${ageStr(node.dead_checked_at)} ago` : 'after the next CAS sweep'} />
-          <${L2Stat} label="already in every L1" value=${fmtPct(h.inAllL1Pct)} tone=${warnIf(h.inAllL1Pct, 30)}
-            sub=${node.l1.hosts ? `${fmtPct(h.inAnyL1Pct)} in at least one of ${node.l1.hosts} hosts` : 'waiting for hosts to answer'} />
+          <${L2Stat} label=${node.l1.full ? 'already in every L1' : 'in all responding hosts'} value=${fmtPct(h.inAllL1Pct)} tone=${warnIf(h.inAllL1Pct, 30)}
+            sub=${node.l1.hosts ? `${node.l1.hosts} of ${node.l1.expected} hosts answered · ${fmtPct(h.inAnyL1Pct)} in at least one` : 'waiting for hosts to answer'} />
           <${L2Stat} label="retention" value=${h.retentionS === null ? '—' : h.retentionS === Infinity ? `>${fmtDuration(p.age_edges_s[p.age_edges_s.length - 1])}` : `~${fmtDuration(h.retentionS)}`}
             sub=${`median age at eviction · LRU tail idle ${fmtDuration(p.lru_idle_s)}`} />
         </div>
