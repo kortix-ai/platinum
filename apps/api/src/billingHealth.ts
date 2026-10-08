@@ -93,10 +93,8 @@ export async function readBillingHealth(
           WHERE w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping', 'stopped')
             AND COALESCE(s.disk_gb, 0) > 0
-            -- A root-volume sandbox's disk is billed by the volume meter, so the
-            -- sampler never settles its storage (billing.ts rootVolumeSbx).
-            AND NOT EXISTS (SELECT 1 FROM volume_mounts m
-                             WHERE m.sandbox_id = s.id AND m.mount_path = '/' AND m.unmounted_at IS NULL)
+            -- Root-volume sandboxes stay in: the sampler settles their storage
+            -- at zero (billing.ts rootVolumeSbx), so their watermark moves too.
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true') AS oldest_unsettled_storage_s,
         -- GREATEST(...,0): since PG14 reltuples is -1 on a relation that has never
         -- been analysed, and a gauge that reports -1 rows reads as a bug in the

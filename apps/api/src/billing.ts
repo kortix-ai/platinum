@@ -731,6 +731,9 @@ export async function sampleUptime(
   // in that volume, which the volume meter already bills by stored bytes; its
   // disk_gb is not billed a second time. The live root mount is the marker: it
   // is written by the create itself and lasts until the sandbox is deleted.
+  // Its storage is still SETTLED, at zero: the storage watermark advances every
+  // cycle exactly as if the disk were billed, so the oldest-unsettled gauges
+  // keep watching it and nothing is owed if the mount ever goes away.
   const rootVolumeSbx = sql`EXISTS (SELECT 1 FROM volume_mounts m
                                      WHERE m.sandbox_id = s.id AND m.mount_path = '/' AND m.unmounted_at IS NULL)`;
   // Prices read ONCE per cycle: a mid-cycle price change applies next cycle,
@@ -855,6 +858,7 @@ export async function sampleUptime(
     const found = await db.execute(sql`
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
              CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
+             ${rootVolumeSbx} AS root_volume,
              s.started_at, s.created_at, s.billable_since,
              w.billed_through         AS anchor_ts,
              w.storage_billed_through AS storage_anchor_ts,
@@ -896,7 +900,7 @@ export async function sampleUptime(
          -- storage needs the flag AND a disk. A stopped box with vCPUs and no
          -- disk is billable for neither and is excluded by both.
          AND ((s.state IN ('running', 'stopping') AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0))
-              ${billStorage ? sql`OR (COALESCE(s.disk_gb, 0) > 0 AND NOT ${rootVolumeSbx})` : sql``})
+              ${billStorage ? sql`OR COALESCE(s.disk_gb, 0) > 0` : sql``})
          AND s.id > ${cursor}${only?.orgId ? sql` AND s.org_id = ${only.orgId}` : sql``}${only?.sandboxId ? sql` AND s.id = ${only.sandboxId}` : sql``}
        ORDER BY s.id
        LIMIT ${sampleBatch}
@@ -1005,7 +1009,11 @@ export async function sampleUptime(
           + 'These seconds are NOT billed and will never be. This bounds catch-up after a settlement '
           + 'outage; if it is firing in steady state, settlement is broken, not slow.');
       }
-      if (built.rows.length === 0) { zeroSecs++; continue; }
+      // A root-volume sandbox's storage settles at zero (see rootVolumeSbx): no
+      // row, but the storage watermark still advances, so a stopped one with
+      // nothing else to bill is still claimed.
+      const settleStorageAtZero = billStorage && r.root_volume === true;
+      if (built.rows.length === 0 && !settleStorageAtZero) { zeroSecs++; continue; }
       rowsBySandbox.set(r.id, built.rows);
       if (accWrite) {
         segCtx.set(r.id, {
@@ -1058,7 +1066,7 @@ export async function sampleUptime(
         observed,
         storageObserved,
         next: billedCompute ? computeIso : observed,
-        nextStorage: billedStorage ? storageIso : storageObserved,
+        nextStorage: (billedStorage || settleStorageAtZero) ? storageIso : storageObserved,
         openVer: Number(r.open_ver ?? 0),
         needsResumeFence: resumeMs != null && (
           new Date(r.anchor_ts).getTime() < resumeMs || new Date(r.storage_anchor_ts ?? r.anchor_ts).getTime() < resumeMs),
@@ -1275,8 +1283,10 @@ export async function sampleUptime(
           const winners = new Set(claimedIds);
           const toWrite: SampleRow[] = [];
           for (const id of winners) toWrite.push(...(rowsBySandbox.get(id) ?? []));
-          if (toWrite.length === 0) return;
-          if (rowWrite) await tx.insert(billingEvents).values(toWrite.map((r) => ({
+          // A winner can carry no rows: a root-volume sandbox settling its
+          // storage at zero. It still gets its segment plan and resume fence
+          // below; only the insert needs something to write.
+          if (rowWrite && toWrite.length > 0) await tx.insert(billingEvents).values(toWrite.map((r) => ({
             id: `bill_${ulid()}`,
             orgId: r.orgId,
             sandboxId: r.sandboxId,
