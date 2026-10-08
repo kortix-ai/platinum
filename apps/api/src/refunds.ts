@@ -329,9 +329,27 @@ function centsToMicros(amount: unknown, currency: unknown, label: string): numbe
  * redelivery of either.
  */
 export async function handleRefund(event: any): Promise<void> {
+  const refundId: unknown = event?.data?.object?.id;
+  if (typeof refundId !== 'string' || !refundId) return;
+  // ONE HANDLER PER REFUND AT A TIME, and Stripe is read INSIDE that turn. A
+  // 'succeeded' handler that read Stripe before the refund failed, and then waited
+  // on the payment lock while the 'failed' handler found no clawback to reverse,
+  // went on to claw the credit back for a refund the customer never received.
+  // Serialized, whichever handler runs second reads the newer status.
+  await withRefundLock(refundId, () => handleRefundLocked(event, refundId));
+}
+
+/** Hold an advisory lock on one refund id for the duration of `fn`. The work in
+ *  `fn` runs on its own connections; this transaction only owns the lock. */
+async function withRefundLock(refundId: string, fn: () => Promise<void>): Promise<void> {
+  await db.transaction(async (tx: any) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`refund-status:${refundId}`}))`);
+    await fn();
+  });
+}
+
+async function handleRefundLocked(event: any, refundId: string): Promise<void> {
   const snapshot = event?.data?.object ?? {};
-  const refundId: string | undefined = snapshot.id;
-  if (!refundId) return;
 
   // The event is a SNAPSHOT. A refund can go succeeded → failed days later (a
   // closed card), and Stripe can deliver the older 'succeeded' after the newer
