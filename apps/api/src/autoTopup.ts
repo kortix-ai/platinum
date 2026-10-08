@@ -500,7 +500,7 @@ async function voidInvoiceBestEffort(orgId: string, invoiceId: string | null): P
  *  the transaction — suspendAutoTopup() writes the very row we hold locked, from a
  *  different pooled connection, which would deadlock against ourselves. */
 type ClaimDecision =
-  | { kind: 'claimed'; chargeCents: number; creditMicros: number; capReachedAfter: boolean }
+  | { kind: 'claimed'; chargeCents: number; creditMicros: number }
   | { kind: 'skipped' }
   | { kind: 'cap_exhausted'; chargedCents24h: number; wouldChargeCents: number; remainingCents: number };
 
@@ -638,7 +638,6 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
     }
     if (charged.status === 'paid') {
       await settleSucceeded(orgId, attemptId, charged.piId, creditMicros, chargeCents);
-      if (decision.capReachedAfter) await notifyCapReached(orgId, cfg);
       return 'charged';
     }
     // Not paid, and Stripe did not throw. The invoice status alone cannot tell
@@ -680,7 +679,6 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
 
   if (pi?.status === 'succeeded') {
     await settleSucceeded(orgId, attemptId, pi.id, creditMicros, chargeCents);
-    if (decision.capReachedAfter) await notifyCapReached(orgId, cfg);
     return 'charged';
   }
   // Stripe normally THROWS authentication_required for off_session; a returned
@@ -812,11 +810,7 @@ async function claimUnderLock(
       ${chargeCents}, ${creditMicros}, ${idempotencyKey}, ${card.id}, now(), now()
     )
   `);
-  // Whether this charge leaves too little of the day's cap for another minimum
-  // top-up: the sweep tells the customer auto top-up is done for the day.
-  const capReachedAfter = cfg.dailyCapCents > 0
-    && cfg.dailyCapCents - (g.chargedCents24h + chargeCents) < capFloorCents(cfg);
-  return { kind: 'claimed', chargeCents, creditMicros, capReachedAfter };
+  return { kind: 'claimed', chargeCents, creditMicros };
 }
 
 /** The smallest charge worth making: Stripe's floor, or the configured minimum. */
@@ -873,19 +867,36 @@ async function settleSucceeded(
     actorType: 'system',
     metadata: { topup_attempt_id: attemptId, payment_intent: piId, charge_cents: chargeCents },
   });
-  await db.execute(sql`
-    UPDATE topup_attempts
+  const moved = await db.execute(sql`
+    WITH prev AS (SELECT state FROM topup_attempts WHERE id = ${attemptId} FOR UPDATE)
+    UPDATE topup_attempts t
        SET state = 'succeeded',
-           stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
-           granted_at = COALESCE(granted_at, now()),
-           settled_at = COALESCE(settled_at, now()),
+           stripe_payment_intent_id = COALESCE(t.stripe_payment_intent_id, ${piId}),
+           granted_at = COALESCE(t.granted_at, now()),
+           settled_at = COALESCE(t.settled_at, now()),
            failure_code = NULL, failure_message = NULL,
            updated_at = now()
-     WHERE id = ${attemptId}
-  `);
-  await clearNotification(orgId, 'topup_failed');
-  await clearNotification(orgId, 'topup_requires_action');
-  await clearNotification(orgId, 'topup_cap_reached');
+      FROM prev
+     WHERE t.id = ${attemptId}
+    RETURNING prev.state AS prev_state
+  `) as any[];
+  // Only the settle that actually moved the attempt speaks for the org's state
+  // NOW. A redelivered success for an old top-up used to clear the notice of a
+  // pause that happened after it, so the customer was never told.
+  if (moved.length && moved[0].prev_state !== 'succeeded') {
+    await clearNotification(orgId, 'topup_failed');
+    await clearNotification(orgId, 'topup_requires_action');
+    await clearNotification(orgId, 'topup_cap_reached');
+    // Whichever path settled the charge (the sweep, the webhook for an async
+    // capture or an invoice, the reaper) reports a day's cap it used up. Only the
+    // sweep's synchronous path did, so a partial top-up settled any other way
+    // never told the customer that auto top-up was done for the day.
+    const cfg = readConfig();
+    if (cfg.dailyCapCents > 0) {
+      const g = await readGuards(db, orgId, cfg.cooldownMin);
+      if (cfg.dailyCapCents - g.chargedCents24h < capFloorCents(cfg)) await notifyCapReached(orgId, cfg);
+    }
+  }
   console.log(
     `[topup] org=${orgId} attempt=${attemptId} CHARGED ${chargeCents}¢ → +${creditMicros}µ$ ` +
     `applied=${res.applied} balance=${res.balanceMicros}µ$ pi=${piId}`,

@@ -451,3 +451,51 @@ dbTest('an invoice whose payment was never attempted is abandoned, not reported 
   expect(await suspendedOf(org)).toBe(false);
   expect(stripeState.voided).toContain(invId);
 });
+
+dbTest('a redelivered success for an old top-up does not clear a newer pause notice', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  const first = await strandedAttempt(org, card, 120);
+  const firstPi = `pi_hard_${RUN}_old_${Math.random().toString(36).slice(2, 8)}`;
+  await pg!`UPDATE topup_attempts SET stripe_payment_intent_id = ${firstPi} WHERE id = ${first}`;
+  const success = { id: firstPi, metadata: { org_id: org, topup_attempt_id: first } };
+  await reconcileTopupSucceeded(success, 'evt_old_ok');
+
+  // A later attempt is declined: auto top-up pauses and the notice is armed.
+  await reconcileTopupFailed({
+    id: `pi_hard_${RUN}_new_${Math.random().toString(36).slice(2, 8)}`,
+    metadata: { org_id: org, topup_attempt_id: await strandedAttempt(org, card, 1) },
+    last_payment_error: { code: 'card_declined', decline_code: 'insufficient_funds' },
+  }, 'evt_new_fail');
+  expect((await notice(org, 'topup_failed'))?.cleared_at).toBeNull();
+
+  // Stripe redelivers the OLD success.
+  await reconcileTopupSucceeded(success, 'evt_old_ok');
+
+  expect(await suspendedOf(org)).toBe(true);
+  expect((await notice(org, 'topup_failed'))?.cleared_at).toBeNull();
+  expect(await balanceOf(org)).toBe(60 * M);
+});
+
+dbTest('a top-up clamped to the daily cap and settled by webhook still sends the daily-limit notice', async () => {
+  reset();
+  stripeState.piStatus = 'processing';          // async capture: the webhook settles it
+  const { org, card } = await armedOrg(1 * M);
+  // $480 of the $500 cap already charged today.
+  await pg!`INSERT INTO topup_attempts (id, org_id, state, trigger_balance_micros, threshold_micros, target_micros,
+              charge_cents, credit_micros, stripe_idempotency_key, payment_method_id, created_at, updated_at, settled_at)
+            VALUES (${'tua_cap_prev_' + org}, ${org}, 'succeeded', 0, ${10 * M}, ${60 * M}, 48000, ${480 * M},
+                    ${'k_cap_prev_' + org}, ${card}, now() - interval '2 hours', now() - interval '2 hours', now())`;
+
+  await sweepAutoTopups();
+  const [a] = (await pg!`SELECT id, charge_cents, stripe_payment_intent_id FROM topup_attempts
+                          WHERE org_id = ${org} AND state = 'processing'`) as any[];
+  expect(Number(a.charge_cents)).toBe(2000);                // the partial top-up
+  expect(await notice(org, 'topup_cap_reached')).toBeNull();
+
+  await reconcileTopupSucceeded({ id: a.stripe_payment_intent_id, metadata: { org_id: org, topup_attempt_id: a.id } }, 'evt_cap_ok');
+
+  const n = await notice(org, 'topup_cap_reached');
+  expect(n).not.toBeNull();
+  expect(n.cleared_at).toBeNull();
+});
