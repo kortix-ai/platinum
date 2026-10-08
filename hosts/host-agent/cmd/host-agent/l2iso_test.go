@@ -30,7 +30,8 @@ func newRecorder() *nftRecorder {
 // install swaps the package's exec hooks and restores them on cleanup.
 func (r *nftRecorder) install(t *testing.T) {
 	t.Helper()
-	oldNft, oldScript, oldBrif := runNft, runNftScript, brifDir
+	oldNft, oldScript, oldBrif, oldRA := runNft, runNftScript, brifDir, bridgeAcceptRA
+	bridgeAcceptRA = filepath.Join(t.TempDir(), "accept_ra") // absent: a host with no bridge yet
 	runNft = func(args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
 		if len(args) >= 5 && args[0] == "-j" && args[1] == "list" && args[2] == "table" {
@@ -44,7 +45,7 @@ func (r *nftRecorder) install(t *testing.T) {
 		return nil, nil
 	}
 	t.Cleanup(func() {
-		runNft, runNftScript, brifDir = oldNft, oldScript, oldBrif
+		runNft, runNftScript, brifDir, bridgeAcceptRA = oldNft, oldScript, oldBrif, oldRA
 		l2Mu.Lock()
 		antispoofInstalled = false
 		l2LastUncovered = ""
@@ -97,6 +98,17 @@ const bridgeTableJSON = `{"nftables":[
 ]}`
 
 const filterTableJSON = `{"nftables":[
+ {"table":{"family":"inet","name":"platinum_filter"}},
+ {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
+ {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"concat":[{"payload":{"protocol":"ip","field":"saddr"}},{"payload":{"protocol":"ip","field":"daddr"}}]},"right":"@peer_ips"}},{"counter":"c_peer_routed"},{"accept":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}
+]}`
+
+// Every prod host on 2026-10-08: peering in place, no IPv6 gate.
+const preIP6FilterJSON = `{"nftables":[
  {"table":{"family":"inet","name":"platinum_filter"}},
  {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
  {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
@@ -179,6 +191,55 @@ func TestEnsureL2IsolationSteadyStateIsReadOnly(t *testing.T) {
 	}
 	if len(r.scripts) != 0 {
 		t.Fatalf("healthy host must not re-apply: %v", r.scripts)
+	}
+}
+
+// A prod host as it is before the IPv6 gate ships: one L3 re-apply (flush and
+// re-add in one transaction), nothing deleted, the bridge layer untouched.
+func TestEnsureL2IsolationAddsIP6GateInPlace(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	r.tables["inet platinum_filter"] = preIP6FilterJSON
+	runNftScript = func(script string) ([]byte, error) {
+		r.scripts = append(r.scripts, script)
+		if strings.Contains(script, "add table inet platinum_filter") {
+			r.tables["inet platinum_filter"] = filterTableJSON
+		}
+		return nil, nil
+	}
+	if err := ensureL2Isolation(); err != nil {
+		t.Fatalf("a pre-IPv6-gate host must converge in one pass, got %v", err)
+	}
+	if len(r.scripts) != 1 || !strings.Contains(r.scripts[0], `meta nfproto ipv6 iifname "pt-br0" counter name c_ip6_fwd drop`) {
+		t.Fatalf("want exactly one L3 apply carrying the IPv6 drops, got %v", r.scripts)
+	}
+	if len(r.cmds) != 0 {
+		t.Fatalf("adding the gate must not delete or touch anything else, cmds=%v", r.cmds)
+	}
+}
+
+// The bridge must never learn routes from a guest: accept_ra goes to 0 once,
+// and a host without the bridge yet is left alone.
+func TestEnsureL2IsolationIgnoresGuestRouterAdverts(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	r.tables["inet platinum_filter"] = filterTableJSON
+	if err := ensureL2Isolation(); err != nil {
+		t.Fatalf("no bridge yet must not fail the gate: %v", err)
+	}
+	if _, err := os.Stat(bridgeAcceptRA); !os.IsNotExist(err) {
+		t.Fatalf("must not create the sysctl when the bridge does not exist (err=%v)", err)
+	}
+	if err := os.WriteFile(bridgeAcceptRA, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureL2Isolation(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(bridgeAcceptRA); strings.TrimSpace(string(b)) != "0" {
+		t.Fatalf("accept_ra = %q, want 0", b)
 	}
 }
 

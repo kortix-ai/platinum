@@ -189,7 +189,7 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const page = await listVolumes(auth.orgId, {
       limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null,
-      includeTemporary: boolQ(c.req.query('include_temporary')),
+      includeTemporary: boolQ(c.req.query('include_temporary')), q: c.req.query('q') || null,
     });
     // Volumes of the retired engines, read-only, so an owner can see what
     // still awaits import. Never paginated with v1 rows: a separate list.
@@ -207,8 +207,10 @@ export const volumesRoute = new Hono<Env>()
         FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
     `) as any[];
     const gib = 1024 ** 3;
+    // null = unlimited (max_volumes, max_stored_bytes).
     return c.json({
       max_volumes: l.volMaxCount, max_bytes_per_volume: l.volMaxGiB * gib, commits_per_minute: l.volCommitsPerMinute,
+      max_stored_bytes: l.volMaxStoredGiB === null ? null : l.volMaxStoredGiB * gib,
       max_mounts_per_sandbox: l.volMaxMountsPerSandbox, subdir_max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), used_volumes: Number(n),
       ...(rootVolumeEnabled(auth.orgId) ? { root_volumes: Number(roots) } : {}),
     });

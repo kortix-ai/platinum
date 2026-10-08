@@ -563,7 +563,7 @@ func voldPids() []int {
 		if err != nil || pid == os.Getpid() {
 			continue
 		}
-		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		cmdline, err := procCmdline(strconv.Itoa(pid)) // bounded: a wedged task must not hang the scan (procread.go)
 		if err != nil {
 			continue
 		}

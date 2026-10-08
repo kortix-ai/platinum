@@ -67,6 +67,23 @@ function Meter({ used, limit, width = 64 }: { used: number; limit: number; width
 
 // ── list ─────────────────────────────────────────────────────────────────────
 
+// Pages of 100 fetched at once. An org with more than this pages on demand and
+// searches on the server, and the table says how many it is showing.
+const LIST_PAGES = 10;
+async function fetchVolumes(api: any, opts: { before?: string | null; q?: string }): Promise<{ rows: any[]; cursor: string | null }> {
+  const rows: any[] = [];
+  let cursor: string | null = opts.before ?? null;
+  for (let i = 0; i < LIST_PAGES; i++) {
+    const r: any = await api.get('/v1/volumes' + volQuery({ limit: 100, before: cursor, q: opts.q || undefined }), { quiet: true });
+    rows.push(...(r?.volumes || []));
+    cursor = r?.next_cursor || null;
+    if (!cursor) break;
+  }
+  return { rows, cursor };
+}
+const mergeRows = (a: any[], b: any[]) => { const seen = new Set(a.map(v => v.id)); return [...a, ...b.filter(v => !seen.has(v.id))]; };
+
+
 export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const { SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, IconBtn, confirm, toast, fmtDate } = ui;
   const [vols, setVols] = useState<any[] | null>(null);
@@ -75,10 +92,32 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState<string | null>(null);
   const [err, setErr] = useState('');
+  // Cursor of the next page of the whole list, null once every volume is loaded.
+  const [more, setMore] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // With pages left to load, a search runs on the server over every volume.
+  const [found, setFound] = useState<{ q: string; rows: any[]; cursor: string | null } | null>(null);
+  // Bumped by every reload: a reload drops the found rows, so the active
+  // search must run again even when api, q and serverSearch are unchanged.
+  const [listGen, setListGen] = useState(0);
+  const q = query.trim();
+  const serverSearch = !!more && !!q;
   const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return (vols || []).filter(v => !q || String(v.name).toLowerCase().includes(q) || String(v.id).toLowerCase().startsWith(q));
-  }, [vols, query]);
+    if (serverSearch) return found?.q === q ? found.rows : [];
+    const ql = q.toLowerCase();
+    return (vols || []).filter(v => !ql || String(v.name).toLowerCase().includes(ql) || String(v.id).toLowerCase().startsWith(ql));
+  }, [vols, q, serverSearch, found]);
+  useEffect(() => {
+    if (!serverSearch) return;
+    let alive = true;
+    const t = setTimeout(async () => {
+      try {
+        const r = await fetchVolumes(api, { q });
+        if (alive) setFound({ q, ...r });
+      } catch (e: any) { if (alive) setErr(volErrorText(e)); }
+    }, 300);
+    return () => { alive = false; clearTimeout(t); };
+  }, [api, q, serverSearch, listGen]);
   const { sorted, sort, onSort } = useSorted(visible, 'created_at', 'desc');
   const pg = usePaged(sorted, 25, `${sort.key}:${sort.dir}:${query}`);
   if (vols) remRows('vol', vols.length);
@@ -88,21 +127,27 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     // Limits ride alongside the list instead of after it: a round trip saved.
     api.get('/v1/volumes/limits', { quiet: true }).then(setLimits).catch(() => {});
     try {
-      // Every page: the list is small (the tier caps volumes per org) and the
-      // table sorts and searches client-side like the Workers list.
-      const all: any[] = [];
-      let cursor: string | null = null;
-      for (let i = 0; i < 40; i++) {
-        const r: any = await api.get('/v1/volumes' + volQuery({ limit: 100, before: cursor }), { quiet: true });
-        all.push(...(r?.volumes || []));
-        cursor = r?.next_cursor || null;
-        if (!cursor) break;
-      }
-      setVols(all); setErr('');
+      // The newest pages; the table sorts and searches them client-side.
+      const r = await fetchVolumes(api, {});
+      setVols(r.rows); setMore(r.cursor); setFound(null); setListGen(g => g + 1); setErr('');
     } catch (e: any) { setErr(volErrorText(e)); setVols(v => v ?? []); }
     finally { setRefreshing(false); }
   }, [api]);
   useEffect(() => { load(); }, [load]);
+  const loadMore = async () => {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    try {
+      if (serverSearch && found?.cursor) {
+        const r = await fetchVolumes(api, { q: found.q, before: found.cursor });
+        setFound(f => f && f.q === found.q ? { q: f.q, rows: mergeRows(f.rows, r.rows), cursor: r.cursor } : f);
+      } else if (more) {
+        const r = await fetchVolumes(api, { before: more });
+        setVols(vs => mergeRows(vs || [], r.rows)); setMore(r.cursor);
+      }
+    } catch (e: any) { toast.error(volErrorText(e)); }
+    finally { setLoadingMore(false); }
+  };
 
   const atCap = !!limits && limits.max_volumes != null && (limits.used_volumes ?? vols?.length ?? 0) >= limits.max_volumes;
   const [creating, setCreating] = useState(false);
@@ -181,7 +226,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                         hint: 'A volume keeps files across sandboxes. Mount it when you create a sandbox, or upload files here.',
                         action: h('button', { className: 'btn-primary', onClick: create, disabled: atCap }, 'New volume'),
                       })
-                    : h('span', { className: 'text-zinc-500' }, 'no matches')))
+                    : h('span', { className: 'text-zinc-500' }, serverSearch && found?.q !== q ? 'searching…' : 'no matches')))
               : pg.slice.map((v: any) => {
                   const mounts = Number(v.live_mounts ?? 0);
                   return h('tr', { key: v.id, onClick: () => setOpen(v.id), className: 'cursor-pointer hover:bg-zinc-900/40' },
@@ -207,6 +252,12 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       ),
     ),
     vols && vols.length > 0 && h(TablePager, { ...pg, noun: 'volume', nounPlural: 'volumes' }),
+    // Never a silent cap: say what is loaded, and load the rest on demand.
+    vols && (serverSearch ? found?.q === q && found.cursor : more) && h('div', { className: 'flex flex-wrap items-center gap-3 mt-3 text-[12px] text-zinc-500' },
+      h('span', null, serverSearch
+        ? `Showing the first ${plural(found!.rows.length, 'match', 'matches')}.`
+        : `Showing the newest ${plural(vols.length, 'volume')}${limits?.used_volumes != null ? ` of ${Number(limits.used_volumes).toLocaleString()}` : ''}. Search finds any volume.`),
+      h('button', { className: 'btn-ghost', onClick: loadMore, disabled: loadingMore }, loadingMore ? 'Loading…' : 'Load more')),
 
     creating ? h(CreateVolumeModal, { api, ui, onClose: () => setCreating(false), onCreated: created }) : null,
     open ? h(VolumeDetail, { key: open, api, ui, volume: open, initial: vols?.find(x => x.id === open) ?? null, onClose: () => setOpen(null), onChanged: load, onOpen: (v: string) => { load(); setOpen(v); } }) : null,
@@ -458,15 +509,9 @@ function pickerOptions(api: any, kind: 'sbx' | 'vols') {
       const rows = (Array.isArray(r) ? r : r?.rows || []).filter((s: any) => (s.runtime || 'microvm') !== 'cell');
       return rows.map((s: any) => ({ id: s.id, name: s.name || s.id, label: s.name ? `${s.name} · ${s.id}` : s.id }));
     }
-    const all: any[] = [];
-    let cursor: string | null = null;
-    for (let i = 0; i < 40; i++) {
-      const r: any = await api.get('/v1/volumes' + volQuery({ limit: 100, before: cursor }), { quiet: true });
-      all.push(...(r?.volumes || []));
-      cursor = r?.next_cursor || null;
-      if (!cursor) break;
-    }
-    return all.map(v => ({ id: v.id, name: v.name, label: v.name }));
+    const r = await fetchVolumes(api, {});
+    // More than one load holds: the picker offers a search over all of them.
+    return Object.assign(r.rows.map(v => ({ id: v.id, name: v.name, label: v.name })), { more: !!r.cursor });
   })();
   pickerCache.set(kind, { at: Date.now(), p });
   p.catch(() => { if (pickerCache.get(kind)?.p === p) pickerCache.delete(kind); });
@@ -490,17 +535,33 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
   const [subdir, setSubdir] = useState('');
   const [busy, setBusy] = useState(false);
   const [touched, setTouched] = useState(false);
+  const [moreOptions, setMoreOptions] = useState(false);
+  const [optQuery, setOptQuery] = useState('');
 
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
         const opts = await pickerOptions(api, volume ? 'sbx' : 'vols');
-        if (alive) setOptions(opts);
+        if (alive) { setOptions(opts); setMoreOptions(!!(opts as any).more); }
       } catch (e: any) { if (alive) { setOptions([]); toast.error(mountErrorText(e)); } }
     })();
     return () => { alive = false; };
   }, [api, volume, toast]);
+  // An org with more volumes than the picker loaded: find the rest by name.
+  useEffect(() => {
+    const q = optQuery.trim();
+    if (!moreOptions) return;
+    let alive = true;
+    const t = setTimeout(async () => {
+      try {
+        if (!q) { const opts = await pickerOptions(api, 'vols'); if (alive) setOptions(opts); return; }
+        const r = await fetchVolumes(api, { q });
+        if (alive) { setOptions(r.rows.map(v => ({ id: v.id, name: v.name, label: v.name }))); setPick(''); }
+      } catch (e: any) { if (alive) toast.error(mountErrorText(e)); }
+    }, 300);
+    return () => { alive = false; clearTimeout(t); };
+  }, [api, optQuery, moreOptions, toast]);
   // First option by default; the path follows the volume when /data is taken.
   useEffect(() => {
     if (!options?.length || pick) return;
@@ -543,6 +604,10 @@ function AttachModal({ api, ui, volume, sandbox, taken = [], onClose, onDone }: 
     h('div', { className: 'flex flex-col gap-4' },
       h('div', null,
         h('label', { className: labelCls }, volume ? 'Sandbox' : 'Volume'),
+        moreOptions && h('input', {
+          value: optQuery, onChange: (e: any) => setOptQuery(e.target.value), placeholder: 'search all volumes…',
+          'aria-label': 'search volumes', spellCheck: false, autoComplete: 'off', className: fieldCls + ' mb-2',
+        }),
         options === null
           ? h('div', { className: 'skeleton', style: { height: 36 } })
           : noOptions

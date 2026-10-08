@@ -1327,6 +1327,11 @@ export const volumes = pgTable('volumes', {
     .on(t.orgId, sql`lower(${t.name})`)
     .where(sql`${t.deletedAt} is null and ${t.driver} is distinct from 'vold'`),
   volOrgLiveIdx: index('volumes_vold_org_live_idx').on(t.orgId, t.createdAt).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
+  // The list pages by id within an org: this walks one page instead of
+  // sorting the whole org. Built CONCURRENTLY from the hand lane
+  // (migrations/2026-10-08-volumes-org-live-id-index.sql) so the build never
+  // blocks writes; declared here so the drizzle snapshot stays in sync.
+  volOrgLiveIdIdx: index('volumes_vold_org_live_id_idx').on(t.orgId, t.id).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared', 'vol')`),
   driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs')) or (${t.type} = 'vol' and ${t.driver} = 'vold')`),
   inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
@@ -1553,9 +1558,22 @@ export const volumeCommitIntents = pgTable('volume_commit_intents', {
   // The stored-bytes budget sums the bytes plans and writes have reserved.
   pendingIdx: index('volume_commit_intents_pending_idx').on(t.orgId, t.volumeId).where(sql`${t.pendingBytes} > 0`),
   orgActiveIdx: index('volume_commit_intents_org_active_idx').on(t.orgId, t.createdAt).where(sql`${t.state} = 'active'`),
+  // Upload plans that ended without a commit hold their reservation for 48 h:
+  // the budget reads that window, not every finished intent of the org.
+  uploadHeldIdx: index('volume_commit_intents_upload_held_idx').on(t.orgId, sql`COALESCE(${t.finishedAt}, ${t.leaseExpiresAt})`)
+    .where(sql`${t.uploadId} is not null and ${t.state} <> 'done' and ${t.pendingBytes} > 0`),
   commitIdx: index('volume_commit_intents_commit_idx').on(t.commitId),
   finishedIdx: index('volume_commit_intents_finished_idx').on(t.finishedAt).where(sql`${t.state} <> 'active'`),
 }));
+
+// Sum of unique_bytes over each org's live v1 volumes (driver vold, not
+// deleted, not a root volume), kept by statement triggers on volumes (0124):
+// the stored-bytes budget reads one row instead of summing the org under its
+// per-org lock on every file write.
+export const volumeOrgUsage = pgTable('volume_org_usage', {
+  orgId: text('org_id').primaryKey(),
+  uniqueBytes: bigint('unique_bytes', { mode: 'number' }).notNull().default(0),
+});
 
 // FIFO of side commits waiting to be folded into the head, one actor per volume.
 export const volumeMergeJobs = pgTable('volume_merge_jobs', {
