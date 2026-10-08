@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { cfgBool, cfgJson, cfgNumber } from '../config';
+import { billingMode, cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
@@ -289,6 +289,12 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       grace_minutes: cfgNumber(K.NEGATIVE_GRACE_MINUTES),
       enforced,
       low_balance_warn_usd: cfgNumber(K.LOW_BALANCE_WARN_USD),
+      // Deployment-level: false means usage is metered but no wallet is debited,
+      // so the dashboard must not present the 30-day figure as money spent.
+      billing_live: billingMode() === 'live',
+      // Same gate as POST /promotions/redeem, so the redeem link only shows
+      // where a code can actually be redeemed.
+      promotions_available: cfgBool(K.PROMOTIONS),
     });
   })
 

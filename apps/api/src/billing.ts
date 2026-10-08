@@ -1675,6 +1675,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
+           COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity END), 0) AS disk_gib_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
                              ELSE be.quantity * be.unit_price_micros END), 0)              AS micros
       FROM ${usageWindow(since)} be
@@ -1697,6 +1698,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       requests: Number(r.requests ?? 0),
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
+      disk_gb_hours: +(Number(r.disk_gib_seconds ?? 0) / 3600).toFixed(4),
       cost_usd: +(Number(r.micros) / 1_000_000).toFixed(6),
     })),
   };
