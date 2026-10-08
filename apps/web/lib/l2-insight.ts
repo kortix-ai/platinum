@@ -20,6 +20,7 @@ export type L2Profile = {
   evicted_unread_bytes: number;
   evict_age_bytes: number[];
   first_read: number[];
+  classes?: Array<{ class: string; entries: number; bytes: number; unread_bytes: number; read_bytes: number; evicted_bytes: number }>;
 };
 
 export type L2Node = {
@@ -41,7 +42,10 @@ export type L2Node = {
   };
   vol_bytes_share: number | null;
   l1: { hosts: number; checked: number; checked_bytes: number; in_any_bytes: number; in_all_bytes: number };
-  dead: null | { checked: number; checked_bytes: number; dead: number; dead_bytes: number; too_new: number; live_frozen_at: string };
+  dead: null | {
+    checked: number; checked_bytes: number; dead: number; dead_bytes: number; too_new: number; live_frozen_at: string;
+    by_class?: Record<string, { checked_bytes: number; dead_bytes: number }>;
+  };
   dead_checked_at: string | null;
 };
 
@@ -136,3 +140,26 @@ export const fmtPct = (v: number | null): string => {
   if (v > 0 && v < 0.1) return '<0.1%';
   return `${v < 10 ? v.toFixed(1) : Math.round(v)}%`;
 };
+
+/** One row per chunk class the node holds: share of the node's bytes, how
+ *  much of it was never served, the sampled dead share, and what eviction
+ *  took. Empty for an agent that predates classes. */
+export function classRows(n: L2Node) {
+  const p = n.profile;
+  if (!p?.classes?.length) return [];
+  const used = p.classes.reduce((a, c) => a + pos(c.bytes), 0);
+  return p.classes
+    .filter((c) => pos(c.bytes) > 0 || pos(c.evicted_bytes) > 0)
+    .sort((a, b) => pos(b.bytes) - pos(a.bytes))
+    .map((c) => {
+      const d = n.dead?.by_class?.[c.class];
+      return {
+        class: c.class,
+        bytes: pos(c.bytes),
+        sharePct: pct(pos(c.bytes), used),
+        neverReadPct: pct(pos(c.unread_bytes), pos(c.bytes)),
+        deadPct: d ? pct(d.dead_bytes, d.checked_bytes) : null,
+        evictedBytes: pos(c.evicted_bytes),
+      };
+    });
+}

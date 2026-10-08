@@ -45,7 +45,7 @@ import {
   cacheDeviceSignatureLabel,
 } from '@/lib/cache-device';
 import { casTierShares, formatCasTierPct } from '@/lib/cas-tier-stats';
-import { bucketLabels, fmtDuration, fmtPct, histogram, HIT_LABELS, nodeHeadline } from '@/lib/l2-insight';
+import { bucketLabels, classRows, fmtDuration, fmtPct, histogram, HIT_LABELS, nodeHeadline } from '@/lib/l2-insight';
 import { patchOrgOverride } from './org-override-client';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
@@ -2648,6 +2648,21 @@ const CasTierPanel = ({ token }) => {
               <span>S3 fetched <span class="text-zinc-300">${fmtBytes(Number(data.totals.bytes_s3 || 0))}</span></span>
               <span>${shares.zeroed.toLocaleString()} zero chunks skipped</span>
             </div>
+            ${(() => {
+              const t = data.totals;
+              const row = (label, parts) => {
+                const shown = parts.filter(([, v]) => Number(v || 0) > 0);
+                return shown.length > 0 && html`<div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-500 tabular-nums">
+                  <span class="text-zinc-400">${label}</span>
+                  ${shown.map(([k, v]) => html`<span key=${k}>${k} <span class="text-zinc-300">${Number(v).toLocaleString()}</span></span>`)}
+                </div>`;
+              };
+              return html`<div class="space-y-2 mt-4">
+                ${row('S3 chunks by class', [['template', t.s3_template], ['snapshot memory', t.s3_snap_mem], ['snapshot rootfs', t.s3_snap_rootfs]])}
+                ${row('S3 chunks by cause', [['create', t.s3_create], ['resume', t.s3_resume], ['move', t.s3_fetch], ['prewarm', t.s3_prewarm], ['warmer', t.s3_warm], ['other', t.s3_other]])}
+                ${row('S3 snapshot chunks by age', [['<1d', t.s3_snap_under_1d], ['1-3d', t.s3_snap_1_to_3d], ['>3d', t.s3_snap_over_3d]])}
+              </div>`;
+            })()}
           </div>
 
           <div class="border-t border-zinc-800 pt-7">
@@ -2785,6 +2800,25 @@ const L2ContentsPanel = ({ token }) => {
           <${L2Histogram} title="Times served" rows=${histogram(p.hit_bytes, HIT_LABELS)} empty="unknown: every object predates the node's last restart" />
           <${L2Histogram} title="Age at eviction" rows=${histogram(p.evict_age_bytes, labels)} empty="no evictions since the node started" />
         </div>
+        ${classRows(node).length > 0 && html`
+        <div class="border-t border-zinc-800 pt-7">
+          <h3 class="text-sm text-zinc-200 mb-4">By chunk class</h3>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs tabular-nums">
+              <thead><tr class="text-zinc-500 text-left">
+                <th class="font-normal py-1 pr-4">class</th><th class="font-normal py-1 pr-4 text-right">held</th>
+                <th class="font-normal py-1 pr-4 text-right">share</th><th class="font-normal py-1 pr-4 text-right">never read</th>
+                <th class="font-normal py-1 pr-4 text-right">dead</th><th class="font-normal py-1 text-right">evicted</th>
+              </tr></thead>
+              <tbody>${classRows(node).map((r) => html`
+                <tr key=${r.class} class="border-t border-zinc-800 text-zinc-300">
+                  <td class="py-1.5 pr-4">${r.class}</td><td class="py-1.5 pr-4 text-right">${fmtBytes(r.bytes)}</td>
+                  <td class="py-1.5 pr-4 text-right">${fmtPct(r.sharePct)}</td><td class="py-1.5 pr-4 text-right">${fmtPct(r.neverReadPct)}</td>
+                  <td class="py-1.5 pr-4 text-right">${fmtPct(r.deadPct)}</td><td class="py-1.5 text-right">${fmtBytes(r.evictedBytes)}</td>
+                </tr>`)}</tbody>
+            </table>
+          </div>
+        </div>`}
       </div>`}
     </div>`;
 };
