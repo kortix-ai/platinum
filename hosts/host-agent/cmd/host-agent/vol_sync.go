@@ -157,15 +157,32 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		// failed one is retried like one that came back behind.
 		behind = true
 	}
-	if errors.Is(err, errVolSyncUnsettled) {
+	if d, again := volSyncDeferred(err); d != "" {
+		log.Printf("[host-agent] %s: volume.sync %s: %v", p.SandboxID, p.MountID, err)
+		behind = behind || again
+		return map[string]any{"deferred": d}, nil
+	}
+	return res, err
+}
+
+// volSyncDeferred names a sync that gave up on a transient state of the
+// control plane: a deferral, never a failure (a failed volume.sync pages).
+// again is set when this host must schedule the next try itself.
+func volSyncDeferred(err error) (deferred string, again bool) {
+	switch {
+	case errors.Is(err, errVolSyncUnsettled):
 		// The mount's own commit is still merging. When it lands the head
 		// moves and the CP sends this mount another sync (and the minute
 		// reconcile backs that up). A merge that never lands is reported by
 		// the merge alerts, not here.
-		log.Printf("[host-agent] %s: volume.sync %s: %s", p.SandboxID, p.MountID, volSyncUnsettledMsg)
-		return map[string]any{"deferred": "unsettled"}, nil
+		return "unsettled", false
+	case errors.Is(err, errVolHeadDeriving):
+		// The CP was still deriving the sub_path image of head past the head
+		// read's own wait. Head will not move for it, so the host tries again
+		// itself (and the minute reconcile backs that up).
+		return "deriving", true
 	}
-	return res, err
+	return "", false
 }
 
 // volViewYieldEvery: files a read-only view's catch-up stages between two
@@ -431,8 +448,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			wait = volSyncHeldWait(mountID, mi.Policy.DriveLog)
 		}
 		hr, err = (volCP{}).AwaitSettledHead(ctx, mountID, wait)
-		if err != nil || hr.Head.ImageSha == "" {
-			return nil, fmt.Errorf("sync: head: %v", err)
+		if err == nil && hr.Head.ImageSha == "" {
+			err = errors.New("no head image")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sync: head: %w", err)
 		}
 		if !hr.Unsettled {
 			volSyncShortHolds.Delete(mountID)
@@ -448,7 +468,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		}
 		unhold()
 		if _, err := (volCP{}).AwaitSettledHead(ctx, mountID, 20*time.Second); err != nil {
-			return nil, fmt.Errorf("sync: head: %v", err)
+			return nil, fmt.Errorf("sync: head: %w", err)
 		}
 	}
 	unhold()
@@ -1061,8 +1081,11 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		mi = cur
 	}
 	hr, err := (volCP{}).AwaitHead(ctx, mountID, "", 0)
-	if err != nil || hr.Head.ImageSha == "" {
-		return nil, fmt.Errorf("sync: head: %v", err)
+	if err == nil && hr.Head.ImageSha == "" {
+		err = errors.New("no head image")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sync: head: %w", err)
 	}
 	h, shown := hr.Head, mi.Mounted
 	if shown.ImageSha == "" {

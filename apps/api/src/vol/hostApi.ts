@@ -337,7 +337,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
     if (row.m.subPath) {
       const derived = await ensureSubimage(vol, head, row.m.subPath, Math.max(1_000, deadline - Date.now()));
-      if (!derived) return { status: 503, body: { error: 'the sub_path image of the head is still being derived', code: 'unavailable', retryable: true } };
+      if (!derived) return { status: 503, body: { error: 'the sub_path image of the head is still being derived', code: 'unavailable', retryable: true, retry_after: 2 } };
       out.head = derived;
     } else {
       out.head = refOf(head);
