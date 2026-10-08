@@ -333,6 +333,10 @@ func currentDiskUsage() *diskUsageSnapshot {
 // neither the shallow template scans (which placement reads) nor the statfs
 // numbers (which the disk-pressure gates read).
 func presenceRefreshLoop(ctx context.Context) {
+	// Returns only after all three loops have stopped, so a caller that
+	// cancels ctx and waits knows no scan is still reading dataRoot.
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	every := func(d time.Duration, fn func()) {
 		for {
 			fn()
@@ -343,15 +347,22 @@ func presenceRefreshLoop(ctx context.Context) {
 			}
 		}
 	}
-	go every(time.Minute, func() {
-		if c := latestChunkTotals.Load(); c == nil || time.Since(c.at) >= chunkTotalsMaxAge {
-			publishChunkTotals(walkChunkTotals())
-		}
-	})
-	go every(30*time.Second, func() {
-		du := scanDiskUsage()
-		latestDiskUsage.Store(&du)
-	})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		every(time.Minute, func() {
+			if c := latestChunkTotals.Load(); c == nil || time.Since(c.at) >= chunkTotalsMaxAge {
+				publishChunkTotals(walkChunkTotals())
+			}
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		every(30*time.Second, func() {
+			du := scanDiskUsage()
+			latestDiskUsage.Store(&du)
+		})
+	}()
 	// Shallow scans at the heartbeat's own 5 s period, so the beat sends a
 	// template list at most one period old (a freshly baked snapshot template
 	// is visible to placement as soon as it was before).

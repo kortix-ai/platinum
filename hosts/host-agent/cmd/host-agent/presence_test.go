@@ -58,10 +58,16 @@ func TestPresenceRefreshLoopReportsInventory(t *testing.T) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go presenceRefreshLoop(ctx)
+	stopped := make(chan struct{})
+	go func() { presenceRefreshLoop(ctx); close(stopped) }()
+	// Runs before the dataRoot restore above (cleanups are LIFO): the loop
+	// must be done reading dataRoot before the test puts it back.
+	t.Cleanup(func() { cancel(); <-stopped })
 
-	deadline := time.Now().Add(5 * time.Second)
+	// The template scan runs every 5 s and copies the chunk totals the walker
+	// published last; the first scan can beat the first walk, so allow three
+	// scan periods (the race detector slows the walk enough to hit that).
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		p, du := latestPresence.Load(), currentDiskUsage()
 		if p != nil && du != nil && p.CasChunksCount == 3 {
