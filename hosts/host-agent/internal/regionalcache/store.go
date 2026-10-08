@@ -236,8 +236,8 @@ type Store struct {
 	entries map[string]entry
 	// ranks holds one eviction heap per rank (rank.go); a victim comes from
 	// the lowest rank that has one.
-	ranks    [numRanks]evictionHeap
-	live     livesetState
+	ranks [numRanks]evictionHeap
+	live  livesetState
 	// applying is the liveset being stamped. It becomes live only once its
 	// whole stream has applied, so a cut-off download is retried in full.
 	applying uint32
