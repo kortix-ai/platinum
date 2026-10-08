@@ -148,10 +148,15 @@ type entry struct {
 	class uint8
 	// Liveness, which only reorders eviction (rank.go). coldAt is when a
 	// host said the last manifest using this object was replaced (unix
-	// seconds, 0: never); liveEpoch is the last liveset that listed it;
+	// seconds, 0: never); liveEpoch is the last liveset that listed it
+	// (liveset.go);
 	// handedOff is set once a node that now owns it has confirmed a copy.
 	coldAt    int64
 	liveEpoch uint32
+	// deadEpoch is the liveset that checked this object and did not list it.
+	// An object no liveset has checked is never dead, only unknown, so an
+	// object a pass happened to miss can only be kept, never thrown out.
+	deadEpoch uint32
 	handedOff bool
 }
 

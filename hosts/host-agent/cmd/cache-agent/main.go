@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -277,6 +278,11 @@ func run() error {
 		go func() {
 			defer background.Done()
 			control.run(ctx, cacheServer, store)
+		}()
+		background.Add(1)
+		go func() {
+			defer background.Done()
+			control.runLiveset(ctx, store)
 		}()
 	}
 	background.Add(1)
@@ -585,6 +591,10 @@ type controlPlaneConfig struct {
 	// lastInsight is when the content profile last reached the control
 	// plane. It rides one beat in insightEvery, not all of them.
 	lastInsight time.Time
+	// peers is the region's ring with a grant bound to this node, from the
+	// heartbeat; self is this node's endpoint as the ring names it.
+	peers *regionalcache.Manager
+	self  atomic.Pointer[string]
 }
 
 // The content profile is a sample, not a scan, but it is still ~100 KB of
@@ -637,6 +647,7 @@ func controlPlaneConfigFromEnv() (*controlPlaneConfig, error) {
 		storage:           storageGuardFromEnv(),
 		filesystemTotal:   filesystemTotalBytes,
 		interval:          5 * time.Second, failClosedAfter: 30 * time.Second,
+		peers: regionalcache.NewManager(nil),
 	}, nil
 }
 
@@ -887,6 +898,8 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		ServeData     *bool           `json:"serve_data"`
 		GrantKeyring  json.RawMessage `json:"grant_keyring"`
 		CapacityBytes *int64          `json:"capacity_bytes"`
+		Peers         *peerConfig     `json:"peers"`
+		SelfEndpoint  string          `json:"self_endpoint"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.ServeData == nil || len(decoded.GrantKeyring) == 0 {
 		return false, fmt.Errorf("%w: response omitted serve_data or grant_keyring", errAuthenticatedHeartbeatInvalid)
@@ -903,6 +916,9 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 	if decoded.CapacityBytes != nil {
 		c.adoptCapacityBytes(*decoded.CapacityBytes, store)
 	}
+	// The ring only drives background replication; a malformed or absent
+	// one stops that and nothing else.
+	c.adoptPeers(decoded.Peers, decoded.SelfEndpoint)
 	if guardErr != "" {
 		return false, nil
 	}

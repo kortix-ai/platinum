@@ -17,7 +17,7 @@ import (
 //
 // Ranks, first evicted first:
 const (
-	rankDead     uint8 = iota // absent from the latest liveset and written before it was built
+	rankDead     uint8 = iota // checked against the latest liveset, absent, and written before it was built
 	rankCold                  // a host said the last manifest using it was replaced
 	rankUnknown               // read-path fills, volume blocks, objects with no class
 	rankMoved                 // live, but owned by another node now and handed to it
@@ -81,7 +81,7 @@ func (s *Store) rankOfLocked(e *entry) uint8 {
 	live := false
 	if s.livesetCurrentLocked() {
 		stamped := e.liveEpoch == s.live.epoch
-		if !stamped && e.written < s.live.builtAt {
+		if e.deadEpoch == s.live.epoch && e.written < s.live.builtAt {
 			if class == chunkclass.Template {
 				// A template from another region's bucket is in no liveset
 				// this node receives; never call a template dead by absence.

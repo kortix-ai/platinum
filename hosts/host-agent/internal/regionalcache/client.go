@@ -1377,3 +1377,27 @@ func (c *Client) postBatch(parent context.Context, ep *endpointState, path strin
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, int64(MaxHintBatch)*72+1024)).Decode(out)
 }
+
+// Order is sha's rendezvous order as endpoint URLs, owner first: the same
+// order every host computes for the same ring.
+func (c *Client) Order(sha string) []string {
+	order := c.order(sha)
+	out := make([]string, len(order))
+	for i, ep := range order {
+		out[i] = ep.base.String()
+	}
+	return out
+}
+
+// PutTo writes one chunk to one named node, synchronously, inside the write
+// budget. A cache node uses it to hand chunks to peers.
+func (c *Client) PutTo(ctx context.Context, node, sha string, blob []byte, class string) error {
+	for _, ep := range c.endpoints {
+		if ep.base.String() == node {
+			err := c.putTo(ctx, ep, fillRequest{sha: sha, blob: blob, class: class}, c.fillTimeout)
+			c.recordFillOutcome(err)
+			return err
+		}
+	}
+	return ErrUnavailable
+}

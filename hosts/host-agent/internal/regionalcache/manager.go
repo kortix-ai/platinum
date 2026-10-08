@@ -463,3 +463,36 @@ func (m *Manager) Close() {
 		s.Close()
 	}
 }
+
+func (m *Manager) client() *Client {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.selected()
+}
+
+// Order is Client.Order on the selected client; nil when there is none.
+func (m *Manager) Order(sha string) []string {
+	if c := m.client(); c != nil {
+		return c.Order(sha)
+	}
+	return nil
+}
+
+// Has is Client.Has on the selected client.
+func (m *Manager) Has(ctx context.Context, node string, shas []string) ([]string, error) {
+	if c := m.client(); c != nil {
+		return c.Has(ctx, node, shas)
+	}
+	return nil, ErrDisabled
+}
+
+// PutTo is Client.PutTo on the selected client.
+func (m *Manager) PutTo(ctx context.Context, node, sha string, blob []byte, class string) error {
+	if c := m.client(); c != nil {
+		return c.PutTo(ctx, node, sha, blob, class)
+	}
+	return ErrDisabled
+}

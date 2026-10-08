@@ -844,6 +844,10 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_unread_bytes{class=%q} %d\n", c.Class, c.UnreadBytes)
 		_, _ = fmt.Fprintf(w, "platinum_regional_cache_class_evicted_bytes_total{class=%q} %d\n", c.Class, c.EvictedBytes)
 	}
+	copied, handedOff, replFailed := ReplicationTotals()
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_replication_copied_total %d\n", copied)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_replication_handed_off_total %d\n", handedOff)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_replication_failed_total %d\n", replFailed)
 	ev := s.store.Eviction()
 	evictingLive := 0
 	if ev.EvictingLive {
