@@ -446,7 +446,15 @@ async function chargeViaInvoice(args: {
     { off_session: true, payment_method: card.stripePaymentMethodId, expand: ['payment_intent'] } as any,
     { idempotencyKey: `${idemKey}:pay` },
   );
-  await upsertInvoice(paid, { orgId, source: 'topup', topupAttemptId: attemptId });
+  // Past this point Stripe has answered, and money may have moved. The mirror
+  // write is paperwork: a database error here used to throw into the decline
+  // handler, which recorded a PAID charge as failed and freed the slot for a
+  // second charge. The invoice.* webhook writes the same row again anyway.
+  try {
+    await upsertInvoice(paid, { orgId, source: 'topup', topupAttemptId: attemptId });
+  } catch (e: any) {
+    console.warn(`[topup] attempt=${attemptId} invoice ${paid?.id} mirror write failed: ${e?.message ?? e}`);
+  }
   const piStatus = typeof (paid as any)?.payment_intent === 'object'
     ? ((paid as any).payment_intent?.status ?? null) : null;
   return {

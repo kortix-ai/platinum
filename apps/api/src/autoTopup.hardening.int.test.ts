@@ -26,8 +26,13 @@ let piSeq = 0;   // never reset: stripe_payment_intent_id is globally UNIQUE
 const stripeState: any = {
   piCreate: [] as any[],
   piStatus: 'succeeded' as string,
+  piCreateThrow: null as any,
   retrieved: null as any,
   invoice: null as any,
+  invoiceMode: false,
+  invoicePay: null as any,
+  voided: [] as string[],
+  upsertThrowOn: null as string | null,
 };
 
 mock.module('./stripe', () => ({
@@ -36,24 +41,42 @@ mock.module('./stripe', () => ({
     paymentIntents: {
       create: async (args: any, opts: any) => {
         stripeState.piCreate.push({ args, opts });
+        if (stripeState.piCreateThrow) throw stripeState.piCreateThrow;
         return { id: `pi_hard_${RUN}_${++piSeq}`, status: stripeState.piStatus };
       },
       retrieve: async (id: string) => ({ id, ...(stripeState.retrieved ?? { status: 'processing' }) }),
+      update: async (id: string) => ({ id }),
       // An exhausted history: nothing tagged with the attempt exists at Stripe.
       list: async () => ({ data: [], has_more: false }),
     },
     paymentMethods: { detach: async (id: string) => ({ id }) },
     invoices: {
+      create: async (args: any) => ({ id: `in_hard_${RUN}_${++piSeq}`, status: 'draft', metadata: args.metadata }),
+      finalizeInvoice: async (id: string) => ({ id, status: 'open', payment_intent: `pi_hard_${RUN}_inv_${id}` }),
+      pay: async (id: string) => ({
+        id, ...(stripeState.invoicePay ?? { status: 'paid', payment_intent: { id: `pi_hard_${RUN}_inv_${id}`, status: 'succeeded' } }),
+      }),
       retrieve: async (id: string) => ({ id, ...stripeState.invoice }),
-      voidInvoice: async (id: string) => ({ id, status: 'void' }),
+      voidInvoice: async (id: string) => { stripeState.voided.push(id); return { id, status: 'void' }; },
     },
+    invoiceItems: { create: async () => ({}) },
   }),
 }));
 
 // The invoice mirror table is not what these cases are about; keep the real
-// helpers and skip the mirror write.
+// helpers and skip the mirror write (or fail it, to stand in for a DB error).
 const invoices = { ...(await import('./billingInvoices')) };
-mock.module('./billingInvoices', () => ({ ...invoices, upsertInvoice: async () => undefined }));
+mock.module('./billingInvoices', () => ({
+  ...invoices,
+  upsertInvoice: async (inv: any) => {
+    if (stripeState.upsertThrowOn && inv?.status === stripeState.upsertThrowOn) {
+      const e: any = new Error('terminating connection due to administrator command');
+      e.code = '57P01';
+      throw e;
+    }
+    return undefined;
+  },
+}));
 
 // Capture outbound mail instead of sending it.
 const sent: any[] = [];
@@ -79,11 +102,14 @@ const cfgOverride: Record<string, number> = {
 };
 mock.module('./config', () => ({
   ...cfg,
-  cfgBool: (k: string) => (k === 'flags.auto_topup' ? true : cfg.cfgBool(k)),
+  cfgBool: (k: string) => (k === 'flags.auto_topup' ? true
+    : k === 'flags.topup_invoices' ? stripeState.invoiceMode : cfg.cfgBool(k)),
   cfgNumber: (k: string) => (k in cfgOverride ? cfgOverride[k] : cfg.cfgNumber(k)),
 }));
 
-const { sweepAutoTopups, reconcileTopupFailed, retryPauseNotices } = await import('./autoTopup');
+const {
+  sweepAutoTopups, reconcileTopupFailed, reconcileTopupSucceeded, retryPauseNotices, recoverAutoTopup,
+} = await import('./autoTopup');
 
 let pg: ReturnType<typeof postgres> | null = null;
 const orgs: string[] = [];
@@ -142,7 +168,9 @@ afterAll(async () => {
 
 const reset = () => {
   stripeState.piCreate = []; stripeState.piStatus = 'succeeded'; stripeState.retrieved = null;
-  stripeState.invoice = null; mailDown = false;
+  stripeState.invoice = null; mailDown = false; stripeState.piCreateThrow = null;
+  stripeState.invoiceMode = false; stripeState.invoicePay = null; stripeState.voided = [];
+  stripeState.upsertThrowOn = null;
 };
 
 dbTest('a stranded attempt is NOT re-sent to Stripe once the customer has turned auto top-up off', async () => {
@@ -349,4 +377,24 @@ dbTest('a pause notice whose email failed is re-sent once mail recovers, and onl
 
   await pg!`DELETE FROM bauth_member WHERE user_id = ${uid}`;
   await pg!`DELETE FROM bauth_user WHERE id = ${uid}`;
+});
+
+const attemptOf = async (id: string) =>
+  ((await pg!`SELECT state, failure_code, stripe_payment_intent_id FROM topup_attempts WHERE id = ${id}`) as any[])[0];
+const notice = async (org: string, kind: string) =>
+  ((await pg!`SELECT cleared_at, delivered_at FROM billing_notifications WHERE org_id = ${org} AND kind = ${kind}`) as any[])[0] ?? null;
+
+dbTest('an invoice-mode charge Stripe collected is granted even when the mirror write after it fails', async () => {
+  reset();
+  stripeState.invoiceMode = true;
+  stripeState.upsertThrowOn = 'paid';           // the DB write AFTER the money moved
+  const { org } = await armedOrg(1 * M);
+
+  await sweepAutoTopups();
+
+  const [a] = (await pg!`SELECT id, state FROM topup_attempts WHERE org_id = ${org}`) as any[];
+  expect(a.state).toBe('succeeded');
+  expect(await balanceOf(org)).toBe(60 * M);
+  expect(stripeState.voided).toHaveLength(0);
+  expect(await suspendedOf(org)).toBe(false);
 });
