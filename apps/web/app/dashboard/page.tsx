@@ -881,9 +881,10 @@ const _eaStyle = (fill, stroke, w) => ({
 // silhouette underlay (only its outer edge survives) below shaded faces with
 // no internal grid lines. Geometry is verbatim from the design project.
 // `extra` is painted last, in the same viewBox, for marks engraved onto a
-// finished face (see the padlock's keyhole).
-function eaVoxelSvg(cells, maxH, extra) {
-  const w = 13, vh2 = 7, z = 13;
+// finished face (see the padlock's keyhole). `z` is the cube height; a thinner
+// cell makes a slab (see the billing card).
+function eaVoxelSvg(cells, maxH, extra, z = 13) {
+  const w = 13, vh2 = 7;
   const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
   const faces = sorted.map((c) => {
@@ -949,15 +950,31 @@ const EaArt = {
     h('polygon', { points: '70,30 106,46 70,62 34,46', style: _eaStyle('--ea-mid', '--ea-line') }),
     h('polygon', { points: '70,10 106,26 70,42 34,26', style: _eaStyle('--ea-top', '--ea-p-line') }),
   ),
-  // billing — tilted card with masked lines and an accent dot
-  card: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('g', { transform: 'rotate(12 70 44)' },
-      h('rect', { x: 34, y: 20, width: 72, height: 46, rx: 6, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
-      h('rect', { x: 42, y: 30, width: 34, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
-      h('rect', { x: 42, y: 43, width: 56, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
-      h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
-    ),
-  ),
+  // billing — a voxel card in the key and padlock's family: an 8 x 5 slab of
+  // half-height cells with the chip inlaid one tonal step brighter, its
+  // contacts, a masked number and the accent dot engraved on the top face.
+  card: () => {
+    const cells = [];
+    for (let x = 0; x < 8; x++) for (let y = 0; y < 5; y++) {
+      cells.push({ x, y, p: x >= 1 && x <= 2 && y >= 1 && y <= 2 ? 1 : 0 });
+    }
+    // The top face is spanned by +x (13, 7) and +y (-13, 7) and sits z = 6
+    // above the origin, so one matrix maps cell units onto it.
+    const dots = [];
+    for (let k = 0; k < 4; k++) for (let d = 0; d < 3; d++) {
+      dots.push(h('circle', { key: `d${k}${d}`, cx: 1 + k * 1.62 + d * 0.36, cy: 3.85, r: 0.12 }));
+    }
+    const face = h('g', { key: 'face', transform: 'matrix(13 7 -13 7 0 -6)' },
+      h('g', { style: { fill: 'var(--ea-vox-edge-p)' } },
+        h('rect', { x: 1.15, y: 1.62, width: 1.7, height: 0.09 }),
+        h('rect', { x: 1.15, y: 2.29, width: 1.7, height: 0.09 }),
+        h('rect', { x: 1.96, y: 1.15, width: 0.09, height: 1.7 }),
+      ),
+      h('g', { style: { fill: 'var(--ea-vox-edge)' } }, dots),
+      h('circle', { cx: 6.75, cy: 1.25, r: 0.32, style: { fill: 'var(--ea-accent)' } }),
+    );
+    return eaVoxelSvg(cells, 118, [face], 6);
+  },
   // secrets — a shut padlock, cut from the same unit cubes as the key on API
   // keys so the two credential pages read as one family. One solid object: the
   // old piece stacked a flat plinth, a 2D padlock and the ground shadow into
