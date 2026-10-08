@@ -1048,6 +1048,22 @@ async function settleUnpaidPI(orgId: string, attemptId: string, cardId: string |
     });
     return;
   }
+  if (pi?.status === 'requires_payment_method') {
+    // No error means no payment was ever attempted: an invoice finalized by a
+    // sweep that died before paying it. Nothing was charged and nothing asked the
+    // customer to authenticate, so this must not pause auto top-up as if it had.
+    // Fail the attempt; the caller voids the invoice and the next window retries.
+    await db.execute(sql`
+      UPDATE topup_attempts
+         SET state = 'failed', failure_code = 'not_attempted',
+             failure_message = 'no payment was attempted for this charge',
+             stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${pi?.id ?? null}),
+             settled_at = COALESCE(settled_at, now()), updated_at = now()
+       WHERE id = ${attemptId} AND state IN ('pending', 'processing')
+    `);
+    console.warn(`[topup] org=${orgId} attempt=${attemptId} via=${via}: payment never attempted — failed without pausing`);
+    return;
+  }
   await settleRequiresAction(orgId, attemptId, pi?.id ?? null, String(pi?.status ?? 'unknown'));
 }
 

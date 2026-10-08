@@ -413,3 +413,24 @@ dbTest('a 409 idempotency_key_in_use on the charge holds the slot instead of sus
   expect(a.state).toBe('processing');
   expect(await suspendedOf(org)).toBe(false);
 });
+
+dbTest('an invoice whose payment was never attempted is abandoned, not reported as needing authentication', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  // The CP died between finalizing the invoice and paying it.
+  const id = await strandedAttempt(org, card, 31);
+  const invId = `in_hard_${RUN}_${Math.random().toString(36).slice(2, 8)}`;
+  await pg!`UPDATE topup_attempts SET charge_mode = 'invoice', stripe_invoice_id = ${invId} WHERE id = ${id}`;
+  stripeState.invoice = {
+    status: 'open', attempted: false, attempt_count: 0,
+    payment_intent: { id: `pi_hard_${RUN}_never`, status: 'requires_payment_method', last_payment_error: null },
+  };
+
+  await sweepAutoTopups();
+
+  const a = await attemptOf(id);
+  expect(a.state).toBe('failed');
+  expect(a.failure_code).not.toBe('authentication_required');
+  expect(await suspendedOf(org)).toBe(false);
+  expect(stripeState.voided).toContain(invId);
+});
