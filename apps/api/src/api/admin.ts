@@ -31,7 +31,7 @@ import { mergeRegionalOverview, pickRegionalOverview } from '../adminRegionOverv
 import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapacity';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatio, cpuAllocRatio } from '../scheduler';
-import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -1787,6 +1787,22 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         LIMIT 200
     `);
     return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id) })));
+  })
+
+  // One org's volume limits: the tier's values, the org's own overrides, the
+  // effective result, and current usage. Writes go through PATCH /org-overrides.
+  .get('/orgs/:id/volume-limits', async (c) => {
+    const id = c.req.param('id');
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) return c.json({ error: 'invalid organization id' }, 400);
+    const d = volLimitsDetail(id);
+    const [u] = await db.execute(sql`
+      SELECT count(*)::int AS volumes, COALESCE(sum(unique_bytes), 0)::bigint AS stored_bytes
+        FROM volumes WHERE org_id = ${id} AND driver = 'vold' AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/'
+    `) as any[];
+    return c.json({
+      org_id: id, tier: d.tier, effective: d.effective, tier_defaults: d.tierDefaults, override: d.override,
+      used: { volumes: Number(u?.volumes ?? 0), stored_bytes: Number(u?.stored_bytes ?? 0) },
+    });
   })
 
   // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled

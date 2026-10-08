@@ -564,6 +564,13 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0122 (volume_drive_log inline_meta and inline_data, small files
   // carried in the drive change log): 1791324348746.
   //
+  // Moved for 0123 (snapshot-only: the volumes (org_id, id) index is built
+  // CONCURRENTLY from migrations/2026-10-08-volumes-org-live-id-index.sql):
+  // 1791415652894.
+  //
+  // Moved for 0124 (volume_org_usage, the trigger-kept per-org sum of
+  // unique_bytes the stored-bytes budget reads): 1791416526844.
+  //
   // Moved for 0125 (cache_node_insight, what each L2 cache node holds):
   // 1791417000000. Numbered after 0123-0124 (volumes), which land first.
   //

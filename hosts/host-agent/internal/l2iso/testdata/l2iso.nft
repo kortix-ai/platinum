@@ -20,7 +20,10 @@ add table inet platinum_filter
 add set inet platinum_filter peer_ips { type ipv4_addr . ipv4_addr ; }
 add counter inet platinum_filter c_xtenant_routed
 add counter inet platinum_filter c_peer_routed
+add counter inet platinum_filter c_ip6_fwd
 add chain inet platinum_filter pt_xtenant { type filter hook forward priority -20 ; policy accept ; }
 flush chain inet platinum_filter pt_xtenant
 add rule inet platinum_filter pt_xtenant ip saddr . ip daddr @peer_ips counter name c_peer_routed accept
+add rule inet platinum_filter pt_xtenant meta nfproto ipv6 iifname "pt-br0" counter name c_ip6_fwd drop
+add rule inet platinum_filter pt_xtenant meta nfproto ipv6 oifname "pt-br0" counter name c_ip6_fwd drop
 add rule inet platinum_filter pt_xtenant iifname "pt-br0" oifname "pt-br0" counter name c_xtenant_routed drop

@@ -19,6 +19,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } from './rebalance';
+import { rebalanceCandidates } from './reconciler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -131,6 +132,44 @@ describe('the movable-sandbox query', () => {
                                   last_activity_at = NULL, stopped_at = NULL WHERE id = ${id}`;
     const got = (await movableSql(pg, FULL, 5)).map((r: any) => r.id);
     expect(got).toContain(id);
+  });
+});
+
+describe('rebalanceCandidates', () => {
+  // A move fills the receiver's chunk cache; a box archived hours later then
+  // leaves that host anyway. Prod node-1: 97 of 174 moved boxes were archived
+  // ~11 h after the move. And a box whose move fails must not be retried first
+  // every cycle (two boxes fetched 16 times each).
+  dbTest('skips boxes near their auto-archive deadline and boxes whose move failed', async () => {
+    await pg!`DELETE FROM sandboxes WHERE host_id = ${FULL}`;
+    const mk = async (autoArchiveDays: number, stoppedDaysAgo: number) => {
+      const id = await makeSandbox(pg as any, { orgId, templateId: tplId, hostId: FULL }, { state: 'stopped' });
+      await pg!`UPDATE sandboxes
+                  SET snap_refs_rootfs_key = 'vms/x/generations/g/rootfs.manifest',
+                      snap_refs_mem_key = 'vms/x/generations/g/memory.manifest',
+                      snap_refs_descriptor_key = 'vms/x/generations/g/resume-v2.json',
+                      snap_refs_sidecar_key = 'vms/x/generations/g/sidecar.tar',
+                      snap_refs_bucket = 'b', snap_refs_descriptor_etag = 'e', snap_refs_generation = 'g',
+                      auto_archive_days = ${autoArchiveDays},
+                      stopped_at = now() - make_interval(days => ${stoppedDaysAgo}),
+                      last_activity_at = now() - make_interval(days => ${stoppedDaysAgo})
+                WHERE id = ${id}`;
+      return id;
+    };
+    const nearArchive = await mk(1, 0);    // archives within the day
+    const pastDeadline = await mk(7, 8);   // the archive sweep owns it now
+    const farFromArchive = await mk(7, 2); // five days left
+    const neverArchives = await mk(0, 30); // auto_archive_days = 0 opts out
+    const failedBefore = await mk(7, 3);
+
+    const ids = (await rebalanceCandidates(FULL, 50, [failedBefore])).map((r) => r.id);
+    expect(ids).not.toContain(nearArchive);
+    expect(ids).not.toContain(pastDeadline);
+    expect(ids).not.toContain(failedBefore);
+    expect(ids).toEqual([neverArchives, farFromArchive]); // still coldest first
+
+    expect((await rebalanceCandidates(FULL, 50)).map((r) => r.id)).toContain(failedBefore);
+    await pg!`DELETE FROM sandboxes WHERE host_id = ${FULL}`;
   });
 });
 

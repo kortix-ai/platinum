@@ -4,6 +4,9 @@
 // shard layout, plus the memory bound that is the point of sharding.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { attributeUniqueBytes, sweepCandidates, type Listed } from './gc';
 import { MapCache, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import type { ObjKind } from './s3';
@@ -88,8 +91,10 @@ function world(seed: number, nVols: number, blocksPerSeg: number): World {
 
 const clone = (w: World): World => ({ ...w, store: new Map([...w.store].map(([k, v]) => [k, { ...v }])) });
 
-function fakeIO(w: World, progress: { p: SweepProgress | null }, opts: { pageSize?: number; failAfterMapReads?: number } = {}): SweepIO & { mapReads: number } {
+function fakeIO(w: World, progress: { p: SweepProgress | null }, opts: { pageSize?: number; failAfterMapReads?: number; failAfterLists?: number } = {}): SweepIO & { mapReads: number } {
+  let lists = 0;
   const list = async function* (prefix: string) {
+    if (opts.failAfterLists !== undefined && ++lists > opts.failAfterLists) throw new Error('list page 503');
     for (const k of [...w.store.keys()].filter((k) => k.startsWith(prefix)).sort()) {
       const o = w.store.get(k);
       if (o) yield { key: k, size: o.size, mtimeMs: o.mtimeMs };
@@ -202,7 +207,7 @@ describe('sharded sweep equals the whole-org sweep', () => {
         const got = clone(base);
         const out = await sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: l.shards, shardsPerPass: l.perPass, mapCacheShas: l.cache, parallel: 4 });
         expect(keys(got)).toEqual(keys(want));
-        const { bill, complete, resumed, now, peakLive, peakMapCache, mapReads, ...counters } = out;
+        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, rootReads, reachHits, ...counters } = out;
         expect(counters).toEqual(ref.res);
         expect(complete).toBe(true);
         expect(new Map([...bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
@@ -230,6 +235,112 @@ describe('memory bound', () => {
   // retained memory, not laptop-speed completion on a shared CI CPU.
   }, 30_000);
 
+  test('the reach phase holds a bounded number of bytes for 8 volumes of ~140k objects each, and records and merges lose no sha', async () => {
+    // Each volume: S map segments, root 0 and root 1 (root 1 rewrites the
+    // last 64 blocks of every segment); disjoint across volumes. Shas are
+    // injective in (kind, volume, segment, index) and spread over shards.
+    const V = 8, S = 34, SEG = 4096;
+    const put = (b: Buffer, at: number, k: number, v: number, s: number, i: number) => {
+      let x = Math.imul(k * 31 + v, 0x9e3779b1) ^ Math.imul(s * 8191 + i, 0x85ebca6b);
+      x = Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) ^ (x >>> 12);
+      b.writeUInt32BE(x >>> 0, at);
+      b.writeUInt32BE(k, at + 4); b.writeUInt32BE(v, at + 8); b.writeUInt32BE(s, at + 12); b.writeUInt32BE(i, at + 16);
+      b.fill(7, at + 20, at + 32);
+    };
+    const hex = (k: number, v: number, s: number, i: number) => { const b = Buffer.alloc(32); put(b, 0, k, v, s, i); return b.toString('hex'); };
+    // Block i of segment s as root r sees it: root r > 0 owns its last 64.
+    const blk = (v: number, s: number, i: number, r: number) => (r > 0 && i >= SEG - 64 ? hex(10 + r, v, s, i) : hex(1, v, s, i));
+    const segOf = new Map<string, [number, number, number]>();
+    const seg = (v: number, s: number, r: number) => { const h = hex(5, v, s, r); segOf.set(h, [v, s, r]); return h; };
+    const rootsOf = new Map<string, number[]>(Array.from({ length: V }, (_, v) => [`vol${v}`, [0, 1]]));
+    const dir = await mkdtemp(join(tmpdir(), 'pt-sweep-rec-'));
+    const store = new Map<string, Obj>();
+    const OLD = NOW - 100 * H;
+    // A sample of what is reached (base and root 1's own blocks, maps,
+    // pages) and garbage, all old enough to reclaim.
+    for (let v = 0; v < V; v++) {
+      for (const s of [0, 17, 33]) {
+        store.set(okey('blocks', blk(v, s, 5, 0)), { size: 1, mtimeMs: OLD });
+        store.set(okey('blocks', blk(v, s, SEG - 1, 1)), { size: 1, mtimeMs: OLD });
+        store.set(okey('maps', seg(v, s, 1)), { size: 1, mtimeMs: OLD });
+        store.set(okey('blocks', hex(99, v, s, 0)), { size: 1, mtimeMs: OLD });
+      }
+      store.set(okey('idx', hex(6, v, 0, 1)), { size: 1, mtimeMs: OLD });
+    }
+    let reads = 0;
+    const io: SweepIO = {
+      async *volumes() { yield Array.from({ length: V }, (_, v) => ({ id: `vol${v}`, ageKey: `a${v}`, deleted: false })); },
+      async roots(v) { return rootsOf.get(v.id)!.map((r) => ({ imageKey: `${v.id}/${r}`, indexKey: `${v.id}/${r}` })); },
+      async readRoot(r) {
+        reads++;
+        const [id, rr] = r.imageKey.split('/');
+        const v = Number(id!.slice(3)), ri = Number(rr);
+        return { segments: Array.from({ length: S }, (_, s) => seg(v, s, ri)), pages: [hex(6, v, 0, ri)] };
+      },
+      async readMap(sha) {
+        const [v, s, r] = segOf.get(sha)!;
+        const b = Buffer.allocUnsafe(SEG * 32);
+        for (let i = 0; i < SEG; i++) {
+          if (r > 0 && i >= SEG - 64) put(b, i * 32, 10 + r, v, s, i);
+          else put(b, i * 32, 1, v, s, i);
+        }
+        return b;
+      },
+      async held() { return []; },
+      async oldestIntentMs() { return null; },
+      listObjects: async function* (kind, shard) {
+        for (const [k, o] of [...store].sort()) if (k.startsWith(`o/${kind}/${shard}`)) yield { key: k, size: o.size, mtimeMs: o.mtimeMs };
+      },
+      listTrash: async function* () {},
+      objKey: okey,
+      trashKey: tkey,
+      async stat(k) { const o = store.get(k); return o ? { mtimeMs: o.mtimeMs } : null; },
+      async copy(src, dst) { const o = store.get(src); if (o) store.set(dst, { ...o, mtimeMs: NOW }); },
+      async del(k) { store.delete(k); },
+      async loadProgress() { return null; },
+      async saveProgress() {},
+      async loadReach(v, dst) { const f = join(dir, v.id); if (!(await Bun.file(f).exists())) return false; await Bun.write(dst, Bun.file(f)); return true; },
+      async saveReach(v, src) { await Bun.write(join(dir, v.id), Bun.file(src)); },
+    };
+    const opts = { now: NOW, trashMs: TRASH_MS, parallel: 32 };
+    const perVol = S * (SEG + 64) + 2 * S + 2;
+    const has = (kind: ObjKind, s: string) => store.has(okey(kind, s));
+    try {
+      // Cold: every volume walked, several runs each, merged.
+      const cold = await sweepSharded(io, opts);
+      expect(cold.live).toBe(V * perVol);
+      expect(reads).toBe(V * 2);
+      // 8 volumes' working sets, map reads in flight, the map cache and the
+      // spill: a fixed bound however many objects the volumes reach.
+      expect(cold.peakReachBytes).toBeLessThan(112 << 20);
+      expect(cold.quarantined).toBe(V * 3);
+      for (let v = 0; v < V; v++) {
+        expect(has('blocks', blk(v, 17, 5, 0))).toBe(true);
+        expect(has('blocks', blk(v, 17, SEG - 1, 1))).toBe(true);
+        expect(has('maps', seg(v, 17, 1))).toBe(true);
+        expect(has('blocks', hex(99, v, 17, 0))).toBe(false);
+      }
+      // Unchanged: the records are the reach.
+      reads = 0;
+      const warm = await sweepSharded(io, { ...opts, now: NOW + 1000 });
+      expect([warm.live, warm.reachHits, reads]).toEqual([V * perVol, V, 0]);
+      // Volume 0 gains root 2 (walked alone, merged with its record); volume
+      // 1 loses root 1 (walked again): what only root 1 reached goes.
+      rootsOf.set('vol0', [0, 1, 2]);
+      store.set(okey('blocks', blk(0, 17, SEG - 1, 2)), { size: 1, mtimeMs: OLD });
+      rootsOf.set('vol1', [0]);
+      reads = 0;
+      const changed = await sweepSharded(io, { ...opts, now: NOW + 2000 });
+      expect([changed.live, changed.reachHits, reads]).toEqual([V * perVol, V - 2, 2]);
+      expect(has('blocks', blk(0, 17, SEG - 1, 1))).toBe(true);
+      expect(has('blocks', blk(0, 17, SEG - 1, 2))).toBe(true);
+      expect(has('blocks', blk(0, 17, 5, 0))).toBe(true);
+      expect(has('blocks', blk(1, 17, SEG - 1, 1))).toBe(false);
+      expect(has('maps', seg(1, 17, 1))).toBe(false);
+      expect(has('blocks', blk(1, 17, 5, 0))).toBe(true);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }, 60_000);
+
   test('MapCache evicts least recently used first and never exceeds its cap', () => {
     const c = new MapCache(5);
     c.set('a', ['1', '2']);
@@ -251,10 +362,10 @@ describe('fail closed, resume', () => {
     const ref = wholeOrg(want);
     const got = clone(base);
     const progress = { p: null as SweepProgress | null };
-    // Enough map reads for the first pass's walk, not the second's.
-    const perWalk = base.vols.reduce((n, v) => n + new Set(v.roots.flatMap((r) => r.segments)).size, 0);
+    // Enough listings for the first pass's four shards (three kinds and their
+    // trash each), not the second's.
     const opts = { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1 };
-    await expect(sweepSharded(fakeIO(got, progress, { failAfterMapReads: perWalk + 1 }), opts)).rejects.toThrow('503');
+    await expect(sweepSharded(fakeIO(got, progress, { failAfterLists: 4 * 6 }), opts)).rejects.toThrow('503');
     expect(progress.p!.done).toEqual([0, 1, 2, 3]);
     // Shards not done are untouched.
     for (const k of keys(base)) {
