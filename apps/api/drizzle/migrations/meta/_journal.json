@@ -799,6 +799,13 @@
       "when": 1791324348746,
       "tag": "0122_vol_drive_log_inline",
       "breakpoints": true
+    },
+    {
+      "idx": 123,
+      "version": "7",
+      "when": 1791442089688,
+      "tag": "0123_vol_swept_bytes",
+      "breakpoints": true
     }
   ]
 }
