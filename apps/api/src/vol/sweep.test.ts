@@ -178,7 +178,9 @@ function wholeOrg(w: World) {
     } else res.trashDeleted++;
     w.store.delete(key);
   }
-  const bill = attributeUniqueBytes(w.vols.filter((v) => !v.deleted).map((v) => ({ id: v.id, shas: perVol.get(v.id)! })), sizes);
+  // Live volumes own first, oldest first; a deleted one owns only what no live volume reaches.
+  const byOwnership = [...w.vols.filter((v) => !v.deleted), ...w.vols.filter((v) => v.deleted)];
+  const bill = attributeUniqueBytes(byOwnership.map((v) => ({ id: v.id, shas: perVol.get(v.id)! })), sizes);
   return { res, bill: new Map([...bill].filter(([, b]) => b > 0)) };
 }
 

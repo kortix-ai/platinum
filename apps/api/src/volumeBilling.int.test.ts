@@ -343,3 +343,111 @@ dbTest('a compressible upload is billed at what the sweep measured, from when it
   expect(billed).toBeLessThanOrEqual(256 * ((end - landed) / HOUR) + 1e-6);
   expect(billed).toBeCloseTo(256 * ((end - landed) / HOUR), 3);
 }, 60_000);
+
+// ── through the real sweep ────────────────────────────────────────────────
+
+/** An in-process S3 holding `store`, enough for the block sweep. */
+function fakeS3(store: Map<string, { body: Uint8Array; mtime: number }>) {
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const u = new URL(req.url);
+      const key = u.pathname.split('/').slice(2).map(decodeURIComponent).join('/');
+      const nf = () => new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
+      if (req.method === 'GET' && !key) {
+        const prefix = u.searchParams.get('prefix') ?? '';
+        const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const items = keys.map((k) => `<Contents><Key>${k}</Key><LastModified>${new Date(store.get(k)!.mtime).toISOString()}</LastModified><ETag>"e"</ETag><Size>${store.get(k)!.body.length}</Size><StorageClass>STANDARD</StorageClass></Contents>`).join('');
+        return new Response(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><Prefix>${prefix}</Prefix><KeyCount>${keys.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${items}</ListBucketResult>`);
+      }
+      const o = store.get(key);
+      if (req.method === 'GET') return o ? new Response(o.body, { headers: { 'last-modified': new Date(o.mtime).toUTCString() } }) : nf();
+      if (req.method === 'HEAD') return o ? new Response(null, { headers: { 'last-modified': new Date(o.mtime).toUTCString(), 'content-length': String(o.body.length) } }) : new Response(null, { status: 404 });
+      if (req.method === 'DELETE') { store.delete(key); return new Response(null, { status: 204 }); }
+      if (req.method === 'PUT') {
+        const src = req.headers.get('x-amz-copy-source');
+        const s = src ? store.get(decodeURIComponent(src.replace(/^\/[^/]+\//, ''))) : null;
+        if (src && !s) return nf();
+        store.set(key, { body: s ? s.body : new Uint8Array(await req.arrayBuffer()), mtime: Date.now() });
+        return new Response(src ? '<CopyObjectResult></CopyObjectResult>' : null);
+      }
+      return new Response(null, { status: 400 });
+    },
+  });
+  const keys = ['PT_S3_BUCKET', 'PT_S3_ENDPOINT', 'PT_S3_REGION', 'PT_S3_PREFIX', 'PT_S3_ACCESS_KEY', 'PT_S3_SECRET_KEY'] as const;
+  const saved = keys.map((k) => process.env[k]);
+  Object.assign(process.env, { PT_S3_BUCKET: `vb-${RUN}`, PT_S3_ENDPOINT: `http://127.0.0.1:${server.port}`, PT_S3_REGION: 'test',
+                               PT_S3_PREFIX: 'it', PT_S3_ACCESS_KEY: 'test', PT_S3_SECRET_KEY: 'test' });
+  return () => {
+    server.stop(true);
+    keys.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+  };
+}
+
+dbTest('create, upload, delete, sweep: the real sweep bills the deleted volume up to its delete', async () => {
+  const { createHash } = await import('node:crypto');
+  const { sweepOrg } = await import('./vol/gc');
+  const { deleteVolume } = await import('./vol/service');
+  const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+  const store = new Map<string, { body: Uint8Array; mtime: number }>();
+  const stop = fakeS3(store);
+  const org = await makeOrg(pg!);
+  try {
+    await billVolumes();
+    const vol = `vol_vb_${RUN}_sweep`;
+    const old = Date.now() - 3 * HOUR;
+    await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, swept_at, created_at)
+              VALUES (${vol}, ${org}, 'swept', 10, 'available', 'vol', 'vold', ${new Date(old).toISOString()}::timestamptz, ${new Date(old).toISOString()}::timestamptz)`;
+    // One commit: two 1 MiB blocks, its map segment and an index page. It
+    // reported 4 MiB of raw uploads; the store holds less.
+    const P = `it/vol/${org}/`;
+    const at = (kind: string, s: string) => `${P}${kind}/${s.slice(0, 2)}/${s}`;
+    const blocks = [sha(`${vol}-b0`), sha(`${vol}-b1`)];
+    const map = Buffer.alloc(12 + 64);
+    map.write('PTVM', 0, 'latin1'); map.writeUInt16LE(1, 4); map.writeUInt32LE(2, 8);
+    blocks.forEach((b, i) => map.write(b, 12 + i * 32, 32, 'hex'));
+    const page = sha(`${vol}-page`);
+    const idx = Buffer.alloc(63);
+    idx.write('PTVI', 0, 'latin1'); idx.writeUInt16LE(1, 4); idx.writeUInt32LE(1, 16);
+    idx.writeUInt16LE(1, 20); idx.write('k', 22); idx.write(page, 23, 32, 'hex');
+    const mapSha = sha(`${vol}-map`), commitId = `vc_${vol}`;
+    const dir = `${P}${vol}/commits/${commitId}/`;
+    const put = (k: string, body: Uint8Array) => store.set(k, { body, mtime: old });
+    put(`${dir}image.json`, new TextEncoder().encode(JSON.stringify({ v: 1, blockSize: 1048576, sizeBytes: 1073741824, segmentBlocks: 4096, segments: [mapSha] })));
+    put(`${dir}index.bin`, new Uint8Array(idx));
+    put(at('maps', mapSha), new Uint8Array(map));
+    put(at('idx', page), new Uint8Array(10));
+    for (const b of blocks) put(at('blocks', b), new Uint8Array(1 << 20));
+    // Landed after the epoch that turned the meter on (billVolumes), so all of it is priced.
+    const landed = Date.now();
+    await pg!`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, stats, created_at)
+              VALUES (${commitId}, ${vol}, ${org}, 1, true, 'fast', 'mount', ${sha('i')}, ${sha('x')}, 1073741824, true,
+                      ${pg!.json({ uploadedBytes: 4 << 20 })}, ${new Date(landed).toISOString()}::timestamptz)`;
+
+    await Bun.sleep(1000);
+    const [rec] = await pg!`SELECT * FROM volumes WHERE id = ${vol}` as any[];
+    expect(await deleteVolume({ ...rec, id: vol, orgId: org } as any)).toEqual({ ok: true });
+    const r = await sweepOrg(org);
+    expect(r.reason).toBeUndefined();
+
+    // What the store holds for it: both blocks, the map, the index page.
+    const stored = 2 * (1 << 20) + map.length + 10;
+    const [{ deleted_at, swept_bytes }] = await pg!`SELECT deleted_at, swept_bytes::float8 FROM volumes WHERE id = ${vol}` as any[];
+    expect(swept_bytes).toBe(stored);
+    const catchUp = await closed(vol);
+    expect(catchUp.length).toBe(1);
+    expect(catchUp[0].bytes).toBe(stored);
+    expect(new Date(catchUp[0].started_at).getTime() - landed).toBeOneOf([0, 1]);
+    expect(new Date(catchUp[0].ended_at).getTime()).toBe(new Date(deleted_at).getTime());
+    await settle(Date.now());
+    expect(await receipts(vol)).toBeCloseTo(micros(stored, new Date(deleted_at).getTime() - landed), 3);
+  } finally {
+    stop();
+    await pg!`DELETE FROM volume_billing_usage WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volume_commits WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volumes WHERE org_id = ${org}`;
+    await pg!`DELETE FROM region_state WHERE key = ${'vol.gc.block_sweep.org.' + org}`;
+    await cleanupOrg(pg!, org);
+  }
+}, 60_000);

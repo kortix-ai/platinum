@@ -22,10 +22,13 @@ import type { ObjKind } from './s3';
 
 export class SweepAbort extends Error {}
 
+/** Prefixed to a deleted volume's age key: sorts after every live one, so a live volume always owns what it shares. */
+const DELETED_RANK = '~';
+
 export type SweepListed = { key: string; size: number; mtimeMs: number };
 export type SweepVolume = {
   id: string;
-  /** Sorts oldest first; billing charges a shared object to the smallest. */
+  /** Sorts oldest first; billing charges a shared object to the smallest (live volumes first). */
   ageKey: string;
   deleted: boolean;
 };
@@ -192,13 +195,14 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     const inPass = new Set(pass.map((i) => prefixes[i]!));
     const want = (sha: string) => inPass.has(sha.slice(0, plen));
 
-    // 1. This pass's slice of the live set. Value: the age key of the oldest
-    //    live volume reaching the sha, '' when only deleted volumes or held
-    //    metadata do (live, but billed to nobody).
+    // 1. This pass's slice of the live set. Value: the age key of the volume
+    //    billed for the sha: the oldest live volume reaching it, else the
+    //    oldest deleted one (still in the trash window, billed up to its
+    //    delete), '' when only held metadata does (live, billed to nobody).
     const live = new Map<string, string>();
     const mark = (sha: string, v: SweepVolume | null) => {
       if (!want(sha)) return;
-      const owner = v && !v.deleted ? v.ageKey : '';
+      const owner = !v ? '' : v.deleted ? `${DELETED_RANK}${v.ageKey}` : v.ageKey;
       const cur = live.get(sha);
       if (cur === undefined || (owner && (!cur || owner < cur))) live.set(sha, owner);
     };
@@ -318,7 +322,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         }
       }
       // Billed bytes: each distinct live object's stored size, charged to the
-      // oldest live volume reaching it.
+      // volume that owns it (above).
       for (const [sha, size] of sizes) {
         const owner = live.get(sha);
         if (!owner) continue;
