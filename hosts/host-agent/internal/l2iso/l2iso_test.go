@@ -18,7 +18,10 @@ var updateFixture = flag.Bool("update", false, "rewrite testdata/l2iso.nft")
 // references cannot be parsed anywhere else in this repo's test surface.
 // Regenerate with `go test ./internal/l2iso/ -run TestDocument -update`.
 func TestDocumentMatchesFixture(t *testing.T) {
-	got := Document(ModeEnforce)
+	// Guest IPv6 ON, so the fixture carries every object the agent can program
+	// (the masquerade table only exists then). Off is checked by
+	// TestRulesetIsAcceptedByNft and the IP6Rules tests.
+	got := Document(ModeEnforce, IP6Egress{Uplink: "eno1"})
 	path := filepath.Join("testdata", "l2iso.nft")
 	if *updateFixture {
 		if err := os.MkdirAll("testdata", 0o755); err != nil {
@@ -86,7 +89,7 @@ func TestL2RulesetCreatesAntispoofChainEmpty(t *testing.T) {
 }
 
 func TestL3Ruleset(t *testing.T) {
-	rs := L3Ruleset()
+	rs := L3Ruleset(IP6Egress{})
 	if !strings.Contains(rs, "add table inet platinum_filter") {
 		t.Fatalf("L3Ruleset must create the table idempotently:\n%s", rs)
 	}
@@ -106,7 +109,7 @@ func TestL3Ruleset(t *testing.T) {
 // The host forwards no IPv6 for a guest, either way, and the drops sit after
 // the peer accept so the allowlist check still reads it as ahead of every drop.
 func TestL3RulesetDropsForwardedIPv6(t *testing.T) {
-	rs := L3Ruleset()
+	rs := L3Ruleset(IP6Egress{})
 	peer := strings.Index(rs, "@peer_ips counter name c_peer_routed accept")
 	in := strings.Index(rs, `pt_xtenant meta nfproto ipv6 iifname "pt-br0" counter name c_ip6_fwd drop`)
 	out := strings.Index(rs, `pt_xtenant meta nfproto ipv6 oifname "pt-br0" counter name c_ip6_fwd drop`)
@@ -126,20 +129,20 @@ func TestL3RulesetDropsForwardedIPv6(t *testing.T) {
 // ensureL2Isolation re-applies L3Ruleset (one flush-and-add transaction).
 func TestVerifyL3RequiresIP6Gate(t *testing.T) {
 	old := goodFilterHead + filterPeerAcceptRule + ",\n" + filterDropRule + "\n]}"
-	if err := VerifyL3(mustParse(t, old)); err == nil || !strings.Contains(err.Error(), "IPv6") {
+	if err := VerifyL3(mustParse(t, old), IP6Egress{}); err == nil || !strings.Contains(err.Error(), "IPv6") {
 		t.Fatalf("a pt_xtenant without the IPv6 drops must not verify, got %v", err)
 	}
-	inOnly := goodFilterHead + filterPeerAcceptRule + ",\n" + filterIP6InRule + ",\n" + filterDropRule + "\n]}"
-	if err := VerifyL3(mustParse(t, inOnly)); err == nil || !strings.Contains(err.Error(), "oifname") {
+	inOnly := goodFilterHead + filterPeerAcceptRule + ",\n" + filterIP6RejectRule + ",\n" + filterIP6InRule + ",\n" + filterDropRule + "\n]}"
+	if err := VerifyL3(mustParse(t, inOnly), IP6Egress{}); err == nil || !strings.Contains(err.Error(), "oifname") {
 		t.Fatalf("a pt_xtenant that only drops one direction must not verify, got %v", err)
 	}
 	accepting := strings.Replace(goodFilterJSON, `"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}`,
 		`"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"accept":null}`, 1)
-	if err := VerifyL3(mustParse(t, accepting)); err == nil {
+	if err := VerifyL3(mustParse(t, accepting), IP6Egress{}); err == nil {
 		t.Fatal("an IPv6 rule that accepts instead of dropping must not verify")
 	}
 	otherIf := strings.Replace(goodFilterJSON, `"oifname"}},"right":"pt-br0"`, `"oifname"}},"right":"eno1"`, 1)
-	if err := VerifyL3(mustParse(t, otherIf)); err == nil {
+	if err := VerifyL3(mustParse(t, otherIf), IP6Egress{}); err == nil {
 		t.Fatal("an IPv6 drop on a different interface must not verify")
 	}
 }
@@ -155,8 +158,8 @@ func TestXtenantPriorityBeatsMetadataGuard(t *testing.T) {
 
 func TestAntispoofRulesVerdictByMode(t *testing.T) {
 	enforce := AntispoofRules(ModeEnforce)
-	if len(enforce) != 3 {
-		t.Fatalf("expected 3 enforce rules, got %d", len(enforce))
+	if len(enforce) != 5 {
+		t.Fatalf("expected 5 enforce rules, got %d", len(enforce))
 	}
 	for _, r := range enforce {
 		if !strings.HasSuffix(r, " drop") {
@@ -164,8 +167,8 @@ func TestAntispoofRulesVerdictByMode(t *testing.T) {
 		}
 	}
 	audit := AntispoofRules(ModeAudit)
-	if len(audit) != 3 {
-		t.Fatalf("expected 3 audit rules, got %d", len(audit))
+	if len(audit) != 5 {
+		t.Fatalf("expected 5 audit rules, got %d", len(audit))
 	}
 	for _, r := range audit {
 		if strings.Contains(r, "drop") {
@@ -179,8 +182,8 @@ func TestAntispoofRulesVerdictByMode(t *testing.T) {
 	if !strings.HasPrefix(script, "flush chain bridge pt_l2_v1 antispoof\n") {
 		t.Fatalf("anti-spoof apply must flush first, in the same transaction:\n%s", script)
 	}
-	if strings.Count(script, "add rule") != 3 {
-		t.Fatalf("expected 3 rules in the anti-spoof transaction:\n%s", script)
+	if strings.Count(script, "add rule") != 5 {
+		t.Fatalf("expected 5 rules in the anti-spoof transaction:\n%s", script)
 	}
 }
 
@@ -258,6 +261,8 @@ const goodBridgeHead = `{"nftables":[
    "elem":[{"concat":["pt-tap-101","10.42.0.5"]},{"elem":{"val":{"concat":["pt-clo-260","10.42.1.4"]}}}]}},
  {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],
    "elem":[{"concat":["pt-tap-101","02:42:00:00:00:05"]}]}},
+ {"set":{"family":"bridge","name":"tap_ip6","table":"pt_l2_v1","type":["ifname","ipv6_addr"],
+   "elem":[{"concat":["pt-tap-101","fd11:17ec:184c::a2a:5"]}]}},
  {"set":{"family":"bridge","name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"]}},
  {"chain":{"family":"bridge","name":"antispoof","table":"pt_l2_v1","type":"filter","hook":"prerouting","prio":-300,"policy":"accept"}},
  {"chain":{"family":"bridge","name":"xtenant","table":"pt_l2_v1","type":"filter","hook":"forward","prio":-200,"policy":"accept"}},
@@ -327,23 +332,26 @@ const goodFilterHead = `{"nftables":[
  {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20,"policy":"accept"}},
 `
 
-// Verbatim `nft -j` output for the two IPv6 rules (nft v1.0.9, dev host
-// 2026-10-08), so the verifier is tested against what the kernel echoes.
-const filterIP6InRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","handle":3,"expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}}`
+// Verbatim `nft -j` output for the guest IPv6 rules with guest IPv6 OFF (nft
+// v1.0.9, applied in a scratch netns on a dev host, 2026-10-08), so the
+// verifier is tested against what the kernel echoes.
+const filterIP6RejectRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","handle":12,"comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":{"prefix":{"addr":"fd11:17ec:184c::","len":64}}}},{"counter":"c_ip6_fwd"},{"reject":{"type":"icmpv6","expr":"admin-prohibited"}}]}}`
 
-const filterIP6OutRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","handle":4,"expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}}`
+const filterIP6InRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","handle":13,"comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}}`
 
-var goodFilterJSON = goodFilterHead + filterPeerAcceptRule + ",\n" + filterIP6InRule + ",\n" + filterIP6OutRule + ",\n" + filterDropRule + "\n]}"
+const filterIP6OutRule = ` {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","handle":14,"comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}}`
+
+var goodFilterJSON = goodFilterHead + filterPeerAcceptRule + ",\n" + filterIP6RejectRule + ",\n" + filterIP6InRule + ",\n" + filterIP6OutRule + ",\n" + filterDropRule + "\n]}"
 
 func TestVerifyL3(t *testing.T) {
-	if err := VerifyL3(mustParse(t, goodFilterJSON)); err != nil {
+	if err := VerifyL3(mustParse(t, goodFilterJSON), IP6Egress{}); err != nil {
 		t.Fatalf("VerifyL3 on a healthy table: %v", err)
 	}
 	if XtenantChainNeedsRebuild(mustParse(t, goodFilterJSON)) {
 		t.Fatal("healthy pt_xtenant should not need a rebuild")
 	}
 	missing := strings.Replace(goodFilterJSON, `"name":"pt_xtenant"`, `"name":"other"`, 1)
-	if err := VerifyL3(mustParse(t, missing)); err == nil {
+	if err := VerifyL3(mustParse(t, missing), IP6Egress{}); err == nil {
 		t.Fatal("a missing pt_xtenant chain must not verify")
 	}
 	drifted := strings.Replace(goodFilterJSON,
@@ -499,8 +507,12 @@ func TestRulesetIsAcceptedByNft(t *testing.T) {
 	if err != nil {
 		t.Skip("nft not installed; this guard runs on Linux CI")
 	}
-	for _, mode := range []Mode{ModeAudit, ModeEnforce} {
-		doc := Document(mode)
+	for _, c := range []struct {
+		mode Mode
+		e    IP6Egress
+	}{{ModeAudit, IP6Egress{}}, {ModeEnforce, IP6Egress{}}, {ModeAudit, IP6Egress{Uplink: "eno1"}}, {ModeEnforce, IP6Egress{Uplink: "eno1"}}} {
+		mode := c.mode
+		doc := Document(mode, c.e)
 		cmd := exec.Command(nft, "--check", "-f", "-")
 		cmd.Stdin = strings.NewReader(doc)
 		out, err := cmd.CombinedOutput()
@@ -528,7 +540,7 @@ func TestPeerAllowPrecedesTheDrop(t *testing.T) {
 		{"bridge", L2Ruleset(),
 			"iifname . oifname @" + SetPeerPairs,
 			"iifname \"" + TapPrefix + "\" oifname \"" + TapPrefix + "\""},
-		{"routed", L3Ruleset(),
+		{"routed", L3Ruleset(IP6Egress{}),
 			"ip saddr . ip daddr @" + SetPeerIPs,
 			"iifname \"" + BridgeIface + "\" oifname \"" + BridgeIface + "\""},
 	} {
@@ -549,7 +561,7 @@ func TestPeerSetsShipEmpty(t *testing.T) {
 	// The allow is only ever as wide as the set, so the set must be DECLARED
 	// and never seeded here. An element in the generated document would be a
 	// standing cross-tenant hole on every host that applies it.
-	doc := L2Ruleset() + L3Ruleset()
+	doc := L2Ruleset() + L3Ruleset(IP6Egress{})
 	for _, s := range []string{SetPeerPairs, SetPeerIPs} {
 		if !strings.Contains(doc, "add set") || !strings.Contains(doc, s) {
 			t.Fatalf("set %s is not declared", s)
@@ -562,7 +574,7 @@ func TestPeerSetsShipEmpty(t *testing.T) {
 	if !strings.Contains(L2Ruleset(), "counter name "+CounterXtenant+" drop") {
 		t.Fatal("bridge cross-tenant drop no longer ends in drop")
 	}
-	if !strings.Contains(L3Ruleset(), "counter name "+CounterXtenantRouted+" drop") {
+	if !strings.Contains(L3Ruleset(IP6Egress{}), "counter name "+CounterXtenantRouted+" drop") {
 		t.Fatal("routed cross-tenant drop no longer ends in drop")
 	}
 }
@@ -570,7 +582,7 @@ func TestPeerSetsShipEmpty(t *testing.T) {
 func TestPeerTrafficIsSeparatelyCounted(t *testing.T) {
 	// c_peer rising while c_xtenant stays flat is what a healthy peering looks
 	// like; a nonzero c_peer on a host with no pairs is a bug. Both must exist.
-	doc := L2Ruleset() + L3Ruleset()
+	doc := L2Ruleset() + L3Ruleset(IP6Egress{})
 	for _, c := range []string{CounterPeer, CounterPeerRouted, CounterXtenant, CounterXtenantRouted} {
 		if !strings.Contains(doc, "add counter") || !strings.Contains(doc, c) {
 			t.Fatalf("counter %s missing — an allowed pair would be unauditable", c)
@@ -582,11 +594,12 @@ func TestAntispoofStillBindsEveryTap(t *testing.T) {
 	// Peering lets two named TAPs talk; it must not let either impersonate a
 	// third. Anti-spoof is unchanged and still binds each TAP to its IP and MAC.
 	rules := AntispoofRules(ModeEnforce)
-	if len(rules) != 3 {
-		t.Fatalf("expected 3 anti-spoof rules, got %d", len(rules))
+	if len(rules) != 5 {
+		t.Fatalf("expected 5 anti-spoof rules, got %d", len(rules))
 	}
 	joined := strings.Join(rules, "\n")
-	for _, want := range []string{"ip saddr != @" + SetTapIP, "arp saddr ip != @" + SetTapIP, "ether saddr != @" + SetTapMAC} {
+	for _, want := range []string{"ip saddr != @" + SetTapIP, "arp saddr ip != @" + SetTapIP, "ether saddr != @" + SetTapMAC,
+		"ip6 saddr != @" + SetTapIP6, "icmpv6 taddr != @" + SetTapIP6} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("anti-spoof lost %q", want)
 		}
@@ -948,15 +961,15 @@ func TestVerifyL2PeerAcceptMustPrecedeDrop(t *testing.T) {
 // the drop, and VerifyL3 must fail so L3Ruleset re-applies (it flushes too).
 func TestVerifyL3RequiresPeerSetAheadOfDrop(t *testing.T) {
 	noSet := strings.Replace(goodFilterJSON, `"name":"peer_ips","table":"platinum_filter"`, `"name":"peer_ips_old","table":"platinum_filter"`, 1)
-	if err := VerifyL3(mustParse(t, noSet)); err == nil || !strings.Contains(err.Error(), "peer_ips missing") {
+	if err := VerifyL3(mustParse(t, noSet), IP6Egress{}); err == nil || !strings.Contains(err.Error(), "peer_ips missing") {
 		t.Fatalf("a filter table without peer_ips must not verify, got %v", err)
 	}
 	reordered := goodFilterHead + filterDropRule + ",\n" + filterPeerAcceptRule + "\n]}"
-	if err := VerifyL3(mustParse(t, reordered)); err == nil || !strings.Contains(err.Error(), "ahead of the drop") {
+	if err := VerifyL3(mustParse(t, reordered), IP6Egress{}); err == nil || !strings.Contains(err.Error(), "ahead of the drop") {
 		t.Fatalf("a routed accept behind the drop must not verify, got %v", err)
 	}
 	wrongType := strings.Replace(goodFilterJSON, `"type":["ipv4_addr","ipv4_addr"]`, `"type":["ipv4_addr"]`, 1)
-	if err := VerifyL3(mustParse(t, wrongType)); err == nil || !strings.Contains(err.Error(), "key type") {
+	if err := VerifyL3(mustParse(t, wrongType), IP6Egress{}); err == nil || !strings.Contains(err.Error(), "key type") {
 		t.Fatalf("a peer_ips set with the wrong key type must not verify, got %v", err)
 	}
 }
@@ -968,7 +981,7 @@ func TestVerifyL3RequiresPeerSetAheadOfDrop(t *testing.T) {
 func TestRulesetsFlushBeforeReAddingRules(t *testing.T) {
 	for _, c := range []struct{ name, script, flush, accept, drop string }{
 		{"L2", L2Ruleset(), "flush chain bridge pt_l2_v1 xtenant", "@peer_pairs counter name c_peer accept", "counter name c_xtenant drop"},
-		{"L3", L3Ruleset(), "flush chain inet platinum_filter pt_xtenant", "@peer_ips counter name c_peer_routed accept", "counter name c_xtenant_routed drop"},
+		{"L3", L3Ruleset(IP6Egress{}), "flush chain inet platinum_filter pt_xtenant", "@peer_ips counter name c_peer_routed accept", "counter name c_xtenant_routed drop"},
 	} {
 		f, a, d := strings.Index(c.script, c.flush), strings.Index(c.script, c.accept), strings.Index(c.script, c.drop)
 		if f < 0 || a < 0 || d < 0 {

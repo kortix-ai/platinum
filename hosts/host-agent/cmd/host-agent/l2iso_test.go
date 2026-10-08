@@ -18,6 +18,7 @@ import (
 type nftRecorder struct {
 	cmds    []string
 	scripts []string
+	ipCmds  []string
 	// tables maps "<family> <name>" to the JSON `nft -j list table` returns.
 	tables  map[string]string
 	nextErr map[string]error
@@ -31,7 +32,15 @@ func newRecorder() *nftRecorder {
 func (r *nftRecorder) install(t *testing.T) {
 	t.Helper()
 	oldNft, oldScript, oldBrif, oldRA := runNft, runNftScript, brifDir, bridgeAcceptRA
+	oldDetect, oldIP, oldUplink := detectIP6Uplink, runIP, guestIP6Uplink
 	bridgeAcceptRA = filepath.Join(t.TempDir(), "accept_ra") // absent: a host with no bridge yet
+	// Guest IPv6 OFF unless a test turns it on: no uplink, no bridge.
+	detectIP6Uplink = func() (string, string) { return "", "test host has no IPv6 uplink" }
+	runIP = func(args ...string) ([]byte, error) {
+		r.ipCmds = append(r.ipCmds, strings.Join(args, " "))
+		return nil, fmt.Errorf("no bridge in tests")
+	}
+	guestIP6Uplink = ""
 	runNft = func(args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
 		if len(args) >= 5 && args[0] == "-j" && args[1] == "list" && args[2] == "table" {
@@ -46,6 +55,7 @@ func (r *nftRecorder) install(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		runNft, runNftScript, brifDir, bridgeAcceptRA = oldNft, oldScript, oldBrif, oldRA
+		detectIP6Uplink, runIP, guestIP6Uplink = oldDetect, oldIP, oldUplink
 		l2Mu.Lock()
 		antispoofInstalled = false
 		l2LastUncovered = ""
@@ -90,6 +100,7 @@ const bridgeTableJSON = `{"nftables":[
  {"table":{"family":"bridge","name":"pt_l2_v1"}},
  {"set":{"family":"bridge","name":"tap_ip","table":"pt_l2_v1","type":["ifname","ipv4_addr"],"elem":[]}},
  {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],"elem":[]}},
+ {"set":{"family":"bridge","name":"tap_ip6","table":"pt_l2_v1","type":["ifname","ipv6_addr"],"elem":[]}},
  {"set":{"family":"bridge","name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"]}},
  {"chain":{"family":"bridge","name":"antispoof","table":"pt_l2_v1","type":"filter","hook":"prerouting","prio":-300}},
  {"chain":{"family":"bridge","name":"xtenant","table":"pt_l2_v1","type":"filter","hook":"forward","prio":-200}},
@@ -97,7 +108,22 @@ const bridgeTableJSON = `{"nftables":[
  {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[{"counter":"c_xtenant"},{"drop":null}]}}
 ]}`
 
+// pt_xtenant as this agent leaves it with guest IPv6 OFF: the tagged rules,
+// verbatim from nft v1.0.9 (see internal/l2iso's fixtures).
 const filterTableJSON = `{"nftables":[
+ {"table":{"family":"inet","name":"platinum_filter"}},
+ {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
+ {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"concat":[{"payload":{"protocol":"ip","field":"saddr"}},{"payload":{"protocol":"ip","field":"daddr"}}]},"right":"@peer_ips"}},{"counter":"c_peer_routed"},{"accept":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":{"prefix":{"addr":"fd11:17ec:184c::","len":64}}}},{"counter":"c_ip6_fwd"},{"reject":{"type":"icmpv6","expr":"admin-prohibited"}}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}
+]}`
+
+// The #1490 chain every prod host runs until this agent rolls: the same drops,
+// untagged, and no refusal for the guest prefix.
+const ip6GateFilterJSON = `{"nftables":[
  {"table":{"family":"inet","name":"platinum_filter"}},
  {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
  {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
@@ -328,10 +354,12 @@ func TestEnsureAntispoofDisarmsWhenAPortIsUncovered(t *testing.T) {
 func TestEnsureAntispoofArmsWhenCovered(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
-	// After the apply the readback must show the three rules.
+	// After the apply the readback must show the five rules.
 	armedJSON := strings.Replace(bridgeTableJSON,
 		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
 		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
@@ -341,8 +369,8 @@ func TestEnsureAntispoofArmsWhenCovered(t *testing.T) {
 
 	ensureAntispoof()
 	scripts := r.allScripts()
-	if strings.Count(scripts, "add rule bridge pt_l2_v1 antispoof") != 3 {
-		t.Fatalf("expected the three anti-spoof rules, got %q", scripts)
+	if strings.Count(scripts, "add rule bridge pt_l2_v1 antispoof") != 5 {
+		t.Fatalf("expected the five anti-spoof rules, got %q", scripts)
 	}
 	l2Mu.Lock()
 	armed := antispoofInstalled
@@ -368,6 +396,8 @@ func TestEnsureAntispoofArmsOnIdleHostWithoutBridge(t *testing.T) {
 		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
 	r.tables["bridge pt_l2_v1"] = armedJSON
 	brifDir = filepath.Join(t.TempDir(), "missing-brif")
@@ -375,8 +405,8 @@ func TestEnsureAntispoofArmsOnIdleHostWithoutBridge(t *testing.T) {
 
 	ensureAntispoof()
 
-	if strings.Count(r.allScripts(), "add rule bridge pt_l2_v1 antispoof") != 3 {
-		t.Fatalf("idle host must install the three anti-spoof rules, got %q", r.allScripts())
+	if strings.Count(r.allScripts(), "add rule bridge pt_l2_v1 antispoof") != 5 {
+		t.Fatalf("idle host must install the five anti-spoof rules, got %q", r.allScripts())
 	}
 	l2Mu.Lock()
 	armed := antispoofInstalled
@@ -414,6 +444,8 @@ func TestEnsureAntispoofKeepsManagedTapCoveredBeforeVMRegistration(t *testing.T)
 	armedJSON = strings.Replace(armedJSON,
 		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
 		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
 		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
@@ -461,7 +493,7 @@ func TestAuditModeKeepsCrossTenantDrops(t *testing.T) {
 	if !strings.Contains(l2iso.L2Ruleset(), "counter name c_xtenant drop") {
 		t.Fatal("the switched cross-tenant drop must not depend on the mode")
 	}
-	if !strings.Contains(l2iso.L3Ruleset(), "counter name c_xtenant_routed drop") {
+	if !strings.Contains(l2iso.L3Ruleset(l2iso.IP6Egress{}), "counter name c_xtenant_routed drop") {
 		t.Fatal("the routed cross-tenant drop must not depend on the mode")
 	}
 }

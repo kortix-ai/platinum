@@ -994,6 +994,12 @@ func main() {
 	// sandbox's TAP name and address — and BEFORE pollLoop (1.9), which starts
 	// running commands against these same sandboxes.
 	recoverEgressPolicies()
+	// Guest IPv6 waits for the line above (guestip6.go). Re-run the routed
+	// layer now rather than on the next 30s capability tick, so sandboxes
+	// created in that window are not booted without it.
+	if err := ensureL2Isolation(); err != nil {
+		log.Printf("[host-agent] WARN l2iso after egress recovery: %v", err)
+	}
 	// 1.52. PHASE B of cross-tenant isolation: seed the per-TAP anti-spoof sets
 	// from the VMs we just recovered, then arm the anti-spoof rules. This can
 	// only run HERE, never in the capability check: the check runs before
@@ -1710,6 +1716,7 @@ func heartbeatLoop(ctx context.Context) {
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
 			body["peering"] = peerStatsSnapshot()
+			body["guestIPv6"] = guestIP6Snapshot()
 			// Aggregate counters only: no endpoint, token path, certificate path,
 			// object key, tenant, or hash is ever placed in heartbeat metadata.
 			// Field absence means the optional cache is disabled.
@@ -5427,6 +5434,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 
 	// Network config passed via custom kernel cmdline tokens — pt-init parses these.
 	netCmdline := fmt.Sprintf("pt_ip=%s pt_gw=%s pt_mask=%d", ip, hostGwIP, netmaskBits)
+	// Guest IPv6 (guestip6.go): empty when the host has none or the sandbox has
+	// an egress policy.
+	netCmdline += guestIP6Cmdline(ip, egress != nil)
 
 	// User env is injected via overlay file (above, just after rootfs clone),
 	// NOT via kernel cmdline — see writeEnvIntoOverlay. No env-related cmdline

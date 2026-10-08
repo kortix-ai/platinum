@@ -50,6 +50,11 @@ type req struct {
 	Gateway string `json:"gateway,omitempty"`
 	Iface   string `json:"iface,omitempty"`
 	Mac     string `json:"mac,omitempty"` // unique per-clone MAC; restore clones share the baked one otherwise
+	// IPv6 half (netconf.go). Both absent: an older host agent, and the
+	// guest's IPv6 is left alone.
+	IP6      string `json:"ip6,omitempty"`       // cidr, e.g. fd11:17ec:184c::a2a:105/64
+	Gateway6 string `json:"gateway6,omitempty"`  // on-link next hop
+	ClearIP6 bool   `json:"clear_ip6,omitempty"` // drop any global IPv6 (a clone the host gives none)
 	// file ops
 	Path    string `json:"path,omitempty"`
 	Size    int64  `json:"size,omitempty"`
@@ -870,6 +875,9 @@ func doReconfigureNet(r req) resp {
 				}
 			}
 		}
+		// IPv6 after IPv4, never instead of it: the host's verify gate and every
+		// ingress path are IPv4.
+		netconf6Reconfigure(iface, r)
 		// Provoke a gratuitous ARP so the host bridge learns the new IP→MAC binding immediately.
 		_ = exec.Command(binPath("arping"), "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
 	}()
