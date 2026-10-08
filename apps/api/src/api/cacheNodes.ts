@@ -26,7 +26,9 @@ import { audit } from '../audit';
 import { authCacheKey, evict } from '../authCache';
 import { clientIpFromHeaders } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
-import { cacheNodeDepoolDecision } from '../cacheTopology';
+import { cacheNodeDepoolDecision, regionalCacheConfigForHost } from '../cacheTopology';
+import { livesetKey, storedLivesetHeader } from '../cacheLiveset';
+import { makeClient, s3Cfg } from '../s3';
 import { CACHE_NODE_STALE_AFTER_MS } from '../cacheNodeStaleWatch';
 import { CAS_TIER_WINDOWS, readCasTierStats, type CasTierWindow } from '../hostCasTierStats';
 import { ingestCacheNodeInsight, readCacheNodeInsight } from '../cacheNodeInsight';
@@ -1964,6 +1966,38 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         purpose: grantIdentity.data_plane_grant_purpose,
         active_kid: grantIdentity.data_plane_grant_active_kid,
         keys: grantIdentity.data_plane_grant_public_keys,
+      },
+      // The region's ring as hosts see it, with a short grant bound to this
+      // node's id, so the node can hand chunks it no longer owns to the ones
+      // that do and re-copy what a lost node held. An agent that predates it
+      // ignores both fields.
+      peers: await regionalCacheConfigForHost(id, row.region).catch(() => null),
+      self_endpoint: row.endpoint,
+    });
+  })
+  // The CAS sweep's live chunk list (cacheLiveset.ts), streamed from the
+  // bucket: nodes hold no S3 credentials. `have` is the built_at the node
+  // already applied; an unchanged list is a 304 with no body.
+  .get('/:id/liveset', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    if (auth?.role !== 'cache' || !auth.cacheNodeId || auth.cacheNodeId !== id || auth.apiKeyId?.startsWith('bootstrap-cache:')) {
+      return c.json({ error: 'cache credential not authorized for this node' }, 403);
+    }
+    const cfg = s3Cfg();
+    if (!cfg) return c.json({ error: 'no liveset: S3 is not configured' }, 404);
+    const client = makeClient(cfg);
+    const header = await storedLivesetHeader(client, cfg);
+    if (!header) return c.json({ error: 'no liveset published yet' }, 404);
+    const have = Number(c.req.query('have') ?? '0');
+    if (Number.isFinite(have) && have >= header.builtAtSec) return c.body(null, 304);
+    return new Response(client.file(livesetKey(cfg)).stream(), {
+      status: 200,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'cache-control': 'no-store',
+        'x-liveset-built-at': String(header.builtAtSec),
+        'x-liveset-count': String(header.count),
       },
     });
   });

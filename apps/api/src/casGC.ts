@@ -58,6 +58,7 @@ import { isLeader } from './leader';
 import { readOwnMemory } from './memoryWatch';
 import { myDatacenters } from './regions';
 import { classifyCacheNodeSamples } from './cacheNodeInsight';
+import { publishCacheLiveset } from './cacheLiveset';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
 import { TEMPLATE_HOT_HOURS } from './templateHot';
 
@@ -1088,6 +1089,13 @@ export class ShaPrefixSet {
 
   seal(): void { this.compact(); this.sealedAt = this.n; }
 
+  /** The sealed set's prefixes, ascending and distinct — a view, not a copy.
+   *  The L2 liveset is exactly this array (cacheLiveset.ts). */
+  sortedPrefixes(): BigUint64Array {
+    if (this.sealedAt !== this.n) throw new Error('ShaPrefixSet.sortedPrefixes() before seal()');
+    return this.buf.subarray(0, this.n);
+  }
+
   get size(): number { return this.n + this.odd.size; }
 
   has(sha: string): boolean {
@@ -1805,6 +1813,9 @@ async function runCasChunkGcInner(
   // The same live set, asked of the L2 cache nodes' object samples: which
   // cached chunks nothing references any more. Telemetry; never throws.
   await classifyCacheNodeSamples(live, t0);
+  // ...and handed to the cache nodes themselves, so they can evict what no
+  // manifest references before anything that one does. Never throws.
+  await publishCacheLiveset(defClient, cfg, live, t0);
   // 3) List the single configured chunk store and classify orphans. Sweep ONLY
   //    PT_S3_BUCKET/<prefix>/chunks/ — the authoritative location every host
   //    writes to. The whitelist is SHA-keyed, so a chunk here referenced by a

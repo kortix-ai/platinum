@@ -5,6 +5,8 @@
 const ALLOWED = [
   { method: 'POST', segments: ['internal', 'cache-nodes', 'register'] },
   { method: 'POST', segments: ['internal', 'cache-nodes', ':nodeId', 'heartbeat'] },
+  // The CAS sweep's live chunk list, which ranks this node's eviction.
+  { method: 'GET', segments: ['internal', 'cache-nodes', ':nodeId', 'liveset'] },
   // Managed onboarding: the same one-time ctok used for /register may also
   // report inventory, poll for its plan, post install-progress stage ticks,
   // and fetch the agent binary — all BEFORE /register is ever called. Every
