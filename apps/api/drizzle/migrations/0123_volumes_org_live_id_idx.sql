@@ -1,1 +1,7 @@
-CREATE INDEX IF NOT EXISTS "volumes_vold_org_live_id_idx" ON "volumes" USING btree ("org_id","id") WHERE "volumes"."driver" = 'vold' and "volumes"."deleted_at" is null;
+-- Snapshot-only. Intentionally no SQL.
+--
+-- volumes_vold_org_live_id_idx is declared in schema.ts and therefore in this
+-- snapshot; it is built CONCURRENTLY by
+-- apps/api/migrations/2026-10-08-volumes-org-live-id-index.sql, because a plain
+-- CREATE INDEX here would block writes to `volumes` for the whole build and
+-- CONCURRENTLY cannot run inside this transactional migrator.

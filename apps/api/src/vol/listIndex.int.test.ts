@@ -3,6 +3,7 @@
 // every org's rows; with 10k volumes in one org that is the difference between
 // a page and the table.
 import { afterAll, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeOrg } from '../test/factories';
 
@@ -28,6 +29,10 @@ dbTest('a page of the volume list is read from the (org_id, id) index, never a w
       FROM generate_series(1, ${n}::int) g`;
   await ins(org, '0', 300);
   await ins(other, 'Z', 5000);
+  // The index is built by the hand lane, CONCURRENTLY; apply that file as
+  // written (idempotent) so the test exercises the shipped statement.
+  await pg.unsafe(readFileSync(
+    new URL('../../migrations/2026-10-08-volumes-org-live-id-index.sql', import.meta.url), 'utf8'));
   await pg`ANALYZE volumes`;
   const plan = await pg.begin(async (tx) => {
     await tx`SET LOCAL enable_seqscan = off`;
