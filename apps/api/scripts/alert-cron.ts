@@ -23,6 +23,7 @@ import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
+import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 
 export type Severity = 'critical' | 'warning';
@@ -1338,12 +1339,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
             -- with the pool VM's age on a fleet whose settlement is healthy.
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
+        -- An archived box is settled every ARCHIVED_SETTLE_SECS, so it is
+        -- credited that long before it counts as behind.
         (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
-                                                         COALESCE(s.billable_since, w.storage_billed_through, w.billed_through)))))::int
+                                                         COALESCE(s.billable_since, w.storage_billed_through, w.billed_through))
+                                                + CASE WHEN s.state = 'archived'
+                                                       THEN make_interval(secs => ${ARCHIVED_SETTLE_SECS}::int)
+                                                       ELSE interval '0' END)))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id, f
           WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
-            AND s.state IN ('running', 'stopping', 'stopped')
+            AND s.state IN ('running', 'stopping', 'stopped', 'archived')
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND COALESCE(s.disk_gb, 0) > 0)
       ), 0)::int AS n`],
