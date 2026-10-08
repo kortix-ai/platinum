@@ -899,11 +899,13 @@ function eaVoxelSvg(cells, maxH, extra, z = 13) {
       right: `${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx + w},${cy + vh2}`,
     };
   });
-  const face = (points, v, sw) => h('polygon', { points, style: { fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw } });
+  // Round joins: a mitred join spikes at every cube corner, and with one
+  // silhouette per cube those spikes read as a jagged, dotted outline.
+  const face = (points, v, sw) => h('polygon', { points, style: { fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw, strokeLinejoin: 'round' } });
   const under = faces.map((f, i) => h('g', { key: 'u' + i },
-    face(f.left,  f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
-    face(f.right, f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
-    face(f.top,   f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+    face(f.left,  f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
+    face(f.right, f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
+    face(f.top,   f.p ? '--ea-vox-rim-p' : '--ea-vox-rim', 1.5),
   ));
   const over = faces.map((f, i) => h('g', { key: 'o' + i },
     face(f.left,  f.p ? '--ea-vox-l-p' : '--ea-vox-l', 1),
