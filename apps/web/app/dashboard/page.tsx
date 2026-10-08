@@ -975,6 +975,32 @@ const EaArt = {
     );
     return eaVoxelSvg(cells, 118, [face], 6);
   },
+  // invoices — a receipt slip from the card's half-height slab: line items,
+  // a tear line, the total and the accent dot engraved on its top face.
+  receipt: () => {
+    const cells = [];
+    for (let x = 0; x < 4; x++) for (let y = 0; y < 7; y++) cells.push({ x, y });
+    const lines = [[0.9, 1.6], [1.6, 2.6], [2.3, 2.0], [3.0, 2.4]].map(([y, w], i) =>
+      h('rect', { key: 'l' + i, x: 0.6, y, width: w, height: 0.14, rx: 0.07 }));
+    const tear = [];
+    for (let k = 0; k < 9; k++) tear.push(h('rect', { key: 't' + k, x: 0.25 + k * 0.4, y: 5.8, width: 0.22, height: 0.06 }));
+    const face = h('g', { key: 'face', transform: 'matrix(13 7 -13 7 0 -6)' },
+      h('g', { style: { fill: 'var(--ea-vox-edge)' } }, lines, tear,
+        h('rect', { x: 0.6, y: 4.1, width: 2.8, height: 0.06 })),
+      h('rect', { x: 0.6, y: 4.6, width: 1.4, height: 0.2, rx: 0.1, style: { fill: 'var(--ea-vox-edge-p)' } }),
+      h('circle', { cx: 3.1, cy: 4.7, r: 0.26, style: { fill: 'var(--ea-accent)' } }),
+    );
+    return eaVoxelSvg(cells, 118, [face], 6);
+  },
+  // cost by resource — a voxel bar chart, the tallest bar a tonal step
+  // brighter with the accent dot on its top.
+  meter: () => {
+    const cells = [];
+    [1, 3, 2, 4, 2].forEach((n, i) => { for (let l = 0; l < n; l++) cells.push({ x: i * 2, y: 0, l, p: i === 3 ? 1 : 0 }); });
+    // Top face centre of the cube at x = 6, l = 3: (78, 42 - 4 * 13 + 7).
+    const dot = h('ellipse', { key: 'dot', cx: 78, cy: -3, rx: 3.6, ry: 2, style: { fill: 'var(--ea-accent)' } });
+    return eaVoxelSvg(cells, 118, [dot]);
+  },
   // secrets — a shut padlock, cut from the same unit cubes as the key on API
   // keys so the two credential pages read as one family. One solid object: the
   // old piece stacked a flat plinth, a 2D padlock and the ground shadow into
@@ -6423,7 +6449,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false }) {
             SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)))
       : !list.length
         ? h('div', { className: 'py-8' }, h(EmptyState, {
-            art: EaArt.card(), delay: -3,
+            art: EaArt.cube(), delay: -3,
             title: 'No usage yet.',
             hint: 'per-sandbox costs appear here',
           }))
@@ -6526,7 +6552,7 @@ function BillingByEventTable({ byEvent }) {
         SkelRows([{ w: 160 }, { w: 120, num: true }, { w: 80, num: true }], 4)))
     : !rows.length
       ? h('div', { className: 'py-8' }, h(EmptyState, {
-          art: EaArt.card(), delay: -1,
+          art: EaArt.meter(), delay: -1,
           title: 'Nothing metered yet.',
           hint: 'costs appear here once sandboxes run',
         }))
@@ -6687,7 +6713,7 @@ function InvoicesPanel({ api, authedAt }) {
               SkelRows([{ w: 150 }, { w: 90 }, { w: 90 }, { w: 70, num: true }, { w: 60 }, { w: 100 }], 5)))
           : !invoiceRows.length
             ? h('div', { className: 'py-8' }, h(EmptyState, {
-                art: EaArt.card(), delay: -2,
+                art: EaArt.receipt(), delay: -2,
                 title: q || status ? 'No invoices match.' : 'No invoices yet.',
                 hint: q || status ? 'try another status or the invoice number' : 'one is issued each time you add credits',
               }))
