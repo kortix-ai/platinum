@@ -21,6 +21,14 @@ export type L2Profile = {
   evict_age_bytes: number[];
   first_read: number[];
   classes?: Array<{ class: string; entries: number; bytes: number; unread_bytes: number; read_bytes: number; evicted_bytes: number }>;
+  eviction?: {
+    evicting_live: boolean;
+    last_live_eviction?: string;
+    liveset_epoch: number;
+    liveset_built_at?: string;
+    liveset_age_s: number;
+    ranks: Array<{ rank: string; entries: number; bytes: number; evictions: number; evicted_bytes: number }>;
+  };
 };
 
 export type L2Node = {

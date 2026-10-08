@@ -71,6 +71,19 @@ const Profile = z.object({
   first_read: Buckets,
   vol_sample_bytes: Count,
   classes: z.array(ClassStat).max(16).optional(),
+  // Ranked eviction: what each rank holds and has lost, and whether the node
+  // has had to evict live data recently (the add-a-node signal).
+  eviction: z.object({
+    evicting_live: z.boolean(),
+    last_live_eviction: z.string().optional(),
+    liveset_epoch: Count,
+    liveset_built_at: z.string().optional(),
+    liveset_age_s: z.number().int(),
+    ranks: z.array(z.object({
+      rank: z.string().max(32), entries: z.number().int(), bytes: z.number().int(),
+      evictions: Count, evicted_bytes: Count,
+    })).max(16),
+  }).optional(),
   sample: z.array(SampleEntry).max(INSIGHT_SAMPLE_MAX),
 });
 

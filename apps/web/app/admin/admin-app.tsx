@@ -2800,6 +2800,32 @@ const L2ContentsPanel = ({ token }) => {
           <${L2Histogram} title="Times served" rows=${histogram(p.hit_bytes, HIT_LABELS)} empty="unknown: every object predates the node's last restart" />
           <${L2Histogram} title="Age at eviction" rows=${histogram(p.evict_age_bytes, labels)} empty="no evictions since the node started" />
         </div>
+        ${p.eviction && html`
+        <div class="border-t border-zinc-800 pt-7">
+          <div class="flex flex-wrap items-baseline justify-between gap-2 mb-4">
+            <h3 class="text-sm text-zinc-200">Eviction by rank</h3>
+            <span class=${'text-xs tabular-nums ' + (p.eviction.evicting_live ? 'text-amber-400' : 'text-zinc-500')}>
+              ${p.eviction.evicting_live ? 'evicting live data: add a node' : 'no live data evicted recently'}
+              · liveset ${p.eviction.liveset_age_s < 0 ? 'none' : `${fmtDuration(p.eviction.liveset_age_s)} old`}
+            </span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs tabular-nums">
+              <thead><tr class="text-zinc-500 text-left">
+                <th class="font-normal py-1 pr-4">rank (first evicted first)</th><th class="font-normal py-1 pr-4 text-right">held</th>
+                <th class="font-normal py-1 pr-4 text-right">objects</th><th class="font-normal py-1 pr-4 text-right">evictions</th>
+                <th class="font-normal py-1 text-right">evicted</th>
+              </tr></thead>
+              <tbody>${p.eviction.ranks.map((r) => html`
+                <tr key=${r.rank} class="border-t border-zinc-800 text-zinc-300">
+                  <td class="py-1.5 pr-4">${r.rank}</td><td class="py-1.5 pr-4 text-right">${fmtBytes(r.bytes)}</td>
+                  <td class="py-1.5 pr-4 text-right">${r.entries.toLocaleString()}</td>
+                  <td class=${'py-1.5 pr-4 text-right ' + (['moved', 'live', 'template'].includes(r.rank) && r.evictions > 0 ? 'text-amber-400' : '')}>${r.evictions.toLocaleString()}</td>
+                  <td class="py-1.5 text-right">${fmtBytes(r.evicted_bytes)}</td>
+                </tr>`)}</tbody>
+            </table>
+          </div>
+        </div>`}
         ${classRows(node).length > 0 && html`
         <div class="border-t border-zinc-800 pt-7">
           <h3 class="text-sm text-zinc-200 mb-4">By chunk class</h3>
