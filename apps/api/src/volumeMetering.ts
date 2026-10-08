@@ -5,8 +5,11 @@
  * retention; a closed interval is reclaimed once it is fully settled.
  *
  * A v1 volume (driver 'vold') bills its UNIQUE STORED BYTES: the compressed
- * size of the distinct objects its retained commits reach, which only the daily
- * block sweep writes (vol/gc.ts), so commits never fragment an interval. Rows
+ * size of the distinct objects its retained commits reach, as the daily block
+ * sweep last measured it plus the bytes commits uploaded since, refreshed
+ * hourly and at delete (vol/service.ts refreshBilledBytes) so commits never
+ * fragment an interval. A rise is billed back to when its commits landed
+ * through one extra closed interval; a fall is not refunded. Rows
  * of the retired engines bill nothing (migration 0112 ended their intervals).
  * The interval trigger (volume_billing_record) makes that choice; this module
  * only settles intervals into daily receipts and debits.

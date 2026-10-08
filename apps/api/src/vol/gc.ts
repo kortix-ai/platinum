@@ -25,7 +25,7 @@ import { parseImageJson, parseIndexRoot, parseMapSegment } from './format';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, markHostMountsLost } from './mounts';
-import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
+import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweptBytes, refreshBilledBytes, staleBilledVolumes } from './service';
 import { eachLimit, sweepSharded, SweepAbort, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
@@ -147,6 +147,20 @@ export async function runRetention(now = Date.now()): Promise<{ volumes: number;
   await dropIdleSubimages(now - (days * DAY));
   const reaped = await reapEndedRows();
   return { volumes: vols.length, expired, purged, reaped };
+}
+
+/**
+ * The hourly billed-bytes refresh, on the retention tick: the daily sweep
+ * lists the org's whole prefix, too costly to run hourly, so between sweeps a
+ * volume bills the last figure plus what its commits uploaded since, and its
+ * billed size changes at most once an hour.
+ */
+export async function refreshAllBilledBytes(): Promise<number> {
+  const ids = await staleBilledVolumes();
+  await eachLimit(ids, 8, async (id) => {
+    await refreshBilledBytes(id).catch((e) => console.warn(`[vol-gc] billed bytes ${id}: ${e?.message ?? e}`));
+  });
+  return ids.length;
 }
 
 /** Days a finished row (purged commit, finished intent or merge job, ended mount) is kept for forensics. */
@@ -384,7 +398,8 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
  * One org's sweep, a sha-prefix shard at a time (sweep.ts), so the org's
  * listing and live set are never held whole. Fails closed per shard: an abort
  * deletes nothing in the shards it had not finished, keeps what finished for
- * the next run to resume from, and leaves unique_bytes untouched.
+ * the next run to resume from, and leaves swept_bytes untouched (the hourly
+ * refresh keeps adding uploads to the last figure).
  */
 export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number } = {}): Promise<OrgSweepResult> {
   const now = opts.now ?? Date.now();
@@ -408,12 +423,13 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       console.warn(`[vol-gc] sweep ${org}: ${out.deletedMissing} object(s) of recently deleted volumes are already gone; skipped`);
     }
     if (!opts.dryRun && out.bill) {
-      // Billed bytes, for live volumes only, a page at a time.
+      // Measured bytes, for live volumes only, a page at a time, as of the
+      // run's clock (a resumed run's first start); the billed bytes follow.
+      const sweptAt = new Date(out.now);
       for await (const page of io.volumes()) {
         for (const v of page) {
           if (v.deleted) continue;
-          const bytes = out.bill.get(v.id) ?? 0;
-          await db.update(volumes).set({ uniqueBytes: bytes }).where(and(eq(volumes.id, v.id), sql`${volumes.uniqueBytes} IS DISTINCT FROM ${bytes}`));
+          await recordSweptBytes(v.id, out.bill.get(v.id) ?? 0, sweptAt);
         }
       }
       await db.delete(regionState).where(eq(regionState.key, sweepProgressKey(org)));
@@ -577,10 +593,17 @@ async function reapTemporaryVolumes(): Promise<void> {
           AND m.state IN (${sql.join([...LIVE_MOUNT_STATES, 'parked'].map((s) => sql`${s}`), sql`, `)}))`,
   )).limit(500);
   if (!stale.length) return;
-  const now = new Date();
-  // DESTROY(volume-temp-reap)
-  await db.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now })
-    .where(and(inArray(volumes.id, stale.map((s) => s.id)), isNull(volumes.deletedAt)));
+  // One at a time, each billed up to its delete as deleteVolume does: a
+  // temporary volume rarely lives to see a sweep.
+  for (const s of stale) {
+    await db.transaction(async (tx: any) => {
+      await refreshBilledBytes(s.id, tx);
+      const now = new Date();
+      // DESTROY(volume-temp-reap)
+      await tx.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now })
+        .where(and(eq(volumes.id, s.id), isNull(volumes.deletedAt)));
+    });
+  }
 }
 
 /**
@@ -682,6 +705,7 @@ export function startVolumeLoops(isLeader: () => boolean): void {
     if (!loopDue(await readLoop(RETENTION_STATE), Date.now(), HOUR, 15 * 60_000)) return;
     const startedAt = Date.now();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt });
+    await refreshAllBilledBytes().catch((e) => console.warn(`[vol] billed bytes: ${e?.message ?? e}`));
     await runRetention();
     await markLoop(RETENTION_STATE, { lastRunAt: startedAt, lastSuccessAt: Date.now() });
   });
