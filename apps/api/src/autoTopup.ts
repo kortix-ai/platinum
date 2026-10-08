@@ -1197,7 +1197,14 @@ export async function recoverAutoTopup(orgId: string): Promise<{ cleared: boolea
        AND state IN ('requires_action', 'pending', 'processing')
        AND granted_at IS NULL
        -- Never cancel an attempt that might still be a live authorisation.
-       AND (stripe_payment_intent_id IS NULL OR state = 'requires_action')
+       -- An in-flight attempt with no PaymentIntent id is an UNKNOWN outcome (the
+       -- Stripe call may be running now, or timed out after charging), and the
+       -- reaper settles it from Stripe. Canceling it freed the slot and let the
+       -- next sweep charge the card again under a fresh key. Release it only once
+       -- it is past the age at which the reaper can still get a definitive answer.
+       AND (state = 'requires_action'
+            OR (stripe_payment_intent_id IS NULL
+                AND created_at < now() - make_interval(mins => ${IDEMPOTENT_REPLAY_MAX_AGE_MIN}::int)))
      RETURNING id
   `) as any[];
   await clearAutoTopupSuspension(orgId);

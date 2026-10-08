@@ -399,6 +399,23 @@ dbTest('an invoice-mode charge Stripe collected is granted even when the mirror 
   expect(await suspendedOf(org)).toBe(false);
 });
 
+dbTest('re-enabling auto top-up does not release an attempt whose charge outcome is still unknown', async () => {
+  reset();
+  const { org, card } = await armedOrg(1 * M);
+  // The Stripe call timed out 20 minutes ago: the charge may well exist.
+  const id = await strandedAttempt(org, card, 20);
+  await pg!`UPDATE topup_attempts SET failure_code = 'StripeConnectionError' WHERE id = ${id}`;
+  await pg!`UPDATE credit_accounts SET auto_topup_suspended_at = now(), auto_topup_suspended_reason = 'dispute:dp_1'
+             WHERE org_id = ${org}`;
+
+  await recoverAutoTopup(org);
+  await sweepAutoTopups();
+
+  expect((await attemptOf(id)).state).toBe('processing');
+  // No second charge under a fresh key while the first is unresolved.
+  expect(stripeState.piCreate.filter((c: any) => c.args.metadata.org_id === org)).toHaveLength(0);
+});
+
 dbTest('a 409 idempotency_key_in_use on the charge holds the slot instead of suspending', async () => {
   reset();
   const e: any = new Error('There is currently another in-progress request using this Idempotent Key');
