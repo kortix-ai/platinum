@@ -347,7 +347,7 @@ import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
-         meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
+         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, ARCHIVED_SETTLE_SECS } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
 // blow the server-side statement timeout nor spin forever.
@@ -583,6 +583,8 @@ export function buildSampleRows(
   storageSecs: number;
   computeFromMs: number;
   storageFromMs: number;
+  /** The per-GB-hour price this candidate's storage rows carry (archived differs). */
+  storagePrice: number;
 } {
   const { sampledAtMs, prices, billStorage } = opts;
   const maxArrearsSecs = opts.maxArrearsSecs ?? MAX_ARREARS_SECS_DEFAULT;
@@ -611,6 +613,7 @@ export function buildSampleRows(
   // property of how far behind the watermark is, not of what was metered.
   let computeToMs = sampledAtMs, storageToMs = sampledAtMs;
   const common = { orgId: c.orgId, sandboxId: c.id, userId: c.userId ?? null };
+  const storagePrice = storagePriceFor(c.state, prices);
 
   // 'stopping' bills compute too: the guest is alive until the host confirms, and
   // prod has had rows wedged there for ~11h. This MUST agree with
@@ -654,15 +657,16 @@ export function buildSampleRows(
     const qty = meterStorageGibSecs(secs, c);   // GiB-SECONDS
     if (qty > 0) {
       // µ$ = GiB-seconds × per-GiB-HOUR price ÷ 3600 (the readers' scaling).
-      rows.push({ ...common, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
-                  unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices), tsMs: storageToMs });
+      rows.push({ ...common, sizeClass: 'storage', storageTier: c.state === 'archived' ? 'archive' : 'local-nvme',
+                  quantity: qty, unitPriceMicros: storagePrice,
+                  micros: meterStorageMicros(qty, { ...prices, storage: storagePrice }), tsMs: storageToMs });
     }
   }
 
   return {
     rows: rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0),
     capped, forgivenSecs, computeSecs, storageSecs,
-    computeFromMs, storageFromMs, computeToMs, storageToMs,
+    computeFromMs, storageFromMs, computeToMs, storageToMs, storagePrice,
   };
 }
 
@@ -741,6 +745,7 @@ export async function sampleUptime(
     ram: Math.round(cfgNumber(K.RAM_PRICE)),
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
+    archivedStorage: Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)),
   };
   // Read ONCE per cycle, like the prices and for the same reason: a knob that
   // decides whether a customer is charged for an interval must not change
@@ -878,7 +883,12 @@ export async function sampleUptime(
         JOIN sandbox_billing_watermark w
           ON w.sandbox_id = s.id AND w.finalized_at IS NULL
         ${segJoin}
-       WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped')` : sql`IN ('running', 'stopping')`}
+       WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped', 'archived')` : sql`IN ('running', 'stopping')`}
+         -- An archived box is settled every ARCHIVED_SETTLE_SECS, not every
+         -- cycle: there are far more of them and nothing about them changes.
+         AND (s.state <> 'archived'
+              OR COALESCE(w.storage_billed_through, w.billed_through)
+                   <= now() - ${sql.raw(`interval '${ARCHIVED_SETTLE_SECS} seconds'`)})
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
          -- A SHAPE THAT CAN METER NOTHING IS NOT A CANDIDATE.
@@ -1334,7 +1344,7 @@ export async function sampleUptime(
                   storageToMs: ctx.built.storageToMs,
                   toMs: sampledAt.getTime(),
                   shape: ctx.shape,
-                  prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
+                  prices: { cpu: prices.cpu, ram: prices.ram, storage: ctx.built.storagePrice },
                 }),
                 billable: ctx.billable,
                 newOpenVer: wonVer.get(id) ?? 0,

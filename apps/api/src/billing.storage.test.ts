@@ -31,14 +31,15 @@ test('every reader divides the storage class by 3600 (no 3600x overbill)', () =>
   expect(sqlDivs.length, 'both org readers must /3600 storage in SQL').toBeGreaterThanOrEqual(2);
 });
 
-test('the sampler only meters storage when the flag is on (and stopped only then)', () => {
+test('the sampler only meters storage when the flag is on (and stopped/archived only then)', () => {
   expect(BILL.includes('cfgBool(K.BILL_STORAGE)'), 'sampler must gate storage on the flag').toBe(true);
-  // STOPPED sandboxes enter the query only when billStorage is on (their rootfs
-  // still occupies NVMe). 'stopping' is ALWAYS swept: the guest is alive until the
-  // host confirms, so it is a compute state in billingFinalize and the sampler has
-  // to agree, or neither bills those seconds.
-  expect(/billStorage \?\s*sql`IN \('running', 'stopping', 'stopped'\)`\s*:\s*sql`IN \('running', 'stopping'\)`/.test(BILL),
-    'stopped billed only with the flag; stopping always billed').toBe(true);
+  // STOPPED and ARCHIVED sandboxes enter the query only when billStorage is on
+  // (a stopped rootfs occupies NVMe; an archived one occupies object storage).
+  // 'stopping' is ALWAYS swept: the guest is alive until the host confirms, so it
+  // is a compute state in billingFinalize and the sampler has to agree, or
+  // neither bills those seconds.
+  expect(/billStorage \?\s*sql`IN \('running', 'stopping', 'stopped', 'archived'\)`\s*:\s*sql`IN \('running', 'stopping'\)`/.test(BILL),
+    'stopped/archived billed only with the flag; stopping always billed').toBe(true);
 });
 
 // The fence above reads ONE file. The divisor is duplicated across four, and the

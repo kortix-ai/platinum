@@ -386,6 +386,10 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   'pricing.cpu_second_micros': 9,
   'pricing.ram_gib_second_micros': 3,
   'pricing.storage_gb_hour_micros': 72,
+  // An ARCHIVED sandbox's disk, per logical GB-hour (disk_gb, not the bytes the
+  // archive actually holds). Its rootfs has left host NVMe for object storage,
+  // so it is priced like a volume ($0.06/GB-month), not like a stopped disk.
+  'pricing.archived_storage_gb_hour_micros': 82,
   'pricing.requests_micros': 0,
   // Finance panel model only; never billed.
   'pricing.competitor_reference': { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 },
@@ -896,6 +900,7 @@ export const K = {
   CPU_PRICE:        'pricing.cpu_second_micros',
   RAM_PRICE:        'pricing.ram_gib_second_micros',
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
+  ARCHIVED_STORAGE_PRICE: 'pricing.archived_storage_gb_hour_micros',
   REQUESTS_PRICE:   'pricing.requests_micros',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',

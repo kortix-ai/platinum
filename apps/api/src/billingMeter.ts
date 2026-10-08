@@ -76,7 +76,28 @@ export const MAX_SAMPLE_REQUESTS = 10_000_000;
  * is the whole reason a cell runtime wants it: a hibernated cell burns no CPU
  * and no RAM, so any time-based unit bills it at zero while it is doing work.
  */
-export type SamplePrices = { cpu: number; ram: number; storage: number; requests: number };
+export type SamplePrices = {
+  cpu: number; ram: number; storage: number; requests: number;
+  /** Per GB-HOUR for an archived sandbox's disk. Absent = the ordinary storage price. */
+  archivedStorage?: number;
+};
+
+/**
+ * How often an ARCHIVED sandbox's storage is settled, in seconds.
+ *
+ * Archived boxes outnumber live ones by two orders of magnitude and their shape
+ * never changes, so settling each one every 60s cycle would multiply the
+ * sampler's write load for nothing. They are picked up once their storage
+ * watermark is this old instead. Must stay below MAX_SAMPLE_SECS: a settlement
+ * that reaches the cap closes its segment as non-uniform, so a cadence at or
+ * past it would close and reopen every archived segment on every settlement.
+ */
+export const ARCHIVED_SETTLE_SECS = 600;
+
+/** The per-GB-hour price this state's disk is billed at. */
+export function storagePriceFor(state: string | null | undefined, prices: SamplePrices): number {
+  return state === 'archived' ? (prices.archivedStorage ?? prices.storage) : prices.storage;
+}
 
 /** The billable shape of a sandbox for one interval. */
 export type MeterShape = {

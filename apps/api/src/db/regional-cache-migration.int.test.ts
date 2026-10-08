@@ -580,9 +580,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0127 (volumes.swept_bytes / swept_at, the last sweep's
   // measurement and its clock): 1791467603349.
   //
+  // Moved for 0128 (data only: archived sandboxes' billable_since floored at
+  // the migration, so archived storage billing starts there): 1791499542697.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791467603349);
+  expect(finalMigration.folderMillis).toBe(1791499542697);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
