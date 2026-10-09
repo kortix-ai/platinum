@@ -307,8 +307,13 @@ var deleteDev = Delete
 // to finish on its own and ErrDeleteTimeout is returned, so the caller can
 // move on to a fresh device id instead of waiting with it.
 func DeleteWithin(id int, d time.Duration) error {
+	// Read the (test-swappable) deleteDev indirection once, in the caller's
+	// goroutine, and close over that local. On timeout the spawned goroutine is
+	// deliberately left running; reading the package global inside it instead
+	// would race a test that reassigns deleteDev after the timeout returns.
+	del := deleteDev
 	done := make(chan error, 1)
-	go func() { done <- deleteDev(id) }()
+	go func() { done <- del(id) }()
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
