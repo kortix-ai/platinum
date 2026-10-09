@@ -3,12 +3,15 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 )
 
 // A stop whose hypervisor wedges mid-snapshot must still leave a sandbox that
@@ -115,6 +118,75 @@ func TestSnapshotLiveMissingStopMetaRecovered(t *testing.T) {
 		t.Fatalf("start after recovery: %v", err)
 	}
 	if got := strings.TrimSpace(snapshotLiveGuestExec(t, sandboxID, "cat /root/.nometa-marker")); got != "nometa-92356" {
+		t.Fatalf("disk written before the stop was lost: %q", got)
+	}
+}
+
+// A stop whose guest fs will not freeze goes disk-only, and the start after it
+// must come back on the box's own cid and address. It used to cold-boot on a
+// random cid (a VM resumed from a memory image had lost it) and a fresh
+// address, while the stop's hold kept the old address out of the pool.
+func TestSnapshotLiveFreezeRefusedKeepsAddress(t *testing.T) {
+	if os.Getenv("PT_SNAPSHOT_LIVE") != "1" {
+		t.Skip("set PT_SNAPSHOT_LIVE=1 in the isolated Linux snapshot harness")
+	}
+	rootfs := mustSnapshotLiveEnv(t, "PT_SNAPSHOT_LIVE_ROOTFS")
+	kernel := mustSnapshotLiveEnv(t, "PT_SNAPSHOT_LIVE_KERNEL")
+	t.Setenv("PT_STOP_SNAP_S3", "0")
+	if err := os.MkdirAll(filepath.Join(dataRoot, "templates", "_kernel"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(kernel, filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+
+	const sandboxID = "sbx_snapshot_live_freeze_92357"
+	const cid = 92357
+	defer stopVMKeepDisk(sandboxID)
+	ip0, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, cid, nil)
+	if err != nil {
+		t.Fatalf("production startVM: %v", err)
+	}
+	if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
+		t.Fatal("guest did not become ready")
+	}
+	// Memory stop and resume first: the VM the failed freeze then stops is one
+	// restored from a memory image, which is where the cid went missing.
+	if err := pauseAndSave(sandboxID, "freeze-capture-92357-a"); err != nil {
+		t.Fatalf("memory stop: %v", err)
+	}
+	if _, err := loadAndResume(sandboxID, nil); err != nil {
+		t.Fatalf("memory resume: %v", err)
+	}
+	snapshotLiveGuestExec(t, sandboxID, "echo freeze-92357 > /root/.freeze-marker && sync && fsfreeze -f /")
+	if err := pauseAndSave(sandboxID, "freeze-capture-92357-b"); err != nil {
+		t.Fatalf("stop with a guest fs that will not freeze: %v", err)
+	}
+	var meta stopSnapMeta
+	mb, err := os.ReadFile(filepath.Join(dataRoot, "vms", sandboxID, "stop-snap", "stop-meta.json"))
+	if err != nil || json.Unmarshal(mb, &meta) != nil {
+		t.Fatalf("read stop-meta: %v", err)
+	}
+	if !meta.DiskOnly || meta.IP != ip0 || meta.Cid != cid {
+		t.Fatalf("stop-meta = %s, want disk-only on ip %s cid %d", mb, ip0, cid)
+	}
+
+	ip1, err := loadAndResume(sandboxID, nil)
+	if err != nil {
+		t.Fatalf("start after the disk-only stop: %v", err)
+	}
+	idx0, _ := recovery.IPOct(ip0)
+	ipMu.Lock()
+	_, leaked := stoppedIPOwner[idx0][sandboxID]
+	ipMu.Unlock()
+	vmsMu.Lock()
+	gotCid := vms[sandboxID].vsockCid
+	vmsMu.Unlock()
+	t.Logf("before stop ip=%s cid=%d; after disk-only resume ip=%s cid=%d; old address still held for the box=%v", ip0, cid, ip1, gotCid, leaked)
+	if ip1 != ip0 || gotCid != cid || leaked {
+		t.Fatalf("disk-only resume moved the box: ip %s -> %s, cid %d -> %d, old address held=%v", ip0, ip1, cid, gotCid, leaked)
+	}
+	if got := strings.TrimSpace(snapshotLiveGuestExec(t, sandboxID, "cat /root/.freeze-marker")); got != "freeze-92357" {
 		t.Fatalf("disk written before the stop was lost: %q", got)
 	}
 }
