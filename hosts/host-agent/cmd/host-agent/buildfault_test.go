@@ -252,3 +252,26 @@ func TestAnEarlierStepsNetworkChatterDoesNotMakeATenantFailurePage(t *testing.T)
 		t.Fatal("a network warning from a step that succeeded made the tenant's own failure page")
 	}
 }
+
+// prod 2026-10-09 21:36: a caller mounted a volume at a path another volume
+// already occupied; the guest's mount_path_in_use refusal paged.
+func TestVolumeMountPathRefusalIsTheCallersFault(t *testing.T) {
+	for _, code := range []string{"mount_path_in_use", "mount_path_not_directory", "mount_path_invalid"} {
+		if !isVolumeCallerRefusal("volume.mount", map[string]any{"code": code}) {
+			t.Errorf("%s on volume.mount should not page", code)
+		}
+	}
+	for _, c := range []struct {
+		op     string
+		result any
+	}{
+		{"volume.mount", map[string]any{"code": "commit_failed"}},
+		{"volume.mount", map[string]any{"code": "unavailable"}},
+		{"volume.mount", nil},
+		{"sandbox.create", map[string]any{"code": "mount_path_in_use"}},
+	} {
+		if isVolumeCallerRefusal(c.op, c.result) {
+			t.Errorf("%s %v must still page", c.op, c.result)
+		}
+	}
+}

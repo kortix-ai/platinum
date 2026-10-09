@@ -200,6 +200,25 @@ func isVolumeBusyRefusal(result any) bool {
 	return ok && r["code"] == "volume_busy"
 }
 
+// volCallerRefusalCodes: guest refusals of the mount path the caller chose.
+// The CP answers the caller 409/400 naming the path and files the failure
+// benign; nothing on the host is broken, so it does not page.
+var volCallerRefusalCodes = map[string]bool{
+	"mount_path_in_use":        true,
+	"mount_path_not_directory": true,
+	"mount_path_invalid":       true,
+}
+
+// isVolumeCallerRefusal: a volume op refused with a caller-validation code.
+func isVolumeCallerRefusal(op string, result any) bool {
+	r, ok := result.(map[string]any)
+	if !ok || !strings.HasPrefix(op, "volume.") {
+		return false
+	}
+	code, _ := r["code"].(string)
+	return volCallerRefusalCodes[code]
+}
+
 // isVolumeSubjectGone: a volume op whose mount or sandbox ended while it
 // waited (a stop, delete or detach got there first). The CP files it as
 // benign; the mount's close committed what it held, so nothing is lost.
