@@ -44,6 +44,13 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('sandbox.create', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
   });
 
+  test('a mount path the caller chose and the guest refused is benign (prod 2026-10-09)', () => {
+    expect(isBenignCommandFailure('volume.mount',
+      'mount_path_in_use: /drives/me overlaps volume pvahxrgg6fwsnj-1 mounted at /drives/me')).toBe(true);
+    expect(isBenignCommandFailure('volume.mount', 'mount_path_not_directory: /etc/hosts is a file')).toBe(true);
+    expect(isBenignCommandFailure('volume.mount', 'mount_path_invalid: path must be absolute')).toBe(true);
+  });
+
   // ── everything below MUST still page ──────────────────────────────────────
 
   test('a volume commit or pull that actually failed still pages', () => {
@@ -51,6 +58,9 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('volume.pull', 'commit_failed: head moved and merge failed')).toBe(false);
     expect(isBenignCommandFailure('sandbox.create', 'volume_busy: there are open files preventing the operation')).toBe(false);
     expect(isBenignCommandFailure('sandbox.start', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(false);
+    expect(isBenignCommandFailure('volume.mount', 'attach disk: vm.add-disk: 500 Internal Server Error')).toBe(false);
+    expect(isBenignCommandFailure('volume.mount', 'guest mount: mount: /dev/vdc: can\'t read superblock')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.create', 'mount_path_in_use: /data overlaps volume v-1 mounted at /data')).toBe(false);
   });
 
   test('a real backup failure is NOT silenced', () => {
