@@ -17,7 +17,7 @@ function rig({ confirm = true, httpStatus = 202, response = { correlation: 'test
     async (path, token, opts) => { requests.push({ path, token, opts }); return Response.json(response, { status: httpStatus }); },
     async (props) => { confirmations.push(props); return confirm; }, htm.bind(React.createElement),
   );
-  const render = (nodeState = 'ready') => { cursor = 0; return View({ node: { id: 'node-1', label: 'Cache 1', state: nodeState }, token: 'test-token' }); };
+  const render = (nodeState = 'ready', behind = true) => { cursor = 0; return View({ node: { id: 'node-1', label: 'Cache 1', state: nodeState }, token: 'test-token', behind }); };
   return { render, requests, confirmations, polls, progress };
 }
 const button = view => React.Children.toArray(view.props.children).find(child => child.type === 'button');
@@ -27,6 +27,8 @@ describe('cache update controls', () => {
     const r = rig();
     expect(button(r.render()).props.disabled).toBe(false);
     expect(renderToStaticMarkup(r.render())).toContain('Update');
+    // #1499 gates the Update button on being behind; a current node is not flagged.
+    expect(renderToStaticMarkup(r.render('ready', false))).not.toContain('Update');
     expect(button(r.render('disabled')).props.disabled).toBe(true);
     expect(button(r.render('draining')).props.disabled).toBe(true);
   });
