@@ -1667,15 +1667,39 @@ func volPullToHead(sandboxID string, mounts []vold.VolMount) {
 	}
 }
 
-// volStashStart keeps a start's volMounts for the resume path.
+// volStashStart keeps a start's volMounts for the resume path. An empty list
+// is kept too: it says the sandbox has no mounts now, which a memory image
+// that still carries one must hear (volDetachedFromImage).
 func volStashStart(sandboxID string, mounts []vold.VolMount) {
 	volBootMu.Lock()
 	defer volBootMu.Unlock()
-	if len(mounts) == 0 {
-		delete(volPendingStart, sandboxID)
-		return
-	}
 	volPendingStart[sandboxID] = mounts
+}
+
+// volDetachedFromImage names a mount the memory image carries that the
+// start's mount set no longer has ("" when every one is still there, or when
+// no start set is known). The control plane ends a mount detached while the
+// sandbox is stopped, but the image still has it mounted in the guest:
+// restored, the guest keeps serving the detached volume at its path, its
+// writes still commit into the volume, and the path cannot be mounted again.
+// Such an image cannot be resumed; the start cold-boots on what is mounted now.
+func volDetachedFromImage(sandboxID string, metas []volMeta) string {
+	volBootMu.Lock()
+	start, known := volPendingStart[sandboxID]
+	volBootMu.Unlock()
+	if !known {
+		return ""
+	}
+	have := make(map[string]bool, len(start))
+	for _, m := range start {
+		have[m.MountID] = true
+	}
+	for _, m := range metas {
+		if !have[m.Mount.MountID] {
+			return m.Mount.MountID
+		}
+	}
+	return ""
 }
 
 func volTakeStart(sandboxID string) []vold.VolMount {

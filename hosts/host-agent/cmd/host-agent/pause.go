@@ -1873,6 +1873,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 	}
 	if !meta.DiskOnly {
+		if gone := volDetachedFromImage(sandboxID, volReadMetas(snapDir)); gone != "" {
+			log.Printf("[host-agent] sandbox %s: volume mount %s was detached while stopped but the memory image still has it mounted; cold-booting on the current mounts (memory image discarded)", sandboxID, gone)
+			meta.DiskOnly = true
+		}
+	}
+	if !meta.DiskOnly {
 		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		cold, verr := volPrepareForRestore(vctx, sandboxID, snapDir)
 		vcancel()
