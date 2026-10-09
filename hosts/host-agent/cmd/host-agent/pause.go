@@ -711,6 +711,21 @@ func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte,
 	return out, err
 }
 
+// snapshotVsockCid reads the vsock cid out of a CH snapshot config, 0 when it
+// has none. For a stop-meta written before the meta carried the cid.
+func snapshotVsockCid(configPath string) uint32 {
+	var cfg struct {
+		Vsock *struct {
+			Cid uint32 `json:"cid"`
+		} `json:"vsock"`
+	}
+	b, err := os.ReadFile(configPath)
+	if err != nil || json.Unmarshal(b, &cfg) != nil || cfg.Vsock == nil {
+		return 0
+	}
+	return cfg.Vsock.Cid
+}
+
 // stopDiskOnly is the shared degraded-stop path: flush the guest fs, keep
 // the rootfs, take NO memory snapshot, and write a DiskOnly stop-meta so
 // /start cold-boots the kept disk. Used by warm-fork clones (always) and
@@ -1295,7 +1310,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return fmt.Errorf("strip snapshot fs devices: %w", err)
 	}
 
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, FsFrozen: fsFrozen}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, Cid: v.vsockCid, FsFrozen: fsFrozen}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		// Keep the guest runnable; returning while CH stays paused would strand
@@ -1721,8 +1736,8 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 // guest would sit on the OLD address anyway: the collision we are refusing, plus
 // a second slot burned. A failed-start naming the conflict is recoverable in one
 // /start (the scheduler can place it on another host); an invisible ARP fight
-// cost prod hours. The disk-only branch above is unaffected: it cold-boots
-// through startVM, which allocates a fresh address and boots the guest with it.
+// cost prod hours. A disk-only resume has no such constraint: it cold-boots, so
+// on a refusal it takes a fresh address instead of failing.
 //
 // Re-entrant on purpose: at-least-once command delivery makes a redelivered
 // sandbox.start normal, so a box already tracked at this address finds its OWN
@@ -1917,18 +1932,37 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		if cid < 3 || cid > 99999999 {
 			cid = uint32(100 + rand.Int31n(1000000))
 		}
+		// Boot on the address the box stopped with. settleStoppedIP held it for
+		// this sandbox at the stop, and only a resume onto it consumes that hold:
+		// a cold boot on a fresh allocIP address left the old one reserved for a
+		// box that no longer uses it, until the jail was deleted or the agent
+		// restarted. When it is no longer ours (a live VM took it), drop this
+		// box's claim and take a fresh one.
+		ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
+		if ipErr != nil {
+			log.Printf("[host-agent] sandbox %s: %v; cold-booting on a fresh address", sandboxID, ipErr)
+			dropStoppedIPClaim(sandboxID)
+			ipIdx = -1
+		}
+		rehold := func() {
+			if ipIdx >= 0 {
+				holdStoppedIP(sandboxID, ipIdx)
+			}
+		}
 		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		verr := volPrepareBoot(vctx, sandboxID, volTakeStart(sandboxID))
 		vcancel()
 		if verr != nil {
 			_ = os.Rename(src, live)
+			rehold()
 			return "", fmt.Errorf("disk-only resume: %w", verr)
 		}
 		timing.begin("disk_only_boot")
-		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, egress)
+		ip, err := startVMAt(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, ipIdx, egress)
 		if err != nil {
 			volAbortBoot(sandboxID)
 			_ = os.Rename(src, live) // restore the disk for a retry
+			rehold()
 			return "", fmt.Errorf("disk-only resume boot: %w", err)
 		}
 		timing.begin("guest_ready")
@@ -2090,10 +2124,15 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		log.Printf("[host-agent] resume %s: could not persist resumed-ondemand marker (gate still covered in-memory until agent restart): %v", sandboxID, werr)
 	}
 	// Track immediately so sweepOrphanCH doesn't reap us during the
-	// api.sock-wait + resume window.
+	// api.sock-wait + resume window. The cid rides along so this VM's next stop
+	// can persist it: a disk-only stop that loses it cold-boots on a random one.
+	cid := meta.Cid
+	if cid == 0 {
+		cid = snapshotVsockCid(filepath.Join(snapDir, "config.json"))
+	}
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, epoch: epoch}
+	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, vsockCid: cid, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, epoch: epoch}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd, epoch)
 	// CH v52 binds api.sock several hundred ms before the HTTP server is

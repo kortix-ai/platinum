@@ -116,12 +116,14 @@ func allocIP() (int, string, string, error) {
 			continue
 		}
 		usedIPs[n] = true
-		ip := encodeIP(n)
-		hi := (n >> 8) & 0xff
-		mac := fmt.Sprintf("02:42:00:00:%02x:%02x", hi, lo)
-		return n, ip, mac, nil
+		return n, encodeIP(n), guestMAC(n), nil
 	}
 	return 0, "", "", fmt.Errorf("no free IPs in this host's slice (%s-%s, IP_OFFSET=%d IP_SLICE_SIZE=%d)", encodeIP(ipSliceMin), encodeIP(ipSliceMax), ipOffset, ipSliceSize)
+}
+
+// guestMAC is the MAC for pool position n: 02:42:00:00:HI:LO.
+func guestMAC(n int) string {
+	return fmt.Sprintf("02:42:00:00:%02x:%02x", (n>>8)&0xff, n&0xff)
 }
 
 func releaseIP(o int) {

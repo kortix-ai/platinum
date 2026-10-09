@@ -5132,6 +5132,13 @@ func redeliverCompletion(post func() error, window time.Duration, sleep func(tim
 // fresh TAP each attempt) while a concurrent command for the same sandbox is
 // running its own bring-up — see the note above applyEgressPolicyToTap.
 func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, egress *egresspolicy.Wire) (string, error) {
+	return startVMAt(sandboxID, cpu, ramMb, gpus, diskGb, kernelPath, rootfsPath, vsockCid, -1, egress)
+}
+
+// startVMAt is startVM on a pool address the caller already holds (ipIdx >= 0)
+// instead of a fresh allocIP. The address stays the caller's on failure: it is
+// never released here, so the caller can put its reservation back.
+func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, ipIdx int, egress *egresspolicy.Wire) (string, error) {
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -5403,9 +5410,19 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	tClone := time.Now()
 
 	// Network: allocate IP + create TAP attached to pt-br0
-	ipOct, ip, mac, err := allocIP()
-	if err != nil {
-		return "", err
+	ipOct, ip, mac := ipIdx, "", ""
+	if ipIdx >= 0 {
+		ip, mac = encodeIP(ipIdx), guestMAC(ipIdx)
+	} else {
+		var err error
+		if ipOct, ip, mac, err = allocIP(); err != nil {
+			return "", err
+		}
+	}
+	freeIP := func() {
+		if ipIdx < 0 {
+			releaseIP(ipOct)
+		}
 	}
 	// Full cid, NOT vsockCid&0xffff. The 16-bit mask lost uniqueness: cids are
 	// unique per host on the full [100,1000100) range, but two boxes whose cids
@@ -5417,7 +5434,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// live CH config's tap, so already-running boxes keep their old masked names.
 	tapName := fmt.Sprintf("pt-tap-%d", vsockCid)
 	if err := setupTAP(tapName, mac, ip); err != nil {
-		releaseIP(ipOct)
+		freeIP()
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
@@ -5439,7 +5456,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if egress != nil {
 		if err := applyEgressPolicyToTap(sandboxID, tapName, ip, *egress); err != nil {
 			teardownTAP(tapName)
-			releaseIP(ipOct)
+			freeIP()
 			return "", fmt.Errorf("apply create-time network policy: %w", err)
 		}
 	}
@@ -5579,7 +5596,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		if len(assigned) < gpus {
 			releaseGPUs(assigned)
 			teardownTAP(tapName)
-			releaseIP(ipOct)
+			freeIP()
 			return "", fmt.Errorf("requested %d GPUs but only %d free", gpus, len(assigned))
 		}
 		for _, bdf := range assigned {
@@ -5605,7 +5622,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		}
 		vmGpuAssignmentsMu.Unlock()
 		teardownTAP(tapName)
-		releaseIP(ipOct)
+		freeIP()
 		return "", fmt.Errorf("ch start: %w", err)
 	}
 	log.Printf("[perf] %s chStart=%dms", sandboxID, time.Since(tTap).Milliseconds())
@@ -6016,6 +6033,9 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 			Memory struct {
 				Size int64 `json:"size"`
 			} `json:"memory"`
+			Vsock *struct {
+				Cid uint32 `json:"cid"`
+			} `json:"vsock"`
 		} `json:"config"`
 	}
 	if err := json.Unmarshal(out, &info); err != nil {
@@ -6044,8 +6064,14 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 	// resume then cold-boots a 0-vCPU VM (failed-start; caught live
 	// 2026-06-13 by the gate's restart-survival test, but the hazard
 	// predates the gate: recovered warm-fork clones had it too).
+	// The cid too: a disk-only stop persists it, and without it the next start
+	// cold-boots on a random one.
+	var cid uint32
+	if info.Config.Vsock != nil {
+		cid = info.Config.Vsock.Cid
+	}
 	return &vmEntry{
-		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac,
+		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac, vsockCid: cid,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
 		chState:         info.State,
@@ -6487,6 +6513,20 @@ func releaseStoppedIPHold(sandboxID string) {
 		if len(owners) == 0 {
 			delete(stoppedIPOwner, idx)
 			delete(usedIPs, idx)
+		}
+	}
+}
+
+// dropStoppedIPClaim removes sandboxID from every stopped-owner set without
+// freeing the address: it is for a box whose reclaim was refused because a live
+// VM holds the address, so usedIPs must stay set for that VM.
+func dropStoppedIPClaim(sandboxID string) {
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	for idx, owners := range stoppedIPOwner {
+		delete(owners, sandboxID)
+		if len(owners) == 0 {
+			delete(stoppedIPOwner, idx)
 		}
 	}
 }
