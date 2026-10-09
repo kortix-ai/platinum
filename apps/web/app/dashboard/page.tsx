@@ -558,23 +558,34 @@ function CodeBlock({ code, lang }) {
 }
 
 // Inference tab — flag-gated (flags.inference_enabled → me.features.inferenceEnabled).
-// Deliberately minimal: a live status line for the one served model, an
-// OpenAI-compatible quickstart, and a pointer to keys + usage. No charts, no box
-// soup — the endpoint IS the product, the page just shows how to reach it.
+// Minimal: live status for the one served model, a 30-day token-usage row, and an
+// OpenAI-compatible quickstart. The endpoint IS the product; the page shows how to
+// reach it and what it has cost.
 function Inference({ api, authedAt }) {
   const apiUrl = publicApiUrl();
   const [model, setModel] = useState(null);
   const [status, setStatus] = useState('loading');   // loading | online | offline
+  const [usage, setUsage] = useState(null);
   const [example, setExample] = useState('py');       // py | js | curl
   useEffect(() => {
     let live = true;
     api.get('/v1/inference/models')
       .then(r => { if (!live) return; const m = r?.data?.[0]; setModel(m || null); setStatus(m ? 'online' : 'offline'); })
       .catch(() => { if (live) setStatus('offline'); });
+    api.get('/v1/billing/usage')
+      .then(u => { if (live) setUsage(u); })
+      .catch(() => { if (live) setUsage({}); });
     return () => { live = false; };
   }, [authedAt]);
   const id = model?.id || 'glm53-exl3-4bpw';
   const ctx = Number(model?.meta?.n_ctx) || 0;
+  // Token usage (last 30 days) from the same /v1/billing/usage roll-up the Billing
+  // tab uses: inference.tokens events, split input/output by size_class.
+  const be = (usage && (usage.by_event || usage.byEvent)) || {};
+  const inTok = be['inference.tokens/input_tokens']?.units || 0;
+  const outTok = be['inference.tokens/output_tokens']?.units || 0;
+  const costUsd = ((be['inference.tokens/input_tokens']?.micros || 0) + (be['inference.tokens/output_tokens']?.micros || 0)) / 1e6;
+  const uReady = usage != null;
   const py = `from openai import OpenAI
 
 client = OpenAI(
@@ -618,6 +629,15 @@ console.log(r.choices[0].message.content);`;
       ),
       h('div', { className: 'text-[11px] text-zinc-500 shrink-0' },
         status === 'online' ? ((ctx ? Math.round(ctx / 1024) + 'k context · ' : '') + 'OpenAI-compatible') : status),
+    ),
+    h('div', null,
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'Usage · last 30 days'),
+      h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 gap-px bg-zinc-900 frame' },
+        h(BillingStat, { label: 'Input tokens',  value: uReady ? inTok.toLocaleString() : null }),
+        h(BillingStat, { label: 'Output tokens', value: uReady ? outTok.toLocaleString() : null }),
+        h(BillingStat, { label: 'Total tokens',  value: uReady ? (inTok + outTok).toLocaleString() : null }),
+        h(BillingStat, { label: 'Cost',          value: uReady ? '$' + costUsd.toFixed(4) : null, tone: 'text-brand-400' }),
+      ),
     ),
     h('div', { className: 'frame p-4' },
       h('div', { className: 'flex items-center justify-between mb-2' },
