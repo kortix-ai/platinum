@@ -27,7 +27,11 @@ export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_acc
 // silent-registration bug in the opposite direction. oauth.test.ts asserts the
 // two stay in sync modulo this list, so adding a resource fails the test until
 // someone decides which side it belongs on.
-export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets'] as const;
+// `inference` is excluded for the same shape of reason: an anonymous, dynamically
+// registered OAuth client should not be able to ASK for a scope that spends an
+// org's credits on model inference behind nothing but a consent screen. It is
+// reachable only from a deliberately minted API key. ('*' is unaffected — see above.)
+export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'inference'] as const;
 
 export const OAUTH_RESOURCE_SCOPES = [
   '*',

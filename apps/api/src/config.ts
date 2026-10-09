@@ -392,6 +392,12 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   // on the auto-archive timer, must lower a customer's bill, never raise it.
   'pricing.archived_storage_gb_hour_micros': 36,
   'pricing.requests_micros': 0,
+  // LLM inference, per token (input and output priced separately, as providers
+  // do). 0 = free until priced, exactly like requests. At 0 the billing_events
+  // rows the proxy writes are recorded but financially inert; set a price only
+  // once the credit debit is wired (v0 records usage, it does not draw down).
+  'pricing.input_tokens_micros': 0,
+  'pricing.output_tokens_micros': 0,
   // Finance panel model only; never billed.
   'pricing.competitor_reference': { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 },
   'pricing.platinum_target_factor': 0.67,
@@ -619,6 +625,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
+  'flags.inference_enabled': { type: 'boolean', default: false, category: 'flags', description: 'LLM inference proxy (/v1/inference, OpenAI-compatible → self-hosted GPU host). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and no inference code runs. The upstream host + bearer are set via PT_INFERENCE_UPSTREAM_URL / PT_INFERENCE_UPSTREAM_TOKEN; usage is metered as input_tokens/output_tokens billing_events.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
@@ -903,6 +910,8 @@ export const K = {
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
   ARCHIVED_STORAGE_PRICE: 'pricing.archived_storage_gb_hour_micros',
   REQUESTS_PRICE:   'pricing.requests_micros',
+  INPUT_TOKENS_PRICE:  'pricing.input_tokens_micros',
+  OUTPUT_TOKENS_PRICE: 'pricing.output_tokens_micros',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
@@ -922,6 +931,7 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  INFERENCE_ENABLED: 'flags.inference_enabled',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
   VOL_V1_ENABLED:   'flags.vol_v1_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
