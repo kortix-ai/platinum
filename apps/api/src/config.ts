@@ -387,9 +387,10 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   'pricing.ram_gib_second_micros': 3,
   'pricing.storage_gb_hour_micros': 72,
   // An ARCHIVED sandbox's disk, per logical GB-hour (disk_gb, not the bytes the
-  // archive actually holds). Its rootfs has left host NVMe for object storage,
-  // so it is priced like a volume ($0.06/GB-month), not like a stopped disk.
-  'pricing.archived_storage_gb_hour_micros': 82,
+  // archive actually holds). Half the stopped rate ($0.026/GB-month): its rootfs
+  // has left host NVMe for object storage, and archiving, which mostly happens
+  // on the auto-archive timer, must lower a customer's bill, never raise it.
+  'pricing.archived_storage_gb_hour_micros': 36,
   'pricing.requests_micros': 0,
   // Finance panel model only; never billed.
   'pricing.competitor_reference': { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 },

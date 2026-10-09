@@ -33,7 +33,7 @@ beforeAll(async () => {
   await setConfig(K.BILLING_ENFORCED, false, ACTOR);
   await setConfig(K.BILL_STORAGE, true, ACTOR);
   __setPolicyForTest(K.STORAGE_PRICE, 72);
-  __setPolicyForTest(K.ARCHIVED_STORAGE_PRICE, 82);
+  __setPolicyForTest(K.ARCHIVED_STORAGE_PRICE, 36);
   __setPolicyForTest(K.MAX_ARREARS_SECS, 86_400);
   await loadConfig();
   ORG = await makeOrg(pg);
@@ -91,7 +91,7 @@ dbTest('an archived box is billed for its disk at the archived price, from when 
   const r = await rows(id);
   expect(r.map((x: any) => x.size_class), 'storage only: an archived box runs no compute').toEqual(['storage']);
   expect(r[0].storage_tier).toBe('archive');
-  expect(r[0].p).toBe(82);
+  expect(r[0].p).toBe(36);
   const secs = Number(r[0].q) / 10;
   expect(secs, 'billed from the archive instant, not the frozen watermark').toBeGreaterThanOrEqual(115);
   expect(secs).toBeLessThanOrEqual(125);
@@ -99,7 +99,7 @@ dbTest('an archived box is billed for its disk at the archived price, from when 
   const s = await segments(id);
   expect(s.length).toBe(1);
   expect(s[0].bill_state).toBe('storage');
-  expect(s[0].p).toBe(82);
+  expect(s[0].p).toBe(36);
   expect(s[0].ended_at).toBeNull();
 
   // Settled: it is not picked up again until its cadence comes round.
@@ -129,7 +129,7 @@ dbTest('archiving closes the stopped storage segment and opens one at the archiv
   expect(after.length).toBe(2);
   expect(after[0].p).toBe(72);
   expect(after[0].ended_at, 'the stopped segment no longer dangles').not.toBeNull();
-  expect(after[1].p).toBe(82);
+  expect(after[1].p).toBe(36);
   expect(after[1].ended_at).toBeNull();
   const last = (await rows(id)).at(-1) as any;
   expect(last.storage_tier).toBe('archive');
