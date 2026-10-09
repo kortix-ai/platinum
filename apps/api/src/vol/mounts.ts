@@ -142,23 +142,35 @@ export async function ensureSubimage(vol: VolumeRecord, commit: CommitRecord, su
     return hit;
   }
   const { ensureGateway } = await import('./gateway');
-  const { enqueueNow } = await import('./service');
+  const { enqueueHostCommand } = await import('../hostCommandPolicy');
+  const { wakeHost } = await import('../commandWake');
   const gw = await ensureGateway(vol);
-  const existing = await db.execute(sql`
-    SELECT id, status, result FROM host_commands
-     WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
-       AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
-       AND created_at > now() - interval '1 hour'
-     ORDER BY created_at DESC LIMIT 1
-  `) as any[];
-  let cmdId: string = existing[0]?.id;
-  if (!cmdId || existing[0].status === 'failed') {
-    const tooLarge = existing[0]?.result?.code === 'sub_path_too_large';
-    if (tooLarge) throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result));
-    cmdId = await enqueueNow(gw.id, 'volume.gateway.subimage', {
-      volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES),
-    });
-  }
+  // One derivation per (commit, subPath). Every mount of that folder asks at
+  // once after a new head (and each host retries while it is derived), and a
+  // look-then-enqueue without the lock let two callers both enqueue. The two
+  // builds then wrote different bytes to the same sub/ key, and a host that
+  // read the first one's sha got the second one's index.bin.
+  const lockKey = `vol-subimage:${vol.id}:${commit.id}:${subPath}`;
+  const { cmdId, enqueued } = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
+    const existing = await tx.execute(sql`
+      SELECT id, status, result FROM host_commands
+       WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
+         AND payload->'commit'->>'commitId' = ${commit.id} AND payload->>'subPath' = ${subPath}
+         AND created_at > now() - interval '1 hour'
+       ORDER BY created_at DESC LIMIT 1
+    `) as any[];
+    if (existing[0]?.id && existing[0].status !== 'failed') return { cmdId: existing[0].id as string, enqueued: false };
+    if (existing[0]?.result?.code === 'sub_path_too_large') {
+      throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result));
+    }
+    const id = await enqueueHostCommand({
+      hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
+      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES) },
+    }, tx);
+    return { cmdId: id, enqueued: true };
+  });
+  if (enqueued) wakeHost(gw.id);
   return waitUntil(subimageKey(vol.id), waitMs, async () => {
     const got = await subimageOf(vol.id, commit.id, subPath);
     if (got) return got;
