@@ -1615,6 +1615,28 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE t.org_id IS NOT NULL
            AND t.org_id != 'org_pool_warm_internal'
          GROUP BY t.org_id
+      ), region_breakdown AS (
+        -- Per-org running sandboxes split by the raw datacenter they're placed
+        -- on. Grouped by DC here (cheap, index-backed); the handler folds DC ->
+        -- public region for display. Only live rows — a region with zero running
+        -- sandboxes is noise in the per-org strip, so HAVING drops it.
+        SELECT ra.org_id,
+               jsonb_agg(
+                 jsonb_build_object('region', ra.region, 'running', ra.running, 'cpu', ra.cpu, 'ram', ra.ram)
+                 ORDER BY ra.running DESC
+               ) AS regions
+          FROM (
+            SELECT s.org_id,
+                   COALESCE(s.region, 'unknown') AS region,
+                   COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running')::int AS running,
+                   COALESCE(SUM(s.cpu)    FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running'), 0)::bigint AS cpu,
+                   COALESCE(SUM(s.ram_mb) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running'), 0)::bigint AS ram
+              FROM sandboxes s
+             WHERE s.org_id != 'org_pool_warm_internal'
+             GROUP BY s.org_id, COALESCE(s.region, 'unknown')
+            HAVING COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running') > 0
+          ) ra
+         GROUP BY ra.org_id
       )
       SELECT COALESCE(s.org_id, t.org_id) AS org_id,
              o.name AS org_name,
@@ -1635,16 +1657,36 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(t.inactive_ready_templates_30d, 0)::int AS inactive_ready_templates_30d,
              COALESCE(t.never_used_ready_templates, 0)::int AS never_used_ready_templates,
              COALESCE(t.safe_inactive_ready_templates_7d, 0)::int AS safe_inactive_ready_templates_7d,
-             COALESCE(t.safe_inactive_ready_template_source_bytes, 0)::bigint AS safe_inactive_ready_template_source_bytes
+             COALESCE(t.safe_inactive_ready_template_source_bytes, 0)::bigint AS safe_inactive_ready_template_source_bytes,
+             COALESCE(r.regions, '[]'::jsonb) AS regions
         FROM sandbox_activity s
         FULL OUTER JOIN template_activity t ON t.org_id = s.org_id
         -- LEFT so an org whose row was deleted still shows its activity (with a
         -- null name) instead of vanishing from the very view you'd use to chase
         -- a capacity spike.
    LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, t.org_id)
+   LEFT JOIN region_breakdown r ON r.org_id = COALESCE(s.org_id, t.org_id)
        ORDER BY running DESC, created_24h DESC, ready_template_source_bytes DESC
        LIMIT 100
     `);
+    // Fold the raw per-datacenter running counts up to the public region a user
+    // sees (sandboxes.region stores a DC code like nl-ams; publicRegionForDatacenter
+    // maps it to eu-west). Summing per public region keeps the strip honest when a
+    // region spans several DCs. 'unknown' = placed before the region backfill.
+    const foldRegions = (raw: any): any[] => {
+      if (!Array.isArray(raw)) return [];
+      const m = new Map<string, { region: string; running: number; cpu: number; ram: number }>();
+      for (const e of raw) {
+        const dc = e?.region;
+        const pub = !dc || dc === 'unknown' ? 'unknown' : (publicRegionForDatacenter(dc) || dc);
+        const cur = m.get(pub) || { region: pub, running: 0, cpu: 0, ram: 0 };
+        cur.running += Number(e?.running) || 0;
+        cur.cpu += Number(e?.cpu) || 0;
+        cur.ram += Number(e?.ram) || 0;
+        m.set(pub, cur);
+      }
+      return [...m.values()].sort((a, b) => b.running - a.running);
+    };
     return c.json(camelizeAll(rows as any[]).map((row) => {
       // The shared snake_case converter intentionally only consumes letters,
       // so `_1h`/`_7d` survive. Normalize this route's numbered metrics rather
@@ -1656,6 +1698,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         inactiveReadyTemplates7d: row.inactiveReadyTemplates_7d,
         inactiveReadyTemplates30d: row.inactiveReadyTemplates_30d,
         safeInactiveReadyTemplates7d: row.safeInactiveReadyTemplates_7d,
+        regions: foldRegions(row.regions),
       };
       delete normalized.created_1h;
       delete normalized.created_24h;

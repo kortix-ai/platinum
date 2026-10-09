@@ -3645,6 +3645,51 @@ const CapacityView = ({ token, overview }) => {
     </div>`;
 };
 
+// ── Region strip — how many running sandboxes sit in each region ──────────
+// Server already folds datacenters -> public regions; we only colour + draw.
+const REGION_COLORS = {
+  'us-east': '#60a5fa', 'us': '#60a5fa',
+  'eu-west': '#34d399', 'eu': '#34d399',
+  'staging': '#fbbf24', 'stg': '#fbbf24',
+  'unknown': '#71717a',
+};
+const REGION_FALLBACK = ['#a78bfa', '#f472b6', '#fb923c', '#22d3ee', '#a3e635'];
+const regionColor = (r) => {
+  if (REGION_COLORS[r]) return REGION_COLORS[r];
+  let h = 0; const s = String(r);
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return REGION_FALLBACK[h % REGION_FALLBACK.length];
+};
+const regionShort = (r) => ({ 'us-east': 'us', 'eu-west': 'eu', 'staging': 'stg', 'unknown': '?' })[r] || r;
+// Merge region rows across orgs (for the cluster-wide strip) keeping it sorted.
+const mergeRegions = (list) => {
+  const m = new Map();
+  for (const r of list || []) {
+    const cur = m.get(r.region) || { region: r.region, running: 0, cpu: 0, ram: 0 };
+    cur.running += Number(r.running) || 0; cur.cpu += Number(r.cpu) || 0; cur.ram += Number(r.ram) || 0;
+    m.set(r.region, cur);
+  }
+  return [...m.values()].sort((a, b) => b.running - a.running);
+};
+// A thin proportional bar + per-region count chips. One line of signal, no box.
+const RegionStrip = ({ regions, width = 120, cap = 4 }) => {
+  const all = (regions || []).filter(r => Number(r.running) > 0);
+  if (!all.length) return '';
+  const total = all.reduce((s, r) => s + Number(r.running), 0);
+  const shown = all.slice(0, cap);
+  const restRun = all.slice(cap).reduce((s, r) => s + Number(r.running), 0);
+  return html`
+    <div class="mt-1 space-y-1" style=${`max-width:${width}px`}>
+      <div class="flex h-1 overflow-hidden rounded-sm bg-zinc-800" style=${`width:${width}px`}>
+        ${all.map(r => html`<div key=${r.region} title=${`${r.region} · ${r.running} running · ${r.cpu} vCPU`} style=${`width:${(Number(r.running) / total * 100).toFixed(2)}%;background:${regionColor(r.region)}`}></div>`)}
+      </div>
+      <div class="flex flex-wrap gap-x-1.5 gap-y-0.5 text-[9px] leading-none text-zinc-400 whitespace-normal">
+        ${shown.map(r => html`<span key=${r.region} class="whitespace-nowrap" title=${`${r.region} · ${r.cpu} vCPU · ${fmtBytesMB(r.ram)} RAM`}><span style=${`color:${regionColor(r.region)}`}>●</span> ${regionShort(r.region)} <span class="text-zinc-300">${r.running}</span></span>`)}
+        ${restRun ? html`<span class="whitespace-nowrap text-zinc-600">+${all.length - cap} ${restRun}</span>` : ''}
+      </div>
+    </div>`;
+};
+
 // ── TOP ORGS — who's driving load right now ──────────────────────────────
 const TopOrgsView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/top-orgs.json', token, 10000);
@@ -3675,6 +3720,7 @@ const TopOrgsView = ({ token }) => {
     templateBytes: a.templateBytes + n(o, 'readyTemplateSourceBytes'), safe: a.safe + n(o, 'safeInactiveReadyTemplates7d'),
     safeBytes: a.safeBytes + n(o, 'safeInactiveReadyTemplateSourceBytes'),
   }), { running: 0, ram: 0, cpu: 0, disk: 0, templates: 0, templateBytes: 0, safe: 0, safeBytes: 0 });
+  const clusterRegions = mergeRegions(data.flatMap(o => o.regions || []));
   return html`
     <div class="space-y-2">
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
@@ -3683,6 +3729,11 @@ const TopOrgsView = ({ token }) => {
         <${Stat} label="ready templates" value=${totals.templates} sub=${`${fmtBytes(totals.templateBytes)} source bytes`} />
         <${Stat} label="safe inactive · 7d" value=${totals.safe} sub=${`${fmtBytes(totals.safeBytes)} source · zero live refs`} />
       </div>
+      ${clusterRegions.length ? html`
+      <div class="flex items-center gap-3 px-1">
+        <span class="text-[10px] uppercase tracking-wider text-zinc-600">running by region</span>
+        <${RegionStrip} regions=${clusterRegions} width=${200} cap=${6} />
+      </div>` : ''}
       <div class="flex flex-wrap items-center justify-between gap-2 border border-amber-900/30 bg-amber-950/10 px-3 py-2 text-[10px] text-amber-300/80">
         <span>Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.</span>
         <div class="flex items-center gap-1 shrink-0">
@@ -3709,7 +3760,7 @@ const TopOrgsView = ({ token }) => {
               <div class="text-zinc-600">${n(o, 'archived')} arch · <span class=${n(o, 'failed') ? 'text-red-400' : ''}>${n(o, 'failed')} fail</span></div>
             </td>
             <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'created1h')} · 1h</div><div class="text-zinc-600">${n(o, 'created24h')} · 24h</div></td>
-            <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'cpuLive')} vCPU</div><div class="text-zinc-600">${fmtBytesMB(n(o, 'ramMbLive'))} RAM</div></td>
+            <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'cpuLive')} vCPU</div><div class="text-zinc-600">${fmtBytesMB(n(o, 'ramMbLive'))} RAM</div><${RegionStrip} regions=${o.regions} /></td>
             <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'logicalDiskGb')} GiB <span class="text-zinc-700">logical</span></div><div class="text-zinc-600">${fmtBytes(n(o, 'snapshotManifestBytes'))} snap manifests</div></td>
             <td class="tabular-nums whitespace-nowrap">
               <div>${n(o, 'readyTemplates')} · ${fmtBytes(n(o, 'readyTemplateSourceBytes'))} <span class="text-zinc-700">source</span></div>
