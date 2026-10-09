@@ -168,7 +168,7 @@ func TestSnapshotLiveFreezeRefusedKeepsAddress(t *testing.T) {
 		t.Fatalf("read stop-meta: %v", err)
 	}
 	if !meta.DiskOnly || meta.IP != ip0 || meta.Cid != cid {
-		t.Fatalf("stop-meta = %s, want disk-only on ip %s cid %d", mb, ip0, cid)
+		t.Errorf("stop-meta = %s, want disk-only on ip %s cid %d", mb, ip0, cid)
 	}
 
 	ip1, err := loadAndResume(sandboxID, nil)

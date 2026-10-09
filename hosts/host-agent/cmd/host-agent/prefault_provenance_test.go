@@ -39,7 +39,7 @@ import (
 // would still be a window in which a crash leaves a cold VM wearing an ondemand
 // marker, which is the exact state that discards RAM.
 func TestStartVMResetsOndemandProvenanceBeforeLaunchingCH(t *testing.T) {
-	body := funcBody(t, readSource(t, "main.go"), "func startVM(")
+	body := funcBody(t, readSource(t, "main.go"), "func startVMAt(")
 
 	clear := strings.Index(body, "os.Remove(ondemandMarkerPath(jailDir))")
 	if clear < 0 {
