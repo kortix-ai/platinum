@@ -1,6 +1,6 @@
 module github.com/kortix-ai/platinum/hosts/invm-agent
 
-go 1.22
+go 1.25.0
 
 require (
 	github.com/creack/pty v1.1.21
@@ -11,10 +11,10 @@ require (
 	// transitive deps of mdlayher/vsock — same versions, no new code pulled in.
 	github.com/mdlayher/socket v0.4.1
 	github.com/mdlayher/vsock v1.2.1
-	golang.org/x/sys v0.8.0
+	golang.org/x/sys v0.45.0
 )
 
 require (
-	golang.org/x/net v0.10.0 // indirect
+	golang.org/x/net v0.55.0 // indirect
 	golang.org/x/sync v0.2.0 // indirect
 )
