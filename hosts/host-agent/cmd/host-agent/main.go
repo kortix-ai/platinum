@@ -3662,9 +3662,11 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		if cpErr != nil {
-			errMsg = fmt.Sprintf("backup reflink copy: reflink unavailable for %s (%v: %s) — refusing a "+
-				"full byte copy of a live rootfs, which would read a moving target; the data root must be "+
-				"on a reflink-capable filesystem (XFS reflink=1)", liveRootfs, cpErr, strings.TrimSpace(string(cpOut)))
+			// A clone whose source rootfs is gone is the sandbox being torn down
+			// mid-backup, not a filesystem that cannot reflink. backupCloneFailureMsg
+			// returns the benign subject-gone wording in that case so it stops paging
+			// on-call; a real reflink failure keeps its diagnosis and still pages.
+			errMsg = backupCloneFailureMsg(p.SandboxID, liveRootfs, cpErr, cpOut)
 			break
 		}
 		// A structural refusal reports ONCE, through the command failure below.
