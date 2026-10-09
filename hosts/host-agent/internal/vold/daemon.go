@@ -676,13 +676,13 @@ func (m *Mount) startDevice(recover bool) error {
 			dev, err = ublk.Recover(devID, m.handle, 10*time.Second)
 			if err != nil {
 				log.Printf("[vold] %s recover dev %d: %v; re-creating", m.key(), devID, err)
-				_ = ublk.Delete(devID)
+				m.dropDevice(devID)
 				dev = nil
 			}
 		case ierr == nil:
 			// A live device this process does not serve, or a dead one:
 			// nothing else may own it, so replace it.
-			_ = ublk.Delete(devID)
+			m.dropDevice(devID)
 		}
 	}
 	if dev == nil {
@@ -709,6 +709,20 @@ func (m *Mount) startDevice(recover bool) error {
 		return err
 	}
 	return m.ensureNode()
+}
+
+// deviceDeleteWait bounds deleting a device the mount is replacing.
+const deviceDeleteWait = 5 * time.Second
+
+// dropDevice deletes a device the mount is about to replace with a new one.
+// The kernel holds DEL_DEV until the device's last reference is gone, and a
+// leftover with no node can keep one for good: recovery used to wait there
+// forever, the agent killed the unanswering daemon every 60 s, and no mount
+// on the host came back. The new device gets a fresh id either way.
+func (m *Mount) dropDevice(id int) {
+	if err := ublk.DeleteWithin(id, deviceDeleteWait); err != nil {
+		log.Printf("[vold] %s: delete old dev %d: %v; leaving it and creating a new one", m.key(), id, err)
+	}
 }
 
 // ensureNode (re)creates the block node CH opens, at the stable path.
