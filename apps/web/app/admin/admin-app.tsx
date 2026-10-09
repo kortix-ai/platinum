@@ -1769,7 +1769,7 @@ const cacheHitRate = (hits, misses) => {
 const CACHE_HIT_TEXT = { none: 'text-zinc-600', unproven: 'text-zinc-400', low: 'text-amber-400', healthy: 'text-emerald-400' };
 const CACHE_HIT_BAR  = { none: 'bg-zinc-700', unproven: 'bg-zinc-500', low: 'bg-amber-500', healthy: 'bg-emerald-500' };
 
-const CacheNodeUpdate = ({ node, token }) => {
+const CacheNodeUpdate = ({ node, token, behind }) => {
   const [receipt, setReceipt] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -1797,9 +1797,9 @@ const CacheNodeUpdate = ({ node, token }) => {
   };
   const running = receipt && status?.state !== 'completed';
   return html`<span class="inline-flex flex-wrap items-center gap-2 text-xs">
-    <button class="badge b-stop disabled:opacity-50" onClick=${update} disabled=${busy || running || node.state !== 'ready'}
-      title=${node.state !== 'ready' ? 'Only ready cache nodes can be updated' : 'Update cache-agent for this environment'}>
-      ${busy ? 'Starting…' : running ? 'Update in progress…' : 'Update'}
+    <button class=${behind ? 'badge b-stop disabled:opacity-50' : 'text-[10px] text-emerald-600 hover:text-emerald-300 disabled:opacity-50'} onClick=${update} disabled=${busy || running || node.state !== 'ready'}
+      title=${node.state !== 'ready' ? 'Only ready cache nodes can be updated' : behind ? 'Update cache-agent for this environment' : 'Already on a current build; re-install the latest anyway'}>
+      ${busy ? 'Starting…' : running ? 'Update in progress…' : behind ? 'Update' : '✓ current'}
     </button>
     ${receipt && html`<a href=${status?.runs_url || receipt.runs_url} target="_blank" rel="noopener noreferrer" class="underline">View deployment</a>`}
     ${status?.state === 'completed' && html`<span role="status">${status.conclusion === 'success' ? 'Deployment succeeded' : `Deployment ${status.conclusion || 'finished without success'}`}</span>`}
@@ -1807,7 +1807,7 @@ const CacheNodeUpdate = ({ node, token }) => {
   </span>`;
 };
 
-const CacheNodeActions = ({ node, token, onChanged, onEdit }) => {
+const CacheNodeActions = ({ node, token, onChanged, onEdit, behind }) => {
   const [busy, setBusy] = useState('');
   const mutate = async (path, opts, success) => {
     setBusy(success);
@@ -1862,7 +1862,7 @@ const CacheNodeActions = ({ node, token, onChanged, onEdit }) => {
   };
   return html`
     <span class="inline-flex flex-wrap items-center justify-end gap-2">
-      <${CacheNodeUpdate} node=${node} token=${token} />
+      <${CacheNodeUpdate} node=${node} token=${token} behind=${behind} />
       ${node.state !== 'disabled' && html`<${IconBtn} icon=${SlidersHorizontal} label="edit cache-node label and placement weight" onClick=${() => onEdit?.(node)} disabled=${!!busy} />`}
       ${node.state === 'draining' && html`<${IconBtn} icon=${Play} label="return cache node to service" tone="success" onClick=${enable} disabled=${!!busy} loading=${busy === 'ready'} />`}
       ${node.state === 'ready' && html`<${IconBtn} icon=${Pause} label="drain cache node" onClick=${drain} disabled=${!!busy} loading=${busy === 'draining'} />`}
@@ -2466,7 +2466,10 @@ const CACHE_FAULT_CLASS = {
 // hit rate (its own colour tier — see cacheHitRate), errors (a red banner
 // the instant it's non-zero, calm grey at 0), heartbeat age, agent version,
 // and the same actions cluster.
-const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
+const CacheNodeCard = ({ node, token, onChanged, onEdit, newest, currentSet }) => {
+  // The cache-agent is built from hosts/host-agent, so the host set (every
+  // commit since the last hosts/ change) decides "current" here too.
+  const behind = isHostBehind({ agentVersion: node.agent_version }, newest, currentSet);
   const pct = cachePct(node.used_bytes, node.capacity_bytes);
   const displayState = node.state === 'ready' && !node.healthy ? 'stale' : node.state;
   const badgeState = node.healthy ? node.state : (node.state === 'ready' ? 'failed' : node.state);
@@ -2554,7 +2557,7 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
         <span class=${`text-[10px] ${node.healthy ? 'text-emerald-500' : 'text-zinc-600'}`} title=${node.last_heartbeat || ''}>
           ${node.last_heartbeat ? `${ageStr(node.last_heartbeat)} ago` : 'never'}
         </span>
-        <${CacheNodeActions} node=${node} token=${token} onChanged=${onChanged} onEdit=${onEdit} />
+        <${CacheNodeActions} node=${node} token=${token} onChanged=${onChanged} onEdit=${onEdit} behind=${behind} />
       </div>
     </div>`;
 };
@@ -2884,7 +2887,7 @@ const CacheStatisticsModal = ({ token, onClose }) => {
     </dialog>`;
 };
 
-const CacheNodesTab = ({ token, onAdd, hosts }) => {
+const CacheNodesTab = ({ token, onAdd, hosts, sourceVersion, hostSourceVersions }) => {
   const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
   const rows = data?.nodes || [];
   const [editing, setEditing] = useState(null);
@@ -2938,7 +2941,7 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
           ${rows.map((row) => isPending(row)
             ? html`<${PendingCacheNodeCard} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseDisk=${setPlanning} onRemint=${onAdd} />`
-            : html`<${CacheNodeCard} key=${row.id} node=${row} token=${token} onChanged=${reload} onEdit=${setEditing} />`)}
+            : html`<${CacheNodeCard} key=${row.id} node=${row} token=${token} onChanged=${reload} onEdit=${setEditing} newest=${sourceVersion} currentSet=${hostSourceVersions} />`)}
         </div>`}
       ${showStatistics && html`<${CacheStatisticsModal} token=${token} onClose=${() => setShowStatistics(false)} />`}
       ${editing && html`<${EditCacheNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
@@ -6726,7 +6729,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'overview':  return html`<${CapacityView} token=${token} overview=${data} />`;
       case 'fleet':
         if (activeSub === 'templates') return html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`;
-        if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} hosts=${data?.hosts || []} onAdd=${() => setShowAddCache(true)} /><//>`;
+        if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} onAdd=${() => setShowAddCache(true)} /><//>`;
         return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
