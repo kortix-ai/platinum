@@ -597,10 +597,17 @@ for H in "${HOSTS[@]}"; do
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
       carrier_chain=\$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null || true)
       carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop$' || true)
+      # Every anti-spoof rule must be enforcing: IPv4, ARP and MAC, plus the
+      # IPv6 source and neighbour-advert rules the agent always installs now.
+      carrier_missing=''
+      for carrier_counter in c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
+        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop$' | grep -qw \"\$carrier_counter\" \
+          || carrier_missing=\"\$carrier_missing \$carrier_counter\"
+      done
       if [ -z \"\$carrier_rec_line\" ]; then
         echo \"    GATE FAIL: VM recovery did not complete after secret-carrier restart\"; exit 18
       fi
-      if [ \"\$carrier_rule_count\" -ne 3 ]; then
+      if [ -n \"\$carrier_missing\" ]; then
         printf '%s\n' \"\$carrier_chain\"
         echo \"    anti-spoof diagnostics: bridge ports\"
         sudo find /sys/class/net/pt-br0/brif -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort || true
@@ -609,7 +616,7 @@ for H in "${HOSTS[@]}"; do
         echo \"    anti-spoof diagnostics: recent l2iso journal\"
         journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
           | grep 'l2iso:' | tail -20 || true
-        echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s), expected 3\"; exit 19
+        echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s); not dropping:\$carrier_missing\"; exit 19
       fi
       carrier_min_ch=\$((carrier_pre_ch - 1))
       if [ \"\$carrier_pre_ch\" -gt 0 ] && [ \"\$carrier_post_ch\" -lt \"\$carrier_min_ch\" ]; then
@@ -653,7 +660,7 @@ for H in "${HOSTS[@]}"; do
         echo \"    GATE FAIL: protected-secret capability dropped during the first anti-spoof reconciliation\"; exit 22
       fi
       echo \"    secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation\"
-      echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
+      echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed \$carrier_rule_count drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"
