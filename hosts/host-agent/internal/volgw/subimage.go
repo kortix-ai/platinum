@@ -54,6 +54,14 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 	}
 	unlock := g.lock(r.VolumeID)
 	defer unlock()
+	// Looked again under the lock: a second request for the same image waits
+	// here while the first builds it. Building it again would rewrite the
+	// cached image.json and index.bin with different bytes (fresh
+	// timestamps), under the sha the control plane already recorded from
+	// the first build.
+	if res, err := g.cachedSub(ctx, dir, r.OrgID); err == nil {
+		return res, nil
+	}
 	srcIdx, err := volimg.LoadIndex(ctx, st, r.OrgID, r.VolumeID, r.Commit)
 	if err != nil {
 		return nil, err
