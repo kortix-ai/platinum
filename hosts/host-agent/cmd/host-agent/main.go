@@ -1286,6 +1286,8 @@ func main() {
 	// this host for stopSnapLocalTTL and is then dropped, so the disk settles
 	// at an equilibrium instead of walking to the 85% line (stopsnap_evict.go).
 	go func() { defer guard("stopSnapSweep"); stopSnapSweepLoop() }()
+	// Bound every VM's ch.log (chlog.go).
+	go func() { defer guard("chLogCap"); chLogCapLoop(ctx) }()
 	// Fallback chmod for vsock.sock — the primary path is the per-spawn
 	// goroutine inside startVM (100×20 ms = 2 s of polling). This catches
 	// the rare cases where CH took longer than 2 s to bind (heavy host load)
@@ -5695,7 +5697,7 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd, epoch uint64) {
 		return
 	}
 	_ = cmd.Wait()
-	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d", cmd.Process.Pid), epoch)
+	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d %s", cmd.Process.Pid, chExitDesc(cmd)), epoch)
 }
 
 // watchCHByPid watches a RE-ADOPTED CH — one recovered from disk after a
@@ -5712,7 +5714,9 @@ func watchCHByPid(sandboxID string, pid int, epoch uint64) {
 	for {
 		time.Sleep(5 * time.Second)
 		if syscall.Kill(pid, 0) != nil { // ESRCH (gone) or EPERM — treat as gone
-			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d", pid), epoch)
+			// Not our child, so there is no wait status; ch.log is still the
+			// fd this VMM was launched with, so the tail is still there.
+			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d exit status unknown", pid), epoch)
 			return
 		}
 		vmsMu.Lock()
@@ -5878,11 +5882,19 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// authoritative final result after its remaining attempts, so this child
 	// exit is not yet a terminal failed-start alert.
 	retrying := isBootRetrying(sandboxID)
-	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources", sandboxID, who)
+	// The VMM's last words (a panic message before an abort) are in ch.log,
+	// and the stop/delete that follows removes the jail. Read them now.
+	tail := "(no ch.log output)"
+	if v != nil {
+		if t := chLogTail(v.jailDir, chLogTailBytes); t != "" {
+			tail = t
+		}
+	}
+	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources; ch.log tail: %s", sandboxID, who, tail)
 	if !retrying {
 		// Surface terminal failures to Better Stack — NOT journal-only. Individual
 		// deaths are rare in steady state, so the rate alerts.
-		captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start", sandboxID, who),
+		captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start; ch.log tail: %s", sandboxID, who, tail),
 			"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
 	}
 
