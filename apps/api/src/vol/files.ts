@@ -5,14 +5,14 @@
 // lost the race to a mount commit becomes a side commit and is merged; the
 // request waits (up to 30 s) for that merge so the caller sees the final head.
 
-import { and, eq, gt, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNotNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumes, volumeCommitIntents } from '../db/schema';
+import { volumes, volumeCommitIntents, volumeMergeJobs } from '../db/schema';
 import { newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
-import { headKey, waitUntil, waitVol } from './events';
+import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
 
@@ -162,8 +162,18 @@ export function contentResponse(upstream: Response, headers: Headers): Response 
 const headMoved = (vol: VolumeRecord) => new VolConflict(409, 'head_moved', 'the volume head moved', { head_commit_id: vol.headCommitId });
 const isHeadMoved = (e: unknown) => e instanceof VolConflict && e.code === 'head_moved';
 
-/** Rounds a conditional write takes when other paths keep moving the head. */
-export const IF_MATCH_ROUNDS = 5;
+/** How long a conditional write keeps trying while other writes keep moving the head. */
+export const IF_MATCH_WAIT_MS = MERGE_WAIT_MS;
+
+/** True once no merge is queued or running on the volume; false at the deadline. */
+async function mergesSettled(vol: VolumeRecord, waitMs: number): Promise<boolean> {
+  const idle = await waitUntil(headKey(vol.id), waitMs, async () => {
+    const [busy] = await db.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
+      .where(and(eq(volumeMergeJobs.volumeId, vol.id), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1);
+    return busy ? null : true;
+  });
+  return idle === true;
+}
 
 /** The file's version (its read ETag) at a commit; null when nothing is there. */
 async function versionAt(vol: VolumeRecord, at: CommitRecord, path: string): Promise<string | null> {
@@ -187,8 +197,9 @@ export function ifMatchVersions(raw: string): string[] {
  * requireHead, under the volume row lock). Two writes from the same version
  * cannot both land: the second one's base is no longer the head, and on the
  * new head its version no longer matches (412). A head moved by other paths
- * retries on the new head; a streamed body cannot be sent twice, so it is
- * refused rather than retried.
+ * waits out any queued merge and retries on the new head (up to
+ * IF_MATCH_WAIT_MS); a streamed body cannot be sent twice, so it is refused
+ * rather than retried.
  */
 export async function writeFile(vol: VolumeRecord, author: Author, path: string, body: ReadableStream<Uint8Array> | Uint8Array, opts: { overwrite: boolean; mode: number; contentLength?: number; ifMatch?: string }) {
   const put = (base: CommitRecord, commitId: string) => gatewayCall(vol, 'PUT', 'write', {
@@ -199,8 +210,11 @@ export async function writeFile(vol: VolumeRecord, author: Author, path: string,
   const adding = writeReservation(vol, body, opts.contentLength);
   if (opts.ifMatch === undefined) return mutate(vol, author, put, undefined, adding);
   const want = ifMatchVersions(opts.ifMatch);
-  const rounds = body instanceof Uint8Array ? IF_MATCH_ROUNDS : 1;
-  for (let round = 1; ; round++) {
+  // A streamed body cannot be sent twice: it gets one attempt.
+  const deadline = Date.now() + (body instanceof Uint8Array ? IF_MATCH_WAIT_MS : 0);
+  for (;;) {
+    // A write built while a merge is on its way could never land on the head.
+    if (!await mergesSettled(vol, Math.max(0, deadline - Date.now()))) throw stillChanging(body);
     const base = await headOf(vol);
     const current = await versionAt(vol, base, path);
     if (!current || !(want.includes('*') || want.includes(current))) {
@@ -210,16 +224,14 @@ export async function writeFile(vol: VolumeRecord, author: Author, path: string,
       return await mutate(vol, author, put, undefined, adding, base);
     } catch (e) {
       if (!isHeadMoved(e)) throw e;
-      if (round >= rounds) {
-        if (rounds === 1) throw new VolConflict(412, 'precondition_failed', 'the volume changed while the file was written; read it again', { current_version: null });
-        throw new VolConflict(503, 'unavailable', 'the volume kept changing while the file was written', { retryable: true });
-      }
-      // A head that did not move is held by a merge on its way: wait for it
-      // to land rather than rebuild the write onto the same base.
-      if ((e as VolConflict).extra.head_commit_id === base.id) await waitVol(headKey(vol.id), 2000);
+      if (Date.now() >= deadline) throw stillChanging(body);
     }
   }
 }
+
+const stillChanging = (body: ReadableStream<Uint8Array> | Uint8Array) => body instanceof Uint8Array
+  ? new VolConflict(503, 'unavailable', 'the volume kept changing while the file was written', { retryable: true })
+  : new VolConflict(412, 'precondition_failed', 'the volume changed while the file was written; read it again', { current_version: null });
 
 /**
  * What a write reserves against the stored-bytes budget: its length, or for
