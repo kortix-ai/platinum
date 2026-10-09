@@ -3679,12 +3679,12 @@ const RegionStrip = ({ regions, width = 120, cap = 4 }) => {
   const shown = all.slice(0, cap);
   const restRun = all.slice(cap).reduce((s, r) => s + Number(r.running), 0);
   return html`
-    <div class="mt-1 space-y-1" style=${`max-width:${width}px`}>
-      <div class="flex h-1 overflow-hidden rounded-sm bg-zinc-800" style=${`width:${width}px`}>
-        ${all.map(r => html`<div key=${r.region} title=${`${r.region} · ${r.running} running · ${r.cpu} vCPU`} style=${`width:${(Number(r.running) / total * 100).toFixed(2)}%;background:${regionColor(r.region)}`}></div>`)}
+    <div class="mt-1 space-y-1" style=${{ maxWidth: width + 'px' }}>
+      <div class="flex h-1 overflow-hidden rounded-sm bg-zinc-800" style=${{ width: width + 'px' }}>
+        ${all.map(r => html`<div key=${r.region} title=${`${r.region} · ${r.running} running · ${r.cpu} vCPU`} style=${{ width: (Number(r.running) / total * 100).toFixed(2) + '%', background: regionColor(r.region) }}></div>`)}
       </div>
       <div class="flex flex-wrap gap-x-1.5 gap-y-0.5 text-[9px] leading-none text-zinc-400 whitespace-normal">
-        ${shown.map(r => html`<span key=${r.region} class="whitespace-nowrap" title=${`${r.region} · ${r.cpu} vCPU · ${fmtBytesMB(r.ram)} RAM`}><span style=${`color:${regionColor(r.region)}`}>●</span> ${regionShort(r.region)} <span class="text-zinc-300">${r.running}</span></span>`)}
+        ${shown.map(r => html`<span key=${r.region} class="whitespace-nowrap" title=${`${r.region} · ${r.cpu} vCPU · ${fmtBytesMB(r.ram)} RAM`}><span style=${{ color: regionColor(r.region) }}>●</span> ${regionShort(r.region)} <span class="text-zinc-300">${r.running}</span></span>`)}
         ${restRun ? html`<span class="whitespace-nowrap text-zinc-600">+${all.length - cap} ${restRun}</span>` : ''}
       </div>
     </div>`;

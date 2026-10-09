@@ -557,6 +557,84 @@ function CodeBlock({ code, lang }) {
   );
 }
 
+// Inference tab — flag-gated (flags.inference_enabled → me.features.inferenceEnabled).
+// Deliberately minimal: a live status line for the one served model, an
+// OpenAI-compatible quickstart, and a pointer to keys + usage. No charts, no box
+// soup — the endpoint IS the product, the page just shows how to reach it.
+function Inference({ api, authedAt }) {
+  const apiUrl = publicApiUrl();
+  const [model, setModel] = useState(null);
+  const [status, setStatus] = useState('loading');   // loading | online | offline
+  const [example, setExample] = useState('py');       // py | js | curl
+  useEffect(() => {
+    let live = true;
+    api.get('/v1/inference/models')
+      .then(r => { if (!live) return; const m = r?.data?.[0]; setModel(m || null); setStatus(m ? 'online' : 'offline'); })
+      .catch(() => { if (live) setStatus('offline'); });
+    return () => { live = false; };
+  }, [authedAt]);
+  const id = model?.id || 'glm53-exl3-4bpw';
+  const ctx = Number(model?.meta?.n_ctx) || 0;
+  const py = `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${apiUrl}/v1/inference",
+    api_key="pt_live_...",            # a key with the "inference" scope
+)
+r = client.chat.completions.create(
+    model="${id}",
+    messages=[{"role": "user", "content": "Hello"}],
+    max_tokens=512,
+)
+print(r.choices[0].message.content)`;
+  const js = `import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "${apiUrl}/v1/inference",
+  apiKey: "pt_live_...",            // a key with the "inference" scope
+});
+const r = await client.chat.completions.create({
+  model: "${id}",
+  messages: [{ role: "user", content: "Hello" }],
+  max_tokens: 512,
+});
+console.log(r.choices[0].message.content);`;
+  const curl = `curl ${apiUrl}/v1/inference/chat/completions \\
+  -H "Authorization: Bearer $PT_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${id}","messages":[{"role":"user","content":"Hello"}],"max_tokens":512}'`;
+  const dot = status === 'online' ? 'bg-emerald-500' : status === 'offline' ? 'bg-red-500' : 'bg-zinc-600';
+  const tab = (k, label) => h('button', {
+    onClick: () => setExample(k),
+    className: 'px-2 py-0.5 text-[11px] uppercase tracking-wider transition ' +
+      (example === k ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
+  }, label);
+  return h('div', { className: 'max-w-3xl space-y-4' },
+    h('div', { className: 'frame p-4 flex items-center justify-between' },
+      h('div', { className: 'flex items-center gap-2.5 min-w-0' },
+        h('span', { className: 'w-2 h-2 rounded-full shrink-0 ' + dot }),
+        h('span', { className: 'text-[14px] text-zinc-100' }, 'GLM-5.3-Flash'),
+        h('code', { className: 'text-[11px] text-zinc-500 truncate' }, id),
+      ),
+      h('div', { className: 'text-[11px] text-zinc-500 shrink-0' },
+        status === 'online' ? ((ctx ? Math.round(ctx / 1024) + 'k context · ' : '') + 'OpenAI-compatible') : status),
+    ),
+    h('div', { className: 'frame p-4' },
+      h('div', { className: 'flex items-center justify-between mb-2' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Quickstart'),
+        h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
+          tab('py', 'python'), tab('js', 'js / ts'), tab('curl', 'curl')),
+      ),
+      h(CodeBlock, { code: example === 'py' ? py : example === 'js' ? js : curl, lang: example === 'py' ? 'python' : example }),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+        'Needs a key with the ', h('code', { className: 'text-zinc-400' }, 'inference'), ' scope — create one in ',
+        h('a', { href: '#apikeys', className: 'text-zinc-400 hover:text-zinc-200' }, 'API Keys'),
+        '. Token usage shows in ',
+        h('a', { href: '#billing', className: 'text-zinc-400 hover:text-zinc-200' }, 'Billing'), '.'),
+    ),
+  );
+}
+
 // Drop-in panel shown right after a fresh API key is minted. Combines the
 // raw token (must copy NOW), the public API URL, and ready-to-paste curl +
 // JS examples so the user goes from "click create" → "first API call works"
@@ -855,6 +933,15 @@ const Ico = {
     h('path', { d: 'M15 8h-5' }),
     h('path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }),
     h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }),
+  ]),
+  // cpu (Lucide "Cpu") — Inference
+  inference: () => _icoSvg([
+    h('rect', { width: 16, height: 16, x: 4, y: 4, rx: 2 }),
+    h('rect', { width: 6, height: 6, x: 9, y: 9, rx: 1 }),
+    h('path', { d: 'M15 2v2' }), h('path', { d: 'M15 20v2' }),
+    h('path', { d: 'M2 15h2' }), h('path', { d: 'M2 9h2' }),
+    h('path', { d: 'M20 15h2' }), h('path', { d: 'M20 9h2' }),
+    h('path', { d: 'M9 2v2' }), h('path', { d: 'M9 20v2' }),
   ]),
 };
 
@@ -1586,6 +1673,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // a deployment with the runtime off still advertised the tab and every
     // create behind it answered 501 runtime_not_enabled.
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
+    // LLM inference (flags.inference_enabled → me.features.inferenceEnabled). Its
+    // own section so it reads as a distinct capability; hidden entirely when off.
+    ...(me?.features?.inferenceEnabled ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -8908,6 +8998,7 @@ const TAB_META = {
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
+  inference:    ['Inference',    'Run GLM-5.3 over an OpenAI-compatible API.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
@@ -9477,6 +9568,17 @@ function App() {
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Volumes are not enabled for this organization.');
     } else {
       body = h(VolumesTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, IconBtn, Drawer, Modal } });
+    }
+  }
+  else if (tab === 'inference') {
+    // Flag-gated like #apps/#workers/#volumes, same pre-probe `!me` guard.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.inferenceEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Inference is not enabled for this organization.');
+    } else {
+      body = h(Inference, { api, authedAt });
     }
   }
   else if (tab === 'cluster')   {

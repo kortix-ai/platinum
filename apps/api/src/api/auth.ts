@@ -218,6 +218,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // runtime_not_enabled, which reads as a broken product rather than an
       // unreleased one. No per-org override: the refusal has none either.
       cellRuntimeEnabled: cfgBool(K.CELL_RUNTIME),
+      // LLM inference proxy (flags.inference_enabled) — gates the dashboard
+      // Inference tab. Same cfgBool the /v1/inference namespace 404s behind, so
+      // the tab and the route cannot disagree.
+      inferenceEnabled: cfgBool(K.INFERENCE_ENABLED),
     };
     // Org-creation allowance, so the sidebar can disable "+ Create organization"
     // BEFORE the click instead of letting the user name an org and then eat a
