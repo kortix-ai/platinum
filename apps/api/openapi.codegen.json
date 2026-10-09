@@ -4876,6 +4876,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written."
           }
         ],
         "requestBody": {
@@ -4927,6 +4936,16 @@
             "description": "Unauthorized"
           },
           "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "412": {
             "description": "OK",
             "content": {
               "application/json": {

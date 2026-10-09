@@ -12,7 +12,7 @@ import { newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
-import { headKey, waitUntil } from './events';
+import { headKey, waitUntil, waitVol } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
 
@@ -60,9 +60,9 @@ export async function awaitMerge(volumeId: string, jobId: string, commitId: stri
  * the gateway build the image, CAS it onto the head, and wait for a merge when
  * the head moved underneath.
  */
-async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string; uploadIntent?: boolean }, adding = 0): Promise<CommitResultApi & { extra: MutationResult }> {
+async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecord, commitId: string) => Promise<MutationResult>, preset?: { base: CommitRecord; commitId: string; uploadIntent?: boolean }, adding = 0, onHead?: CommitRecord): Promise<CommitResultApi & { extra: MutationResult }> {
   const t0 = Date.now();
-  const base = preset?.base ?? await headOf(vol);
+  const base = preset?.base ?? onHead ?? await headOf(vol);
   const commitId = preset?.commitId ?? newCommitId();
   const gw = await ensureGateway(vol);
   // An upload commit was budgeted (and its intent opened) when it was
@@ -82,15 +82,23 @@ async function mutate(vol: VolumeRecord, author: Author, run: (base: CommitRecor
   });
   if (res.commit.imageSha === base.imageSha && res.commit.indexSha === base.indexSha) {
     await finishIntent(intent.intentId, 'released').catch(() => {});
+    // On a head that moved, "nothing changed" is only true of the base.
+    if (onHead && (await headOf(vol)).id !== base.id) throw headMoved(vol);
     return out({ commit_id: base.id, outcome: 'noop', head_commit_id: vol.headCommitId ?? base.id });
   }
-  const sub = await submitCommit({
-    volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, intentId: intent.intentId,
-    requireActiveIntent: preset?.uploadIntent === true,
-    imageSha: res.commit.imageSha, indexSha: res.commit.indexSha, sizeBytes: Number(res.commit.sizeBytes),
-    logicalBytes: Number(res.logicalBytes ?? 0), fileCount: Number(res.fileCount ?? 0), stats: res.stats ?? {},
-    authorKind: author.kind, authorId: author.id, headKind: 'api',
-  });
+  let sub: Awaited<ReturnType<typeof submitCommit>>;
+  try {
+    sub = await submitCommit({
+      volumeId: vol.id, commitId: res.commit.commitId || commitId, baseCommitId: base.id, intentId: intent.intentId,
+      requireActiveIntent: preset?.uploadIntent === true, requireHead: onHead !== undefined,
+      imageSha: res.commit.imageSha, indexSha: res.commit.indexSha, sizeBytes: Number(res.commit.sizeBytes),
+      logicalBytes: Number(res.logicalBytes ?? 0), fileCount: Number(res.fileCount ?? 0), stats: res.stats ?? {},
+      authorKind: author.kind, authorId: author.id, headKind: 'api',
+    });
+  } catch (e) {
+    if (onHead) await finishIntent(intent.intentId, 'released').catch(() => {});
+    throw e;
+  }
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
   const overwrittenCount = Math.max(overwritten.length, Number(res.overwrittenCount ?? 0));
   console.log(`[perf] vol mutate ${vol.id} ${sub.outcome} prep=${tPrep}ms gateway=${tRun - tPrep}ms submit=${Date.now() - t0 - tRun}ms total=${Date.now() - t0}ms`);
@@ -151,12 +159,66 @@ export function contentResponse(upstream: Response, headers: Headers): Response 
 
 // ── mutations ─────────────────────────────────────────────────────────────
 
-export function writeFile(vol: VolumeRecord, author: Author, path: string, body: ReadableStream<Uint8Array> | Uint8Array, opts: { overwrite: boolean; mode: number; contentLength?: number }) {
-  return mutate(vol, author, (base, commitId) => gatewayCall(vol, 'PUT', 'write', {
+const headMoved = (vol: VolumeRecord) => new VolConflict(409, 'head_moved', 'the volume head moved', { head_commit_id: vol.headCommitId });
+const isHeadMoved = (e: unknown) => e instanceof VolConflict && e.code === 'head_moved';
+
+/** Rounds a conditional write takes when other paths keep moving the head. */
+export const IF_MATCH_ROUNDS = 5;
+
+/** The file's version (its read ETag) at a commit; null when nothing is there. */
+async function versionAt(vol: VolumeRecord, at: CommitRecord, path: string): Promise<string | null> {
+  try {
+    return (await statFile(vol, at, path)).version ?? null;
+  } catch (e) {
+    if (e instanceof GatewayError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+/** An If-Match value as the version it names: quotes and W/ dropped; '*' is any existing file. */
+export function ifMatchVersions(raw: string): string[] {
+  return raw.split(',').map((t) => t.trim().replace(/^W\//, '').replace(/^"|"$/g, '')).filter(Boolean);
+}
+
+/**
+ * Write one file. With `ifMatch` the write happens only while the file is at
+ * that version: the version is checked at a base, the write is built on that
+ * base, and the commit must land on the head as that base (submitCommit
+ * requireHead, under the volume row lock). Two writes from the same version
+ * cannot both land: the second one's base is no longer the head, and on the
+ * new head its version no longer matches (412). A head moved by other paths
+ * retries on the new head; a streamed body cannot be sent twice, so it is
+ * refused rather than retried.
+ */
+export async function writeFile(vol: VolumeRecord, author: Author, path: string, body: ReadableStream<Uint8Array> | Uint8Array, opts: { overwrite: boolean; mode: number; contentLength?: number; ifMatch?: string }) {
+  const put = (base: CommitRecord, commitId: string) => gatewayCall(vol, 'PUT', 'write', {
     query: { ...refQuery(refOf(base), 'base'), commitId, path: apiPath(path), overwrite: opts.overwrite ? '1' : '0', mode: String(opts.mode) },
     body, write: true, timeoutMs: 300_000,
     headers: opts.contentLength !== undefined ? { 'content-length': String(opts.contentLength) } : {},
-  }), undefined, writeReservation(vol, body, opts.contentLength));
+  });
+  const adding = writeReservation(vol, body, opts.contentLength);
+  if (opts.ifMatch === undefined) return mutate(vol, author, put, undefined, adding);
+  const want = ifMatchVersions(opts.ifMatch);
+  const rounds = body instanceof Uint8Array ? IF_MATCH_ROUNDS : 1;
+  for (let round = 1; ; round++) {
+    const base = await headOf(vol);
+    const current = await versionAt(vol, base, path);
+    if (!current || !(want.includes('*') || want.includes(current))) {
+      throw new VolConflict(412, 'precondition_failed', 'the file is not at the version If-Match names', { current_version: current });
+    }
+    try {
+      return await mutate(vol, author, put, undefined, adding, base);
+    } catch (e) {
+      if (!isHeadMoved(e)) throw e;
+      if (round >= rounds) {
+        if (rounds === 1) throw new VolConflict(412, 'precondition_failed', 'the volume changed while the file was written; read it again', { current_version: null });
+        throw new VolConflict(503, 'unavailable', 'the volume kept changing while the file was written', { retryable: true });
+      }
+      // A head that did not move is held by a merge on its way: wait for it
+      // to land rather than rebuild the write onto the same base.
+      if ((e as VolConflict).extra.head_commit_id === base.id) await waitVol(headKey(vol.id), 2000);
+    }
+  }
 }
 
 /**

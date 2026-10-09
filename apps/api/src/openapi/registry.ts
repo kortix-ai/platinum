@@ -1167,7 +1167,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/{v}/files/content': { '200': { type: 'string', format: 'binary' }, '206': { type: 'string', format: 'binary' } },
   'PUT /v1/volumes/{v}/files/content': {
     '201': { allOf: [ref('CommitResult'), { type: 'object', properties: { path: { type: 'string' }, size: { type: 'integer' }, version: { type: 'string' } } }] },
-    '409': ref('ApiError'), '413': ref('ApiError'),
+    '409': ref('ApiError'), '412': ref('ApiError'), '413': ref('ApiError'),
   },
   'POST /v1/volumes/{v}/files/upload': {
     '200': {
@@ -1293,4 +1293,5 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
+  'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
 };

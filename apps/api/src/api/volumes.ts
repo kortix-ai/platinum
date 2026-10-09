@@ -529,9 +529,14 @@ export const volumesRoute = new Hono<Env>()
     } else {
       body = c.req.raw.body ?? new Uint8Array();
     }
-    const r = await writeFile(vol, authorOf(auth), path, body, { overwrite: boolQ(c.req.query('overwrite'), true), mode, contentLength: len });
+    // If-Match: the write lands only while the file is at that version (its
+    // read ETag); otherwise 412 and nothing is written.
+    const ifMatch = c.req.header('if-match');
+    const r = await writeFile(vol, authorOf(auth), path, body, { overwrite: boolQ(c.req.query('overwrite'), true), mode, contentLength: len, ...(ifMatch !== undefined ? { ifMatch } : {}) });
     await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id, outcome: r.outcome } });
-    return c.json({ ...withoutExtra(r), path: `/${path}`, size: Number(r.extra.size ?? len ?? 0), version: r.extra.version ?? r.commit_id }, 201);
+    const version = r.extra.version ?? r.commit_id;
+    if (r.extra.version) c.header('ETag', `"${r.extra.version}"`);
+    return c.json({ ...withoutExtra(r), path: `/${path}`, size: Number(r.extra.size ?? len ?? 0), version }, 201);
   }))
 
   .post('/:v/files/upload', wrap(async (c) => {

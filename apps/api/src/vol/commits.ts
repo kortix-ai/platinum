@@ -101,6 +101,13 @@ export type SubmitArgs = {
    * concurrent cancel and commit cannot both succeed.
    */
   requireActiveIntent?: boolean;
+  /**
+   * The commit lands on the head as it was based, or not at all: a head that
+   * moved, or a merge still on its way, refuses it with 409 head_moved and
+   * records nothing. A conditional write (If-Match) checked the file at its
+   * base, so only a commit straight onto that base keeps the check true.
+   */
+  requireHead?: boolean;
   mountId?: string | null;
   sandboxId?: string | null;
   subPath?: string;
@@ -242,6 +249,9 @@ export async function submitCommit(args: SubmitArgs): Promise<SubmitResult> {
 
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
       throw new VolConflict(409, 'conflict', `base commit ${args.baseCommitId} is not a commit of this volume`);
+    }
+    if (args.requireHead && (vol.headCommitId !== args.baseCommitId || busy || subPath !== '')) {
+      throw new VolConflict(409, 'head_moved', 'the volume head moved past this commit\'s base', { head_commit_id: vol.headCommitId });
     }
     // A commit that carries removed copies is merged even when its image is
     // the base's, unless head is that base with nothing queued (head lacks

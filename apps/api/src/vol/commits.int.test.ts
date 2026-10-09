@@ -428,3 +428,24 @@ dbTest('concurrent writers on one base: one lands on head, the rest merge in one
   const [vol] = await pg`SELECT commit_seq FROM volumes WHERE id = ${v.id}`;
   expect(Number(vol!.commit_seq)).toBeGreaterThanOrEqual(3);
 });
+
+dbTest('two conditional writes from the same head: exactly one lands, the other records nothing', async () => {
+  const { submitCommit } = await import('./commits');
+  for (let i = 0; i < 8; i++) {
+    const v = await volume();
+    const a = newCommitId(), b = newCommitId();
+    const args = (id: string, img: string) => ({
+      volumeId: v.id, commitId: id, baseCommitId: v.head, requireHead: true,
+      imageSha: sha(img), indexSha: sha('f'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 1, authorKind: 'api_key' as const,
+    });
+    const [ra, rb] = await Promise.allSettled([submitCommit(args(a, '2')), submitCommit(args(b, '3'))]);
+    const won = [ra, rb].filter((r) => r.status === 'fulfilled');
+    const lost = [ra, rb].filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    expect(won).toHaveLength(1);
+    expect((won[0] as PromiseFulfilledResult<{ outcome: string }>).value.outcome).toBe('fast');
+    expect(lost[0]!.reason).toMatchObject({ status: 409, code: 'head_moved' });
+    // The loser left no side commit and no merge job: nothing can replay it over the winner.
+    expect(await pg`SELECT 1 FROM volume_commits WHERE id IN (${a}, ${b}) AND NOT on_head`).toHaveLength(0);
+    expect(await pg`SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${v.id}`).toHaveLength(0);
+  }
+});
