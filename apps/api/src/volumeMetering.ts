@@ -13,6 +13,12 @@
  * of the retired engines bill nothing (migration 0112 ended their intervals).
  * The interval trigger (volume_billing_record) makes that choice; this module
  * only settles intervals into daily receipts and debits.
+ *
+ * The receipts are REGIONAL; the money is not. credit_ledger and
+ * billing_usage_period_org are global tables (db/ownership.ts), which a regional
+ * database holds as read-only copies, so the debit and the period accrual leave
+ * the settlement as billing_settlement_outbox rows committed with the receipts
+ * and are shipped home by billingSettlementShip, like every other meter's.
  */
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -20,7 +26,8 @@ import { db } from './db/client';
 import { lockBillingConfig, REGISTRY, configValidationError } from './config';
 import { billingEnforcedFor } from './billingGate';
 import { ledgerDedupReady } from './billingGuard';
-import { useCredits } from './credits';
+import { recordSettlementRows, shipKeys, type SettlementRow } from './billingSettlementShip';
+import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
 export type VolumeBillingKind = 'volume' | 'volume_snapshot';
 type Settings = Record<string, unknown>;
@@ -126,8 +133,9 @@ async function enrollExisting(limit: number): Promise<void> {
 export type VolumeBillingSample = { intervals: number; usageMicros: number; debitedMicros: number; deferred: number };
 
 /** Suitable for the leader billing loop. Concurrent or replayed invocations are
- *  fenced by one advisory transaction lock, and a failed debit rolls the whole
- *  settlement back, so a receipt never outlives the debit that paid for it.
+ *  fenced by one advisory transaction lock. A receipt commits together with the
+ *  outbox rows that pay for it, so it never outlives its debit: the debit is
+ *  shipped right after the commit, or by the region's shipper loop.
  *  At most one day per selected interval is settled per invocation. */
 export async function sampleVolumeBilling(
   opts: { now?: Date; limit?: number } = {},
@@ -136,12 +144,12 @@ export async function sampleVolumeBilling(
   const result: VolumeBillingSample = { intervals: 0, usageMicros: 0, debitedMicros: 0, deferred: 0 };
   await enrollExisting(limit);
   const guardsReady = await ledgerDedupReady();
-  return db.transaction(async (tx) => {
+  const settled = await db.transaction(async (tx) => {
     // Preserve lock ordering with admin changes to billing.write_mode.
     const billing = await lockBillingConfig(tx, 'shared');
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${LOCK}))`);
     const epochs = await tx.execute(sql`SELECT id::text,effective_at,settings FROM volume_billing_config_epochs ORDER BY effective_at,id`) as unknown as Epoch[];
-    if (billing?.mode === 'disabled' || !epochs.length || !enabled(epochs[epochs.length - 1]!.settings)) return result;
+    if (billing?.mode === 'disabled' || !epochs.length || !enabled(epochs[epochs.length - 1]!.settings)) return { result, keys: [] as string[] };
     const [{ at }] = await tx.execute(sql`SELECT date_trunc('milliseconds',clock_timestamp()) AS at`) as any[];
     const end = opts.now ? opts.now.getTime() : ms(at);
     if (!Number.isFinite(end)) throw new Error('Invalid volume settlement time');
@@ -159,6 +167,7 @@ export async function sampleVolumeBilling(
       ORDER BY last_attempt_at,settled_through,id LIMIT ${limit} FOR UPDATE
     `) as unknown as Interval[];
     const amounts = new Map<string, { org: string; period: string; accrued: number; debit: number }>();
+    const owed: SettlementRow[] = [];
     const enforceCache = new Map<string, boolean>();
     const batch = ulid();
     for (const row of rows) {
@@ -240,15 +249,22 @@ export async function sampleVolumeBilling(
       result.intervals++;
     }
     for (const amount of [...amounts.values()].sort((a, b) => a.org.localeCompare(b.org) || a.period.localeCompare(b.period))) {
-      if (amount.debit > 0) {
-        if (!guardsReady) throw new Error('Volume debit deferred: credit ledger uniqueness guard unavailable');
-        const debit = await useCredits({ orgId: amount.org, amountMicros: amount.debit,
-          idempotencyKey: `volume-storage:${batch}:${amount.org}:${amount.period}`,
-          description: 'Volume storage usage', metadata: { meter: 'volume_storage', period: amount.period }, tx });
-        if (!debit.applied) throw new Error('Volume debit unexpectedly deduplicated; settlement rolled back');
-      }
+      if (amount.debit > 0 && !guardsReady) throw new Error('Volume debit deferred: credit ledger uniqueness guard unavailable');
+      // The debit key is the ledger idempotency key the in-place debit used.
+      // The region is stamped so each region's reconcile matches its own
+      // receipts (billingReconcile.ts).
+      const key = `volume-storage:${batch}:${amount.org}:${amount.period}`;
+      // Accrual first: shipKeys stops at the first failure, so a debit never
+      // lands without the accrual it pays for. settles: 0 keeps settle_count
+      // the sandbox meters' own.
+      owed.push({ key: `${key}#org`, kind: 'volume', target: 'org', orgId: amount.org,
+        periodStart: amount.period, micros: amount.accrued, settles: 0 });
+      owed.push({ key, kind: 'volume', target: 'debit', orgId: amount.org, periodStart: amount.period,
+        micros: amount.debit, metadata: { meter: 'volume_storage', period: amount.period, region: PT_REGION || PT_HOME_REGION } });
       result.usageMicros += amount.accrued; result.debitedMicros += amount.debit;
     }
-    return result;
+    return { result, keys: await recordSettlementRows(tx, owed) };
   });
+  if (settled.keys.length) await shipKeys(settled.keys);
+  return settled.result;
 }
