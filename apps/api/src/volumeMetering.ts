@@ -36,6 +36,8 @@ type Interval = {
   id: string; org_id: string; resource_id: string; resource_kind: VolumeBillingKind;
   billable_bytes: string; started_at: Date | string; ended_at: Date | string | null;
   settled_through: Date | string;
+  /** The member the volume is attributed to (volumes.created_by); NULL bills the org alone. */
+  created_by?: string | null;
 };
 
 const ms = (v: Date | string) => new Date(v).getTime();
@@ -162,11 +164,15 @@ export async function sampleVolumeBilling(
       if (volumeBillingSettingsError(epochs[i]!.settings)) epochs[i] = { ...epochs[i]!, settings: { 'flags.bill_volumes': false } };
     }
     const rows = await tx.execute(sql`
-      SELECT id::text,org_id,resource_id,resource_kind,billable_bytes::text,started_at,ended_at,settled_through
-      FROM volume_billing_intervals WHERE settled_through < ${new Date(end).toISOString()}::timestamptz
-      ORDER BY last_attempt_at,settled_through,id LIMIT ${limit} FOR UPDATE
+      SELECT i.id::text,i.org_id,i.resource_id,i.resource_kind,i.billable_bytes::text,i.started_at,i.ended_at,i.settled_through,
+             (SELECT v.created_by FROM volumes v WHERE i.source_kind = 'volumes' AND v.id = i.resource_id) AS created_by
+      FROM volume_billing_intervals i WHERE i.settled_through < ${new Date(end).toISOString()}::timestamptz
+      ORDER BY i.last_attempt_at,i.settled_through,i.id LIMIT ${limit} FOR UPDATE OF i
     `) as unknown as Interval[];
     const amounts = new Map<string, { org: string; period: string; accrued: number; debit: number }>();
+    // The same accruals split by the member each volume is attributed to, for
+    // that member's period total (per-member caps). The org wallet still pays.
+    const userAmounts = new Map<string, { org: string; period: string; user: string; accrued: number }>();
     const owed: SettlementRow[] = [];
     const enforceCache = new Map<string, boolean>();
     const batch = ulid();
@@ -241,6 +247,12 @@ export async function sampleVolumeBilling(
         amount.accrued += Number(delta.accrued); amount.debit += Number(delta.debit);
         if (!Number.isSafeInteger(amount.accrued) || !Number.isSafeInteger(amount.debit)) throw new Error('Volume charge exceeds safe integer range');
         amounts.set(key, amount);
+        if (row.created_by) {
+          const ukey = `${key}:${row.created_by}`;
+          const u = userAmounts.get(ukey) ?? { org: row.org_id, period: amount.period, user: row.created_by, accrued: 0 };
+          u.accrued += Number(delta.accrued);
+          userAmounts.set(ukey, u);
+        }
       }
       await tx.execute(sql`UPDATE volume_billing_intervals SET settled_through=${new Date(through).toISOString()}::timestamptz WHERE id=${row.id}::bigint`);
       if (row.ended_at && through >= ms(row.ended_at)) {
@@ -259,6 +271,11 @@ export async function sampleVolumeBilling(
       // the sandbox meters' own.
       owed.push({ key: `${key}#org`, kind: 'volume', target: 'org', orgId: amount.org,
         periodStart: amount.period, micros: amount.accrued, settles: 0 });
+      for (const u of userAmounts.values()) {
+        if (u.org !== amount.org || u.period !== amount.period) continue;
+        owed.push({ key: `${key}#user:${u.user}`, kind: 'volume', target: 'user', orgId: u.org, userId: u.user,
+          periodStart: u.period, micros: u.accrued, settles: 0 });
+      }
       owed.push({ key, kind: 'volume', target: 'debit', orgId: amount.org, periodStart: amount.period,
         micros: amount.debit, metadata: { meter: 'volume_storage', period: amount.period, region: PT_REGION || PT_HOME_REGION } });
       result.usageMicros += amount.accrued; result.debitedMicros += amount.debit;

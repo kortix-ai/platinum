@@ -18,6 +18,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getUserSpendMicros } from './billing';
+import { volumeUserPeriodSpend, volumeUserPeriodSql } from './volumeMeteringUsage';
 import { usagePeriod } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
@@ -99,20 +100,24 @@ export function isUserOverLimit(orgId: string, userId: string, now = Date.now())
 // database metered for them and the global billing_usage_period_user, which
 // every region's settlement outbox writes while the accumulator sink is on.
 // The org-level counterpart, and why it is the larger, is
-// spendLimits.orgPeriodSpendMicros. Volumes carry no member, so there is no
-// volume side here.
+// spendLimits.orgPeriodSpendMicros. The volume side is the same pair for the
+// volumes this member created (volumes.created_by): this region's receipts
+// against volume_accrued_micros, each the larger on its own.
 export async function userPeriodSpendMicros(
   orgId: string, userId: string, periodStartMs: number, ex: Executor = db,
 ): Promise<number> {
-  const [local, rows] = await Promise.all([
+  const [local, localVolume, rows] = await Promise.all([
     getUserSpendMicros(orgId, userId, periodStartMs, ex),
+    volumeUserPeriodSpend(orgId, periodStartMs, ex, userId),
     ex.execute(sql`
-      SELECT accrued_micros FROM billing_usage_period_user
+      SELECT accrued_micros, volume_accrued_micros FROM billing_usage_period_user
        WHERE org_id = ${orgId} AND user_id = ${userId}
          AND period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
     `) as Promise<any[]>,
   ]);
-  return Math.round(Math.max(Number(local ?? 0), Number(rows[0]?.accrued_micros ?? 0)));
+  const g = rows[0];
+  return Math.round(Math.max(Number(local ?? 0), Number(g?.accrued_micros ?? 0))
+    + Math.max(localVolume.get(userId) ?? 0, Number(g?.volume_accrued_micros ?? 0)));
 }
 
 // Read a user's cap + their spend so far this period.
@@ -242,12 +247,21 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
            AND user_id IS NOT NULL
          GROUP BY user_id
       ), glob AS (
-        SELECT user_id, accrued_micros AS micros FROM billing_usage_period_user
+        SELECT user_id, accrued_micros AS micros, volume_accrued_micros AS vol_micros FROM billing_usage_period_user
          WHERE org_id = ${orgId} AND period_start = ${new Date(startMs).toISOString()}::timestamptz
+      ), vloc AS (
+        -- Volume receipts, by the member who created each volume. Per member,
+        -- the larger of these and glob.vol_micros, as userPeriodSpendMicros does.
+        ${volumeUserPeriodSql(orgId, startMs)}
+      ), sb AS (
+        SELECT COALESCE(loc.user_id, glob.user_id) AS user_id,
+               GREATEST(COALESCE(loc.micros, 0), COALESCE(glob.micros, 0)) AS micros,
+               COALESCE(glob.vol_micros, 0) AS vol_micros
+          FROM loc FULL JOIN glob ON glob.user_id = loc.user_id
       )
-      SELECT COALESCE(loc.user_id, glob.user_id) AS user_id,
-             GREATEST(COALESCE(loc.micros, 0), COALESCE(glob.micros, 0)) AS micros
-        FROM loc FULL JOIN glob ON glob.user_id = loc.user_id
+      SELECT COALESCE(sb.user_id, vloc.user_id) AS user_id,
+             COALESCE(sb.micros, 0) + GREATEST(COALESCE(vloc.micros, 0), COALESCE(sb.vol_micros, 0)) AS micros
+        FROM sb FULL JOIN vloc ON vloc.user_id = sb.user_id
     `) as Promise<any[]>,
   ]);
 

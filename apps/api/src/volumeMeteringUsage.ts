@@ -99,7 +99,8 @@ export async function getVolumeUsage(
 // what the sandbox meters report, so "spent", the usage chart, cost by resource
 // and the org spend limit all see volumes. METERED, like the sandbox rows those
 // readers sum: what was debited is the ledger's business, not the report's.
-// Volumes have no member attribution, so per-member caps never see them.
+// Per-member caps see a volume through the member who created it
+// (volumes.created_by); see volumeUserPeriodSpend.
 
 type Ex = { execute: (q: any) => Promise<any> };
 
@@ -129,6 +130,34 @@ export async function volumePeriodSpend(orgId: string, periodStartMs: number, ex
      WHERE org_id = ${orgId} AND usage_day >= ${from} AND usage_day < ${to}
      GROUP BY resource_kind
   `) as any[]);
+}
+
+/**
+ * volumePeriodSpend per member: each receipt attributed to the member who
+ * created its volume, over the same exact UTC month. One row per member with
+ * attributed spend; `userId` narrows it to one. Unattributed volumes (NULL
+ * created_by) count toward the org cap only.
+ */
+export async function volumeUserPeriodSpend(
+  orgId: string, periodStartMs: number, ex: Ex = db, userId?: string,
+): Promise<Map<string, number>> {
+  const rows = await ex.execute(volumeUserPeriodSql(orgId, periodStartMs, userId)) as any[];
+  return new Map(rows.map((r) => [r.user_id as string, Number(r.micros ?? 0)]));
+}
+
+/** The (user_id, micros) aggregate behind volumeUserPeriodSpend, for a caller that folds it into its own query. */
+export function volumeUserPeriodSql(orgId: string, periodStartMs: number, userId?: string): SQL {
+  const d = new Date(periodStartMs);
+  const from = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+  const to = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+  return sql`
+    SELECT v.created_by AS user_id, SUM(u.amount_micros)::float8 AS micros
+      FROM volume_billing_usage u
+      JOIN volumes v ON v.id = u.resource_id AND v.org_id = u.org_id
+     WHERE u.org_id = ${orgId} AND u.resource_kind = 'volume'
+       AND u.usage_day >= ${from} AND u.usage_day < ${to}
+       AND ${userId === undefined ? sql`v.created_by IS NOT NULL` : sql`v.created_by = ${userId}`}
+     GROUP BY v.created_by`;
 }
 
 /** Share of a receipt's settled span that lies at or after `from`. */

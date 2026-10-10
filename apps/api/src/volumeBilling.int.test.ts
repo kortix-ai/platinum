@@ -172,13 +172,13 @@ async function billVolumes(): Promise<void> {
  * Meter and DEBIT a 2 GiB volume for two hours at $1 per GiB-hour, through the
  * real settlement. Returns the volume id and what its receipts metered.
  */
-async function meteredVolume(): Promise<{ vol: string; micros: number }> {
+async function meteredVolume(createdBy: string | null = null): Promise<{ vol: string; micros: number }> {
   const { sampleVolumeBilling } = await import('./volumeMetering');
   await billVolumes();
   const vol = `vol_vb_${RUN}_${VOLS.length}`;
   VOLS.push(vol);
-  await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes)
-            VALUES (${vol}, ${ORG}, ${'data-' + vol.slice(-12)}, 10, 'available', 'vol', 'vold', ${2 * GIB})`;
+  await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, created_by)
+            VALUES (${vol}, ${ORG}, ${'data-' + vol.slice(-12)}, 10, 'available', 'vol', 'vold', ${2 * GIB}, ${createdBy})`;
   // Settle two hours ahead rather than backdating: the meter never bills
   // before the epoch that turned it on.
   for (let i = 0; i < 3; i++) await sampleVolumeBilling({ now: new Date(Date.now() + 2 * HOUR) });
@@ -222,6 +222,39 @@ dbTest('volume spend counts in the org usage readers, the org spend limit and th
   const ledger = await getLedger(ORG, 10, { types: ['usage'] });
   expect(ledger.length).toBeGreaterThan(0);
   expect(ledger.every((r) => r.meter === 'volume_storage')).toBe(true);
+}, 60_000);
+
+dbTest('a volume\'s spend counts toward the member who created it, and trips that member\'s cap alone', async () => {
+  const { getUserLimit, getUserLimitsBulk, refreshUserOverLimit, isUserOverLimit, __resetUserSpendGate } = await import('./userSpendLimits');
+  const owner = `usr_vb_owner_${RUN}`, other = `usr_vb_other_${RUN}`;
+  const { vol } = await meteredVolume(owner);
+  const monthStart = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1);
+  const [inMonth] = await pg!`SELECT COALESCE(SUM(amount_micros), 0)::bigint AS m FROM volume_billing_usage
+                               WHERE resource_id = ${vol} AND usage_day >= ${new Date(monthStart).toISOString().slice(0, 10)}` as any[];
+  const owed = Number(inMonth.m);
+  expect(owed).toBeGreaterThan(0);
+  // Shipped to the member's period row too, on its own column.
+  const [g] = await pg!`SELECT accrued_micros::float8 AS a, volume_accrued_micros AS v FROM billing_usage_period_user
+                         WHERE org_id = ${ORG} AND user_id = ${owner}` as any[];
+  expect(Number(g.v)).toBe(owed);
+  expect(Number(g.a)).toBe(0);
+
+  expect((await getUserLimit(ORG, owner)).periodSpendMicros).toBe(owed);
+  expect((await getUserLimit(ORG, other)).periodSpendMicros).toBe(0);
+  const { byUser } = await getUserLimitsBulk(ORG);
+  expect(byUser.get(owner)?.periodSpendMicros).toBe(owed);
+  expect(byUser.has(other)).toBe(false);
+
+  __resetUserSpendGate();
+  for (const u of [owner, other]) {
+    await pg!`INSERT INTO user_spend_limits (org_id, user_id, usage_limit_micros, period_start, alerted_mask, updated_at)
+              VALUES (${ORG}, ${u}, ${owed}, ${new Date(monthStart).toISOString()}::timestamptz, 0, now())`;
+    await refreshUserOverLimit(ORG, u);
+  }
+  expect(isUserOverLimit(ORG, owner)).toBe(true);
+  expect(isUserOverLimit(ORG, other)).toBe(false);
+  __resetUserSpendGate();
+  await pg!`DELETE FROM user_spend_limits WHERE org_id = ${ORG}`;
 }, 60_000);
 
 dbTest('the reconciler matches volume debits to volume receipts, not to the sandbox period counter', async () => {

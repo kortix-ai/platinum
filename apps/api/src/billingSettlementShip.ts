@@ -14,7 +14,8 @@
 // A row has one TARGET: 'org' adds micros/settles to billing_usage_period_org
 // (a 'volume' row to its volume_accrued_micros instead, leaving the sandbox
 // counters the reconciler checks untouched),
-// 'user' to billing_usage_period_user, 'debit' takes micros out of the org's
+// 'user' to billing_usage_period_user (a 'volume' row likewise to its own
+// volume_accrued_micros), 'debit' takes micros out of the org's
 // credits under the row's key — which for a debit row IS the ledger
 // idempotency key the pre-outbox code used, byte for byte, so an interval in
 // flight at deploy still dedups against a ledger row the old code wrote.
@@ -152,6 +153,16 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
             SET accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
                 settle_count   = billing_usage_period_org.settle_count   + EXCLUDED.settle_count,
                 updated_at     = now()`);
+        return { applied: true, debitedMicros: 0 };
+      }
+      if (row.target === 'user' && row.kind === 'volume') {
+        if (!row.user_id) return { applied: true, debitedMicros: 0 };
+        await g.execute(sql`
+          INSERT INTO billing_usage_period_user (org_id, user_id, period_start, volume_accrued_micros)
+          VALUES (${row.org_id}, ${row.user_id}, ${row.period_start}::timestamptz, ${micros})
+          ON CONFLICT (org_id, user_id, period_start) DO UPDATE
+            SET volume_accrued_micros = billing_usage_period_user.volume_accrued_micros + EXCLUDED.volume_accrued_micros,
+                updated_at            = now()`);
         return { applied: true, debitedMicros: 0 };
       }
       if (row.target === 'user') {
