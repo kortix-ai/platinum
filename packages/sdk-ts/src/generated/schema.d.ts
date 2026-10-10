@@ -3487,7 +3487,10 @@ export interface operations {
                 overwrite?: boolean;
                 mode?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written. */
+                "If-Match"?: string;
+            };
             path: {
                 v: string;
             };
@@ -3521,6 +3524,15 @@ export interface operations {
             };
             /** @description OK */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };
