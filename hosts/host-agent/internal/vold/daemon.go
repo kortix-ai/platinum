@@ -88,7 +88,10 @@ type Daemon struct {
 	// commitUploads counts commits in their upload wave; the write-behind
 	// stays out of their way meanwhile.
 	commitUploads atomic.Int64
-	wb            *writeBehind
+	// devNearLimit is set while the host's ublk devices are near the cap
+	// (checkDeviceHeadroom), so the page fires once per crossing.
+	devNearLimit atomic.Bool
+	wb           *writeBehind
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -688,6 +691,7 @@ func (m *Mount) startDevice(recover bool) error {
 	if dev == nil {
 		dev, err = ublk.Create(ublk.Config{DevID: -1, Queues: m.d.cfg.Queues, Depth: m.d.cfg.Depth, MaxIO: m.d.cfg.MaxIO,
 			Size: size, ReadOnly: !m.st.writable(), Recovery: true}, m.handle)
+		m.d.checkDeviceHeadroom()
 		if err != nil {
 			return err
 		}
@@ -709,6 +713,25 @@ func (m *Mount) startDevice(recover bool) error {
 		return err
 	}
 	return m.ensureNode()
+}
+
+// checkDeviceHeadroom pages once when the host's ublk devices pass
+// ublk.NearLimitPct of the driver's cap, and re-arms once they drop back:
+// past the cap every new mount on the host fails.
+func (d *Daemon) checkDeviceHeadroom() {
+	n, limit, near := ublk.NearLimit()
+	if !near {
+		if limit > 0 {
+			d.devNearLimit.Store(false)
+		}
+		return
+	}
+	if d.devNearLimit.Swap(true) {
+		return
+	}
+	d.alert("vold.ublk_devices_near_limit",
+		fmt.Errorf("host has %d of its %d ublk devices; past the cap every volume mount on it fails", n, limit),
+		map[string]string{"devices": fmt.Sprint(n), "limit": fmt.Sprint(limit)})
 }
 
 // deviceDeleteWait bounds deleting a device the mount is replacing.

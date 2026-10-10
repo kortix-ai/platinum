@@ -214,6 +214,11 @@ func runVoldChild() {
 	if err := exec.Command("modprobe", "ublk_drv").Run(); err != nil && !ublk.Available() {
 		log.Printf("[vold] modprobe ublk_drv: %v", err)
 	}
+	if n, err := ublk.EnsureLimit(ublk.DeviceCap); err != nil {
+		log.Printf("[vold] ublk device cap: %v (cap in force %d)", err, n)
+	} else {
+		log.Printf("[vold] ublk device cap %d", n)
+	}
 	cfg := vold.Config{
 		DataDir:     volDataDir(),
 		L1Dir:       filepath.Join(dataRoot, "vol-blocks"),

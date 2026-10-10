@@ -351,6 +351,12 @@ func Create(cfg Config, h Handler) (*Device, error) {
 	info := DevInfo{NrHwQueues: uint16(cfg.Queues), QueueDepth: uint16(cfg.Depth), MaxIOBufBytes: uint32(cfg.MaxIO), DevID: devID, SrvPid: -1, Flags: flags}
 	if err := c.cmd(iowrCtrl(cmdAddDev), ctrlCmd{DevID: devID, QueueID: 0xffff, Len: 64, Addr: uint64(uintptr(unsafe.Pointer(&info)))}); err != nil {
 		c.close()
+		if errors.Is(err, syscall.EACCES) {
+			// The kernel's answer once the host holds ublks_max devices.
+			if n, lerr := Limit(); lerr == nil {
+				return nil, fmt.Errorf("ADD_DEV: host is at its ublk device limit (%d): %w", n, err)
+			}
+		}
 		return nil, fmt.Errorf("ADD_DEV: %w", err)
 	}
 	runtime.KeepAlive(&info)
