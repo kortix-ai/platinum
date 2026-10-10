@@ -1321,6 +1321,12 @@ export const volumes = pgTable('volumes', {
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.
   syncMode: text('sync_mode').notNull().default('git'),
+  // The member a volume's storage spend is attributed to for per-member caps
+  // (userSpendLimits.ts); the org wallet still pays. Set once at create from
+  // auth.userId; a sandbox's own root volume carries the sandbox's creator.
+  // Nullable like sandboxes.created_by: NULL (system callers, rows from before
+  // the column) counts toward the org cap only.
+  createdBy: text('created_by'),
   updatedAt: timestamp('updated_at', { withTimezone: true }),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
@@ -3565,6 +3571,10 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
   periodStart:   timestamp('period_start', { withTimezone: true }).notNull(),
   accruedMicros: numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
   settleCount:   bigint('settle_count', { mode: 'number' }).notNull().default(0),
+  // Storage of the volumes this member created (volumes.created_by), metered
+  // in ANY region and shipped by the settlement outbox. Its own column, as on
+  // billing_usage_period_org, so accrued_micros stays the sandbox meters'.
+  volumeAccruedMicros: bigint('volume_accrued_micros', { mode: 'number' }).notNull().default(0),
   updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.userId, t.periodStart] }),
