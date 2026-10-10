@@ -75,6 +75,11 @@ const EXEMPT: Record<string, string> = {
   // mutates nothing; a row per recovery batch would bury the log for a
   // credentialless read the host could equally have made 256 times as a GET.
   'hosts.ts:POST:/:id/egress-policies': 'machine channel — read-only batch fetch, mutates nothing',
+  // The host edge's direct-tcp poll, every few seconds per host (directTcp.ts).
+  // It reads the host's own bindings and records only what the CP ingress records
+  // per connection (activity, one metered request per opened connection), neither
+  // of which the CP path audits either.
+  'hosts.ts:POST:/:id/tcp-bindings': 'machine channel — the edge polls its direct tcp bindings; records activity + request counts only',
 
   // ── Per-operation data-plane I/O inside a sandbox. A busy box does thousands
   // of file ops; auditing each would bury the control-plane events. This is the
