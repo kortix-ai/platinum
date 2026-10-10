@@ -112,35 +112,68 @@ function passHeaders(h: Headers): Headers {
   return out;
 }
 
-// Tee an SSE body, enqueueing every chunk untouched while scanning complete
-// `data:` lines for the final one carrying `usage` (OpenAI/TabbyAPI put it on
-// the last chunk before [DONE], and only when the client set
-// stream_options.include_usage — absent that there is simply nothing to meter).
-function sniffUsageStream(body: ReadableStream<Uint8Array>,
+// Ask upstream for the usage chunk on every streamed completion. Without
+// stream_options.include_usage an OpenAI-compatible server sends no token
+// counts at all, so a client that never set it was served unmetered. Returns
+// the body to forward and whether the client asked for usage itself (if not,
+// the usage-only chunk is removed from its stream again).
+function requestStreamUsage(raw: ArrayBuffer | undefined): { body: ArrayBuffer | string | undefined; stripUsage: boolean } {
+  if (!raw || raw.byteLength === 0) return { body: raw, stripUsage: false };
+  let j: any;
+  try { j = JSON.parse(new TextDecoder().decode(raw)); } catch { return { body: raw, stripUsage: false }; }
+  if (!j || typeof j !== 'object' || Array.isArray(j) || j.stream !== true) return { body: raw, stripUsage: false };
+  const opts = j.stream_options;
+  if (opts && typeof opts === 'object' && opts.include_usage === true) return { body: raw, stripUsage: false };
+  j.stream_options = { ...(opts && typeof opts === 'object' ? opts : {}), include_usage: true };
+  return { body: JSON.stringify(j), stripUsage: true };
+}
+
+// Pass an SSE body through, scanning each complete event for the final one
+// carrying `usage` (OpenAI/TabbyAPI put it on the last chunk before [DONE]).
+// Events are forwarded byte for byte; with `stripUsage` the usage-only event
+// (empty `choices`) that include_usage adds is dropped, so a client that did
+// not ask for it sees the stream it would have got without the injection.
+function sniffUsageStream(body: ReadableStream<Uint8Array>, stripUsage: boolean,
   onUsage: (usage: unknown, model: string | null) => void): ReadableStream<Uint8Array> {
   const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  const SEP = /\r?\n\r?\n/;
   let tail = '';
   let usage: unknown = null;
   let model: string | null = null;
+  // One SSE event's data lines → [usage-only?]. Notes usage/model as a side effect.
+  const scan = (event: string): boolean => {
+    const data = event.split(/\r?\n/).filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trim()).join('\n');
+    if (!data || data === '[DONE]') return false;
+    try {
+      const j = JSON.parse(data) as { usage?: unknown; model?: string; choices?: unknown };
+      if (j?.usage) usage = j.usage;
+      if (j?.model) model = j.model;
+      return !!j?.usage && Array.isArray(j.choices) && j.choices.length === 0;
+    } catch { return false; /* a non-JSON data line — ignore */ }
+  };
   return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, ctrl) {
-      ctrl.enqueue(chunk);
+      if (!stripUsage) ctrl.enqueue(chunk);
       tail += dec.decode(chunk, { stream: true });
-      let nl: number;
-      while ((nl = tail.indexOf('\n')) >= 0) {
-        const line = tail.slice(0, nl).trim();
-        tail = tail.slice(nl + 1);
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        try {
-          const j = JSON.parse(payload) as { usage?: unknown; model?: string };
-          if (j?.usage) usage = j.usage;
-          if (j?.model) model = j.model;
-        } catch { /* a partial or non-JSON data line — ignore */ }
+      let m: RegExpExecArray | null;
+      while ((m = SEP.exec(tail))) {
+        const event = tail.slice(0, m.index);
+        const whole = tail.slice(0, m.index + m[0].length);
+        tail = tail.slice(m.index + m[0].length);
+        const usageOnly = scan(event);
+        if (stripUsage && !usageOnly) ctrl.enqueue(enc.encode(whole));
       }
     },
-    flush() { if (usage) onUsage(usage, model); },
+    flush(ctrl) {
+      tail += dec.decode();
+      if (tail) {
+        const usageOnly = scan(tail);
+        if (stripUsage && !usageOnly) ctrl.enqueue(enc.encode(tail));
+      }
+      if (usage) onUsage(usage, model);
+    },
   }));
 }
 
@@ -161,7 +194,8 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (upstreamToken()) headers.set('authorization', `Bearer ${upstreamToken()}`);
 
     const method = c.req.method;
-    const body = method === 'GET' || method === 'HEAD' ? undefined : await c.req.raw.arrayBuffer();
+    const { body, stripUsage } = requestStreamUsage(
+      method === 'GET' || method === 'HEAD' ? undefined : await c.req.raw.arrayBuffer());
 
     let upstream: Response;
     try {
@@ -185,7 +219,7 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return new Response(text, { status: upstream.status, headers: passHeaders(upstream.headers) });
     }
 
-    // Streamed SSE: pass through, metering the final usage chunk if present.
-    const metered = sniffUsageStream(upstream.body, (usage, mdl) => meterInBackground(orgId, userId, mdl, usage));
+    // Streamed SSE: pass through, metering the final usage chunk.
+    const metered = sniffUsageStream(upstream.body, stripUsage, (usage, mdl) => meterInBackground(orgId, userId, mdl, usage));
     return new Response(metered, { status: upstream.status, headers: passHeaders(upstream.headers) });
   });
