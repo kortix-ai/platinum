@@ -394,8 +394,8 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   'pricing.requests_micros': 0,
   // LLM inference, per token (input and output priced separately, as providers
   // do). 0 = free until priced, exactly like requests. At 0 the billing_events
-  // rows the proxy writes are recorded but financially inert; set a price only
-  // once the credit debit is wired (v0 records usage, it does not draw down).
+  // rows the proxy writes are recorded but financially inert; a non-zero price
+  // accrues and debits through the settlement outbox (api/inference.ts).
   'pricing.input_tokens_micros': 0,
   'pricing.output_tokens_micros': 0,
   // Finance panel model only; never billed.

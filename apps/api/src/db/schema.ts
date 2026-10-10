@@ -4341,7 +4341,7 @@ export const auditOutbox = pgTable('audit_outbox', {
 export const billingSettlementOutbox = pgTable('billing_settlement_outbox', {
   /** Unique per row. A debit row's key IS the ledger idempotency key, unchanged from the pre-outbox code. */
   key:         text('key').primaryKey(),
-  /** Which writer produced it: 'flush' | 'sampler' | 'requests'. */
+  /** Which writer produced it: 'flush' | 'sampler' | 'requests' | 'volume' | 'inference'. */
   kind:        text('kind').notNull(),
   /** What the global side applies: 'org' (period_org accrual) | 'user' (period_user accrual) | 'debit' (credit_ledger). */
   target:      text('target').notNull(),

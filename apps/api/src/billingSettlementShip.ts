@@ -40,7 +40,7 @@ import { useCredits } from './credits';
 import { cfgNumber, K } from './config';
 
 export type SettlementTarget = 'org' | 'user' | 'debit';
-export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume';
+export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference';
 
 export type SettlementRow = {
   key: string;
@@ -171,6 +171,7 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
         amountMicros: micros,
         idempotencyKey: row.key,
         description: row.kind === 'requests' ? 'sandbox requests'
+          : row.kind === 'inference' ? 'inference tokens'
           : row.kind === 'volume' ? 'Volume storage usage' : 'sandbox usage',
         metadata: row.metadata ?? undefined,
         tx: g,

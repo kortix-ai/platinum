@@ -1,0 +1,102 @@
+// Inference tokens are metered in every write mode but 'disabled'. Under
+// 'accumulators' the uptime row sink is off, and the proxy used to gate its
+// token rows on that sink, so every token was dropped. Driven end to end:
+// a fake OpenAI-compatible upstream, the real route, the real usage reader.
+import { afterAll, beforeAll, expect } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { K, setConfig, loadConfig, __setPolicyForTest, __resetPolicyForTest } from '../config';
+import { getOrgUsage } from '../billing';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { cleanupOrg, makeCreditAccount, makeOrg } from '../test/factories';
+import { inferenceRoute } from './inference';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let org = '';
+let snapshot: any[] = [];
+let upstream: ReturnType<typeof Bun.serve> | null = null;
+let seenStreamOptions: unknown = undefined;
+const usage = { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 };
+
+const app = new Hono<{ Variables: { auth: any } }>()
+  .use('*', async (c, next) => { c.set('auth', { orgId: org, userId: null, role: 'member' }); await next(); })
+  .route('/v1/inference', inferenceRoute);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  snapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at FROM app_config
+                       WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED})`;
+  org = await makeOrg(pg);
+  await makeCreditAccount(pg, org, 1_000_000);
+  await setConfig(K.BILLING_ENFORCED, false, 'inference.int');
+  // 'accumulators' is refused by setConfig without a cutover; write the row the
+  // way a fleet already on that mode has it.
+  await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+           VALUES (${K.BILLING_WRITE_MODE}, ${pg.json('accumulators' as any)}, 'inference.int', now())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  await loadConfig();
+  __setPolicyForTest(K.INPUT_TOKENS_PRICE, 3);
+  __setPolicyForTest(K.OUTPUT_TOKENS_PRICE, 5);
+  upstream = Bun.serve({ port: 0, async fetch(req) {
+    const body = await req.json() as any;
+    if (!body.stream) return Response.json({ model: 'm', choices: [{ message: { content: 'hi' } }], usage });
+    seenStreamOptions = body.stream_options;
+    const sse = [
+      `data: ${JSON.stringify({ model: 'm', choices: [{ delta: { content: 'hi' } }], usage: null })}\n\n`,
+      // the usage-only chunk include_usage adds
+      `data: ${JSON.stringify({ model: 'm', choices: [], usage })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    return new Response(sse, { headers: { 'content-type': 'text/event-stream' } });
+  } });
+  process.env.PT_INFERENCE_UPSTREAM_URL = `http://127.0.0.1:${upstream.port}`;
+});
+afterAll(async () => {
+  upstream?.stop(true);
+  delete process.env.PT_INFERENCE_UPSTREAM_URL;
+  if (!pg) return;
+  __resetPolicyForTest();
+  await cleanupOrg(pg, org);
+  await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_WRITE_MODE}, ${K.BILLING_ENFORCED})`;
+  for (const row of snapshot) {
+    await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
+             VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
+  }
+  await loadConfig();
+  await pg.end();
+});
+
+const post = (body: unknown) => app.request('/v1/inference/chat/completions', {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+async function tokens(): Promise<{ in: number; out: number }> {
+  // Metering is off the response path; give it a moment to commit.
+  for (let i = 0; i < 50; i++) {
+    const be = (await getOrgUsage(org, 0)).by_event;
+    const r = { in: be['inference.tokens/input_tokens']?.units ?? 0, out: be['inference.tokens/output_tokens']?.units ?? 0 };
+    if (r.in) return r;
+    await Bun.sleep(50);
+  }
+  return { in: 0, out: 0 };
+}
+
+dbTest('accumulators mode records, reports and accrues tokens; a stream is metered without include_usage', async () => {
+  const res = await post({ model: 'm', messages: [{ role: 'user', content: 'hi' }] });
+  expect(res.status).toBe(200);
+  expect(await tokens()).toEqual({ in: 11, out: 7 });
+
+  // Streamed, client did not ask for usage: the proxy asks upstream for it,
+  // meters it, and hides the usage-only chunk from the client.
+  const s = await post({ model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] });
+  const text = await s.text();
+  expect(seenStreamOptions).toEqual({ include_usage: true });
+  expect(text).not.toContain('"choices":[]');
+  expect(text).toContain('[DONE]');
+  for (let i = 0; i < 50 && (await tokens()).in < 22; i++) await Bun.sleep(50);
+  expect(await tokens()).toEqual({ in: 22, out: 14 });
+
+  // Priced: accrued into the period total the spend limits read.
+  const [p] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
+  expect(Number(p?.accrued_micros)).toBe(2 * (11 * 3 + 7 * 5));
+});
