@@ -4916,9 +4916,14 @@ const LEDGER_TYPE_LABEL = {
   purchase: 'Credit purchase', topup: 'Auto top-up', usage: 'Sandbox usage', grant: 'Free credits',
   promotion: 'Promo code', admin_adjustment: 'Account adjustment', refund: 'Refund', dispute: 'Payment dispute',
 };
-// A usage debit names the meter it settles; volumes are debited apart from sandboxes.
-const ledgerLabel = (r) => r.type === 'usage' && r.meter === 'volume_storage'
-  ? 'Volume storage' : (LEDGER_TYPE_LABEL[r.type] || 'Other');
+// A usage debit names the meter it settles; volumes, egress, template builds
+// and snapshots are debited apart from sandboxes.
+const LEDGER_METER_LABEL = {
+  volume_storage: 'Volume storage', egress: 'Network egress',
+  template_build: 'Template build', snapshot_storage: 'Snapshot storage',
+};
+const ledgerLabel = (r) => (r.type === 'usage' && LEDGER_METER_LABEL[r.meter])
+  || LEDGER_TYPE_LABEL[r.type] || 'Other';
 const fmtLedgerWhen = (v) => {
   const ms = parseTsMs(v);
   if (!Number.isFinite(ms)) return '—';
@@ -6696,7 +6701,11 @@ const USAGE_RESOURCES = [
   { match: k => k === 'sandbox.uptime/cpu',     label: 'CPU',               unit: 'core-hours', qty: u => u / 3600 },
   { match: k => k === 'sandbox.uptime/ram_gib', label: 'Memory',            unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k === 'sandbox.uptime/ram_mb',  label: 'Memory',            unit: 'GiB-hours',  qty: u => u * 10 / 1024 / 3600 },
+  // Before the generic '/storage' line: snapshot rows are storage rows too.
+  { match: k => k === 'sandbox.snapshot/storage', label: 'Snapshots',       unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
+  { match: k => k === 'sandbox.egress/egress_bytes', label: 'Network egress', unit: 'GiB',     qty: u => u / 1024 ** 3 },
+  { match: k => k === 'template.build/build_seconds', label: 'Template builds', unit: 'minutes', qty: u => u / 60 },
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
   // Volume lines already carry GiB-hours.
