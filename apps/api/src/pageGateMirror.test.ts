@@ -132,6 +132,11 @@ const MIRRORS: Array<{
     host: 'isTemplateVolumeRefusal',
     incident: '2026-09-25 — a volume on a pre-volume template paged twice (the template_lacks_volume_support arm)',
   },
+  {
+    cp: 'isBenignCommandFailure',
+    host: 'isVolumeCallerRefusal',
+    incident: '2026-10-09 21:36 — a volume op refused on the caller\'s chosen mount path (mount_path_in_use/not_directory/invalid) paged on-call (#1516)',
+  },
 ];
 
 /** Every predicate the CP actually uses to downgrade a failure below 'error'. */
