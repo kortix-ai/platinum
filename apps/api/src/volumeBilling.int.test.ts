@@ -21,7 +21,8 @@ const RUN = `${process.pid}_${Date.now().toString(36)}`;
 let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_RESUME_AT, K.COMPACT_READ_FROM, K.STORAGE_PRICE,
                   K.BILL_STORAGE, K.BILLING_ENFORCED, 'billing.max_arrears_secs',
-                  K.BILL_VOLUMES, K.VOLUME_PRICE, K.ENFORCE_ORG_ALLOWLIST] as const;
+                  K.BILL_VOLUMES, K.VOLUME_PRICE, K.ENFORCE_ORG_ALLOWLIST,
+                  K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
 const GIB = 1024 ** 3;
 const HOUR = 3_600_000;
 
@@ -492,6 +493,46 @@ dbTest('create, upload, delete, sweep: the real sweep bills the deleted volume u
     await pg!`DELETE FROM volume_commits WHERE org_id = ${org}`;
     await pg!`DELETE FROM volumes WHERE org_id = ${org}`;
     await pg!`DELETE FROM region_state WHERE key = ${'vol.gc.block_sweep.org.' + org}`;
+    await cleanupOrg(pg!, org);
+  }
+}, 60_000);
+
+dbTest('an empty wallet adds no volume bytes once billing is live; reads and deletes stay open', async () => {
+  const { Hono } = await import('hono');
+  const { volumesRoute } = await import('./api/volumes');
+  const org = await makeOrg(pg!);
+  await makeCreditAccount(pg!, org, 0);
+  const vol = `gate-${RUN.slice(-8)}`;
+  await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, kind)
+            VALUES (${'vol_vb_gate_' + RUN}, ${org}, ${vol}, 10, 'available', 'vol', 'vold', 'volume')`;
+  const app = new Hono();
+  app.use('*', async (c: any, next: any) => { c.set('auth', { orgId: org, apiKeyId: null, userId: 'usr_gate', role: 'org' }); await next(); });
+  app.route('/v1/volumes', volumesRoute);
+  const json = (method: string, body: unknown) => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    await setConfig(K.VOLUMES_ENABLED, true, ACTOR);
+    await setConfig(K.VOL_V1_ENABLED, true, ACTOR);
+    await setConfig(K.BILLING_ENFORCED, true, ACTOR);
+    await loadConfig();
+    const refused = [
+      await app.request('/v1/volumes', json('POST', { name: 'gated' })),
+      await app.request('/v1/volumes/gated-open', json('PUT', {})),
+      await app.request(`/v1/volumes/${vol}/fork`, json('POST', { name: 'gated-fork' })),
+      await app.request(`/v1/volumes/${vol}/files/content?path=/a.txt`, { method: 'PUT', body: 'x' }),
+      await app.request(`/v1/volumes/${vol}/files/upload`, json('POST', { files: [{ path: '/b', size: 1, blocks: [] }] })),
+      await app.request(`/v1/volumes/${vol}/files/copy`, json('POST', { src: '/a.txt', dst: '/c.txt' })),
+    ];
+    for (const r of refused) {
+      expect(r.status).toBe(402);
+      expect((await r.json() as any).code).toBe('insufficient_credits');
+    }
+    expect((await app.request('/v1/volumes')).status).toBe(200);
+    expect((await app.request('/v1/volumes/missing?missing_ok=1', { method: 'DELETE' })).status).toBe(204);
+  } finally {
+    await setConfig(K.BILLING_ENFORCED, false, ACTOR);
+    await loadConfig();
+    await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volumes WHERE org_id = ${org}`;
     await cleanupOrg(pg!, org);
   }
 }, 60_000);
