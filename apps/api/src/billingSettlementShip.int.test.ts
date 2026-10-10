@@ -115,3 +115,31 @@ test.skipIf(!DB_READY)("inside a caller's transaction: the row waits for the shi
   const claimsAgain = await q`SELECT count(*)::int AS n FROM billing_settlement_claims WHERE key = ${key}`;
   expect(claimsAgain[0].n).toBe(1);
 });
+
+// A debit must not land before the accrual it pays for. When the #org row's
+// first ship fails it backs off, while the debit beside it is still at
+// attempts 0 — so the loop's next pass took the debit alone. With no period
+// row yet, its debited_micros bump matched nothing and was lost for good.
+test.skipIf(!DB_READY)('a debit waits for its accrual when the accrual is backing off', async () => {
+  const { recordSettlementRows } = await import('./billingSettlementShip');
+  const period = '2020-01-01T00:00:00.000Z';
+  const key = `ship-order:${orgId}:${Date.now()}`;
+  try {
+    await db.transaction((tx) => recordSettlementRows(tx as any, [
+      { key: `${key}#org`, kind: 'flush', target: 'org', orgId, periodStart: period, micros: 700 },
+      { key, kind: 'flush', target: 'debit', orgId, periodStart: period, micros: 700, bumpDebited: true, metadata: { period } },
+    ]));
+    // The accrual's first attempt failed (a lock timeout, a home-database blip).
+    await q`UPDATE billing_settlement_outbox SET attempts = 1 WHERE key = ${`${key}#org`}`;
+    await shipPendingSettlements();
+    await shipPendingSettlements(500, { ignoreBackoff: true });
+
+    const [ob] = await q`SELECT count(*)::int AS n FROM billing_settlement_outbox WHERE key IN (${key}, ${`${key}#org`}) AND shipped_at IS NULL`;
+    expect(ob.n).toBe(0);
+    const [p] = await q`SELECT accrued_micros, debited_micros FROM billing_usage_period_org WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`;
+    expect(Number(p.accrued_micros)).toBe(700);
+    expect(Number(p.debited_micros)).toBe(700);
+  } finally {
+    await q`DELETE FROM billing_usage_period_org WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`;
+  }
+});

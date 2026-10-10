@@ -130,6 +130,40 @@ dbTest('charging more than was metered is reported even for an unenforced org', 
   }
 });
 
+// A usage debit with no period row behind it was invisible: the ledger was read
+// only through the period rows, so a charge nothing accrued for joined to
+// nothing and reconciled clean.
+dbTest('a usage debit with no accrual row behind it is reported', async () => {
+  const { applyCreditAdjustment, useCredits } = await import('./credits');
+  const { db } = await import('./db/client');
+  const orgId = await makeOrg(pg);
+  const metered = await makeOrg(pg);
+  const now = new Date();
+  const period = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+  try {
+    // Another org accrued sandbox usage this period: accumulators were being
+    // written, so every sandbox debit in it should have a row.
+    await pg`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count)
+             VALUES (${metered}, ${period}::timestamptz, 500000, 0, 10)`;
+    await applyCreditAdjustment({ orgId, amountMicros: 10_000_000, type: 'grant', idempotencyKey: `rec:${orgId}:grant` });
+    await useCredits({ orgId, amountMicros: 5_000_000, idempotencyKey: `rec:${orgId}:orphan`, metadata: { period } });
+
+    const [f] = findFor((await reconcileAccruals(db)).findings, orgId);
+    expect(f).toMatchObject({ meter: 'sandbox', kind: 'ledger_mismatch', periodStart: period,
+                              accruedMicros: 0, debitedMicros: 0, ledgerUsageMicros: 5_000_000 });
+    expect(findFor((await reconcileAccruals(db)).findings, metered)).toEqual([]);
+
+    // The accrual it was owed makes it clean.
+    await pg`INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, debited_micros, settle_count)
+             VALUES (${orgId}, ${period}::timestamptz, 5000000, 5000000, 1)`;
+    expect(findFor((await reconcileAccruals(db)).findings, orgId)).toEqual([]);
+  } finally {
+    await pg`DELETE FROM billing_usage_period_org WHERE org_id IN (${orgId}, ${metered})`;
+    await cleanupOrg(pg, orgId);
+    await cleanupOrg(pg, metered);
+  }
+});
+
 // A settlement rounds once per settlement, so the accrual and the debit may
 // legitimately differ by up to one µ$ each time. settle_count is the allowance.
 dbTest('per-settlement rounding is not reported as over-debiting', async () => {

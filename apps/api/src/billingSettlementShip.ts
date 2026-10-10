@@ -97,6 +97,20 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
   if (!row) return { status: 'missing' };
   if (row.shipped_at) return { status: 'already' };
   const micros = Math.round(Number(row.micros));
+  // A debit never lands before its own accrual. Its bump of debited_micros
+  // UPDATEs the period row the accrual creates, so without one it matches
+  // nothing and is lost — and the accrual can lag: a failed first attempt
+  // backs it off while the debit beside it is still due. The stamp is written
+  // only after the global commit, so a stamped accrual is an applied one.
+  if (row.target === 'debit') {
+    const waiting = await db.execute(sql`
+      SELECT 1 FROM billing_settlement_outbox WHERE key = ${row.key + '#org'} AND shipped_at IS NULL`) as unknown as unknown[];
+    if (waiting.length) {
+      const error = 'waiting for its accrual to ship';
+      await db.execute(sql`UPDATE billing_settlement_outbox SET last_error = ${error} WHERE key = ${key}`);
+      return { status: 'failed', error };
+    }
+  }
   try {
     const out = await dbGlobal.transaction(async (g) => {
       // A CONTENDED WALLET MUST NOT FREEZE THE QUEUE.
@@ -216,7 +230,7 @@ export async function shipPendingWithPrefix(prefix: string): Promise<{ debitedMi
   const rows = await db.execute(sql`
     SELECT key FROM billing_settlement_outbox
      WHERE shipped_at IS NULL AND key LIKE ${prefix.replace(/[%_\\]/g, (c) => '\\' + c) + '%'}
-     ORDER BY created_at ASC`) as unknown as Array<{ key: string }>;
+     ORDER BY created_at ASC, target = 'debit'`) as unknown as Array<{ key: string }>;
   return shipKeys(rows.map((r) => r.key));
 }
 
@@ -239,7 +253,9 @@ export async function shipPendingSettlements(
                                           WHEN attempts = 1 THEN interval '5 seconds'
                                           WHEN attempts = 2 THEN interval '30 seconds'
                                           ELSE interval '5 minutes' END))
-     ORDER BY created_at ASC
+     -- Rows of one settlement share created_at; accruals first, so a debit
+     -- is not deferred behind an accrual shipping in the same pass.
+     ORDER BY created_at ASC, target = 'debit'
      LIMIT ${limit}`) as unknown as Array<{ key: string }>;
   let shipped = 0, failed = 0;
   for (const { key } of rows) {

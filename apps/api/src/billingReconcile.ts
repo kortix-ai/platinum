@@ -132,7 +132,9 @@ export type AccrualFinding = {
    * 'ledger_mismatch'— the period's debited_micros and the usage rows that
    *                    ACCRUED TO that period disagree. One of the two counters
    *                    is wrong; both are written in the same transaction, so
-   *                    they should never differ.
+   *                    they should never differ. A usage debit with NO period
+   *                    row, in a period the fleet was writing sandbox
+   *                    accumulators, is this finding with both counters zero.
    *
    *                    The match is by accrual period, not by when the ledger
    *                    row was written: a settlement can run in the month after
@@ -219,16 +221,43 @@ export async function reconcileAccruals(
          AND created_at >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
                            - (${periods} || ' months')::interval
        GROUP BY 1, 2
-    ), p AS (
-      SELECT o.org_id, o.period_start, o.accrued_micros, o.debited_micros, o.settle_count,
-             COALESCE(led.usage, 0)::bigint AS ledger_usage
-        FROM billing_usage_period_org o
-        LEFT JOIN led ON led.org_id = o.org_id AND led.period_start = o.period_start
+    ), o AS (
+      SELECT org_id, period_start, accrued_micros, debited_micros, settle_count
+        FROM billing_usage_period_org
        -- period_start is a UTC month start (billingAccumulator.periodStartMs
        -- uses Date.UTC), so the bound has to be one too — see the note on the
        -- created_at bound above.
-       WHERE o.period_start >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                               - (${periods} || ' months')::interval
+       WHERE period_start >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                             - (${periods} || ' months')::interval
+         -- A row holding only volume accrual is not a sandbox period row: the
+         -- volume meter writes it in every write mode, so it says nothing about
+         -- whether the sandbox meters were writing accumulators.
+         AND (settle_count <> 0 OR accrued_micros <> 0 OR debited_micros <> 0)
+    ), metered AS (
+      -- Periods in which the fleet wrote sandbox accumulators at all. Only in
+      -- those is a sandbox debit without a period row evidence of anything: in
+      -- 'events' mode no writer creates one, and every enforced org's debits
+      -- would otherwise be reported.
+      SELECT DISTINCT period_start FROM o WHERE settle_count > 0
+    ), p AS (
+      -- FULL JOIN: a usage debit that no period row accounts for is money taken
+      -- for nothing metered, and reading the ledger only through the period
+      -- rows dropped it without a trace.
+      SELECT COALESCE(o.org_id, led.org_id)                AS org_id,
+             COALESCE(o.period_start, led.period_start)    AS period_start,
+             COALESCE(o.accrued_micros, 0)                 AS accrued_micros,
+             COALESCE(o.debited_micros, 0)::bigint         AS debited_micros,
+             COALESCE(o.settle_count, 0)::bigint           AS settle_count,
+             COALESCE(led.usage, 0)::bigint                AS ledger_usage
+        FROM o FULL JOIN led ON led.org_id = o.org_id AND led.period_start = o.period_start
+       WHERE o.org_id IS NOT NULL
+          OR (led.period_start IN (SELECT period_start FROM metered)
+              -- The accrual is shipped as its own outbox row; until it lands
+              -- the debit can be ahead of it. Pending is not missing.
+              AND NOT EXISTS (
+                SELECT 1 FROM billing_settlement_outbox ob
+                 WHERE ob.org_id = led.org_id AND ob.period_start = led.period_start
+                   AND ob.target = 'org' AND ob.kind <> 'volume' AND ob.shipped_at IS NULL))
     )
     SELECT org_id, period_start, accrued_micros, debited_micros, settle_count, ledger_usage,
            (SELECT count(*)::bigint FROM p) AS checked
