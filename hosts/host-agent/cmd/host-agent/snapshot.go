@@ -163,12 +163,20 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	// || memory-ranges, in lexical order so the hash is reproducible). The CP
 	// signs (sandbox_id, snapshot_id, manifest_hash, size, ts) with Ed25519 so
 	// /restore can reject a tampered or DB-forged snapshot before booting it.
-	var size int64
+	// allocated is what the snapshot holds on disk (stat blocks), next to the
+	// logical size: the rootfs is sparse, so the logical size overstates it by
+	// tens of GB. Billing prices snapshot storage on this figure. It counts
+	// reflink-shared extents in full; the filesystem does not say which are
+	// shared.
+	var size, allocated int64
 	hasher := sha256.New()
 	var paths []string
 	filepath.Walk(snapDir, func(p string, info os.FileInfo, err error) error {
 		if err == nil && !info.IsDir() {
 			size += info.Size()
+			if st, ok := info.Sys().(*syscall.Stat_t); ok {
+				allocated += int64(st.Blocks) * 512
+			}
 			// The rootfs is EXCLUDED from the manifest hash: it's tens of GB
 			// logical (sparse) and hashing it pushed snapshots from ~4s to
 			// 2m+ (measured). The signature keeps its original scope —
@@ -198,8 +206,8 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	}
 	manifestHash := hex.EncodeToString(hasher.Sum(nil))
 	took := time.Since(start)
-	log.Printf("[host-agent] sandbox %s snapshot %s done in %s (size=%d hash=%s)", sandboxID, snapshotID, took, size, manifestHash[:16])
-	return map[string]any{"path": snapDir, "sizeBytes": size, "tookMs": took.Milliseconds(), "manifestHash": manifestHash}, nil
+	log.Printf("[host-agent] sandbox %s snapshot %s done in %s (size=%d allocated=%d hash=%s)", sandboxID, snapshotID, took, size, allocated, manifestHash[:16])
+	return map[string]any{"path": snapDir, "sizeBytes": size, "allocatedBytes": allocated, "tookMs": took.Milliseconds(), "manifestHash": manifestHash}, nil
 }
 
 // restoreVM stops any current VM for sandboxID, then starts a fresh CH from the snapshot.
@@ -332,6 +340,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			releaseIP(ipOct)
 			return "", fmt.Errorf("clone setupTAP: %w", err)
 		}
+		meterBindTap(sandboxID, tapName, ip)
 		// The fork comes up holding the SNAPSHOT's baked address and only moves
 		// to its own after the reconfigure_net below, so bind the baked pair too
 		// or every frame it sends in that window is dropped as spoofed. The
@@ -413,6 +422,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			if err := setupTAP(tapName, mac, ip); err != nil {
 				return "", fmt.Errorf("setupTAP %s: %w", tapName, err)
 			}
+			meterBindTap(sandboxID, tapName, ip) // no-op when ip did not decode
 			if decoded {
 				ipMu.Lock()
 				collided := usedIPs[ipOct]
@@ -1174,6 +1184,9 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if bakedIP, _, ok := l2iso.MACToIP(meta.GuestMac); ok {
 		binds = append(binds, l2iso.Binding{IP: bakedIP, MAC: meta.GuestMac})
 	}
+	// Bound to the NEW address only: the baked one is the source sandbox's,
+	// and mapping it here would take its counter's element away.
+	meterBindTap(sandboxID, tapName, newIP)
 	if err := attachTAPBridge(tapName, binds...); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)

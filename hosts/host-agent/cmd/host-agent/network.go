@@ -239,6 +239,9 @@ func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
 
 func teardownTAP(tapName string) {
 	exec.Command("ip", "link", "del", "dev", tapName).Run()
+	// Final egress read for this lifecycle, AFTER the link is gone so the guest
+	// can send nothing more into it. Spooled, then the counter is deleted.
+	meterReleaseTap(tapName)
 	// Drop the anti-spoof bindings with the interface. Best effort; the 60s
 	// reconcile is the real reaper.
 	releaseTapBindings(tapName)

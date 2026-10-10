@@ -1015,6 +1015,11 @@ func main() {
 	// while the cell keeps serving reads and reporting healthy. AFTER
 	// recoverRunningVMs, because it reads the recovered vms map.
 	recoverCellS3Identities()
+	// 1.525. Egress meter: install the table, adopt the counters a previous
+	// agent left for the VMs just recovered, bind the ones without, and start
+	// reporting (netmeter.go). AFTER recoverRunningVMs, which fills vms[].
+	netMeterReconcile()
+	go func() { defer guard("netMeterReport"); netMeterReportLoop() }()
 	go func() {
 		defer guard("ensureAntispoof")
 		t := time.NewTicker(60 * time.Second)
@@ -1147,6 +1152,8 @@ func main() {
 			// terminal `ct state new drop` swallows every redirected
 			// connection and domain-filtered egress stops dead.
 			reconcileProxyInput()
+			// Egress meter self-heal: table, rules, and a counter per VM.
+			netMeterReconcile()
 		}
 	}()
 	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
@@ -5442,6 +5449,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
+	// Egress meter: a fresh counter for this lifecycle, before CH launches.
+	meterBindTap(sandboxID, tapName, ip)
 	// Pin this sandbox's storage credential to the address it just got. Minted
 	// unbound at sandbox.create because allocIP had not run yet; closed HERE,
 	// before cloud-hypervisor launches, so the unbound window never overlaps a

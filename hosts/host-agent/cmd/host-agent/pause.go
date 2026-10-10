@@ -2022,6 +2022,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		}
 		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
 	}
+	meterBindTap(sandboxID, meta.Tap, meta.IP)
 	// Re-apply the network policy onto the fresh TAP, before CH is relaunched.
 	//
 	// teardownTAP deletes the per-sandbox nft chain, so WITHOUT this a stop→start
