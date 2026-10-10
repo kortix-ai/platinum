@@ -19,6 +19,7 @@ import { auditSafetyNet } from '../../audit';
 import { isOverLimit } from '../../spendLimits';
 import { isOrgTombstoned } from '../../orgTombstone';
 import { isUserOverLimit } from '../../userSpendLimits';
+import { spendReducingWrite } from '../../spendGatePolicy';
 import { scopeAllows } from '../../scopes';
 import type { AuthCtx } from './types';
 
@@ -81,6 +82,9 @@ dispatcher.use('*', async (c, next) => {
   if (await isOrgTombstoned(auth.orgId)) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   }
+  // Same cost-reducing allowlist as the native gate. Paths here are relative
+  // to the sandboxes route, so they are re-rooted before matching.
+  if (spendReducingWrite(method, '/v1/sandboxes' + c.req.path)) return next();
   if (isOverLimit(auth.orgId)) {
     return c.json({ error: 'usage limit reached', code: 'usage_limit_exceeded' }, 402);
   }

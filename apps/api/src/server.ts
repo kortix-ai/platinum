@@ -76,6 +76,7 @@ import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { usageWindow, compactReadFrom } from './usageSource';
 import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
+import { spendReducingWrite } from './spendGatePolicy';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
@@ -1658,7 +1659,9 @@ app.use('/v1/*', auditSafetyNet);
 // blanket block of all methods: GET/HEAD/DELETE stay open so
 // the team can still observe usage and DELETE sandboxes to shed cost, and the
 // whole /v1/billing/* surface stays open so they can raise the limit or buy
-// credits. /v1/auth/* stays open for session/org operations. Admins exempt.
+// credits. /v1/auth/* stays open for session/org operations. Writes that only
+// lower spend (stop/pause/archive, see spendReducingWrite) stay open too, so a
+// capped org can stop paying without deleting its work. Admins exempt.
 // isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
 // org with no limit set is never trapped.
 const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
@@ -1744,6 +1747,7 @@ app.use('/v1/*', async (c: any, next: any) => {
   }
   // (Suspension was already resolved above, before the DELETE early-return.)
   if (SPEND_GATE_OPEN_PREFIXES.some((p) => path.startsWith(p))) return next();
+  if (spendReducingWrite(method, path)) return next();
   if (isOverLimit(auth.orgId)) {
     return c.json({
       error: 'usage limit reached — raise it under Billing → Limits or wait for the period to reset',
