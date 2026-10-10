@@ -475,14 +475,15 @@ export async function finalizeInterval(args: {
    */
   archive?: boolean;
   /**
-   * The sandbox was ARCHIVED for this interval: a delete of an archived box.
-   * Its storage is settled at the archived price, filed under the 'archive'
-   * tier, exactly as the sampler settles it. `since` is the instant it became
-   * archived, i.e. its billable_since BEFORE the delete: leaving 'archived'
-   * re-stamps billable_since (trg_sandbox_billable_since), which would floor
-   * the base at the delete itself and bill the tail since the last archived
-   * settlement (up to ARCHIVED_SETTLE_SECS) as nothing. Storage only; the
-   * caller passes computeUntil=false.
+   * The sandbox was ARCHIVED for this interval: a delete or an unarchive of
+   * an archived box. Its storage is settled at the archived price, filed under
+   * the 'archive' tier, exactly as the sampler settles it. `since` is the
+   * instant it became archived, i.e. its billable_since BEFORE it left:
+   * leaving 'archived' for anything but a tombstone re-stamps billable_since
+   * (trg_sandbox_billable_since), which would floor the base at the exit
+   * itself and bill the tail since the last archived settlement (up to
+   * ARCHIVED_SETTLE_SECS) as nothing. Storage only; the caller passes
+   * computeUntil=false.
    */
   fromArchived?: { since: Date | null };
 }): Promise<FinalizeResult> {
@@ -727,7 +728,7 @@ export async function finalizeInterval(args: {
     // box, or a stop after returning from one, bills the parked gap.
     //
     // An archived box's floor is the instant it was archived, captured by the
-    // caller: the row's own billable_since was re-stamped by the delete.
+    // caller: the row's own billable_since may already be re-stamped by the exit.
     const sinceRaw = fromArchived ? fromArchived.since : alive.billable_since;
     const lo = parkedFloorMs(resumeMs, sinceRaw == null ? null : new Date(sinceRaw).getTime());
     const computeBaseMs = lo == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, lo);

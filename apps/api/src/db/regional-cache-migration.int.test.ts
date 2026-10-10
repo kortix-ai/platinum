@@ -587,9 +587,13 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // storage metered in any region, shipped by the settlement outbox):
   // 1791572774824.
   //
+  // Moved for 0131 (trigger only: a tombstoned archived box keeps
+  // billable_since, so its close-out can floor the archived tail):
+  // 1791661000000.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791572774824);
+  expect(finalMigration.folderMillis).toBe(1791661000000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
