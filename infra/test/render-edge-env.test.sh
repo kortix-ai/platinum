@@ -45,6 +45,17 @@ HOST_ID_FILE="$T/host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" 
 OUT=$(HOST_ID_FILE="$T/no-such-host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/edge-proxy.env" "$T/does-not-exist" 2>&1); RC=$?
 [ $RC -eq 0 ] && ! grep -q '^HOST_ID=' "$T/edge-proxy.env" \
   && pass "before the host has registered there is no host id, and the render still succeeds" || fail "unregistered host: exit $RC $OUT"
-EXPECTED_PASSES=11
+# host.env HOST_ID wins over the file, as in the agent: a legacy host's file can
+# hold a stale id, and the edge must poll as the id its key is bound to.
+printf 'CONTROL_PLANE_URL=https://api-dev.example\nADMIN_TOKEN=pt_live_hostkey_test\nHOST_ID=host_LEGACYENVID\n' > "$T/host-legacy.env"
+OUT=$(HOST_ID_FILE="$T/host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host-legacy.env" "$T/edge-proxy.env" "$T/does-not-exist" 2>&1); RC=$?
+[ $RC -eq 0 ] && grep -qx 'HOST_ID=host_LEGACYENVID' "$T/edge-proxy.env" && [ "$(grep -c '^HOST_ID=' "$T/edge-proxy.env")" = "1" ] \
+  && pass "legacy shared token: host.env HOST_ID wins over the host-id file, as in the agent" || fail "precedence: exit $RC $OUT / $(grep HOST_ID "$T/edge-proxy.env")"
+# With the adopted per-host key the edge polls as `self`, so no id is written,
+# not even a host-id file's (which can be stale on a legacy host).
+OUT=$(HOST_ID_FILE="$T/host-id" bash "$HERE/scripts/render-edge-env.sh" "$T/host-legacy.env" "$T/edge-proxy.env" "$T/host-api-key" 2>&1); RC=$?
+[ $RC -eq 0 ] && ! grep -q '^HOST_ID=' "$T/edge-proxy.env" \
+  && pass "per-host key: no HOST_ID is written, the edge polls as self" || fail "per-host key still wrote HOST_ID: exit $RC $OUT / $(grep HOST_ID "$T/edge-proxy.env")"
+EXPECTED_PASSES=13
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  render-edge-env: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]

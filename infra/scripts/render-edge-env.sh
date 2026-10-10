@@ -26,10 +26,16 @@ CP=$(val CONTROL_PLANE_URL); TOK=$(val ADMIN_TOKEN); SRC="host.env ADMIN_TOKEN"
 if [ -s "$HOST_KEY_FILE" ]; then TOK=$(tr -d '[:space:]' < "$HOST_KEY_FILE"); SRC="the adopted per-host key ($HOST_KEY_FILE)"; fi
 [ -n "$CP" ] || { echo "render-edge-env: host.env has no CONTROL_PLANE_URL — the edge could not wake anything" >&2; exit 3; }
 [ -n "$TOK" ] || { echo "render-edge-env: host.env has no ADMIN_TOKEN — the edge could not authenticate a wake" >&2; exit 3; }
-# The host's id, for the edge's direct tcp bindings poll (directTcp.ts). The
-# agent assigns it on register and persists it; absent before the first register.
+# The edge's direct tcp bindings poll (directTcp.ts) goes out as `self` with the
+# per-host key, which names its host. Only a legacy host on the shared admin
+# token needs the id spelled out, resolved as the agent resolves it (main.go:
+# HOST_ID env, then the persisted file).
 HOST_ID_FILE="${HOST_ID_FILE:-/var/lib/platinum/host-id}"
-HID=""; [ -s "$HOST_ID_FILE" ] && HID=$(tr -d '[:space:]' < "$HOST_ID_FILE")
+HID=""
+if [ "$SRC" = "host.env ADMIN_TOKEN" ]; then
+  HID=$(val HOST_ID)
+  if [ -z "$HID" ] && [ -s "$HOST_ID_FILE" ]; then HID=$(tr -d '[:space:]' < "$HOST_ID_FILE"); fi
+fi
 TMP="$EDGE_ENV.new"
 { [ -f "$EDGE_ENV" ] && grep -vE '^(CONTROL_PLANE_URL|ADMIN_TOKEN|EDGE_PORT|HOST_ID)=' "$EDGE_ENV" || true
   echo "EDGE_PORT=${EDGE_PORT:-80}"

@@ -5163,8 +5163,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // A host key acts only as its own host; an admin token (legacy shared-token
     // fleets, operators) may ask for any host.
     if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
-    const hostId = c.req.param('id');
-    if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // `self`: the host this key is bound to. The edge polls as `self` with the
+    // per-host key, so it never has to know (or mis-know) its own id; a stale
+    // host-id file on a legacy host cannot send it to the wrong bindings.
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (auth.role !== 'host' || !auth.hostId) return c.json({ error: '`self` needs a per-host key; poll /internal/hosts/<host id>/tcp-bindings' }, 400);
+      hostId = auth.hostId;
+    } else if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
     if (!rateAllow(`tcp-bindings:${hostId}`, envFloat('PT_TCP_BINDINGS_RATE_PER_S', 2), envInt('PT_TCP_BINDINGS_BURST', 8))) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(1)));

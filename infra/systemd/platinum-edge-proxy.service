@@ -32,12 +32,12 @@ WorkingDirectory=/opt/platinum/apps/edge
 #   EOF
 #   sudo chmod 0600 /etc/platinum/edge-proxy.env
 #
-# render-edge-env.sh (every host deploy) also writes CONTROL_PLANE_URL,
-# ADMIN_TOKEN (the per-host key) and HOST_ID. Direct tcp ingress
-# (apps/edge/src/directTcp.ts) uses HOST_ID to poll the host's bindings and
-# listens on their public ports (PT_TCP_PORT_RANGE, opened by
-# ensure-direct-tcp-firewall.sh). PT_DIRECT_TCP=0 turns it off;
-# PT_DIRECT_TCP_REFRESH_MS sets the poll interval (default 5000).
+# render-edge-env.sh (every host deploy) also writes CONTROL_PLANE_URL and
+# ADMIN_TOKEN (the per-host key). Direct tcp ingress (apps/edge/src/directTcp.ts)
+# polls the host's bindings as `self` with that key and listens on their public
+# ports (PT_TCP_PORT_RANGE, opened by ensure-direct-tcp-firewall.sh). Only a
+# legacy host on the shared admin token gets HOST_ID instead. PT_DIRECT_TCP=0
+# turns it off; PT_DIRECT_TCP_REFRESH_MS sets the poll interval (default 5000).
 EnvironmentFile=-/etc/platinum/edge-proxy.env
 
 ExecStart=/usr/local/bin/bun run src/server.ts

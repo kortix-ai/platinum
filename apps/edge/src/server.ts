@@ -18,7 +18,6 @@ import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward'
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel, proxyV1Line } from './tcpTunnel';
 import { createDirectTcp, type DirectBinding } from './directTcp';
-import { readFileSync } from 'node:fs';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -301,11 +300,12 @@ process.on('uncaughtException', (err) => {
 });
 // ── Direct TCP ingress (directTcp.ts) ──
 // `direct: true` tcp exposures of the sandboxes on THIS host, accepted here on
-// their public port. Needs the host id (host.env HOST_ID via render-edge-env.sh,
-// else the agent's /var/lib/platinum/host-id) to ask the control plane which
-// bindings are ours. PT_DIRECT_TCP=0 turns it off.
-const HOST_ID = (process.env.HOST_ID ?? (() => { try { return readFileSync(process.env.HOST_ID_FILE ?? '/var/lib/platinum/host-id', 'utf8'); } catch { return ''; } })()).trim();
-const directTcp = process.env.PT_DIRECT_TCP === '0' || !HOST_ID ? null : createDirectTcp({
+// their public port. The edge asks the control plane as `self`: its per-host key
+// names the host, so no id has to be configured (or can be stale). A legacy host
+// on the shared admin token sets HOST_ID instead (render-edge-env.sh).
+// PT_DIRECT_TCP=0 turns it off.
+const HOST_ID = (process.env.HOST_ID ?? '').trim() || 'self';
+const directTcp = process.env.PT_DIRECT_TCP === '0' ? null : createDirectTcp({
   async fetchBindings(report) {
     const res = await fetch(`${CP_BASE}/internal/hosts/${encodeURIComponent(HOST_ID)}/tcp-bindings`, {
       method: 'POST',
@@ -333,7 +333,7 @@ if (directTcp) {
   setInterval(tick, Number(process.env.PT_DIRECT_TCP_REFRESH_MS ?? 5_000)).unref?.();
   console.log(`[edge-direct] on for host ${HOST_ID}`);
 } else {
-  console.log(`[edge-direct] off (${process.env.PT_DIRECT_TCP === '0' ? 'PT_DIRECT_TCP=0' : 'no host id'})`);
+  console.log('[edge-direct] off (PT_DIRECT_TCP=0)');
 }
 
 // Drain buffered error events on shutdown, then exit (edge has no other

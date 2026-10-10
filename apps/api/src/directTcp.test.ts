@@ -64,6 +64,14 @@ test("a host key cannot read another host's direct bindings: 403 before any quer
   expect(await res.json()).toEqual({ error: 'host credential not authorized for this host id' });
 });
 
+test('`self` resolves only from a per-host key: an admin token gets 400 with the alternative', async () => {
+  const res = await poll(appAs({ role: 'admin', orgId: 'org_admin', apiKeyId: 'key_a' }), 'self');
+  expect(res.status).toBe(400);
+  expect((await res.json() as { error: string }).error).toContain('/internal/hosts/<host id>/tcp-bindings');
+  const noId = await poll(appAs({ role: 'host', apiKeyId: 'key_b', orgId: 'org_admin' }), 'self');
+  expect(noId.status).toBe(400);
+});
+
 test('a tenant credential is refused outright', async () => {
   const res = await poll(appAs({ role: 'member', orgId: 'org_x', apiKeyId: 'key_u' }), 'host_A');
   expect(res.status).toBe(403);
