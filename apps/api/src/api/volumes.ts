@@ -12,6 +12,8 @@ import { sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { audit } from '../audit';
+import { creditGateBlockReason } from '../billingGate';
+import { suspendedResponse } from '../orgSuspension';
 import { volLimits, volV1Enabled, cfgNumber, K, rootVolumeEnabled } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
@@ -79,6 +81,25 @@ function fail(c: any, e: unknown) {
 
 function wrap(h: (c: any) => Promise<Response>) {
   return async (c: any) => { try { return await h(c); } catch (e) { return fail(c, e); } };
+}
+
+/**
+ * The sandbox create path's prepaid-credit gate (billingGate.ts), asked by
+ * every request that adds stored bytes: creating or forking a volume, and
+ * writing, uploading or copying into one. Stored bytes bill by the hour like
+ * a running box, so an empty wallet in a live-billing org starts no more of
+ * them. Reads, deletes, moves, restores and commits from running sandboxes
+ * stay open: an org that ran out can still get its data out and shrink its
+ * bill, and a sandbox's own lifecycle never waits on this.
+ */
+async function volumeSpendGate(c: any): Promise<Response | null> {
+  const auth = c.get('auth') as AuthCtx;
+  if (auth.role === 'admin') return null;
+  const reason = await creditGateBlockReason(auth.orgId);
+  if (reason === 'org_deleted') return err(c, 410, 'organization_deleted', 'this organization has been deleted');
+  if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+  if (reason === 'insufficient_credits') return err(c, 402, 'insufficient_credits', 'insufficient credits — add credits to create or write to volumes');
+  return null;
 }
 
 async function loadVolume(c: any) {
@@ -175,6 +196,8 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/', wrap(async (c) => {
     const auth = c.get('auth');
+    const blocked = await volumeSpendGate(c);
+    if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
     const temporary = boolField(body.temporary, 'temporary');
     if (!temporary && !validVolumeName(body?.name)) return err(c, 400, 'bad_request', 'name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ and must not start with vol_ or tmp- or be "limits"');
@@ -240,6 +263,8 @@ export const volumesRoute = new Hono<Env>()
       const counts = await liveMountCounts([existing.id]);
       return c.json(serializeVolume(existing, counts.get(existing.id) ?? 0), 200);
     }
+    const blocked = await volumeSpendGate(c);
+    if (blocked) return blocked;
     try {
       const vol = await createVolume(auth.orgId, { name, syncMode, author: authorOf(auth) });
       await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', sync_mode: syncMode } });
@@ -437,6 +462,8 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    const blocked = await volumeSpendGate(c);
+    if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
     const at = await pinnable(vol, await resolveOr404(vol, refField(body.at, 'at', 'head')));
     const fork = await forkVolume(vol, at, body.name, authorOf(auth));
@@ -509,6 +536,8 @@ export const volumesRoute = new Hono<Env>()
   .put('/:v/files/content', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    const blocked = await volumeSpendGate(c);
+    if (blocked) return blocked;
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'path must name a file, not the root');
     assertNotLostFound(path);
@@ -541,6 +570,8 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/:v/files/upload', wrap(async (c) => {
     const vol = await loadVolume(c);
+    const blocked = await volumeSpendGate(c);
+    if (blocked) return blocked;
     const plan = normalizePlan(await jsonObjectBody(c.req, { allowEmpty: false }));
     const r = await planUpload(vol, plan);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
@@ -575,6 +606,8 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/files/upload/:uploadId/commit', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    const blocked = await volumeSpendGate(c);
+    if (blocked) return blocked;
     const r = await commitUpload(vol, authorOf(auth), c.req.param('uploadId'));
     await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
     return c.json({ ...withoutExtra(r), files: r.files });
@@ -583,6 +616,8 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/files/copy', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    const blocked = await volumeSpendGate(c);
+    if (blocked) return blocked;
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
     const r = await mutateFiles(vol, authorOf(auth), [{ op: 'copy', ...copyTarget(b), recursive: boolField(b.recursive, 'recursive'), overwrite: boolField(b.overwrite, 'overwrite') }]);
     await audit(c, 'volume.file.copy', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
