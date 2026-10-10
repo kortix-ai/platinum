@@ -4138,7 +4138,7 @@ export async function enforceAutoDelete(): Promise<void> {
          AND status IN ('pending', 'in_progress')
        GROUP BY host_id
     ), eligible AS (
-      SELECT s.id, s.host_id,
+      SELECT s.id, s.host_id, s.billable_since,
              ROW_NUMBER() OVER (
                PARTITION BY s.host_id
                ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
@@ -4156,9 +4156,38 @@ export async function enforceAutoDelete(): Promise<void> {
      WHERE s.id = e.id
        AND (e.host_id IS NULL
             OR e.rn <= GREATEST(0, ${AUTO_DELETE_PER_HOST} - COALESCE(i.n, 0)))
-     RETURNING s.id, s.host_id
+     RETURNING s.id, s.host_id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.deleted_at,
+               (s.metadata->>'pool')::text AS pool,
+               -- From the CTE, i.e. BEFORE this UPDATE: the state change
+               -- re-stamps billable_since to now().
+               e.billable_since AS archived_since
   `);
+  let settled = 0;
   for (const row of (delRows as any[])) {
+    // Settle the archived tail HERE, while the box is still known to have been
+    // archived. The close-out (§3.53) sees only a 'deleted' row and bills a
+    // non-compute box up to its stopped_at, which for an archived box is all
+    // already billed: the up to ARCHIVED_SETTLE_SECS since the last archived
+    // settlement would be finalized unbilled. Bounded like the close-out; past
+    // the bound, or on a failure, the close-out still finalizes the watermark
+    // (unbilled), and the compare-and-swap means nothing is settled twice.
+    if (row.pool !== 'true' && row.org_id !== BUILDER_ORG_ID && settled < RESIDUAL_CLOSE_PER_CYCLE) {
+      settled++;
+      try {
+        const res = await finalizeInterval({
+          spec: { sandboxId: row.id, orgId: row.org_id, userId: row.created_by ?? null,
+                  cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb },
+          endAt: new Date(row.deleted_at),
+          computeUntil: false,
+          terminal: true,
+          fromArchived: { since: row.archived_since ? new Date(row.archived_since) : null },
+        });
+        if (res.deferred) noteDeferredSettlement(row.id, 'auto-delete');
+      } catch (e: any) {
+        noteFailedSettlement();
+        console.warn(`[reconciler] auto-delete flush failed for ${row.id} — archived tail unbilled: ${e?.message ?? e}`);
+      }
+    }
     // Always tell the host to purge this sandbox's on-disk homes (vms/<id> +
     // snapshots/<id>). Before this, auto-delete only stamped the DB row — the
     // host never got a sandbox.delete, so a large stateful stop-snap or any

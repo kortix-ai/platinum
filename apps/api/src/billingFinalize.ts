@@ -51,7 +51,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { MAX_SAMPLE_SECS, boundedSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
-         meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
+         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
 /**
@@ -238,6 +238,8 @@ export function buildRows(
      * only exercise the quantities.
      */
     computeToMs?: number; storageToMs?: number;
+    /** The tier the storage row is filed under; the sampler's 'archive' for an archived disk. */
+    storageTier?: string;
   },
 ): BillRow[] {
   const { computeSecs, storageSecs, prices } = opts;
@@ -264,7 +266,7 @@ export function buildRows(
 
   if (storageSecs > 0 && num(spec.diskGb) > 0) {
     const qty = meterStorageGibSecs(storageSecs, spec);   // GiB-seconds
-    rows.push({ ...common, ...storageTs, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
+    rows.push({ ...common, ...storageTs, sizeClass: 'storage', storageTier: opts.storageTier ?? 'local-nvme', quantity: qty,
                 unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices) });
   }
 
@@ -472,10 +474,26 @@ export async function finalizeInterval(args: {
    * archived settlement closes it and opens the archived-price one.
    */
   archive?: boolean;
+  /**
+   * The sandbox was ARCHIVED for this interval: a delete of an archived box.
+   * Its storage is settled at the archived price, filed under the 'archive'
+   * tier, exactly as the sampler settles it. `since` is the instant it became
+   * archived, i.e. its billable_since BEFORE the delete: leaving 'archived'
+   * re-stamps billable_since (trg_sandbox_billable_since), which would floor
+   * the base at the delete itself and bill the tail since the last archived
+   * settlement (up to ARCHIVED_SETTLE_SECS) as nothing. Storage only; the
+   * caller passes computeUntil=false.
+   */
+  fromArchived?: { since: Date | null };
 }): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const archive = !!args.archive && !terminal;
-  const prices = args.prices ?? livePrices();
+  const fromArchived = args.fromArchived ?? null;
+  const basePrices = args.prices ?? livePrices();
+  const prices: SamplePrices = fromArchived
+    ? { ...basePrices, storage: storagePriceFor('archived', {
+        ...basePrices, archivedStorage: basePrices.archivedStorage ?? Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)) }) }
+    : basePrices;
   const billStorage = cfgBool(K.BILL_STORAGE);
   const endMs = endAt.getTime();
   if (!Number.isFinite(endMs)) return NONE;
@@ -707,8 +725,11 @@ export async function finalizeInterval(args: {
     // spent in a state the sampler does not bill (failed-start, archived, ...)
     // is not billed by a flush either. Without it a /resize of a failed-start
     // box, or a stop after returning from one, bills the parked gap.
-    const lo = parkedFloorMs(resumeMs,
-      alive.billable_since == null ? null : new Date(alive.billable_since).getTime());
+    //
+    // An archived box's floor is the instant it was archived, captured by the
+    // caller: the row's own billable_since was re-stamped by the delete.
+    const sinceRaw = fromArchived ? fromArchived.since : alive.billable_since;
+    const lo = parkedFloorMs(resumeMs, sinceRaw == null ? null : new Date(sinceRaw).getTime());
     const computeBaseMs = lo == null ? rawComputeBaseMs : Math.max(rawComputeBaseMs, lo);
     const storageBaseMs = lo == null ? rawStorageBaseMs : Math.max(rawStorageBaseMs, lo);
 
@@ -774,6 +795,7 @@ export async function finalizeInterval(args: {
     const rows = buildRows(shape, {
       computeSecs, storageSecs, prices,
       computeToMs: endMs, storageToMs: newStorageMs,
+      ...(fromArchived ? { storageTier: 'archive' } : {}),
     });
     // A stop or delete must not try to settle anything while metering is off.
     // Returning NONE leaves the watermark untouched. The resume epoch floors

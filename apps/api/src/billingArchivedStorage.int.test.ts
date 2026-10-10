@@ -135,3 +135,42 @@ dbTest('archiving closes the stopped storage segment and opens one at the archiv
   expect(last.storage_tier).toBe('archive');
   expect(Number(last.q) / 10).toBeLessThanOrEqual(65);
 });
+
+dbTest('auto-deleting an archived box settles its archived tail once, at the archived price', async () => {
+  // Archived two minutes ago; the first archived settlement opens the segment.
+  const id = await seed('archived', 3600);
+  await pg!`UPDATE sandboxes SET billable_since = now() - interval '120 seconds',
+                                 stopped_at = now() - interval '2 days', auto_delete_days = 1 WHERE id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  // Five minutes since that settlement, inside the cadence: shift the whole
+  // timeline back, exactly as a real cycle would leave it.
+  await pg!`UPDATE sandboxes SET billable_since = billable_since - interval '300 seconds' WHERE id = ${id}`;
+  await pg!`UPDATE sandbox_billing_watermark
+               SET storage_billed_through = storage_billed_through - interval '300 seconds' WHERE sandbox_id = ${id}`;
+  await pg!`UPDATE billing_usage_segments
+               SET started_at = started_at - interval '300 seconds',
+                   settled_through = settled_through - interval '300 seconds'
+             WHERE sandbox_id = ${id} AND ended_at IS NULL`;
+
+  const { enforceAutoDelete, closeDeletedWatermarks } = await import('./reconciler');
+  await enforceAutoDelete();
+  // The close-out and the sampler come round after it and must find nothing owed.
+  await closeDeletedWatermarks();
+  await sampleUptime(undefined, { sandboxId: id });
+
+  const [wm] = await pg!`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  expect(wm.finalized_at).not.toBeNull();
+  const r = await rows(id);
+  expect(r.length, 'the archived settlement, then exactly one tail').toBe(2);
+  expect(r[1].storage_tier).toBe('archive');
+  expect(r[1].p).toBe(36);
+  const secs = Number(r[1].q) / 10;
+  expect(secs, 'billed to the delete instant').toBeGreaterThanOrEqual(295);
+  expect(secs).toBeLessThanOrEqual(310);
+
+  const s = await segments(id);
+  expect(s.length).toBe(1);
+  expect(s[0].p).toBe(36);
+  expect(s[0].ended_at, 'the archived segment is closed by the delete').not.toBeNull();
+  expect(s[0].close_reason).toBe('delete');
+}, 15000);
