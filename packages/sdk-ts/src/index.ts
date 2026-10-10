@@ -124,7 +124,7 @@ export interface SandboxSpec {
   /** Inline expose: same as POST /v1/sandboxes/:id/expose but folded into
    *  the create response, saving one round-trip. With `waitForRunning`,
    *  the spawn → reachable URL is a single Atlantic RTT. Max 8 entries. */
-  expose?:            Array<{ port: number; public?: boolean; ttl_seconds?: number; protocol?: 'http' | 'tcp'; proxy_protocol?: boolean }>;
+  expose?:            Array<{ port: number; public?: boolean; ttl_seconds?: number; protocol?: 'http' | 'tcp'; proxy_protocol?: boolean; direct?: boolean }>;
   /** Outbound internet access. Default true. A falsy value is exactly
    *  `network: { denyOut: ['0.0.0.0/0'] }`. Applied to the VM's interface
    *  BEFORE it boots, so a sandbox created with `false` never had a route out. */
@@ -720,6 +720,13 @@ export interface ExposeResult {
   public_port?: number;
   /** tcp only: the guest receives a PROXY v1 line with the client address. */
   proxy_protocol?: boolean;
+  /** tcp only: the port is also open on the host that runs the sandbox. */
+  direct?: boolean;
+  /** tcp + direct only: `tcp://<host ip>:<public_port>`, one hop with no control
+   *  plane in the path. Present once the sandbox is placed; it follows the host,
+   *  so re-read it after a migration. */
+  direct_host?: string;
+  direct_url?: string;
 }
 
 export interface SnapshotResult {
@@ -1645,13 +1652,16 @@ export class Sandbox {
    *  bounds how long the signed URL stays valid. `protocol: 'tcp'` publishes a
    *  raw TCP port (a game server, a database) at `host:public_port` instead;
    *  a tcp exposure is always public. `proxyProtocol: true` (tcp only) hands
-   *  the guest a PROXY v1 line with the client address. */
-  async expose(port: number, opts?: { public?: boolean; ttlSeconds?: number; protocol?: 'http' | 'tcp'; proxyProtocol?: boolean }): Promise<ExposeResult> {
+   *  the guest a PROXY v1 line with the client address. `direct: true` (tcp
+   *  only) also opens the port on the sandbox's host, returned as `direct_url`:
+   *  one hop for latency-sensitive clients such as games. */
+  async expose(port: number, opts?: { public?: boolean; ttlSeconds?: number; protocol?: 'http' | 'tcp'; proxyProtocol?: boolean; direct?: boolean }): Promise<ExposeResult> {
     const body: Record<string, unknown> = { port };
     if (opts?.public !== undefined) body.public = opts.public;
     if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
     if (opts?.protocol !== undefined) body.protocol = opts.protocol;
     if (opts?.proxyProtocol !== undefined) body.proxy_protocol = opts.proxyProtocol;
+    if (opts?.direct !== undefined) body.direct = opts.direct;
     const res = await this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, body);
     // keep the local cache (and exposedUrl()) in sync with this post-create expose
     const entry = { port, url: res.url, token: res.token, public: res.token === undefined };

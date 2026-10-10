@@ -390,11 +390,13 @@ const expose = defineCommand({
     ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: true },
     tcp: { type: 'boolean', description: 'Raw TCP (game server, database, SSH): always public, printed as host:port' },
     'proxy-protocol': { type: 'boolean', description: 'With --tcp: send the guest a PROXY v1 line with the client address' },
+    direct: { type: 'boolean', description: 'With --tcp: also open the port on the sandbox\'s host (one hop, no control plane in the path); prints that address' },
   },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}), ...(args['proxy-protocol'] ? { proxy_protocol: true } : {}) });
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port), ...(args.tcp ? { protocol: 'tcp' } : {}), ...(args['proxy-protocol'] ? { proxy_protocol: true } : {}), ...(args.direct ? { direct: true } : {}) });
     if (ctx.output !== 'table') return render(r, ctx.output);
     process.stdout.write((r.protocol === 'tcp' ? `${r.host}:${r.public_port}` : r.url || '') + '\n');
+    if (r.direct_host) process.stdout.write(`${r.direct_host}:${r.public_port}  (direct, follows the host)\n`);
   }),
 });
 

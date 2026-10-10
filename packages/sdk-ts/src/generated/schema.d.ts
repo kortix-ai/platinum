@@ -1140,6 +1140,12 @@ export interface components {
             public_port?: number;
             /** @description tcp only: the guest receives a PROXY v1 line with the client address. */
             proxy_protocol?: boolean;
+            /** @description tcp only: the port is also open on the host that runs the sandbox. */
+            direct?: boolean;
+            /** @description tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable. */
+            direct_host?: string;
+            /** @description tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path. */
+            direct_url?: string;
         };
         ExecResult: {
             stdout: string;
@@ -2681,6 +2687,8 @@ export interface operations {
                         protocol?: "http" | "tcp";
                         /** @description tcp only: prepend a PROXY v1 line with the client address. */
                         proxy_protocol?: boolean;
+                        /** @description tcp only: also open the port on the host that runs the sandbox (see `direct_url`). */
+                        direct?: boolean;
                     }[];
                     /** @description Volume mounts keyed by absolute guest path, e.g. {"/data": {"volume": "data"}}. At most 8; paths must not nest. The legacy array [{volume_id, mount_path, subpath, mode}] is also accepted. */
                     volumes?: {
@@ -4041,6 +4049,8 @@ export interface operations {
                     protocol?: "http" | "tcp";
                     /** @description tcp only: the guest receives a HAProxy PROXY v1 line with the client address before the first byte, so it sees the real player IP instead of the host (Paper `proxies.proxy-protocol`, Velocity `haproxy-protocol`). Only enable it for a server that expects the line. */
                     proxy_protocol?: boolean;
+                    /** @description tcp only: also accept connections on the same `public_port` of the host that runs the sandbox, returned as `direct_url`. One hop and no control plane in the byte path, for latency-sensitive clients such as games. The region address (`host:public_port`) keeps working and stays stable; the direct address follows the host and changes if the sandbox moves, so re-read it after a migration. */
+                    direct?: boolean;
                 };
             };
         };

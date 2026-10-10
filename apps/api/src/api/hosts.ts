@@ -50,6 +50,9 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
+import { touchActivity } from '../sandboxProxy';
+import { bumpRequests } from '../requestMeter';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNodeInsight';
 import { regionalCacheConfigForHost } from '../cacheTopology';
@@ -5148,6 +5151,38 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // layer up. There is a test that compares the two byte for byte.
   //
   // MUST be listed in hostConfinement.ts ALLOWED (see the lease route).
+  // DIRECT TCP BINDINGS (directTcp.ts): the tcp exposures with `direct: true`
+  // of the sandboxes placed on this host, which the host's edge accepts itself.
+  // The edge polls this every few seconds with the host's own key and reports
+  // back activity and opened connections for those same sandboxes — the work
+  // the control-plane ingress does per connection when it is in the path.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/tcp-bindings', async (c) => {
+    const auth = c.get('auth');
+    // A host key acts only as its own host; an admin token (legacy shared-token
+    // fleets, operators) may ask for any host.
+    if (auth?.role !== 'host' && auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    if (auth.role === 'host') { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    if (!rateAllow(`tcp-bindings:${hostId}`, envFloat('PT_TCP_BINDINGS_RATE_PER_S', 2), envInt('PT_TCP_BINDINGS_BURST', 8))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const body = TcpBindingsBody.parse(await c.req.json().catch(() => ({})));
+    const rows = await directTcpRows(db, hostId);
+    // Activity and metering apply only to sandboxes this host actually holds:
+    // an id the SQL did not return is ignored, whatever the body claims.
+    const placed = new Map(rows.map((r) => [r.sbx_id, r]));
+    for (const id of new Set(body.active)) if (placed.has(id)) touchActivity(id);
+    for (const [id, n] of Object.entries(body.opened)) {
+      const r = placed.get(id);
+      if (!r) continue;
+      for (let i = 0; i < Math.min(n, 10_000); i++) bumpRequests(r.sbx_id, r.org_id, r.user_id ?? null, r.internal_org === true);
+    }
+    return c.json({ bindings: bindingsFromRows(rows) });
+  })
   .post('/:id/egress-policies', async (c) => {
     const auth = c.get('auth');
     // HOST ONLY, and pinned to its own id, in the same fail-closed order as the

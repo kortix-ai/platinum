@@ -283,6 +283,8 @@ table inet platinum_filter {
         ip protocol icmp accept
         ip6 nexthdr icmpv6 accept
         tcp dport {22, 80, 443, 3000, 8080} accept
+        # direct tcp exposures (apps/edge/src/directTcp.ts); ensure-direct-tcp-firewall.sh keeps it in sync
+        tcp dport 20000-29999 accept comment "pt-direct-tcp"
         ct state new drop
     }
     chain forward {

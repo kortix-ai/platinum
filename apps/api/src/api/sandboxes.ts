@@ -1338,6 +1338,9 @@ type ExposedPort = {
   port: number; url: string; token?: string; public: boolean; protocol: 'http' | 'tcp';
   /** tcp only: connect to `host:public_port`. */
   host?: string; public_port?: number; proxy_protocol?: boolean;
+  /** tcp + direct only: the same port on the sandbox's own host, one hop and no
+   *  control plane in the path. It follows the host: re-read it after a move. */
+  direct?: boolean; direct_host?: string; direct_url?: string;
 };
 // Read, mint and write are ONE unit, under a row lock taken at the top.
 //
@@ -1440,6 +1443,13 @@ async function exposePorts(
     // for: two concurrent tcp exposes on different sandboxes must not pick the
     // same free public port.
     let alloc: { used: Set<number>; perOrg: Map<string, number> } | null = null;
+    // The host a direct exposure is reachable on, read once and only when asked.
+    let hostIp: string | null | undefined;
+    const directHost = async () => {
+      if (hostIp !== undefined) return hostIp;
+      const [h] = await tx.execute(sqlExpr`SELECT h.public_ip AS public_ip FROM sandboxes s JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}`) as unknown as Array<{ public_ip: string | null }>;
+      return (hostIp = h?.public_ip ?? null);
+    };
     for (const req of reqs) {
       ports.add(req.port);
       const prev = meta.exposures[String(req.port)] ?? {};
@@ -1467,11 +1477,21 @@ async function exposePorts(
           alloc.perOrg.set(orgId, (alloc.perOrg.get(orgId) ?? 0) + 1);
         }
         const proxyProtocol = req.proxy_protocol ?? (prev.protocol === 'tcp' ? prev.proxy_protocol === true : false);
+        const direct = req.direct ?? (prev.protocol === 'tcp' ? prev.direct === true : false);
         meta.exposures[String(req.port)] = {
           public: true, has_token: false, generation, protocol: 'tcp', public_port: publicPort,
           ...(proxyProtocol ? { proxy_protocol: true } : {}),
+          ...(direct ? { direct: true } : {}),
         };
-        out.push({ port: req.port, url: `tcp://${host}:${publicPort}`, public: true, protocol: 'tcp', host, public_port: publicPort, ...(proxyProtocol ? { proxy_protocol: true } : {}) });
+        // An unplaced sandbox has no host yet: the direct address appears on the
+        // next expose (or GET) once it runs somewhere.
+        const dHost = direct ? await directHost() : null;
+        out.push({
+          port: req.port, url: `tcp://${host}:${publicPort}`, public: true, protocol: 'tcp', host, public_port: publicPort,
+          ...(proxyProtocol ? { proxy_protocol: true } : {}),
+          ...(direct ? { direct: true } : {}),
+          ...(dHost ? { direct_host: dHost, direct_url: `tcp://${dHost}:${publicPort}` } : {}),
+        });
         continue;
       }
       const isPublic = req.public ?? false;

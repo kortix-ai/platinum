@@ -55,6 +55,9 @@ class ExposedPort(BaseModel):
     host: str | None = Field(None, description='tcp only: the hostname to connect to.')
     public_port: int | None = Field(None, description='tcp only: the port to connect to. Stable across re-exposes of the same port.')
     proxy_protocol: bool | None = Field(None, description='tcp only: the guest receives a PROXY v1 line with the client address.')
+    direct: bool | None = Field(None, description='tcp only: the port is also open on the host that runs the sandbox.')
+    direct_host: str | None = Field(None, description='tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.')
+    direct_url: str | None = Field(None, description='tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.')
 
 
 class ExecResult(BaseModel):

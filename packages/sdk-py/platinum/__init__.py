@@ -1339,19 +1339,23 @@ class Sandbox:
     def expose(self, port: int, public: Optional[bool] = None,
                ttl_seconds: Optional[int] = None,
                protocol: Optional[str] = None,
-               proxy_protocol: Optional[bool] = None) -> dict[str, Any]:
+               proxy_protocol: Optional[bool] = None,
+               direct: Optional[bool] = None) -> dict[str, Any]:
         """POST /:id/expose — publish a port through the edge proxy. Default is
         a private HMAC-token URL; ``public=True`` skips the token.
         ``ttl_seconds`` bounds how long the signed URL stays valid.
         ``protocol="tcp"`` publishes a raw TCP port (a game server, a database)
         at ``res["host"]:res["public_port"]`` instead; always public.
         ``proxy_protocol=True`` (tcp only) hands the guest a PROXY v1 line with
-        the client address."""
+        the client address. ``direct=True`` (tcp only) also opens the port on
+        the sandbox's host, returned as ``res["direct_url"]``: one hop for
+        latency-sensitive clients such as games."""
         res = cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/expose",
                                json=_compact({"port": port, "public": public,
                                               "ttl_seconds": ttl_seconds,
                                               "protocol": protocol,
-                                              "proxy_protocol": proxy_protocol})))
+                                              "proxy_protocol": proxy_protocol,
+                                              "direct": direct})))
         # keep the local cache (and exposed_url()) in sync with this post-create expose
         entry: dict[str, Any] = {"port": port, "url": res.get("url"),
                                  "token": res.get("token"), "public": res.get("token") is None}

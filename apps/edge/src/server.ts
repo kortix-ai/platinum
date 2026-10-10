@@ -17,6 +17,8 @@ import { initObservability, captureException, flushSentry } from './observabilit
 import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, prepareTcpTunnel, proxyV1Line } from './tcpTunnel';
+import { createDirectTcp, type DirectBinding } from './directTcp';
+import { readFileSync } from 'node:fs';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -297,6 +299,43 @@ process.on('uncaughtException', (err) => {
   console.error('[edge] uncaughtException — keeping process alive:', (err as any)?.stack ?? err);
   try { captureException(err, { source: 'uncaughtException' }); } catch {}
 });
+// ── Direct TCP ingress (directTcp.ts) ──
+// `direct: true` tcp exposures of the sandboxes on THIS host, accepted here on
+// their public port. Needs the host id (host.env HOST_ID via render-edge-env.sh,
+// else the agent's /var/lib/platinum/host-id) to ask the control plane which
+// bindings are ours. PT_DIRECT_TCP=0 turns it off.
+const HOST_ID = (process.env.HOST_ID ?? (() => { try { return readFileSync(process.env.HOST_ID_FILE ?? '/var/lib/platinum/host-id', 'utf8'); } catch { return ''; } })()).trim();
+const directTcp = process.env.PT_DIRECT_TCP === '0' || !HOST_ID ? null : createDirectTcp({
+  async fetchBindings(report) {
+    const res = await fetch(`${CP_BASE}/internal/hosts/${encodeURIComponent(HOST_ID)}/tcp-bindings`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${CP_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify(report),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) throw new Error(`control plane ${res.status}`);
+    return ((await res.json()) as { bindings: DirectBinding[] }).bindings;
+  },
+  async wake(b) {
+    const shortId = b.sbx_id.replace(/^sbx_/, '').toLowerCase();
+    const woke = await wakeIfNeeded(shortId, {
+      fullId: b.sbx_id, internalIp: b.internal_ip ?? '', ports: [b.port], orgId: '', state: b.state,
+      deleted: false, exposures: {}, autoResume: b.auto_resume,
+    });
+    return woke?.internalIp || null;
+  },
+  maxConnsPerPort: Number(process.env.PT_TCP_MAX_CONNS_PER_PORT ?? 256),
+  maxConnsPerIp: Number(process.env.PT_TCP_MAX_CONNS_PER_IP ?? 64),
+});
+if (directTcp) {
+  const tick = () => directTcp.refresh().catch((e) => console.error('[edge-direct] refresh failed:', e?.message ?? e));
+  tick();
+  setInterval(tick, Number(process.env.PT_DIRECT_TCP_REFRESH_MS ?? 5_000)).unref?.();
+  console.log(`[edge-direct] on for host ${HOST_ID}`);
+} else {
+  console.log(`[edge-direct] off (${process.env.PT_DIRECT_TCP === '0' ? 'PT_DIRECT_TCP=0' : 'no host id'})`);
+}
+
 // Drain buffered error events on shutdown, then exit (edge has no other
 // graceful-shutdown path; default signal handling would exit immediately).
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {

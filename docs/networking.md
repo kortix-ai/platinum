@@ -112,11 +112,26 @@ For a server that understands the HAProxy PROXY protocol (Paper with `proxies.pr
 
 Warning: a TCP port is public. Anyone who knows the address can connect, so the service must do its own authentication. `public: false` with `protocol: "tcp"` is refused with `400`.
 
+#### Direct to the host (`direct: true`)
+
+The region address goes through the control plane: player → control plane → host → guest. For a latency-sensitive client such as a game, add `direct: true` (`--direct` in the CLI). The same `public_port` then also opens on the host that runs the sandbox, and the response carries `direct_host` and `direct_url`:
+
+```bash
+pt sandbox expose $ID 25565 --tcp --direct
+# 25565-01k0abc….sbx.platinum.dev:20001
+# 203.0.113.10:20001  (direct, follows the host)
+```
+
+A direct connection is one hop: the host's edge accepts it and connects to the guest, with no control plane and no WebSocket in the byte path, so a player sees the round trip to the host only. It keeps every other rule below (auto-resume, `proxy_protocol`, the connection caps, activity and metering). It also keeps working through a control-plane outage, because the host serves the last bindings it received.
+
+The direct address belongs to the host. If the sandbox moves to another host (a drain, a cold migration), the direct address changes and the old one stops answering; the region address does not change. Re-expose (or read the exposure again) after a move, and keep the region address as the fallback for clients that cannot follow.
+
 | Rule | Behavior |
 |---|---|
 | Address | `<port>-<sbxid-short>.<region>.sbx.platinum.dev:<public_port>`. The name resolves to the region's control plane. |
 | `public_port` | A random free port from the region's range. Re-exposing the same port keeps it. |
 | Client address | The guest sees the host's address. Set `proxy_protocol: true` to receive a PROXY v1 line with the player's address first. |
+| `direct: true` | Also open `public_port` on the sandbox's host (`direct_url`). One hop; changes if the sandbox moves to another host. |
 | Limits | 8 tcp exposures per sandbox, 32 per organization per region. 256 open connections per port, 64 of them from one address. |
 | Stopped sandbox | A new connection auto-resumes it, unless `auto_resume` is `false` |
 | Unexpose | Closes the port and every open connection on it |

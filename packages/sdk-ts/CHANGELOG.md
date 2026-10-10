@@ -8,6 +8,9 @@
   `host` and `public_port`. A tcp exposure is always public. `expose: [{ port,
   protocol: 'tcp' }]` works on create too. `proxyProtocol: true` hands the guest a PROXY v1
   line with the client address.
+- `sandbox.expose(port, { protocol: 'tcp', direct: true })` also opens the port on the
+  sandbox's host and returns `direct_host` / `direct_url`: one hop, no control plane in
+  the path. The direct address changes if the sandbox moves to another host.
 
 ## 0.9.0
 

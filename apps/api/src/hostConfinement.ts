@@ -77,6 +77,10 @@ const ALLOWED: Route[] = [
   // does NOT fail loudly — the host leaves every recovered sandbox marked
   // unhydrated and every substituting request for it fails closed, forever.
   'POST /internal/hosts/:hostId/egress-policies',
+  // Direct tcp ingress (directTcp.ts): the host's EDGE, not the agent, polls the
+  // direct tcp exposures of the sandboxes placed on it and reports their
+  // activity. Pinned to the caller's own id by hostSelfGuard.
+  'POST /internal/hosts/:hostId/tcp-bindings',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
   // Volumes v1 (vold and the volume gateway). Each handler additionally pins

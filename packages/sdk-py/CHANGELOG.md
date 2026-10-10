@@ -7,6 +7,9 @@
   a database, SSH) at `host:public_port`; the result carries `protocol`, `host` and
   `public_port`. A tcp exposure is always public. `proxy_protocol=True` hands the guest a
   PROXY v1 line with the client address. Same on `AsyncSandbox`.
+- `sandbox.expose(port, protocol="tcp", direct=True)` also opens the port on the
+  sandbox's host and returns `direct_host` / `direct_url`: one hop, no control plane
+  in the path. The direct address changes if the sandbox moves to another host.
 
 ## 0.6.0
 

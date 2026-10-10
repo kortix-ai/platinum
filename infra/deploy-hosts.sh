@@ -293,6 +293,9 @@ for H in "${HOSTS[@]}"; do
     sudo -u platinum /usr/local/bin/bun install \
       --cwd /opt/platinum/apps/edge --frozen-lockfile
     sudo /opt/platinum/infra/scripts/render-edge-env.sh /etc/platinum/host.env /etc/platinum/edge-proxy.env
+    # Direct tcp exposures (apps/edge/src/directTcp.ts) are accepted by this
+    # edge on PT_TCP_PORT_RANGE; the host input chain drops that range until opened.
+    sudo bash /opt/platinum/infra/scripts/ensure-direct-tcp-firewall.sh
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in \$(seq 1 20); do
