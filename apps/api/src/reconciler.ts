@@ -2129,6 +2129,8 @@ async function cycle(): Promise<void> {
   // two paths mutually exclusive: whoever gets there second sees finalized_at set
   // and writes nothing.
   await closeDeletedWatermarks();
+  // And the segments of live sandboxes parked where nothing settles them.
+  await closeParkedSegments();
 
   // 3.54) REPAIR: adopt any live sandbox that has no watermark row.
   //
@@ -3121,6 +3123,71 @@ export async function closeOrphanWatermarks(only?: readonly string[]): Promise<n
     });
   } catch (e: any) {
     console.warn(`[reconciler] orphan watermark close err: ${e.message}`);
+    return 0;
+  }
+}
+
+// How long a sandbox sits in a state the sampler does not bill before its open
+// segments are closed. Long enough that a box merely passing through starting,
+// archiving or migrating is left to its own next settlement, which would close
+// the segment anyway: that settlement's base is floored at billable_since, so it
+// reads as a gap.
+const PARKED_SEGMENT_CLOSE_SECS = 3600;
+
+/**
+ * Close the open segments of every live sandbox PARKED in a state the sampler
+ * does not bill — failed-start, a wedged archiving, anything outside
+ * running/stopping/stopped/archived — WITHOUT billing anything.
+ *
+ * Not billing is the existing policy, not a new one: the sampler skips those
+ * states, billable_since floors every later settlement past them (0102), and
+ * the archive flush settles stopped storage only up to the archive claim. But
+ * nothing ever closed the segment that was open when the box parked, so it
+ * dangled for as long as the box stayed there: prod had failed-start and
+ * archiving segments last settled weeks earlier. Closed at settled_through
+ * with reason 'park'; if the box comes back, its next settlement opens a new one.
+ *
+ * open_ver is bumped in the same transaction, like every out-of-band close, so
+ * a settlement that read these segments loses its claim and retries instead of
+ * accumulating into a closed row. Nothing else on the watermark moves.
+ *
+ * `only` scopes it to specific ids, the same test seam closeOrphanWatermarks has.
+ */
+export async function closeParkedSegments(only?: readonly string[]): Promise<number> {
+  if (only && only.length === 0) return 0;
+  // Segments are written only in the accumulator modes; an events-mode
+  // generation that resumes closes whatever is open with 'reanchor'.
+  if (!billingSinks().accumulators) return 0;
+  const scope = only ? sql` AND w.sandbox_id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
+  try {
+    return await db.transaction(async (tx) => {
+      const parked = await tx.execute(sql`
+        UPDATE sandbox_billing_watermark
+           SET open_ver = open_ver + 1, updated_at = now()
+         WHERE sandbox_id IN (
+                 SELECT w.sandbox_id
+                   FROM sandbox_billing_watermark w
+                   JOIN ${sandboxes} s ON s.id = w.sandbox_id
+                  WHERE w.finalized_at IS NULL
+                    -- Deleted rows belong to the close-out above.
+                    AND s.deleted_at IS NULL
+                    AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')
+                    AND EXISTS (
+                      SELECT 1 FROM billing_usage_segments g
+                       WHERE g.sandbox_id = w.sandbox_id
+                         AND g.ended_at IS NULL
+                         AND g.settled_through < now() - ${sql.raw(`interval '${PARKED_SEGMENT_CLOSE_SECS} seconds'`)})${scope}
+                  ORDER BY w.sandbox_id
+                  LIMIT ${RESIDUAL_CLOSE_PER_CYCLE})
+        RETURNING sandbox_id
+      `) as any as any[];
+      if (parked.length === 0) return 0;
+      const n = await closeOpenSegments(tx, 'park', { sandboxIds: parked.map((row: any) => row.sandbox_id) });
+      console.log(`[reconciler] closed ${n} segment(s) of ${parked.length} sandbox(es) parked in an unbilled state`);
+      return parked.length;
+    });
+  } catch (e: any) {
+    console.warn(`[reconciler] parked segment close err: ${e.message}`);
     return 0;
   }
 }
@@ -4138,7 +4205,7 @@ export async function enforceAutoDelete(): Promise<void> {
          AND status IN ('pending', 'in_progress')
        GROUP BY host_id
     ), eligible AS (
-      SELECT s.id, s.host_id,
+      SELECT s.id, s.host_id, s.billable_since,
              ROW_NUMBER() OVER (
                PARTITION BY s.host_id
                ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
@@ -4156,9 +4223,38 @@ export async function enforceAutoDelete(): Promise<void> {
      WHERE s.id = e.id
        AND (e.host_id IS NULL
             OR e.rn <= GREATEST(0, ${AUTO_DELETE_PER_HOST} - COALESCE(i.n, 0)))
-     RETURNING s.id, s.host_id
+     RETURNING s.id, s.host_id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.deleted_at,
+               (s.metadata->>'pool')::text AS pool,
+               -- From the CTE, i.e. BEFORE this UPDATE: the state change
+               -- re-stamps billable_since to now().
+               e.billable_since AS archived_since
   `);
+  let settled = 0;
   for (const row of (delRows as any[])) {
+    // Settle the archived tail HERE, while the box is still known to have been
+    // archived. The close-out (§3.53) sees only a 'deleted' row and bills a
+    // non-compute box up to its stopped_at, which for an archived box is all
+    // already billed: the up to ARCHIVED_SETTLE_SECS since the last archived
+    // settlement would be finalized unbilled. Bounded like the close-out; past
+    // the bound, or on a failure, the close-out still finalizes the watermark
+    // (unbilled), and the compare-and-swap means nothing is settled twice.
+    if (row.pool !== 'true' && row.org_id !== BUILDER_ORG_ID && settled < RESIDUAL_CLOSE_PER_CYCLE) {
+      settled++;
+      try {
+        const res = await finalizeInterval({
+          spec: { sandboxId: row.id, orgId: row.org_id, userId: row.created_by ?? null,
+                  cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb },
+          endAt: new Date(row.deleted_at),
+          computeUntil: false,
+          terminal: true,
+          fromArchived: { since: row.archived_since ? new Date(row.archived_since) : null },
+        });
+        if (res.deferred) noteDeferredSettlement(row.id, 'auto-delete');
+      } catch (e: any) {
+        noteFailedSettlement();
+        console.warn(`[reconciler] auto-delete flush failed for ${row.id} — archived tail unbilled: ${e?.message ?? e}`);
+      }
+    }
     // Always tell the host to purge this sandbox's on-disk homes (vms/<id> +
     // snapshots/<id>). Before this, auto-delete only stamped the DB row — the
     // host never got a sandbox.delete, so a large stateful stop-snap or any

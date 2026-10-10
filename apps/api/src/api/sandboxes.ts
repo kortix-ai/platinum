@@ -7768,7 +7768,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       const previous = await tx.execute(sqlExpr`
         WITH prev AS (
-          SELECT state, stopped_at FROM ${sandboxes} WHERE id = ${id}
+          SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
         )
         UPDATE ${sandboxes}
            -- DESTROY(user-delete-sandbox): the owner asked for this one.
@@ -7777,6 +7777,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE id = ${id}
         RETURNING (SELECT state      FROM prev) AS prev_state,
                   (SELECT stopped_at FROM prev) AS prev_stopped_at,
+                  (SELECT billable_since FROM prev) AS prev_billable_since,
+                  deleted_at,
                   host_id
       `) as any[];
       // No host, nothing to tell. sandboxes.host_id is ON DELETE SET NULL, so
@@ -7812,8 +7814,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // finalized, so no later sampler cycle can bill this sandbox again. A box that
     // was already stopped bills up to its stopped_at, never to now().
     const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
+    // An ARCHIVED box is billed for its disk until the delete, at the archived
+    // price: the sampler settles it only every ARCHIVED_SETTLE_SECS, so ending
+    // at stopped_at would forfeit everything since the last settlement.
+    const wasArchived = (prev?.prev_state ?? sbx.state) === 'archived';
     const endAt = wasCompute
       ? new Date()
+      : wasArchived && prev?.deleted_at ? new Date(prev.deleted_at)
       : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
     // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
     // which is how a metered-but-never-charged interval went unnoticed: the
@@ -7840,6 +7847,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
         computeUntil: isPoolVm ? false : wasCompute,
         terminal: true,
+        ...(wasArchived && !isPoolVm ? { fromArchived: {
+          since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
         shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
       });
       // A deferral does not stamp finalized_at either, so the watermark is left
