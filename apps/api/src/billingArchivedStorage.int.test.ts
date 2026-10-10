@@ -268,6 +268,25 @@ dbTest('unarchiving settles the archived tail before the box leaves the archive'
   expect(after.slice(2).reduce((n: number, x: any) => n + Number(x.q) / 10, 0)).toBeLessThanOrEqual(15);
 }, 30000);
 
+dbTest('deleting a stopped box bills its storage up to the delete, not up to the stop', async () => {
+  // Stopped an hour ago, last sampled 40 s ago.
+  const id = await seed('stopped', 40);
+  await pg!`UPDATE sandboxes SET stopped_at = now() - interval '1 hour' WHERE id = ${id}`;
+
+  const res = await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
+  expect(res.status).toBe(200);
+  const { closeDeletedWatermarks } = await import('./reconciler');
+  await closeDeletedWatermarks();
+
+  const r = await rows(id);
+  expect(r.map((x: any) => x.size_class), 'storage only: the guest was not running').toEqual(['storage']);
+  expect(r[0].storage_tier).toBe('local-nvme');
+  expect(r[0].p).toBe(72);
+  const secs = Number(r[0].q) / 10;
+  expect(secs).toBeGreaterThanOrEqual(38);
+  expect(secs).toBeLessThanOrEqual(50);
+}, 15000);
+
 dbTest('a storage segment parked in failed-start or archiving is closed, never billed', async () => {
   const ids: string[] = [];
   for (const state of ['failed-start', 'archiving']) {

@@ -7846,16 +7846,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
     await audit(auth, 'sandbox.delete', id, c);
     // Terminal flush: bills the outstanding interval and stamps the watermark
-    // finalized, so no later sampler cycle can bill this sandbox again. A box that
-    // was already stopped bills up to its stopped_at, never to now().
+    // finalized, so no later sampler cycle can bill this sandbox again. Compute
+    // ends at the delete; a box that was not running bills no compute at all.
     const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
-    // An ARCHIVED box is billed for its disk until the delete, at the archived
-    // price: the sampler settles it only every ARCHIVED_SETTLE_SECS, so ending
-    // at stopped_at would forfeit everything since the last settlement.
+    // A STOPPED or ARCHIVED box held its disk until the delete, and the sampler
+    // settles it only every cycle (or every ARCHIVED_SETTLE_SECS), so ending at
+    // stopped_at would forfeit everything since the last settlement. An archived
+    // one is billed at the archived price.
     const wasArchived = (prev?.prev_state ?? sbx.state) === 'archived';
+    const heldDisk = wasArchived || (prev?.prev_state ?? sbx.state) === 'stopped';
     const endAt = wasCompute
       ? new Date()
-      : wasArchived && prev?.deleted_at ? new Date(prev.deleted_at)
+      : heldDisk && prev?.deleted_at ? new Date(prev.deleted_at)
       : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
     // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
     // which is how a metered-but-never-charged interval went unnoticed: the
