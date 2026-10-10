@@ -2939,9 +2939,18 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   try {
     const open = await db.execute(sql`
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
-             s.stopped_at, s.deleted_at
+             s.stopped_at, s.deleted_at, s.billable_since, d.prev_state
         FROM sandbox_billing_watermark w
         JOIN ${sandboxes} s ON s.id = w.sandbox_id
+        -- The state the tombstone was written FROM. The row's own state is
+        -- whatever the delete moved it to ('stopping', 'deleted'), which says
+        -- nothing about what was running or where the disk was. The deletion
+        -- ledger (0038) records it on the deleted_at edge for every writer,
+        -- the operator purge and a hand-run UPDATE included.
+        LEFT JOIN LATERAL (
+          SELECT sd.prev_state FROM sandbox_deletions sd
+           WHERE sd.sandbox_id = s.id AND sd.deleted_at = s.deleted_at
+           ORDER BY sd.id DESC LIMIT 1) d ON true
        WHERE s.deleted_at IS NOT NULL
          AND s.deleted_at > now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
          AND w.finalized_at IS NULL
@@ -2955,13 +2964,21 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     `) as any[];
     for (const r of open) {
       const deletedAt = new Date(r.deleted_at);
-      const compute = isComputeState(r.state);
+      const prev: string = r.prev_state ?? r.state;
+      const compute = isComputeState(prev);
+      // An archived box's disk is billed at the archived price until the delete,
+      // floored at the instant it was archived: a tombstone out of 'archived'
+      // keeps billable_since (0131), so the row still carries it.
+      const archived = prev === 'archived';
       // The interval ends when the sandbox died, NEVER at now(): the DELETE
       // handler leaves the row in 'stopping' (a compute state) with deleted_at
       // stamped, so billing to now() here would charge running rates for every
       // cycle the row sat around — the exact over-bill the fenced primitive was
-      // written to kill. A box that was already stopped ends at its stopped_at.
-      const endAt = compute ? deletedAt : (r.stopped_at ? new Date(r.stopped_at) : deletedAt);
+      // written to kill. A stopped or archived box still held its disk until the
+      // delete; any other non-compute box ends at its stopped_at.
+      const endAt = compute || archived || prev === 'stopped'
+        ? deletedAt
+        : (r.stopped_at ? new Date(r.stopped_at) : deletedAt);
       try {
         const res = await finalizeInterval({
           spec: {
@@ -2971,6 +2988,7 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
           endAt,
           computeUntil: compute,
           terminal: true,
+          ...(archived ? { fromArchived: { since: r.billable_since ? new Date(r.billable_since) : null } } : {}),
           flags,
         });
         // A deferral leaves the watermark OPEN, so this row comes back next
@@ -4225,19 +4243,16 @@ export async function enforceAutoDelete(): Promise<void> {
             OR e.rn <= GREATEST(0, ${AUTO_DELETE_PER_HOST} - COALESCE(i.n, 0)))
      RETURNING s.id, s.host_id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.deleted_at,
                (s.metadata->>'pool')::text AS pool,
-               -- From the CTE, i.e. BEFORE this UPDATE: the state change
-               -- re-stamps billable_since to now().
+               -- From the CTE, i.e. BEFORE this UPDATE. A tombstone out of
+               -- 'archived' no longer re-stamps it (0131); read here regardless.
                e.billable_since AS archived_since
   `);
   let settled = 0;
   for (const row of (delRows as any[])) {
-    // Settle the archived tail HERE, while the box is still known to have been
-    // archived. The close-out (§3.53) sees only a 'deleted' row and bills a
-    // non-compute box up to its stopped_at, which for an archived box is all
-    // already billed: the up to ARCHIVED_SETTLE_SECS since the last archived
-    // settlement would be finalized unbilled. Bounded like the close-out; past
-    // the bound, or on a failure, the close-out still finalizes the watermark
-    // (unbilled), and the compare-and-swap means nothing is settled twice.
+    // Settle the archived tail HERE, in the cycle that wrote the tombstone. The
+    // close-out (§3.53) would bill it too, from the deletion ledger's
+    // prev_state; this is the fast path, not the only one. Bounded like the
+    // close-out, and the compare-and-swap means nothing is settled twice.
     if (row.pool !== 'true' && row.org_id !== BUILDER_ORG_ID && settled < RESIDUAL_CLOSE_PER_CYCLE) {
       settled++;
       try {

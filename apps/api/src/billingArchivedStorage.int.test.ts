@@ -6,16 +6,18 @@
 // boxes are now billed on their logical disk_gb at the archived storage price,
 // settled every ARCHIVED_SETTLE_SECS, from the instant they became archived.
 import { expect, beforeAll, afterAll } from 'bun:test';
+import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { sampleUptime } from './billing';
+import { sandboxesRoute } from './api/sandboxes';
 import { ARCHIVED_SETTLE_SECS } from './billingMeter';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 
 const ACTOR = 'billingArchivedStorage.int';
 let pg: ReturnType<typeof postgres> | null = null;
-let ORG = '', TPL = '';
+let ORG = '', TPL = '', HOST = '';
 const SBX: string[] = [];
 let configSnapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_RESUME_AT, K.COMPACT_READ_FROM, K.BILL_STORAGE,
@@ -38,17 +40,29 @@ beforeAll(async () => {
   await loadConfig();
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
+  HOST = await makeHost(pg, { state: 'ready' });
 });
+
+// The real sandbox routes, as the org itself.
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => {
+  c.set('auth', { role: 'org', orgId: ORG, apiKeyId: null, userId: 'usr_archived_storage', scopes: undefined });
+  await next();
+});
+app.route('/v1/sandboxes', sandboxesRoute);
 
 afterAll(async () => {
   if (!pg) return;
   for (const id of SBX) {
+    await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM billing_events WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM billing_usage_segments WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandboxes WHERE id = ${id}`;
   }
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await cleanupOrg(pg, ORG);
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
   __resetPolicyForTest();
@@ -61,8 +75,8 @@ afterAll(async () => {
 });
 
 /** A 10 GB sandbox in `state` whose watermarks sit `behindSecs` in the past. */
-async function seed(state: string, behindSecs: number): Promise<string> {
-  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL }, { state });
+async function seed(state: string, behindSecs: number, hostId: string | null = null): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state });
   SBX.push(id);
   await pg!`UPDATE sandboxes SET cpu = 2, ram_mb = 2048, disk_gb = 10,
                                  started_at = now() - interval '30 days' WHERE id = ${id}`;
@@ -173,6 +187,104 @@ dbTest('auto-deleting an archived box settles its archived tail once, at the arc
   expect(s[0].p).toBe(36);
   expect(s[0].ended_at, 'the archived segment is closed by the delete').not.toBeNull();
   expect(s[0].close_reason).toBe('delete');
+}, 15000);
+
+/**
+ * An archived box, archived 7 minutes ago and last settled 5 minutes ago: the
+ * tail since that settlement is ~300 s of archived storage nobody has billed.
+ */
+async function archivedWithTail(hostId: string | null = null): Promise<string> {
+  const id = await seed('archived', 3600, hostId);
+  await pg!`UPDATE sandboxes SET billable_since = now() - interval '120 seconds',
+                                 stopped_at = now() - interval '2 days' WHERE id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  await pg!`UPDATE sandboxes SET billable_since = billable_since - interval '300 seconds' WHERE id = ${id}`;
+  await pg!`UPDATE sandbox_billing_watermark
+               SET storage_billed_through = storage_billed_through - interval '300 seconds' WHERE sandbox_id = ${id}`;
+  await pg!`UPDATE billing_usage_segments
+               SET started_at = started_at - interval '300 seconds',
+                   settled_through = settled_through - interval '300 seconds'
+             WHERE sandbox_id = ${id} AND ended_at IS NULL`;
+  return id;
+}
+
+/** The second row is the ~300 s tail, at the archived price. */
+async function expectArchivedTail(id: string): Promise<void> {
+  const r = await rows(id);
+  expect(r.length, 'the archived settlement, then exactly one tail').toBe(2);
+  expect(r[1].storage_tier).toBe('archive');
+  expect(r[1].p).toBe(36);
+  const secs = Number(r[1].q) / 10;
+  expect(secs, 'billed to the instant it left the archive').toBeGreaterThanOrEqual(295);
+  expect(secs).toBeLessThanOrEqual(310);
+}
+
+dbTest('a tombstone written outside the delete paths still settles the archived tail', async () => {
+  const id = await archivedWithTail();
+  // The operator purge's own statement (admin purge-org-storage), which no
+  // settlement follows: the close-out is the only thing that sees it.
+  await pg!`UPDATE sandboxes SET deleted_at = NOW(), state = 'deleted' WHERE id = ${id} AND deleted_at IS NULL`;
+
+  const { closeDeletedWatermarks } = await import('./reconciler');
+  await closeDeletedWatermarks();
+  await closeDeletedWatermarks();
+
+  const [wm] = await pg!`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  expect(wm.finalized_at).not.toBeNull();
+  await expectArchivedTail(id);
+  const s = await segments(id);
+  expect(s.length).toBe(1);
+  expect(s[0].ended_at).not.toBeNull();
+  expect(s[0].close_reason).toBe('delete');
+}, 15000);
+
+dbTest('unarchiving settles the archived tail before the box leaves the archive', async () => {
+  const id = await archivedWithTail(HOST);
+  await pg!`UPDATE sandboxes SET archive_s3_key = 'test/archives/tail.tar.zst' WHERE id = ${id}`;
+
+  // /start enqueues sandbox.unarchive and waits on it; fail it as soon as it
+  // appears so the request returns. The settlement is owed by the claim, not
+  // by the outcome of the restore.
+  const res = app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
+  for (let i = 0; i < 200; i++) {
+    const [cmd] = await pg!`UPDATE host_commands SET status = 'failed', finished_at = now()
+                             WHERE sandbox_id = ${id} AND op = 'sandbox.unarchive' RETURNING id`;
+    if (cmd) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  expect((await res).status).toBe(500);
+
+  await expectArchivedTail(id);
+  const [wm] = await pg!`SELECT finalized_at, storage_billed_through >= now() - interval '10 seconds' AS current
+                           FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  expect(wm.finalized_at, 'still a live sandbox').toBeNull();
+  expect(wm.current, 'storage settled through the claim').toBe(true);
+
+  // The unarchive lands: from here the box is stopped storage, floored where
+  // it left the restore, so nothing of the tail is billed again.
+  await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  const after = await rows(id);
+  expect(after.slice(2).reduce((n: number, x: any) => n + Number(x.q) / 10, 0)).toBeLessThanOrEqual(15);
+}, 30000);
+
+dbTest('deleting a stopped box bills its storage up to the delete, not up to the stop', async () => {
+  // Stopped an hour ago, last sampled 40 s ago.
+  const id = await seed('stopped', 40);
+  await pg!`UPDATE sandboxes SET stopped_at = now() - interval '1 hour' WHERE id = ${id}`;
+
+  const res = await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
+  expect(res.status).toBe(200);
+  const { closeDeletedWatermarks } = await import('./reconciler');
+  await closeDeletedWatermarks();
+
+  const r = await rows(id);
+  expect(r.map((x: any) => x.size_class), 'storage only: the guest was not running').toEqual(['storage']);
+  expect(r[0].storage_tier).toBe('local-nvme');
+  expect(r[0].p).toBe(72);
+  const secs = Number(r[0].q) / 10;
+  expect(secs).toBeGreaterThanOrEqual(38);
+  expect(secs).toBeLessThanOrEqual(50);
 }, 15000);
 
 dbTest('a storage segment parked in failed-start or archiving is closed, never billed', async () => {

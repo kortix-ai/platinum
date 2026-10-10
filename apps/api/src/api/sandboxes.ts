@@ -1114,6 +1114,36 @@ function fireForget(label: string, p: Promise<unknown>): void {
   p.catch((e) => console.warn(`[${label}] failed:`, e?.message ?? e));
 }
 
+/**
+ * Bill an archived box's storage up to the instant a start claimed it out of
+ * the archive, at the archived price.
+ *
+ * The sampler settles archived storage only every ARCHIVED_SETTLE_SECS and
+ * skips 'unarchiving', and the hop out of it re-stamps billable_since, so
+ * nothing later can reach the tail since the last archived settlement. Settled
+ * from the claim, not the restore's outcome: a failed unarchive returns the box
+ * to 'archived', re-stamped, and billing resumes from there. Never terminal,
+ * and the compare-and-swap makes a repeat a no-op.
+ */
+async function settleArchivedTail(sbx: typeof sandboxes.$inferSelect, claim: any): Promise<void> {
+  if (claim?.state !== 'unarchiving') return;   // the claim moved a stopped box: nothing archived
+  if (String((sbx.metadata as any)?.pool ?? '') === 'true' || sbx.orgId === BUILDER_ORG_ID) return;
+  try {
+    const flush = await finalizeInterval({
+      spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+      endAt: new Date(claim.lifecycle_claimed_at),
+      computeUntil: false,
+      terminal: false,
+      fromArchived: { since: claim.prev_billable_since ? new Date(claim.prev_billable_since) : null },
+      shipLater: true,
+    });
+    if (flush.deferred) noteDeferredSettlement(sbx.id, 'unarchive');
+  } catch (e: any) {
+    console.error(`[billing] unarchive flush FAILED for ${sbx.id} — archived tail unbilled: ${e?.message ?? e}`);
+  }
+}
+
 // The unarchive hasn't finished, so we must NOT boot the VM. 202 + Retry-After,
 // row left in 'unarchiving'.
 //
@@ -5630,16 +5660,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cpu=2 sandbox + 4 start commands). The loser sees a non-stopped/archived
     // row → 0 rows → 409. sbx.state (loaded) still drives the stopped-vs-archived
     // branch below; the winner owns the row from here.
+    // prev: billable_since BEFORE the claim, which re-stamps it on the way out of 'archived'.
     const claimed = await db.execute(sqlExpr`
+      WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
              lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND deleted_at IS NULL
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
-       RETURNING id`);
+       RETURNING id, state, lifecycle_claimed_at, (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
+    await settleArchivedTail(sbx, (claimed as any[])[0]);
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
 
@@ -7039,13 +7072,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     const resumeClaim = await db.execute(sqlExpr`
+      WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
              lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
-       RETURNING id`);
+       RETURNING id, state, lifecycle_claimed_at, (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
+    await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
@@ -7811,16 +7846,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
     await audit(auth, 'sandbox.delete', id, c);
     // Terminal flush: bills the outstanding interval and stamps the watermark
-    // finalized, so no later sampler cycle can bill this sandbox again. A box that
-    // was already stopped bills up to its stopped_at, never to now().
+    // finalized, so no later sampler cycle can bill this sandbox again. Compute
+    // ends at the delete; a box that was not running bills no compute at all.
     const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
-    // An ARCHIVED box is billed for its disk until the delete, at the archived
-    // price: the sampler settles it only every ARCHIVED_SETTLE_SECS, so ending
-    // at stopped_at would forfeit everything since the last settlement.
+    // A STOPPED or ARCHIVED box held its disk until the delete, and the sampler
+    // settles it only every cycle (or every ARCHIVED_SETTLE_SECS), so ending at
+    // stopped_at would forfeit everything since the last settlement. An archived
+    // one is billed at the archived price.
     const wasArchived = (prev?.prev_state ?? sbx.state) === 'archived';
+    const heldDisk = wasArchived || (prev?.prev_state ?? sbx.state) === 'stopped';
     const endAt = wasCompute
       ? new Date()
-      : wasArchived && prev?.deleted_at ? new Date(prev.deleted_at)
+      : heldDisk && prev?.deleted_at ? new Date(prev.deleted_at)
       : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
     // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
     // which is how a metered-but-never-charged interval went unnoticed: the
