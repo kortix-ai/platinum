@@ -93,6 +93,10 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     const cur = new Map<string, { host: string; last: number }>(cursors.map((c: any) =>
       [`${c.sandbox_id}\u0000${c.epoch}`, { host: String(c.host_id), last: Number(c.last_bytes) }]));
 
+    // billing.mode 'disabled' records nothing: the cursor still moves (so the
+    // bytes sent while metering was off are never billed once it is back on),
+    // but no increase reaches the hourly rows the settlement bills from.
+    const recording = !configLoaded() || billingSinks().metering;
     const moves: Array<{ sandbox_id: string; epoch: string; bytes: number }> = [];
     const adds = new Map<string, number>();
     for (const r of known) {
@@ -112,7 +116,7 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
       // updated_at, and a pruned cursor of a live epoch would bill its whole
       // counter again on the next report.
       moves.push({ sandbox_id: r.sandboxId, epoch: r.epoch, bytes: Math.max(c.last, r.egressBytes) });
-      if (delta > 0) adds.set(r.sandboxId, (adds.get(r.sandboxId) ?? 0) + delta);
+      if (delta > 0 && recording) adds.set(r.sandboxId, (adds.get(r.sandboxId) ?? 0) + delta);
     }
     if (moves.length) {
       await tx.execute(sql`

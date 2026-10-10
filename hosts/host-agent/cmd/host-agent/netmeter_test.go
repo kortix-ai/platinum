@@ -65,12 +65,19 @@ func TestMeterStateParseAndRecords(t *testing.T) {
 		t.Fatalf("complete table produced a repair:\n%s", s)
 	}
 	// Only our non-zero counters become records; an acked value is not resent.
-	recs := meterLiveRecords(st, nil)
+	now := time.Now()
+	recs := meterLiveRecords(st, nil, now)
 	if len(recs) != 1 || recs[0] != (meterRecord{SandboxID: "sbx_abc", Epoch: "0011aabb", EgressBytes: 4096}) {
 		t.Fatalf("records: %+v", recs)
 	}
-	if recs := meterLiveRecords(st, map[meterKey]uint64{{"sbx_abc", "0011aabb"}: 4096}); len(recs) != 0 {
+	acked := map[meterKey]meterAck{{"sbx_abc", "0011aabb"}: {bytes: 4096, at: now}}
+	if recs := meterLiveRecords(st, acked, now); len(recs) != 0 {
 		t.Fatalf("unchanged value resent: %+v", recs)
+	}
+	// ...until the refresh interval passes: the CP's cursor must not go idle
+	// long enough to be pruned while the epoch is live.
+	if recs := meterLiveRecords(st, acked, now.Add(meterRefreshEvery)); len(recs) != 1 {
+		t.Fatalf("unchanged value never refreshed: %+v", recs)
 	}
 	// A chain at the wrong priority is rebuilt; the counters are never touched.
 	st.chains[meterFwdChain] = meterChainSpec{typ: "filter", hook: "forward", prio: 0, base: true}
@@ -86,7 +93,7 @@ func TestMeterSpoolAckAndReport(t *testing.T) {
 	hostID = "host_test"
 	t.Cleanup(func() { dataRoot, cpURL, hostID, meterNft = prevData, prevURL, prevHost, prevNft })
 	meterNft = func(stdin string, args ...string) ([]byte, error) { return []byte(meterListingFixture), nil }
-	meterLastAcked = map[meterKey]uint64{}
+	meterLastAcked = map[meterKey]meterAck{}
 
 	now := time.Now()
 	for _, r := range []meterRecord{

@@ -76,6 +76,11 @@ const (
 	meterRuleIn4  = "ptm-inp4-v1"
 
 	meterReportEvery = 30 * time.Second
+	// An unchanged live counter is still resent this often. The control plane
+	// prunes a cursor nobody has touched for 30 days, and a pruned cursor of a
+	// live epoch would bill that epoch's whole counter again on its next report:
+	// a sandbox that sent nothing for a month must keep its cursor alive.
+	meterRefreshEvery = 24 * time.Hour
 	meterBatchMax    = 2000
 	// A final record the control plane has not acked in this long is dropped.
 	// The CP has been unreachable or refusing the route for a week; holding
@@ -830,22 +835,29 @@ type meterAckResp struct {
 	} `json:"acked"`
 }
 
+// meterAck is the last value the control plane acked for a live counter, and when.
+type meterAck struct {
+	bytes uint64
+	at    time.Time
+}
+
 var (
-	meterLastAcked   = map[meterKey]uint64{} // reporter goroutine only
+	meterLastAcked   = map[meterKey]meterAck{} // reporter goroutine only
 	meterPostFailing bool
 )
 
 // meterLiveRecords turns a counter listing into wire records. Zero counters
-// and counters already acked at their current value are skipped: the CP keeps
-// the cumulative cursor, so resending an unchanged value buys nothing.
-func meterLiveRecords(st *meterState, lastAcked map[meterKey]uint64) []meterRecord {
+// and counters acked at their current value within meterRefreshEvery are
+// skipped: the CP keeps the cumulative cursor, so resending an unchanged value
+// buys nothing but keeping that cursor from being pruned.
+func meterLiveRecords(st *meterState, lastAcked map[meterKey]meterAck, now time.Time) []meterRecord {
 	var out []meterRecord
 	for name, n := range st.counters {
 		sid, epoch, ok := parseMeterCounterName(name)
 		if !ok || n == 0 {
 			continue
 		}
-		if lastAcked[meterKey{sid, epoch}] == n {
+		if a, ok := lastAcked[meterKey{sid, epoch}]; ok && a.bytes == n && now.Sub(a.at) < meterRefreshEvery {
 			continue
 		}
 		out = append(out, meterRecord{SandboxID: sid, Epoch: epoch, EgressBytes: n})
@@ -872,7 +884,7 @@ func meterReportOnce(now time.Time) {
 	}
 	var live []meterRecord
 	if st != nil {
-		live = meterLiveRecords(st, meterLastAcked)
+		live = meterLiveRecords(st, meterLastAcked, now)
 		// Forget keys whose counter is gone; a final carries them now.
 		for k := range meterLastAcked {
 			if n, ok := meterCounterName(k.sandboxID, k.epoch); !ok || st.counters[n] == 0 {
@@ -923,7 +935,7 @@ func meterReportOnce(now time.Time) {
 			if r.Final {
 				finalAcks[k] = true
 			} else {
-				meterLastAcked[k] = r.EgressBytes
+				meterLastAcked[k] = meterAck{bytes: r.EgressBytes, at: now}
 			}
 		}
 		if err := meterSpoolAck(finalAcks, now); err != nil {

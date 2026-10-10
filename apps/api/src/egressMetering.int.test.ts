@@ -112,4 +112,18 @@ dbTest('a settlement records, accrues and debits each increase once', async () =
   await sampleEgressBilling();
   const [total] = await pg!`SELECT -SUM(amount_micros)::bigint AS m FROM credit_ledger WHERE org_id = ${ORG} AND type = 'usage'`;
   expect(Number(total.m)).toBe(21);
+
+  // Bytes sent while metering is disabled are never billed, not even once it
+  // is back on: the cursor moves, the hourly rows do not.
+  const setMode = async (m: string) => {
+    await pg!`UPDATE app_config SET value = ${pg!.json(m as any)}, updated_at = now() WHERE key = ${K.BILLING_WRITE_MODE}`;
+    await loadConfig();
+  };
+  await setMode('disabled');
+  await report(HOST_A, 'e2', 9 * MIB);
+  await setMode('dual');
+  await report(HOST_A, 'e2', 10 * MIB);
+  await sampleEgressBilling();
+  const [after] = await pg!`SELECT -SUM(amount_micros)::bigint AS m FROM credit_ledger WHERE org_id = ${ORG} AND type = 'usage'`;
+  expect(Number(after.m)).toBe(22);
 });
