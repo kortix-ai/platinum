@@ -3816,7 +3816,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (snapId) {
         const { snapshots } = await import('../db/schema');
         const { sign: sigSign } = await import('../snapshotSig');
-        const { snapshotBilledBytes } = await import('../snapshotMetering');
+        const { snapshotMeterFields } = await import('../snapshotMetering');
         const manifestHash = String(r.manifestHash ?? '');
         const sizeBytes = r.sizeBytes ?? 0;
         const envelope = manifestHash
@@ -3834,10 +3834,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           manifestKey: r.path ?? `local://${origCmd.sandboxId}/${snapId}`,
           manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
           sizeBytes,
-          uniqueBytes: snapshotBilledBytes(r),
           // Only POST /:id/snapshot marks its command; a fork's source
           // snapshot runs the same op unmarked and is never billed.
-          kind: payload.snapshotKind === 'user' ? 'user' : null,
+          ...snapshotMeterFields(r, payload.snapshotKind === 'user'),
         }).onConflictDoNothing();
       }
     }
@@ -4002,6 +4001,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           commandId: origCmd.id, op: origCmd.op, templateId: boundTemplateId!,
           orgId: ratified[0].orgId ?? null, userId: ratified[0].createdBy ?? null,
           pickedAt: origCmd.pickedAt ?? null, finishedAt: new Date(), outcome,
+          activeMs: (body.result as any)?.buildActiveMs,
         }).catch((e: any) => console.error(`[build-billing] ${origCmd.id} not metered: ${e?.message ?? e}`));
       }
       // A build that reaches 'failed' here has already exhausted its transient-retry

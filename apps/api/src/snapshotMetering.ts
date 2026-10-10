@@ -6,7 +6,8 @@
 // [COALESCE(billed_through, created_at), end) and moves billed_through to end in
 // the same transaction as the billing_events row and the outbox rows, so a
 // replay finds nothing left to bill. end = LEAST(now, sandbox.deleted_at): a
-// deleted sandbox's snapshots stop accruing with it.
+// deleted sandbox's snapshots stop accruing with it. One settlement bills at
+// most the last hour before end (MAX_SNAPSHOT_SETTLE_MS).
 //
 // The leader's billing loop sweeps every 10 minutes; DELETE of a snapshot
 // settles its tail in the same transaction that removes the row.
@@ -19,16 +20,26 @@ import { debitScope, meterPrice, recordCharge } from './meterCharge';
 type Tx = { execute: (q: any) => Promise<any> };
 
 /**
- * The bytes a snapshot is billed for, from the host's sandbox.snapshot
- * result: allocatedBytes (blocks the snapshot actually occupies on disk, so a
- * reflinked or sparse image is not billed at its apparent size) when the
- * agent reports it, else sizeBytes.
+ * The meter columns of a new snapshot row, from the host's sandbox.snapshot
+ * result. A user snapshot is billed on allocatedBytes (blocks it actually
+ * occupies on disk, so a reflinked or sparse image is not billed at its
+ * apparent size). An agent too old to report allocatedBytes only gives the
+ * apparent sizeBytes, which bills a sparse rootfs at its full size forever:
+ * that row is left unbilled (kind NULL), under-billing rather than over.
  */
-export function snapshotBilledBytes(result: { allocatedBytes?: unknown; sizeBytes?: unknown } | null | undefined): number {
+export function snapshotMeterFields(
+  result: { allocatedBytes?: unknown; sizeBytes?: unknown } | null | undefined,
+  userSnapshot: boolean,
+): { uniqueBytes: number; kind: 'user' | null } {
   const pick = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
-  return pick(result?.allocatedBytes) ?? pick(result?.sizeBytes) ?? 0;
+  const allocated = pick(result?.allocatedBytes);
+  return { uniqueBytes: allocated ?? pick(result?.sizeBytes) ?? 0, kind: userSnapshot && allocated != null ? 'user' : null };
 }
 const GIB = 1024 * 1024 * 1024;
+// Longest interval one settlement bills. Time the cursor did not move through
+// (metering off, a stalled leader) is forgiven past this, the same idea as the
+// uptime sampler's MAX_SAMPLE_SECS, instead of back-billing all of it at once.
+export const MAX_SNAPSHOT_SETTLE_MS = 3600_000;
 
 export type SnapshotSettleCtx = { enforced: (orgId: string) => boolean; accumulators: boolean; price: number };
 
@@ -57,8 +68,8 @@ export async function settleSnapshotTx(tx: Tx, snapshotId: string, endMs: number
      FOR UPDATE OF s`) as any[];
   const r = rows[0];
   if (!r) return [];
-  const fromMs = Number(r.from_ms);
   const toMs = Math.min(endMs, r.deleted_ms == null ? Infinity : Number(r.deleted_ms));
+  const fromMs = Math.max(Number(r.from_ms), toMs - MAX_SNAPSHOT_SETTLE_MS);
   if (!(toMs > fromMs)) return [];
   await tx.execute(sql`UPDATE snapshots SET billed_through = ${new Date(toMs).toISOString()}::timestamptz WHERE id = ${snapshotId}`);
   const gibSeconds = Math.round((Number(r.bytes) / GIB) * ((toMs - fromMs) / 1000));

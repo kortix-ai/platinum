@@ -1729,7 +1729,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
-           COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
+           COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.uptime' AND be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
            COALESCE(SUM(${usageMicros('be')}), 0)                                         AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id

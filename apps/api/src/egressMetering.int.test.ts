@@ -1,15 +1,16 @@
 // Network egress, against real rows: the host's cumulative counters become
 // hourly increases exactly once (a replay, a counter going backwards, a new
-// epoch and another host's report of an epoch it does not own), and a
-// settlement records, accrues and debits each increase once however often the
-// sweep runs.
+// epoch and another host's report of an epoch it does not own); only the host
+// a sandbox is on (or, for a final, ran on) opens an epoch; no increase passes
+// 10 Gbit/s; and a settlement records, accrues and debits each increase once
+// however often the sweep runs.
 //
 // Run:
 //   DATABASE_URL=... bun test src/egressMetering.int.test.ts
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
+import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, makeHost, makeHostCommand, cleanupOrg } from './test/factories';
 import { K, loadConfig, setConfig } from './config';
 import { ingestNetUsage, sampleEgressBilling } from './egressMetering';
 
@@ -17,7 +18,7 @@ const ACTOR = 'egressMetering.int';
 const MIB = 1024 * 1024;
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED, K.ENFORCE_ORG_ALLOWLIST, K.EGRESS_PRICE];
 let pg: ReturnType<typeof postgres> | null = null;
-let ORG = '', TPL = '', SBX = '';
+let ORG = '', TPL = '', SBX = '', SBX2 = '';
 const HOST_A = `host_egress_a_${process.pid}`, HOST_B = `host_egress_b_${process.pid}`;
 let snapshot: any[] = [];
 
@@ -38,17 +39,22 @@ beforeAll(async () => {
   ORG = await makeOrg(pg);
   await makeCreditAccount(pg, ORG, 100_000_000);
   TPL = await makeTemplate(pg);
-  SBX = await makeSandbox(pg, { orgId: ORG, templateId: TPL }, { createdBy: 'usr_egress_int' });
+  await makeHost(pg, { id: HOST_A });
+  await makeHost(pg, { id: HOST_B });
+  SBX = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST_A }, { createdBy: 'usr_egress_int' });
+  SBX2 = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST_A }, { createdBy: 'usr_egress_int' });
 });
 
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM sandbox_egress_cursor WHERE sandbox_id = ${SBX}`;
-  await pg`DELETE FROM sandbox_egress_hourly WHERE sandbox_id = ${SBX}`;
+  await pg`DELETE FROM sandbox_egress_cursor WHERE sandbox_id IN ${pg([SBX, SBX2])}`;
+  await pg`DELETE FROM sandbox_egress_hourly WHERE sandbox_id IN ${pg([SBX, SBX2])}`;
   await pg`DELETE FROM billing_usage_period_user WHERE org_id = ${ORG}`;
   await pg`DELETE FROM billing_usage_period_org WHERE org_id = ${ORG}`;
-  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${SBX}`;
-  await pg`DELETE FROM sandboxes WHERE id = ${SBX}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg([SBX, SBX2])}`;
+  await pg`DELETE FROM host_commands WHERE host_id IN ${pg([HOST_A, HOST_B])}`;
+  await pg`DELETE FROM sandboxes WHERE id IN ${pg([SBX, SBX2])}`;
+  await pg`DELETE FROM hosts WHERE id IN ${pg([HOST_A, HOST_B])}`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await cleanupOrg(pg, ORG);
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS)}`;
@@ -126,4 +132,27 @@ dbTest('a settlement records, accrues and debits each increase once', async () =
   await sampleEgressBilling();
   const [after] = await pg!`SELECT -SUM(amount_micros)::bigint AS m FROM credit_ledger WHERE org_id = ${ORG} AND type = 'usage'`;
   expect(Number(after.m)).toBe(22);
+});
+
+dbTest('only the host a sandbox is on opens an epoch; a final also from a host it ran on', async () => {
+  const bytes2 = async () => Number((await pg!`SELECT COALESCE(SUM(bytes), 0)::bigint AS b FROM sandbox_egress_hourly WHERE sandbox_id = ${SBX2}`)[0].b);
+  expect((await ingestNetUsage(HOST_B, [{ sandboxId: SBX2, epoch: 'b1', egressBytes: 50 * MIB }])).acked).toEqual([]);
+  const finalB = () => ingestNetUsage(HOST_B, [{ sandboxId: SBX2, epoch: 'b1', egressBytes: 50 * MIB, final: true }]);
+  expect((await finalB()).acked).toEqual([]);
+  expect(await bytes2()).toBe(0);
+  // The host it just left flushing its last counter.
+  await makeHostCommand(pg!, { hostId: HOST_B, sandboxId: SBX2 }, { op: 'sandbox.create', status: 'done' });
+  expect((await finalB()).acked).toEqual([{ sandboxId: SBX2, epoch: 'b1' }]);
+  expect(await bytes2()).toBe(50 * MIB);
+});
+
+dbTest('an increase past 10 Gbit/s since the last report is clamped and never billed later', async () => {
+  const bytes2 = async () => Number((await pg!`SELECT COALESCE(SUM(bytes), 0)::bigint AS b FROM sandbox_egress_hourly WHERE sandbox_id = ${SBX2}`)[0].b) - 50 * MIB;
+  // SBX2 was created moments ago: a new epoch may hold at most 60 s of 10 Gbit/s.
+  const CAP = 1.25e9 * 60;
+  expect((await ingestNetUsage(HOST_A, [{ sandboxId: SBX2, epoch: 'big', egressBytes: 10 * CAP }])).acked.length).toBe(1);
+  expect(await bytes2()).toBe(CAP);
+  // The cursor kept the reported value: the clamped excess never comes back.
+  await ingestNetUsage(HOST_A, [{ sandboxId: SBX2, epoch: 'big', egressBytes: 10 * CAP + MIB }]);
+  expect(await bytes2()).toBe(CAP + MIB);
 });

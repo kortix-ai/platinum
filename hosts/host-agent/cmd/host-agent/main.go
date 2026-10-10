@@ -4650,6 +4650,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 			}
 		}
+		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_context":
 		// Build a template from an UPLOADED build context (a .tar.gz in S3,
@@ -4690,6 +4691,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 			}
 		}
+		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_git":
 		// Build a template from a PUBLIC git repo: clone it, then build a
@@ -4724,6 +4726,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 			}
 		}
+		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_image":
 		var p struct {
@@ -4756,6 +4759,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 			}
 		}
+		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_cancel":
 		// User cancelled an in-flight build (POST /v1/templates/:id/cancel). SIGKILL
@@ -4922,6 +4926,9 @@ func handle(ctx context.Context, c hostCommand) {
 		// Gate the per-file S3 downloads + ext4 rewrites (CAS delta).
 		heavyOpsGate.acquire(true)
 		defer heavyOpsGate.release(true)
+		// Billed from here (buildActiveMs, see stampBuildActive): not the wait
+		// for the gate.
+		patchFrom := time.Now()
 		extra, err := patchTemplateFiles(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, files)
 		if err != nil {
 			errMsg = err.Error()
@@ -4932,6 +4939,7 @@ func handle(ctx context.Context, c hostCommand) {
 				result.(map[string]any)[k] = v
 			}
 		}
+		result.(map[string]any)["buildActiveMs"] = time.Since(patchFrom).Milliseconds()
 
 	case "template.boot_test":
 		// On-demand re-run of the build-time boot-test gate against an existing

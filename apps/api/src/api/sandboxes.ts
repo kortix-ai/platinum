@@ -6439,7 +6439,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (cmd?.status === 'done') {
       const r = (cmd.result ?? {}) as any;
       const { sign: sigSign } = await import('../snapshotSig');
-      const { snapshotBilledBytes } = await import('../snapshotMetering');
+      const { snapshotMeterFields } = await import('../snapshotMetering');
       const manifestHash = String(r.manifestHash ?? '');
       const sizeBytes = r.sizeBytes ?? 0;
       const envelope = manifestHash
@@ -6457,8 +6457,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         manifestKey: r.path ?? `local://${id}/${snapId}`,
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
-        uniqueBytes: snapshotBilledBytes(r),
-        kind: 'user',
+        ...snapshotMeterFields(r, true),
       }).onConflictDoNothing();
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });

@@ -1,6 +1,7 @@
 // Template build minutes, through the real completion route: a build that ends
 // ready bills the wall-clock of its final attempt once, a build failed by the
-// tenant's own step bills too, and a platform fault is forgiven.
+// tenant's own step bills too, a platform fault is forgiven, and the time a
+// build waited for a host build slot is not billed.
 //
 // Run:
 //   DATABASE_URL=... bun test src/buildMetering.int.test.ts
@@ -112,4 +113,12 @@ dbTest('a tenant fault bills; a platform fault is forgiven', async () => {
   const [t] = await pg!`SELECT state FROM templates WHERE id = ${platform.tpl}`;
   expect(t.state).toBe('failed');
   expect(await billedSecs(platform.tpl)).toEqual([]);
+});
+
+dbTest('the wait for a build slot is not billed', async () => {
+  // Picked up 90 s ago, but the agent ran the build for 30 s of it.
+  const { tpl, cmd } = await build();
+  await complete({ commandId: cmd, status: 'done',
+    result: { templateId: tpl, manifestS3Key: `local/templates/${tpl}/manifest.json`, buildActiveMs: 30_000 } });
+  expect(await billedSecs(tpl)).toEqual([30]);
 });

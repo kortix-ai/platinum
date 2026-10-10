@@ -1,5 +1,8 @@
 // Template build meter: the wall-clock of a build's FINAL attempt, from the
-// moment its host picked the command up to the completion that ratified it.
+// moment its host picked the command up to the completion that ratified it,
+// capped at the time the host reports the build actually ran (buildActiveMs:
+// from acquiring a build slot to the result, so the wait for a slot is free).
+// An agent too old to report it is billed the wall-clock.
 //
 // Called from the command-completion ratify block (api/hosts.ts) only for a
 // build that ended ready, or failed on the tenant's own input (their RUN step,
@@ -19,6 +22,7 @@ export async function meterTemplateBuild(b: {
   commandId: string; op: string; templateId: string;
   orgId: string | null; userId: string | null;
   pickedAt: Date | null; finishedAt: Date; outcome: 'ready' | 'tenant_fault';
+  activeMs?: unknown;
 }): Promise<void> {
   if (!b.orgId || !b.pickedAt) return;
   if (!configLoaded()) {
@@ -27,7 +31,9 @@ export async function meterTemplateBuild(b: {
   }
   const sinks = billingSinks();
   if (!sinks.metering) return;
-  const seconds = Math.round((b.finishedAt.getTime() - b.pickedAt.getTime()) / 1000);
+  const wallMs = b.finishedAt.getTime() - b.pickedAt.getTime();
+  const activeMs = typeof b.activeMs === 'number' && Number.isFinite(b.activeMs) && b.activeMs >= 0 ? b.activeMs : Infinity;
+  const seconds = Math.round(Math.min(wallMs, activeMs) / 1000);
   if (!(seconds > 0)) return;
   const enforced = await debitScope([b.orgId], 'build-billing');
   const keys = await db.transaction((tx) => recordCharge(tx, {

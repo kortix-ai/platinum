@@ -598,14 +598,39 @@ var buildGate = make(chan struct{}, 2)
 // not scheduling priority. So we hold the build's HEAVY phase off while a guest is
 // booting, bounded so a build can never starve indefinitely (a boot window is a few
 // seconds; the cap keeps a pathological boot-storm from blocking builds forever).
-func acquireBuildSlot() {
+//
+// The moment it returns is when templateID's build starts doing work: it is
+// recorded for buildActiveMs, so the build is billed from here and not for the
+// time it spent queued behind other builds or held off by a booting guest.
+func acquireBuildSlot(templateID string) {
 	buildGate <- struct{}{}
 	deadline := time.Now().Add(20 * time.Second)
 	for guestBooting() && time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
 	}
+	buildSlotAt.Store(templateID, time.Now())
 }
 func releaseBuildSlot() { <-buildGate }
+
+// buildSlotAt maps a template id to when its build last acquired a slot.
+var buildSlotAt sync.Map
+
+// stampBuildActive adds buildActiveMs to a build command's result: how long the
+// build ran from acquiring its slot (acquireBuildSlot) to now, the result being
+// ready (boot test and chunk upload included). The control plane bills that
+// instead of the time since the command was picked up, which also counts the
+// wait for a slot. 0 when the build never got a slot.
+func stampBuildActive(result any, templateID string) {
+	m, ok := result.(map[string]any)
+	if !ok {
+		return
+	}
+	var ms int64
+	if at, ok := buildSlotAt.LoadAndDelete(templateID); ok {
+		ms = time.Since(at.(time.Time)).Milliseconds()
+	}
+	m["buildActiveMs"] = ms
+}
 
 // archiveGate bounds concurrent sandbox archive + backup operations on this host.
 // Each is a tar+zstd of a multi-GB rootfs FOLLOWED BY a multi-GB S3 upload. Run

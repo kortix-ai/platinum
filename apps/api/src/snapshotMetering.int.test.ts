@@ -1,6 +1,8 @@
 // User snapshot storage, against real rows: a user snapshot bills its unique
 // bytes from creation, once however often the sweep runs; a fork's snapshot
 // is free; and DELETE settles the tail in the transaction that removes the row.
+// One settlement bills at most an hour, and a snapshot from an agent that does
+// not report allocated bytes is never billed.
 //
 // Run:
 //   DATABASE_URL=... bun test src/snapshotMetering.int.test.ts
@@ -10,7 +12,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { K, loadConfig, setConfig } from './config';
-import { sampleSnapshotBilling } from './snapshotMetering';
+import { sampleSnapshotBilling, snapshotMeterFields } from './snapshotMetering';
 import { sandboxesRoute } from './api/sandboxes';
 
 const ACTOR = 'snapshotMetering.int';
@@ -96,10 +98,27 @@ dbTest('DELETE settles the tail in the transaction that removes the row', async 
   expect((await pg!`SELECT 1 FROM snapshots WHERE id = ${id}`).length).toBe(0);
   // From the last settlement (T0 + 1 h) to the delete: 2 GiB-seconds per
   // second, billed up to the request, not to the next sweep.
-  const tailSecs = (Date.now() - (T0 + 3600_000)) / 1000;
+  const tailSecs = Math.min(3600, (Date.now() - (T0 + 3600_000)) / 1000);
   const tail = (await charged()) - before;
   expect(Math.abs(tail - 2 * tailSecs), `tail=${tail} expected~${2 * tailSecs}`).toBeLessThan(10);
   // The sweep finds nothing left to bill.
   await sampleSnapshotBilling();
   expect((await charged()) - before).toBe(tail);
+});
+
+dbTest('one settlement bills at most the last hour', async () => {
+  const id = `snap_old_${process.pid}`;
+  const now = Date.now();
+  await pg!`INSERT INTO snapshots (id, sandbox_id, manifest_key, manifest_signature, size_bytes, unique_bytes, kind, created_at)
+            VALUES (${id}, ${SBX}, 'local://x', 'unsigned-v1', ${GIB}, ${GIB}, 'user', ${new Date(now - 5 * 3600_000).toISOString()}::timestamptz)`;
+  await sampleSnapshotBilling({ now: new Date(now) });
+  // 1 GiB for 5 hours unbilled: one hour of it, 3600 GiB-seconds at 1 µ$ each.
+  const rows = await pg!`SELECT amount_micros FROM credit_ledger WHERE org_id = ${ORG} AND type = 'usage' AND metadata->>'snapshotId' = ${id}`;
+  expect(rows.map((r: any) => Number(r.amount_micros))).toEqual([-3600]);
+});
+
+dbTest('an agent that reports no allocated bytes leaves the snapshot unbilled', () => {
+  // An old agent's sizeBytes is the sparse apparent size: never bill on it.
+  expect(snapshotMeterFields({ sizeBytes: 8 * GIB }, true)).toEqual({ uniqueBytes: 8 * GIB, kind: null });
+  expect(snapshotMeterFields({ sizeBytes: 8 * GIB, allocatedBytes: GIB }, true)).toEqual({ uniqueBytes: GIB, kind: 'user' });
 });

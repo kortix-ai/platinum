@@ -7,6 +7,15 @@
 // each report adds only the increase to sandbox_egress_hourly, in one
 // transaction, so a replayed report adds nothing. The first host to report an
 // epoch owns it; the same epoch from another host is ignored and not acked.
+// A host may only open an epoch for a sandbox placed on it (sandboxes.host_id),
+// or, for a FINAL record, one it has been sent a command for (host_commands):
+// that is the host a sandbox just left, flushing its last counter. sandboxes
+// keeps no previous-host column, and the command queue is the only record of
+// where a sandbox ran. Anything else is not acked.
+// No increase may exceed what a 10 Gbit/s link could send since the last
+// report (or, for a new epoch, since the sandbox was created). The excess is
+// logged and dropped, never deferred: the cursor still moves to the reported
+// value, so it cannot bill later either.
 // A counter that went backwards adds nothing (and is logged): the cursor keeps
 // the higher value, so later growth is never billed twice.
 //
@@ -39,6 +48,11 @@ const NetUsageRecord = z.object({
 
 export type NetUsageAck = { sandboxId: string; epoch: string };
 
+/** The fastest a sandbox can send: 10 Gbit/s, in bytes per second. */
+export const EGRESS_MAX_BYTES_PER_SEC = 1.25e9;
+/** The least time an increase is checked against, so report jitter never clamps. */
+const EGRESS_MIN_WINDOW_SECS = 60;
+
 /**
  * Apply one host's report. Returns every record that is applied or was
  * already applied; a malformed record, or an epoch another host owns, is left
@@ -66,11 +80,21 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     // Owner (org, member) from the sandbox row, soft-deleted ones included so
     // a final flush after delete still bills. Unknown sandboxes are acked and
     // dropped: there is nobody to bill and the host must not keep them.
+    // ran_here is only asked for sandboxes with a final record in the batch.
+    const finalIds = [...new Set(recs.filter((r) => r.final).map((r) => r.sandboxId))];
     const owners = await tx.execute(sql`
-      SELECT id, org_id, created_by FROM sandboxes
+      SELECT id, org_id, created_by, host_id,
+             EXTRACT(EPOCH FROM now() - created_at)::float8 AS age_secs,
+             CASE WHEN id IN (SELECT jsonb_array_elements_text(${JSON.stringify(finalIds)}::jsonb))
+                  THEN EXISTS (SELECT 1 FROM host_commands hc WHERE hc.sandbox_id = sandboxes.id AND hc.host_id = ${hostId})
+                  ELSE false END AS ran_here
+        FROM sandboxes
        WHERE id IN (SELECT DISTINCT sandbox_id FROM jsonb_to_recordset(${input}::jsonb) AS r(sandbox_id text))`) as any[];
-    const owner = new Map<string, { org: string; user: string | null }>(
-      owners.map((o: any) => [String(o.id), { org: String(o.org_id), user: o.created_by ?? null }]));
+    const owner = new Map<string, { org: string; user: string | null; host: string | null; ageSecs: number; ranHere: boolean }>(
+      owners.map((o: any) => [String(o.id), {
+        org: String(o.org_id), user: o.created_by ?? null, host: o.host_id ?? null,
+        ageSecs: Number(o.age_secs), ranHere: o.ran_here === true,
+      }]));
     const known = recs.filter((r) => {
       if (owner.has(r.sandboxId)) return true;
       acked.push({ sandboxId: r.sandboxId, epoch: r.epoch });
@@ -78,20 +102,34 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     });
     if (!known.length) return;
     const knownJson = JSON.stringify(known.map((r) => ({ sandbox_id: r.sandboxId, epoch: r.epoch })));
-    await tx.execute(sql`
-      INSERT INTO sandbox_egress_cursor (sandbox_id, epoch, host_id, last_bytes)
-      SELECT sandbox_id, epoch, ${hostId}, 0 FROM jsonb_to_recordset(${knownJson}::jsonb) AS r(sandbox_id text, epoch text)
-      ORDER BY sandbox_id, epoch
-      ON CONFLICT (sandbox_id, epoch) DO NOTHING`);
+    // Only a host the sandbox is placed on (or, for a final, ran on) may open
+    // an epoch; an existing epoch is checked against its owner below.
+    const mayOpen = known.filter((r) => {
+      const o = owner.get(r.sandboxId)!;
+      return o.host === hostId || (r.final === true && o.ranHere);
+    });
+    const opened = new Set<string>();
+    if (mayOpen.length) {
+      const ins = await tx.execute(sql`
+        INSERT INTO sandbox_egress_cursor (sandbox_id, epoch, host_id, last_bytes)
+        SELECT sandbox_id, epoch, ${hostId}, 0
+          FROM jsonb_to_recordset(${JSON.stringify(mayOpen.map((r) => ({ sandbox_id: r.sandboxId, epoch: r.epoch })))}::jsonb)
+            AS r(sandbox_id text, epoch text)
+        ORDER BY sandbox_id, epoch
+        ON CONFLICT (sandbox_id, epoch) DO NOTHING
+        RETURNING sandbox_id, epoch`) as any[];
+      for (const i of ins) opened.add(`${i.sandbox_id}\u0000${i.epoch}`);
+    }
     const cursors = await tx.execute(sql`
-      SELECT c.sandbox_id, c.epoch, c.host_id, c.last_bytes
+      SELECT c.sandbox_id, c.epoch, c.host_id, c.last_bytes,
+             EXTRACT(EPOCH FROM now() - c.updated_at)::float8 AS idle_secs
         FROM sandbox_egress_cursor c
         JOIN jsonb_to_recordset(${knownJson}::jsonb) AS r(sandbox_id text, epoch text)
           ON r.sandbox_id = c.sandbox_id AND r.epoch = c.epoch
        ORDER BY c.sandbox_id, c.epoch
        FOR UPDATE OF c`) as any[];
-    const cur = new Map<string, { host: string; last: number }>(cursors.map((c: any) =>
-      [`${c.sandbox_id}\u0000${c.epoch}`, { host: String(c.host_id), last: Number(c.last_bytes) }]));
+    const cur = new Map<string, { host: string; last: number; idleSecs: number }>(cursors.map((c: any) =>
+      [`${c.sandbox_id}\u0000${c.epoch}`, { host: String(c.host_id), last: Number(c.last_bytes), idleSecs: Number(c.idle_secs) }]));
 
     // billing.mode 'disabled' records nothing: the cursor still moves (so the
     // bytes sent while metering was off are never billed once it is back on),
@@ -100,17 +138,28 @@ export async function ingestNetUsage(hostId: string, rawRecords: unknown[]): Pro
     const moves: Array<{ sandbox_id: string; epoch: string; bytes: number }> = [];
     const adds = new Map<string, number>();
     for (const r of known) {
-      const c = cur.get(`${r.sandboxId}\u0000${r.epoch}`);
-      if (!c) continue;
+      const key = `${r.sandboxId}\u0000${r.epoch}`;
+      const c = cur.get(key);
+      if (!c) {
+        console.warn(`[egress] host ${hostId} reported new epoch ${r.epoch} for ${r.sandboxId}, which is not placed on it; ignored`);
+        continue;
+      }
       if (c.host !== hostId) {
         console.warn(`[egress] host ${hostId} reported ${r.sandboxId} epoch ${r.epoch}, owned by host ${c.host}; ignored`);
         continue;
       }
       acked.push({ sandboxId: r.sandboxId, epoch: r.epoch });
-      const delta = r.egressBytes - c.last;
+      let delta = r.egressBytes - c.last;
       if (delta < 0) {
         console.warn(`[egress] counter went backwards for ${r.sandboxId} epoch ${r.epoch} on ${hostId}: `
           + `${c.last} -> ${r.egressBytes}; nothing added`);
+      }
+      const windowSecs = Math.max(EGRESS_MIN_WINDOW_SECS, opened.has(key) ? owner.get(r.sandboxId)!.ageSecs : c.idleSecs);
+      const ceiling = Math.floor(EGRESS_MAX_BYTES_PER_SEC * windowSecs);
+      if (delta > ceiling) {
+        console.warn(`[egress] ${r.sandboxId} epoch ${r.epoch} on ${hostId} grew ${delta} bytes in ${Math.round(windowSecs)}s, `
+          + `past the ${EGRESS_MAX_BYTES_PER_SEC * 8 / 1e9} Gbit/s ceiling; ${delta - ceiling} bytes dropped`);
+        delta = ceiling;
       }
       // Every reported cursor is touched, idle or not: pruning keys on
       // updated_at, and a pruned cursor of a live epoch would bill its whole
