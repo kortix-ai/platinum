@@ -33,6 +33,7 @@
 // evidence of what it was fixing.
 
 import { sql } from 'drizzle-orm';
+import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
 export type Executor = { execute: (q: any) => Promise<any> };
 
@@ -146,8 +147,9 @@ export type AccrualFinding = {
   kind: 'over_debited' | 'ledger_mismatch';
   /**
    * Which meter's counters disagree. Volumes are metered into daily receipts
-   * (volume_billing_usage) and debited on their own, never through
-   * billing_usage_period_org, so they are reconciled against their own rows.
+   * (volume_billing_usage) and debited on their own, never through the sandbox
+   * counters of billing_usage_period_org, so they are reconciled against their
+   * own rows.
    */
   meter: 'sandbox' | 'volume';
 };
@@ -197,8 +199,9 @@ export async function reconcileAccruals(
              -SUM(amount_micros)::bigint AS usage
         FROM credit_ledger
        WHERE type = 'usage'
-         -- Volume debits never touch billing_usage_period_org; they are
-         -- reconciled against their receipts below.
+         -- Volume debits never touch the sandbox counters of
+         -- billing_usage_period_org; they are reconciled against their
+         -- receipts below.
          AND metadata->>'meter' IS DISTINCT FROM 'volume_storage'
          -- Exact lower bound: a usage row is never created BEFORE the period it
          -- pays for. Deliberately no upper bound — a settlement that lands in
@@ -237,27 +240,40 @@ export async function reconcileAccruals(
   `)) as any[];
 
   // Volumes: the receipts' debited_micros against the ledger rows that paid
-  // for them, per accrual period. A settlement debits exactly the sum of the
-  // receipt deltas it wrote, in the same transaction, so this is an equality
-  // too. FULL JOIN: a debit with no receipts behind it is as wrong as the
-  // reverse. Rounding cannot over-debit here (both columns are floors of the
-  // same numerator, the chargeable one no larger), so no allowance is made.
+  // for them, per accrual period. A settlement records exactly the sum of the
+  // receipt deltas it wrote as one outbox debit, in the same transaction, so
+  // this is an equality too. FULL JOIN: a debit with no receipts behind it is
+  // as wrong as the reverse. Rounding cannot over-debit here (both columns are
+  // floors of the same numerator, the chargeable one no larger), so no
+  // allowance is made.
+  //
+  // Receipts are REGIONAL and the ledger is global, so only the ledger rows
+  // this region metered are matched (metadata.region; unstamped rows predate
+  // the outbox and were debited in place, in the home region), and a debit
+  // still waiting in this region's outbox counts as taken.
   const volRows = (await ex.execute(sql`
     WITH bound AS (
       SELECT (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
              - (${periods} || ' months')::interval AS at
     ), led AS (
-      SELECT org_id,
-             COALESCE(
-               CASE WHEN metadata->>'period' ~ '^[1-9][0-9]{3}-(0[1-9]|1[0-2])-01T00:00:00(\\.[0-9]{3})?Z$'
-                    THEN (metadata->>'period')::timestamptz END,
-               date_trunc('month', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-             ) AS period_start,
-             -SUM(amount_micros)::bigint AS usage
-        FROM credit_ledger
-       WHERE type = 'usage' AND metadata->>'meter' = 'volume_storage'
-         AND created_at >= (SELECT at FROM bound)
-       GROUP BY 1, 2
+      SELECT org_id, period_start, SUM(usage)::bigint AS usage FROM (
+        SELECT org_id,
+               COALESCE(
+                 CASE WHEN metadata->>'period' ~ '^[1-9][0-9]{3}-(0[1-9]|1[0-2])-01T00:00:00(\\.[0-9]{3})?Z$'
+                      THEN (metadata->>'period')::timestamptz END,
+                 date_trunc('month', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+               ) AS period_start,
+               -amount_micros AS usage
+          FROM credit_ledger
+         WHERE type = 'usage' AND metadata->>'meter' = 'volume_storage'
+           AND COALESCE(metadata->>'region', ${PT_HOME_REGION}) = ${PT_REGION || PT_HOME_REGION}
+           AND created_at >= (SELECT at FROM bound)
+        UNION ALL
+        SELECT org_id, period_start, micros AS usage
+          FROM billing_settlement_outbox
+         WHERE kind = 'volume' AND target = 'debit' AND shipped_at IS NULL
+           AND period_start >= (SELECT at FROM bound)
+      ) l GROUP BY 1, 2
     ), rec AS (
       SELECT org_id,
              -- A plain timestamp: date_trunc on a date would truncate in the session zone.

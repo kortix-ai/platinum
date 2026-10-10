@@ -1,0 +1,1 @@
+ALTER TABLE "billing_usage_period_org" ADD COLUMN "volume_accrued_micros" bigint DEFAULT 0 NOT NULL;

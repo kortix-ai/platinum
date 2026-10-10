@@ -1,16 +1,19 @@
 // THE SETTLEMENT OUTBOX: regional metering hands its money side to the
 // global database, exactly once.
 //
-// Three writers meter usage in a REGION's database — the flush
-// (billingFinalize), the uptime sampler (billing.ts) and the request meter
-// (requestMeter.ts) — and all three used to write the money side of the same
-// interval in the same transaction: the period accumulators
+// Four writers meter usage in a REGION's database — the flush
+// (billingFinalize), the uptime sampler (billing.ts), the request meter
+// (requestMeter.ts) and the volume meter (volumeMetering.ts) — and all of them
+// used to write the money side of the same interval in the same transaction:
+// the period accumulators
 // (billing_usage_period_org/user) and the credit debit (credit_ledger). Those
 // are GLOBAL tables (db/ownership.ts). One transaction cannot span the two
 // databases, so each writer now records what it owes as rows here, in its own
 // regional transaction, and this module ships them.
 //
-// A row has one TARGET: 'org' adds micros/settles to billing_usage_period_org,
+// A row has one TARGET: 'org' adds micros/settles to billing_usage_period_org
+// (a 'volume' row to its volume_accrued_micros instead, leaving the sandbox
+// counters the reconciler checks untouched),
 // 'user' to billing_usage_period_user, 'debit' takes micros out of the org's
 // credits under the row's key — which for a debit row IS the ledger
 // idempotency key the pre-outbox code used, byte for byte, so an interval in
@@ -37,7 +40,7 @@ import { useCredits } from './credits';
 import { cfgNumber, K } from './config';
 
 export type SettlementTarget = 'org' | 'user' | 'debit';
-export type SettlementKind = 'flush' | 'sampler' | 'requests';
+export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume';
 
 export type SettlementRow = {
   key: string;
@@ -118,6 +121,15 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
         INSERT INTO billing_settlement_claims (key, org_id) VALUES (${row.key}, ${row.org_id})
         ON CONFLICT (key) DO NOTHING RETURNING key`) as unknown as Array<{ key: string }>;
       if (!claimed.length) return { applied: false, debitedMicros: 0 };
+      if (row.target === 'org' && row.kind === 'volume') {
+        await g.execute(sql`
+          INSERT INTO billing_usage_period_org (org_id, period_start, volume_accrued_micros)
+          VALUES (${row.org_id}, ${row.period_start}::timestamptz, ${micros})
+          ON CONFLICT (org_id, period_start) DO UPDATE
+            SET volume_accrued_micros = billing_usage_period_org.volume_accrued_micros + EXCLUDED.volume_accrued_micros,
+                updated_at            = now()`);
+        return { applied: true, debitedMicros: 0 };
+      }
       if (row.target === 'org') {
         await g.execute(sql`
           INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
@@ -144,7 +156,8 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
         orgId: row.org_id,
         amountMicros: micros,
         idempotencyKey: row.key,
-        description: row.kind === 'requests' ? 'sandbox requests' : 'sandbox usage',
+        description: row.kind === 'requests' ? 'sandbox requests'
+          : row.kind === 'volume' ? 'Volume storage usage' : 'sandbox usage',
         metadata: row.metadata ?? undefined,
         tx: g,
       });

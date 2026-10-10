@@ -3550,6 +3550,10 @@ export const billingUsagePeriodOrg = pgTable('billing_usage_period_org', {
   accruedMicros: numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
   debitedMicros: bigint('debited_micros', { mode: 'number' }).notNull().default(0),
   settleCount:   bigint('settle_count',   { mode: 'number' }).notNull().default(0),
+  // Volume storage metered in ANY region (volumeMetering.ts), shipped here by
+  // the settlement outbox. Its own column so accrued/debited/settle_count stay
+  // the sandbox meters' counters the reconciler checks against the ledger.
+  volumeAccruedMicros: bigint('volume_accrued_micros', { mode: 'number' }).notNull().default(0),
   updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.periodStart] }),
