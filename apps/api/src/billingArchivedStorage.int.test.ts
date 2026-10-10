@@ -174,3 +174,33 @@ dbTest('auto-deleting an archived box settles its archived tail once, at the arc
   expect(s[0].ended_at, 'the archived segment is closed by the delete').not.toBeNull();
   expect(s[0].close_reason).toBe('delete');
 }, 15000);
+
+dbTest('a storage segment parked in failed-start or archiving is closed, never billed', async () => {
+  const ids: string[] = [];
+  for (const state of ['failed-start', 'archiving']) {
+    const id = await seed('stopped', 120);
+    await sampleUptime(undefined, { sandboxId: id });
+    // Parked two hours ago, in a state the sampler does not bill.
+    await pg!`UPDATE sandboxes SET state = ${state} WHERE id = ${id}`;
+    await pg!`UPDATE billing_usage_segments
+                 SET started_at = started_at - interval '2 hours',
+                     settled_through = settled_through - interval '2 hours'
+               WHERE sandbox_id = ${id} AND ended_at IS NULL`;
+    ids.push(id);
+  }
+
+  const { closeParkedSegments } = await import('./reconciler');
+  expect(await closeParkedSegments(ids)).toBe(2);
+  await sampleUptime(undefined, { sandboxId: ids[0] });
+  await sampleUptime(undefined, { sandboxId: ids[1] });
+
+  for (const id of ids) {
+    const s = await segments(id);
+    expect(s.length).toBe(1);
+    expect(s[0].ended_at, 'the parked segment no longer dangles').not.toBeNull();
+    expect(s[0].close_reason).toBe('park');
+    expect((await rows(id)).length, 'closed, not billed').toBe(1);
+    const [wm] = await pg!`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+    expect(wm.finalized_at, 'still a live sandbox').toBeNull();
+  }
+});

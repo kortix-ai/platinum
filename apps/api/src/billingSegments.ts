@@ -54,6 +54,7 @@ export type CloseReason =
   | 'flag'      // storage stopped accruing (bill_storage off, or disk gone)
   | 'delete'    // terminal flush
   | 'reanchor'  // metering was disabled and resumed; anchors moved
+  | 'park'      // the sandbox parked in a state the sampler does not bill (failed-start, archiving)
   | 'cutover';  // this settlement is on the far side of the compact-read boundary
 
 /** An open segment as read back with the watermark. Only these fields decide. */
