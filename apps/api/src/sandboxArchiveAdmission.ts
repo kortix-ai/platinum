@@ -2,6 +2,7 @@ import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { sandboxes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
+import { finalizeInterval, noteDeferredSettlement } from './billingFinalize';
 
 /** Publish the archive claim and its command together, on the caller's pool. */
 export async function claimAndEnqueueSandboxArchive(
@@ -17,8 +18,33 @@ export async function claimAndEnqueueSandboxArchive(
     }).where(and(
       eq(sandboxes.id, args.sandboxId), eq(sandboxes.hostId, args.hostId),
       eq(sandboxes.state, 'stopped'), isNull(sandboxes.deletedAt), args.extraWhere,
-    )).returning({ id: sandboxes.id });
+    )).returning({
+      id: sandboxes.id, orgId: sandboxes.orgId, createdBy: sandboxes.createdBy,
+      cpu: sandboxes.cpu, ramMb: sandboxes.ramMb, diskGb: sandboxes.diskGb,
+      claimedAt: sandboxes.lifecycleClaimedAt,
+    });
     if (!claimed.length) return null;
+    // The sampler skips 'archiving', and the first archived settlement is
+    // floored at billable_since (stamped on 'archived'), so the stopped storage
+    // accrued since the last sample (up to one cycle) is settled here, in the
+    // claim's transaction, or never. The storage segment stays open: the first
+    // archived settlement closes it and opens the archived-price one. Under a
+    // SAVEPOINT: a billing failure must not block the archive.
+    const c = claimed[0];
+    try {
+      const flush = await finalizeInterval({
+        spec: { sandboxId: c.id, orgId: c.orgId, userId: c.createdBy ?? null,
+                cpu: c.cpu, ramMb: c.ramMb, diskGb: c.diskGb },
+        endAt: c.claimedAt ?? new Date(),
+        computeUntil: false,
+        terminal: false,
+        archive: true,
+        tx,
+      });
+      if (flush.deferred) noteDeferredSettlement(c.id, 'archive');
+    } catch (e: any) {
+      console.error(`[billing] archive flush FAILED for ${c.id} — storage tail unbilled: ${e?.message ?? e}`);
+    }
     // A sandbox whose root disk is a volume keeps nothing on its host once
     // stopped: there is nothing to upload, and archived is only a state.
     const [root] = await tx.execute(sql`

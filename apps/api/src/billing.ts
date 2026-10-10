@@ -345,7 +345,7 @@ import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
-         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
+         boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, ARCHIVED_SETTLE_SECS } from './billingMeter';
 
@@ -652,7 +652,10 @@ export function buildSampleRows(
     const secs = boundedSecs(storageFromMs, sampledAtMs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     storageSecs = secs;
-    storageToMs = settledThroughMs(storageFromMs, secs, sampledAtMs,
+    // Advanced by exactly the seconds billed, like compute: settling through the
+    // sample instant stepped over the 0-999 ms floor() remainder every cycle
+    // (~0.8% of all storage seconds). The remainder rolls into the next cycle.
+    storageToMs = computeSettledThroughMs(storageFromMs, secs, sampledAtMs,
       sb.forgivenSecs > 0 ? 0 : (c.storageAnchorSubMs ?? 0));
     const qty = meterStorageGibSecs(secs, c);   // GiB-SECONDS
     if (qty > 0) {

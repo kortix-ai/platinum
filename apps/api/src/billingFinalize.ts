@@ -464,8 +464,17 @@ export async function finalizeInterval(args: {
    * request. The rows are committed with the claim regardless.
    */
   shipLater?: boolean;
+  /**
+   * The sandbox is leaving 'stopped' for the archive. The sampler skips
+   * 'archiving' and floors the first archived settlement at billable_since, so
+   * no later settlement owns stopped storage past endAt: it settles through
+   * endAt here, never deferred. The storage segment stays open; the first
+   * archived settlement closes it and opens the archived-price one.
+   */
+  archive?: boolean;
 }): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
+  const archive = !!args.archive && !terminal;
   const prices = args.prices ?? livePrices();
   const billStorage = cfgBool(K.BILL_STORAGE);
   const endMs = endAt.getTime();
@@ -723,7 +732,9 @@ export async function finalizeInterval(args: {
     // Those seconds are genuinely forgiven, so they are counted into
     // platinum_billing_forgiven_secs_total and named in the log rather than
     // quietly dropped.
-    const canDeferStorage = !terminal && billStorage;
+    // Nor on an archive flush: storage stops accruing at endAt, so no later
+    // settlement owns anything past it.
+    const canDeferStorage = !terminal && !archive && billStorage;
     const newStorageMs = canDeferStorage
       ? settledThroughMs(storageBaseMs, storageSecs, endMs, storageBaseMs === rawStorageBaseMs ? storageSubMs : 0)
       : endMs;
@@ -733,7 +744,7 @@ export async function finalizeInterval(args: {
           ? Math.max(0, Math.floor((endMs - storageBaseMs) / 1000) - storageSecs) : 0);
     if (forgiven > 0) {
       noteForgiven(forgiven);
-      console.error(`[billing] WRITING OFF ${forgiven}s on the ${terminal ? 'terminal' : 'stop'} flush of `
+      console.error(`[billing] WRITING OFF ${forgiven}s on the ${terminal ? 'terminal' : archive ? 'archive' : 'stop'} flush of `
         + `${spec.sandboxId} (org=${spec.orgId}): the interval is longer than MAX_SAMPLE_SECS and no later `
         + 'settlement can claim the remainder. This is unsettled usage that will never be billed — it means '
         + 'the sampler was not keeping this sandbox current while it ran.');
