@@ -1866,6 +1866,25 @@ export const billingRequestWatermarks = pgTable('billing_request_watermarks', {
   nonnegativeQuantity: check('billing_request_watermarks_quantity_check', sql`${t.quantity} >= 0`),
 }));
 
+// Crash journal for the in-memory request meter (requestMeter.ts). Each control
+// plane upserts, every REQUEST_JOURNAL_MS, the cumulative count every unsettled
+// stream has served; a row its writer stopped refreshing and that is still ahead
+// of its receipt is settled by any control plane up to `quantity`. Small: a row
+// is deleted once its receipt has caught up.
+export const billingRequestJournal = pgTable('billing_request_journal', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  sandboxId: text('sandbox_id').notNull(),
+  userId: text('user_id'),
+  ts: timestamp('ts', { withTimezone: true }).notNull(),
+  unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
+  rowsEnabled: boolean('rows_enabled').notNull(),
+  accumulatorsEnabled: boolean('accumulators_enabled').notNull(),
+  enforced: boolean('enforced').notNull(),
+  quantity: bigint('quantity', { mode: 'number' }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const billingEvents = pgTable('billing_events', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),

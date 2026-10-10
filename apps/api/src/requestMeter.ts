@@ -1,5 +1,7 @@
-// Process-memory capture: crashes lose active and pending counts. See the internal
-// engineering document and #933. Postgres settlement is atomic and replay-safe.
+// Process-memory capture, journaled to Postgres every REQUEST_JOURNAL_MS: a crash
+// loses at most the requests served since the last journal write, and another
+// control plane settles the rest from the journal. See #933. Postgres
+// settlement is atomic and replay-safe.
 import { ulid } from 'ulid';
 import { sql } from 'drizzle-orm';
 import { url } from './db/client';
@@ -10,11 +12,14 @@ import { billingSinks, cfgNumber, cfgBool, cfgJson, configLoaded, K } from './co
 import { recordSettlementRows, shipPendingWithPrefix, type SettlementRow } from './billingSettlementShip';
 import { probeLedgerGuards } from './billingLedgerGuards';
 import { captureMessage } from './observability';
-import { RequestBuffer, type RequestBatch, type RequestReservation } from './requestBuffer';
+import { RequestBuffer, type RequestBatch, type RequestJournalEntry, type RequestReservation } from './requestBuffer';
 import { captureMode, recordUsageOutbox } from './openmeter/capture';
 export type { RequestBatch, RequestReservation } from './requestBuffer';
 
 export const requestSettlementDb = new RequestSettlementDatabase(url);
+// Its own max-one connection: a journal write queued behind a slow settlement
+// page would otherwise run out its deadline and take the settlement down with it.
+const journalDb = new RequestSettlementDatabase(url);
 const buffer = new RequestBuffer(settleRequestBucket);
 const noop: RequestReservation = { served() {}, release() {} };
 export function reserveRequest(sandboxId: string, orgId: string, userId: string | null = null,
@@ -98,18 +103,110 @@ export function resetRequestMeterSaturationWatch() {
   seenRejected = buffer.diagnostics().rejected; refusingSince = 0; alertedAt = 0; quietSince = 0;
 }
 
+// ── Crash journal ───────────────────────────────────────────────────────────
+// Settlement holds a stream's count for up to a minute (one receipt write per
+// stream per minute, not per request), so memory alone puts a minute of usage
+// at the mercy of a SIGKILL. Every REQUEST_JOURNAL_MS this process upserts the
+// cumulative served count of each unsettled stream into billing_request_journal,
+// one statement for all of them; that bounds a crash's loss to the requests
+// served since the last write that succeeded. A live writer refreshes its rows
+// every REFRESH, so a row older than RECOVER_AFTER belongs to a dead process,
+// and any control plane settles it up to its journaled count through the
+// ordinary settlement transaction. Racing a writer that is not dead after all is
+// safe: the receipt is cumulative, so whichever side settles second settles only
+// what the first did not (see the claim in settleRequestBucket).
+export const REQUEST_JOURNAL_MS = 2_000;
+export const REQUEST_JOURNAL_REFRESH_MS = 30_000;
+export const REQUEST_JOURNAL_RECOVER_AFTER_MS = 120_000;
+const REQUEST_JOURNAL_RECOVER_EVERY_MS = 60_000;
+
+export async function writeRequestJournal(rows: readonly RequestJournalEntry[]): Promise<void> {
+  if (!rows.length) return;
+  const json = JSON.stringify([...rows].sort((a, b) => a.id < b.id ? -1 : 1).map(r => ({
+    id: r.id, org_id: r.org_id, sandbox_id: r.sandbox_id, user_id: r.user_id, ts: r.ts, unit: r.unit,
+    rows_enabled: r.rows_enabled, accumulators: r.accumulators, enforced: r.enforced, quantity: r.quantity })));
+  await journalDb.transaction(async tx => {
+    await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+    await tx.execute(sql`SET LOCAL lock_timeout = '500ms'`);
+    await tx.execute(sql`INSERT INTO billing_request_journal AS j
+      (id, org_id, sandbox_id, user_id, ts, unit_price_micros, rows_enabled, accumulators_enabled, enforced, quantity, updated_at)
+      SELECT id, org_id, sandbox_id, user_id, ts, unit, rows_enabled, accumulators, enforced, quantity, now()
+        FROM jsonb_to_recordset(${json}::jsonb) AS r(id text, org_id text, sandbox_id text, user_id text,
+          ts timestamptz, unit bigint, rows_enabled boolean, accumulators boolean, enforced boolean, quantity bigint)
+      ON CONFLICT (id) DO UPDATE SET quantity = GREATEST(j.quantity, EXCLUDED.quantity), updated_at = now()`);
+  });
+}
+export const journalRequestBuffer = (b: RequestBuffer) => b.journal(writeRequestJournal, REQUEST_JOURNAL_REFRESH_MS);
+
+/** Settle what dead writers journaled and never settled; forget rows whose
+ *  receipt has caught up. Returns the requests settled. */
+export async function recoverRequestJournal(staleMs = REQUEST_JOURNAL_RECOVER_AFTER_MS,
+  owned: ReadonlySet<string> = buffer.ids()): Promise<number> {
+  const stale = String(Math.max(0, Math.round(staleMs)));
+  const rows = await journalDb.transaction(async tx => {
+    await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
+    await tx.execute(sql`SET LOCAL lock_timeout = '500ms'`);
+    await tx.execute(sql`DELETE FROM billing_request_journal j USING billing_request_watermarks w
+      WHERE w.id = j.id AND w.quantity >= j.quantity
+        AND j.updated_at <= now() - ${stale}::bigint * interval '1 millisecond'`);
+    return await tx.execute(sql`SELECT j.* FROM billing_request_journal j
+      LEFT JOIN billing_request_watermarks w ON w.id = j.id
+      WHERE j.updated_at <= now() - ${stale}::bigint * interval '1 millisecond'
+        AND j.quantity > COALESCE(w.quantity, 0)
+      ORDER BY j.updated_at LIMIT 256`) as any[];
+  });
+  let recovered = 0;
+  const failed: string[] = [];
+  for (const r of rows) {
+    if (owned.has(r.id)) continue;
+    try {
+      recovered += await settleRequestBucket({ id: r.id, org_id: r.org_id, sandbox_id: r.sandbox_id,
+        user_id: r.user_id, ts: new Date(r.ts).toISOString(), unit: Number(r.unit_price_micros),
+        rows_enabled: r.rows_enabled, accumulators: r.accumulators_enabled, enforced: r.enforced,
+        from: 0, quantity: Number(r.quantity) }, journalDb);
+    } catch (error) {
+      failed.push(r.id);
+      if (failed.length === 1) console.warn('[request-meter] journal recovery failed', { streamId: r.id,
+        orgId: r.org_id, reason: (error as Error)?.message });
+    }
+  }
+  // Back a failing row off a full RECOVER_AFTER so it cannot hold the page.
+  if (failed.length) await journalDb.transaction(tx => tx.execute(sql`UPDATE billing_request_journal
+    SET updated_at = now() WHERE id IN (SELECT jsonb_array_elements_text(${JSON.stringify(failed)}::jsonb))`)).catch(() => {});
+  return recovered;
+}
+
 let retryTimer: ReturnType<typeof setInterval> | undefined;
+let journaling: Promise<unknown> | undefined;
 export function startRequestMeter() {
   if (retryTimer) return;
+  let nextJournal = 0, nextRecover = Date.now() + REQUEST_JOURNAL_RECOVER_EVERY_MS;
   retryTimer = setInterval(() => {
     checkRequestMeterSaturation();
     void buffer.flush(false).catch(() => {});
+    const now = Date.now();
+    if (journaling || now < nextJournal) return;
+    nextJournal = now + REQUEST_JOURNAL_MS;
+    const recover = now >= nextRecover;
+    if (recover) nextRecover = now + REQUEST_JOURNAL_RECOVER_EVERY_MS;
+    journaling = journalRequestBuffer(buffer)
+      .then(() => recover ? recoverRequestJournal() : 0)
+      .catch(() => {})
+      .finally(() => { journaling = undefined; });
   }, 1000);
   retryTimer.unref();
 }
 export const drainRequestUsage = async (timeoutMs = 5_000) => {
   clearInterval(retryTimer); retryTimer = undefined;
-  try { return await buffer.drain(timeoutMs); } finally { await requestSettlementDb.close(); }
+  try {
+    const left = await buffer.drain(timeoutMs);
+    // Whatever the deadline left unsettled is journaled for the next colour.
+    if (left.active || left.pending) {
+      await journaling;
+      await journalRequestBuffer(buffer).catch(() => {});
+    }
+    return left;
+  } finally { await Promise.all([requestSettlementDb.close(), journalDb.close()]); }
 };
 
 /** Claim, event, accrual, ledger and balance commit together. The cumulative
@@ -136,7 +233,7 @@ async function ledgerGuardOk(ex: { execute: (q: any) => Promise<any> }): Promise
   return guardOk;
 }
 
-export async function settleRequestBucket(b: RequestBatch): Promise<number> {
+export async function settleRequestBucket(b: RequestBatch, db = requestSettlementDb): Promise<number> {
   if (!Number.isSafeInteger(b.from) || !Number.isSafeInteger(b.quantity) || b.from < 0 || b.quantity <= b.from ||
       !Number.isSafeInteger(b.unit) || b.unit < 0 || !Number.isSafeInteger((b.quantity - b.from) * b.unit) ||
       new Date(b.ts).toISOString() !== b.ts || !b.ts.endsWith(':00:00.000Z')) throw new Error('invalid request batch');
@@ -146,7 +243,7 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
   // change a price, a debit, or an outcome.
   const shadow = captureMode();
   let settledKeys: string[] = [];
-  const settled = await requestSettlementDb.transaction(async tx => {
+  const settled = await db.transaction(async tx => {
     await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
     await tx.execute(sql`SET LOCAL lock_timeout = '500ms'`);
     await tx.execute(sql`INSERT INTO billing_request_watermarks
@@ -159,8 +256,13 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
         Number(claim.unit_price_micros) !== b.unit || claim.rows_enabled !== b.rows_enabled ||
         claim.accumulators_enabled !== b.accumulators || claim.enforced !== b.enforced ||
         new Date(claim.ts).toISOString() !== b.ts) throw new Error('request receipt identity mismatch');
-    if (Number(claim.quantity) >= b.quantity) return 0;
-    if (Number(claim.quantity) !== b.from) throw new Error('request receipt sequence mismatch');
+    // The receipt is cumulative. It can stand AHEAD of b.from: journal recovery
+    // settled this stream while its writer looked dead. Those counts are a
+    // prefix of this batch (the journal only ever records counts this stream had
+    // already served), so settle the remainder. Behind b.from is never right.
+    const settledTo = Number(claim.quantity);
+    if (settledTo >= b.quantity) return 0;
+    if (settledTo < b.from) throw new Error('request receipt sequence mismatch');
     // A confirmed replay needs no live organization. Advancing usage does;
     // keep deletion from racing financial settlement after this check.
     //
@@ -179,7 +281,7 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
       : sql`SELECT id FROM bauth_organization
       WHERE id = ${b.org_id} FOR KEY SHARE`) as any[];
     if (!org) throw new Error('request settlement organization missing');
-    const delta = b.quantity - b.from;
+    const delta = b.quantity - settledTo;
     const micros = delta * b.unit;
     if (!Number.isSafeInteger(micros)) throw new Error('request charge exceeds safe integer range');
     const period = b.ts.slice(0, 7) + '-01T00:00:00.000Z';
@@ -215,7 +317,7 @@ export async function settleRequestBucket(b: RequestBatch): Promise<number> {
     // middle would widen the window that protects.
     await recordUsageOutbox(tx, shadow, { orgId: b.org_id, sandboxId: b.sandbox_id,
       userId: b.user_id, usageTs: b.ts, quantity: delta, settlementRef: b.id,
-      settlementFrom: b.from, settlementTo: b.quantity });
+      settlementFrom: settledTo, settlementTo: b.quantity });
     return delta;
   });
   // Committed. Ship what this receipt owes — the rows just written AND any
