@@ -6410,6 +6410,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           op: 'sandbox.snapshot',
           payload: {
             sandboxId: id, snapshotId: snapId,
+            // Marks a user snapshot for the snapshot storage meter. The fork
+            // path enqueues the same op without it, so the completion handler
+            // (hosts.ts), which also inserts the row, can tell the two apart.
+            snapshotKind: 'user',
             scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
             clearTmp: body.clear_tmp === true ? true : undefined,
             clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
@@ -6435,6 +6439,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (cmd?.status === 'done') {
       const r = (cmd.result ?? {}) as any;
       const { sign: sigSign } = await import('../snapshotSig');
+      const { snapshotBilledBytes } = await import('../snapshotMetering');
       const manifestHash = String(r.manifestHash ?? '');
       const sizeBytes = r.sizeBytes ?? 0;
       const envelope = manifestHash
@@ -6452,7 +6457,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         manifestKey: r.path ?? `local://${id}/${snapId}`,
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
-        uniqueBytes: r.sizeBytes ?? 0,
+        uniqueBytes: snapshotBilledBytes(r),
+        kind: 'user',
       }).onConflictDoNothing();
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
@@ -6499,7 +6505,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         payload: { sandboxId: id, snapshotId: snapId },
       });
     }
-    await db.delete(snapshots).where(eq(snapshots.id, snapId));
+    // A user snapshot is billed up to the moment it goes: its tail settles in
+    // the transaction that removes the row, so there is no unbilled gap and no
+    // row left for the sweep to find.
+    const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
+    const { shipKeys } = await import('../billingSettlementShip');
+    const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
+    const keys = await db.transaction(async (tx) => {
+      const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
+      await tx.delete(snapshots).where(eq(snapshots.id, snapId));
+      return owed;
+    });
+    if (keys.length) await shipKeys(keys);
     await audit(auth, 'snapshot.delete', snapId, c);
     return c.json({ id: snapId, deleted: true });
   })

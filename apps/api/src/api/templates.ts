@@ -277,7 +277,9 @@ async function admitBaseTemplateBuild(
       if (used >= cap) return { kind: 'quota_exceeded', used, cap };
     }
 
-    await tx.insert(templates).values(values);
+    // The admitting member pays for the build minutes in their per-member
+    // total (buildMetering.ts); the org pays either way.
+    await tx.insert(templates).values({ ...values, createdBy: values.createdBy ?? auth.userId ?? null });
     return { kind: 'created' };
   });
 }

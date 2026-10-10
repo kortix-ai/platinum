@@ -44,6 +44,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/evictable-stop-snaps': 'machine channel — a read-only query (which stopped sandboxes may drop their local memory image); POST only so the host reuses its JSON client',
   'hosts.ts:POST:/:id/commands/complete': 'machine channel — per command',
   'hosts.ts:POST:/:id/build-logs': 'machine channel — build log streaming',
+  'hosts.ts:POST:/:id/net-usage': 'machine channel: per-sandbox egress counters every report cycle; recorded in sandbox_egress_hourly and billed as billing_events',
   'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/snap-refs': 'machine channel — snapshot bookkeeping',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',

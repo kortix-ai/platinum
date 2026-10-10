@@ -2647,6 +2647,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
+  // POST /internal/hosts/:id/net-usage {agentInstanceId, records: [{sandboxId, epoch, egressBytes, final?}]}
+  //
+  // Cumulative egress counters per (sandbox, epoch) from this host's network
+  // accounting (egressMetering.ts). Answers with every record applied now or
+  // earlier; the host keeps (and resends) anything not acked. A malformed record
+  // is skipped rather than failing the batch, so one bad entry cannot wedge the
+  // host's spool.
+  .post('/:id/net-usage', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { NetUsageBody, ingestNetUsage } = await import('../egressMetering');
+    const parsed = NetUsageBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid net-usage body', issues: parsed.error.issues.slice(0, 5) }, 400);
+    const { acked, skipped } = await ingestNetUsage(id, parsed.data.records);
+    if (skipped) console.warn(`[egress] host ${id} sent ${skipped} malformed net-usage record(s); not acked`);
+    return c.json({ acked });
+  })
+
   // POST /internal/hosts/:id/evictable-stop-snaps {olderThanMin, limit}
   //
   // Which of this host's stopped sandboxes may drop their LOCAL memory image.
@@ -3798,6 +3816,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (snapId) {
         const { snapshots } = await import('../db/schema');
         const { sign: sigSign } = await import('../snapshotSig');
+        const { snapshotBilledBytes } = await import('../snapshotMetering');
         const manifestHash = String(r.manifestHash ?? '');
         const sizeBytes = r.sizeBytes ?? 0;
         const envelope = manifestHash
@@ -3815,7 +3834,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           manifestKey: r.path ?? `local://${origCmd.sandboxId}/${snapId}`,
           manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
           sizeBytes,
-          uniqueBytes: r.sizeBytes ?? 0,
+          uniqueBytes: snapshotBilledBytes(r),
+          // Only POST /:id/snapshot marks its command; a fork's source
+          // snapshot runs the same op unmarked and is never billed.
+          kind: payload.snapshotKind === 'user' ? 'user' : null,
         }).onConflictDoNothing();
       }
     }
@@ -3967,7 +3989,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // once, in the home database, and reaches every region by replication.
       const ratified = await dbGlobal.update(templates).set(updateSet)
         .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated')))
-        .returning({ id: templates.id });
+        .returning({ id: templates.id, orgId: templates.orgId, createdBy: templates.createdBy });
+      // Build minutes: the final attempt of a build or patch that ended ready,
+      // or failed on the tenant's own input. Platform faults are forgiven, and
+      // so is a build deleted mid-way (nothing ratified). buildMetering.ts.
+      const billedOp = isBuildOp(origCmd?.op) || origCmd?.op === 'template.patch';
+      const outcome = updateSet.state === 'ready' ? 'ready' as const
+        : body.status === 'failed' && isTenantBuildFault(body.errorMessage, r.buildLogs) ? 'tenant_fault' as const : null;
+      if (billedOp && outcome && ratified.length && origCmd) {
+        const { meterTemplateBuild } = await import('../buildMetering');
+        await meterTemplateBuild({
+          commandId: origCmd.id, op: origCmd.op, templateId: boundTemplateId!,
+          orgId: ratified[0].orgId ?? null, userId: ratified[0].createdBy ?? null,
+          pickedAt: origCmd.pickedAt ?? null, finishedAt: new Date(), outcome,
+        }).catch((e: any) => console.error(`[build-billing] ${origCmd.id} not metered: ${e?.message ?? e}`));
+      }
       // A build that reaches 'failed' here has already exhausted its transient-retry
       // budget OR was classified terminal (buildRetry.ts) — record it distinctly from
       // a first-blip cmd_failed so the timeline shows "we actually gave up", with the

@@ -786,6 +786,11 @@ export const templates = pgTable('templates', {
   // When guest_caps was observed. A negative observation (no 'vol1') expires
   // (vol/mounts.ts GUEST_CAPS_NEGATIVE_TTL_MS) so a false one heals.
   guestCapsAt:      timestamp('guest_caps_at', { withTimezone: true }),
+  // The member whose request admitted this build (admitBaseTemplateBuild).
+  // NULL = system or admin-token builds and rows from before the column. The
+  // build meter attributes the build's minutes to this member for per-member
+  // caps; the org pays either way.
+  createdBy:        text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).
@@ -1713,9 +1718,19 @@ export const snapshots = pgTable('snapshots', {
   volumeAttachmentManifest: jsonb('volume_attachment_manifest')
     .$type<Array<{ volumeId: string; type: 'local' | 'shared'; driver?: 'local' | 'object_fuse' | 'juicefs'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
     .notNull().default([]),
+  // 'user' = taken by POST /v1/sandboxes/:id/snapshot and billed as snapshot
+  // storage (snapshotMetering.ts). NULL = a fork's source snapshot or a row
+  // from before the column; never billed.
+  kind: text('kind'),
+  // Snapshot storage is settled up to here. NULL = nothing settled yet, so the
+  // next settlement starts at created_at.
+  billedThrough: timestamp('billed_through', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   sbxIdx: index('snapshots_sandbox_idx').on(t.sandboxId, t.createdAt),
+  // The settlement sweep reads billed snapshots only. created_at never
+  // changes, so a settlement's billed_through update stays HOT.
+  userIdx: index('snapshots_user_created_idx').on(t.createdAt).where(sql`${t.kind} = 'user'`),
 }));
 
 export const auditEvents = pgTable('audit_events', {
@@ -1845,6 +1860,39 @@ export const hostCasTierHourly = pgTable('host_cas_tier_hourly', {
 }, (t) => ({
   pk: primaryKey({ columns: [t.hostId, t.hour] }),
   hourIdx: index('host_cas_tier_hourly_hour_idx').on(t.hour),
+}));
+
+// Network egress per sandbox (egressMetering.ts). The host-agent reports a
+// CUMULATIVE byte counter per (sandbox, epoch); an epoch is one counter's life
+// on one host, so a restart or a move starts a new epoch at 0. The cursor keeps
+// the last applied value so each report adds only its increase. The host that
+// first reports an epoch owns it: the same epoch from another host is ignored.
+// No foreign keys: a final flush can arrive after the sandbox row is gone, and
+// unsettled bytes must outlive it.
+export const sandboxEgressCursor = pgTable('sandbox_egress_cursor', {
+  sandboxId: text('sandbox_id').notNull(),
+  epoch: text('epoch').notNull(),
+  hostId: text('host_id').notNull(),
+  lastBytes: bigint('last_bytes', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.sandboxId, t.epoch] }),
+}));
+
+// Applied egress increases, one row per sandbox per hour of receipt. The
+// settlement sweep bills bytes - settled_bytes and moves settled_bytes up in
+// the same transaction, so a row is billed once however often it is swept.
+export const sandboxEgressHourly = pgTable('sandbox_egress_hourly', {
+  sandboxId: text('sandbox_id').notNull(),
+  hour: timestamp('hour', { withTimezone: true }).notNull(),
+  orgId: text('org_id').notNull(),
+  userId: text('user_id'),
+  bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
+  settledBytes: bigint('settled_bytes', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.sandboxId, t.hour] }),
+  hourIdx: index('sandbox_egress_hourly_hour_idx').on(t.hour),
 }));
 
 export const billingRequestWatermarks = pgTable('billing_request_watermarks', {

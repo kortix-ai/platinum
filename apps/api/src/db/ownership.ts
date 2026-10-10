@@ -116,6 +116,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'storage_nodes', 'storage_node_bootstrap_tokens',
   // Per-host CAS tier counters: foreign-keyed to hosts, which is regional.
   'host_cas_tier_hourly', 'host_cas_tier_cursor',
+  // Network egress metering: reported by this region's hosts for this region's
+  // sandboxes, settled into the global ledger through the settlement outbox.
+  'sandbox_egress_cursor', 'sandbox_egress_hourly',
   'leader_lease',
 ]);
 

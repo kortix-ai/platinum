@@ -598,9 +598,13 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0132 (billing_request_journal, the crash journal of the
   // in-memory request meter): 1791661300000.
   //
+  // Moved for 0133 (egress cursor + hourly tables, snapshots.kind/billed_through
+  // and templates.created_by for the egress, snapshot and build meters):
+  // 1791668371281.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791661300000);
+  expect(finalMigration.folderMillis).toBe(1791668371281);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
