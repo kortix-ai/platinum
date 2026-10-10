@@ -8,6 +8,10 @@ import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REGISTRY, K } from './config';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { USAGE_DIVISORS, usageMicros } from './usageSource';
+
+const usageMicrosText = () => new PgDialect().sqlToQuery(usageMicros()).sql;
 
 const BILL = readFileSync(join(import.meta.dir, 'billing.ts'), 'utf8');
 
@@ -25,10 +29,12 @@ test('the storage cost arithmetic is GiB-seconds x perGiBhour / 3600', () => {
 });
 
 test('every reader divides the storage class by 3600 (no 3600x overbill)', () => {
-  // getSandboxUsage (JS) and the two org readers (SQL CASE) must all scale storage.
+  // getSandboxUsage (JS) scales storage itself; the org readers price rows with
+  // the shared usageMicros expression, which must carry the /3600.
   expect(/size_class === 'storage'[\s\S]*?\/ 3600/.test(BILL), 'getSandboxUsage must /3600 storage micros').toBe(true);
-  const sqlDivs = BILL.match(/size_class = 'storage' THEN quantity \* unit_price_micros \/ 3600/g) ?? [];
-  expect(sqlDivs.length, 'both org readers must /3600 storage in SQL').toBeGreaterThanOrEqual(2);
+  expect((BILL.match(/usageMicros\(/g) ?? []).length, 'the org readers must price through usageMicros').toBeGreaterThanOrEqual(2);
+  expect(USAGE_DIVISORS.storage).toBe(3600);
+  expect(usageMicrosText()).toContain("WHEN 'storage' THEN quantity * unit_price_micros / 3600.0");
 });
 
 test('the sampler only meters storage when the flag is on (and stopped/archived only then)', () => {

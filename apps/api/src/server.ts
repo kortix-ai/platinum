@@ -74,7 +74,7 @@ import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
-import { usageWindow, compactReadFrom } from './usageSource';
+import { usageWindow, compactReadFrom, usageMicros } from './usageSource';
 import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
 import { spendReducingWrite } from './spendGatePolicy';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
@@ -2193,8 +2193,7 @@ app.get('/metrics', async (c) => {
       -- revenue by 3600x the moment flags.bill_storage is on, and this gauge is what
       -- an operator watches to decide whether metering looks sane. Same CASE every
       -- reader in billing.ts applies.
-      (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                                ELSE quantity * unit_price_micros END), 0)::bigint
+      (SELECT COALESCE(SUM(${usageMicros()}), 0)::bigint
          FROM ${usageWindow(Date.now() - 3600_000)} usage_events) AS billing_micros_last_hour
   `);
   const m = (hRows as any[])[0] ?? {};

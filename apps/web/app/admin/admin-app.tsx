@@ -4646,9 +4646,10 @@ const shortJson = (v) => {
 // overridden; reset (DELETE) reverts to the code default.
 //
 // Editors: boolean → toggle, json → validated textarea, string → text input,
-// everything else → number. Billing is three keys here (billing.mode,
-// billing.trial_credit_usd, flags.tier_auto_upgrade); prices and every billing
-// rail are code constants, and the rows billing.mode owns are not listed.
+// everything else → number. Billing is six keys here (billing.mode,
+// billing.trial_credit_usd, flags.tier_auto_upgrade and the egress, template
+// build and snapshot prices); the other prices and every billing rail are code
+// constants, and the rows billing.mode owns are not listed.
 const ConfigView = ({ token }) => {
   // 15s refresh (NOT 0 — useInterval does setInterval(fn, ms), and 0 floods the
   // API). Edits-in-progress are kept in `edits`, so a refresh never clobbers a

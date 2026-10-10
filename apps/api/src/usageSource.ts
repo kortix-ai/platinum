@@ -45,6 +45,33 @@ import { cfgString, K } from './config';
 // arithmetic at all.
 
 /**
+ * WHAT ONE PRICED UNIT IS, per size_class. A usage row's µ$ is
+ * quantity * unit_price_micros / divisor: storage rows hold GiB-seconds against
+ * a per-GiB-HOUR price, egress rows bytes against a per-GiB price, build rows
+ * seconds against a per-MINUTE price. Every other class is priced per unit.
+ * The meters that write these rows compute their settlement micros from the
+ * same table, so what a reader reports and what was accrued cannot disagree.
+ */
+export const USAGE_DIVISORS: Readonly<Record<string, number>> = {
+  storage: 3600,
+  egress_bytes: 1024 * 1024 * 1024,
+  build_seconds: 60,
+};
+
+/**
+ * The µ$ of a usage row, as SQL. THE ONE expression every reader sums, so a
+ * new priced class is right everywhere the day its divisor is added above.
+ * `alias` qualifies the columns (`be` for `be.quantity`).
+ */
+export function usageMicros(alias = ''): SQL {
+  if (!/^[a-z_]*$/.test(alias)) throw new Error(`usageMicros: bad alias ${alias}`);
+  const p = alias ? `${alias}.` : '';
+  const arms = Object.entries(USAGE_DIVISORS)
+    .map(([cls, d]) => `WHEN '${cls}' THEN ${p}quantity * ${p}unit_price_micros / ${d}.0`).join(' ');
+  return sql.raw(`(CASE ${p}size_class ${arms} ELSE ${p}quantity * ${p}unit_price_micros END)`);
+}
+
+/**
  * THE COVERAGE BOUNDARY.
  *
  * Before it, the per-minute rows are the record; from it, the segments are. It

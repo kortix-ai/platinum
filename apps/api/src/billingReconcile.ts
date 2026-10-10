@@ -33,6 +33,7 @@
 // evidence of what it was fixing.
 
 import { sql } from 'drizzle-orm';
+import { usageMicros } from './usageSource';
 import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
 export type Executor = { execute: (q: any) => Promise<any> };
@@ -738,9 +739,7 @@ export async function reconcileSegments(
              COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'cpu'), 0)::numeric cpu,
              COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'ram_gib'), 0)::numeric ram,
              COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'storage'), 0)::numeric sto,
-             COALESCE(sum(CASE WHEN be.size_class = 'storage'
-                               THEN be.quantity * be.unit_price_micros / 3600.0
-                               ELSE be.quantity * be.unit_price_micros END), 0)::numeric micros
+             COALESCE(sum(${usageMicros('be')}), 0)::numeric micros
         FROM billing_events be
         JOIN first_seg f ON f.sandbox_id = be.sandbox_id
         CROSS JOIN win w

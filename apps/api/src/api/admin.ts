@@ -39,7 +39,7 @@ import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
-import { usageWindow, usageSeries } from '../usageSource';
+import { usageWindow, usageSeries, usageMicros } from '../usageSource';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
@@ -51,7 +51,9 @@ import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
-// billing.trial_credit_usd). Everything else billing-shaped is either a code
+// billing.trial_credit_usd) plus the egress, template build and snapshot
+// prices (pricing.egress_gib_micros, pricing.template_build_minute_micros,
+// pricing.snapshot_gib_hour_micros). Everything else billing-shaped is either a code
 // constant or a row that billing.mode owns, and is refused here by name rather
 // than failing as "unknown key" so the caller learns where it went.
 function notOperatorKey(key: string): string {
@@ -59,6 +61,10 @@ function notOperatorKey(key: string): string {
   if (REGISTRY[key]) return `${key} is owned by code and cannot be set directly${key === K.BILLING_ENFORCED || key === K.BILLING_WRITE_MODE ? `; use ${K.BILLING_MODE}` : ''}`;
   return `unknown config key: ${key}`;
 }
+
+// The event types of the egress, template build and snapshot meters: priced
+// at the rate each settlement stamped, so the P&L sums them as they are.
+const METER_EVENT_TYPES = sql.raw(`'sandbox.egress','template.build','sandbox.snapshot'`);
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and
@@ -478,8 +484,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                       WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_gib' THEN quantity * 1024
                       ELSE 0 END)::bigint AS ram_mb_seconds,
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
-             SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                      ELSE quantity * unit_price_micros END)::bigint AS micros_total
+             SUM(${usageMicros()})::bigint AS micros_total
       FROM ${usageWindow(Date.now() - hours * 3600_000)} usage_events
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
@@ -1218,15 +1223,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
         COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                           WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+        COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
         COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
         -- Requests are priced per request, not per unit-second, so they cannot be
         -- recomputed from a quantity and a current rate the way cpu/ram/storage
         -- are. The µ$ the receipt froze is the only honest figure, and it is
         -- summed here rather than modelled.
-        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+        COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
+        -- Egress, template builds and user snapshots: likewise summed at the
+        -- price each settlement stamped, never modelled.
+        COALESCE(SUM(CASE WHEN event_type IN (${METER_EVENT_TYPES}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
       FROM ${usageWindow(fromMs)} usage_events
-      WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${pred}`;
+      WHERE event_type IN ('sandbox.uptime','sandbox.requests',${METER_EVENT_TYPES}) AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
     const useOf = (r: any) => ({
@@ -1234,6 +1242,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       requests: Number(r.requests ?? 0),
       // Already in µ$ at the price each receipt froze — never re-priced.
       requestMicros: Number(r.request_micros ?? 0),
+      meterMicros: Number(r.meter_micros ?? 0),
     });
     type Usage = ReturnType<typeof useOf>;
     const extUse = useOf(u), intUse = useOf(uin);
@@ -1244,7 +1253,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // moves the three unit-priced resources and leaves requests where they are —
     // which is honest: this panel has no request price to model against.
     const costOf = (us: Usage, p: { cpu: number; ram: number; storage: number }) =>
-      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros) / 1e6;
+      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600 + us.requestMicros + us.meterMicros) / 1e6;
     const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
     const internalSpendUsd = costOf(intUse, cur);
     // per-internal-org spend at current rates, for the finance panel breakdown.
@@ -1253,11 +1262,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
              COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                                WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s,
+             COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros
+             COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
+             COALESCE(SUM(CASE WHEN event_type IN (${METER_EVENT_TYPES}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
         FROM ${usageWindow(fromMs)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND ${internalPred}
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${METER_EVENT_TYPES}) AND ${internalPred}
        GROUP BY org_id
     `)) as any[];
     const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
@@ -1273,10 +1283,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const bucket = hours <= 48 ? 'hour' : 'day';
     const seriesRows = (await db.execute(sql`
       SELECT date_trunc(${bucket}, ts) AS bucket,
-             SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
-                      ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
+             SUM(${usageMicros()})/1e6 AS revenue_usd
         FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests') AND NOT ${internalPred}
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${METER_EVENT_TYPES}) AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`

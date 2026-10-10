@@ -19,7 +19,7 @@ import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getUserSpendMicros } from './billing';
 import { volumeUserPeriodSpend, volumeUserPeriodSql } from './volumeMeteringUsage';
-import { usagePeriod } from './usageSource';
+import { usagePeriod, usageMicros } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
 import { GATE_MAX_AGE_MS, staleGatePolicy, warnStaleGate } from './spendGatePolicy';
@@ -238,10 +238,7 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
     db.execute(sql`
       WITH loc AS (
         SELECT user_id,
-               COALESCE(SUM(
-                 CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                      ELSE quantity * unit_price_micros END
-               ), 0) AS micros
+               COALESCE(SUM(${usageMicros()}), 0) AS micros
           FROM ${usagePeriod(startMs)} usage_events
          WHERE org_id = ${orgId}
            AND user_id IS NOT NULL

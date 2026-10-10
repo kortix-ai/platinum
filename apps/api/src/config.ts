@@ -361,7 +361,8 @@ function validateBillingWriteMode(v: unknown): string | null {
 // and the auto top-up cap fell back to 500 in code against 2000 in the registry.
 //
 // The operator surface is now three knobs (billing.mode, flags.tier_auto_upgrade,
-// billing.trial_credit_usd). Everything below is a constant: it ships with a
+// billing.trial_credit_usd) plus the egress, template build and snapshot prices
+// in REGISTRY, which an operator sets at runtime. Everything below is a constant: it ships with a
 // deploy, it is the same on every process, and a stored app_config row for one
 // of these keys is ignored (loadConfig skips keys that are not in REGISTRY).
 //
@@ -868,6 +869,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
   // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
   'billing.trial_credit_usd': { type: 'number', default: 10, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
+  // Prices for the egress, template build and snapshot meters. Unlike the
+  // BILLING_POLICY prices these are operator settings: each settlement reads
+  // the price once and stamps it on its billing_events row, so a change applies
+  // from the next settlement and never reprices what was already settled.
+  'pricing.egress_gib_micros': { type: 'number', default: 40000, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB'), description: 'µ$ per GiB a sandbox sends to the internet (40000 = $0.04/GiB). Counted on the host: guest traffic to public addresses plus the egress proxy for domain-policy sandboxes. Not counted: preview/edge traffic, sandbox-to-sandbox, volumes and object storage, downloads. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
+  'pricing.template_build_minute_micros': { type: 'number', default: 1800, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per build-minute'), description: 'µ$ per wall-clock minute of a template build (1800 = $0.108/hour). Billed for the final attempt when the build is ready or fails on the tenant\'s own step; platform faults, cancels, retried attempts and global templates are free. Applies to builds completing after the change.' },
+  'pricing.snapshot_gib_hour_micros': { type: 'number', default: 72, min: 0, max: 1e9, category: 'billing', validate: validateMicrosPrice('per GiB-hour'), description: 'µ$ per GiB-hour of user snapshot data (POST /v1/sandboxes/:id/snapshot), from creation until the snapshot or its sandbox is deleted. Fork snapshots and snapshots taken before metering began are free. Applies from the next settlement (every 10 minutes); settled usage keeps its price.' },
   // ── billing: rows owned by code (internal) ─────────────────────────────
   // Projected by setBillingMode. Kept as rows because SQL reads them; see
   // PROJECTED_POLICY. Never listed by the admin API and never writable through it.
@@ -912,6 +920,9 @@ export const K = {
   REQUESTS_PRICE:   'pricing.requests_micros',
   INPUT_TOKENS_PRICE:  'pricing.input_tokens_micros',
   OUTPUT_TOKENS_PRICE: 'pricing.output_tokens_micros',
+  EGRESS_PRICE:       'pricing.egress_gib_micros',
+  BUILD_MINUTE_PRICE: 'pricing.template_build_minute_micros',
+  SNAPSHOT_PRICE:     'pricing.snapshot_gib_hour_micros',
   COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
