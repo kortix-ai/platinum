@@ -105,7 +105,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'billing_usage_export_rollup', 'billing_usage_export_gaps',
   // per-region scratch state (the sampler cursor)
   'region_state',
-  'billing_request_watermarks', 'billing_writer_fence_hits', 'status_samples',
+  'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
   // coordination among this region's control planes
   // Volume metering. Written by triggers on volumes / volume_snapshots
   // (migration 0108), which are regional, so a trigger cannot place them
