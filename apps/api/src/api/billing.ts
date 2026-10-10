@@ -854,7 +854,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     let s: any;
     try {
-      s = await getStripe().checkout.sessions.retrieve(id, {}, { timeout: 5000, maxNetworkRetries: 0 });
+      s = await getStripe().checkout.sessions.retrieve(
+        id, { expand: ['payment_intent'] }, { timeout: 5000, maxNetworkRetries: 0 },
+      );
     } catch (e: any) {
       if (e?.code === 'resource_missing') {
         // Negative-cache it. Every bogus `cs_…` used to be an uncached upstream
@@ -894,7 +896,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // rotated signing secret, broken endpoint. Audit it (deduped hourly per
       // session by the WHERE NOT EXISTS) so an operator sees it before the
       // customer does.
-      const paidAgeS = Math.floor(Date.now() / 1000) - Number(s.created ?? 0);
+      // Measured from the PAYMENT, not from when checkout opened: a customer who
+      // spent ten minutes on the checkout page used to raise this alert on the
+      // first poll after paying, before the webhook could possibly have landed.
+      // Checkout creates the PaymentIntent when the customer pays.
+      const paidAt = Number(typeof s.payment_intent === 'object' && s.payment_intent?.created
+        ? s.payment_intent.created : s.created ?? 0);
+      const paidAgeS = Math.floor(Date.now() / 1000) - paidAt;
       if (paidAgeS > 600) {
         await db.execute(sql`
           INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, actor_type, status, created_at)

@@ -143,12 +143,6 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (!adminOnly(auth)) return c.json({ error: 'admin only' }, 403);
     const id = c.req.param('id');
-    // Read current state to enforce the post-launch immutability rules. A single
-    // UPDATE follows, so no transaction is needed: two admins racing a PATCH is a
-    // config edit, not a money-correctness concern.
-    const [cur] = await db.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id}`) as any[];
-    if (!cur) return c.json({ error: 'not found', code: 'not_found' }, 404);
-
     const Body = z.object({
       name: z.string().trim().min(1).max(200).optional(),
       max_redemptions: z.number().int().positive().max(10_000_000).optional(),
@@ -159,37 +153,49 @@ export const promotionsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let body: z.infer<typeof Body>;
     try { body = Body.parse(await c.req.json()); } catch (e: any) { return bad(c, zodMsg(e)); }
 
-    const hasRedemptions = Number(cur.redemption_count) > 0;
-    const sets: any[] = [];
-    if (body.name !== undefined) sets.push(sql`name = ${body.name}`);
-    if (body.notes !== undefined) sets.push(sql`notes = ${body.notes}`);
-    if (body.enabled !== undefined) sets.push(sql`enabled = ${body.enabled}`);
+    // The immutability rules are checked against the row LOCKED, in the same
+    // transaction as the UPDATE. Redemption takes the same row lock to count, so
+    // a redemption committing between an unlocked read and the write can no
+    // longer slip under a cap that was validated against the older count.
+    const outcome = await db.transaction(async (tx: any): Promise<{ error: string; status: 400 | 404 } | null> => {
+      const [cur] = await tx.execute(sql`SELECT * FROM billing_promotions WHERE id = ${id} FOR UPDATE`) as any[];
+      if (!cur) return { error: 'not found', status: 404 };
 
-    // Cap: may only GROW once redemptions exist (never strand a redeemed slot).
-    if (body.max_redemptions !== undefined) {
-      if (hasRedemptions && body.max_redemptions < Number(cur.max_redemptions)) {
-        return bad(c, 'redemption cap can only be increased once a promotion has redemptions');
-      }
-      if (body.max_redemptions < Number(cur.redemption_count)) {
-        return bad(c, 'redemption cap cannot be below the current redemption count');
-      }
-      sets.push(sql`max_redemptions = ${body.max_redemptions}`);
-    }
-    // Window: may be EXTENDED, not shortened past now (would retro-close a live code).
-    if (body.ends_at !== undefined) {
-      const newEnd = new Date(body.ends_at);
-      if (hasRedemptions && newEnd.getTime() < Number(new Date(cur.ends_at).getTime())) {
-        return bad(c, 'expiration can only be extended once a promotion has redemptions');
-      }
-      if (newEnd.getTime() <= new Date(cur.starts_at).getTime()) {
-        return bad(c, 'ends_at must be after starts_at');
-      }
-      sets.push(sql`ends_at = ${newEnd.toISOString()}::timestamptz`);
-    }
-    if (sets.length === 0) return bad(c, 'no editable fields provided');
+      const hasRedemptions = Number(cur.redemption_count) > 0;
+      const sets: any[] = [];
+      if (body.name !== undefined) sets.push(sql`name = ${body.name}`);
+      if (body.notes !== undefined) sets.push(sql`notes = ${body.notes}`);
+      if (body.enabled !== undefined) sets.push(sql`enabled = ${body.enabled}`);
 
-    sets.push(sql`updated_at = now()`);
-    await db.execute(sql`UPDATE billing_promotions SET ${sql.join(sets, sql`, `)} WHERE id = ${id}`);
+      // Cap: may only GROW once redemptions exist (never strand a redeemed slot).
+      if (body.max_redemptions !== undefined) {
+        if (hasRedemptions && body.max_redemptions < Number(cur.max_redemptions)) {
+          return { error: 'redemption cap can only be increased once a promotion has redemptions', status: 400 };
+        }
+        if (body.max_redemptions < Number(cur.redemption_count)) {
+          return { error: 'redemption cap cannot be below the current redemption count', status: 400 };
+        }
+        sets.push(sql`max_redemptions = ${body.max_redemptions}`);
+      }
+      // Window: may be EXTENDED, not shortened past now (would retro-close a live code).
+      if (body.ends_at !== undefined) {
+        const newEnd = new Date(body.ends_at);
+        if (hasRedemptions && newEnd.getTime() < Number(new Date(cur.ends_at).getTime())) {
+          return { error: 'expiration can only be extended once a promotion has redemptions', status: 400 };
+        }
+        if (newEnd.getTime() <= new Date(cur.starts_at).getTime()) {
+          return { error: 'ends_at must be after starts_at', status: 400 };
+        }
+        sets.push(sql`ends_at = ${newEnd.toISOString()}::timestamptz`);
+      }
+      if (sets.length === 0) return { error: 'no editable fields provided', status: 400 };
+
+      sets.push(sql`updated_at = now()`);
+      await tx.execute(sql`UPDATE billing_promotions SET ${sql.join(sets, sql`, `)} WHERE id = ${id}`);
+      return null;
+    });
+    if (outcome?.status === 404) return c.json({ error: 'not found', code: 'not_found' }, 404);
+    if (outcome) return bad(c, outcome.error);
 
     await auditRaw({
       orgId: null, action: 'promotion.updated', resourceType: 'promotion', resourceId: id,

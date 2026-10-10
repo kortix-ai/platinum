@@ -310,3 +310,33 @@ dbTest('listOrgRedemptions returns the redemption with its code and campaign nam
   expect(rows[0].campaign_name).toBe('Test Campaign Alpha');
   expect(rows[0].amount_usd).toBe(4);
 });
+
+// ── 7. admin edits racing a redemption ───────────────────────────────────────
+
+dbTest('a cap edit that read the campaign before a redemption committed cannot drop the cap below it', async () => {
+  const { Hono } = await import('hono');
+  const { promotionsAdminRoute } = await import('./api/promotionsAdmin');
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', { role: 'admin', userId: null }); await next(); });
+  app.route('/', promotionsAdminRoute);
+  const promoId = await makePromo({ code: uniqCode('CAPRACE'), maxRedemptions: 10 });
+
+  // Five redemptions are mid-commit (row locked, count not yet visible) when the
+  // admin lowers the cap to 2, which looks legal against the count it can see.
+  let patch!: Promise<Response>;
+  await pg!.begin(async (tx) => {
+    await tx`SELECT 1 FROM billing_promotions WHERE id = ${promoId} FOR UPDATE`;
+    await tx`UPDATE billing_promotions SET redemption_count = 5 WHERE id = ${promoId}`;
+    patch = Promise.resolve(app.request(`/${promoId}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ max_redemptions: 2 }),
+    }));
+    await Bun.sleep(150);
+  });
+  const res = await patch;
+
+  expect(res.status).toBe(400);
+  const [row] = await pg!`SELECT max_redemptions, redemption_count FROM billing_promotions WHERE id = ${promoId}`;
+  expect(Number(row.max_redemptions)).toBe(10);
+  expect(Number(row.redemption_count)).toBe(5);
+});
