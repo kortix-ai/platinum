@@ -8,13 +8,13 @@ Platinum billing is prepaid. You buy credits, and metered usage draws down the o
 
 ## What is billed
 
-Platinum samples usage every 60 seconds. It prices **vCPU-seconds** and **GiB-seconds of RAM**. When storage billing is enabled for the deployment, it also prices **GiB-hours of sandbox disk**. External requests the sandbox proxy serves are metered whenever billing metering is enabled; their configured per-request price may be zero. Volumes, snapshots, and GPU attachments are free.
+Platinum samples usage every 60 seconds. It prices **vCPU-seconds** and **GiB-seconds of RAM**. When storage billing is enabled for the deployment, it also prices **GiB-hours of sandbox disk**, and an archived sandbox's disk at the lower archived-storage rate. **Volumes** are priced per GiB-hour of data they store. External requests the sandbox proxy serves are metered whenever billing metering is enabled; their configured per-request price may be zero. Snapshots and GPU attachments are free.
 
 | Sandbox state | CPU | RAM | Disk |
 |---|---|---|---|
 | `running` | billed | billed | billed when storage billing is enabled |
 | `stopped` | — | — | billed when storage billing is enabled |
-| `archived` | — | — | — |
+| `archived` | — | — | billed at the archived rate when storage billing is enabled |
 | `deleted` | — | — | — |
 
 Compute charges stop when a sandbox stops. With storage billing enabled, a stopped sandbox costs at most its disk. Set `auto_stop_minutes` ([Sandboxes](sandboxes.md)) to control idle cost.
@@ -26,6 +26,7 @@ Usage debits the org balance. At **balance ≤ 0**:
 | Surface | What happens |
 |---|---|
 | New compute — create, start, resume, restore, restore-from-backup, clone, fork | `402 insufficient_credits` |
+| New volume data — create, fork, write, upload, copy | `402 insufficient_credits`; reading and deleting volumes still work |
 | Running sandboxes | 60-minute grace period; then auto-**stopped** (never deleted) |
 | Stopped sandboxes | Platinum keeps the disk. After the balance is positive, call `/start` or `/resume`. Credits alone do not restart them. |
 | Preview URLs | Traffic to an exposed port does not restart a stopped sandbox |
@@ -48,7 +49,7 @@ The balance updates when the payment clears, usually seconds after checkout. The
 
 Only owners and admins can set limits. Limits reset on the first day of each calendar month (UTC). A limit is independent of the balance: it blocks spend even when credits remain.
 
-An **alert** only warns. A **limit** blocks. After you hit a limit, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads, deletes, and `/v1/billing/*` stay open, so you can watch usage, shed cost, or raise the limit.
+An **alert** only warns. A **limit** blocks. After you hit a limit, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads, deletes, `/v1/billing/*`, and calls that only reduce cost (stop, pause, and archive a sandbox) stay open, so you can watch usage, shed cost, or raise the limit. A member's spend includes the volumes that member created.
 
 | Setting | Applies to | Notifies at | Blocks at |
 |---|---|---|---|
