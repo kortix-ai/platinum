@@ -238,6 +238,36 @@ dbTest('a tombstone written outside the delete paths still settles the archived 
   expect(s[0].close_reason).toBe('delete');
 }, 15000);
 
+dbTest('unarchiving settles the archived tail before the box leaves the archive', async () => {
+  const id = await archivedWithTail(HOST);
+  await pg!`UPDATE sandboxes SET archive_s3_key = 'test/archives/tail.tar.zst' WHERE id = ${id}`;
+
+  // /start enqueues sandbox.unarchive and waits on it; fail it as soon as it
+  // appears so the request returns. The settlement is owed by the claim, not
+  // by the outcome of the restore.
+  const res = app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
+  for (let i = 0; i < 200; i++) {
+    const [cmd] = await pg!`UPDATE host_commands SET status = 'failed', finished_at = now()
+                             WHERE sandbox_id = ${id} AND op = 'sandbox.unarchive' RETURNING id`;
+    if (cmd) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  expect((await res).status).toBe(500);
+
+  await expectArchivedTail(id);
+  const [wm] = await pg!`SELECT finalized_at, storage_billed_through >= now() - interval '10 seconds' AS current
+                           FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  expect(wm.finalized_at, 'still a live sandbox').toBeNull();
+  expect(wm.current, 'storage settled through the claim').toBe(true);
+
+  // The unarchive lands: from here the box is stopped storage, floored where
+  // it left the restore, so nothing of the tail is billed again.
+  await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  const after = await rows(id);
+  expect(after.slice(2).reduce((n: number, x: any) => n + Number(x.q) / 10, 0)).toBeLessThanOrEqual(15);
+}, 30000);
+
 dbTest('a storage segment parked in failed-start or archiving is closed, never billed', async () => {
   const ids: string[] = [];
   for (const state of ['failed-start', 'archiving']) {
