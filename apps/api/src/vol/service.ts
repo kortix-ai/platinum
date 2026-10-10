@@ -190,7 +190,9 @@ function uniqueViolation(e: any): boolean {
   return e?.code === '23505' || e?.cause?.code === '23505';
 }
 
-export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: string | null };
+/** userId: the member the caller resolves to (an API key's owner too), who a
+ *  volume this author creates is attributed to for per-member spend. */
+export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: string | null; userId?: string | null };
 
 /**
  * Create a volume: a row plus an `init` commit whose image and index are byte
@@ -244,7 +246,7 @@ export async function createVolume(orgId: string, opts: {
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: opts.syncMode ?? 'drive',
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
-        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: 1, updatedAt: now,
+        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: 1, createdBy: opts.author.userId ?? null, updatedAt: now,
       }).returning();
       init = await appendHead(tx, v, {
         id: commitId, kind: 'init', ref: { ...empty, commitId }, logicalBytes: 0, fileCount: 0,
@@ -283,7 +285,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: gib, maxBytes: Number(at.sizeBytes), backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
-        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: 1, updatedAt: now,
+        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: 1, createdBy: author.userId ?? null, updatedAt: now,
       }).returning();
       head = await appendHead(tx, v, {
         id: commitId, kind: 'fork', ref: { ...refOf(at), commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),

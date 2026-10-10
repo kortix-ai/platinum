@@ -1293,7 +1293,7 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
   } else if (!['stopped', 'archived', 'failed-start', 'running'].includes(sbx.state)) {
     return err(c, 409, 'sandbox_busy', `the sandbox is ${sbx.state}; ${via} it once it is running or stopped`, { state: sbx.state });
   }
-  const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId } : { kind: 'user' as const, id: auth.userId ?? null };
+  const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
   let fork;
   try {
     fork = await rootVol.forkRootVolume(sbx.id, author);
@@ -2967,7 +2967,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try {
         const { parseRootVolumeOpt, prepareRootMount } = await import('../vol/rootVolume');
         const opt = parseRootVolumeOpt(raw.root_volume)!;
-        const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId } : { kind: 'user' as const, id: auth.userId ?? null };
+        const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
         preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };

@@ -62,7 +62,9 @@ const DETACH_WAIT_MS = 20_000;
 /** Sandbox states whose mounts the host has already closed and parked (or never opened). */
 const SETTLED_STOPPED_STATES = new Set(['stopped', 'paused', 'archived', 'failed-start']);
 
-const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId ? { kind: 'api_key', id: auth.apiKeyId } : { kind: 'user', id: auth.userId ?? null });
+const authorOf = (auth: AuthCtx): Author => (auth.apiKeyId
+  ? { kind: 'api_key', id: auth.apiKeyId, userId: auth.userId ?? null }
+  : { kind: 'user', id: auth.userId ?? null, userId: auth.userId ?? null });
 
 /** Map every error this surface can raise onto the {error, code, ...extra} envelope. */
 function fail(c: any, e: unknown) {
