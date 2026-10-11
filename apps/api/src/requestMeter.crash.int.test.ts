@@ -63,3 +63,58 @@ dbTest('SIGKILL loses only what was served after the last journal write; recover
   expect(await recoverRequestJournal(0, new Set())).toBe(0);
   expect((await pg!`SELECT 1 FROM billing_request_journal WHERE id = ${id}`).length).toBe(0);
 }, 30_000);
+
+dbTest('a stalled journal recovery does not stop this process journaling its own requests', async () => {
+  const { K, setConfig, loadConfig } = await import('./config');
+  const { RequestSettlementDatabase } = await import('./requestSettlementDb');
+  const { startRequestMeter, bumpRequests } = await import('./requestMeter');
+  const keys = [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED];
+  const saved = await pg!`SELECT key, value, updated_by, updated_at::text AS updated_at
+                            FROM app_config WHERE key IN ${pg!(keys as string[])}` as any[];
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'requestMeter.crash.int');
+  await setConfig(K.BILLING_ENFORCED, false, 'requestMeter.crash.int');
+  await loadConfig();
+
+  // The first transaction anyone opens is recovery's, and it hangs.
+  const orig = RequestSettlementDatabase.prototype.transaction;
+  let release!: () => void, stalled = false;
+  const latch = new Promise<void>((r) => { release = r; });
+  RequestSettlementDatabase.prototype.transaction = async function (this: any, fn: any) {
+    if (!stalled) { stalled = true; await latch; }
+    return orig.call(this, fn);
+  } as any;
+  // Drive the meter's tick by hand, with recovery already due.
+  let tick!: () => void;
+  const realInterval = globalThis.setInterval, realNow = Date.now;
+  try {
+    globalThis.setInterval = ((fn: any) => { tick = fn; return { unref() {} }; }) as any;
+    Date.now = () => realNow() - 61_000;
+    startRequestMeter();
+  } finally { Date.now = realNow; globalThis.setInterval = realInterval; }
+  try {
+    tick();
+    await Bun.sleep(20);
+    expect(stalled, 'recovery is in flight and stuck').toBe(true);
+    bumpRequests('sbx_journal_stall', org);
+    // Past the next checkpoint deadline, ticking as the interval would.
+    let n = 0;
+    for (let i = 0; i < 40 && !n; i++) {
+      await Bun.sleep(100);
+      tick();
+      await Bun.sleep(20);
+      [{ n }] = await pg!`SELECT count(*)::int AS n FROM billing_request_journal WHERE org_id = ${org}`;
+    }
+    expect(n, 'the fresh request was journaled while recovery was stuck').toBe(1);
+  } finally {
+    release();
+    RequestSettlementDatabase.prototype.transaction = orig;
+    await Bun.sleep(50);
+    await pg!`DELETE FROM billing_request_journal WHERE org_id = ${org}`;
+    await pg!`DELETE FROM app_config WHERE key IN ${pg!(keys as string[])}`;
+    for (const row of saved) {
+      await pg!`INSERT INTO app_config (key, value, updated_by, updated_at)
+               VALUES (${row.key}, ${pg!.json(row.value)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
+    }
+    await loadConfig();
+  }
+}, 30_000);

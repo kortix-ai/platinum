@@ -580,7 +580,7 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
         date_trunc('milliseconds', clock_timestamp())::text, true) AS at`) as any[];
     await tx.execute(sql`
       WITH v AS MATERIALIZED (
-        SELECT v.id, v.org_id, v.swept_bytes, v.swept_at, v.deleted_at, x.bytes
+        SELECT v.id, v.org_id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
           FROM volumes v JOIN jsonb_to_recordset(${rows}) AS x(id text, bytes bigint) ON x.id = v.id
          WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
          ORDER BY v.id FOR UPDATE OF v),
@@ -589,7 +589,24 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
                (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
           FROM v JOIN volume_commits c ON c.volume_id = v.id
          WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
-           AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
+           AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
+        -- A fork's inherited bytes upload nothing, so the rise they make would
+        -- bill only from the sweep on. They land when the fork starts paying
+        -- for them: never while its parent is live (the sweep bills a shared
+        -- block to the oldest live volume), from the parent's delete (its bill
+        -- ends there), or from the fork itself when there is no parent row.
+        -- Like an upload, only weight and a cap: what is billed back is still
+        -- the measured rise.
+        UNION ALL
+        SELECT v.id, l.at, c.size_bytes::numeric,
+               (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
+          FROM v JOIN volume_commits c ON c.volume_id = v.id AND c.kind = 'fork'
+          LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
+          CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
+                                          ELSE greatest(p.deleted_at, c.created_at) END AS at) l
+         WHERE (p.id IS NULL OR p.deleted_at IS NOT NULL)
+           AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
+           AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
       tot AS (SELECT volume_id, sum(u) AS u FROM up GROUP BY volume_id HAVING sum(u) > 0),
       grp AS (
         SELECT volume_id, sum(u) AS u, sum(u * EXTRACT(EPOCH FROM created_at)) / sum(u) AS mean_s

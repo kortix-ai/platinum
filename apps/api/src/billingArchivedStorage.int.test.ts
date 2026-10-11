@@ -268,6 +268,33 @@ dbTest('unarchiving settles the archived tail before the box leaves the archive'
   expect(after.slice(2).reduce((n: number, x: any) => n + Number(x.q) / 10, 0)).toBeLessThanOrEqual(15);
 }, 30000);
 
+dbTest('an unarchive whose tail settlement meets a busy billing-config lock still bills the tail', async () => {
+  const id = await archivedWithTail();
+  const [claim] = await pg!`
+    WITH prev AS (SELECT billable_since FROM sandboxes WHERE id = ${id})
+    UPDATE sandboxes SET state = 'unarchiving', lifecycle_claimed_at = now() WHERE id = ${id}
+    RETURNING state, lifecycle_claimed_at, (SELECT billable_since FROM prev) AS prev_billable_since`;
+  // A config write holds the exclusive generation lock across the first attempt.
+  let locked!: () => void, unlock!: () => void;
+  const ready = new Promise<void>((r) => { locked = r; });
+  const hold = new Promise<void>((r) => { unlock = r; });
+  const writer = pg!.begin(async (t) => {
+    await t`SELECT pg_advisory_xact_lock(hashtext('billing-config'))`;
+    locked();
+    await hold;
+  });
+  await ready;
+  setTimeout(() => unlock(), 400);
+  const { settleArchivedTail } = await import('./api/sandboxes');
+  await settleArchivedTail({ id, orgId: ORG, createdBy: null, cpu: 2, ramMb: 2048, diskGb: 10, metadata: {} } as any, claim);
+  await writer;
+
+  // The restore lands and the sampler takes over from the re-stamped floor.
+  await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  await expectArchivedTail(id);
+}, 30000);
+
 dbTest('deleting a stopped box bills its storage up to the delete, not up to the stop', async () => {
   // Stopped an hour ago, last sampled 40 s ago.
   const id = await seed('stopped', 40);

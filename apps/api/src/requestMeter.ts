@@ -20,6 +20,10 @@ export const requestSettlementDb = new RequestSettlementDatabase(url);
 // Its own max-one connection: a journal write queued behind a slow settlement
 // page would otherwise run out its deadline and take the settlement down with it.
 const journalDb = new RequestSettlementDatabase(url);
+// And recovery gets its own as well, for the same reason in the other
+// direction: a page of dead writers' streams settles one transaction at a time,
+// and fresh checkpoints must not queue behind it.
+const recoveryDb = new RequestSettlementDatabase(url);
 const buffer = new RequestBuffer(settleRequestBucket);
 const noop: RequestReservation = { served() {}, release() {} };
 export function reserveRequest(sandboxId: string, orgId: string, userId: string | null = null,
@@ -119,6 +123,8 @@ export const REQUEST_JOURNAL_MS = 2_000;
 export const REQUEST_JOURNAL_REFRESH_MS = 30_000;
 export const REQUEST_JOURNAL_RECOVER_AFTER_MS = 120_000;
 const REQUEST_JOURNAL_RECOVER_EVERY_MS = 60_000;
+/** One recovery pass stops taking new rows after this; the rest wait a pass. */
+export const REQUEST_JOURNAL_RECOVER_BUDGET_MS = 20_000;
 
 export async function writeRequestJournal(rows: readonly RequestJournalEntry[]): Promise<void> {
   if (!rows.length) return;
@@ -143,7 +149,8 @@ export const journalRequestBuffer = (b: RequestBuffer) => b.journal(writeRequest
 export async function recoverRequestJournal(staleMs = REQUEST_JOURNAL_RECOVER_AFTER_MS,
   owned: ReadonlySet<string> = buffer.ids()): Promise<number> {
   const stale = String(Math.max(0, Math.round(staleMs)));
-  const rows = await journalDb.transaction(async tx => {
+  const deadline = Date.now() + REQUEST_JOURNAL_RECOVER_BUDGET_MS;
+  const rows = await recoveryDb.transaction(async tx => {
     await tx.execute(sql`SET LOCAL statement_timeout = '2s'`);
     await tx.execute(sql`SET LOCAL lock_timeout = '500ms'`);
     await tx.execute(sql`DELETE FROM billing_request_journal j USING billing_request_watermarks w
@@ -158,12 +165,13 @@ export async function recoverRequestJournal(staleMs = REQUEST_JOURNAL_RECOVER_AF
   let recovered = 0;
   const failed: string[] = [];
   for (const r of rows) {
+    if (Date.now() >= deadline) break;
     if (owned.has(r.id)) continue;
     try {
       recovered += await settleRequestBucket({ id: r.id, org_id: r.org_id, sandbox_id: r.sandbox_id,
         user_id: r.user_id, ts: new Date(r.ts).toISOString(), unit: Number(r.unit_price_micros),
         rows_enabled: r.rows_enabled, accumulators: r.accumulators_enabled, enforced: r.enforced,
-        from: 0, quantity: Number(r.quantity) }, journalDb);
+        from: 0, quantity: Number(r.quantity) }, recoveryDb);
     } catch (error) {
       failed.push(r.id);
       if (failed.length === 1) console.warn('[request-meter] journal recovery failed', { streamId: r.id,
@@ -171,13 +179,14 @@ export async function recoverRequestJournal(staleMs = REQUEST_JOURNAL_RECOVER_AF
     }
   }
   // Back a failing row off a full RECOVER_AFTER so it cannot hold the page.
-  if (failed.length) await journalDb.transaction(tx => tx.execute(sql`UPDATE billing_request_journal
+  if (failed.length) await recoveryDb.transaction(tx => tx.execute(sql`UPDATE billing_request_journal
     SET updated_at = now() WHERE id IN (SELECT jsonb_array_elements_text(${JSON.stringify(failed)}::jsonb))`)).catch(() => {});
   return recovered;
 }
 
 let retryTimer: ReturnType<typeof setInterval> | undefined;
 let journaling: Promise<unknown> | undefined;
+let recovering: Promise<unknown> | undefined;
 export function startRequestMeter() {
   if (retryTimer) return;
   let nextJournal = 0, nextRecover = Date.now() + REQUEST_JOURNAL_RECOVER_EVERY_MS;
@@ -185,12 +194,22 @@ export function startRequestMeter() {
     checkRequestMeterSaturation();
     void buffer.flush(false).catch(() => {});
     const now = Date.now();
+    // Two loops, two guards. Sharing one let a slow recovery pass (a page of
+    // other processes' streams) stop this process journaling its own, which
+    // is the only thing bounding what a crash here loses.
+    if (!recovering && now >= nextRecover) {
+      nextRecover = now + REQUEST_JOURNAL_RECOVER_EVERY_MS;
+      // The pass stops taking rows at its budget; the race is for a pass
+      // wedged inside one call, so the guard cannot outlive it for good.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      recovering = Promise.race([recoverRequestJournal(),
+        new Promise((r) => { timer = setTimeout(r, REQUEST_JOURNAL_RECOVER_BUDGET_MS * 2); })])
+        .catch(() => {})
+        .finally(() => { clearTimeout(timer); recovering = undefined; });
+    }
     if (journaling || now < nextJournal) return;
     nextJournal = now + REQUEST_JOURNAL_MS;
-    const recover = now >= nextRecover;
-    if (recover) nextRecover = now + REQUEST_JOURNAL_RECOVER_EVERY_MS;
     journaling = journalRequestBuffer(buffer)
-      .then(() => recover ? recoverRequestJournal() : 0)
       .catch(() => {})
       .finally(() => { journaling = undefined; });
   }, 1000);
@@ -206,7 +225,7 @@ export const drainRequestUsage = async (timeoutMs = 5_000) => {
       await journalRequestBuffer(buffer).catch(() => {});
     }
     return left;
-  } finally { await Promise.all([requestSettlementDb.close(), journalDb.close()]); }
+  } finally { await Promise.all([requestSettlementDb.close(), journalDb.close(), recoveryDb.close()]); }
 };
 
 /** Claim, event, accrual, ledger and balance commit together. The cumulative

@@ -1124,11 +1124,23 @@ function fireForget(label: string, p: Promise<unknown>): void {
  * from the claim, not the restore's outcome: a failed unarchive returns the box
  * to 'archived', re-stamped, and billing resumes from there. Never terminal,
  * and the compare-and-swap makes a repeat a no-op.
+ *
+ * A DEFERRAL IS RETRIED, not noted and dropped. The claim already re-stamped
+ * billable_since, so once the box reaches a billed state the sampler floors
+ * there and nothing else can reach this tail: a deferral used to lose all of it
+ * (a busy billing-config lock is enough). The interval stays claimable for as
+ * long as the watermark has not moved, so the same flush is retried: briefly in
+ * the request, which covers the lock being held for a config write, then off
+ * the request so a start is never held hostage to billing. Late retries are
+ * safe: once the sampler has settled past the claim the flush bills nothing,
+ * and before that it bills exactly [watermark, claim) at the archived price.
  */
-async function settleArchivedTail(sbx: typeof sandboxes.$inferSelect, claim: any): Promise<void> {
+const ARCHIVED_TAIL_RETRY_MS = [100, 250, 500, 1000];
+const ARCHIVED_TAIL_BACKGROUND_MS = 120_000;
+export async function settleArchivedTail(sbx: typeof sandboxes.$inferSelect, claim: any): Promise<void> {
   if (claim?.state !== 'unarchiving') return;   // the claim moved a stopped box: nothing archived
   if (String((sbx.metadata as any)?.pool ?? '') === 'true' || sbx.orgId === BUILDER_ORG_ID) return;
-  try {
+  const settled = async (): Promise<boolean> => {
     const flush = await finalizeInterval({
       spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
@@ -1138,10 +1150,25 @@ async function settleArchivedTail(sbx: typeof sandboxes.$inferSelect, claim: any
       fromArchived: { since: claim.prev_billable_since ? new Date(claim.prev_billable_since) : null },
       shipLater: true,
     });
-    if (flush.deferred) noteDeferredSettlement(sbx.id, 'unarchive');
-  } catch (e: any) {
+    return !flush.deferred;
+  };
+  const failed = (e: any) =>
     console.error(`[billing] unarchive flush FAILED for ${sbx.id} — archived tail unbilled: ${e?.message ?? e}`);
-  }
+  try {
+    if (await settled()) return;
+    for (const ms of ARCHIVED_TAIL_RETRY_MS) {
+      await new Promise((r) => setTimeout(r, ms));
+      if (await settled()) return;
+    }
+  } catch (e: any) { failed(e); return; }
+  fireForget('archived-tail-retry', (async () => {
+    const until = Date.now() + ARCHIVED_TAIL_BACKGROUND_MS;
+    while (Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 5_000));
+      try { if (await settled()) return; } catch (e: any) { failed(e); return; }
+    }
+    noteDeferredSettlement(sbx.id, 'unarchive');
+  })());
 }
 
 // The unarchive hasn't finished, so we must NOT boot the VM. 202 + Retry-After,
