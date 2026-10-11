@@ -6523,6 +6523,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(snapshots.sandboxId, id),
     )).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
+    // A user snapshot is billed up to the moment it goes: its tail settles in
+    // the transaction that removes the row, so there is no unbilled gap and no
+    // row left for the sweep to find. That runs BEFORE the host is told to
+    // remove the blob: a settle that cannot run (an enforcement lookup throws
+    // rather than forgive the debit) leaves the row, the blob and the bill as
+    // they were, and the caller retries. The other order removed the blob of a
+    // snapshot the API still listed. A crash after the commit leaves only the
+    // blob, reclaimed with the sandbox's snapshot dir when it is deleted.
+    const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
+    const { shipKeys } = await import('../billingSettlementShip');
+    let keys: string[];
+    try {
+      const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
+      keys = await db.transaction(async (tx) => {
+        const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
+        await tx.delete(snapshots).where(eq(snapshots.id, snapId));
+        return owed;
+      });
+    } catch (e: any) {
+      console.error(`[snapshots] delete ${snapId} not settled, nothing changed: ${e?.message ?? e}`);
+      return err(c, 503, 'unavailable', 'the snapshot could not be settled right now; nothing was deleted, retry', { retryable: true });
+    }
     if (sbx.hostId) {
       await enqueueHostCommand({
         hostId: sbx.hostId,
@@ -6531,17 +6553,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         payload: { sandboxId: id, snapshotId: snapId },
       });
     }
-    // A user snapshot is billed up to the moment it goes: its tail settles in
-    // the transaction that removes the row, so there is no unbilled gap and no
-    // row left for the sweep to find.
-    const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
-    const { shipKeys } = await import('../billingSettlementShip');
-    const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
-    const keys = await db.transaction(async (tx) => {
-      const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
-      await tx.delete(snapshots).where(eq(snapshots.id, snapId));
-      return owed;
-    });
     if (keys.length) await shipKeys(keys);
     await audit(auth, 'snapshot.delete', snapId, c);
     return c.json({ id: snapId, deleted: true });

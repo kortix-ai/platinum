@@ -76,6 +76,17 @@ async function build(): Promise<{ tpl: string; cmd: string }> {
 }
 const complete = (body: any) => app.request(`/${HOST}/commands/complete`, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+/** The route meters off its response path: wait until this command's charge is recorded and shipped. */
+async function settled(cmd: string): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    const [r] = await pg!`SELECT
+        EXISTS (SELECT 1 FROM billing_events WHERE id = ${'bill_template-build:' + cmd}) AS billed,
+        EXISTS (SELECT 1 FROM billing_settlement_outbox WHERE key LIKE ${'template-build:' + cmd + '%'} AND shipped_at IS NULL) AS pending`;
+    if (r.billed && !r.pending) return;
+    await Bun.sleep(50);
+  }
+  throw new Error(`build ${cmd} was never metered`);
+}
 const billedSecs = async (tpl: string) => (await pg!`
   SELECT quantity FROM billing_events WHERE org_id = ${ORG} AND event_type = 'template.build'
      AND id IN (SELECT 'bill_template-build:' || id FROM host_commands WHERE payload->>'templateId' = ${tpl})`)
@@ -86,6 +97,7 @@ dbTest('a ready build bills its final attempt once', async () => {
   const res = await complete({ commandId: cmd, status: 'done',
     result: { templateId: tpl, manifestS3Key: `local/templates/${tpl}/manifest.json` } });
   expect(res.status).toBe(200);
+  await settled(cmd);
   const secs = await billedSecs(tpl);
   expect(secs.length).toBe(1);
   expect(Math.abs(secs[0] - 90)).toBeLessThanOrEqual(2);
@@ -105,6 +117,7 @@ dbTest('a tenant fault bills; a platform fault is forgiven', async () => {
   await complete({ commandId: tenant.cmd, status: 'failed',
     errorMessage: 'podman build: error building at STEP "RUN make": while running runtime: exit status 2',
     result: { templateId: tenant.tpl } });
+  await settled(tenant.cmd);
   expect((await billedSecs(tenant.tpl)).length).toBe(1);
 
   const platform = await build();
@@ -120,5 +133,6 @@ dbTest('the wait for a build slot is not billed', async () => {
   const { tpl, cmd } = await build();
   await complete({ commandId: cmd, status: 'done',
     result: { templateId: tpl, manifestS3Key: `local/templates/${tpl}/manifest.json`, buildActiveMs: 30_000 } });
+  await settled(cmd);
   expect(await billedSecs(tpl)).toEqual([30]);
 });

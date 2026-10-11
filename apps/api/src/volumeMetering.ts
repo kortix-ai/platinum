@@ -194,10 +194,12 @@ export async function sampleVolumeBilling(
         let historicalEnforce = enforceCache.get(enforcementKey);
         if (historicalEnforce === undefined) {
           const allow = value(settings, 'billing.enforce_org_allowlist', []);
+          // 'throw': a failed lookup rolls this sweep back and the next tick
+          // retries it. Fail-open would settle the slice as never debited.
           historicalEnforce = await billingEnforcedFor(row.org_id, tx, {
             enforced: value(settings, 'flags.billing_enforced', false) === true,
             allowlist: Array.isArray(allow) ? allow : null,
-          });
+          }, 'throw');
           enforceCache.set(enforcementKey, historicalEnforce);
         }
         if (historicalEnforce && !currentScope && slice.rate > 0) mustDefer = true;

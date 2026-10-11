@@ -406,6 +406,7 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
   if (!notify) return;
 
   let newMask = mask;
+  const sends: Array<{ bit: number; sent: Promise<boolean> }> = [];
   if (limit > 0) {
     for (const t of LIMIT_THRESHOLDS) {
       const at = Math.floor((limit * t.pct) / 100);
@@ -413,13 +414,49 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
         newMask |= t.bit;
         // Dispatched, not awaited: this loop runs inside the 60s billing sampler,
         // once per capped user, and awaiting a mail-provider round trip here put
-        // network latency on the fleet's billing cadence. Best-effort either way.
-        void notifyUserLimit(userId, t.pct, spend, limit).catch(() => {});
+        // network latency on the fleet's billing cadence. A failed send hands its
+        // claim back (releaseFailedUserAlerts) so a later sweep sends it again.
+        sends.push({ bit: t.bit, sent: notifyUserLimit(userId, t.pct, spend, limit).catch(() => false) });
       }
     }
   }
   if (newMask !== mask) {
     await db.execute(sql`UPDATE user_spend_limits SET alerted_mask = ${newMask} WHERE org_id = ${orgId} AND user_id = ${userId}`);
+  }
+  // Released only after the claim above is written, so a fast failure cannot be
+  // overwritten by it.
+  if (sends.length) void releaseFailedUserAlerts(orgId, userId, periodStartMs, sends);
+}
+
+// A failed send clears its own bit again, so the next sweep re-claims and
+// re-sends it, up to ALERT_MAX_ATTEMPTS per process; past that it stays claimed
+// and is logged. Same rule as spendLimits.ts releaseFailedAlerts.
+const ALERT_MAX_ATTEMPTS = 3;
+const alertAttempts = new Map<string, number>();
+
+async function releaseFailedUserAlerts(
+  orgId: string, userId: string, periodStartMs: number, sends: Array<{ bit: number; sent: Promise<boolean> }>,
+): Promise<void> {
+  for (const s of sends) {
+    const key = `${orgId}:${userId}:${periodStartMs}:${s.bit}`;
+    if (await s.sent) { alertAttempts.delete(key); continue; }
+    const attempts = (alertAttempts.get(key) ?? 0) + 1;
+    if (attempts >= ALERT_MAX_ATTEMPTS) {
+      alertAttempts.delete(key);
+      console.error(`[user-spend-limits] usage alert ${s.bit} for ${userId} in ${orgId} NOT delivered after ${attempts} attempts — giving up`);
+      continue;
+    }
+    alertAttempts.set(key, attempts);
+    try {
+      // Scoped to the period it was claimed in: a rollover in between has
+      // already reset the mask, and must not be touched.
+      await db.execute(sql`UPDATE user_spend_limits SET alerted_mask = alerted_mask & ~${s.bit}::int
+                            WHERE org_id = ${orgId} AND user_id = ${userId}
+                              AND period_start = ${new Date(periodStartMs).toISOString()}::timestamptz`);
+      console.warn(`[user-spend-limits] usage alert ${s.bit} for ${userId} in ${orgId} not delivered (attempt ${attempts}) — next sweep retries`);
+    } catch (e: any) {
+      console.warn(`[user-spend-limits] usage alert ${s.bit} for ${userId} in ${orgId}: release failed: ${e?.message ?? e}`);
+    }
   }
 }
 
@@ -433,9 +470,13 @@ async function userEmail(userId: string): Promise<string | null> {
   } catch { return null; }
 }
 
-async function notifyUserLimit(userId: string, pct: number, spend: number, limit: number): Promise<void> {
+// True when delivered, or when retrying cannot change the outcome (no address,
+// a deploy with no mail provider).
+async function notifyUserLimit(userId: string, pct: number, spend: number, limit: number): Promise<boolean> {
   const to = await userEmail(userId);
-  if (!to) return;
+  if (!to) return true;
   const m = renderUsageEmail({ kind: 'limit', pct, spendUsd: spend / 1_000_000, limitUsd: limit / 1_000_000, manageUrl: manageUrl(), recipientEmail: to });
-  await sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' }).catch(() => ({ sent: false }));
+  const r: { sent: boolean; skipped?: boolean } = await sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' })
+    .catch(() => ({ sent: false }));
+  return r.sent || !!r.skipped;
 }

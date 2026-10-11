@@ -76,7 +76,8 @@ const SPEND_LIMIT_REFRESH_JITTER_MS = 12_000;
  *
  * This pass is refresh-only (notify:false) — no emails, no alerted_mask writes,
  * no period rollover — so running it everywhere adds no duplicate side effects.
- * It no-ops on the leader, whose full sweep already refreshes the same caches.
+ * It runs on the leader too (server.ts passes () => false): the sampler that
+ * also refreshes these caches runs on the REGION leader, elected separately.
  *
  * The leadership predicate is INJECTED rather than imported: leader.ts pulls in
  * the dedicated control pool (sqlControl), and importing it here would drag that
@@ -93,12 +94,11 @@ export function startSpendLimitRefresher(
 ): void {
   if (refresherStarted) return;
   refresherStarted = true;
-  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s, followers only)`);
+  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s)`);
   (async () => {
     while (true) {
-      // The leader already refreshes its own cache as a side effect of the full
-      // sweep in startBillingSampler, so skip there rather than run the same two
-      // aggregates twice on the busiest process in the fleet.
+      // Skipped only where the caller says this process's own sweep already
+      // refreshes the caches. server.ts never does (see the doc comment).
       if (!isLeader()) {
         try { await evaluateSpendLimits(undefined, { notify: false, ex: scanPool }); }
         catch (e: any) { console.warn(`[spend-limits] refresh err: ${e.message}`); }

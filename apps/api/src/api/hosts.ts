@@ -3995,14 +3995,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const billedOp = isBuildOp(origCmd?.op) || origCmd?.op === 'template.patch';
       const outcome = updateSet.state === 'ready' ? 'ready' as const
         : body.status === 'failed' && isTenantBuildFault(body.errorMessage, r.buildLogs) ? 'tenant_fault' as const : null;
+      // Off the response path: the meter retries a failed write in process
+      // (a lookup failure throws rather than forgive), and nothing it does can
+      // fail this completion.
       if (billedOp && outcome && ratified.length && origCmd) {
-        const { meterTemplateBuild } = await import('../buildMetering');
-        await meterTemplateBuild({
+        const charge = {
           commandId: origCmd.id, op: origCmd.op, templateId: boundTemplateId!,
           orgId: ratified[0].orgId ?? null, userId: ratified[0].createdBy ?? null,
           pickedAt: origCmd.pickedAt ?? null, finishedAt: new Date(), outcome,
           activeMs: (body.result as any)?.buildActiveMs,
-        }).catch((e: any) => console.error(`[build-billing] ${origCmd.id} not metered: ${e?.message ?? e}`));
+        };
+        void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild(charge))
+          .catch((e: any) => console.error(`[build-billing] ${charge.commandId} not metered: ${e?.message ?? e}`));
       }
       // A build that reaches 'failed' here has already exhausted its transient-retry
       // budget OR was classified terminal (buildRetry.ts) — record it distinctly from
