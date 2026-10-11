@@ -34,7 +34,7 @@
 //
 // In a single-database deployment dbGlobal === db and all of this is two short
 // local transactions instead of one; the behaviour is identical.
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { dbGlobal, onGlobalDbRecovered } from './db/global';
 import { useCredits } from './credits';
@@ -89,6 +89,23 @@ type OutboxRow = {
   metadata: Record<string, unknown> | null; shipped_at: string | null; attempts: number;
 };
 
+// BACKOFF IS PER ROW, FROM ITS LAST FAILURE.
+//
+// It used to be measured from created_at, so a row that kept failing was due
+// again on every pass once it was five minutes old, and the pass took the
+// OLDEST 200 due rows: 200 rows that could never ship (an org gone from the
+// home database) held the head of the queue forever and a healthy settlement
+// behind them never shipped. Now each failure schedules the row's next attempt
+// (5 s, 20 s, 80 s, 5 min, 21 min, then hourly) and the pass takes rows in the
+// order they fall due, so a failing row goes to the back of the line.
+//
+// After QUARANTINE_AFTER failures (about five hours of them) the row is
+// quarantined: logged loudly once and retried only every six hours. It is
+// never deleted — it is money owed. The recovery pass still takes it, last.
+export const QUARANTINE_AFTER = 10;
+const retryAt = (attempts: SQL) => sql`now() + CASE WHEN ${attempts} >= ${QUARANTINE_AFTER} THEN interval '6 hours'
+  ELSE LEAST(interval '1 hour', interval '5 seconds' * power(4, ${attempts} - 1)) END`;
+
 export async function shipSettlement(key: string): Promise<ShipOutcome> {
   const rows = await db.execute(sql`
     SELECT key, kind, target, org_id, user_id, sandbox_id, period_start::text AS period_start, micros, settles,
@@ -107,8 +124,13 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
     const waiting = await db.execute(sql`
       SELECT 1 FROM billing_settlement_outbox WHERE key = ${row.key + '#org'} AND shipped_at IS NULL`) as unknown as unknown[];
     if (waiting.length) {
+      // Due when its accrual is: a waiting debit left due now would take a
+      // slot at the head of every pass while the accrual backs off.
       const error = 'waiting for its accrual to ship';
-      await db.execute(sql`UPDATE billing_settlement_outbox SET last_error = ${error} WHERE key = ${key}`);
+      await db.execute(sql`
+        UPDATE billing_settlement_outbox SET last_error = ${error},
+               next_attempt_at = (SELECT COALESCE(a.next_attempt_at, now()) FROM billing_settlement_outbox a WHERE a.key = ${row.key + '#org'})
+         WHERE key = ${key}`);
       return { status: 'failed', error };
     }
   }
@@ -207,8 +229,14 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
     return { status: 'shipped', ...out };
   } catch (e: any) {
     const msg = String(e?.message ?? e).slice(0, 500);
-    await db.execute(sql`
-      UPDATE billing_settlement_outbox SET attempts = attempts + 1, last_error = ${msg} WHERE key = ${key}`).catch(() => {});
+    const [after] = await (db.execute(sql`
+      UPDATE billing_settlement_outbox
+         SET attempts = attempts + 1, last_error = ${msg}, next_attempt_at = ${retryAt(sql`attempts + 1`)}
+       WHERE key = ${key} RETURNING attempts`) as unknown as Promise<Array<{ attempts: number }>>).catch(() => [] as Array<{ attempts: number }>);
+    if (after?.attempts === QUARANTINE_AFTER) {
+      console.error(`[billing] settlement QUARANTINED key=${key} org=${row.org_id} target=${row.target} micros=${micros} `
+        + `after ${QUARANTINE_AFTER} failed attempts; kept and retried every 6h (last error: ${msg})`);
+    }
     return { status: 'failed', error: msg };
   }
 }
@@ -249,28 +277,25 @@ export async function shipPendingWithPrefix(prefix: string): Promise<{ debitedMi
   return shipKeys(rows.map((r) => r.key));
 }
 
-/** Ship every unshipped row old enough for its attempt count. */
+/** Ship every unshipped row that is due (see the backoff note on shipSettlement), soonest-due first. */
 export async function shipPendingSettlements(
   limit = 200, opts: { ignoreBackoff?: boolean } = {},
 ): Promise<{ shipped: number; failed: number }> {
-  // Backoff by attempts: 0 → now, 1 → 5 s, 2 → 30 s, 3+ → 5 min. Oldest first.
-  //
   // ignoreBackoff is for the one moment the backoff is provably wrong: the link
   // to the home region has just come back. Every delay in this table was
   // computed FROM the outage, so honouring it makes money sit idle while the
   // database is healthy — measured on us-east, five settlements waiting out
-  // five minutes after a link that had already recovered.
+  // five minutes after a link that had already recovered. The order still
+  // holds, so quarantined rows go last.
+  //
+  // A row that never failed has no next_attempt_at and is due at created_at.
   const rows = await db.execute(sql`
     SELECT key FROM billing_settlement_outbox
      WHERE shipped_at IS NULL
-       AND (${opts.ignoreBackoff ?? false}
-            OR created_at < now() - (CASE WHEN attempts = 0 THEN interval '0'
-                                          WHEN attempts = 1 THEN interval '5 seconds'
-                                          WHEN attempts = 2 THEN interval '30 seconds'
-                                          ELSE interval '5 minutes' END))
+       AND (${opts.ignoreBackoff ?? false} OR COALESCE(next_attempt_at, created_at) <= now())
      -- Rows of one settlement share created_at; accruals first, so a debit
      -- is not deferred behind an accrual shipping in the same pass.
-     ORDER BY created_at ASC, target = 'debit'
+     ORDER BY COALESCE(next_attempt_at, created_at), created_at, target = 'debit'
      LIMIT ${limit}`) as unknown as Array<{ key: string }>;
   let shipped = 0, failed = 0;
   for (const { key } of rows) {
@@ -280,10 +305,53 @@ export async function shipPendingSettlements(
   return { shipped, failed };
 }
 
+// RETENTION. A shipped row and its claim are only needed while the writer
+// that recorded the key could still record it again: the outbox row's key
+// makes a re-record a no-op, the claim makes a re-ship one. Every writer's
+// replay window (a receipt retried after a lost acknowledgement, a flush
+// replayed inside its own transaction) is minutes to hours, never weeks, so a
+// shipped row 35 days old is history. A debit's real dedup is the ledger's own
+// idempotency key, which is never pruned; for an accrual the claim is the only
+// one, so the claim goes with its outbox row and never before it ships.
+// Claims are deleted by key, the primary key, so a region prunes exactly the
+// claims its own rows made and the global table needs no time index.
+export const SHIPPED_RETENTION_DAYS = 35;
+const PRUNE_EVERY_MS = 3_600_000;
+const PRUNE_BATCH = 1_000;
+const PRUNE_MAX_BATCHES = 20;
+
+/** Delete shipped outbox rows older than the retention horizon, with their claims. Batched and bounded per call. */
+export async function pruneShippedSettlements(
+  opts: { retentionDays?: number; batch?: number; maxBatches?: number } = {},
+): Promise<{ outbox: number; claims: number }> {
+  const days = Math.max(1, Math.trunc(opts.retentionDays ?? SHIPPED_RETENTION_DAYS));
+  const batch = Math.max(1, Math.trunc(opts.batch ?? PRUNE_BATCH));
+  let outbox = 0, claims = 0;
+  for (let i = 0; i < (opts.maxBatches ?? PRUNE_MAX_BATCHES); i++) {
+    const rows = await db.execute(sql`
+      SELECT key FROM billing_settlement_outbox
+       WHERE shipped_at IS NOT NULL AND shipped_at < now() - make_interval(days => ${days})
+       LIMIT ${batch}`) as unknown as Array<{ key: string }>;
+    if (!rows.length) break;
+    const keys = sql.join(rows.map((r) => sql`${r.key}`), sql`, `);
+    // Claims first: if the outbox delete then fails the row stays, and its key
+    // still blocks a re-record. The other order could orphan a claim forever.
+    const gone = await dbGlobal.execute(sql`
+      DELETE FROM billing_settlement_claims WHERE key IN (${keys}) RETURNING 1`) as unknown as unknown[];
+    claims += gone.length;
+    const del = await db.execute(sql`
+      DELETE FROM billing_settlement_outbox WHERE key IN (${keys}) AND shipped_at IS NOT NULL RETURNING 1`) as unknown as unknown[];
+    outbox += del.length;
+    if (rows.length < batch) break;
+  }
+  return { outbox, claims };
+}
+
 const TICK_MS = 2_000;
 let timer: ReturnType<typeof setInterval> | null = null;
 let passing = false;
 let nudged: ReturnType<typeof setTimeout> | null = null;
+let prunedAt = 0;
 
 async function pass(): Promise<void> {
   if (passing) return;
@@ -293,6 +361,15 @@ async function pass(): Promise<void> {
     if (r.failed) console.warn(`[billing] settlement shipper: ${r.shipped} shipped, ${r.failed} failed (kept for retry)`);
   } catch (e: any) {
     console.error(`[billing] settlement shipper pass failed: ${e?.message ?? e}`);
+  }
+  try {
+    if (Date.now() - prunedAt >= PRUNE_EVERY_MS) {
+      prunedAt = Date.now();
+      const p = await pruneShippedSettlements();
+      if (p.outbox || p.claims) console.log(`[billing] settlement retention: pruned ${p.outbox} shipped row(s), ${p.claims} claim(s)`);
+    }
+  } catch (e: any) {
+    console.warn(`[billing] settlement retention prune failed: ${e?.message ?? e}`);
   } finally { passing = false; }
 }
 

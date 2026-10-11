@@ -1,7 +1,7 @@
 /** Read side of volume metering.
  *
- * Reports what was metered and what was actually debited as two separate
- * numbers. They differ whenever the meter is on but enforcement is off, which
+ * Reports what was metered and what was actually debited as separate numbers
+ * (and, apart from both, what was charged but is still being collected). They differ whenever the meter is on but enforcement is off, which
  * is the normal state while a price is being trialled — collapsing them into
  * one "cost" would make a dry run indistinguishable from a real charge.
  */
@@ -14,7 +14,8 @@ export type VolumeUsageRow = {
   gib_hours: number;
   /** What the meter computed, whether or not anyone was charged. */
   metered_micros: number;
-  /** What was actually taken from the wallet. 0 while enforcement is off. */
+  /** What was charged: 0 while enforcement is off. Includes any share of the
+   *  summary's total_pending_micros, which is per org, not per resource. */
   debited_micros: number;
   /** False if the day was not one contiguous run at one size and one price. */
   uniform: boolean;
@@ -26,7 +27,10 @@ export type VolumeUsageSummary = {
   to_day: string | null;
   total_gib_hours: number;
   total_metered_micros: number;
+  /** Taken from the wallet: charged on the receipts, less total_pending_micros. */
   total_debited_micros: number;
+  /** Charged on the receipts but still in the settlement outbox, not yet taken from the wallet. */
+  total_pending_micros: number;
   by_kind: { resource_kind: string; gib_hours: number; metered_micros: number; debited_micros: number }[];
   resources: VolumeUsageRow[];
 };
@@ -83,12 +87,29 @@ export async function getVolumeUsage(
     metered_micros: Number(k.metered_micros ?? 0),
     debited_micros: Number(k.debited_micros ?? 0),
   }));
+  // A receipt's debited_micros is written when the interval settles; the
+  // wallet is debited when its outbox row ships, normally right after, but a
+  // held wallet row or an unreachable home database leaves it owed. The
+  // debit rows still waiting for the months this window touches are pending,
+  // not debited. One whose ledger row exists already shipped and only lost
+  // its acknowledgement (its key IS the ledger idempotency key).
+  const [owed] = await db.execute(sql`
+    SELECT COALESCE(SUM(ob.micros), 0)::bigint AS micros
+      FROM billing_settlement_outbox ob
+     WHERE ob.org_id = ${orgId} AND ob.kind = 'volume' AND ob.target = 'debit' AND ob.shipped_at IS NULL
+       AND ob.period_start >= ${from.slice(0, 7) + '-01T00:00:00.000Z'}::timestamptz
+       AND ob.period_start <= ${to + 'T00:00:00.000Z'}::timestamptz
+       AND NOT EXISTS (SELECT 1 FROM credit_ledger cl WHERE cl.idempotency_key = ob.key)
+  `) as any[];
+  const charged = byKind.reduce((a, k) => a + k.debited_micros, 0);
+  const pending = Math.min(charged, Number(owed?.micros ?? 0));
   return {
     from_day: resources.length ? from : null,
     to_day: resources.length ? to : null,
     total_gib_hours: byKind.reduce((a, k) => a + k.gib_hours, 0),
     total_metered_micros: byKind.reduce((a, k) => a + k.metered_micros, 0),
-    total_debited_micros: byKind.reduce((a, k) => a + k.debited_micros, 0),
+    total_debited_micros: charged - pending,
+    total_pending_micros: pending,
     by_kind: byKind.sort((a, b) => b.metered_micros - a.metered_micros),
     resources,
   };

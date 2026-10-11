@@ -132,6 +132,7 @@ async function enrollExisting(limit: number): Promise<void> {
   });
 }
 
+/** debitedMicros: taken from wallets by this call, not merely charged on the receipts. */
 export type VolumeBillingSample = { intervals: number; usageMicros: number; debitedMicros: number; deferred: number };
 
 /** Suitable for the leader billing loop. Concurrent or replayed invocations are
@@ -278,10 +279,13 @@ export async function sampleVolumeBilling(
       }
       owed.push({ key, kind: 'volume', target: 'debit', orgId: amount.org, periodStart: amount.period,
         micros: amount.debit, metadata: { meter: 'volume_storage', period: amount.period, region: PT_REGION || PT_HOME_REGION } });
-      result.usageMicros += amount.accrued; result.debitedMicros += amount.debit;
+      result.usageMicros += amount.accrued;
     }
     return { result, keys: await recordSettlementRows(tx, owed) };
   });
-  if (settled.keys.length) await shipKeys(settled.keys);
+  // What actually left wallets in this call. A debit the shipper could not
+  // land (a held wallet row, the home database away) is still owed in the
+  // outbox and is not reported as debited until it ships.
+  if (settled.keys.length) settled.result.debitedMicros = (await shipKeys(settled.keys)).debitedMicros;
   return settled.result;
 }

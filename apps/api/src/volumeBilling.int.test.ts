@@ -377,6 +377,46 @@ dbTest('a fall bills nothing back; a rise with no commits since bills from the s
   expect(await intervals(vol)).toBe(3);
 }, 60_000);
 
+/** A never-swept fork of `parent` (null: no parent row), made `agoMs` ago, inheriting 1 GiB. */
+async function forkVolume(parent: string | null, agoMs: number): Promise<{ vol: string; forkedAt: number }> {
+  await billVolumes();
+  const vol = `vol_vb_${RUN}_${VOLS.length}`;
+  VOLS.push(vol);
+  const at = new Date(Date.now() - agoMs).toISOString();
+  await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, forked_from_volume_id, created_at)
+            VALUES (${vol}, ${ORG}, ${'fork-' + vol.slice(-12)}, 10, 'available', 'vol', 'vold', 0, 0, ${parent}, ${at}::timestamptz)`;
+  const [c] = await pg!`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes, stats, created_at)
+            VALUES (${'c_' + vol}, ${vol}, ${ORG}, 'fork', 'user', 'x', 'x', ${GIB}, ${pg!.json({})}, ${at}::timestamptz)
+            RETURNING created_at` as any[];
+  return { vol, forkedAt: new Date(c.created_at).getTime() };
+}
+
+dbTest('a fork pays for inherited bytes from when its parent stopped paying, never alongside it', async () => {
+  // Parent live: the sweep bills shared blocks to it, so a fork's first
+  // measurement opens from the sweep on and nothing is billed back.
+  const parent = await sweptVolume(GIB, new Date(Date.now() - 2 * HOUR));
+  const live = await forkVolume(parent, HOUR);
+  await recordSweep(live.vol, GIB);
+  expect(await closed(live.vol)).toEqual([]);
+
+  // Parent deleted half an hour ago: its bill ended there, the fork's starts there.
+  const gone = await sweptVolume(GIB, new Date(Date.now() - 2 * HOUR));
+  const fork = await forkVolume(gone, HOUR);
+  await pg!`UPDATE volumes SET deleted_at = now() - interval '30 minutes' WHERE id = ${gone}`;
+  const [{ deleted_at }] = await pg!`SELECT deleted_at FROM volumes WHERE id = ${gone}` as any[];
+  await recordSweep(fork.vol, GIB);
+  const [back] = await closed(fork.vol);
+  expect(back.bytes).toBe(GIB);
+  expect(Math.abs(new Date(back.started_at).getTime() - new Date(deleted_at).getTime())).toBeLessThanOrEqual(1);
+
+  // No parent row: nobody else was paying, so from the fork itself.
+  const orphan = await forkVolume(null, HOUR);
+  await recordSweep(orphan.vol, GIB);
+  const [own] = await closed(orphan.vol);
+  expect(own.bytes).toBe(GIB);
+  expect(Math.abs(new Date(own.started_at).getTime() - orphan.forkedAt)).toBeLessThanOrEqual(1);
+}, 60_000);
+
 // ── estimates never become charges ────────────────────────────────────────
 
 /** Every interval of `vol` (open ones up to `endMs`), priced by the real planner. */
@@ -564,6 +604,78 @@ dbTest('an empty wallet adds no volume bytes once billing is live; reads and del
   } finally {
     await setConfig(K.BILLING_ENFORCED, false, ACTOR);
     await loadConfig();
+    await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
+    await pg!`DELETE FROM volumes WHERE org_id = ${org}`;
+    await cleanupOrg(pg!, org);
+  }
+}, 60_000);
+
+// A volume debit is money only once it ships. Two ways the reporting read it
+// as money before (or twice after): the reconciler counted a debit both in the
+// ledger and as still pending when the outbox lost its acknowledgement, and the
+// meter and the usage read reported the receipt's charge as debited while the
+// wallet row was locked and nothing had been taken.
+dbTest('a volume debit counts once after a lost ack, and is pending, not debited, until it ships', async () => {
+  const { sampleVolumeBilling } = await import('./volumeMetering');
+  const { getVolumeUsage } = await import('./volumeMeteringUsage');
+  const { reconcileAccruals } = await import('./billingReconcile');
+  const { shipPendingSettlements } = await import('./billingSettlementShip');
+  const { db } = await import('./db/client');
+  const org = await makeOrg(pg!);
+  await makeCreditAccount(pg!, org, 100_000_000);
+  const vol = `vol_vb_ack_${RUN}`;
+  const balance = async () => Number((await pg!`SELECT balance_micros FROM credit_accounts WHERE org_id = ${org}` as any[])[0].balance_micros);
+  const findings = async () => (await reconcileAccruals(db, { limit: 1000 })).findings.filter((f) => f.orgId === org);
+  let unlock = () => {};
+  try {
+    await billVolumes();
+    await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, swept_at)
+              VALUES (${vol}, ${org}, ${'ack-' + RUN.slice(-8)}, 10, 'available', 'vol', 'vold', ${GIB}, ${GIB}, now())`;
+    const start = await balance();
+    await sampleVolumeBilling({ now: new Date(Date.now() + HOUR) });
+    const charged = start - await balance();
+    expect(charged).toBeGreaterThan(0);
+
+    // The global commit landed, the outbox stamp did not.
+    const [debit] = await pg!`SELECT key FROM billing_settlement_outbox WHERE org_id = ${org} AND target = 'debit'` as any[];
+    await pg!`UPDATE billing_settlement_outbox SET shipped_at = NULL WHERE key = ${debit.key}`;
+    expect(await findings()).toEqual([]);
+    expect((await getVolumeUsage(org)).total_pending_micros).toBe(0);
+    await pg!`UPDATE billing_settlement_outbox SET shipped_at = now() WHERE key = ${debit.key}`;
+
+    // The wallet row is held past the settle lock timeout: the debit stays in the outbox.
+    let locked = () => {};
+    const ready = new Promise<void>((r) => { locked = r; });
+    const hold = new Promise<void>((r) => { unlock = r; });
+    const holder = pg!.begin(async (t) => {
+      await t`SELECT 1 FROM credit_accounts WHERE org_id = ${org} FOR UPDATE`;
+      locked();
+      await hold;
+    });
+    await ready;
+    const [mark] = await pg!`SELECT clock_timestamp() AS at` as any[];
+    const second = await sampleVolumeBilling({ now: new Date(Date.now() + 2 * HOUR) });
+    unlock();
+    await holder;
+    // The call settles every org's due intervals; what it reports debited is what the ledger took, ours excluded.
+    const [taken] = await pg!`SELECT COALESCE(-SUM(amount_micros), 0)::bigint AS m FROM credit_ledger
+                               WHERE type = 'usage' AND metadata->>'meter' = 'volume_storage' AND created_at >= ${mark.at}` as any[];
+    expect(second.debitedMicros).toBe(Number(taken.m));
+    expect(start - await balance()).toBe(charged);
+    const held = await getVolumeUsage(org);
+    expect(held.total_pending_micros).toBeGreaterThan(0);
+    expect(held.total_debited_micros).toBe(charged);
+    expect(await findings()).toEqual([]);
+
+    await shipPendingSettlements(500, { ignoreBackoff: true });
+    const shipped = await getVolumeUsage(org);
+    expect(shipped.total_pending_micros).toBe(0);
+    expect(shipped.total_debited_micros).toBe(start - await balance());
+    expect(shipped.total_debited_micros).toBe(charged + held.total_pending_micros);
+    expect(await findings()).toEqual([]);
+  } finally {
+    unlock();
+    await pg!`DELETE FROM volume_billing_usage WHERE org_id = ${org}`;
     await pg!`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
     await pg!`DELETE FROM volumes WHERE org_id = ${org}`;
     await cleanupOrg(pg!, org);

@@ -4435,6 +4435,8 @@ export const billingSettlementOutbox = pgTable('billing_settlement_outbox', {
   shippedAt:   timestamp('shipped_at', { withTimezone: true }),
   attempts:    integer('attempts').notNull().default(0),
   lastError:   text('last_error'),
+  /** When a failed row is next due (billingSettlementShip backoff). NULL: due at created_at. */
+  nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
 }, (t) => ({
   pendingIdx: index('billing_settlement_outbox_pending_idx').on(t.createdAt).where(sql`${t.shippedAt} IS NULL`),
 }));

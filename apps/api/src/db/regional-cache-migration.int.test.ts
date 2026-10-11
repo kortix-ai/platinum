@@ -602,9 +602,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // and templates.created_by for the egress, snapshot and build meters):
   // 1791668371281.
   //
+  // Moved for 0134 (billing_settlement_outbox.next_attempt_at, per-row retry
+  // scheduling for the settlement shipper): 1791692053258.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791668371281);
+  expect(finalMigration.folderMillis).toBe(1791692053258);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

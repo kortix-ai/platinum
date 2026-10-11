@@ -280,7 +280,11 @@ export async function reconcileAccruals(
   // Receipts are REGIONAL and the ledger is global, so only the ledger rows
   // this region metered are matched (metadata.region; unstamped rows predate
   // the outbox and were debited in place, in the home region), and a debit
-  // still waiting in this region's outbox counts as taken.
+  // still waiting in this region's outbox counts as taken — unless the ledger
+  // already holds it. A debit row's key IS its ledger idempotency key, and a
+  // shipment whose global commit landed but whose outbox stamp was lost is
+  // both, until the retry stamps it: counted twice, it read as a $2 debit for
+  // $1 of receipts.
   const volRows = (await ex.execute(sql`
     WITH bound AS (
       SELECT (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
@@ -303,6 +307,7 @@ export async function reconcileAccruals(
           FROM billing_settlement_outbox
          WHERE kind = 'volume' AND target = 'debit' AND shipped_at IS NULL
            AND period_start >= (SELECT at FROM bound)
+           AND NOT EXISTS (SELECT 1 FROM credit_ledger cl WHERE cl.idempotency_key = billing_settlement_outbox.key)
       ) l GROUP BY 1, 2
     ), rec AS (
       SELECT org_id,
