@@ -74,6 +74,7 @@ let writes: { limit: number | null; alert: number | null }[] = [];
 mock.module('../spendLimits', () => ({
   // the routes refresh the gate AFTER their transaction commits
   refreshOrgOverLimit: async () => {},
+  otherRegionsUsageMicros: async () => 0,
   getUsageLimits: async () => ({
     usageLimitMicros: stored.usageLimitMicros,
     usageAlertMicros: stored.usageAlertMicros,

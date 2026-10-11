@@ -133,19 +133,44 @@ const scopeCache = new Map<string, { v: boolean; exp: number }>();
  * DB rows without mutating the process-global config cache. An explicit `flags`
  * bypasses the cache; the live path uses it.
  *
- * MUST be resolved BEFORE the settlement transaction opens: billingEnforcedFor
- * swallows its own lookup errors, and a statement that errored inside an open
- * transaction poisons it (25P02), which would turn a fail-open scope lookup
- * into a whole batch of lost metering.
+ * MUST be resolved BEFORE the settlement transaction opens: a statement that
+ * errored inside an open transaction poisons it (25P02).
+ *
+ * NEVER FAILS OPEN. A settlement that read "not enforced" off a failed lookup
+ * committed its usage with no debit and finalized, so one transient error
+ * forgave that interval for good. The lookup is retried briefly; if it still
+ * fails, the org's last known answer (an expired cache entry) is used, since
+ * scope changes rarely; with no answer at all this THROWS, and every caller
+ * leaves the interval unsettled: the sampler and the egress/snapshot sweeps
+ * retry it next cycle, a terminal flush is retried by the reconciler's
+ * close-out, and the failure is counted like any other settlement error.
  */
 export async function debitEnabledFor(orgId: string, flags?: GateFlags): Promise<boolean> {
-  if (flags) return billingEnforcedFor(orgId, db, flags);
+  if (flags) return lookupDebitScope(orgId, flags);
   if (!cfgBool(K.BILLING_ENFORCED)) return false;   // fast path, no query
   const hit = scopeCache.get(orgId);
   if (hit && hit.exp > Date.now()) return hit.v;
-  const v = await billingEnforcedFor(orgId);
+  let v: boolean;
+  try {
+    v = await lookupDebitScope(orgId);
+  } catch (e) {
+    if (!hit) throw e;
+    console.warn(`[billing] debit scope lookup failed for ${orgId}; using its last known answer (${hit.v}): ` +
+      `${(e as Error)?.message ?? e}`);
+    return hit.v;
+  }
   scopeCache.set(orgId, { v, exp: Date.now() + 60_000 });
   return v;
+}
+
+const SCOPE_RETRY_MS = [0, 100, 400];
+async function lookupDebitScope(orgId: string, flags?: GateFlags): Promise<boolean> {
+  let last: unknown;
+  for (const wait of SCOPE_RETRY_MS) {
+    if (wait) await Bun.sleep(wait);
+    try { return await billingEnforcedFor(orgId, db, flags, 'throw'); } catch (e) { last = e; }
+  }
+  throw new Error(`debit scope unknown for org ${orgId}, settlement not finalized: ${(last as Error)?.message ?? last}`);
 }
 
 /**

@@ -102,7 +102,9 @@ export function isUserOverLimit(orgId: string, userId: string, now = Date.now())
 // The org-level counterpart, and why it is the larger, is
 // spendLimits.orgPeriodSpendMicros. The volume side is the same pair for the
 // volumes this member created (volumes.created_by): this region's receipts
-// against volume_accrued_micros, each the larger on its own.
+// against volume_accrued_micros, each the larger on its own. The global side
+// includes this region's 'user' accruals still waiting in the settlement
+// outbox, exactly as the org figure does (pendingUserAccrualSql).
 export async function userPeriodSpendMicros(
   orgId: string, userId: string, periodStartMs: number, ex: Executor = db,
 ): Promise<number> {
@@ -110,14 +112,36 @@ export async function userPeriodSpendMicros(
     getUserSpendMicros(orgId, userId, periodStartMs, ex),
     volumeUserPeriodSpend(orgId, periodStartMs, ex, userId),
     ex.execute(sql`
-      SELECT accrued_micros, volume_accrued_micros FROM billing_usage_period_user
-       WHERE org_id = ${orgId} AND user_id = ${userId}
-         AND period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+      WITH pend AS (${pendingUserAccrualSql(orgId, periodStartMs, userId)})
+      SELECT COALESCE(g.accrued_micros, 0) + COALESCE(p.micros, 0)            AS accrued_micros,
+             COALESCE(g.volume_accrued_micros, 0) + COALESCE(p.vol_micros, 0) AS volume_accrued_micros
+        FROM (SELECT 1) one
+        LEFT JOIN billing_usage_period_user g
+          ON g.org_id = ${orgId} AND g.user_id = ${userId}
+         AND g.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+        LEFT JOIN pend p ON p.user_id = ${userId}
     `) as Promise<any[]>,
   ]);
   const g = rows[0];
   return Math.round(Math.max(Number(local ?? 0), Number(g?.accrued_micros ?? 0))
     + Math.max(localVolume.get(userId) ?? 0, Number(g?.volume_accrued_micros ?? 0)));
+}
+
+// This region's 'user' accruals not yet applied to billing_usage_period_user,
+// per member, split the way the shipper applies them (kind 'volume' to the
+// volume column). Same rule as spendLimits.pendingOrgAccruals: a claimed row is
+// already applied, and only unshipped rows are read.
+function pendingUserAccrualSql(orgId: string, periodStartMs: number, userId?: string) {
+  return sql`
+    SELECT o.user_id,
+           COALESCE(SUM(o.micros) FILTER (WHERE o.kind <> 'volume'), 0) AS micros,
+           COALESCE(SUM(o.micros) FILTER (WHERE o.kind = 'volume'), 0)  AS vol_micros
+      FROM billing_settlement_outbox o
+     WHERE o.shipped_at IS NULL AND o.target = 'user' AND o.org_id = ${orgId} AND o.user_id IS NOT NULL
+       ${userId === undefined ? sql`` : sql`AND o.user_id = ${userId}`}
+       AND o.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+       AND NOT EXISTS (SELECT 1 FROM billing_settlement_claims c WHERE c.key = o.key)
+     GROUP BY o.user_id`;
 }
 
 // Read a user's cap + their spend so far this period.
@@ -243,9 +267,17 @@ export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> 
          WHERE org_id = ${orgId}
            AND user_id IS NOT NULL
          GROUP BY user_id
-      ), glob AS (
+      ), gship AS (
         SELECT user_id, accrued_micros AS micros, volume_accrued_micros AS vol_micros FROM billing_usage_period_user
          WHERE org_id = ${orgId} AND period_start = ${new Date(startMs).toISOString()}::timestamptz
+      ), pend AS (
+        ${pendingUserAccrualSql(orgId, startMs)}
+      ), glob AS (
+        -- Every region's shipped accruals plus this region's still in the outbox.
+        SELECT COALESCE(gship.user_id, pend.user_id) AS user_id,
+               COALESCE(gship.micros, 0) + COALESCE(pend.micros, 0)         AS micros,
+               COALESCE(gship.vol_micros, 0) + COALESCE(pend.vol_micros, 0) AS vol_micros
+          FROM gship FULL JOIN pend ON pend.user_id = gship.user_id
       ), vloc AS (
         -- Volume receipts, by the member who created each volume. Per member,
         -- the larger of these and glob.vol_micros, as userPeriodSpendMicros does.

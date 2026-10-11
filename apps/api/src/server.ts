@@ -3121,7 +3121,15 @@ ensureVsockCaFile();
 // own copy or it fails open on limits the leader is enforcing. This pass writes
 // nothing and sends nothing — the emails and dedup state stay with the sampler
 // above. See startSpendLimitRefresher.
-startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
+//
+// It runs on the leader too. Skipping it on the GLOBAL leader assumed that
+// process's sampler refreshes the cache, but the sampler runs on the REGION
+// leader, elected separately, and only sweeps limits in the home region while
+// metering is on. Whenever those differed, the process skipping the refresh
+// served every request from an empty cache, which never blocks. One duplicate
+// sweep per minute on the process that does both is the price of never
+// depending on that.
+startSpendLimitRefresher(() => false, dbControl);
 // Leader-only: a cache node that stopped heartbeating breaks nothing (hosts
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
