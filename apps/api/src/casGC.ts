@@ -60,7 +60,7 @@ import { myDatacenters } from './regions';
 import { classifyCacheNodeSamples } from './cacheNodeInsight';
 import { publishCacheLiveset } from './cacheLiveset';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
-import { TEMPLATE_HOT_HOURS } from './templateHot';
+import { templateHotHours } from './templateHot';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
@@ -842,7 +842,7 @@ export async function liveManifestKeys(requestingHostId?: string | null): Promis
   const tpls = (await sql`
     SELECT manifest_s3_key AS key,
            (state = 'building'
-            OR COALESCE(last_used_at, created_at) >= now() - make_interval(hours => ${TEMPLATE_HOT_HOURS})) AS hot
+            OR COALESCE(last_used_at, created_at) >= now() - make_interval(hours => ${templateHotHours()})) AS hot
       FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
        AND name NOT LIKE '%__deleted%'

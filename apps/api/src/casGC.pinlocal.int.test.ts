@@ -27,7 +27,8 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { liveManifestKeys, localGcHostId } from './casGC';
-import { TEMPLATE_HOT_HOURS } from './templateHot';
+import { templateHotHours } from './templateHot';
+import { setConfig, resetConfig, K } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let hostId = '';
@@ -315,10 +316,24 @@ describe('shape', () => {
 // template chunks across five hosts. Cold ones must stay LISTED: the S3 sweep
 // reads this same list, and an omitted template would lose its chunks in S3.
 describe('templates are cached on hosts only while hot', () => {
-  const cold = TEMPLATE_HOT_HOURS + 24;
+  const cold = templateHotHours() + 24;
   dbTest('used within the window: pinned', async () => {
     expect(await tplPin(await tplAged('ready', 24 * 10, 1))).toMatchObject({ pinLocal: true });
-    expect(await tplPin(await tplAged('ready', 24 * 10, TEMPLATE_HOT_HOURS - 1))).toMatchObject({ pinLocal: true });
+    expect(await tplPin(await tplAged('ready', 24 * 10, templateHotHours() - 1))).toMatchObject({ pinLocal: true });
+  });
+  // The window is a live config: dialing overcommit.template_hot_hours down
+  // unpins a template that was hot under the default, so an operator can shrink
+  // the idle-template chunk cache fleet-wide without a deploy (the 2026-10-11
+  // libremax ENOSPC was that cache eating the placement guards' headroom).
+  dbTest('overcommit.template_hot_hours shrinks the hot window live', async () => {
+    const t = await tplAged('ready', 24 * 10, 30);             // last used 30h ago
+    expect(await tplPin(t)).toMatchObject({ pinLocal: true }); // hot at the 48h default
+    try {
+      await setConfig(K.TEMPLATE_HOT_HOURS, 24, 'casGC.pinlocal.int');
+      expect(await tplPin(t)).toMatchObject({ pinLocal: false, kind: 'template' }); // cold at 24h
+    } finally {
+      await resetConfig(K.TEMPLATE_HOT_HOURS, 'casGC.pinlocal.int');
+    }
   });
   dbTest('built within the window and never used: pinned (its builder host keeps it)', async () => {
     expect(await tplPin(await tplAged('ready', 2, null))).toMatchObject({ pinLocal: true });

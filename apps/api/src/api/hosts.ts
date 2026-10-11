@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
-import { TEMPLATE_HOT_HOURS } from '../templateHot';
+import { templateHotHours } from '../templateHot';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -2296,7 +2296,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (alreadyWarmed.has(t.id)) continue;
           // Popularity gate: skip unused templates.
           const lastUsedMs = t.last_used ? new Date(t.last_used as any).getTime() : 0;
-          if (lastUsedMs <= Date.now() - TEMPLATE_HOT_HOURS * 3600 * 1000) continue;
+          if (lastUsedMs <= Date.now() - templateHotHours() * 3600 * 1000) continue;
           // Pull the on-disk dir name out of rootfs_path so we can match
           // against the host's templatePresence heartbeat.
           const m = String(t.rootfs_path || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
