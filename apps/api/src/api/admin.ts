@@ -64,7 +64,7 @@ function notOperatorKey(key: string): string {
 
 // The event types of the egress, template build and snapshot meters: priced
 // at the rate each settlement stamped, so the P&L sums them as they are.
-const METER_EVENT_TYPES = sql.raw(`'sandbox.egress','template.build','sandbox.snapshot'`);
+const meterEventTypes = () => sql.raw(`'sandbox.egress','template.build','sandbox.snapshot'`);
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and
@@ -1232,9 +1232,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
         -- Egress, template builds and user snapshots: likewise summed at the
         -- price each settlement stamped, never modelled.
-        COALESCE(SUM(CASE WHEN event_type IN (${METER_EVENT_TYPES}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
+        COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
       FROM ${usageWindow(fromMs)} usage_events
-      WHERE event_type IN ('sandbox.uptime','sandbox.requests',${METER_EVENT_TYPES}) AND ${pred}`;
+      WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${pred}`;
     const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
     const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
     const useOf = (r: any) => ({
@@ -1265,9 +1265,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
              COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
-             COALESCE(SUM(CASE WHEN event_type IN (${METER_EVENT_TYPES}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
+             COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
         FROM ${usageWindow(fromMs)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${METER_EVENT_TYPES}) AND ${internalPred}
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${internalPred}
        GROUP BY org_id
     `)) as any[];
     const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
@@ -1285,7 +1285,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       SELECT date_trunc(${bucket}, ts) AS bucket,
              SUM(${usageMicros()})/1e6 AS revenue_usd
         FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
-       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${METER_EVENT_TYPES}) AND NOT ${internalPred}
+       WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`
