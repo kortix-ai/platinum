@@ -16,6 +16,7 @@ let org = '';
 let snapshot: any[] = [];
 let upstream: ReturnType<typeof Bun.serve> | null = null;
 let seenStreamOptions: unknown = undefined;
+let upstreamHits = 0;
 const usage = { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 };
 
 const app = new Hono<{ Variables: { auth: any } }>()
@@ -39,6 +40,7 @@ beforeAll(async () => {
   __setPolicyForTest(K.INPUT_TOKENS_PRICE, 3);
   __setPolicyForTest(K.OUTPUT_TOKENS_PRICE, 5);
   upstream = Bun.serve({ port: 0, async fetch(req) {
+    upstreamHits++;
     const body = await req.json() as any;
     if (!body.stream) return Response.json({ model: 'm', choices: [{ message: { content: 'hi' } }], usage });
     seenStreamOptions = body.stream_options;
@@ -99,4 +101,46 @@ dbTest('accumulators mode records, reports and accrues tokens; a stream is meter
   // Priced: accrued into the period total the spend limits read.
   const [p] = await pg!`SELECT accrued_micros FROM billing_usage_period_org WHERE org_id = ${org}`;
   expect(Number(p?.accrued_micros)).toBe(2 * (11 * 3 + 7 * 5));
+});
+
+// Priced tokens and an empty wallet in an enforced org: refused before the
+// provider is asked, with the same 402 the sandbox create path returns. It used
+// to be served and debited below zero.
+dbTest('an enforced org with no credit is refused priced inference before upstream', async () => {
+  await setConfig(K.BILLING_ENFORCED, true, 'inference.int');
+  try {
+    await pg!`UPDATE credit_accounts SET balance_micros = 0 WHERE org_id = ${org}`;
+    const hits = upstreamHits;
+    const res = await post({ model: 'm', messages: [{ role: 'user', content: 'hi' }] });
+    expect(res.status).toBe(402);
+    expect((await res.json() as any).code).toBe('insufficient_credits');
+    expect(upstreamHits).toBe(hits);
+    await Bun.sleep(100);
+    const [r] = await pg!`SELECT balance_micros FROM credit_accounts WHERE org_id = ${org}`;
+    expect(Number(r.balance_micros)).toBe(0);
+  } finally {
+    await setConfig(K.BILLING_ENFORCED, false, 'inference.int');
+    await pg!`UPDATE credit_accounts SET balance_micros = 1000000 WHERE org_id = ${org}`;
+  }
+});
+
+// The usage chunk arrived, then upstream reset. The tokens were served and the
+// count is known, so they are billed, once.
+dbTest('usage seen before an upstream stream error is metered exactly once', async () => {
+  const count = async () => Number((await pg!`SELECT count(*)::int AS n FROM billing_events
+    WHERE org_id = ${org} AND event_type = 'inference.tokens' AND quantity = 100`)[0].n);
+  const before = await count();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(new ReadableStream({ start(c) {
+    c.enqueue(new TextEncoder().encode('data: ' + JSON.stringify({ model: 'm', choices: [{ delta: { content: 'x' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 100 } }) + '\n\n'));
+    setTimeout(() => c.error(new Error('upstream reset after usage')), 20);
+  } }), { headers: { 'content-type': 'text/event-stream' } })) as any;
+  try {
+    const res = await post({ model: 'm', stream: true, stream_options: { include_usage: true } });
+    await res.text().catch(() => {});
+  } finally { globalThis.fetch = realFetch; }
+  for (let i = 0; i < 40 && (await count()) === before; i++) await Bun.sleep(50);
+  await Bun.sleep(200);
+  expect(await count()).toBe(before + 2);   // one input row, one output row
 });

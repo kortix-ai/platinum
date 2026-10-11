@@ -57,6 +57,7 @@ import { getStripe } from './stripe';
 import { applyCreditAdjustment, suspendAutoTopup } from './credits';
 import { maybeEvaluateOrg } from './tierUpgrade';
 import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState, type BillingOrder } from './billingOrders';
+import { requestPoolMax } from './db/poolSize';
 
 /**
  * Thrown when a refund/dispute cannot be attributed to an org. The webhook lets
@@ -342,10 +343,49 @@ export async function handleRefund(event: any): Promise<void> {
 /** Hold an advisory lock on one refund id for the duration of `fn`. The work in
  *  `fn` runs on its own connections; this transaction only owns the lock. */
 async function withRefundLock(refundId: string, fn: () => Promise<void>): Promise<void> {
-  await db.transaction(async (tx: any) => {
+  await withClawbackSlot(() => db.transaction(async (tx: any) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`refund-status:${refundId}`}))`);
     await fn();
-  });
+  }));
+}
+
+// ── clawback admission ───────────────────────────────────────────────────
+//
+// A clawback turn HOLDS a pooled connection while it ASKS for more: the refund
+// lock transaction stays open across the Stripe read and the work below, which
+// runs on other connections, and the payment-lock transaction issues plain
+// queries (audit rows, the redelivery check) while it is open. That is up to
+// three connections at once per turn. Unbounded, enough concurrent refund
+// webhooks each take their first connection and then wait for a second that
+// nobody will ever return: with the default pool of 8, eight refunds in flight
+// held all eight and none finished (and nor did anything else on the pool).
+//
+// So the turns that hold-and-wait are admitted through a FIFO slot count derived
+// from the real pool size, strictly below it, leaving a reserve for everything
+// that is not a clawback. A waiter holds no connection, so waiting is safe; the
+// webhook is slower under a burst, never stuck. Same argument as
+// spawnAdmission.ts, minus the shed: a refund must not be dropped, and Stripe's
+// own delivery timeout is the outer bound.
+const CLAWBACK_CONNS_PER_TURN = 3;
+const CLAWBACK_POOL_RESERVE = 2;
+let clawbackInFlight = 0;
+const clawbackWaiters: Array<() => void> = [];
+
+function clawbackCap(): number {
+  return Math.max(1, Math.floor((requestPoolMax() - CLAWBACK_POOL_RESERVE) / CLAWBACK_CONNS_PER_TURN));
+}
+
+async function withClawbackSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (clawbackInFlight < clawbackCap()) clawbackInFlight += 1;
+  // release() hands an already-counted slot straight to the next waiter.
+  else await new Promise<void>((resolve) => clawbackWaiters.push(resolve));
+  try {
+    return await fn();
+  } finally {
+    const next = clawbackWaiters.shift();
+    if (next) next();
+    else clawbackInFlight = Math.max(0, clawbackInFlight - 1);
+  }
 }
 
 async function handleRefundLocked(event: any, refundId: string): Promise<void> {
@@ -691,7 +731,9 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
   // What this payment granted, and what survives the clawbacks already applied to
   // it — a partial refund yesterday is already gone and cannot be taken again.
   // Held from the read of what is still granted through the ledger write.
-  const applied = await withPaymentLock(res, async (tx) => {
+  // Admitted like a refund turn: the payment-lock transaction below also holds
+  // its connection while it queries on others.
+  const applied = await withClawbackSlot(() => withPaymentLock(res, async (tx) => {
     const { net: granted, gross } = await grantedMicrosFor(res, tx);
     const basis = clawbackBasisMicros({
       refundCents: d.amount as number,
@@ -777,7 +819,7 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
       },
     });
     return { adj, granted, clawback, basis };
-  });
+  }));
   if (!applied) return;
   const { adj, granted, clawback, basis } = applied;
 
