@@ -58,6 +58,7 @@ import {
   hostCpuRefusePct, hostRamRefusePct, placementExclusions,
   reconcileHostCapacity, newCapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
+  hostInflightUnarchiveCount, unarchiveHomeSpillMax,
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -5753,7 +5754,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             ne(sandboxes.id, id), sqlExpr`${sandboxes.deletedAt} IS NULL`,
             inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
           )).limit(1)).length > 0);
-        if (!origAlive || ipConflict) {
+        // Spill a BURST off the original host. The affinity above is right for a
+        // single restore (local snap, same CPU family), but a batch archived off
+        // one host all re-homes to it and serializes behind its 2-wide
+        // heavyOpsGate — prod 2026-10-13: 18 unarchives on one host, ~9-min tail,
+        // peers idle. When the home host already holds the spill max of in-flight
+        // unarchives, fall through to the SAME scheduler path the dead-host case
+        // uses (same-family, S3-capable, depth-spread, home excluded) so the
+        // overflow lands on an idle peer. Only reached when the archive has an S3
+        // key (enclosing if) and the home host is otherwise usable; the count
+        // query is skipped by short-circuit when we are already spilling.
+        const homeSpill = origAlive && !ipConflict
+          && (await hostInflightUnarchiveCount(db, sbx.hostId)) >= unarchiveHomeSpillMax();
+        if (!origAlive || ipConflict || homeSpill) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
             // memory snapshot (stop-snap), so unarchive→start does --restore
