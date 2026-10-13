@@ -19,6 +19,14 @@ const testSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 func newTestClient(t *testing.T, cfg Config) *Client {
 	t.Helper()
+	// The CI controller runs many test lanes on one box, so a local httptest
+	// request can take far longer than the 200ms PRODUCTION RequestTimeout — that
+	// load-sensitivity flaked TestRankedEviction…'s PUT on the deploy controller
+	// (2026-10-13, "context deadline exceeded") and gated CP deploys. Give tests a
+	// generous budget unless one pins a timeout on purpose to exercise it.
+	if cfg.RequestTimeout == 0 {
+		cfg.RequestTimeout = 10 * time.Second
+	}
 	c, err := NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
