@@ -80,7 +80,23 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
            OR (hc.status = 'in_progress' AND hc.acked_at IS NULL
                AND hc.picked_at < now() - interval '3 seconds')
          )
-       ORDER BY hc.created_at ASC
+       -- User-facing BOOTS (someone is waiting on the box to come up) are handed
+       -- out before background byte-movers (backup/archive/fetch_snap/migrate/
+       -- warm). Pure created_at-only made a user's create/start queue behind a
+       -- wall of background maintenance on a churning host — the dominant source
+       -- of the cold-start tail (latency audit 2026-10-13: create queue-wait p90
+       -- 6.2 s / max 48 s while execute p90 was only 3.1 s; worst waits were all
+       -- on the hosts running one org's archive/backup storm). Within each class
+       -- still oldest-first, so FIFO fairness is preserved per class. Background
+       -- ops keep their own deadlines, archive cap and host gates, and user boots
+       -- are bursty not sustained, so a boot cannot starve maintenance — it only
+       -- jumps the queue the moment it arrives, which is exactly the point.
+       ORDER BY (CASE WHEN hc.op IN (
+                   'sandbox.create','sandbox.start','sandbox.resume',
+                   'sandbox.restore','sandbox.restore_from_backup','sandbox.restore_clone',
+                   'sandbox.unarchive','sandbox.fork','sandbox.clone'
+                 ) THEN 0 ELSE 1 END) ASC,
+                hc.created_at ASC
        LIMIT ${max}
        FOR UPDATE SKIP LOCKED
     )
