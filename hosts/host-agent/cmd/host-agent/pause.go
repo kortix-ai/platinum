@@ -1742,7 +1742,21 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 // Re-entrant on purpose: at-least-once command delivery makes a redelivered
 // sandbox.start normal, so a box already tracked at this address finds its OWN
 // reservation and proceeds rather than reporting a collision with itself.
-func reclaimGuestIP(sandboxID, ip string) (int, error) {
+func reclaimGuestIP(sandboxID, ip string) (int, error) { return claimGuestIP(sandboxID, ip, true) }
+
+// precheckResumeIP runs reclaimGuestIP's verdict WITHOUT taking the address.
+// The sandbox.start handler calls it before anything slow (the lifecycle lock,
+// the S3 snap fetch, volume reopen), so a start that reclaimGuestIP is going to
+// refuse is refused in microseconds instead of after the fetch.
+func precheckResumeIP(sandboxID, ip string) error {
+	_, err := claimGuestIP(sandboxID, ip, false)
+	return err
+}
+
+// claimGuestIP is the one decision behind reclaimGuestIP (commit=true: take the
+// address) and precheckResumeIP (commit=false: only answer). One function so
+// the early refusal and the real one can never disagree.
+func claimGuestIP(sandboxID, ip string, commit bool) (int, error) {
 	var hi, lo int
 	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n != 2 {
 		return -1, nil
@@ -1772,7 +1786,16 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 	// 2026-08-05 outage, where DNS resolves, TCP dies, and the user reads it as
 	// "no internet".
 	if owners, ok := stoppedIPOwner[idx]; ok {
-		if _, mine := owners[sandboxID]; mine {
+		// A SIBLING counts as mine. owners is the set of STOPPED boxes holding the
+		// address, and a non-empty set proves no VM is on it (the takeover below
+		// wipes it). Every other box whose stop-snap carries the address
+		// (stopClaims) may therefore take it from a stopped holder. Refusing it
+		// was the prod symptom of 2026-10: after one sibling resumed and stopped,
+		// the hold named only that sibling, the rest read "reserved ... no tracked
+		// owner" and were re-placed across hosts (S3 fetch_snap, up to ~53 s).
+		_, mine := owners[sandboxID]
+		_, sibling := stopClaims[idx][sandboxID]
+		if mine || sibling {
 			// A RESERVATION IS NOT AN EVICTION ORDER. It means "no new create may
 			// take this address"; it never meant "I may take it back from a VM
 			// that is running on it right now".
@@ -1794,9 +1817,13 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 			if holder != "" {
 				return -1, fmt.Errorf("resume %s: guest IP %s was reserved for this sandbox but %s is running on it now — refusing to double-allocate", sandboxID, ip, holder)
 			}
-			// Taken for real now: drop every claimant, so a sibling that also
-			// carries this address in its stop-meta hits the normal refusal and
-			// is re-placed rather than colliding with the VM now using it.
+			if !commit {
+				return idx, nil
+			}
+			// Taken for real now: the stopped holders stop being holders, so a
+			// sibling that also carries this address hits the normal refusal
+			// while this VM runs on it. Their CLAIMS (stopClaims) stay: when this
+			// VM goes away allocIP must still not hand the address to a new box.
 			delete(stoppedIPOwner, idx)
 			usedIPs[idx] = true
 			return idx, nil
@@ -1811,7 +1838,9 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 		// mid-launch. Both are real occupants; neither is ours to take.
 		return -1, fmt.Errorf("resume %s: guest IP %s is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate", sandboxID, ip)
 	}
-	usedIPs[idx] = true
+	if commit {
+		usedIPs[idx] = true
+	}
 	return idx, nil
 }
 
@@ -1876,6 +1905,14 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		if gone := volDetachedFromImage(sandboxID, volReadMetas(snapDir)); gone != "" {
 			log.Printf("[host-agent] sandbox %s: volume mount %s was detached while stopped but the memory image still has it mounted; cold-booting on the current mounts (memory image discarded)", sandboxID, gone)
 			meta.DiskOnly = true
+		}
+	}
+	// Refuse a doomed memory resume BEFORE the volume reopen below: reclaimGuestIP
+	// further down would refuse it too, but only after volumes were prepared
+	// and (on a cross-host start) after the whole snapshot was fetched.
+	if !meta.DiskOnly {
+		if err := precheckResumeIP(sandboxID, meta.IP); err != nil {
+			return "", err
 		}
 	}
 	if !meta.DiskOnly {

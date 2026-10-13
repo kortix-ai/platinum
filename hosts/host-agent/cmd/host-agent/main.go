@@ -4344,6 +4344,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// Volume mounts at head, for a start that cold-boots. A memory
 			// resume reopens the mounts its vol-meta.json names instead.
 			VolMounts json.RawMessage `json:"volMounts,omitempty"`
+			// The guest address the control plane has on record for this box
+			// (sandboxes.internal_ip). A memory image carries that address and
+			// cannot be re-addressed, so it is also what reclaimGuestIP will
+			// demand. Used only to refuse early when the stop-snap is not on
+			// this host yet; the local stop-meta wins when it is. Absent on an
+			// older CP, which keeps the late refusal.
+			IP string `json:"ip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		volStashStart(p.SandboxID, volParseMounts(p.VolMounts))
@@ -4399,6 +4406,14 @@ func handle(ctx context.Context, c hostCommand) {
 		// local files are already present.
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		fetchAuthoritative := func() error {
+			// Refuse a start the address already rules out BEFORE the fetch. Prod
+			// 2026-10: ~8% of all starts ended in "guest IP ... already reserved
+			// on this host", and for a box whose snapshot lives in S3 the refusal
+			// came only after the whole snapshot was fetched (37 s measured for
+			// one, up to ~53 s). The verdict is one map lookup.
+			if perr := startResumeIPPrecheck(p.SandboxID, p.IP, p.SnapRefs); perr != nil {
+				return perr
+			}
 			log.Printf("[host-agent] sandbox %s: local stop-snap is missing or from another capture; fetching authoritative S3 snap_refs", p.SandboxID)
 			fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseResume}), 30*time.Minute)
 			defer fcancel()
@@ -4524,6 +4539,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// cpu/ram) so a later host-loss→stopped→start can't --restore an
 			// incompatible snapshot. The next /stop writes a fresh one.
 			_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
+			releaseStoppedIPHold(p.SandboxID) // the stop-meta that named the old address is gone
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
 			if len(resizeMounts) > 0 {
 				// This op reports running without waiting for the guest; the
@@ -6474,11 +6490,92 @@ func settleStoppedIP(sandboxID, jailDir, ip string, keepDisk bool) {
 func holdStoppedIP(sandboxID string, idx int) {
 	ipMu.Lock()
 	defer ipMu.Unlock()
+	recordStopClaimLocked(sandboxID, idx)
 	usedIPs[idx] = true
 	if stoppedIPOwner[idx] == nil {
 		stoppedIPOwner[idx] = map[string]struct{}{}
 	}
 	stoppedIPOwner[idx][sandboxID] = struct{}{}
+}
+
+// stopClaims maps a pool index to EVERY sandbox on this host whose stop-meta
+// names it: the resumable boxes that need that exact address back. Guarded by
+// ipMu.
+//
+// stoppedIPOwner is NOT that set. It is "who holds the address while nothing
+// runs on it" and reclaimGuestIP wipes it the moment one claimant takes the
+// address. After the wipe the siblings' stop-snaps still carried the address
+// but nothing in memory said so: when the taker stopped or was deleted, releaseIP
+// returned the address to the pool and allocIP handed it to a brand-new box. That
+// is how one address (10.42.2.1 on one host) ended up in ~20 sandbox rows, and
+// every later resume of a sibling hit the "already reserved" refusal. allocIP
+// now skips any index with a claim. The jail is the record: releaseStoppedIPHold
+// drops the claim when it goes, and a host-agent restart rebuilds the whole set
+// from the stop-metas (reserveIPsFromStoppedSnaps).
+var stopClaims = map[int]map[string]struct{}{}
+
+// stopClaimOf is the reverse index of stopClaims: a sandbox has one stop-meta,
+// so one claim. Guarded by ipMu.
+var stopClaimOf = map[string]int{}
+
+// recordStopClaimLocked moves sandboxID's claim to idx. A box can stop on a
+// different address than its last stop-meta named (a disk-only start on a fresh
+// address, a restore from backup); its old claim and the stopped hold that came
+// with it would otherwise outlive the stop-meta that justified them, pinning
+// that address until the box is deleted. Caller holds ipMu.
+func recordStopClaimLocked(sandboxID string, idx int) {
+	if old, ok := stopClaimOf[sandboxID]; ok && old != idx {
+		dropStopClaimLocked(sandboxID, old)
+		if owners := stoppedIPOwner[old]; owners != nil {
+			delete(owners, sandboxID)
+			if len(owners) == 0 {
+				// An empty set proves nothing runs on it (a taker wipes the set),
+				// so with its last holder gone the address is free.
+				delete(stoppedIPOwner, old)
+				delete(usedIPs, old)
+			}
+		}
+	}
+	if stopClaims[idx] == nil {
+		stopClaims[idx] = map[string]struct{}{}
+	}
+	stopClaims[idx][sandboxID] = struct{}{}
+	stopClaimOf[sandboxID] = idx
+}
+
+func dropStopClaimLocked(sandboxID string, idx int) {
+	if set := stopClaims[idx]; set != nil {
+		delete(set, sandboxID)
+		if len(set) == 0 {
+			delete(stopClaims, idx)
+		}
+	}
+	delete(stopClaimOf, sandboxID)
+}
+
+// startResumeIPPrecheck answers, without side effects, whether a sandbox.start
+// can take the guest address its memory image carries. The local stop-meta is
+// authoritative; hint (the control plane's recorded address) stands in only when
+// the memory image is still in S3. A disk-only box cold-boots and takes a fresh
+// address on refusal, so it is never refused here. Anything unreadable returns
+// nil: the real claim inside loadAndResumeLocked decides.
+func startResumeIPPrecheck(sandboxID, hint string, refs *SnapRefs) error {
+	ip := ""
+	b, err := os.ReadFile(filepath.Join(dataRoot, "vms", sandboxID, "stop-snap", "stop-meta.json"))
+	switch {
+	case err == nil:
+		var m stopSnapMeta
+		if json.Unmarshal(b, &m) != nil || m.DiskOnly {
+			return nil
+		}
+		ip = m.IP
+	case refs != nil && refs.HasMemory():
+		ip = hint
+	}
+	if ip == "" {
+		return nil
+	}
+	return precheckResumeIP(sandboxID, ip)
 }
 
 // reserveStoppedIPFromJail registers a stop-snap that appeared after startup,
@@ -6506,6 +6603,10 @@ func reserveStoppedIPFromJail(sandboxID, jailDir string) bool {
 
 	ipMu.Lock()
 	defer ipMu.Unlock()
+	// The claim is recorded even when the address is occupied right now: the
+	// stop-snap still needs it, so allocIP must keep it out of the pool once the
+	// occupant leaves.
+	recordStopClaimLocked(sandboxID, idx)
 	if owners := stoppedIPOwner[idx]; owners != nil {
 		usedIPs[idx] = true
 		owners[sandboxID] = struct{}{}
@@ -6536,6 +6637,9 @@ func reserveStoppedIPFromJail(sandboxID, jailDir string) bool {
 func releaseStoppedIPHold(sandboxID string) {
 	ipMu.Lock()
 	defer ipMu.Unlock()
+	if idx, ok := stopClaimOf[sandboxID]; ok {
+		dropStopClaimLocked(sandboxID, idx)
+	}
 	for idx, owners := range stoppedIPOwner {
 		if _, held := owners[sandboxID]; !held {
 			continue
@@ -6607,6 +6711,9 @@ func reserveIPsFromStoppedSnaps() {
 			continue
 		}
 		ipMu.Lock()
+		// Every stop-snap's claim, including those on a live-held address below:
+		// the box still needs it back once the live VM leaves.
+		recordStopClaimLocked(e.Name(), idx)
 		if !usedIPs[idx] {
 			usedIPs[idx] = true
 			reserved++
@@ -6827,6 +6934,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	}
 	vmGpuAssignmentsMu.Unlock()
 	_ = os.RemoveAll(v.jailDir)
+	releaseStoppedIPHold(sandboxID) // an earlier stop's claim lived in this jail
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 }
 

@@ -53,6 +53,12 @@ func resetIPState(t *testing.T) {
 	for k := range liveHeldIP {
 		delete(liveHeldIP, k)
 	}
+	for k := range stopClaims {
+		delete(stopClaims, k)
+	}
+	for k := range stopClaimOf {
+		delete(stopClaimOf, k)
+	}
 	ipMu.Unlock()
 	vmsMu.Lock()
 	for k := range vms {
@@ -69,6 +75,12 @@ func resetIPState(t *testing.T) {
 		}
 		for k := range liveHeldIP {
 			delete(liveHeldIP, k)
+		}
+		for k := range stopClaims {
+			delete(stopClaims, k)
+		}
+		for k := range stopClaimOf {
+			delete(stopClaimOf, k)
 		}
 		ipMu.Unlock()
 		vmsMu.Lock()

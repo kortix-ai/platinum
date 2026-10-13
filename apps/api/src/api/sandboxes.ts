@@ -6163,6 +6163,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // storage request. Absent on an older agent, which ignores them.
         payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
                    envVars: sbx.envVars ?? {},
+                   // The address the memory image carries. Lets the host refuse an
+                   // occupied one before it fetches the snapshot from S3.
+                   ...(fresh!.internalIp ? { ip: fresh!.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
       });
     } catch (e: any) {

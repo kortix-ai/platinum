@@ -24,6 +24,7 @@ package main
 
 import (
 	"fmt"
+	mrand "math/rand"
 	"net"
 	"os/exec"
 	"strings"
@@ -61,6 +62,22 @@ var (
 	nextIPNum   = ipSliceMin
 	usedIPs     = map[int]bool{}
 )
+
+func init() { seedIPCursor() }
+
+// seedIPCursor starts the allocation cursor at a random point in this host's
+// window. It used to start at the window's first address on EVERY host-agent
+// start, and a host-agent restart is routine (every deploy). Each restart then
+// re-walked the lowest free addresses, so those addresses were reissued over and
+// over: one low address sat in ~20 sandbox rows on one prod host. A random
+// start spreads reuse across the whole window (65k addresses against ~13.5k
+// boxes per host). The cursor still only moves forward, so within one process
+// an address returns only after a full lap.
+func seedIPCursor() {
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	nextIPNum = ipSliceMin + mrand.Intn(ipSliceMax-ipSliceMin+1)
+}
 
 // sliceMinFor/sliceMaxFor resolve the window this host allocates from. Both
 // clamp into the pool: host.env is edited by hand, and a typo must not push
@@ -113,6 +130,11 @@ func allocIP() (int, string, string, error) {
 			continue
 		}
 		if usedIPs[n] {
+			continue
+		}
+		// An address a resumable sandbox's stop-snap still carries is not free,
+		// even when nothing holds it right now (see stopClaims).
+		if len(stopClaims[n]) > 0 {
 			continue
 		}
 		usedIPs[n] = true
