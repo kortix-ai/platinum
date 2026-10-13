@@ -9,7 +9,7 @@
 // normally the apex in the EU. The EU CP inserts the host_commands row (correct, the
 // queue is the shared Postgres), fires wakeHost() into its own empty Map, and the US
 // host finds the command only when its current poll window expires: up to
-// MAX_POLL_WAIT_MS = 25 s, against a create p50 of 0.38 s. No error, no log line,
+// MAX_POLL_WAIT_MS (8 s since 2026-10-14, was 25 s), against a create p50 of 0.38 s. No error, no log line,
 // just "the US region feels slow".
 //
 // THE FIX. When a wake finds no local waiter and the host belongs to another region,

@@ -64,12 +64,24 @@ import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerRepl
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
 
-// Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
+// Ceiling on how long the CP will hold a command poll open. It must stay under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
 // always ends in a normal empty response rather than a timeout the agent has to treat as
-// an error. It is also the worst-case delivery delay if a wakeup is ever missed — e.g. a
-// command enqueued by the other blue-green colour during a swap.
-const MAX_POLL_WAIT_MS = 25_000;
+// an error. It is ALSO the worst-case delivery delay when a wakeup is missed — a command
+// enqueued by the other blue-green colour during a swap (or by a different CP process)
+// wakes only its OWN in-process long-poll waiters (commandWake.wakeLocal), so a host
+// holding THIS poll elsewhere finds the row only when the poll returns.
+//
+// Lowered 25 s -> 8 s on 2026-10-14. That missed-wake path was the dominant sandbox.create
+// PICKUP tail: prod create queue-wait p90 ~17 s / max ~22 s (≈ this window) while boot was
+// 2-4 s and sandbox.start — which goes to the box's own, usually-waiting host — was ~0.
+// 8 s bounds a miss to 8 s. The cost is a few more empty re-polls (~0.6/s fleet-wide,
+// negligible, and the lower(id) index removed the poll claim's heavy DB cost); the host's
+// idleBackoff treats an 8 s return as "the CP waited minus a hair" (threshold pollWaitMs/2
+// = 10 s) and adds only a harmless 25 ms sleep. The real fix — make the wake reach the
+// right waiter (cross-process / place onto an idle-waiting host) — is a follow-up; this
+// bounds the user-visible damage now without a host roll.
+const MAX_POLL_WAIT_MS = 8_000;
 
 const RegisterBody = z.object({
   id: z.string().optional(),
