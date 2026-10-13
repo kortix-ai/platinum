@@ -58,6 +58,7 @@ import {
   hostCpuRefusePct, hostRamRefusePct, placementExclusions,
   reconcileHostCapacity, newCapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
+  resumeHostHops, resumeFlapHostCap,
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
@@ -5906,6 +5907,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         )).limit(1)).length > 0;
       const refusedHereBefore = isGuestIpConflict(sbx.errorMessage);
       const ipConflict = activeIpNeighbour || refusedHereBefore;
+      // ANTI-FLAP (see /resume): a stale guest-IP refusal (refused-before, no live
+      // neighbour) follows the box, so relocating walks it across the fleet and
+      // kills its process on each hop. Once it has started across
+      // resume_flap_host_cap distinct hosts recently, hold it on its source
+      // instead of hopping again. A live neighbour or a dead source still relocate.
+      if (refusedHereBefore && !activeIpNeighbour && origAlive
+          && (await resumeHostHops(db, id)) >= resumeFlapHostCap()) {
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json({
+          error: 'resume is flapping across hosts on a stale guest-IP reservation; held on the source to settle',
+          code: 'resume_flap_guard', state: 'stopped',
+        }, 503);
+      }
       if (ipConflict) {
         console.warn(`[start] ${id}: guest IP ${sbx.internalIp} cannot resume on host ${sbx.hostId} `
           + `(${activeIpNeighbour ? 'active neighbour' : 'previous host refusal'}) — `
@@ -7213,7 +7228,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // auto-resume both observe `state` so 'migrating' → 'starting' →
       // 'running' is visible without polling /resume again.
       const [srcHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
-      const cpuPct = (srcHost?.metadata as any)?.cpu_used_pct ?? 100;
+      // FAIL OPEN on a missing cpu_used_pct, matching hostHealthGate. A single
+      // heartbeat without the field used to read as 100 → >= refuse → the box was
+      // force-migrated off its own warm source host, losing the in-memory stop-snap
+      // (prod 2026-10-13). Unknown load must NOT evict a healthy source.
+      const cpuPct = (srcHost?.metadata as any)?.cpu_used_pct;
       // A host can be perfectly healthy and still be unable to resume THIS box:
       // another sandbox now holds the guest address baked into its memory
       // snapshot, and the host will correctly refuse to double-allocate
@@ -7244,6 +7263,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ipConflict = activeIpNeighbour || refusedHereBefore;
       const sourceUnavailable = !srcHost || srcHost.state !== 'ready'
         || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000;
+      // ANTI-FLAP. refusedHereBefore (the source's own last guest-IP refusal)
+      // normally re-homes the box. But when no live neighbour actually holds the
+      // IP, that refusal is a stale/leaked host-agent reservation that FOLLOWS the
+      // box: relocating only kills its process on one more host and leaks the
+      // reservation there too, so it walks the whole fleet (prod 2026-10-13, boxes
+      // 30+ hops across all 5 hosts). Once it has started across resume_flap_host_cap
+      // distinct hosts recently, hold it on the source to settle (the agent releases
+      // the stale reservation) rather than hop again. A live neighbour or a dead
+      // source still relocate — those are real reasons to move.
+      if (refusedHereBefore && !activeIpNeighbour && !sourceUnavailable
+          && (await resumeHostHops(db, id)) >= resumeFlapHostCap()) {
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json({
+          error: 'resume is flapping across hosts on a stale guest-IP reservation; held on the source to settle',
+          code: 'resume_flap_guard', state: 'stopped',
+        }, 503);
+      }
       const refsFresh = snapRefsFreshForCurrentStop(sbx);
       const hasOffHostSnapshot = refsFresh && hasCompleteImmutableResumeRefs(sbx);
       if (sourceUnavailable && !hasOffHostSnapshot) {
@@ -7258,7 +7295,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || (srcHost.cpuTotal    - srcHost.cpuAllocated)    < sbx.cpu
         || (srcHost.ramTotalMb  - srcHost.ramAllocatedMb)  < sbx.ramMb
         || (srcHost.diskTotalGb - srcHost.diskAllocatedGb) < sbx.diskGb
-        || cpuPct >= hostCpuRefusePct()
+        || (cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
         // CP can't reach this host's data plane → resuming here is a black hole
         // (exec/files would fail). Force a migrate to a reachable host instead.
         || srcHost.proxyReachable === false

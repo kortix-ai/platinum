@@ -448,6 +448,26 @@ export const hostInFlightDepth = () => sql`(
          WHERE c.host_id = ${hosts}.id
            AND c.status IN ('pending', 'in_progress'))`;
 
+// How many DISTINCT hosts this sandbox has been (re)started on in the recent
+// window — the bounce signal. A stopped box refused for a stale guest-IP
+// reservation is re-placed onto another host on each retry (api/sandboxes.ts);
+// when the reservation is leaked (no live neighbour holds the IP) the box walks
+// the fleet, 30+ hops, killing its process each time (prod 2026-10-13, ~1,003
+// boxes). Past resume_flap_host_cap distinct hosts in this window, the resume
+// path holds it on its source instead of hopping again.
+const RESUME_FLAP_WINDOW_S = 600;
+export async function resumeHostHops(dbOrTx: DBOrTx, sandboxId: string): Promise<number> {
+  const rows = await dbOrTx.execute(sql`
+    SELECT count(DISTINCT host_id)::int AS n FROM ${hostCommands}
+     WHERE sandbox_id = ${sandboxId} AND op = 'sandbox.start'
+       AND created_at > now() - make_interval(secs => ${RESUME_FLAP_WINDOW_S})
+  `) as any[];
+  return Number(rows?.[0]?.n ?? 0);
+}
+// Distinct hosts a resume may re-place a box across (for a stale-IP conflict)
+// before the flap guard holds it on its source. Read per-call, live-tunable.
+export const resumeFlapHostCap = (): number => cfgNumber(K.RESUME_FLAP_HOST_CAP);
+
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
