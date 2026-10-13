@@ -15,6 +15,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { enforceAutoArchive } from './reconciler';
+import { setConfig, resetConfig, K } from './config';
 
 const CAP = 4;  // the sweep's per-host bound (reconciler.ts); archiveGate is 4 wide
 
@@ -44,9 +45,16 @@ beforeAll(async () => {
   pg = intPg();
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
+  // This file exercises the PER-HOST archive distribution, which is orthogonal to
+  // the per-org background heavy-op cap (limits.org_max_heavy_inflight, default
+  // 8). These cases enqueue >8 archives for ONE org across hosts/ticks, which the
+  // per-org cap would correctly defer — so disable it here to isolate per-host
+  // behaviour. The real default (8) is unchanged; only this suite opts out.
+  await setConfig(K.ORG_MAX_HEAVY_INFLIGHT, 1000, 'archivebackpressure.int');
 });
 afterAll(async () => {
   if (!pg) return;
+  await resetConfig(K.ORG_MAX_HEAVY_INFLIGHT, 'archivebackpressure.int');
   for (const id of sbxIds) {
     await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;

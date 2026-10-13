@@ -25,6 +25,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { enforceAutoArchive } from './reconciler';
+import { setConfig, resetConfig, K } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -76,9 +77,15 @@ beforeAll(async () => {
   pg = intPg();
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
+  // Disk-pressure drains accumulate in-flight archives on ONE shared org across
+  // subtests; isolate them from the orthogonal per-org heavy-op cap
+  // (limits.org_max_heavy_inflight, default 8) by disabling it for this suite.
+  // The real default is unchanged.
+  await setConfig(K.ORG_MAX_HEAVY_INFLIGHT, 1000, 'diskpressure.int');
 });
 afterAll(async () => {
   if (!pg) return;
+  await resetConfig(K.ORG_MAX_HEAVY_INFLIGHT, 'diskpressure.int');
   for (const id of sbxIds) {
     await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
