@@ -112,4 +112,15 @@ describe('the allowlist is still a deny-by-default list', () => {
       expect(hostConfinementDenial(HOST_AUTH, 'GET', `${base}/${ep}`)).not.toBeNull();
     }
   });
+
+  test('the claimed-guest-IP reporter is allowed, and only for POST', () => {
+    // network.go builds "/internal/hosts/"+hostID+"/claimed-ips" by
+    // concatenation, so the literal scan above never sees it (the
+    // "/internal/hosts/" fragment ends in '/' and is skipped). #1533 shipped this
+    // reporter WITHOUT its allowlist line and it 403'd every guest-IP
+    // reconciliation in prod — the same silent failure as no-stop-snapshot — so
+    // assert it explicitly, the way the vol and degradation routes are.
+    expect(hostConfinementDenial(HOST_AUTH, 'POST', '/internal/hosts/host_abc/claimed-ips')).toBeNull();
+    expect(hostConfinementDenial(HOST_AUTH, 'GET', '/internal/hosts/host_abc/claimed-ips')).not.toBeNull();
+  });
 });

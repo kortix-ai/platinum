@@ -39,6 +39,13 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/commands/complete',
   // Which stopped sandboxes may drop their local memory image (stopsnap_evict.go).
   'POST /internal/hosts/:hostId/evictable-stop-snaps',
+  // The host's claimed guest-IP set, for the CP to diff against its own view and
+  // clear stale claims (claimedGuestIps.ts, added with #1533). Missing here it
+  // 403'd every refresh, so the guest-IP RECONCILIATION half of #1533 never ran
+  // in prod and stale claims kept bouncing resumes across hosts (network.go
+  // posts it as "/internal/hosts/"+hostID+"/claimed-ips", a concatenated path
+  // the hostposts scanner did not catch — see hostConfinement.hostposts.test.ts).
+  'POST /internal/hosts/:hostId/claimed-ips',
   // Cumulative per-sandbox egress counters for the egress meter (egressMetering.ts).
   'POST /internal/hosts/:hostId/net-usage',
   // Template build log streaming.
