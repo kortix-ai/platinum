@@ -81,7 +81,7 @@ const (
 	// live epoch would bill that epoch's whole counter again on its next report:
 	// a sandbox that sent nothing for a month must keep its cursor alive.
 	meterRefreshEvery = 24 * time.Hour
-	meterBatchMax    = 2000
+	meterBatchMax     = 2000
 	// A final record the control plane has not acked in this long is dropped.
 	// The CP has been unreachable or refusing the route for a week; holding
 	// more would only grow the file.
