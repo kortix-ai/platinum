@@ -4125,7 +4125,7 @@ export async function enforceAutoArchive(): Promise<void> {
         FROM ${hosts}
        WHERE metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
     ), eligible AS (
-      SELECT s.id, s.host_id,
+      SELECT s.id, s.host_id, s.org_id,
              ROW_NUMBER() OVER (
                PARTITION BY s.host_id
                ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
@@ -4190,20 +4190,56 @@ export async function enforceAutoArchive(): Promise<void> {
                ELSE (s.auto_archive_days || ' days')::INTERVAL
              END`)}
     )
-    SELECT e.id, e.host_id
+    SELECT e.id, e.host_id, e.org_id
       FROM eligible e
        LEFT JOIN inflight i ON i.host_id = e.host_id
      WHERE e.rn <= GREATEST(0, 4 - COALESCE(i.n, 0))
      ORDER BY e.host_id, e.rn
   `);
+
+  // PER-ORG BACKGROUND HEAVY-OP CAP. The per-host bound above stops one HOST
+  // drowning, but nothing stopped one ORG from spreading background heavy ops
+  // (archive/backup/unarchive/fetch_snap/migrate/transfer) across every host and
+  // saturating the fleet's disk/NIC — measured prod 2026-10-13, one org = ~75%
+  // of fleet heavy-op churn, stalling co-resident guest boots. These ops do not
+  // count against limits.org_max_inflight (that guards user-facing SPAWNS), so
+  // this is the only place that bounds them. An org already at its cap has its
+  // next auto-archive DEFERRED to a later tick (the queue it already has drains
+  // first); nothing is failed or dropped.
+  //
+  // FAIL-SAFE: user-facing sandbox.start/create/resume/restore never reach this
+  // sweep, so a user boot is NEVER delayed by this cap — only an org's own
+  // background maintenance waits behind its own backlog.
+  const heavyCap = cfgNumber(K.ORG_MAX_HEAVY_INFLIGHT);
+  const heavyByOrg = new Map<string, number>();
+  for (const r of (await db.execute(sql`
+    SELECT s.org_id AS org_id, COUNT(*)::int AS n
+      FROM ${hostCommands} hc
+      JOIN ${sandboxes} s ON s.id = hc.sandbox_id
+     WHERE hc.op IN ('sandbox.archive','sandbox.backup','sandbox.unarchive','sandbox.fetch_snap','sandbox.migrate','sandbox.transfer')
+       AND hc.finished_at IS NULL
+       AND s.org_id IS NOT NULL
+     GROUP BY s.org_id
+  `) as any[])) heavyByOrg.set(r.org_id, Number(r.n));
+
+  let deferred = 0;
   for (const row of (archRows as any[])) {
     if (!row.host_id) continue;
+    const org = row.org_id as string | null;
+    // Defer, don't drop: a later tick re-selects this box once the org's own
+    // heavy backlog drains below the cap. Count enqueues within THIS tick too,
+    // so one sweep can't push a single org past the cap.
+    if (org && (heavyByOrg.get(org) ?? 0) >= heavyCap) { deferred++; continue; }
     const commandId = await claimAndEnqueueSandboxArchive(db, {
       hostId: row.host_id, sandboxId: row.id,
       extraWhere: sql`${sandboxes.autoArchiveDays} > 0`,
     });
     if (!commandId) continue;
+    if (org) heavyByOrg.set(org, (heavyByOrg.get(org) ?? 0) + 1);
     console.log(`[reconciler] auto-archive: ${row.id}`);
+  }
+  if (deferred > 0) {
+    console.log(`[reconciler] auto-archive: deferred ${deferred} (org at limits.org_max_heavy_inflight=${heavyCap})`);
   }
 }
 

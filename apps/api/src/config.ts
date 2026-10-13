@@ -795,6 +795,16 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_total_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_CPU ?? '32'),     min: 0, max: 1_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE vCPU pool: max total vCPU across all RUNNING sandboxes for an unassigned org. 0 = unlimited (enterprise). Per-tier via limits.tiers[tier].maxTotalCpu.' },
   'limits.org_max_total_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_RAM_MB ?? '65536'), min: 0, max: 1_000_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE RAM pool (MB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
   'limits.org_max_total_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_DISK_GB ?? '320'), min: 0, max: 10_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE disk pool (GB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalDiskGb.' },
+  // Per-org cap on BACKGROUND heavy ops in flight fleet-wide (archive, backup,
+  // unarchive, fetch_snap, migrate, transfer). One org auto-archiving/rebalancing
+  // its whole fleet used to enqueue these UNBOUNDED per org — they do not count
+  // against org_max_inflight (that guards user-facing spawns), so a single org's
+  // churn saturated every host's disk/NIC and stalled co-resident boots. This
+  // bounds how many an org may have outstanding before the reconciler DEFERS its
+  // next auto-archive to a later tick. It NEVER touches user-facing start/create/
+  // resume/restore — those don't go through the reconciler sweep. Read live, like
+  // ram_alloc_ratio. Per-org override is a follow-up via the orgPoolLimits shape.
+  'limits.org_max_heavy_inflight': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_HEAVY_INFLIGHT ?? '8'), min: 1, max: 10_000, category: 'limits', description: 'Max BACKGROUND heavy ops (archive/backup/unarchive/fetch_snap/migrate/transfer) one org may have in flight fleet-wide before the reconciler defers its next auto-archive. A noisy-neighbour guard on background byte-movers; does NOT cap or delay user-facing start/create/resume/restore. Read live.' },
   // Per-SANDBOX FLOOR — the SMALLEST a sandbox may be, GLOBAL (a boot-safety floor, not
   // a per-tier policy: too little RAM and the in-VM agent won't boot → a spurious
   // failed-start that looks like a platform bug). Enforced on create + resize for
@@ -1007,6 +1017,7 @@ export const K = {
   ORG_MAX_TOTAL_CPU:     'limits.org_max_total_cpu',
   ORG_MAX_TOTAL_RAM_MB:  'limits.org_max_total_ram_mb',
   ORG_MAX_TOTAL_DISK_GB: 'limits.org_max_total_disk_gb',
+  ORG_MAX_HEAVY_INFLIGHT: 'limits.org_max_heavy_inflight',
   MIN_CPU:               'limits.min_cpu',
   MIN_RAM_MB:            'limits.min_ram_mb',
   MIN_DISK_GB:           'limits.min_disk_gb',
