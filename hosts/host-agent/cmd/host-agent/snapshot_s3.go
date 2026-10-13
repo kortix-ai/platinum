@@ -384,6 +384,19 @@ func downloadVMDirFromS3Background(ctx context.Context, sandboxID, jailDir strin
 	return downloadVMDirFromS3WithLifecycle(ctx, sandboxID, jailDir, refs, false, false, true)
 }
 
+// backgroundLowerIO returns the idle-I/O lowerer for a BACKGROUND snapshot
+// materialize (warm, prewarm, rebalance/migrate target-pull) so its chunk
+// fetch+pwrite yields to a co-resident guest boot's best-effort reads, and nil
+// for a FOREGROUND user create/resume — that fetch IS what the user is waiting
+// on, so it must stay at best-effort. Mirrors the heavyOp vs heavyOpBackground
+// split the same `background` flag already drives on the gate.
+func backgroundLowerIO(background bool) func() (ok bool, unlock func()) {
+	if background {
+		return ioprioSetIdleSelf
+	}
+	return nil
+}
+
 func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir string, refs SnapRefs, lifecycleHeld, allowReplacement, background bool) (retErr error) {
 	timing := newResumePhaseRecorder("stop_snapshot_fetch", sandboxID, "preflight")
 	timing.mode = "cas_tiered"
@@ -516,6 +529,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
 				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
 				ManifestSHA256: rootfsManifestSHA, Stats: &rootfsStats,
+				LowerIOPriority: backgroundLowerIO(background),
 			})
 			errs <- ferr{name: "rootfs", err: err, materializeMS: time.Since(phaseAt).Milliseconds()}
 		}()
@@ -528,6 +542,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":memory", ManifestS3Key: refs.MemManifestKey,
 				RootfsPath: filepath.Join(snapDir, "memory-ranges"), ExpectedSize: refs.MemSizeBytes,
 				ManifestSHA256: memoryManifestSHA, Stats: &memoryStats,
+				LowerIOPriority: backgroundLowerIO(background),
 			})
 			materializeMS := time.Since(phaseAt).Milliseconds()
 			var prefaultMS int64

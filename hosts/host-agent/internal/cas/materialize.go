@@ -483,7 +483,7 @@ func (m *Materializer) headManifestETag(ctx context.Context, bucket, key string)
 // Materialize fetches a template from THIS host's configured bucket. Unchanged
 // entry point for every caller whose object lives in the local bucket.
 func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
-	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, "", nil)
+	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, "", nil, nil)
 }
 
 // MaterializePinned is the immutable-snapshot variant of Materialize. The
@@ -491,14 +491,14 @@ func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Ke
 // accidentally overwritten object at the right S3 key is rejected before any
 // of its chunk pointers are trusted.
 func (m *Materializer) MaterializePinned(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64, manifestSHA256 string) error {
-	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil)
+	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil, nil)
 }
 
 // MaterializePinnedFrom combines an immutable manifest commitment with an
 // explicit source bucket. Stop snapshots can outlive a regional bucket change,
 // so resolving them against the target host's current bucket is incorrect.
 func (m *Materializer) MaterializePinnedFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, manifestSHA256 string) error {
-	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil)
+	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil, nil)
 }
 
 // MaterializeRequest is the explicit form of a materialize call. Threaded
@@ -516,6 +516,16 @@ type MaterializeRequest struct {
 	// existing call's behaviour exactly — this is the rollback story if
 	// attribution itself is ever suspected of a regression.
 	Stats *MaterializeStats
+	// LowerIOPriority, if set, is called at the top of each chunk-WRITE worker
+	// and pins that worker to its OS thread, dropping the fetch+pwrite to the
+	// idle I/O class (ionice -c 3 for the in-process path — the same guard
+	// builds and CAS uploads already carry). Set it ONLY for BACKGROUND
+	// materializes (warm, prewarm, rebalance/migrate target-pull): a co-resident
+	// guest boot's best-effort reads then always preempt the fetch, so loading a
+	// box onto a host stops stomping the boots already running there. Leave it
+	// nil for a FOREGROUND user create/resume — that materialize IS what the user
+	// is waiting on and must not yield. nil reproduces today's behaviour exactly.
+	LowerIOPriority func() (ok bool, unlock func())
 }
 
 // MaterializeWith is MaterializePinnedFrom with attribution: identical
@@ -523,7 +533,7 @@ type MaterializeRequest struct {
 // filled in once before returning. Existing callers are unaffected — this is
 // additive, not a replacement for the four methods above.
 func (m *Materializer) MaterializeWith(ctx context.Context, req MaterializeRequest) error {
-	return m.materializeFrom(ctx, req.Bucket, req.TemplateID, req.ManifestS3Key, req.RootfsPath, req.ExpectedSize, req.ManifestSHA256, req.Stats)
+	return m.materializeFrom(ctx, req.Bucket, req.TemplateID, req.ManifestS3Key, req.RootfsPath, req.ExpectedSize, req.ManifestSHA256, req.Stats, req.LowerIOPriority)
 }
 
 // MaterializeFrom is Materialize against an EXPLICIT bucket.
@@ -542,10 +552,10 @@ func (m *Materializer) MaterializeWith(ctx context.Context, req MaterializeReque
 // same foreign bucket, which is why the bucket is threaded through rather than
 // applied only to the manifest GET.
 func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
-	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, "", nil)
+	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, "", nil, nil)
 }
 
-func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats) error {
+func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func())) error {
 	// Seed the out-param before any return can happen, including the
 	// validation and follower-wait failures below that never reach the
 	// later `*stats = ...` assignments. Without this, those paths leave
@@ -685,7 +695,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 				}
 				return existing.err
 			}
-			return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, expectedManifestSHA, stats)
+			return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, expectedManifestSHA, stats, lowerIO)
 		case <-ctx.Done():
 			return fmt.Errorf("cas.materialize template=%s: follower ctx cancelled while waiting on first caller: %w", templateID, ctx.Err())
 		case <-t.C:
@@ -704,7 +714,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 		job.wg.Done()
 	}()
 
-	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA, stats)
+	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA, stats, lowerIO)
 	return job.err
 }
 
@@ -829,7 +839,7 @@ func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3
 }
 
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
-func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string, stats *MaterializeStats) error {
+func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func())) error {
 	tStart := time.Now()
 
 	// Attribution accumulator for this one call. outcome starts pessimistic —
@@ -1006,6 +1016,16 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 					})
 				}
 			}()
+			// Idle the I/O class for THIS worker's fetch+pwrite when the caller
+			// asked for it (a BACKGROUND materialize). Pinned to the worker's OS
+			// thread for the duration, exactly as the CAS uploader does, so the
+			// idle class actually covers the pwrite below. nil (a foreground user
+			// materialize) leaves it at best-effort — that boot must not yield.
+			if lowerIO != nil {
+				if _, unlock := lowerIO(); unlock != nil {
+					defer unlock()
+				}
+			}
 			// Host-wide budget, held across ONE chunk operation. Per-chunk, not
 			// per-materialize: a slot comes back in milliseconds, so a queued
 			// worker's wait is bounded by the queue ahead of it and no

@@ -266,6 +266,42 @@ func TestMaterializeInflight_ChunkWorkerTakesAndReleasesExactlyOneSlot(t *testin
 	}
 }
 
+// A BACKGROUND materialize (warm/prewarm/rebalance-migrate target-pull) must run
+// its chunk fetch+pwrite at the idle I/O class so loading a box onto a host does
+// not starve the co-resident guest boots already running there — the dominant
+// tail on archived-session loads and new sessions landing on a receiving host.
+// The lower MUST be threaded in as a parameter (not a global — the Materializer
+// is shared), nil-guarded (a FOREGROUND user resume is what the user waits on
+// and must not self-deprioritize), called INSIDE the chunk worker (to pin that
+// goroutine's OS thread, as ioprio_set is per-thread), and at the TOP of the
+// worker so it covers the fetch+pwrite. Source-level guard, matching the house
+// style for the worker's other invariants.
+func TestMaterializeWorkerIdlesIOForBackgroundMaterializeOnly(t *testing.T) {
+	src := stripLineComments(readSelfSource(t, "materialize.go"))
+	fn := sliceBetween(src, "func (m *Materializer) doMaterialize(", "\n}\n")
+	if fn == "" {
+		t.Fatal("doMaterialize not found — this guard has drifted")
+	}
+	if !strings.Contains(fn, "lowerIO func() (ok bool, unlock func())") {
+		t.Fatal("doMaterialize does not take a lowerIO closure — the background I/O-priority wiring has drifted")
+	}
+	worker := indexOf(fn, "go func(idx int) {")
+	call := indexOf(fn, "lowerIO()")
+	acq := indexOf(fn, "case materializeInflight <- struct{}{}:")
+	if worker < 0 || acq < 0 {
+		t.Fatal("chunk worker / slot acquire not found — this guard has drifted")
+	}
+	if call < 0 {
+		t.Fatal("the chunk worker never calls lowerIO — a background materialize would run at boot I/O priority")
+	}
+	if !(worker < call && call < acq) {
+		t.Fatal("lowerIO must be called inside the chunk worker, at the top (before the slot acquire), or it won't pin the goroutine doing the pwrite")
+	}
+	if !strings.Contains(fn, "if lowerIO != nil {") {
+		t.Fatal("lowerIO is not nil-guarded — a foreground user resume must not idle its own boot fetch")
+	}
+}
+
 // THE REAL PATH, not the semaphore in isolation: four concurrent MaterializeFrom
 // calls against one fake endpoint that counts simultaneous chunk requests. Four
 // because that is the prod shape — heavyOpsGate admits 2 heavy CAS ops and each

@@ -3388,7 +3388,7 @@ func handle(ctx context.Context, c hostCommand) {
 					p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
 			}
 			_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
-			out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
+			out, err := exec.Command("nice", restoreTarArgs(archPath, filepath.Join(dataRoot, "vms"))...).CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("unarchive tar: %v: %s", err, string(out))
 			}
@@ -3890,7 +3890,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Extract into a staging dir so we can validate before swapping into
 		// the live jail. Tar contents: <id>.rootfs.ext4 + <id>.meta.json.
 		stageDir, _ := os.MkdirTemp(bkDir, "restore-")
-		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", bkPath, "-C", stageDir).CombinedOutput()
+		out, err := exec.Command("nice", restoreTarArgs(bkPath, stageDir)...).CombinedOutput()
 		if err != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup tar: %v: %s", err, string(out))
@@ -8019,6 +8019,22 @@ func archiveTarArgs(archPath, vmsRoot, sandboxID string, excludes []string) []st
 		}
 	}
 	return append(args, "-C", vmsRoot, sandboxID)
+}
+
+// restoreTarArgs are the arguments to `nice` for EXTRACTING a restore/unarchive
+// tarball — the inverse of archiveTarArgs, and it needs the same discipline for
+// the same reason. An unarchive (sandbox.unarchive / restore_from_backup) writes
+// a multi-GB rootfs to disk, and at the default best-effort I/O class those
+// writes compete head-to-head with a co-resident guest's cold-boot virtio-blk
+// reads — the exact disk-starvation class buildio.go isolates builds from. The
+// compress side was ioniced to idle; the extract side was left at `zstd -T0`
+// (all cores) + default I/O, so a box being LOADED onto a host stomped every
+// boot already running there. That is the dominant tail on archived-session
+// loads and on new sessions that land on a host currently receiving a box. idle
+// ionice means a boot's I/O always preempts the extract; -T2 caps the decompress
+// CPU the same way the compress side is capped.
+func restoreTarArgs(tarPath, destDir string) []string {
+	return []string{"-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-xf", tarPath, "-C", destDir}
 }
 
 // transferRsyncArgs are the rsync arguments for a cross-host transfer of the
