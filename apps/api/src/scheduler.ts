@@ -468,6 +468,26 @@ export async function resumeHostHops(dbOrTx: DBOrTx, sandboxId: string): Promise
 // before the flap guard holds it on its source. Read per-call, live-tunable.
 export const resumeFlapHostCap = (): number => cfgNumber(K.RESUME_FLAP_HOST_CAP);
 
+// In-flight (pending + in_progress) sandbox.unarchive commands a host holds right
+// now. The /start restore path (api/sandboxes.ts) re-homes an archived box to its
+// ORIGINAL host — right for a single restore (local snap, CPU family) but a burst
+// archived off one host all re-homes to it and serializes behind that host's
+// 2-wide heavyOpsGate. This is the signal /start uses to spill the overflow to
+// the scheduler. Mirrors the archive_held count in hostCommandClaim.ts.
+export async function hostInflightUnarchiveCount(dbOrTx: DBOrTx, hostId: string): Promise<number> {
+  const rows = await dbOrTx.execute(sql`
+    SELECT count(*)::int AS n FROM ${hostCommands}
+     WHERE host_id = ${hostId} AND op = 'sandbox.unarchive'
+       AND status IN ('pending', 'in_progress') AND finished_at IS NULL
+  `) as any[];
+  return Number(rows?.[0]?.n ?? 0);
+}
+
+// Most in-flight unarchives a restore lets pile on the box's original host before
+// spilling to the scheduler to spread across same-family hosts. Read per-call so
+// it retunes live like ram_alloc_ratio.
+export const unarchiveHomeSpillMax = (): number => cfgNumber(K.UNARCHIVE_HOME_SPILL_MAX);
+
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
