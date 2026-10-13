@@ -93,6 +93,18 @@ export interface SandboxSpec {
   runtime?:           string;
   /** A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with runtime 'cell'. */
   worker?:            string;
+  /** Host pool to place on, e.g. `'fast'`. Omitted (or `'general'`) = the
+   *  general fleet only — a dedicated pool is never used for a create that does
+   *  not name it. A dedicated pool must be enabled for your organization
+   *  (403 `pool_not_enabled` otherwise). Region still applies within the pool.
+   *  The created sandbox reports where it actually landed as `placed_pool` /
+   *  `placedPool`. */
+  pool?:              string;
+  /** What to do when `pool` has no room: `'any'` (default) places on the
+   *  general fleet instead; `'none'` fails with the usual no-capacity 503.
+   *  Only valid together with `pool`. Also governs later re-placements
+   *  (resume relocation, failover) of this sandbox. */
+  pool_fallback?:     'any' | 'none';
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
@@ -652,6 +664,14 @@ export interface SandboxState {
   runtime?: string;
   /** A cell's Worker folder under the org prefix; null/absent = the org root. */
   worker?: string | null;
+  /** Host pool the create asked for (null = none: general fleet only). */
+  pool?: string | null;
+  /** The create's `pool_fallback` ('any' | 'none'); null without a pool. */
+  poolFallback?: 'any' | 'none' | null;
+  /** Host pool the sandbox actually landed in ('general' or e.g. 'fast').
+   *  `pool: 'fast'` with `placedPool: 'general'` is a spillover. null on
+   *  sandboxes placed before host pools existed (the general fleet). */
+  placedPool?: string | null;
   cpu: number;
   ramMb: number;
   diskGb: number;
@@ -1104,7 +1124,7 @@ export class Platinum {
       const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
       const created = await this.request<{
         id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
-        api_url?: string;
+        api_url?: string; placed_pool?: string | null;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
         'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal },
@@ -1113,6 +1133,7 @@ export class Platinum {
       // the client object itself keeps talking to the global endpoint.
       return new Sandbox(this.forOrigin(created.api_url), created.id, {
         state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
+        placedPool: created.placed_pool ?? null,
         exposed: created.exposed,
       });
     },
@@ -1121,7 +1142,7 @@ export class Platinum {
      *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
     connect: async (id: string): Promise<Sandbox> => {
       const s = await this.sandboxes.get(id);
-      return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
+      return new Sandbox(this.forOrigin(s.api_url), s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null, placedPool: s.placedPool ?? null });
     },
     list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; worker?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
@@ -1363,6 +1384,8 @@ export interface SandboxInit {
   name?:  string | null;
   hostId?: string | null;
   warm?:  boolean;
+  /** Host pool it landed in (create's `placed_pool`). */
+  placedPool?: string | null;
   /** Ports the create() call already exposed via the inline `expose:` field
    *  on the spawn request. Skips a follow-up POST /v1/sandboxes/:id/expose. */
   exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
@@ -1398,6 +1421,10 @@ export class Sandbox {
   name: string | null;
   /** Host that runs this sandbox — may change on cross-host resume. */
   hostId: string | null;
+  /** Host pool the sandbox landed in ('general', or the requested pool e.g.
+   *  'fast'). Seeded from create; refreshed by `.refresh()`. null when unknown
+   *  (a handle from `connect()` before `.refresh()`). */
+  placedPool: string | null;
   /** Ports currently exposed on this handle. Seeded from the create response's
    *  inline `expose:` and kept in sync as you call `.expose()` / `.unexpose()`. */
   private _exposed: Array<{ port: number; url: string; token?: string; public: boolean }>;
@@ -1430,6 +1457,7 @@ export class Sandbox {
     this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
+    this.placedPool = init.placedPool ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
     this.process = new SandboxProcesses(client, this.id);
     this.volumes = new SandboxVolumes(client, this.id);
@@ -1446,6 +1474,7 @@ export class Sandbox {
     const s = await this.client.sandboxes.get(this.id);
     this.hostId = s.hostId;
     this.name = s.name ?? null;
+    if (s.placedPool !== undefined) this.placedPool = s.placedPool ?? null;
     return s;
   }
 

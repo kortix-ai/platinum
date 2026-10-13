@@ -63,8 +63,9 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
+import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
@@ -485,6 +486,15 @@ const CreateBody = z.object({
   // Validated against the runtime registry in the handler; a registered-but-
   // unimplemented runtime (e.g. 'wasm') is refused 501 until its logic lands.
   runtime:            z.string().min(1).max(32).optional(),
+  // Host pool (src/hostPools.ts) — e.g. 'fast'. Placed on a host in that pool
+  // when one has room; otherwise `pool_fallback` decides: 'any' (the default)
+  // places on the general fleet, 'none' refuses with the no-capacity 503.
+  // Omitted (or 'general') = the general fleet only; a dedicated pool is never
+  // used for a create that does not name it. A dedicated pool needs a per-org
+  // grant (limits.org_overrides[org].pools). Not to be confused with the
+  // reserved metadata.pool key below, which marks warm-pool VMs.
+  pool:               poolNameSchema.optional(),
+  pool_fallback:      poolFallbackSchema.optional(),
   // Force cold-boot (skip warm-pool claim). Default false. Useful for
   // predictable startup timing in benchmarks.
   skipWarmPool:       z.boolean().default(false),
@@ -1405,6 +1415,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
     placement = pin
       ? await scheduleOnHost(pin, { ...shape, runtime: sbx.runtime })
       : await schedule({ ...shape, runtime: sbx.runtime, region: normalizeToPublicRegion(sbx.region) ?? undefined,
+          ...poolPlacementOf(sbx),
           excludeHostIds: move && sbx.hostId ? [sbx.hostId] : null, preferHostId: move ? null : sbx.hostId });
     if (!placement && !pin && !move && sbx.hostId) placement = await scheduleOnHost(sbx.hostId, { ...shape, runtime: sbx.runtime });
     if (placement || Date.now() > placeBy) break;
@@ -1486,6 +1497,10 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
     metadata: { [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
   };
   if (sbx.region) body.region = sbx.region;
+  // Same host-pool request as the source, so a fork of a pooled box is placed
+  // like the box was.
+  const srcPool = poolPlacementOf(sbx);
+  if (srcPool.pool) { body.pool = srcPool.pool; body.pool_fallback = srcPool.poolFallback; }
   const qs = c.req.query('wait_for_state') ? `?wait_for_state=${encodeURIComponent(c.req.query('wait_for_state'))}` : '';
   const res = await asCaller(auth).request(`/v1/sandboxes${qs}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const out = await res.json().catch(() => ({})) as Record<string, unknown>;
@@ -2989,6 +3004,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const effectiveRegion = normalizeToPublicRegion(body.region) ?? normalizeToPublicRegion((tpl as any).region) ?? null;
 
+    // Host pool. Normalized so 'general' is the same request as no pool, and
+    // the fallback is only meaningful (and only stored) alongside a pool.
+    const reqPool = normalizePool(body.pool);
+    if (!reqPool && body.pool_fallback) {
+      return c.json({ error: 'pool_fallback is only meaningful with a pool', code: 'bad_request' }, 400);
+    }
+    const reqPoolFallback = reqPool ? (body.pool_fallback ?? 'any') : null;
+    if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool)) {
+      return c.json({
+        error: `host pool '${reqPool}' is not enabled for this organization`,
+        code: 'pool_not_enabled',
+        pool: reqPool,
+        hint: 'dedicated host pools are enabled per organization — ask support to enable it, or omit pool to use the general fleet',
+      }, 403);
+    }
+
     // A REGION IS OPT-IN PER ORG. A new region has one host and no second
     // control plane long before it is ready for anyone's production traffic, so
     // "this control plane can place there" and "this customer should be placed
@@ -3169,7 +3200,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // while holding the per-org advisory lock.
       | { kind: 'replay'; sandboxId: string; stored: Record<string, unknown> | null }
       | { kind: 'idem_mismatch' }
-      | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean };
+      | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; placedPool: string | null };
 
     let outcome!: SpawnOutcome;
 
@@ -3352,6 +3383,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             preferTemplateId: tpl.id,
             preferSnapshotName, minSecretPolicyV, runtime,
             ...mountNeeds,
+            pool: reqPool, poolFallback: reqPoolFallback,
             deferCapacityReconcile: deferral,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
@@ -3360,7 +3392,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // they go out together on the transaction's connection (pipelined): one
       // round-trip latency instead of two, inside the per-org spawn lock.
       const [[hostRow], [dupe]] = await Promise.all([
-        tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV })
+        tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV, pool: hosts.pool })
           .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1),
         body.name
           ? tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
@@ -3427,6 +3459,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         region: sbxRegion,
         runtime,
         worker,
+        // The REQUEST, kept for every later re-placement. placed_pool (where it
+        // actually landed) is stamped from the host by trg_sandbox_placed_pool.
+        pool: reqPool,
+        poolFallback: reqPoolFallback,
         state: 'provisioning',
         cpu: body.cpu,
         ramMb: body.ram_mb,
@@ -3704,7 +3740,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               totalSizeBytes: tpl.totalSizeBytes ?? undefined },
       }, tx);
 
-      outcome = { kind: 'cold', sbxId, placement, useRestore };
+      outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
     }), { alsoRetry: isVsockCidCollision }));
     // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
     // so the advisory lock is released and this request holds no pooled
@@ -3862,6 +3898,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const excluded = await placementExclusions(effectiveRegion, db, {
         cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
         pinnedHostId: outcome.pinnedHostId,
+        pool: reqPool, poolFallback: reqPoolFallback,
       }).catch(() => []);
       // Capture the best-effort post-refusal diagnosis before returning it.
       // Host counters can recover before an operator reads the alert; the
@@ -3870,17 +3907,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c, {
         requested: { cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, gpus: body.gpus ?? 0 },
         region: effectiveRegion, pinned_host: outcome.pinnedHostId, excluded_hosts: excluded,
+        ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
       }));
       return c.json({
         error: mountNeeds.minVolV ? 'no capacity on a host that can mount these volumes' : 'no capacity',
         region: effectiveRegion, pinned_host: outcome.pinnedHostId,
+        // Which pools were tried, so a strict pooled refusal reads as "the
+        // pool is full", not as "the fleet is full".
+        ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
         ...(mountNeeds.minVolV ? { requires_volume_host: true } : {}),
         ...(excluded.length ? { excluded_hosts: excluded } : {}),
       }, 503);
     }
 
     // cold-boot post-tx side effects
-    const { sbxId, placement, useRestore } = outcome;
+    const { sbxId, placement, useRestore, placedPool } = outcome;
     if (body.ssh_keys.length > 0) {
       (async () => {
         const deadline = Date.now() + 30000;
@@ -3966,6 +4007,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const created = {
       id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot',
       region: placedRegion, api_url: apiOriginForRegion(placedRegion),
+      // Host pool: what was asked for and where it landed (pool 'fast' +
+      // placed_pool 'general' = spilled to the general fleet).
+      pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
       ...(preparedMounts.length ? { volume_mounts: await sandboxMounts(sbxId) } : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
@@ -5606,6 +5650,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: sbx.runtime,
       family, minSecretPolicyV, ...volNeeds,
+      // Stay in the sandbox's host pool (src/hostPools.ts).
+      ...poolPlacementOf(sbx),
     });
     if (!sched) {
       return minSecretPolicyV
@@ -7367,6 +7413,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             runtime: sbx.runtime,
             family, minSecretPolicyV, ...volNeeds,
             requiredVsockCid: sbx.vsockCid,
+            ...poolPlacementOf(sbx),
           });
           if (sched) targetHostId = sched.hostId;
         } catch {}
@@ -7526,6 +7573,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                AND r.snap_version = (SELECT snap_version FROM ${sandboxes} WHERE id = ${id})
                AND h.state        = 'ready'
                AND h.family       = ${family}
+               -- Host pool fence (src/hostPools.ts), the same tiers schedule()
+               -- would try: an unpooled box never resumes onto a dedicated host.
+               AND h.pool = ANY(ARRAY[${sqlExpr.join(poolTiers(poolPlacementOf(sbx)).map((t) => sqlExpr`${t}`), sqlExpr`, `)}]::text[])
                AND h.id           <> ${srcHost?.id ?? ''}
                AND extract(epoch from now() - h.last_heartbeat) < 30
                AND (h.cpu_total      - h.cpu_allocated)      >= ${sbx.cpu}

@@ -43,6 +43,7 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { poolPlacementForSandbox } from './hostPools';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
@@ -2769,6 +2770,12 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
        AND ((h.metadata->>'cordoned') IS DISTINCT FROM 'true' OR (h.metadata->>'cordonReason') = 'disk_pressure')
        AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
        AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
+       -- General fleet only (src/hostPools.ts). A dedicated pool is neither a
+       -- relief target for general boxes nor a source to level against them,
+       -- and planRebalance picks ONE source/target pair fleet-wide: letting an
+       -- empty fast host be "the emptiest" would stall every rebalance on the
+       -- cross-pool refusal in migrationCompatReason.
+       AND h.pool = 'general'
        AND ${regionScope(sql`h.region`)}`) as any[];
 
   const plan = planRebalance(
@@ -3883,6 +3890,10 @@ export async function restorePhantomReaped(): Promise<void> {
     const { schedule } = await import('./scheduler');
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(sbxId, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
@@ -4007,6 +4018,8 @@ export async function recreateHostManagedReaped(): Promise<void> {
     // Re-place onto a host that can RUN this runtime, not merely fit it — the
     // runner-kind gate is what keeps a cell off a host with no isolate runner.
     const sched = await schedule({
+      // Same host pool as before (src/hostPools.ts).
+      ...(await poolPlacementForSandbox(sbxId, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -5031,6 +5044,10 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // Pick a fresh host. Skip if none available; we'll try next cycle.
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(row.id, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
@@ -5208,6 +5225,10 @@ export async function reconcileFailedColdBoots(): Promise<void> {
     // Pick a host that hasn't already failed this boot.
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(row.id, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
@@ -5999,6 +6020,10 @@ export async function restoreLostStopSnap(): Promise<void> {
 
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(sbxId, db)),
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
@@ -6205,6 +6230,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       const { schedule } = await import('./scheduler');
       const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
       const sched = await schedule({
+        // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+        // within its pool (spilling only if its fallback allows), an unpooled one
+        // never lands on a dedicated host.
+        ...(await poolPlacementForSandbox(sbxId, db)),
         cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
         // Re-place onto a host that can RUN this backend, not merely fit it.
         runtime: row.runtime,

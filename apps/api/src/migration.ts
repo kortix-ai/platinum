@@ -20,6 +20,7 @@ import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
 import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
+import { GENERAL_POOL } from './hostPools';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -124,7 +125,9 @@ export function snapRefsPayloadFor(row: ImmutableResumeRefs & {
 }
 
 // Minimal host shape the compatibility check needs.
-export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown };
+// `pool` is optional so a caller that only knows the snapshot fields still
+// type-checks; absent reads as 'general' (src/hostPools.ts).
+export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown; pool?: string | null };
 
 // Migration compatibility predicate — the single source of truth for "will CH
 // restore a snapshot from `src` on `tgt`?". Returns null if compatible, else a
@@ -257,6 +260,19 @@ export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string 
       `but target ${tgt.id} microarch=${b} (family=${tgt.family}). CH /restore fails the CPUID subset ` +
       `check across microarchs/vendors — the EVC layer covers TSC + phys-bits WITHIN a microarch, not ` +
       `CPUID. Pick a ${a} target.`;
+  }
+  // Host-pool fence (src/hostPools.ts). A drain, a rebalance or an operator
+  // migrate moves a sandbox WITHOUT going through schedule(), so this is the
+  // only place those paths learn that a dedicated pool is reserved: evacuating
+  // a general host onto a fast one would hand the reserved capacity to boxes
+  // that never asked for it, and the reverse would silently drop a pooled box
+  // out of its pool. Same pool only; a drain with no same-pool target waits.
+  const pa = (src.pool ?? '') || GENERAL_POOL;
+  const pb = (tgt.pool ?? '') || GENERAL_POOL;
+  if (pa !== pb) {
+    return `cross-pool migration refused: source ${src.id} is in host pool '${pa}' but target ${tgt.id} ` +
+      `is in '${pb}'. Dedicated pools are reserved for the sandboxes that ask for them. Pick a '${pa}' target, ` +
+      `or move the host between pools (PATCH /v1/admin/hosts/:id/pool).`;
   }
   return null;
 }

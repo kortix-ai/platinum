@@ -9,8 +9,12 @@ import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
+import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
 
-export type Placement = { hostId: string; vsockCid: number };
+// `pool` is the host pool the placement landed in (src/hostPools.ts). Set by
+// schedule(); the named-host paths (scheduleOnHost) leave it out, because they
+// do not choose by pool.
+export type Placement = { hostId: string; vsockCid: number; pool?: string };
 
 // schedule(), scheduleOnHost(), allocVsockCid() accept an optional `tx`
 // (a Drizzle transaction object). When passed, all DB work runs inside
@@ -197,10 +201,20 @@ export const hostHealthGate = () => sql`
 export type PlacementExclusion = {
   host_id: string; reason: string;
   ram_allocated_mb: number; ram_limit_mb: number;
+  // Present only for a host in a DEDICATED pool, so the general-fleet answer
+  // keeps its historical shape.
+  pool?: string;
 };
 export type PlacementExclusionRequest = {
   cpu: number; ramMb: number; diskGb: number; gpus?: number;
   pinnedHostId?: string | null;
+  // The request's pool (src/hostPools.ts). A host outside the pools this
+  // request may use is reported as `pool_dedicated:<pool>` (an unpooled create
+  // meeting a reserved host) or `pool_not_requested:general` (a strict pooled
+  // create meeting the general fleet), ahead of every other reason: no amount
+  // of free capacity there would have placed it.
+  pool?: string | null;
+  poolFallback?: PoolFallback | string | null;
 };
 
 export async function placementExclusions(
@@ -209,10 +223,17 @@ export async function placementExclusions(
 ): Promise<PlacementExclusion[]> {
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   const pinned = Boolean(req?.pinnedHostId);
+  // Pinned placement (scheduleOnHost) names its host and does not choose by
+  // pool, so only free-choice refusals report the pool fence.
+  const tiers = poolTiers({ pool: req?.pool, poolFallback: req?.poolFallback });
+  const tierArr = sql`ARRAY[${sql.join(tiers.map((t) => sql`${t}`), sql`, `)}]::text[]`;
   const rows = await dbOrTx.execute(sql`
-    SELECT id AS host_id, ram_allocated_mb,
+    SELECT id AS host_id, ram_allocated_mb, pool,
            ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 AS ram_limit_mb,
            CASE
+             WHEN ${!pinned} AND NOT (pool = ANY(${tierArr}))
+               THEN CASE WHEN pool = ${GENERAL_POOL} THEN 'pool_not_requested:' || pool
+                         ELSE 'pool_dedicated:' || pool END
              WHEN COALESCE(metadata->>'cordoned', '') = 'true'
                THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
              WHEN NOT COALESCE(proxy_reachable, true) THEN 'control_plane_cannot_reach_host_rpc'
@@ -249,10 +270,11 @@ export async function placementExclusions(
      ORDER BY id
      LIMIT 64
   `).catch(() => []);
-  return ((rows ?? []) as Array<Omit<PlacementExclusion, 'reason'> & { reason: string | null }>)
+  return ((rows ?? []) as Array<Omit<PlacementExclusion, 'reason'> & { reason: string | null; pool?: string | null }>)
     .filter((r) => Boolean(r.reason))
     .map((r) => ({ host_id: r.host_id, reason: r.reason as string,
-      ram_allocated_mb: Number(r.ram_allocated_mb), ram_limit_mb: Number(r.ram_limit_mb) }));
+      ram_allocated_mb: Number(r.ram_allocated_mb), ram_limit_mb: Number(r.ram_limit_mb),
+      ...(r.pool && r.pool !== GENERAL_POOL ? { pool: r.pool } : {}) }));
 }
 
 // Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in
@@ -544,12 +566,19 @@ async function tryAllocateOnAnyHost(
   minSecretPolicyV = 0,
   vol: VolRequirement = NO_VOL,
   preferHostId: string | null = null,
+  // ONE host pool per attempt (src/hostPools.ts). schedule() walks the
+  // request's tiers — the named pool, then general when its fallback allows —
+  // so a dedicated host is only ever a candidate for a request that named it.
+  pool: string = GENERAL_POOL,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
       WHERE state = 'ready'
+        -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
+        -- request passes 'general' and so never sees a dedicated host.
+        AND ${hosts.pool} = ${pool}
         AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
         -- RAM reserve (NEW placement only. scheduleOnHost / reserveCapacity are
         -- pinned to an existing host and MUST NOT be blocked here, or /start and
@@ -782,6 +811,9 @@ async function tryAllocateOnAnyHost(
        AND ${volGate(vol)}
        -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
+       -- An operator moving the host between pools mid-placement loses the race
+       -- here rather than landing an unpooled box on a just-dedicated host.
+       AND ${hosts.pool} = ${pool}
      RETURNING id
   `);
   return (result as any[])[0];
@@ -870,6 +902,13 @@ export async function schedule(
     // deferred into this slot instead of being run on the request pool from
     // inside the transaction. See CapacityReconcileDeferral.
     deferCapacityReconcile?: CapacityReconcileDeferral;
+    // Host pool (src/hostPools.ts). Omitted/null/'general' = the general fleet
+    // ONLY — dedicated pools are never offered to a request that did not name
+    // them. A named pool is tried first; poolFallback 'any' (the default) then
+    // retries on general, 'none' returns null (the caller's no-capacity path).
+    // Relocation callers pass the sandbox's stored request (poolPlacementOf).
+    pool?: string | null;
+    poolFallback?: PoolFallback | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -890,9 +929,21 @@ export async function schedule(
   const vol = volRequirement(req);
   const preferHost = req.preferHostId && req.preferHostId.length ? req.preferHostId : null;
 
-  let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost,
-  );
+  // The pools to try, in order. Each tier is a full placement attempt with
+  // every other gate unchanged; the first tier with room wins. Locality and the
+  // lottery rank WITHIN a tier, never across: a template-local general host
+  // must not out-rank an empty fast host for a request that asked for fast.
+  const tiers = poolTiers(req);
+  const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
+    for (const pool of tiers) {
+      const r = await tryAllocateOnAnyHost(
+        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost, pool,
+      );
+      if (r) return { id: r.id, pool };
+    }
+    return undefined;
+  };
+  let row = await tryTiers();
   if (!row) {
     // Catch the burst case where capacity was just released but
     // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
@@ -914,13 +965,11 @@ export async function schedule(
       return null;
     }
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
-    row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost,
-    );
+    row = await tryTiers();
     if (!row) return null;
   }
   const vsockCid = requiredVsockCid ?? await allocVsockCid(row.id, tx);
-  return { hostId: row.id, vsockCid };
+  return { hostId: row.id, vsockCid, pool: row.pool };
 }
 
 // Place a sandbox on a SPECIFIC host (capacity-checked) — used by the warm

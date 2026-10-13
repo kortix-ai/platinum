@@ -49,6 +49,7 @@ import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBac
 import { reapArchiveTarballs } from '../archiveTarballReap';
 import { reapArchivedBackups } from '../storageReclaim';
 import { proveBackupObject } from '../s3';
+import { POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -2440,6 +2441,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.set && Object.hasOwn(body.set, 'regions') &&
       (!Array.isArray(body.set.regions) || body.set.regions.some((r: unknown) => typeof r !== 'string' || !isPublicRegion(r)))) {
       return c.json({ error: 'regions must be an array of configured public region keys' }, 400);
+    }
+    // Host-pool grant (src/hostPools.ts): pool names in the same slug shape the
+    // create body accepts, so a grant can never name a pool no create can ask for.
+    if (body.set && Object.hasOwn(body.set, 'pools') &&
+      (!Array.isArray(body.set.pools) || body.set.pools.some((p: unknown) => typeof p !== 'string' || !POOL_NAME_RE.test(p)))) {
+      return c.json({ error: `pools must be an array of pool names (${POOL_NAME_MSG})` }, 400);
     }
     const auth = c.get('auth');
     try {

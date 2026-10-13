@@ -1220,6 +1220,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: denied.error }, denied.status);
       }
     }
+    // The host pool this enrollment joins (src/hostPools.ts) — read from the
+    // ADMIN-MINTED bootstrap token, never from the request body: which pool a
+    // host serves is a placement policy, and a host must not be able to enrol
+    // itself into a reserved pool. Applied on first insert only; a re-register
+    // never touches hosts.pool (PATCH /v1/admin/hosts/:id/pool owns it after).
+    const enrollPool = bs
+      ? ((await db.execute(sql`SELECT pool FROM host_bootstrap_tokens WHERE id = ${bs}`)) as any[])[0]?.pool ?? null
+      : null;
 
     // ── Early-install ping ──────────────────────────────────────────────
     // install.sh fires phase='installing' BEFORE doing the heavy bootstrap
@@ -1244,6 +1252,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         id,
         region: body.region, zone: body.zone,
         publicIp: body.publicIp, internalIp: body.internalIp,
+        ...(enrollPool ? { pool: enrollPool } : {}),
         state: 'installing',
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
         gpuTotal: body.gpuTotal,
@@ -1288,6 +1297,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id,
       region: body.region, zone: body.zone,
       publicIp: body.publicIp, internalIp: body.internalIp,
+      ...(enrollPool ? { pool: enrollPool } : {}),
       state: initialState,
       cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
       gpuTotal: body.gpuTotal,
@@ -1431,6 +1441,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // but we do NOT mint a second key. The winner's response carried it.
         return c.json({ id });
       }
+      // The winning claim is the enrollment: make sure the row is in the
+      // token's pool even when it was first inserted by a path that did not
+      // carry it (an installing-phase ping minted before the column existed).
+      if (enrollPool) await db.update(hosts).set({ pool: enrollPool }).where(eq(hosts.id, id));
       // Mint a pt_live_… key scoped to this host. Same token shape the rest
       // of the CP issues, so authenticate() recognises it without any new
       // code path. Returned exactly once in the response — host-agent must
@@ -4493,7 +4507,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Source host family — peers in the same family are the ones
         // whose CPUID can satisfy CH /restore on this snap. Anything
         // else is wasted bytes.
-        const [src] = await db.select({ family: hostsTable.family, region: hostsTable.region })
+        const [src] = await db.select({ family: hostsTable.family, region: hostsTable.region, pool: hostsTable.pool })
           .from(hostsTable).where(eq(hostsTable.id, hostId)).limit(1);
         if (!src || !src.family) return;
         const fanout = Math.max(0, Math.floor(cfgNumber(K.PEER_REPLICA_FANOUT)));
@@ -4514,6 +4528,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .where(and(
             eq(hostsTable.family, src.family),
             eq(hostsTable.region, src.region),
+            // Same host pool as the source (src/hostPools.ts): a replica is a
+            // future resume target, and a general box must never be warmed
+            // onto — and so resumed onto — a dedicated host.
+            eq(hostsTable.pool, src.pool),
             ne(hostsTable.id, hostId),
             eq(hostsTable.state, 'ready'),
           ));

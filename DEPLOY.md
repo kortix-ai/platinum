@@ -175,6 +175,8 @@ curl -fsSL -H "Authorization: Bearer $TOK" $API_URL/install.sh \
 # platinum-host-agent` for the specific reason.
 ```
 
+**Dedicated host pool (e.g. fast CI hosts).** Add `"pool":"fast"` to the bootstrap-token body; the host joins that pool at its first register and only sandboxes created with `pool: "fast"` are placed on it (see OPS.md "Host pools"). An already-enrolled host: `curl -X PATCH "$API_URL/v1/admin/hosts/$HOST_ID/pool" -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"pool":"fast"}'`. Enable the pool for the caller's org with `limits.org_overrides["<org>"].pools = ["fast"]`.
+
 For sandbox→CP RPC over an untrusted network you still need the vsock-rpc TLS cert + nft rules from the "Split-box deployment" section below; bake those into a systemd drop-in AFTER the installer's reboot, then `systemctl restart platinum-host-agent`.
 
 **Legacy / manual flow.** Same steps 1-3 + 6 on the new host. For step 4-5, configure the host agent to point at the existing control plane's DATABASE_URL and the same `pt-br0` subnet (different IP range allocated by your scheduler). The new host registers itself into the `hosts` table on first heartbeat; the scheduler picks it up automatically.
