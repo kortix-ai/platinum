@@ -31,11 +31,16 @@ import { schedule } from './scheduler';
 
 /**
  * Sandbox states whose row claims its guest IP on its host: everything the
- * host tracks live, plus 'stopped' (a stop-snap hold), plus 'failed-start'
+ * host tracks live, plus 'stopped' (a stop-snap hold), plus 'archived' (its memory image carries the address), plus 'failed-start'
  * (the host keeps the jail and the address until the row is resolved).
  */
 export const GUEST_IP_CLAIMING_STATES = [
   'running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating', 'stopped', 'failed-start',
+  // An archived box has no stop-meta on the host, but it unarchives and resumes
+  // onto the address baked into its memory image: it claims that address exactly
+  // like a stopped one. Leaving it out let allocIP and the relocation pick
+  // re-issue those addresses (prod 2026-10: ~8% of starts refused).
+  'archived',
 ] as const;
 
 /**

@@ -17,6 +17,7 @@ import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
+import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
@@ -4290,6 +4291,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       context: { cause, ramMb, budgetS, waitedS },
     });
     return c.json({ ok: true, recorded: true });
+  })
+
+  // The guest addresses claimed on this host by any resumable row, including
+  // archived ones the host cannot see (claimedGuestIps.ts). The agent sends the
+  // hash it holds; an unchanged set costs a few bytes. Read-only.
+  .post('/:id/claimed-ips', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = (await c.req.json().catch(() => null)) as null | { have?: string };
+    const set = await claimedGuestIps(hostId);
+    if (body?.have && body.have === set.hash) {
+      return c.json({ v: CLAIMED_IPS_VERSION, hash: set.hash, count: set.count, unchanged: true });
+    }
+    return c.json({ v: CLAIMED_IPS_VERSION, ...set });
   })
 
   .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {

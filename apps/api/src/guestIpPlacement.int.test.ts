@@ -6,6 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { makeOrg, makeTemplate } from './test/factories';
+import { claimedGuestIps, guestIpIndex } from './claimedGuestIps';
 import { GUEST_IP_CLAIMING_STATES, hostsHoldingGuestIp, pickTargetAvoidingGuestIp } from './guestIpPlacement';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -63,7 +64,7 @@ describe('hostsHoldingGuestIp', () => {
     await seed(me, A, 'stopped');
     await seed(PREFIX + 'b_deleted', B, 'stopped', { deleted: true });
     await seed(PREFIX + 'b_other', B, 'running', { ip: '10.42.77.8' });
-    await seed(PREFIX + 'c_archived', C, 'archived');
+    await seed(PREFIX + 'c_creating', C, 'creating');
     expect(await hostsHoldingGuestIp(IP, me)).toEqual([]);
   });
 
@@ -73,12 +74,37 @@ describe('hostsHoldingGuestIp', () => {
     expect(await hostsHoldingGuestIp('', PREFIX + 'me')).toEqual([]);
   });
 
+  dbTest('an archived row on another host claims the address, so relocation avoids that host', async () => {
+    const me = PREFIX + 'me';
+    await seed(me, A, 'archived');
+    await seed(PREFIX + 'c_archived', C, 'archived');
+    expect(await hostsHoldingGuestIp(IP, me)).toEqual([C]);
+  });
+
   test('the claiming states cover everything the host tracks live plus the stop-snap hold', () => {
     const claiming: readonly string[] = GUEST_IP_CLAIMING_STATES;
     for (const s of ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating', 'stopped', 'failed-start']) {
       expect(claiming).toContain(s);
     }
-    expect(claiming).not.toContain('archived');
+    // An archived box has no stop-meta on the host but resumes onto its address.
+    expect(claiming).toContain('archived');
+  });
+});
+
+describe('claimedGuestIps', () => {
+  dbTest('a host\'s claimed set holds every resumable row, archived included, and nothing else', async () => {
+    await seed(PREFIX + 'a1', A, 'stopped', { ip: '10.42.60.1' });
+    await seed(PREFIX + 'a2', A, 'archived', { ip: '10.42.60.2' });
+    await seed(PREFIX + 'a3', A, 'running', { ip: '10.42.60.3' });
+    await seed(PREFIX + 'a4', A, 'stopped', { ip: '10.42.60.4', deleted: true });
+    await seed(PREFIX + 'a5', A, 'stopped', { ip: null });
+    await seed(PREFIX + 'b1', B, 'stopped', { ip: '10.42.60.5' });
+    const r = await claimedGuestIps(A);
+    const bits = Buffer.from(r.bitmap, 'base64');
+    const has = (ip: string) => { const i = guestIpIndex(ip)!; return (bits[i >> 3] & (1 << (i & 7))) !== 0; };
+    expect([1, 2, 3].map((n) => has('10.42.60.' + n))).toEqual([true, true, true]);
+    expect(has('10.42.60.4')).toBe(false);  // deleted
+    expect(has('10.42.60.5')).toBe(false);  // another host
   });
 });
 

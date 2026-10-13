@@ -1020,6 +1020,7 @@ func main() {
 	// reporting (netmeter.go). AFTER recoverRunningVMs, which fills vms[].
 	netMeterReconcile()
 	go func() { defer guard("netMeterReport"); netMeterReportLoop() }()
+	go func() { defer guard("claimedIPs"); claimedIPsLoop() }()
 	go func() {
 		defer guard("ensureAntispoof")
 		t := time.NewTicker(60 * time.Second)
