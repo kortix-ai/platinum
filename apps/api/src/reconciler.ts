@@ -2273,13 +2273,16 @@ async function cycle(): Promise<void> {
     if (inflight >= 2) continue;
     // One oldest stopped sandbox per pressured host per cycle. Skips pool
     // sandboxes (they're managed by the warm-pool maintenance loop).
+    // Not a box a /start tried in the last hour: the archive would tear down
+    // the jail the start is about to use (startAttemptedWithin).
     const victim = await db.execute(sql`
-      SELECT id, host_id FROM ${sandboxes}
-       WHERE host_id = ${h.id}
-         AND deleted_at IS NULL
-         AND state = 'stopped'
-         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       ORDER BY stopped_at NULLS FIRST, created_at
+      SELECT s.id, s.host_id FROM ${sandboxes} s
+       WHERE s.host_id = ${h.id}
+         AND s.deleted_at IS NULL
+         AND s.state = 'stopped'
+         AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+         AND NOT ${startAttemptedWithin(sql`INTERVAL '1 hour'`)}
+       ORDER BY s.stopped_at NULLS FIRST, s.created_at
        LIMIT 1
     `);
     const victRow = (victim as any[])[0];
@@ -4069,6 +4072,26 @@ export async function recreateHostManagedReaped(): Promise<void> {
 // Extracted from cycle() for the same reason enforceIdleStop() was — the fence
 // that matters here is a SQL predicate (the per-host cap), and a source-only
 // check can't verify it. See reconciler.archivebackpressure.int.test.ts.
+/**
+ * SQL: a /start recently tried to bring sandbox `s` back and the box is still
+ * stopped. Any start-side command newer than the last stop counts (a failed
+ * sandbox.start, a fetch_snap, an unarchive), done or not: the failed ones are
+ * the point, because a start that fails on its host reverts the row to 'stopped'
+ * with the OLD stopped_at, so the box looks idle for as long as it was down.
+ * Prod 2026-10-13: a week-old stopped box (auto_archive_days = 1) failed a start
+ * on its host and the sweep archived it 57 s later, twice, while the caller was
+ * still retrying. Sibling of the 2026-09-25 completed-unarchive guard below.
+ * Uses host_commands_sbx_idx (sandbox_id).
+ */
+export function startAttemptedWithin(window: SQL): SQL {
+  return sql`EXISTS (
+    SELECT 1 FROM ${hostCommands} a
+     WHERE a.sandbox_id = s.id
+       AND a.op IN ('sandbox.start', 'sandbox.resume', 'sandbox.fetch_snap', 'sandbox.unarchive')
+       AND a.created_at > COALESCE(s.stopped_at, s.created_at)
+       AND a.created_at > NOW() - ${window})`;
+}
+
 export async function enforceAutoArchive(): Promise<void> {
   // Bounded per host. The host executes at most archiveGate's width of archives
   // concurrently (the 2026-07-21 archive-storm fix), so an unbounded sweep just
@@ -4161,6 +4184,11 @@ export async function enforceAutoArchive(): Promise<void> {
                     ELSE (s.auto_archive_days || ' days')::INTERVAL
                   END
          )
+         -- …and so is a box a /start just tried to start (see startAttemptedWithin).
+         AND NOT ${startAttemptedWithin(sql`CASE
+               WHEN COALESCE(p.used_frac, 0) >= ${DISK_PRESSURE_ARCHIVE_FRAC} THEN INTERVAL '1 hour'
+               ELSE (s.auto_archive_days || ' days')::INTERVAL
+             END`)}
     )
     SELECT e.id, e.host_id
       FROM eligible e
@@ -4427,8 +4455,16 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            -- Billing attribution for the residual flush on the 'stopping' converge.
            s.org_id, s.created_by, (s.metadata->>'pool') AS pool,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
-           (s.lifecycle_claimed_at IS NOT NULL
-             AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW()) AS claim_fresh,
+           -- A claim is also fresh while its relocation fetch_snap is still open:
+           -- /start keeps the claim for a copy that outlives the inline wait
+           -- (startWhenRelocated), and fetch_snap is not a lifecycle op, so
+           -- nothing else would explain a claim older than the grace.
+           ((s.lifecycle_claimed_at IS NOT NULL
+             AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW())
+            OR (s.lifecycle_claimed_at IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM ${hostCommands} f
+                   WHERE f.sandbox_id = s.id AND f.op = 'sandbox.fetch_snap'
+                     AND f.status IN ('pending', 'in_progress') AND f.created_at >= s.lifecycle_claimed_at))) AS claim_fresh,
            (s.lifecycle_claimed_at IS NOT NULL AND l.created_at < s.lifecycle_claimed_at) AS cmd_predates_claim,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled

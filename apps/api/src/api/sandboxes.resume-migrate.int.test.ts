@@ -531,7 +531,23 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
 });
 
 describe('cross-host resume: concurrency', () => {
-  for (const state of ['starting', 'unarchiving', 'migrating']) {
+  // A start already in flight is joined (202), not refused: /resume and /start are idempotent.
+  for (const state of ['starting', 'unarchiving']) {
+    dbTest(`a resume observing an existing ${state} claim joins it`, async () => {
+      const src = await readyHost(uniqFamily());
+      const id = await stoppedSbx(src);
+      await pg!`UPDATE sandboxes SET state = ${state} WHERE id = ${id}`;
+      const before = await hostAlloc(src);
+      const response = await resume(id);
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({ id, state });
+      expect((await sbxRow(id)).state).toBe(state);
+      expect(await hostAlloc(src)).toEqual(before);
+      expect(await cmdOps(src)).toEqual([]);
+    });
+  }
+
+  for (const state of ['migrating']) {
     dbTest(`a resume observing an existing ${state} claim returns the typed conflict`, async () => {
       const src = await readyHost(uniqFamily());
       const id = await stoppedSbx(src);
@@ -548,7 +564,8 @@ describe('cross-host resume: concurrency', () => {
 
   dbTest('two simultaneous no-target resumes are serialized and book nothing', async () => {
     // The claim at the top of /resume is the serializer. One caller owns the
-    // fail-closed decision; the other gets 409, and neither books the invalid
+    // fail-closed decision; the other joins it (202) or, if the winner already
+    // gave the claim back, is refused (409), and neither books the invalid
     // non-S3 target.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: false, s3: false });
@@ -559,12 +576,12 @@ describe('cross-host resume: concurrency', () => {
 
     await arm(tgt);
     const [a, b] = await Promise.all([resume(id), resume(id)]);
-    const codes = [a.status, b.status].sort();
-    expect(codes).toEqual([409, 503]);
-    const loser = a.status === 409 ? a : b;
-    expect((await loser.json() as any).code).toBe('in_progress');
-
     const winner = a.status === 503 ? a : b;
+    const loser = winner === a ? b : a;
+    expect(winner.status).toBe(503);
+    expect([202, 409]).toContain(loser.status);
+    if (loser.status === 409) expect((await loser.json() as any).code).toBe('in_progress');
+
     expect(await winner.json()).toMatchObject({ code: 'relocation_unavailable', state: 'stopped' });
     expect(await hostAlloc(tgt)).toMatchObject(before);
     expect((await sbxRow(id)).host_id).toBe(src);

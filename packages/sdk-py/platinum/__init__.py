@@ -1254,7 +1254,9 @@ class Sandbox:
     def start(self, wait_for_running: bool = False,
               wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         """POST /:id/start — start a stopped/archived sandbox (also retries a
-        transiently failed resume). Same wait semantics as .stop()."""
+        transiently failed resume). Idempotent: a start already in flight is
+        joined (202), a running sandbox answers 200. Same wait semantics as
+        .stop()."""
         wait = wait_for_running or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         return cast("dict[str, Any]", self._c.request(

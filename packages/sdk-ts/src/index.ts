@@ -1558,7 +1558,8 @@ export class Sandbox {
   }
 
   /** POST /:id/start — start a stopped/archived sandbox (also retries a
-   *  transiently failed resume). Same wait semantics as .stop(). */
+   *  transiently failed resume). Idempotent: a start already in flight is
+   *  joined (202), a running sandbox answers 200. Same wait semantics as .stop(). */
   async start(opts?: { waitForRunning?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; host_id?: string }> {
     const wait = opts?.waitForRunning || opts?.waitTimeoutMs !== undefined;
     const waitMs = opts?.waitTimeoutMs ?? 30_000;

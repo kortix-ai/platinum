@@ -287,6 +287,18 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Aut
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+`POST /start` and `POST /resume` are idempotent. Call them again whenever you want the sandbox running:
+
+| Sandbox state | Answer |
+| --- | --- |
+| `running` | `200 {id, state: "running"}` |
+| `starting`, `unarchiving`, `resuming` | `202 {id, state}` joins the start in flight. `wait_for_state` and `wait_timeout_ms` apply. The status is `200` when the wait target is reached. |
+| `stopping` (`/start` waits up to 45 s for it to settle) | then as `stopped` |
+| `archiving`, `migrating`, `provisioning` | `409` with `code: "in_progress"` and `state`. Retry when it settles. |
+| `failed-start` that never ran, `lost` | `409` with `code: "sandbox_not_startable"` and `state` |
+
+A start that must copy the snapshot to another host can take longer than one request. It answers `202` with `code: "relocating"` and finishes in the background. Poll `state` or call `/start` again: the call joins the copy in flight.
+
 ## Resize
 
 `disk_gb` can only grow.

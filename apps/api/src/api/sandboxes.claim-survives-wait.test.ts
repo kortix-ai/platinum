@@ -180,7 +180,8 @@ describe('the three routes that carried it', () => {
   };
 
   test('/start re-claims on the tombstone', () => {
-    expect(routeHas('start', /state IN \('starting', 'unarchiving'\) AND deleted_at IS NULL/)).toBe(true);
+    // /start re-claims on its own claim (state + token), which implies the tombstone check.
+    expect(routeHas('start', /state = \$\{claim\.state\} AND deleted_at IS NULL/)).toBe(true);
   });
 
   test('/resume re-claims on the tombstone', () => {
