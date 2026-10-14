@@ -29,6 +29,7 @@ let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', OTHER = '', TPL = '', FAST_HOST = '', GENERAL_HOST = '';
 const FAST = `fast-${process.pid}`;
 const hostIds: string[] = [];
+const tplIds: string[] = [];
 let prevOverrides: unknown = undefined;
 let actingOrg = '';
 
@@ -47,6 +48,15 @@ const create = (body: Record<string, unknown>) => app.request('/v1/sandboxes', {
   method: 'POST', headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, ...body }),
 });
+
+// A legacy host-local template: its rootfs is on ONE host (no manifest), so a
+// create from it is pinned there rather than placed by schedule().
+async function pinnedTemplate(hostId: string): Promise<string> {
+  const t = await makeTemplate(pg!, { state: 'ready', hostId });
+  tplIds.push(t);
+  await pg!`UPDATE templates SET org_id = NULL, manifest_s3_key = NULL WHERE id = ${t}`;
+  return t;
+}
 
 async function readyHost(pool: string, ramTotal = 65536): Promise<string> {
   const id = await makeHost(pg!, { state: 'ready', region: 'fr-par' });
@@ -83,7 +93,7 @@ afterAll(async () => {
     await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`.catch(() => {});
     await pg`DELETE FROM sandboxes WHERE org_id = ${o}`.catch(() => {});
   }
-  await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
+  for (const t of [TPL, ...tplIds]) await pg`DELETE FROM templates WHERE id = ${t}`.catch(() => {});
   for (const id of hostIds) {
     await pg`DELETE FROM host_commands WHERE host_id = ${id}`.catch(() => {});
     await pg`DELETE FROM api_keys WHERE host_id = ${id}`.catch(() => {});
@@ -160,6 +170,47 @@ describe('POST /v1/sandboxes with a host pool', () => {
     expect(bare.status).toBe(400);
     const badName = await create({ pool: 'Has Spaces' });
     expect(badName.status).toBe(400);
+  });
+
+  dbTest('a template pinned to a dedicated host is not a way around the pool or its grant', async () => {
+    const t = await pinnedTemplate(FAST_HOST);
+    actingOrg = OTHER;   // no grant, no pool asked for
+    try {
+      const res = await create({ template: t });
+      expect(res.status, await res.clone().text()).toBe(503);
+      const r = await res.json() as any;
+      expect(r.error).toBe('no capacity');
+      expect(r.pinned_host).toBe(FAST_HOST);
+      const mine = (r.excluded_hosts ?? []).find((e: any) => e.host_id === FAST_HOST);
+      expect(mine?.reason).toBe(`pool_dedicated:${FAST}`);
+    } finally { actingOrg = ORG; }
+    // Granted, but did not name the pool: still the general fleet only.
+    expect((await create({ template: t })).status).toBe(503);
+    // Granted and named: the pinned host is in the pool, so it is placed there.
+    const ok = await create({ template: t, pool: FAST, pool_fallback: 'none' });
+    expect(ok.status, await ok.clone().text()).toBe(201);
+    const j = await ok.json() as any;
+    expect(j.host_id).toBe(FAST_HOST);
+    expect(j.placed_pool).toBe(FAST);
+  });
+
+  dbTest("a strict pooled create from a template pinned outside the pool is a 503 naming the pool", async () => {
+    const t = await pinnedTemplate(GENERAL_HOST);
+    const strict = await create({ template: t, pool: FAST, pool_fallback: 'none' });
+    expect(strict.status, await strict.clone().text()).toBe(503);
+    const r = await strict.json() as any;
+    expect(r.error).toBe('no capacity');
+    expect(r.pool).toBe(FAST);
+    expect(r.pool_fallback).toBe('none');
+    expect(r.pinned_host).toBe(GENERAL_HOST);
+    const gen = (r.excluded_hosts ?? []).find((e: any) => e.host_id === GENERAL_HOST);
+    expect(gen?.reason).toBe('pool_not_requested:general');
+    // 'any' may spill to general, exactly as it does for a free-choice create.
+    const spill = await create({ template: t, pool: FAST });
+    expect(spill.status, await spill.clone().text()).toBe(201);
+    const s = await spill.json() as any;
+    expect(s.host_id).toBe(GENERAL_HOST);
+    expect(s.placed_pool).toBe('general');
   });
 });
 

@@ -28,7 +28,10 @@
 // that stay pinned to the sandbox's current host (reserveCapacity: /start of a
 // resident box, /resize, clone/fork) do not consult the pool at all: the box is
 // already where it is, and a pool must never make a stopped sandbox
-// unstartable.
+// unstartable. A create from a host-pinned (non-replicable) template, and a
+// ?host= start, are NEW placement on a named host, so scheduleOnHost is given
+// the request's tiers there: the pinned host must be in one of them, else the
+// create is the same no-capacity 503 that names the fence.
 //
 // The pool the sandbox ACTUALLY landed in is sandboxes.placed_pool, stamped by
 // a trigger whenever host_id changes (migration 0135).

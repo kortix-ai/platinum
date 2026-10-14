@@ -223,15 +223,15 @@ export async function placementExclusions(
 ): Promise<PlacementExclusion[]> {
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   const pinned = Boolean(req?.pinnedHostId);
-  // Pinned placement (scheduleOnHost) names its host and does not choose by
-  // pool, so only free-choice refusals report the pool fence.
+  // A pinned create is fenced by pool too (scheduleOnHost `pools`), so a
+  // pinned refusal reports the fence the same way a free-choice one does.
   const tiers = poolTiers({ pool: req?.pool, poolFallback: req?.poolFallback });
   const tierArr = sql`ARRAY[${sql.join(tiers.map((t) => sql`${t}`), sql`, `)}]::text[]`;
   const rows = await dbOrTx.execute(sql`
     SELECT id AS host_id, ram_allocated_mb, pool,
            ram_total_mb * ${pinned ? 1 : ramAllocRatio()}::float8 AS ram_limit_mb,
            CASE
-             WHEN ${!pinned} AND NOT (pool = ANY(${tierArr}))
+             WHEN NOT (pool = ANY(${tierArr}))
                THEN CASE WHEN pool = ${GENERAL_POOL} THEN 'pool_not_requested:' || pool
                          ELSE 'pool_dedicated:' || pool END
              WHEN COALESCE(metadata->>'cordoned', '') = 'true'
@@ -1000,6 +1000,12 @@ export async function scheduleOnHost(
     // transaction on the request pool must never ask that pool for a second
     // connection.
     deferCapacityReconcile?: CapacityReconcileDeferral;
+    // Host pools (src/hostPools.ts) this NEW placement may land in — pass
+    // poolTiers(request). A create from a host-pinned template, or a ?host=
+    // start, is new work on a host the caller did not pick by pool, so it must
+    // not reach a dedicated host it was not granted, nor leave a strict pool.
+    // Omitted = no pool fence, for a path that keeps a box on its own host.
+    pools?: string[] | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -1043,6 +1049,9 @@ export async function scheduleOnHost(
        -- did. Every caller of this function (seed baker, admin-pinned create,
        -- replica placement) is NEW work, so the cordon applies to all of them.
        AND ${req.allowCordoned ? sql`TRUE` : sql`COALESCE(metadata->>'cordoned', '') <> 'true'`}
+       AND ${req.pools?.length
+         ? sql`${hosts.pool} = ANY(ARRAY[${sql.join(req.pools.map((p) => sql`${p}`), sql`, `)}]::text[])`
+         : sql`TRUE`}
        AND ${req.requiredVsockCid != null ? sql`NOT EXISTS (
          SELECT 1 FROM ${sandboxes} cid_owner
           WHERE cid_owner.host_id = ${hostId}

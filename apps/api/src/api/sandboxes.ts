@@ -1413,7 +1413,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   let placement: Awaited<ReturnType<typeof schedule>> = null;
   for (;;) {
     placement = pin
-      ? await scheduleOnHost(pin, { ...shape, runtime: sbx.runtime })
+      ? await scheduleOnHost(pin, { ...shape, runtime: sbx.runtime, pools: poolTiers(poolPlacementOf(sbx)) })
       : await schedule({ ...shape, runtime: sbx.runtime, region: normalizeToPublicRegion(sbx.region) ?? undefined,
           ...poolPlacementOf(sbx),
           excludeHostIds: move && sbx.hostId ? [sbx.hostId] : null, preferHostId: move ? null : sbx.hostId });
@@ -3375,6 +3375,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, minSecretPolicyV, runtime,
             ...mountNeeds,
+            // The pin names the host, not the pool: an unpooled create never
+            // lands on a dedicated host, a strict pooled one never leaves its pool.
+            pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }),
             deferCapacityReconcile: deferral,
           }, tx)
         : await schedule({
