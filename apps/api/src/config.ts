@@ -593,6 +593,32 @@ export const REGISTRY: Record<string, CfgDef> = {
   // start clean (opencode boots with a real endpoint → calm). Raise above
   // 0 only if you want pre-warmed spares back (and have fixed the idle-CPU cost).
   'warmpool.spare_multiplier': { type: 'number', default: 0, min: 0, max: 8, category: 'overcommit', description: 'Warm-pool idle-spare target multiplier. 0 = no running spares (on-demand restore from the snapshot template). >0 = floor(cfg.size × this) pre-warmed spares.' },
+  // Spread the continuous-backup wave so background byte-movers stop pinning a
+  // host out of its command long-poll. claimDueBackups() fills every host to
+  // BACKUP_INFLIGHT_PER_HOST (archiveGate's capacity) in a SINGLE cycle, and
+  // each row it enqueues calls wakeHost(), so a cohort coming due together yanks
+  // a host out of its /commands/poll wait several times in one 10s tick — the
+  // exact window a committing create misses and then waits a poll fallback.
+  // Measured on prod 2026-10-14: the backup cohorts self-synchronise (finish
+  // together → free slots together → refill together), producing enqueue bursts
+  // up to 19-20 in one cycle and all five hosts >=3 backups in-flight for 70 of
+  // 361 minutes.
+  //
+  // > 0 caps how many NEW backup claims a host takes per reconciler cycle, so a
+  // burst drains over several ticks instead of one. It is a TIMING reshaper,
+  // never a skip: a due box not claimed this cycle stays due and is claimed next
+  // cycle. It cannot reduce backup throughput in steady state — the binding
+  // constraint is the host's archiveGate drain rate (~0.8 backups/min/host at
+  // the measured 188s mean), and any cap >= 1 permits 6+/min/host of new claims,
+  // ~8x that — so a freed slot is always refilled within a cycle or two (bounded
+  // lag of seconds against a 60-min interval). It only bites when MANY slots
+  // free inside one tick, which is precisely the synchronised burst it exists to
+  // break; once broken, slots free singly and the cap never engages.
+  //
+  // 0 = DISABLED (current behaviour: fill to capacity in one cycle). Fail-safe
+  // default so this ships dark and is tuned live on prod (where the wave
+  // reproduces) with no redeploy. Max 64 is a guard, not a target.
+  'backup.max_new_claims_per_host_per_cycle': { type: 'number', default: 0, min: 0, max: 64, category: 'overcommit', description: 'Spread the continuous-backup wave: cap NEW sandbox.backup claims per host per reconciler cycle so a cohort drains over several ticks instead of waking a host out of its command long-poll all at once. 0 = disabled (fill archiveGate capacity in one cycle, current behaviour). Pure timing reshaper — never skips a due backup, cannot reduce steady-state throughput (claim rate stays far above the host drain rate), lag bounded to a few cycles.' },
   // On-demand restore_clone is FAST (~1.7s) but DISABLED by default: CH v52's
   // virtio-net device intermittently fails to drain the host tap into the guest
   // RX ring after a MEMORY RESTORE — ~35% of inbound proxy connections hang ~6s
@@ -953,6 +979,7 @@ export const K = {
   TEMPLATE_HOT_HOURS: 'overcommit.template_hot_hours',
   PEER_REPLICA_FANOUT: 'storage.peer_replica_fanout',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
+  BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
