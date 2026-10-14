@@ -10,6 +10,9 @@
   lost or deleted sandbox it raises `PlatinumError` (code `terminal_state`) with the
   server's error message. `start(wait_for_running=True)` and
   `stop(wait_for_stopped=True)` behave the same way. Same on `AsyncSandbox`.
+- A waited create/start/stop (and `wait_state`) is bounded by its timeout in total:
+  each poll's request timeout is the time left, and on `AsyncSandbox` the poll is
+  cancelled at the deadline.
 
 ### Added
 - `sandbox.expose(port, protocol="tcp")` publishes a raw TCP port (a game server,

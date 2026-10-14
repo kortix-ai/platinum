@@ -456,6 +456,63 @@ describe('waited lifecycle calls outlive the server 60 s hold', () => {
     } finally { r.restore(); }
   });
 
+  // Real time, no fake clock: these assert that the wait stops promptly.
+  test('signal aborted after the POST → rejects at once, never polls into a running sandbox', async () => {
+    const ac = new AbortController();
+    const { dn, calls } = client((c) => {
+      if (c.method === 'POST') { ac.abort(); return json(201, { id: 'sbx_1', state: 'provisioning', host_id: 'h' }); }
+      return json(200, { id: 'sbx_1', state: 'running', name: null, hostId: 'h' });
+    });
+    const err = await dn.sandboxes.create({ template: 't' }, { waitForRunning: true, waitTimeoutMs: 10_000, signal: ac.signal })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumConnectionError);
+    expect(err.message).toContain('aborted');
+    expect(calls.map((c) => c.method)).toEqual(['POST']);
+  });
+
+  test('signal aborted mid-poll → rejects promptly even if the transport ignores the abort', async () => {
+    const ac = new AbortController();
+    let gets = 0;
+    const { dn } = client(async (c) => {
+      if (c.method === 'POST') return json(201, { id: 'sbx_1', state: 'provisioning', host_id: 'h' });
+      gets++;
+      if (gets === 1) setTimeout(() => ac.abort(), 10);
+      await new Promise((r) => setTimeout(r, 500));          // never looks at its signal
+      return json(200, { id: 'sbx_1', state: 'running', name: null, hostId: 'h' });
+    });
+    const t0 = Date.now();
+    const err = await dn.sandboxes.create({ template: 't' }, { waitForRunning: true, waitTimeoutMs: 10_000, signal: ac.signal })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumConnectionError);
+    expect(Date.now() - t0).toBeLessThan(300);
+    expect(gets).toBe(1);
+  });
+
+  test('a slow poll cannot overrun waitTimeoutMs → PlatinumTimeoutError near the deadline', async () => {
+    const { dn, calls } = client(async (c) => {
+      if (c.method === 'POST') return json(201, { id: 'sbx_1', state: 'provisioning', host_id: 'h' });
+      await new Promise((r) => setTimeout(r, 300));          // answers `running`, but too late
+      return json(200, { id: 'sbx_1', state: 'running', name: null, hostId: 'h' });
+    });
+    const t0 = Date.now();
+    const err = await dn.sandboxes.create({ template: 't' }, { waitForRunning: true, waitTimeoutMs: 40 }).catch((e) => e);
+    const elapsed = Date.now() - t0;
+    expect(err).toBeInstanceOf(PlatinumTimeoutError);
+    expect(err.message).toContain('provisioning');
+    expect(elapsed).toBeLessThan(200);
+    expect(calls.map((c) => c.method)).toEqual(['POST', 'GET']);
+  });
+
+  test('POST already used the whole budget → times out without another poll', async () => {
+    const r = rig([{ state: 'starting', ms: 30_000 }]);
+    try {
+      const err = await new Sandbox(r.dn, 'sbx_1').start({ waitForRunning: true, waitTimeoutMs: 30_000 }).catch((e) => e);
+      expect(err).toBeInstanceOf(PlatinumTimeoutError);
+      expect(err.message).toContain('starting');
+      expect(r.calls.map((c) => c.method)).toEqual(['POST']);
+    } finally { r.restore(); }
+  });
+
   test('start({ waitForRunning }) has the same continuation', async () => {
     const r = rig([{ state: 'starting', ms: 60_000 }, { state: 'running', ms: 10_000 }]);
     try {

@@ -1121,7 +1121,9 @@ export class Platinum {
         exposed: created.exposed,
       });
       if (wait && created.state !== 'running') {
-        await sbx.waitState('running', { timeoutMs: waitMs - (Date.now() - startedAt), intervalMs: WAIT_CONTINUE_INTERVAL_MS });
+        await sbx._waitUntil('running', startedAt + waitMs, {
+          intervalMs: WAIT_CONTINUE_INTERVAL_MS, signal: opts?.signal, last: created,
+        });
       }
       return sbx;
     },
@@ -1465,26 +1467,76 @@ export class Sandbox {
 
   /** Block until the sandbox reaches `target` (e.g. 'stopped' after .stop()
    *  or .pause()). Throws PlatinumError on a terminal failure state and
-   *  PlatinumTimeoutError when the deadline expires. Always polls at least
+   *  PlatinumTimeoutError when the deadline expires. The whole wait — each
+   *  poll's request included — is bounded by `timeoutMs`; an aborted `signal`
+   *  rejects at once with PlatinumConnectionError. Always polls at least
    *  once, even with timeoutMs <= 0. */
-  async waitState(target: SandboxState['state'] | 'paused', opts?: { timeoutMs?: number; intervalMs?: number }): Promise<SandboxState> {
+  async waitState(
+    target: SandboxState['state'] | 'paused',
+    opts?: { timeoutMs?: number; intervalMs?: number; signal?: AbortSignal },
+  ): Promise<SandboxState> {
+    return this._waitUntil(target, Date.now() + (opts?.timeoutMs ?? 30_000), {
+      intervalMs: opts?.intervalMs, signal: opts?.signal, pollPastDeadline: true,
+    });
+  }
+
+  /** The poll loop behind waitState and the waited lifecycle calls. Every GET
+   *  is cut at `deadline` (its client timeout is the time left) and by
+   *  `signal`, so neither a slow poll nor a caller abort lets the wait run on.
+   *  `pollPastDeadline` keeps waitState's "polls at least once" contract; the
+   *  lifecycle continuations pass false (the server already held the POST for
+   *  the budget) and seed `last` with the POST's state.
+   *  @internal */
+  async _waitUntil(
+    target: SandboxState['state'] | 'paused',
+    deadline: number,
+    opts: { intervalMs?: number; signal?: AbortSignal; pollPastDeadline?: boolean; last?: { state: string } },
+  ): Promise<SandboxState> {
     // A paused sandbox is reported as `stopped` (pause is an alias for stop).
     if (target === 'paused') target = 'stopped';
-    const timeoutMs = opts?.timeoutMs ?? 30_000;
-    const intervalMs = opts?.intervalMs ?? 250;
-    const deadline = Date.now() + timeoutMs;
-    let last: SandboxState;
-    do {
-      last = await this.refresh();
-      if (last.state === target) return last;
-      if (last.state.startsWith('failed') || last.state === 'lost' || last.state === 'deleted') {
-        const detail = last.errorMessage ? `: ${last.errorMessage}` : '';
-        throw new PlatinumError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}${detail}`, 'terminal_state');
+    const intervalMs = opts.intervalMs ?? 250;
+    const signal = opts.signal;
+    let last: { state: string } | undefined = opts.last;
+    const aborted = (cause?: unknown) =>
+      new PlatinumConnectionError(undefined, `sandbox ${this.id}: wait for ${target} aborted by caller`, cause ?? signal?.reason);
+    const timeout = () =>
+      new PlatinumTimeoutError(last, `sandbox ${this.id}: timeout waiting for ${target} (last: ${last?.state ?? 'unknown'})`);
+    let first = true;
+    for (;;) {
+      if (signal?.aborted) throw aborted();
+      const left = deadline - Date.now();
+      if (left <= 0 && !(first && opts.pollPastDeadline)) throw timeout();
+      first = false;
+      let s: SandboxState;
+      try {
+        // Raced, not just timed out: the request's own timer and the caller
+        // signal abort fetch, but a transport that ignores its signal must
+        // still not stretch the wait past `deadline` or an abort.
+        s = await raceDeadline(
+          this.client.request<SandboxState>('GET', `/v1/sandboxes/${resourceIdSegment(this.id, 'sandbox id')}`, undefined, {
+            timeoutMs: left > 0 ? Math.min(left, this.client.timeoutMs) : this.client.timeoutMs,
+            signal,
+          }),
+          left > 0 ? left : undefined,
+          signal,
+        );
+      } catch (e) {
+        if (signal?.aborted) throw aborted(e);
+        // The poll was cut because the wait's budget ran out.
+        if ((e === DEADLINE || e instanceof PlatinumTimeoutError) && Date.now() >= deadline) throw timeout();
+        throw e;
       }
-      if (Date.now() + intervalMs >= deadline) break;
-      await sleep(intervalMs);
-    } while (Date.now() < deadline);
-    throw new PlatinumTimeoutError(last, `sandbox ${this.id}: timeout waiting for ${target} (last: ${last.state})`);
+      this.hostId = s.hostId;
+      this.name = s.name ?? null;
+      last = s;
+      if (s.state === target) return s;
+      if (s.state.startsWith('failed') || s.state === 'lost' || s.state === 'deleted') {
+        const detail = s.errorMessage ? `: ${s.errorMessage}` : '';
+        throw new PlatinumError(0, s, `sandbox ${this.id} entered terminal state: ${s.state}${detail}`, 'terminal_state');
+      }
+      if (Date.now() + intervalMs >= deadline) throw timeout();
+      if (!(await abortableSleep(intervalMs, signal))) throw aborted();
+    }
   }
 
   async delete(): Promise<void> { await this.client.sandboxes.delete(this.id); }
@@ -1568,7 +1620,7 @@ export class Sandbox {
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
     if (!wait || r?.state === 'stopped') return r;
-    const s = await this.waitState('stopped', { timeoutMs: waitMs - (Date.now() - startedAt), intervalMs: WAIT_CONTINUE_INTERVAL_MS });
+    const s = await this._waitUntil('stopped', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, last: r });
     return { ...r, id: s.id ?? this.id, state: s.state };
   }
 
@@ -1585,7 +1637,7 @@ export class Sandbox {
       timeoutMs: wait ? waitMs + 30_000 : undefined,
     });
     if (!wait || r?.state === 'running') return r;
-    const s = await this.waitState('running', { timeoutMs: waitMs - (Date.now() - startedAt), intervalMs: WAIT_CONTINUE_INTERVAL_MS });
+    const s = await this._waitUntil('running', startedAt + waitMs, { intervalMs: WAIT_CONTINUE_INTERVAL_MS, last: r });
     return { ...r, id: s.id ?? this.id, state: s.state, host_id: s.hostId ?? r?.host_id };
   }
 
@@ -2020,6 +2072,38 @@ export class Sandbox {
 // ───────────────────────── helpers ─────────────────────────
 
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
+
+const DEADLINE = Symbol('deadline');
+
+/** Settle with `p`, or reject with DEADLINE after `ms` (if given) or with the
+ *  signal's reason once it aborts — whichever comes first. A late rejection of
+ *  `p` is swallowed so it never surfaces as unhandled. */
+function raceDeadline<T>(p: Promise<T>, ms: number | undefined, signal?: AbortSignal): Promise<T> {
+  if (ms === undefined && !signal) return p;
+  return new Promise<T>((resolve, reject) => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => { done(); reject(signal?.reason); };
+    const done = () => { if (t) clearTimeout(t); signal?.removeEventListener('abort', onAbort); };
+    p.then((v) => { done(); resolve(v); }, (e) => { done(); reject(e); });
+    if (ms !== undefined) t = setTimeout(() => { done(); reject(DEADLINE); }, ms);
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+/** Sleep `ms`, cut short by `signal`: resolves true after the full sleep,
+ *  false as soon as the signal aborts. */
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (!signal) return sleep(ms).then(() => true);
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(t); resolve(false); };
+    const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(true); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 // Poll cadence once a server-side wait (`?wait_for_state=`, capped at 60 s by
 // the API) has returned before the target state. Polls GET rather than

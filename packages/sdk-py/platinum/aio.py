@@ -71,9 +71,9 @@ from . import (
     # waited lifecycle calls — one definition of the continuation past the
     # server's 60s hold, shared with the sync client.
     _WAIT_CONTINUE_INTERVAL,
+    _poll_timeout,
     _settled,
     _terminal_message,
-    _wait_remaining,
     _wait_timeout_message,
 )
 
@@ -287,8 +287,8 @@ class _AsyncSandboxes:
         sbx = AsyncSandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
                            host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
         if query is not None and r.get("state") != "running":
-            await sbx.wait_state("running", timeout=_wait_remaining(effective_wait, started),
-                                 interval=_WAIT_CONTINUE_INTERVAL)
+            await sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                  poll_past_deadline=False, last=r)
         return sbx
 
     async def get(self, sandbox_id: str) -> dict[str, Any]:
@@ -599,19 +599,45 @@ class AsyncSandbox:
         return await self.wait_state("running", timeout=timeout, interval=interval)
 
     async def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
+        """Async twin of ``Sandbox.wait_state``. Each poll is bounded by the
+        time left (and cancelled at the deadline), so the whole wait is bounded
+        by ``timeout``; cancelling the awaiting task stops it at once."""
+        return await self._wait_until(target, time.time() + timeout, interval)
+
+    async def _wait_until(self, target: str, deadline: float, interval: float, *,
+                          poll_past_deadline: bool = True,
+                          last: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """See ``Sandbox._wait_until``."""
         if target == "paused":
             target = "stopped"  # a paused sandbox is reported as stopped
-        deadline = time.time() + timeout
+        path = f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}"
+        first = True
         while True:
-            last = await self.refresh()
-            st = last.get("state")
+            left = deadline - time.time()
+            if left <= 0 and not (first and poll_past_deadline):
+                break
+            first = False
+            poll = self._c.request("GET", path, timeout=_poll_timeout(self._c._http, left))
+            try:
+                # wait_for hard-cancels the poll at the deadline even if the
+                # transport would not time out on its own.
+                s = cast("dict[str, Any]", await (asyncio.wait_for(poll, left) if left > 0 else poll))
+            except (PlatinumTimeoutError, asyncio.TimeoutError):
+                if time.time() >= deadline:
+                    break  # the poll was cut because the budget ran out
+                raise
+            self.host_id = s.get("hostId", self.host_id)
+            self.name = s.get("name")
+            last = s
+            st = s.get("state")
             if st == target:
-                return last
+                return s
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, _terminal_message(self.id, last), "terminal_state")
+                raise PlatinumError(0, s, _terminal_message(self.id, s), "terminal_state")
             if time.time() + interval >= deadline:
                 break
             await asyncio.sleep(interval)
+        last = last or {}
         raise PlatinumTimeoutError(last, _wait_timeout_message(self.id, target, last))
 
     async def delete(self) -> None:
@@ -646,7 +672,8 @@ class AsyncSandbox:
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
             return r
-        s = await self.wait_state("stopped", timeout=_wait_remaining(wait_ms, started), interval=_WAIT_CONTINUE_INTERVAL)
+        s = await self._wait_until("stopped", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                   poll_past_deadline=False, last=r)
         return _settled(r, s, self.id)
 
     async def start(self, wait_for_running: bool = False,
@@ -660,7 +687,8 @@ class AsyncSandbox:
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "running"):
             return r
-        s = await self.wait_state("running", timeout=_wait_remaining(wait_ms, started), interval=_WAIT_CONTINUE_INTERVAL)
+        s = await self._wait_until("running", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                                   poll_past_deadline=False, last=r)
         return _settled(r, s, self.id)
 
     async def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,

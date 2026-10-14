@@ -592,7 +592,8 @@ class _Sandboxes:
         sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
                       host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
         if query is not None and r.get("state") != "running":
-            sbx.wait_state("running", timeout=_wait_remaining(effective_wait, started), interval=_WAIT_CONTINUE_INTERVAL)
+            sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                            poll_past_deadline=False, last=r)
         return sbx
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
@@ -1129,9 +1130,14 @@ class _Health:
 _WAIT_CONTINUE_INTERVAL = 1.0
 
 
-def _wait_remaining(wait_ms: int, started: float) -> float:
-    """Seconds left of a ``wait_timeout_ms`` budget that began at ``started``."""
-    return wait_ms / 1000.0 - (time.time() - started)
+def _poll_timeout(http: Any, left: float) -> Optional[float]:
+    """Per-request timeout for one wait poll: the time left of the wait's
+    budget, never longer than the client's own timeout. ``None`` (the client
+    default) for the single poll a non-positive budget still gets."""
+    if left <= 0:
+        return None
+    cur = getattr(getattr(http, "timeout", None), "read", None)
+    return left if cur is None else min(left, cur)
 
 
 def _terminal_message(sandbox_id: str, last: dict[str, Any]) -> str:
@@ -1198,20 +1204,45 @@ class Sandbox:
     def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
         """Block until the sandbox reaches ``target`` (e.g. 'stopped' after
         .stop()/.pause()). Raises PlatinumError on a terminal failure state and
-        PlatinumTimeoutError on deadline. Always polls at least once."""
+        PlatinumTimeoutError on deadline. Each poll's request timeout is the
+        time left, so a slow poll cannot stretch the wait past ``timeout``.
+        Always polls at least once."""
+        return self._wait_until(target, time.time() + timeout, interval)
+
+    def _wait_until(self, target: str, deadline: float, interval: float, *,
+                    poll_past_deadline: bool = True,
+                    last: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """The poll loop behind wait_state and the waited lifecycle calls.
+        ``poll_past_deadline=False`` (lifecycle continuations: the server
+        already held the POST for the budget) raises without polling once the
+        deadline has passed; ``last`` seeds the error with the POST's state."""
         if target == "paused":
             target = "stopped"  # a paused sandbox is reported as stopped
-        deadline = time.time() + timeout
+        path = f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}"
+        first = True
         while True:
-            last = self.refresh()
-            st = last.get("state")
+            left = deadline - time.time()
+            if left <= 0 and not (first and poll_past_deadline):
+                break
+            first = False
+            try:
+                s = cast("dict[str, Any]", self._c.request("GET", path, timeout=_poll_timeout(self._c._http, left)))
+            except PlatinumTimeoutError:
+                if time.time() >= deadline:
+                    break  # the poll was cut because the budget ran out
+                raise
+            self.host_id = s.get("hostId", self.host_id)
+            self.name = s.get("name")
+            last = s
+            st = s.get("state")
             if st == target:
-                return last
+                return s
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, _terminal_message(self.id, last), "terminal_state")
+                raise PlatinumError(0, s, _terminal_message(self.id, s), "terminal_state")
             if time.time() + interval >= deadline:
                 break
             time.sleep(interval)
+        last = last or {}
         raise PlatinumTimeoutError(last, _wait_timeout_message(self.id, target, last))
 
     def delete(self) -> None:
@@ -1295,7 +1326,8 @@ class Sandbox:
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
             return r
-        s = self.wait_state("stopped", timeout=_wait_remaining(wait_ms, started), interval=_WAIT_CONTINUE_INTERVAL)
+        s = self._wait_until("stopped", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                             poll_past_deadline=False, last=r)
         return _settled(r, s, self.id)
 
     def start(self, wait_for_running: bool = False,
@@ -1313,7 +1345,8 @@ class Sandbox:
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "running"):
             return r
-        s = self.wait_state("running", timeout=_wait_remaining(wait_ms, started), interval=_WAIT_CONTINUE_INTERVAL)
+        s = self._wait_until("running", started + wait_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                             poll_past_deadline=False, last=r)
         return _settled(r, s, self.id)
 
     def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,

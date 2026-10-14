@@ -10,6 +10,11 @@
   lost or deleted sandbox it throws `PlatinumError` (`code: 'terminal_state'`) with the
   server's error message. `sandbox.start({ waitForRunning })` and
   `sandbox.stop({ waitForStopped })` behave the same way.
+- A waited create/start/stop is bounded by `waitTimeoutMs` in total: each follow-up
+  poll is cut at the deadline, so a slow GET cannot stretch the wait past it. The
+  `signal` passed to `create` now also stops the follow-up polling (it rejects with
+  `PlatinumConnectionError`) instead of resolving once the sandbox is running.
+  `waitState` accepts a `signal` too.
 
 ### Added
 - `sandbox.expose(port, { protocol: 'tcp' })` publishes a raw TCP port (a game
