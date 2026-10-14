@@ -46,3 +46,22 @@ export function guestKernelGate(guestKernel: string | null | undefined): SQL {
   if (!k) return sql`TRUE`;
   return sql`(${hosts.guestKernel} IS NULL OR ${hosts.guestKernel} = ${k})`;
 }
+
+/**
+ * The same rule as guestKernelGate(), for a host already in hand: placement
+ * code that picks a target from a list it fetched itself (drain, rebalance,
+ * /migrate, peer replicas) instead of through schedule().
+ */
+export function guestKernelCompatible(templateKernel: string | null | undefined, hostKernel: string | null | undefined): boolean {
+  const k = normalizeGuestKernel(templateKernel);
+  const h = normalizeGuestKernel(hostKernel);
+  return !k || !h || h === k;
+}
+
+/**
+ * The same rule as guestKernelGate(), as a join predicate between aliased host
+ * and template kernel columns, for raw-SQL target choice (template prewarm).
+ */
+export function guestKernelMatchSql(hostKernel: SQL, templateKernel: SQL): SQL {
+  return sql`(${templateKernel} IS NULL OR ${hostKernel} IS NULL OR ${hostKernel} = ${templateKernel})`;
+}

@@ -43,6 +43,7 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
@@ -2670,11 +2671,13 @@ const rebalanceFailedUntil = new Map<string, number>();
  * See the selection notes in rebalanceFleet; exported so the filter runs
  * against real Postgres in rebalance.int.test.ts.
  */
-export async function rebalanceCandidates(sourceHostId: string, limit: number, skipIds: string[] = []): Promise<Array<{ id: string; internal_ip: string | null }>> {
+export async function rebalanceCandidates(sourceHostId: string, limit: number, skipIds: string[] = []): Promise<Array<{ id: string; internal_ip: string | null; guest_kernel: string | null }>> {
   const { REBALANCE_ARCHIVE_HORIZON_HOURS } = await import('./rebalance');
   const skipArr = `{${skipIds.join(',')}}`;
   return await db.execute(sql`
-    SELECT id, internal_ip FROM ${sandboxes}
+    SELECT id, internal_ip,
+           (SELECT t.guest_kernel FROM templates t WHERE t.id = ${sandboxes}.template_id) AS guest_kernel
+      FROM ${sandboxes}
      WHERE host_id = ${sourceHostId} AND state = 'stopped' AND deleted_at IS NULL
        AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
        AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -2760,7 +2763,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // fullest host fell out of the plan the moment it crossed 90% and only an
   // operator drain could move its stopped sandboxes (prod node-5, 2026-09-16).
   const rows = await db.execute(sql`
-    SELECT h.id, h.public_ip, h.family, h.region,
+    SELECT h.id, h.public_ip, h.family, h.region, h.guest_kernel,
            COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
                         / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
            ((h.metadata->>'cordoned') = 'true' AND (h.metadata->>'cordonReason') = 'disk_pressure') AS disk_cordoned
@@ -2776,6 +2779,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
     { force: opts.force, inEpisode },
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
+  const hostKernel = new Map<string, string | null>(rows.map((h) => [h.id as string, h.guest_kernel ?? null]));
 
   // Backing off from a source whose movable rows were ALL guest-IP-blocked last
   // cycle — skip the expensive movable-fetch + per-candidate IP probes rather
@@ -2851,8 +2855,15 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
       // stopped rows while the source kept filling (prod 2026-09-18: node-1 at
       // 67%, 1,608 skips of 8 rows in 45 min, all naming the one emptiest host,
       // moved=0). The drain pass already falls back this way (guestIpPlacement.ts).
+      // Only a relief target that boots the template's guest kernel (guestKernel.ts).
+      const receivers = plan.receivers.filter((h) => guestKernelCompatible(s.guest_kernel, hostKernel.get(h.id)));
+      if (!receivers.length) {
+        blocked++;
+        console.log(`[reconciler] rebalance: ${s.id} skipped — no relief target has guest kernel ${s.guest_kernel}`);
+        continue;
+      }
       const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
-      const pick = pickTargetAvoidingGuestIp(plan.receivers, holders);
+      const pick = pickTargetAvoidingGuestIp(receivers, holders);
       if (!pick || holders.includes(pick.target.id)) {
         // Every relief target claims the address. Moving a STOPPED sandbox onto
         // one would only relocate the resume bounce, so leave it for a cycle
@@ -3690,7 +3701,9 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Only evacuate stopped sandboxes that ACTUALLY have a cross-host snapshot in
     // S3 (rootfs + mem refs) — the rest were just archived above.
     const stopped = await db.execute(sql`
-      SELECT id, internal_ip FROM ${sandboxes}
+      SELECT id, internal_ip,
+             (SELECT t.guest_kernel FROM templates t WHERE t.id = ${sandboxes}.template_id) AS guest_kernel
+        FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -3701,10 +3714,17 @@ export async function reconcileDrainingHosts(): Promise<void> {
         // The stop-snap carries the guest IP: a target that already claims it
         // refuses the resume and the user's start bounces (guestIpPlacement.ts).
         // Prefer the least-loaded target that does not hold it.
+        // Only a target that boots the template's guest kernel (guestKernel.ts):
+        // the stop-snap's rootfs carries that kernel's modules and no other.
+        const kernelTargets = targets.filter((h) => guestKernelCompatible(s.guest_kernel, h.guestKernel));
+        if (!kernelTargets.length) {
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} has no target with guest kernel ${s.guest_kernel} — leaving it`);
+          continue;
+        }
         const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
-        const pick = pickTargetAvoidingGuestIp(targets, holders)!;
+        const pick = pickTargetAvoidingGuestIp(kernelTargets, holders)!;
         if (pick.avoided) {
-          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${targets[0].id} — target ${pick.target.id} instead`);
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${kernelTargets[0].id} — target ${pick.target.id} instead`);
         }
         await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
         // moved off the draining host → the maintenance notice is fulfilled.
@@ -3881,6 +3901,13 @@ export async function restorePhantomReaped(): Promise<void> {
       }
     }
     const { schedule } = await import('./scheduler');
+    // The template first: its guest kernel bounds the hosts this can go to.
+    const { templates: tpl } = await import('./db/schema');
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
@@ -3888,15 +3915,11 @@ export async function restorePhantomReaped(): Promise<void> {
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
+      // The backup's rootfs carries the template's guest-kernel modules.
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) {
       console.warn(`[reconciler] phantom-restore ${sbxId}: no capacity — will retry`);
-      continue;
-    }
-    const { templates: tpl } = await import('./db/schema');
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) {
-      console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
     let claimed = false;
@@ -4003,6 +4026,12 @@ export async function recreateHostManagedReaped(): Promise<void> {
 
   for (const row of rows) {
     const sbxId = row.id as string;
+    // The template first: its guest kernel bounds the hosts this can go to.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     // Re-place onto a host that can RUN this runtime, not merely fit it — the
     // runner-kind gate is what keeps a cell off a host with no isolate runner.
@@ -4011,15 +4040,10 @@ export async function recreateHostManagedReaped(): Promise<void> {
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) {
       console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime} — will retry`);
-      continue;
-    }
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
     try {
@@ -5029,6 +5053,8 @@ export async function reconcileRestoringFailures(): Promise<void> {
     }
 
     // Pick a fresh host. Skip if none available; we'll try next cycle.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
@@ -5037,10 +5063,10 @@ export async function reconcileRestoringFailures(): Promise<void> {
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
+      // Only a host that boots the template's guest kernel (guestKernel.ts).
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) continue;
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) continue;
     const prevHostId = row.host_id;
     // Atomic: release old capacity, retarget the row, enqueue the new cmd.
     // If anything throws, the tx rolls back so we don't end up with split
@@ -5206,6 +5232,8 @@ export async function reconcileFailedColdBoots(): Promise<void> {
     }
 
     // Pick a host that hasn't already failed this boot.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
@@ -5214,10 +5242,11 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
+      // A cold boot from the template: only a host that boots its guest kernel
+      // (guestKernel.ts). With none free the row stays failed-start.
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) continue; // no other host free this cycle — try again next cycle
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) continue;
     const prevHostId = row.host_id;
     try {
       await db.transaction(async (tx) => {
@@ -5997,6 +6026,12 @@ export async function restoreLostStopSnap(): Promise<void> {
       continue;
     }
 
+    // The template first: its guest kernel bounds the hosts this can go to.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
@@ -6004,14 +6039,10 @@ export async function restoreLostStopSnap(): Promise<void> {
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) {
       console.warn(`[reconciler] lost stop-snap ${sbxId}: no capacity — will retry`);
-      continue;
-    }
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) {
-      console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
     let claimed = false;
@@ -6203,6 +6234,13 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
+      // The template first: its guest kernel bounds the hosts this can go to.
+      const { templates: tpl } = await import('./db/schema');
+      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+      if (!tplRow) {
+        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
+        continue;
+      }
       const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
       const sched = await schedule({
         cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
@@ -6212,16 +6250,11 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // region-local, so a cross-region restore 404s).
         region: normalizeToPublicRegion(row.region) ?? undefined,
         minSecretPolicyV,
+        // The backup's rootfs carries the template's guest-kernel modules.
+        guestKernel: tplRow.guestKernel,
       });
       if (!sched) {
         console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
-        continue;
-      }
-      const { templates: tpl } = await import('./db/schema');
-      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-      if (!tplRow) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
         continue;
       }
       // Retarget the sandbox and the restore command as one commit.

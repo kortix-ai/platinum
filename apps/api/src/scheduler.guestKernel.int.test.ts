@@ -13,10 +13,11 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
-import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeTemplate } from './test/factories';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { schedule, scheduleOnHost, templateLocalityFor } from './scheduler';
 import { hostsRoute } from './api/hosts';
-import { normalizeGuestKernel } from './guestKernel';
+import { guestKernelCompatible, normalizeGuestKernel } from './guestKernel';
+import { migrateSandbox } from './migration';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '';
@@ -42,6 +43,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  if (templateIds.length) await pg`DELETE FROM sandboxes WHERE template_id = ANY(${templateIds})`.catch(() => {});
   if (hostIds.length) await pg`DELETE FROM host_commands WHERE host_id = ANY(${hostIds})`.catch(() => {});
   if (templateIds.length) await pg`DELETE FROM templates WHERE id = ANY(${templateIds})`.catch(() => {});
   if (hostIds.length) await pg`DELETE FROM hosts WHERE id = ANY(${hostIds})`.catch(() => {});
@@ -193,4 +195,29 @@ dbTest('a non-build completion does not rewrite the template guest kernel', asyn
   });
   expect(res.status).toBe(200);
   expect(await guestKernelOf('templates', tpl)).toBe('6.8.0-100-generic');
+});
+
+test('guestKernelCompatible is the same rule as the placement gate', () => {
+  expect(guestKernelCompatible('6.8.0-100-generic', '6.8.0-100-generic')).toBe(true);
+  expect(guestKernelCompatible('6.8.0-100-generic', '6.8.0-88-generic')).toBe(false);
+  // Unknown on either side is compatible (rollout).
+  expect(guestKernelCompatible('6.8.0-100-generic', null)).toBe(true);
+  expect(guestKernelCompatible(null, '6.8.0-88-generic')).toBe(true);
+  expect(guestKernelCompatible(undefined, undefined)).toBe(true);
+});
+
+// Drain, rebalance and /migrate pick their target themselves and hand it to
+// migrateSandbox, so it refuses a target that cannot boot the template.
+dbTest('a migration onto a host with another guest kernel is refused', async () => {
+  const src = await host('mig_src', '6.8.0-100-generic', 0);
+  const k88 = await host('mig_k88', '6.8.0-88-generic', 0);
+  await pg!`UPDATE hosts SET family = 'haswell-test-dc' WHERE id IN (${src}, ${k88})`;
+  const tpl = await makeTemplate(pg!, { state: 'ready' });
+  templateIds.push(tpl);
+  await pg!`UPDATE templates SET guest_kernel = '6.8.0-100-generic' WHERE id = ${tpl}`;
+  const sbx = await makeSandbox(pg!, { orgId: ORG, templateId: tpl, hostId: src }, { state: 'stopped' });
+  await expect(migrateSandbox(sbx, { targetHostId: k88, keepStopped: true })).rejects.toThrow(/guest-kernel migration refused/);
+  const [row] = await pg!`SELECT state, host_id FROM sandboxes WHERE id = ${sbx}`;
+  expect(row.state).toBe('stopped');
+  expect(row.host_id).toBe(src);
 });

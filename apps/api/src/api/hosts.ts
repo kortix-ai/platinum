@@ -61,7 +61,7 @@ import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgNumber, K } from '../config';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
-import { normalizeGuestKernel } from '../guestKernel';
+import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, onVolCommandComplete, failVolCommandsOfDeadAgent } from '../vol/hostApi';
 
@@ -4535,11 +4535,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           );
           return;
         }
-        const peers = await db.select({
+        // And only peers that boot the template's guest kernel: a replica on any
+        // other host can never be resumed there (guestKernel.ts).
+        const { templates } = await import('../db/schema');
+        const [tk] = await db.select({ guestKernel: templates.guestKernel })
+          .from(sandboxes).innerJoin(templates, eq(templates.id, sandboxes.templateId))
+          .where(eq(sandboxes.id, sbxId)).limit(1);
+        const peers = (await db.select({
           id: hostsTable.id,
           region: hostsTable.region,
           lastHeartbeat: hostsTable.lastHeartbeat,
           metadata: hostsTable.metadata,
+          guestKernel: hostsTable.guestKernel,
         })
           .from(hostsTable)
           .where(and(
@@ -4547,7 +4554,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             eq(hostsTable.region, src.region),
             ne(hostsTable.id, hostId),
             eq(hostsTable.state, 'ready'),
-          ));
+          ))).filter((p) => guestKernelCompatible(tk?.guestKernel, p.guestKernel));
         if (peers.length === 0) return; // single-host family; nothing to warm
         let expectedReplicaBytes = 0;
         for (const raw of [body.rootfsSizeBytes, body.memSizeBytes, body.sidecarSizeBytes]) {

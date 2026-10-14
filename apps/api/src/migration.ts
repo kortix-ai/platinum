@@ -14,11 +14,12 @@
 // passed `keep_stopped=true`.)
 
 import { db } from './db/client';
-import { sandboxes, hosts, hostCommands } from './db/schema';
+import { sandboxes, hosts, hostCommands, templates } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
+import { guestKernelCompatible } from './guestKernel';
 import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
@@ -304,6 +305,18 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   {
     const reason = migrationCompatReason(src, tgt);
     if (reason) throw new Error(reason);
+  }
+  // Guest-kernel gate, the one schedule() applies (guestKernel.ts): the rootfs
+  // carries its template's guest-kernel modules and boots on no other kernel.
+  if (sbx.templateId) {
+    const [t] = await db.select({ guestKernel: templates.guestKernel })
+      .from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+    if (!guestKernelCompatible(t?.guestKernel, tgt.guestKernel)) {
+      throw new Error(
+        `guest-kernel migration refused: this sandbox's template was built for guest kernel ${t?.guestKernel} ` +
+        `but target ${tgt.id} boots ${tgt.guestKernel}. Pick a target with guest kernel ${t?.guestKernel}.`,
+      );
+    }
   }
   const srcRoot = (src.metadata as any)?.dataRoot ?? '/var/platinum/data';
   const tgtRoot = (tgt.metadata as any)?.dataRoot ?? '/var/platinum/data';
