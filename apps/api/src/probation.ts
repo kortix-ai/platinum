@@ -336,8 +336,11 @@ async function startVerifications(): Promise<void> {
        AND (h.metadata->>'probationAttemptAt' IS NULL
             OR (h.metadata->>'probationAttemptAt')::timestamptz
                  < now() - ${sql.raw(`interval '${Math.round(RETRY_BACKOFF_MS / 1000)} seconds'`)})
-     ORDER BY h.last_heartbeat DESC
-     LIMIT ${MAX_PROBES_PER_PASS}`);
+     -- No LIMIT: the cap is on probes STARTED, below. A host with nothing it
+     -- can boot is blocked without spending an attempt, so it is never backed
+     -- off and would come first again every pass; capping candidates here let
+     -- two such hosts starve a bootable one forever.
+     ORDER BY h.last_heartbeat DESC`);
 
   if (!(candidates as any[]).length) return;
 
@@ -377,7 +380,9 @@ async function startVerifications(): Promise<void> {
               COALESCE(t.total_size_bytes, 9223372036854775807) ASC
      LIMIT 1`) as ProbeTemplate[];
 
+  let attempted = 0;
   for (const row of candidates as any[]) {
+    if (attempted >= MAX_PROBES_PER_PASS) break;
     const hostId = row.id as string;
     const tpl = chunked ?? await hostLocalTemplate(hostId, skip);
     if (!tpl) {
@@ -391,6 +396,7 @@ async function startVerifications(): Promise<void> {
          SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'probationBlocked' - 'probationBlockedAt')
                         || jsonb_build_object('probationAttemptAt', now()::text)
        WHERE id = ${hostId}`);
+    attempted++;
 
     // allowCordoned: this is the one caller permitted to place on a cordoned
     // host — proving the cordon can be lifted is its entire purpose.

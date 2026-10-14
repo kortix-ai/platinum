@@ -310,14 +310,17 @@ describe('a control plane with no chunked template', () => {
   const ABSENT = 'tpl_probation_prebaked_absent';
   const CHUNKED = 'tpl_probation_chunked';
   const OTHER_HOST = 'host_probation_nos3_other';
+  const BLOCKED_HOSTS = ['host_probation_nos3_blocked_0', 'host_probation_nos3_blocked_1'];
   const ALL = [PINNED, ELSEWHERE, PREBAKED, ABSENT, CHUNKED];
 
   const cleanup = async () => {
-    await pg!`DELETE FROM host_events WHERE host_id = ${HOST} AND kind = 'probation_blocked'`;
-    await pg!`DELETE FROM host_commands WHERE host_id IN (${HOST}, ${OTHER_HOST})`;
-    await pg!`DELETE FROM sandboxes WHERE host_id IN (${HOST}, ${OTHER_HOST})`;
+    const others = [OTHER_HOST, ...BLOCKED_HOSTS];
+    await pg!`DELETE FROM host_events WHERE host_id IN ${pg!([HOST, ...BLOCKED_HOSTS])}
+                                         AND kind = 'probation_blocked'`;
+    await pg!`DELETE FROM host_commands WHERE host_id IN ${pg!([HOST, ...others])}`;
+    await pg!`DELETE FROM sandboxes WHERE host_id IN ${pg!([HOST, ...others])}`;
     await pg!`DELETE FROM templates WHERE id IN ${pg!(ALL)}`;
-    await pg!`DELETE FROM hosts WHERE id = ${OTHER_HOST}`;
+    await pg!`DELETE FROM hosts WHERE id IN ${pg!(others)}`;
   };
   afterAll(async () => { if (pg) await cleanup(); });
 
@@ -460,6 +463,34 @@ describe('a control plane with no chunked template', () => {
     expect((await lastCreate())?.templateId).toBe(PINNED);
     const [after] = await pg!`SELECT metadata FROM hosts WHERE id = ${HOST}`;
     expect(after.metadata.probationBlocked).toBeUndefined();
+  });
+
+  // A blocked host spends no attempt, so it is never backed off. When the pass
+  // capped its CANDIDATES rather than the probes it started, two blocked hosts
+  // with fresher heartbeats filled the cap every pass and a host that could
+  // boot a probe was never reached.
+  dbTest('blocked hosts do not starve a bootable one', async () => {
+    if (!(await noForeignChunked())) return;
+    await setup();
+    await tpl(PINNED, 2, HOST);
+    await pg!`UPDATE hosts SET last_heartbeat = now() - interval '10 seconds' WHERE id = ${HOST}`;
+    for (const [i, id] of BLOCKED_HOSTS.entries()) {
+      await pg!`
+        INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
+                           disk_total_gb, cpu_allocated, ram_allocated_mb, disk_allocated_gb,
+                           last_heartbeat, created_at, metadata)
+        VALUES (${id}, ${DC}, 'tz', ${`203.0.113.${93 + i}`}, 'ready', 64, 131072, 2000, 0, 0, 0,
+                now(), now(), ${pg!.json({ cpu_used_pct: 5, ...cordonMeta('probation'), s3Configured: false } as any)})`;
+    }
+
+    const { verifyProbationHosts } = await import('./probation');
+    await verifyProbationHosts();
+
+    expect((await lastCreate())?.templateId).toBe(PINNED);
+    const blocked = await pg!`SELECT metadata FROM hosts WHERE id IN ${pg!(BLOCKED_HOSTS)}`;
+    expect(blocked.map((h) => h.metadata.probationBlocked)).toEqual([
+      expect.stringContaining('S3 is not configured'), expect.stringContaining('S3 is not configured'),
+    ]);
   });
 
   // The S3 path must not change: where a chunked template exists it is still
