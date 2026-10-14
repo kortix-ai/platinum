@@ -520,7 +520,8 @@ const HeartbeatBody = z.object({
   volV: z.number().int().min(0).max(1_000_000).optional(),
   // Lenient on purpose: a malformed value must never fail the whole beat (a
   // host that cannot beat is declared lost). It is only ever compared for equality.
-  volConfigFingerprint: z.string().max(128).optional(),
+  // host-agent sends null when volume S3 is unset (vol_daemon.go), so null must parse.
+  volConfigFingerprint: z.string().max(128).nullish(),
   volL1Bytes: z.number().min(0).optional(),
   // The L1 cache's limit and the bytes in read/write overlays; placement
   // counts both as committed disk (scheduler.ts diskOverProvisionGate).
