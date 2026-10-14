@@ -201,6 +201,32 @@ fi
 DEST="${1:-/var/platinum/data/templates/_kernel/vmlinux}"
 mkdir -p "$(dirname "$DEST")"
 
+BOOT_DIR="${PT_BOOT_DIR:-/boot}"
+HOST_KVER="${PT_HOST_KVER:-$(uname -r)}"
+# PT_GUEST_KVER pins the guest kernel this host must stage (the fleet's ONE guest
+# kernel — templates bake that kernel's modules and only boot on hosts that run
+# the same one). Unset = the historical default, this host's own kernel.
+WANT_KVER="${PT_GUEST_KVER:-}"
+
+# A guest kernel is only replaced on a host that runs no VM: a running guest does
+# not re-read the file, but a cold boot of anything built for the old kernel
+# would no longer find its modules. PT_GUEST_KERNEL_RESTAGE=1 overrides (the
+# operator has drained the host or accepts that).
+vms_running() {
+  command -v pgrep >/dev/null 2>&1 || return 1
+  pgrep -f '(^|/)cloud-hypervisor( |$)' >/dev/null 2>&1
+}
+
+# backup_stale <file> <label>: move <file> aside as <file>.stale-<label>-<ts>.
+# Never a delete: an operator can always put the old kernel back by hand.
+backup_stale() {
+  local f="$1" label="$2" bk
+  [ -e "$f" ] || return 0
+  bk="$f.stale-${label:-unknown}-$(date -u +%Y%m%dT%H%M%SZ)"
+  mv "$f" "$bk"
+  echo "  ↳ kept the previous file as $bk"
+}
+
 if [ -f "$DEST" ] && [ "$(stat -c%s "$DEST" 2>/dev/null || echo 0)" -gt 1000000 ]; then
   ls -la "$DEST"; echo "✓ vmlinux already present at $DEST"
   # Stage modules even when the vmlinux already exists — the host kernel may have
@@ -212,6 +238,13 @@ if [ -f "$DEST" ] && [ "$(stat -c%s "$DEST" 2>/dev/null || echo 0)" -gt 1000000 
   # no re-fetch and no change of kernel. Keep the bzImage beside it.
   if [ "$(head -c4 "$DEST" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
     BZ="$DEST.bzimage"
+    # A .bzimage left by an OLDER kernel is not this kernel's bzImage: converting
+    # it would silently swap the staged kernel for the old one. Keep only a
+    # .bzimage that reports the same version as the vmlinux it sits beside.
+    if [ -f "$BZ" ] && [ "$(pt_guest_kver "$BZ" || echo x)" != "$(pt_guest_kver "$DEST" || echo y)" ]; then
+      echo "  ↳ $BZ is a different kernel ($(pt_guest_kver "$BZ" || echo unreadable)) than $DEST ($(pt_guest_kver "$DEST" || echo unreadable))"
+      backup_stale "$BZ" "$(pt_guest_kver "$BZ" || echo unreadable)"
+    fi
     [ -f "$BZ" ] || cp -p "$DEST" "$BZ"
     if pt_vmlinux_to_elf "$BZ" "$DEST.elf.new" && \
        [ "$(pt_guest_kver "$DEST.elf.new" || echo x)" = "$(pt_guest_kver "$BZ" || echo y)" ]; then
@@ -223,12 +256,39 @@ if [ -f "$DEST" ] && [ "$(stat -c%s "$DEST" 2>/dev/null || echo 0)" -gt 1000000 
     fi
   fi
   EXKVER="$(pt_guest_kver "$DEST" || true)"
-  if [ -n "$EXKVER" ]; then
-    ensure_guest_modules "$EXKVER" "$(dirname "$DEST")/modules"
+  # Keep the present kernel only if it is the one this host should run AND its
+  # complete module set can be staged. Either failing means the host-agent
+  # self-test can never pass (it gates `ready` on exactly that module set), so
+  # keeping the file is not conservative — it is a host stuck in 'verifying'
+  # forever, which a re-run of this script used to leave exactly as it was.
+  # (Rig 2026-10-14: a vmlinux left by an older install reported 7.0.0-15 while
+  # the host ran — and had staged modules for — 7.0.0-29; 7.0.0-15's modules
+  # were no longer in the archive.)
+  STALE=""
+  if [ -z "$EXKVER" ]; then
+    STALE="its kernel version cannot be read"
+  elif [ -n "$WANT_KVER" ] && [ "$EXKVER" != "$WANT_KVER" ]; then
+    STALE="it is $EXKVER but this host must stage the pinned guest kernel PT_GUEST_KVER=$WANT_KVER"
+  elif ! ensure_guest_modules "$EXKVER" "$(dirname "$DEST")/modules"; then
+    STALE="it is $EXKVER and no complete module set for $EXKVER can be staged on this host"
   else
-    echo "WARNING: could not read kernel version from $DEST — cannot verify guest modules are staged" >&2
+    exit 0
   fi
-  exit 0
+  REPL_KVER="${WANT_KVER:-$HOST_KVER}"
+  echo "▶ The staged vmlinux is stale: $STALE"
+  if [ -z "${KERNEL_URL:-}" ] && [ "$REPL_KVER" = "$EXKVER" ]; then
+    echo "ERROR: the replacement would be $REPL_KVER — the same kernel. Ship its modules (a complete $(dirname "$DEST")/modules-$EXKVER.tar.zst from a host that has them), or pin another guest kernel with PT_GUEST_KVER=<kver>." >&2
+    exit 1
+  fi
+  if vms_running && [ "${PT_GUEST_KERNEL_RESTAGE:-0}" != "1" ]; then
+    echo "ERROR: cloud-hypervisor VMs are running on this host; refusing to swap the guest kernel under them. Drain the host, or re-run with PT_GUEST_KERNEL_RESTAGE=1." >&2
+    exit 1
+  fi
+  echo "▶ Re-staging the guest kernel as ${KERNEL_URL:+KERNEL_URL }$REPL_KVER (the stale one is kept, not deleted)"
+  # Fall through to the fresh-stage path below with the replacement kernel. The
+  # stale files are moved aside only once the replacement is in hand, so a failed
+  # fetch never leaves the host with no kernel at all.
+  RESTAGE_OLD="${EXKVER:-unreadable}"
 fi
 
 # DEFAULT = the host's own kernel bzImage (/boot/vmlinuz-$(uname -r)). Why this and
@@ -242,10 +302,12 @@ fi
 #     kernel later drifts via apt upgrades. A mismatched module set bricks every VM.
 #   * It's literally what the prod/dev hosts run (stock Ubuntu kernel bzImage).
 # Override with KERNEL_URL=<url> to fetch a specific kernel. NOTE: a multi-host
-# fleet must pin ONE kernel version across all hosts (snapshot portability) — use
-# the two-arg mode `get-vmlinux.sh <kver> <dest>` (Ubuntu archive) on every host.
-KVER="$(uname -r)"
-SRC="/boot/vmlinuz-$KVER"
+# fleet must pin ONE kernel version across all hosts (snapshot portability, and a
+# template only boots on a host whose guest kernel matches the one it was built
+# with) — set PT_GUEST_KVER=<kver> on every host (or ship dist/vmlinux from the
+# control plane, which install.sh installs and pins).
+KVER="${WANT_KVER:-$HOST_KVER}"
+SRC="$BOOT_DIR/vmlinuz-$KVER"
 TMP="$DEST.tmp.$$"; trap 'rm -f "$TMP"' EXIT
 if [ -n "${KERNEL_URL:-}" ]; then
   echo "▶ Downloading vmlinux from KERNEL_URL → $DEST"
@@ -254,8 +316,18 @@ if [ -n "${KERNEL_URL:-}" ]; then
   [ "$(stat -c%s "$TMP" 2>/dev/null || echo 0)" -gt 1000000 ] \
     || { echo "ERROR: downloaded kernel implausibly small (<1MB) — bad URL?"; exit 1; }
 elif [ -r "$SRC" ]; then
-  echo "▶ Using host kernel $SRC (bzImage; CH-bootable; modules match $KVER)"
+  echo "▶ Using kernel $SRC (bzImage; CH-bootable; modules match $KVER)"
   cp "$SRC" "$TMP"
+elif [ -n "$WANT_KVER" ]; then
+  # The pinned guest kernel is not this host's own: take its bzImage from the
+  # Ubuntu archive (the same package the two-arg mode uses).
+  echo "▶ Downloading linux-image-unsigned-$KVER .deb (pinned guest kernel; this host runs $HOST_KVER)"
+  DEBDIR=$(mktemp -d)
+  ( cd "$DEBDIR" && apt-get download "linux-image-unsigned-$KVER" >/dev/null 2>&1 ) \
+    && dpkg-deb -x "$DEBDIR"/linux-image-unsigned-*.deb "$DEBDIR/x" \
+    && [ -s "$DEBDIR/x/boot/vmlinuz-$KVER" ] && cp "$DEBDIR/x/boot/vmlinuz-$KVER" "$TMP" \
+    || { rm -rf "$DEBDIR"; echo "ERROR: pinned guest kernel $KVER is neither at $SRC nor downloadable as linux-image-unsigned-$KVER — ship it from the control plane (dist/vmlinux + dist/modules-$KVER.tar.zst)"; exit 1; }
+  rm -rf "$DEBDIR"
 else
   echo "ERROR: $SRC not readable and no KERNEL_URL set — cannot source a guest kernel"; exit 1
 fi
@@ -264,6 +336,10 @@ if [ -n "${PT_VMLINUX_SHA256:-}" ]; then
   got=$(sha256sum "$TMP" | awk '{print $1}')
   [ "$got" = "$PT_VMLINUX_SHA256" ] || { echo "ERROR: vmlinux sha256 $got != pinned $PT_VMLINUX_SHA256"; exit 1; }
   echo "✓ sha256 matches pin"
+fi
+if [ -n "${RESTAGE_OLD:-}" ]; then
+  backup_stale "$DEST" "$RESTAGE_OLD"
+  backup_stale "$DEST.bzimage" "$(pt_guest_kver "$DEST.bzimage" || echo unreadable)"
 fi
 mv "$TMP" "$DEST"; trap - EXIT
 
@@ -293,6 +369,10 @@ fi
 # from $(uname -r), so trusting uname -r here would stage the wrong modules.
 VMKVER="$(pt_guest_kver "$DEST" || true)"
 [ -n "$VMKVER" ] || VMKVER="$KVER"
+if [ -n "$WANT_KVER" ] && [ "$VMKVER" != "$WANT_KVER" ]; then
+  echo "ERROR: staged kernel reports $VMKVER but PT_GUEST_KVER pins $WANT_KVER" >&2
+  exit 1
+fi
 ensure_guest_modules "$VMKVER" "$(dirname "$DEST")/modules"
 
 ls -la "$DEST"

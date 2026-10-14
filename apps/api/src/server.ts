@@ -581,6 +581,17 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
     if (fs.existsSync(vmlinuxBin)) {
       fs.copyFileSync(vmlinuxBin, p.join(binStage, 'vmlinux'));
       fs.chmodSync(p.join(binStage, 'vmlinux'), 0o644);
+      // The fleet guest kernel's module set (the durable bundle get-vmlinux.sh
+      // writes beside the vmlinux, _kernel/modules-<kver>.tar.zst). Without it a
+      // host whose apt archive lacks that exact kernel cannot stage the modules,
+      // and the self-test keeps it in 'verifying'. Only beside a vmlinux: modules
+      // alone pin nothing.
+      for (const f of fs.readdirSync(distDir)) {
+        if (/^modules-[0-9][A-Za-z0-9._+-]*\.tar\.zst$/.test(f)) {
+          fs.copyFileSync(p.join(distDir, f), p.join(binStage, f));
+          fs.chmodSync(p.join(binStage, f), 0o644);
+        }
+      }
     }
     const bundlePath = p.join(root, 'source.tar.gz');
     const proc = Bun.spawnSync([
@@ -1072,8 +1083,29 @@ bash infra/ch/install.sh
 stage "4b/10 guest kernel (vmlinux)"
 mkdir -p /var/platinum/data/templates/_kernel
 if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
-  install -m 0644 "$INSTALL_DIR/bin/vmlinux" /var/platinum/data/templates/_kernel/vmlinux
-  echo "[install] vmlinux from bundle: \$(file /var/platinum/data/templates/_kernel/vmlinux | head -1)"
+  # The control plane's vmlinux IS the fleet guest kernel: install it (a stale
+  # one from an earlier install is moved aside, not overwritten), place its
+  # module bundle where get-vmlinux.sh restores from, then let get-vmlinux.sh
+  # stage + verify the modules with the kernel PINNED, so it can never swap in
+  # this host's own kernel instead. Not fatal here: the host-agent self-test is
+  # the gate that keeps a host without a complete module set out of 'ready'.
+  . "$INSTALL_DIR/infra/scripts/kernel-lib.sh"
+  FLEET_KVER=\$(pt_guest_kver "$INSTALL_DIR/bin/vmlinux" || true)
+  K=/var/platinum/data/templates/_kernel
+  if [ -f "$K/vmlinux" ] && ! cmp -s "$INSTALL_DIR/bin/vmlinux" "$K/vmlinux"; then
+    mv "$K/vmlinux" "$K/vmlinux.stale-\$(pt_guest_kver "$K/vmlinux" || echo unreadable)-\$(date -u +%Y%m%dT%H%M%SZ)"
+  fi
+  install -m 0644 "$INSTALL_DIR/bin/vmlinux" "$K/vmlinux"
+  for b in "$INSTALL_DIR"/bin/modules-*.tar.zst; do
+    if [ -s "$b" ]; then install -m 0644 "$b" "$K/"; fi
+  done
+  echo "[install] vmlinux from bundle: \$(file "$K/vmlinux" | head -1) (fleet guest kernel \${FLEET_KVER:-unknown})"
+  if [ -n "$FLEET_KVER" ]; then
+    PT_GUEST_KVER="$FLEET_KVER" bash infra/scripts/get-vmlinux.sh "$K/vmlinux" \
+      || echo "[install] WARNING: could not stage guest modules for $FLEET_KVER — ship dist/modules-$FLEET_KVER.tar.zst on the control plane; the host-agent self-test will hold this host in 'verifying'"
+  else
+    echo "[install] WARNING: cannot read the bundled vmlinux's kernel version — guest modules not staged; the host-agent self-test will report it"
+  fi
 else
   echo "[install] vmlinux missing from bundle (CP hasn't cached one yet) — falling back to get-vmlinux.sh"
   bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
