@@ -221,7 +221,13 @@ func verifyRuntimeCapabilities() error {
 	// 6. Guest kernel image present + plausibly sized — every spawn boots it.
 	kernelPath := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
 	if fi, err := os.Stat(kernelPath); err != nil || fi.Size() < 1024*1024 {
-		return fmt.Errorf("guest kernel %s missing or implausibly small: run `bash /opt/platinum/infra/scripts/get-vmlinux.sh %s`", kernelPath, kernelPath)
+		// Pinned: unpinned, get-vmlinux.sh stages this host's own kernel, not the
+		// fleet's (see guestKmodUnavailableErr).
+		pin := os.Getenv("PT_GUEST_KVER")
+		if pin == "" {
+			pin = "<fleet guest kernel: the version dist/vmlinux on the control plane reports>"
+		}
+		return fmt.Errorf("guest kernel %s missing or implausibly small: run `sudo PT_GUEST_KVER=%s bash /opt/platinum/infra/scripts/get-vmlinux.sh %s`", kernelPath, pin, kernelPath)
 	}
 	return nil
 }

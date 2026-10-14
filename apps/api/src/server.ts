@@ -116,6 +116,7 @@ import {
 import { tlsAsk } from './tlsAsk';
 import { workersRoute } from './api/workers';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
+import { fleetModulesBundle } from './guestKernelVersion';
 
 type Variables = { auth: AuthCtx };
 
@@ -585,12 +586,16 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
       // writes beside the vmlinux, _kernel/modules-<kver>.tar.zst). Without it a
       // host whose apt archive lacks that exact kernel cannot stage the modules,
       // and the self-test keeps it in 'verifying'. Only beside a vmlinux: modules
-      // alone pin nothing.
-      for (const f of fs.readdirSync(distDir)) {
-        if (/^modules-[0-9][A-Za-z0-9._+-]*\.tar\.zst$/.test(f)) {
-          fs.copyFileSync(p.join(distDir, f), p.join(binStage, f));
-          fs.chmodSync(p.join(binStage, f), 0o644);
-        }
+      // alone pin nothing. Only the bundle for dist/vmlinux's OWN kernel version:
+      // any other modules-*.tar.zst left in dist/ (an older fleet kernel) would be
+      // shipped to hosts that can never boot it, and the installer would put it
+      // over that host's local bundle of the same name.
+      const fleetMods = fleetModulesBundle(distDir);
+      if (fleetMods) {
+        fs.copyFileSync(p.join(distDir, fleetMods.file), p.join(binStage, fleetMods.file));
+        fs.chmodSync(p.join(binStage, fleetMods.file), 0o644);
+      } else {
+        console.warn('[install-bundle] dist/vmlinux ships without a matching dist/modules-<kver>.tar.zst — hosts must source its modules themselves');
       }
     }
     const bundlePath = p.join(root, 'source.tar.gz');
@@ -1083,28 +1088,37 @@ bash infra/ch/install.sh
 stage "4b/10 guest kernel (vmlinux)"
 mkdir -p /var/platinum/data/templates/_kernel
 if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
-  # The control plane's vmlinux IS the fleet guest kernel: install it (a stale
-  # one from an earlier install is moved aside, not overwritten), place its
-  # module bundle where get-vmlinux.sh restores from, then let get-vmlinux.sh
-  # stage + verify the modules with the kernel PINNED, so it can never swap in
-  # this host's own kernel instead. Not fatal here: the host-agent self-test is
-  # the gate that keeps a host without a complete module set out of 'ready'.
+  # The control plane's vmlinux IS the fleet guest kernel. get-vmlinux.sh does
+  # the swap (PT_GUEST_KERNEL_FILE + the PINNED kver), not this installer: it is
+  # the one place that refuses to replace a guest kernel while VMs run or the
+  # host-agent can start one (override PT_GUEST_KERNEL_RESTAGE=1), keeps the old
+  # file as vmlinux.stale-<kver>-<time>, and renames the new one in atomically.
+  # Pinned, it can never swap in this host's own kernel instead. Not fatal here:
+  # the host-agent self-test is the gate that keeps a host without a complete
+  # module set out of 'ready'.
   . "$INSTALL_DIR/infra/scripts/kernel-lib.sh"
   FLEET_KVER=\$(pt_guest_kver "$INSTALL_DIR/bin/vmlinux" || true)
   K=/var/platinum/data/templates/_kernel
-  if [ -f "$K/vmlinux" ] && ! cmp -s "$INSTALL_DIR/bin/vmlinux" "$K/vmlinux"; then
-    mv "$K/vmlinux" "$K/vmlinux.stale-\$(pt_guest_kver "$K/vmlinux" || echo unreadable)-\$(date -u +%Y%m%dT%H%M%SZ)"
-  fi
-  install -m 0644 "$INSTALL_DIR/bin/vmlinux" "$K/vmlinux"
-  for b in "$INSTALL_DIR"/bin/modules-*.tar.zst; do
-    if [ -s "$b" ]; then install -m 0644 "$b" "$K/"; fi
-  done
-  echo "[install] vmlinux from bundle: \$(file "$K/vmlinux" | head -1) (fleet guest kernel \${FLEET_KVER:-unknown})"
   if [ -n "$FLEET_KVER" ]; then
-    PT_GUEST_KVER="$FLEET_KVER" bash infra/scripts/get-vmlinux.sh "$K/vmlinux" \
-      || echo "[install] WARNING: could not stage guest modules for $FLEET_KVER — ship dist/modules-$FLEET_KVER.tar.zst on the control plane; the host-agent self-test will hold this host in 'verifying'"
+    # Its module bundle, where get-vmlinux.sh restores from. Only the bundle for
+    # FLEET_KVER, and only if it is a module tree. A host's own differing bundle
+    # of that name is kept aside, never overwritten in place.
+    MB="$INSTALL_DIR/bin/modules-$FLEET_KVER.tar.zst"
+    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Eq '(^|/)modules\\.dep$'; then
+      if [ -f "$K/modules-$FLEET_KVER.tar.zst" ] && ! cmp -s "$MB" "$K/modules-$FLEET_KVER.tar.zst"; then
+        mv "$K/modules-$FLEET_KVER.tar.zst" "$K/modules-$FLEET_KVER.tar.zst.prev-\$(date -u +%Y%m%dT%H%M%SZ)"
+        echo "[install] kept this host's previous modules-$FLEET_KVER.tar.zst aside (.prev-<time>)"
+      fi
+      [ -f "$K/modules-$FLEET_KVER.tar.zst" ] || install -m 0644 "$MB" "$K/modules-$FLEET_KVER.tar.zst"
+    elif [ -e "$MB" ]; then
+      echo "[install] WARNING: bundled modules-$FLEET_KVER.tar.zst is not a module tree (no modules.dep) — ignored"
+    fi
+    echo "[install] fleet guest kernel from bundle: $FLEET_KVER (\$(file -b "$INSTALL_DIR/bin/vmlinux" | head -c 80))"
+    PT_GUEST_KVER="$FLEET_KVER" PT_GUEST_KERNEL_FILE="$INSTALL_DIR/bin/vmlinux" \\
+      bash infra/scripts/get-vmlinux.sh "$K/vmlinux" \\
+      || echo "[install] WARNING: could not stage the fleet guest kernel $FLEET_KVER with its modules (VMs running / host-agent active — drain, then re-run with PT_GUEST_KERNEL_RESTAGE=1 — or ship dist/modules-$FLEET_KVER.tar.zst on the control plane); the host-agent self-test will hold this host in 'verifying'"
   else
-    echo "[install] WARNING: cannot read the bundled vmlinux's kernel version — guest modules not staged; the host-agent self-test will report it"
+    echo "[install] WARNING: cannot read the bundled vmlinux's kernel version — not staging it; the host-agent self-test will report the guest kernel"
   fi
 else
   echo "[install] vmlinux missing from bundle (CP hasn't cached one yet) — falling back to get-vmlinux.sh"
@@ -1152,6 +1166,11 @@ ZONE=$PT_ZONE
 # has no guests to grandfather, which is exactly why host-install.sh writes it
 # and why the audit default is wrong here (see OPS.md 6b).
 PT_L2_ISOLATION=enforce
+# The fleet guest kernel this host was installed with (dist/vmlinux's version,
+# stage 4b). The host-agent names it in every guest-kernel remediation, so an
+# operator re-stages the FLEET kernel — unpinned, get-vmlinux.sh would stage
+# this host's own kernel instead. Empty when the bundle shipped no vmlinux.
+PT_GUEST_KVER=\${FLEET_KVER:-}
 ${[
   // S3 credentials propagated FROM THE CP at install-time. Without these
   // the host-agent's cas materializer is off and the host can't fetch

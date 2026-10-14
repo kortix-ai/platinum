@@ -8,7 +8,8 @@
 // one guest kernel; the installer must install it with its module set, pin it
 // for get-vmlinux.sh, and never silently overwrite what was there.
 import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const SRC = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
@@ -19,34 +20,137 @@ function guestKernelStage(): string {
   const end = SRC.indexOf('# Phase 4: hardening verify', start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
-  return SRC.slice(start, end).replace(/\\\$/g, '$').replace(/\\`/g, '`');
+  return SRC.slice(start, end).replace(/\\([\\$`])/g, '$1');
 }
 
-test('the bundle ships the fleet kernel module set beside dist/vmlinux', () => {
+test('the bundle ships only the module set of dist/vmlinux\'s own kernel', () => {
   const start = SRC.indexOf('const INSTALL_BUNDLE_SNAPSHOT');
   const body = SRC.slice(start, SRC.indexOf("'tar', '-czf'", start));
   const vmlinux = body.indexOf("p.join(distDir, 'vmlinux')");
-  const modules = body.indexOf('modules-[0-9]');
+  const modules = body.indexOf('fleetModulesBundle(distDir)');
   expect(vmlinux).toBeGreaterThan(-1);
   expect(modules).toBeGreaterThan(vmlinux);
+  // No blanket copy of every modules-*.tar.zst in dist/.
+  expect(body).not.toContain('modules-[0-9]');
 });
 
-test('the installer pins the bundled kernel when it stages modules', () => {
+test('the installer pins the bundled kernel and lets get-vmlinux.sh do the swap', () => {
   const stage = guestKernelStage();
   expect(stage).toContain('FLEET_KVER=$(pt_guest_kver "$INSTALL_DIR/bin/vmlinux"');
-  expect(stage).toContain('PT_GUEST_KVER="$FLEET_KVER" bash infra/scripts/get-vmlinux.sh');
+  expect(stage).toMatch(/PT_GUEST_KVER="\$FLEET_KVER" PT_GUEST_KERNEL_FILE="\$INSTALL_DIR\/bin\/vmlinux" \\\n\s+bash infra\/scripts\/get-vmlinux.sh "\$K\/vmlinux"/);
   // An unreadable version must not reach get-vmlinux.sh unpinned: unpinned, a
   // stale-looking kernel is replaced with the HOST's own, undoing the fleet pin.
-  expect(stage).toMatch(/if \[ -n "\$FLEET_KVER" \]; then\s+PT_GUEST_KVER=/);
-  expect(stage).toContain('"$INSTALL_DIR"/bin/modules-*.tar.zst');
+  expect(stage).toMatch(/if \[ -n "\$FLEET_KVER" \]; then/);
+  // Review of #1557: the installer moved the staged vmlinux aside and installed
+  // the CP's over it itself, so get-vmlinux.sh then saw a match and its
+  // running-VM guard never ran. Nothing in the stage may write $K/vmlinux.
+  expect(stage).not.toMatch(/(install|cp|mv)\b[^\n]*"\$K\/vmlinux"/);
+  expect(stage).toContain('"$INSTALL_DIR/bin/modules-$FLEET_KVER.tar.zst"');
+  expect(stage).not.toContain('bin/modules-*.tar.zst');
 });
 
-test('the installer keeps a replaced vmlinux instead of overwriting it', () => {
-  const stage = guestKernelStage();
-  const keep = stage.indexOf('mv "$K/vmlinux" "$K/vmlinux.stale-');
-  const install = stage.indexOf('install -m 0644 "$INSTALL_DIR/bin/vmlinux" "$K/vmlinux"');
-  expect(keep).toBeGreaterThan(-1);
-  expect(install).toBeGreaterThan(keep);
+test('host.env carries the fleet guest kernel for the host-agent remediation', () => {
+  expect(SRC).toContain('PT_GUEST_KVER=\\${FLEET_KVER:-}');
+});
+
+/**
+ * Runs the stage for real against a temp _kernel dir: kernel-lib.sh is the real
+ * one, get-vmlinux.sh is a stub that records how it was called.
+ */
+function runStage(setup: (d: { inst: string; k: string }) => void) {
+  const root = mkdtempSync(join(tmpdir(), 'pt-4b-'));
+  const inst = join(root, 'inst');
+  const k = join(root, '_kernel');
+  mkdirSync(join(inst, 'bin'), { recursive: true });
+  mkdirSync(join(inst, 'infra', 'scripts'), { recursive: true });
+  mkdirSync(k, { recursive: true });
+  cpSync(join(import.meta.dir, '..', '..', '..', 'infra', 'scripts', 'kernel-lib.sh'), join(inst, 'infra', 'scripts', 'kernel-lib.sh'));
+  writeFileSync(join(inst, 'infra', 'scripts', 'get-vmlinux.sh'),
+    'echo "GETVMLINUX kver=$PT_GUEST_KVER file=$PT_GUEST_KERNEL_FILE dest=$1"\n');
+  setup({ inst, k });
+  const script = `set -eu\nstage() { :; }\nINSTALL_DIR=${JSON.stringify(inst)}\n` +
+    guestKernelStage().replaceAll('/var/platinum/data/templates/_kernel', k);
+  const r = Bun.spawnSync(['bash', '-c', script], { cwd: inst });
+  const out = r.stdout.toString() + r.stderr.toString();
+  const files = readdirSync(k).sort();
+  return { out, code: r.exitCode, k, files, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+const fakeKernel = (kver: string) =>
+  Buffer.concat([Buffer.from('\x7fELF', 'latin1'), Buffer.alloc(2_000), Buffer.from(`Linux version ${kver} (b@t) #1\0`, 'latin1')]);
+function fakeModTar(dir: string, name: string, marker: string) {
+  const src = mkdtempSync(join(tmpdir(), 'pt-mods-'));
+  writeFileSync(join(src, 'modules.dep'), `kernel/net/vsock.ko: # ${marker}\n`);
+  const r = Bun.spawnSync(['tar', '-cf', join(dir, name), '-C', src, '.']);
+  rmSync(src, { recursive: true, force: true });
+  expect(r.exitCode).toBe(0);
+}
+
+test('install.sh path: the CP kernel goes through get-vmlinux.sh, pinned, and the staged vmlinux is untouched', () => {
+  const r = runStage(({ inst, k }) => {
+    writeFileSync(join(inst, 'bin', 'vmlinux'), fakeKernel('6.8.0-88-generic'));
+    writeFileSync(join(k, 'vmlinux'), fakeKernel('7.0.0-15-generic'));
+  });
+  try {
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`GETVMLINUX kver=6.8.0-88-generic file=${r.k.replace('_kernel', 'inst')}/bin/vmlinux dest=${r.k}/vmlinux`);
+    // The installer itself did not move or replace it: that is get-vmlinux.sh's
+    // (guarded) job.
+    expect(readFileSync(join(r.k, 'vmlinux')).toString('latin1')).toContain('7.0.0-15-generic');
+    expect(r.files).toEqual(['vmlinux']);
+  } finally { r.cleanup(); }
+});
+
+test('install.sh path: only the fleet kernel\'s bundle is installed; a differing local one is kept aside', () => {
+  const r = runStage(({ inst, k }) => {
+    writeFileSync(join(inst, 'bin', 'vmlinux'), fakeKernel('6.8.0-88-generic'));
+    fakeModTar(join(inst, 'bin'), 'modules-6.8.0-88-generic.tar.zst', 'shipped');
+    fakeModTar(join(inst, 'bin'), 'modules-6.8.0-50-generic.tar.zst', 'other');
+    fakeModTar(k, 'modules-6.8.0-88-generic.tar.zst', 'local');
+    fakeModTar(k, 'modules-6.8.0-50-generic.tar.zst', 'local-50');
+  });
+  try {
+    expect(r.code).toBe(0);
+    const prev = r.files.filter((f) => f.startsWith('modules-6.8.0-88-generic.tar.zst.prev-'));
+    expect(prev.length).toBe(1);
+    expect(readFileSync(join(r.k, prev[0]!)).toString('latin1')).toContain('# local');
+    expect(readFileSync(join(r.k, 'modules-6.8.0-88-generic.tar.zst')).toString('latin1')).toContain('# shipped');
+    // A bundle for another kernel is neither installed nor allowed to clobber.
+    expect(readFileSync(join(r.k, 'modules-6.8.0-50-generic.tar.zst')).toString('latin1')).toContain('# local-50');
+  } finally { r.cleanup(); }
+});
+
+test('install.sh path: an identical local bundle is left alone, a non-module-tree shipped bundle is ignored', () => {
+  const same = runStage(({ inst, k }) => {
+    writeFileSync(join(inst, 'bin', 'vmlinux'), fakeKernel('6.8.0-88-generic'));
+    fakeModTar(join(inst, 'bin'), 'modules-6.8.0-88-generic.tar.zst', 'same');
+    cpSync(join(inst, 'bin', 'modules-6.8.0-88-generic.tar.zst'), join(k, 'modules-6.8.0-88-generic.tar.zst'));
+  });
+  try {
+    expect(same.code).toBe(0);
+    expect(same.files).toEqual(['modules-6.8.0-88-generic.tar.zst']);
+  } finally { same.cleanup(); }
+  const junk = runStage(({ inst, k }) => {
+    writeFileSync(join(inst, 'bin', 'vmlinux'), fakeKernel('6.8.0-88-generic'));
+    writeFileSync(join(inst, 'bin', 'modules-6.8.0-88-generic.tar.zst'), 'not a tar');
+    fakeModTar(k, 'modules-6.8.0-88-generic.tar.zst', 'local');
+  });
+  try {
+    expect(junk.code).toBe(0);
+    expect(junk.out).toContain('not a module tree');
+    expect(junk.files).toEqual(['modules-6.8.0-88-generic.tar.zst']);
+    expect(readFileSync(join(junk.k, 'modules-6.8.0-88-generic.tar.zst')).toString('latin1')).toContain('# local');
+  } finally { junk.cleanup(); }
+});
+
+test('install.sh path: an unreadable bundled kernel version stages nothing unpinned', () => {
+  const r = runStage(({ inst }) => {
+    writeFileSync(join(inst, 'bin', 'vmlinux'), Buffer.alloc(4096));
+  });
+  try {
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain('GETVMLINUX');
+    expect(r.out).toContain('cannot read the bundled vmlinux');
+  } finally { r.cleanup(); }
 });
 
 test('the guest-kernel stage is valid bash', () => {

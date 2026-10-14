@@ -207,23 +207,73 @@ HOST_KVER="${PT_HOST_KVER:-$(uname -r)}"
 # kernel — templates bake that kernel's modules and only boot on hosts that run
 # the same one). Unset = the historical default, this host's own kernel.
 WANT_KVER="${PT_GUEST_KVER:-}"
+# PT_GUEST_KERNEL_FILE=<path> is the kernel to stage, already on disk: the
+# control plane's dist/vmlinux, which install.sh ships as the fleet guest kernel.
+# A staged vmlinux that is not byte-identical to it (nor to its .bzimage) is
+# replaced through the same guarded swap as any other stale kernel below —
+# install.sh used to overwrite it itself, which skipped the running-VM guard.
+SHIP_FILE="${PT_GUEST_KERNEL_FILE:-}"
+if [ -n "$SHIP_FILE" ] && [ ! -r "$SHIP_FILE" ]; then
+  echo "ERROR: PT_GUEST_KERNEL_FILE=$SHIP_FILE is not readable" >&2; exit 1
+fi
 
-# A guest kernel is only replaced on a host that runs no VM: a running guest does
-# not re-read the file, but a cold boot of anything built for the old kernel
-# would no longer find its modules. PT_GUEST_KERNEL_RESTAGE=1 overrides (the
-# operator has drained the host or accepts that).
+# A guest kernel is only replaced on a QUIESCENT host: no cloud-hypervisor VM
+# running AND no host-agent that could start one. A running guest does not
+# re-read the file, but a cold boot of anything built for the old kernel would
+# no longer find its modules, and an idle host whose agent is up is still
+# schedulable — the control plane can place a VM on it at any moment. "Drained"
+# here means: the control plane drained the host, then `systemctl stop
+# platinum-host-agent`. PT_GUEST_KERNEL_RESTAGE=1 overrides (the operator
+# accepts that VMs may start on the new kernel).
+#
+# What this does NOT close, honestly: a shell script cannot hold a lock the
+# host-agent honours, so a host-agent started (or a VM launched by hand) between
+# the last check and the rename below still races the swap. The swap itself is
+# a single rename(2) of a fully written file in the same directory, so whoever
+# opens the kernel gets the whole old one or the whole new one, never a torn
+# file. Keeping a VM off a host whose guest kernel does not match its template
+# is the placement side's job (the control plane gates placement on the host's
+# reported guest kernel).
 vms_running() {
   command -v pgrep >/dev/null 2>&1 || return 1
   pgrep -f '(^|/)cloud-hypervisor( |$)' >/dev/null 2>&1
 }
+host_agent_active() {
+  if command -v systemctl >/dev/null 2>&1 \
+     && systemctl is-active --quiet platinum-host-agent 2>/dev/null; then
+    return 0
+  fi
+  command -v pgrep >/dev/null 2>&1 && pgrep -x host-agent >/dev/null 2>&1
+}
+# swap_refused: non-zero (= allowed) on a quiescent host or with the override;
+# otherwise prints why and returns 0.
+swap_refused() {
+  [ "${PT_GUEST_KERNEL_RESTAGE:-0}" = "1" ] && return 1
+  local why=""
+  if vms_running; then
+    why="cloud-hypervisor VMs are running on this host"
+  elif host_agent_active; then
+    why="platinum-host-agent is running, so this host is schedulable and can start a VM on the old kernel during the swap"
+  else
+    return 1
+  fi
+  echo "ERROR: $why; refusing to swap the guest kernel. Drain the host (control-plane drain, then \`systemctl stop platinum-host-agent\`) and re-run, or re-run with PT_GUEST_KERNEL_RESTAGE=1." >&2
+  return 0
+}
 
-# backup_stale <file> <label>: move <file> aside as <file>.stale-<label>-<ts>.
-# Never a delete: an operator can always put the old kernel back by hand.
+# backup_stale <file> <label> [link]: keep <file> as <file>.stale-<label>-<ts>.
+# Never a delete: an operator can always put the old kernel back by hand. With
+# "link" the file stays in place (hard link, or a copy across filesystems) so the
+# caller can replace it with one atomic rename — the path never goes missing.
 backup_stale() {
   local f="$1" label="$2" bk
   [ -e "$f" ] || return 0
   bk="$f.stale-${label:-unknown}-$(date -u +%Y%m%dT%H%M%SZ)"
-  mv "$f" "$bk"
+  if [ "${3:-}" = link ]; then
+    ln "$f" "$bk" 2>/dev/null || cp -p "$f" "$bk"
+  else
+    mv "$f" "$bk"
+  fi
   echo "  ↳ kept the previous file as $bk"
 }
 
@@ -269,6 +319,9 @@ if [ -f "$DEST" ] && [ "$(stat -c%s "$DEST" 2>/dev/null || echo 0)" -gt 1000000 
     STALE="its kernel version cannot be read"
   elif [ -n "$WANT_KVER" ] && [ "$EXKVER" != "$WANT_KVER" ]; then
     STALE="it is $EXKVER but this host must stage the pinned guest kernel PT_GUEST_KVER=$WANT_KVER"
+  elif [ -n "$SHIP_FILE" ] && ! cmp -s "$SHIP_FILE" "$DEST" \
+       && ! { [ -f "$DEST.bzimage" ] && cmp -s "$SHIP_FILE" "$DEST.bzimage"; }; then
+    STALE="it is not the shipped fleet kernel $SHIP_FILE"
   elif ! ensure_guest_modules "$EXKVER" "$(dirname "$DEST")/modules"; then
     STALE="it is $EXKVER and no complete module set for $EXKVER can be staged on this host"
   else
@@ -276,15 +329,13 @@ if [ -f "$DEST" ] && [ "$(stat -c%s "$DEST" 2>/dev/null || echo 0)" -gt 1000000 
   fi
   REPL_KVER="${WANT_KVER:-$HOST_KVER}"
   echo "▶ The staged vmlinux is stale: $STALE"
-  if [ -z "${KERNEL_URL:-}" ] && [ "$REPL_KVER" = "$EXKVER" ]; then
+  if [ -z "${KERNEL_URL:-}" ] && [ -z "$SHIP_FILE" ] && [ "$REPL_KVER" = "$EXKVER" ]; then
     echo "ERROR: the replacement would be $REPL_KVER — the same kernel. Ship its modules (a complete $(dirname "$DEST")/modules-$EXKVER.tar.zst from a host that has them), or pin another guest kernel with PT_GUEST_KVER=<kver>." >&2
     exit 1
   fi
-  if vms_running && [ "${PT_GUEST_KERNEL_RESTAGE:-0}" != "1" ]; then
-    echo "ERROR: cloud-hypervisor VMs are running on this host; refusing to swap the guest kernel under them. Drain the host, or re-run with PT_GUEST_KERNEL_RESTAGE=1." >&2
-    exit 1
-  fi
-  echo "▶ Re-staging the guest kernel as ${KERNEL_URL:+KERNEL_URL }$REPL_KVER (the stale one is kept, not deleted)"
+  # Checked here to fail before any fetch, and again right before the rename.
+  if swap_refused; then exit 1; fi
+  echo "▶ Re-staging the guest kernel as ${SHIP_FILE:+$SHIP_FILE }${KERNEL_URL:+KERNEL_URL }$REPL_KVER (the stale one is kept, not deleted)"
   # Fall through to the fresh-stage path below with the replacement kernel. The
   # stale files are moved aside only once the replacement is in hand, so a failed
   # fetch never leaves the host with no kernel at all.
@@ -308,8 +359,13 @@ fi
 # control plane, which install.sh installs and pins).
 KVER="${WANT_KVER:-$HOST_KVER}"
 SRC="$BOOT_DIR/vmlinuz-$KVER"
-TMP="$DEST.tmp.$$"; trap 'rm -f "$TMP"' EXIT
-if [ -n "${KERNEL_URL:-}" ]; then
+TMP="$DEST.tmp.$$"; trap 'rm -f "$TMP" "$TMP.bz" "$TMP.elf"' EXIT
+if [ -n "$SHIP_FILE" ]; then
+  echo "▶ Using the shipped kernel $SHIP_FILE"
+  cp "$SHIP_FILE" "$TMP"
+  [ "$(stat -c%s "$TMP" 2>/dev/null || echo 0)" -gt 1000000 ] \
+    || { echo "ERROR: shipped kernel $SHIP_FILE implausibly small (<1MB)"; exit 1; }
+elif [ -n "${KERNEL_URL:-}" ]; then
   echo "▶ Downloading vmlinux from KERNEL_URL → $DEST"
   curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused -o "$TMP" "$KERNEL_URL" \
     || { echo "ERROR: KERNEL_URL download failed"; exit 1; }
@@ -337,43 +393,50 @@ if [ -n "${PT_VMLINUX_SHA256:-}" ]; then
   [ "$got" = "$PT_VMLINUX_SHA256" ] || { echo "ERROR: vmlinux sha256 $got != pinned $PT_VMLINUX_SHA256"; exit 1; }
   echo "✓ sha256 matches pin"
 fi
-if [ -n "${RESTAGE_OLD:-}" ]; then
-  backup_stale "$DEST" "$RESTAGE_OLD"
-  backup_stale "$DEST.bzimage" "$(pt_guest_kver "$DEST.bzimage" || echo unreadable)"
-fi
-mv "$TMP" "$DEST"; trap - EXIT
-
 # Hand Cloud Hypervisor an ELF vmlinux, not a bzImage. A bzImage makes the GUEST
 # decompress 15 MB → 66 MB on its single vCPU at every boot; measured on us-east
 # (5 boots each) that is 720 ms to guest-ready versus 552 ms for the identical
 # kernel pre-decompressed here, once. Same kernel, same version, same modules.
 # If decompression is not possible on this host the bzImage stays in place and
 # everything works exactly as before, 168 ms slower.
-if [ "$(head -c4 "$DEST" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
-  BZ="$DEST.bzimage"
-  cp -p "$DEST" "$BZ"
-  if pt_vmlinux_to_elf "$BZ" "$DEST.elf.new" && \
-     [ "$(pt_guest_kver "$DEST.elf.new" || echo x)" = "$(pt_guest_kver "$BZ" || echo y)" ]; then
-    mv "$DEST.elf.new" "$DEST"
-    echo "✓ decompressed to ELF vmlinux ($(stat -c%s "$BZ") → $(stat -c%s "$DEST") bytes); bzImage kept at $BZ"
+# The new kernel is made COMPLETE beside $DEST first (same directory, so the
+# final mv is one rename(2)): a VM start never reads a half-written kernel.
+NEW="$TMP"; NEWBZ=""
+if [ "$(head -c4 "$TMP" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
+  NEWBZ="$TMP.bz"
+  cp -p "$TMP" "$NEWBZ"
+  if pt_vmlinux_to_elf "$NEWBZ" "$TMP.elf" && \
+     [ "$(pt_guest_kver "$TMP.elf" || echo x)" = "$(pt_guest_kver "$NEWBZ" || echo y)" ]; then
+    NEW="$TMP.elf"
+    echo "✓ decompressed to ELF vmlinux ($(stat -c%s "$NEWBZ") → $(stat -c%s "$NEW") bytes); bzImage kept at $DEST.bzimage"
   else
-    rm -f "$DEST.elf.new"
-    echo "WARNING: could not decompress $BZ to an ELF vmlinux — booting the bzImage (guest decompresses each boot, ~170 ms slower)" >&2
+    rm -f "$TMP.elf"
+    echo "WARNING: could not decompress the bzImage to an ELF vmlinux — booting the bzImage (guest decompresses each boot, ~170 ms slower)" >&2
   fi
 fi
-
 # Stage this guest kernel's modules into the canonical dir so the template
 # builder never depends on the host still running it (see ensure_guest_modules).
-# Derive the kver from the vmlinux ITSELF via `file` (exactly as
-# template-from-docker.sh does) — with KERNEL_URL the fetched kernel can differ
-# from $(uname -r), so trusting uname -r here would stage the wrong modules.
-VMKVER="$(pt_guest_kver "$DEST" || true)"
+# Derive the kver from the kernel ITSELF (as template-from-docker.sh does) — with
+# KERNEL_URL the fetched kernel can differ from $(uname -r), so trusting uname -r
+# here would stage the wrong modules. Done BEFORE the swap: a kernel whose
+# module set cannot be staged never replaces the one in place.
+VMKVER="$(pt_guest_kver "$NEW" || true)"
 [ -n "$VMKVER" ] || VMKVER="$KVER"
 if [ -n "$WANT_KVER" ] && [ "$VMKVER" != "$WANT_KVER" ]; then
-  echo "ERROR: staged kernel reports $VMKVER but PT_GUEST_KVER pins $WANT_KVER" >&2
+  echo "ERROR: the kernel to stage reports $VMKVER but PT_GUEST_KVER pins $WANT_KVER" >&2
   exit 1
 fi
 ensure_guest_modules "$VMKVER" "$(dirname "$DEST")/modules"
+
+if [ -n "${RESTAGE_OLD:-}" ]; then
+  # Re-checked: the fetch and module staging above can take minutes.
+  if swap_refused; then exit 1; fi
+  backup_stale "$DEST" "$RESTAGE_OLD" link
+  backup_stale "$DEST.bzimage" "$(pt_guest_kver "$DEST.bzimage" || echo unreadable)"
+fi
+mv -f "$NEW" "$DEST"
+if [ -n "$NEWBZ" ]; then mv -f "$NEWBZ" "$DEST.bzimage"; fi
+rm -f "$TMP"; trap - EXIT
 
 ls -la "$DEST"
 file "$DEST" 2>/dev/null || true

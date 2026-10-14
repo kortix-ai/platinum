@@ -37,11 +37,14 @@ stage_mods() {
   for m in $MODS; do : > "$d/kernel/net/$m.ko"; echo "kernel/net/$m.ko:" >> "$d/modules.dep"; done
 }
 
-# Each case gets a fresh _kernel dir, /boot dir and a fake pgrep on PATH.
+# Each case gets a fresh _kernel dir, /boot dir and fake pgrep + systemctl on
+# PATH. setup <name> [pgrep exit] [systemctl is-active exit]: 0 = VMs running /
+# host-agent active.
 setup() {
   K="$tmp/$1/_kernel"; B="$tmp/$1/boot"; BIN="$tmp/$1/bin"
   mkdir -p "$K" "$B" "$BIN"
   printf '#!/bin/sh\nexit %s\n' "${2:-1}" > "$BIN/pgrep"; chmod +x "$BIN/pgrep"
+  printf '#!/bin/sh\nexit %s\n' "${3:-3}" > "$BIN/systemctl"; chmod +x "$BIN/systemctl"
 }
 run() { # run <host kver> [env...] — runs the script, output to $OUT, status to $RC
   local hk="$1"; shift
@@ -119,6 +122,101 @@ $OUT"
 run 6.8.0-124-generic PT_GUEST_KVER=6.8.0-100-generic
 [ "$RC" = 0 ] && [ "$(backups)" = 1 ] && ok "a matching pin is a no-op on re-run" \
   || bad "re-run with a matching pin changed something (rc=$RC, backups $(backups))"
+
+# 7. Idle but schedulable (host-agent up, no VM yet): still refused — the agent
+#    can start a VM between the check and the swap.
+setup sched 1 0
+fake_kernel "$K/vmlinux" 7.0.0-15-generic
+fake_kernel "$B/vmlinuz-7.0.0-29-generic" 7.0.0-29-generic
+stage_mods "$K" 7.0.0-29-generic
+run 7.0.0-29-generic
+[ "$RC" != 0 ] && [ "$(kver_of "$K/vmlinux")" = 7.0.0-15-generic ] && [ "$(backups)" = 0 ] \
+  && echo "$OUT" | grep -q 'platinum-host-agent is running' \
+  && ok "host-agent active, no VMs → refuses to swap" || bad "schedulable host swapped (rc=$RC)
+$OUT"
+run 7.0.0-29-generic PT_GUEST_KERNEL_RESTAGE=1
+[ "$RC" = 0 ] && [ "$(kver_of "$K/vmlinux")" = 7.0.0-29-generic ] \
+  && ok "PT_GUEST_KERNEL_RESTAGE=1 overrides the schedulable-host guard" || bad "override failed (rc=$RC)
+$OUT"
+
+# 8. The swap is atomic: the old kernel is kept by hard link (same inode), the
+#    new one renamed in, and no temp file is left beside it.
+setup atomic
+fake_kernel "$K/vmlinux" 7.0.0-15-generic
+fake_kernel "$B/vmlinuz-7.0.0-29-generic" 7.0.0-29-generic
+stage_mods "$K" 7.0.0-29-generic
+old_ino=$(stat -c%i "$K/vmlinux")
+run 7.0.0-29-generic
+bk=$(ls "$K"/vmlinux.stale-7.0.0-15-generic-* 2>/dev/null | head -1)
+[ "$RC" = 0 ] && [ -n "$bk" ] && [ "$(stat -c%i "$bk")" = "$old_ino" ] && [ "$(stat -c%i "$K/vmlinux")" != "$old_ino" ] \
+  && ok "old kernel kept as the same inode; new kernel renamed in" || bad "atomic swap: rc=$RC, $(ls -i "$K")
+$OUT"
+ls "$K" | grep -q '\.tmp\.' && bad "temp file left behind: $(ls "$K")" || ok "no temp file left beside the kernel"
+grep -q 'mv -f "$NEW" "$DEST"' "$SCRIPT" && ! grep -q 'mv "$TMP" "$DEST"' "$SCRIPT" \
+  && ok "the swap is a single rename of a complete file" || bad "the swap is not a single rename"
+
+# 9. A VM appears while the replacement is fetched: the re-check before the
+#    rename refuses, and nothing has moved.
+setup race
+fake_kernel "$K/vmlinux" 7.0.0-15-generic
+fake_kernel "$B/vmlinuz-7.0.0-29-generic" 7.0.0-29-generic
+stage_mods "$K" 7.0.0-29-generic
+cat > "$BIN/pgrep" <<EOS
+#!/bin/sh
+# idle on the first check, a VM running from then on (host-agent never up)
+case "\$*" in *host-agent*) exit 1 ;; esac
+[ -f "$BIN/seen" ] && exit 0
+: > "$BIN/seen"; exit 1
+EOS
+chmod +x "$BIN/pgrep"
+run 7.0.0-29-generic
+[ "$RC" != 0 ] && [ "$(kver_of "$K/vmlinux")" = 7.0.0-15-generic ] && [ "$(backups)" = 0 ] \
+  && ! ls "$K" | grep -q '\.tmp\.' \
+  && echo "$OUT" | grep -q 'Re-staging the guest kernel' \
+  && ok "VM started mid-restage → refused at the final check, kernel untouched" \
+  || bad "race case: rc=$RC, now $(kver_of "$K/vmlinux"), files $(ls "$K")
+$OUT"
+
+# 10. A replacement whose modules cannot be staged never replaces the kernel.
+setup nomods
+fake_kernel "$K/vmlinux" 6.8.0-88-generic
+stage_mods "$K" 6.8.0-88-generic
+fake_kernel "$B/vmlinuz-6.8.0-100-generic" 6.8.0-100-generic
+printf '#!/bin/sh\nexit 1\n' > "$BIN/apt-get"; chmod +x "$BIN/apt-get"
+run 6.8.0-124-generic PT_GUEST_KVER=6.8.0-100-generic
+[ "$RC" != 0 ] && [ "$(kver_of "$K/vmlinux")" = 6.8.0-88-generic ] && [ "$(backups)" = 0 ] \
+  && ok "replacement without a module set → the staged kernel stays" \
+  || bad "nomods case: rc=$RC, now $(kver_of "$K/vmlinux"), backups $(backups)
+$OUT"
+
+# 11. install.sh path (PT_GUEST_KERNEL_FILE = the CP's dist/vmlinux): a differing
+#     staged kernel goes through the same guard, then is replaced and kept.
+setup ship
+fake_kernel "$K/vmlinux" 7.0.0-15-generic
+fake_kernel "$tmp/ship/cp-vmlinux" 6.8.0-88-generic
+stage_mods "$K" 6.8.0-88-generic
+printf '#!/bin/sh\nexit 0\n' > "$BIN/pgrep"
+run 7.0.0-29-generic PT_GUEST_KVER=6.8.0-88-generic PT_GUEST_KERNEL_FILE="$tmp/ship/cp-vmlinux"
+[ "$RC" != 0 ] && [ "$(kver_of "$K/vmlinux")" = 7.0.0-15-generic ] \
+  && ok "shipped kernel, VMs running → refused (the installer can no longer bypass the guard)" \
+  || bad "ship+busy swapped the kernel (rc=$RC)
+$OUT"
+printf '#!/bin/sh\nexit 1\n' > "$BIN/pgrep"
+run 7.0.0-29-generic PT_GUEST_KVER=6.8.0-88-generic PT_GUEST_KERNEL_FILE="$tmp/ship/cp-vmlinux"
+[ "$RC" = 0 ] && cmp -s "$K/vmlinux" "$tmp/ship/cp-vmlinux" && [ "$(backups)" = 1 ] \
+  && ok "shipped kernel on a quiescent host → installed, old one kept" \
+  || bad "ship case: rc=$RC, now $(kver_of "$K/vmlinux"), backups $(backups)
+$OUT"
+run 7.0.0-29-generic PT_GUEST_KVER=6.8.0-88-generic PT_GUEST_KERNEL_FILE="$tmp/ship/cp-vmlinux"
+[ "$RC" = 0 ] && [ "$(backups)" = 1 ] && ok "re-install with the same shipped kernel is a no-op" \
+  || bad "re-install changed something (rc=$RC, backups $(backups))"
+# Same version, different bytes (a rebuilt fleet kernel): replaced too.
+fake_kernel "$tmp/ship/cp-vmlinux" 6.8.0-88-generic; printf 'rebuilt' >> "$tmp/ship/cp-vmlinux"
+run 7.0.0-29-generic PT_GUEST_KVER=6.8.0-88-generic PT_GUEST_KERNEL_FILE="$tmp/ship/cp-vmlinux"
+[ "$RC" = 0 ] && cmp -s "$K/vmlinux" "$tmp/ship/cp-vmlinux" && [ "$(backups)" = 2 ] \
+  && ok "same kver, different shipped bytes → replaced through the guard" \
+  || bad "rebuilt-kernel case: rc=$RC, backups $(backups)
+$OUT"
 
 [ $fail -eq 0 ] && echo "PASS get-vmlinux-stale" || echo "FAIL get-vmlinux-stale"
 exit $fail
