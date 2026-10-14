@@ -306,6 +306,18 @@ type vmEntry struct {
 	// that ever came up — including one later paused/snapshotted, which then
 	// stops answering — is never a watchdog reap candidate. Guarded by vmsMu.
 	bootReady bool
+	// runtimeResetUntil bounds a window after a warm-fork COLD-boot resume during
+	// which an UNKNOWN (nil) runtime-readiness probe is reported to the CP as
+	// false, not nil. A warm fork is forced disk-only on stop (CH v52 cannot
+	// re-snapshot a UFFD-restored VM), so its resume cold-boots and its in-VM
+	// runtime restarts (~30s to ready). The runtime's HTTP endpoint is down during
+	// that restart, so the guest probe returns nil ("unknown"); the CP's heartbeat
+	// COALESCEs nil onto the PRIOR stored verdict, which was true from before the
+	// stop — so the box reads runtime-ready while its runtime is still cold-
+	// starting. Reporting false during this window overrides that stale true;
+	// cleared the moment the probe returns any real verdict. Zero = not armed.
+	// Guarded by vmsMu.
+	runtimeResetUntil time.Time
 }
 
 // bootEpochCounter hands each startVM a unique, monotonic boot id. See vmEntry.epoch.
@@ -1938,6 +1950,12 @@ func heartbeatLoop(ctx context.Context) {
 						if alive {
 							markBootReady(id) // a live box is permanently watchdog-exempt
 						}
+						// After a warm-fork cold-boot resume, report an UNKNOWN runtime
+						// verdict as not-ready for a bounded window instead of nil, so the
+						// CP cannot carry the stale pre-stop runtimeReady=true through the
+						// runtime's restart. Clears on the first real verdict. See
+						// coldboot_runtime_reset.go.
+						runtimeReady, runtimeReason = applyColdBootRuntimeOverride(id, runtimeReady, runtimeReason)
 						pr := sbxProbe{agent: sbxAgentEntry{SandboxID: id, Ready: alive, RuntimeReady: runtimeReady, RuntimeReason: runtimeReason}}
 						if d != nil {
 							pr.disk = &sbxDiskEntry{SandboxID: id, TotalBytes: d.TotalBytes, AvailBytes: d.AvailBytes, UsedPct: d.UsedPct}

@@ -1135,6 +1135,21 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	conn.Close()
 	tReady := time.Now()
 
+	// Regenerate per-clone guest identity (fresh machine-id + CRNG reseed) BEFORE
+	// anything attaches this clone to the bridge. The TAP is still detached here,
+	// so the guest has no egress: this is the race-free window in which to replace
+	// the shared machine-id and reseed the shared kernel CRNG, so nothing derived
+	// from the shared pool can have escaped and everything derived afterwards is
+	// per-clone-distinct. Gated (PT_WARMCLONE_FRESH_IDENTITY), default off; when
+	// on it FAILS CLOSED — a clone whose identity cannot be regenerated is never
+	// served. See warmclone_identity.go.
+	if warmcloneFreshIdentityEnabled() {
+		if err := regenGuestIdentity(sandboxID); err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("restoreClone fresh-identity: %w", err)
+		}
+	}
+
 	// Trust installation is necessary before the credential can arm, but it is
 	// independent of the mandatory MAC/IP move and reachability gate below.
 	// Run both at once so the CA does not become a second readiness phase.

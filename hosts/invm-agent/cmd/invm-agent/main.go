@@ -104,6 +104,13 @@ type req struct {
 	Ops  []volApplyOp `json:"ops,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []stagedCopy `json:"files,omitempty"`
+	// fresh_identity (identity.go): the host supplies BOTH of these from its OWN
+	// crypto/rand — never the guest's shared CRNG. MachineID is 32 lowercase hex
+	// chars installed at /etc/machine-id; Entropy is base64 bytes mixed into the
+	// kernel pool before a forced CRNG reseed. Both OPTIONAL/omitempty so no other
+	// op's request shape changes.
+	MachineID string `json:"machine_id,omitempty"`
+	Entropy   string `json:"entropy,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -466,6 +473,11 @@ func handle(c net.Conn) {
 			out = doExec(r.Cmd, r.TimeoutMs)
 		case "reconfigure_net":
 			out = doReconfigureNet(r)
+		// Per-clone identity regeneration for warm-pool restore_clone spares:
+		// a host-generated machine-id + a host-entropy CRNG reseed, so no two
+		// clones of one template share an id or a random stream. See identity.go.
+		case "fresh_identity":
+			out = doFreshIdentity(r)
 		case "stat_file":
 			out = doStatFile(r.Path)
 		case "list_dir":

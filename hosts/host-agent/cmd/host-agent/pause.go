@@ -2025,6 +2025,15 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		// (Cold boot = fully-resident memory. startVM already reset the ondemand
 		// provenance for us — it owns that invariant for every cold-boot path.)
 		timing.begin("post_ready")
+		// A warm fork (its snap/ dir survives the stop) just cold-booted, so its
+		// runtime restarted and is NOT ready yet even though the box is "running".
+		// Open the cold-boot runtime-reset window so the CP is not told the box is
+		// runtime-ready on the stale pre-stop verdict while the runtime restarts.
+		// See coldboot_runtime_reset.go. Scoped to warm forks (snap/) so a cell or
+		// a degraded plain box is never mislabeled.
+		if _, serr := os.Stat(filepath.Join(jailDir, "snap")); serr == nil {
+			armColdBootRuntimeReset(sandboxID)
+		}
 		log.Printf("[host-agent] sandbox %s resumed DISK-ONLY (cold boot of kept rootfs, ip=%s)", sandboxID, ip)
 		return ip, nil
 	}
