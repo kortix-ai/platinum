@@ -745,6 +745,22 @@ async function tryAllocateOnAnyHost(
                 / GREATEST(ram_total_mb * ${ramAllocRatio()}::float8, 1),
               1)::float, 2)
           * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
+          -- I/O-idle de-rating. A host stalled on disk I/O (high PSI io_pressure_pct —
+          -- archive/backup/restore byte-movement) reads a LOW cpu_used_pct, so the
+          -- cpu-idle term above over-favours exactly the hosts that are byte-moving and
+          -- are NOT sitting in a long-poll. The sandbox.create enqueue wakes its assigned
+          -- host post-commit (api/sandboxes.ts), but the wake only lands if that host is
+          -- in waitForWork(); a busy byte-mover is mid-execution, so the wake misses and
+          -- the create waits a whole poll window. Prod 2026-10-14: create pickup p50 9 s /
+          -- p90 22 s while idle peers sat at io_pressure 0 and the I/O-stalled .126
+          -- (cpu 5 %, io_pressure 67) kept winning the lottery. Multiply the weight by a
+          -- ≤1 penalty (100 - io_pressure_pct)/100: io 0 ⇒ ×1.0 (unchanged), io 67 ⇒ ×0.33,
+          -- io 100 ⇒ ×0.01. COALESCE 0 = FAIL-OPEN — an agent that omits the field keeps
+          -- full weight, so a metadata gap can never empty the fleet, mirroring
+          -- hostHealthGate's io philosophy. A DE-RATING, never a filter: every eligible
+          -- host still wins outright once the fleet's I/O is level, and random() still
+          -- breaks ties within a sub-heartbeat burst.
+          * (GREATEST(100.0 - COALESCE((metadata->>'io_pressure_pct')::float, 0), 1)::float / 100.0)
           * random()
         ) DESC
       LIMIT 1
