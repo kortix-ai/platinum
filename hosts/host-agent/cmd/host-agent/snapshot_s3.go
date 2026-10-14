@@ -187,6 +187,37 @@ var sidecarFileNames = []string{"config.json", "state.json", "stop-meta.json"}
 // volume overlays themselves never travel.
 var optionalSidecarFileNames = []string{volMetaFile}
 
+// snapUploadLowerIOPriority is the I/O-priority hook handed to the stop-snap CAS
+// uploads, or nil (the default) to leave them at the best-effort class.
+//
+// WHY THIS EXISTS. ChunkAndUpload reads the ENTIRE rootfs + memory clone — a
+// ReadAt over every 1 MiB chunk, then a sha256 of each — to discover the few
+// chunks that are new, so a stop-snap that uploads ~0.5 GiB of deduped delta
+// still READS the whole ~30 GiB image off disk first. maybeChunkUpload
+// (templates.go) already lowers a template build's identical hash-read to the
+// idle I/O class so it can never starve a co-resident guest's disk; the
+// stop-snap upload never got the same treatment. Prod AM2989/.124, 2026-10-14:
+// snap→S3 read ~30 GiB at ~170 MB/s for 173-175 s each, N of them at once
+// during a stop wave drove the data-disk aqu-sz to 160 (healthy <10), and
+// concurrent user /resume chunk fetches (downloadVMDirFromS3) queued 8-73 s
+// behind it at the SAME best-effort class.
+//
+// WHY IT IS OPT-IN (default OFF). The stop-snap upload is deliberately
+// PRIORITISED, not backgrounded-away: it carries a deadline and the volume
+// daemon yields bucket budget to it (see uploadVMDirToS3). Idle-classing its
+// read trades a faster co-resident resume for a slower snapshot publish under
+// contention, which is the right trade during a resume-tail incident but is a
+// real behaviour change on the stop path — so it ships gated and OFF, to be
+// enabled per host (PT_SNAP_UPLOAD_IDLE_IO=1) and measured against the resume
+// tail, not flipped fleet-wide blind. It never changes which bytes are read,
+// hashed, or uploaded, so no snapshot is ever skipped or corrupted either way.
+func snapUploadLowerIOPriority() func() (bool, func()) {
+	if os.Getenv("PT_SNAP_UPLOAD_IDLE_IO") == "1" {
+		return ioprioSetIdleSelf
+	}
+	return nil
+}
+
 // uploadVMDirToS3 pushes the sandbox's rootfs + stop-snap to S3.
 // Returns partial refs on partial success — the caller writes whichever
 // keys are populated and the cross-host pull respects the same per-field
@@ -229,6 +260,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 			ManifestKey:               mkey,
 			ProducerEncodedChunkCache: regionalProducerCache(),
 			Class:                     chunkclass.SnapRootfs,
+			// Optionally idle-class the whole-image hash-read so a user /resume
+			// fetch on this host's disk preempts it (see snapUploadLowerIOPriority).
+			LowerIOPriority: snapUploadLowerIOPriority(),
 		})
 		if uerr != nil {
 			return refs, fmt.Errorf("rootfs cas upload: %w", uerr)
@@ -250,6 +284,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 			ManifestKey:               mkey,
 			ProducerEncodedChunkCache: regionalProducerCache(),
 			Class:                     chunkclass.SnapMem,
+			// Same optional idle-class read as the rootfs upload above — the memory
+			// image is the other ~8 GiB this handler reads off the same disk.
+			LowerIOPriority: snapUploadLowerIOPriority(),
 		})
 		if uerr != nil {
 			return refs, fmt.Errorf("memory cas upload: %w", uerr)
