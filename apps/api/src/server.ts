@@ -764,7 +764,7 @@ app.get('/install.sh', async (c) => {
 stage "5c/10 vsock-rpc :18048 (cert + firewall + CP auto-trust)"
 PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_API_URL="\$API_URL" \\
   HOST_ID="\$HOST_ID" PT_BOOTSTRAP_TOKEN="\$TOKEN" PUBLIC_IP="\$(detect_public_ip)" \\
-  PT_INTERNAL_IP="\$PT_HOST_IP" \\
+  PT_INTERNAL_IP="\${PT_HOST_IP:-\${PT_INTERNAL_IP:-}}" \\
   bash infra/scripts/setup-vsock-rpc.sh \\
   || echo "[install] WARN vsock-rpc setup failed — host registers but stays unschedulable until :18048 is wired"
 ` : '';

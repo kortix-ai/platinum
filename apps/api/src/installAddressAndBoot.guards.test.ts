@@ -12,7 +12,8 @@
 // 2. A full /boot aborted the install at its first apt-get (pending mkinitramfs
 //    hit ENOSPC). infra/scripts/boot-space-preflight.sh now runs first, inlined.
 import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const SRC = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
@@ -54,7 +55,8 @@ test('detect_public_ip returns HOST_IP before any outbound detection', () => {
 
 test('HOST_IP reaches the cert SAN, registration and host.env — and nothing changes when unset', () => {
   // :18048 cert SAN + the address the CP prefers for the probe.
-  expect(INSTALL).toContain(String.raw`PT_INTERNAL_IP="\$PT_HOST_IP" \\`);
+  // An operator-exported PT_INTERNAL_IP survives when HOST_IP is unset (not clobbered with '').
+  expect(INSTALL).toContain(String.raw`PT_INTERNAL_IP="\${PT_HOST_IP:-\${PT_INTERNAL_IP:-}}" \\`);
   // announce: internalIp only when set (an empty one would store '' not NULL).
   expect(INSTALL).toContain(String.raw`if [ -n "\$PT_HOST_IP" ]; then HOST_IP_JSON='"internalIp":"'"\$PT_HOST_IP"'",'; fi`);
   expect(INSTALL).toContain(String.raw`"publicIp":"\$(detect_public_ip)",\$HOST_IP_JSON`);
@@ -95,8 +97,83 @@ test('the preflight removes kernels only via dpkg, after a dry run, never throug
   expect(BOOTSTRAP).toContain('PIN_KVER="${PIN_KVER:-6.8.0-88-generic}"');
 });
 
+test('the preflight purges every spare kernel only when dpkg --configure -a ran OUT OF SPACE', () => {
+  const code = PREFLIGHT.split('\n').filter((l) => !l.trim().startsWith('#')).join('\n');
+  const all = code.indexOf('cleanup all');
+  expect(all).toBeGreaterThan(-1);
+  expect(code.indexOf('cleanup all', all + 1)).toBe(-1);
+  // The non-space branch exits before it; the ENOSPC classifier gates it.
+  const gate = code.lastIndexOf('if ! enospc; then', all);
+  expect(gate).toBeGreaterThan(-1);
+  expect(code.slice(gate, all)).toContain('exit 21');
+  expect(code).toContain("grep -qiE 'No space left on device|not enough (free )?space'");
+});
+
 test('01-bootstrap.sh runs the preflight before its own first apt-get (host-install.sh path)', () => {
   const at = BOOTSTRAP.indexOf('bash "$BOOT_PREFLIGHT"');
   expect(at).toBeGreaterThan(-1);
   expect(at).toBeLessThan(BOOTSTRAP.search(/\napt-get /));
+});
+
+test('the vsock stage passes HOST_IP as PT_INTERNAL_IP, else keeps an operator-exported one', () => {
+  const m = INSTALL.match(/\n  (PT_INTERNAL_IP="[^\n]*") \\\\\n  bash infra\/scripts\/setup-vsock-rpc\.sh/);
+  expect(m, 'PT_INTERNAL_IP prefix of the setup-vsock-rpc.sh call').not.toBeNull();
+  // Un-escape the template literal (\$ → $) and run the exact assignment prefix.
+  const assign = m![1].replace(/\\\$/g, '$');
+  const run = (env: Record<string, string>) => Bun.spawnSync(['bash', '-c', `${assign} bash -c 'printf %s "$PT_INTERNAL_IP"'`],
+    { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env } }).stdout.toString();
+  expect(run({ PT_HOST_IP: '100.64.0.7' })).toBe('100.64.0.7');
+  expect(run({ PT_HOST_IP: '', PT_INTERNAL_IP: '10.0.0.9' })).toBe('10.0.0.9');
+  expect(run({ PT_HOST_IP: '100.64.0.7', PT_INTERNAL_IP: '10.0.0.9' })).toBe('100.64.0.7');
+  expect(run({ PT_HOST_IP: '' })).toBe('');
+});
+
+test('setup-vsock-rpc.sh regenerates the :18048 cert when its SAN lacks a wanted IP, keeps it otherwise', () => {
+  const T = mkdtempSync(join(tmpdir(), 'vsock-san-'));
+  try {
+    const bin = join(T, 'bin'); mkdirSync(bin);
+    const stub = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+    stub('id', 'echo 0');
+    stub('nft', 'echo "jump vsock_rpc"; exit 0');
+    stub('curl', 'exit 7');           // no network: PUBLIC_IP is given explicitly
+    const tls = join(T, 'tls');
+    const crt = join(tls, 'host-vsock.crt');
+    const run = (extra: Record<string, string>) => {
+      const r = Bun.spawnSync(['bash', join(REPO, 'infra', 'scripts', 'setup-vsock-rpc.sh')], {
+        env: { PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, PT_VSOCK_RPC_TOKEN: 't', PT_CP_IP: '100.64.0.1',
+          PT_VSOCK_TLS_DIR: tls, PT_NFTABLES_CONF: join(T, 'nftables.conf'), PUBLIC_IP: '203.0.113.5', ...extra },
+      });
+      const out = r.stdout.toString() + r.stderr.toString();
+      expect(r.exitCode, out).toBe(0);
+      return out;
+    };
+    const san = () => Bun.spawnSync(['openssl', 'x509', '-in', crt, '-noout', '-text']).stdout.toString()
+      .match(/IP Address:[0-9a-fA-F.:]+/g)?.map((x) => x.slice('IP Address:'.length)).sort() ?? [];
+
+    expect(run({})).toContain('generated');
+    expect(san()).toEqual(['127.0.0.1', '203.0.113.5']);
+    const first = readFileSync(crt, 'utf8');
+
+    // Same SAN set → kept byte-for-byte (no CP trust-bundle churn on re-runs).
+    expect(run({})).toContain('keeping existing');
+    expect(readFileSync(crt, 'utf8')).toBe(first);
+
+    // Re-run that adds HOST_IP for a private CP → regenerated with it in the SAN.
+    const out = run({ PT_INTERNAL_IP: '100.64.0.7' });
+    expect(out).toContain('SAN lacks 100.64.0.7');
+    expect(san()).toEqual(['100.64.0.7', '127.0.0.1', '203.0.113.5']);
+    const second = readFileSync(crt, 'utf8');
+    expect(second).not.toBe(first);
+
+    // …and stable again afterwards; a SUBSET of the SAN (internal IP unset) also keeps it.
+    expect(run({ PT_INTERNAL_IP: '100.64.0.7' })).toContain('keeping existing');
+    expect(run({})).toContain('keeping existing');
+    expect(readFileSync(crt, 'utf8')).toBe(second);
+
+    // A changed public IP is not covered either → regenerated.
+    expect(run({ PUBLIC_IP: '198.51.100.9', PT_INTERNAL_IP: '100.64.0.7' })).toContain('SAN lacks 198.51.100.9');
+    expect(san()).toEqual(['100.64.0.7', '127.0.0.1', '198.51.100.9']);
+  } finally {
+    rmSync(T, { recursive: true, force: true });
+  }
 });

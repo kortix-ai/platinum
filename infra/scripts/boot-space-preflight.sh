@@ -20,9 +20,12 @@
 #     points at it) is skipped instead of half-removed. No apt resolver: nothing
 #     but packages built for that exact kernel can be pulled into the removal.
 #   * every removed package is logged.
-#   * then `dpkg --configure -a` if dpkg has unfinished work. If that still fails,
-#     or /boot stays below PT_BOOT_FAIL_FREE_MB, exit non-zero with the numbers
-#     and the next step, instead of a dpkg error three stages later.
+#   * then `dpkg --configure -a` if dpkg has unfinished work. Only if THAT fails
+#     out of space ("No space left on device") are the remaining candidates purged
+#     and it is retried; any other failure (lock held, conffile prompt) exits 21
+#     with dpkg's error and removes nothing more. If it still fails, or /boot
+#     stays below PT_BOOT_FAIL_FREE_MB, exit 20 with the numbers and the next
+#     step, instead of a dpkg error three stages later.
 #
 # A healthy host (enough /boot, nothing pending in dpkg) is a read-only no-op.
 #
@@ -34,11 +37,13 @@
 #     15-17 MB + System.map 9-11 MB); regenerating one initrd needs its size free.
 #   PT_BOOT_PREFLIGHT=0     skip entirely
 #   PT_BOOT_PREFLIGHT_DRY_RUN=1   report what would be removed; change nothing
-#   PT_BOOT_DIR / PT_GRUB_DEFAULT_FILE   test seams (/boot, /etc/default/grub)
+#   PT_BOOT_DIR / PT_GRUB_DEFAULT_FILE / PT_GRUB_CFG   test seams (/boot,
+#                           /etc/default/grub, $PT_BOOT_DIR/grub/grub.cfg)
 set -euo pipefail
 
 BOOT_DIR="${PT_BOOT_DIR:-/boot}"
 GRUB_DEFAULT_FILE="${PT_GRUB_DEFAULT_FILE:-/etc/default/grub}"
+GRUB_CFG="${PT_GRUB_CFG:-$BOOT_DIR/grub/grub.cfg}"
 # Keep in sync with the default in pin-host-kernel.sh / 01-bootstrap.sh.
 PIN_KVER="${PIN_KVER:-6.8.0-88-generic}"
 MIN_FREE_MB="${PT_BOOT_MIN_FREE_MB:-200}"
@@ -65,30 +70,92 @@ installed_kvers() {
     | sort -uV
 }
 
-# The kernel GRUB boots by default, as a version string. Empty = could not tell.
-grub_default_kver() {
-  local d="" f entry k
+KVER_RE='^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-[a-z0-9]+$'
+
+# The value of the last GRUB_DEFAULT= assignment across /etc/default/grub and its
+# .d/*.cfg drop-ins (later files win, as update-grub sources them in that order).
+# Shell-ish parsing: optional leading `export`, a "double"- or 'single'-quoted
+# value (the whole quoted string, nothing after it), or a bare word ending at
+# whitespace or `#`. A trailing `# comment` is never part of the value.
+grub_default_raw() {
+  local f line v d="" found=0
+  local dq_re='^"([^"]*)"' sq_re="^'([^']*)'" bare_re='^([^[:space:]#"'"'"']*)'
   for f in "$GRUB_DEFAULT_FILE" "$GRUB_DEFAULT_FILE".d/*.cfg; do
     [ -r "$f" ] || continue
-    entry=$(sed -nE 's/^[[:space:]]*GRUB_DEFAULT=//p' "$f" | tail -1)
-    [ -n "$entry" ] && d="$entry"
+    while IFS= read -r line || [ -n "$line" ]; do
+      [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?GRUB_DEFAULT=(.*)$ ]] || continue
+      v="${BASH_REMATCH[2]}"
+      if [[ "$v" =~ $dq_re ]] || [[ "$v" =~ $sq_re ]] || [[ "$v" =~ $bare_re ]]; then
+        d="${BASH_REMATCH[1]}"; found=1
+      fi
+    done < "$f"
   done
-  d="${d#\"}"; d="${d%\"}"; d="${d#\'}"; d="${d%\'}"
+  [ "$found" = 1 ] && printf '%s\n' "$d"
+  return 0
+}
+
+# Kernel version of the grub.cfg menuentry whose title or $menuentry_id_option id
+# is exactly $1 (one menu-path component), read off that entry's `linux` line.
+# Prints it only if exactly ONE entry matches; otherwise nothing.
+grub_cfg_entry_kver() {
+  [ -r "$GRUB_CFG" ] || return 0
+  WANT="$1" awk -v Q="'" '
+    /^[[:space:]]*menuentry[[:space:]]/ {
+      split($0, p, Q); title = p[2]; id = ""
+      i = index($0, "$menuentry_id_option")
+      if (i) { split(substr($0, i), r, Q); id = r[2] }
+      cap = (title == ENVIRON["WANT"] || id == ENVIRON["WANT"]); if (cap) n++
+      next
+    }
+    cap && /^[[:space:]]*linux[[:space:]]/ {
+      if (match($0, /vmlinuz-[^[:space:]]+/)) k = substr($0, RSTART + 8, RLENGTH - 8)
+      cap = 0
+    }
+    END { if (n == 1 && k != "") print k }
+  ' "$GRUB_CFG"
+}
+
+# The kernel GRUB boots by default → GRUB_KVER, or GRUB_KVER="" plus the reason in
+# GRUB_WHY. A version only counts if it is well-formed AND an installed kernel:
+# anything else is "unresolved", and unresolved means remove nothing.
+resolve_grub_default() {
+  local d k="" src num_re='^[0-9]+(>[0-9]+)*$'
+  GRUB_KVER=""; GRUB_WHY=""
+  d="$(grub_default_raw)"; src="GRUB_DEFAULT=\"$d\""
   if [ "$d" = saved ]; then
     d=$(grub-editenv list 2>/dev/null | sed -n 's/^saved_entry=//p' | tail -1)
+    src="GRUB_DEFAULT=saved, saved_entry=\"$d\""
   fi
   case "$d" in
-    ""|0) installed_kvers | tail -1; return ;;   # first menu entry = newest kernel
+    ""|0) k="$(installed_kvers | tail -1)" ;;   # first menu entry = newest kernel
+    *"with Linux "*)
+      # "Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-139-generic" (title form,
+      # what pin-host-kernel.sh writes), optionally " (recovery mode)".
+      k="${d##*with Linux }"; k="${k%% (*}" ;;
+    *)
+      # id form: "gnulinux-advanced-<uuid>>gnulinux-6.8.0-139-generic-advanced-<uuid>"
+      if [[ "$d" =~ gnulinux-([0-9]+\.[0-9]+\.[0-9]+-[0-9]+-[a-z0-9]+)-(advanced|recovery)- ]]; then
+        k="${BASH_REMATCH[1]}"
+      elif [[ "$d" =~ $num_re ]]; then
+        GRUB_WHY="$src is a numeric menu index; not mapped to a kernel"; return 0
+      else
+        # Not kernel-specific ("gnulinux-simple-<uuid>", the plain "Ubuntu" title,
+        # a custom entry): ask grub.cfg which kernel that exact entry boots.
+        k="$(grub_cfg_entry_kver "${d##*>}")"
+        if [ -z "$k" ]; then
+          if [ -r "$GRUB_CFG" ]; then GRUB_WHY="$src: no single menuentry titled or id'd \"${d##*>}\" with a linux line in $GRUB_CFG"
+          else GRUB_WHY="$src names no kernel version and $GRUB_CFG is not readable to look it up"; fi
+          return 0
+        fi
+      fi ;;
   esac
-  # "Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-139-generic" (title form,
-  # what pin-host-kernel.sh writes) or "gnulinux-advanced-<uuid>>gnulinux-6.8.0-139-generic-advanced-<uuid>" (id form).
-  if [[ "$d" == *"with Linux "* ]]; then
-    k="${d##*with Linux }"; echo "${k%% (*}"; return
+  if ! [[ "$k" =~ $KVER_RE ]]; then
+    GRUB_WHY="$src resolves to \"$k\", not a kernel version"; return 0
   fi
-  if [[ "$d" =~ gnulinux-([0-9]+\.[0-9]+\.[0-9]+-[0-9]+-[a-z0-9]+)-(advanced|recovery)- ]]; then
-    echo "${BASH_REMATCH[1]}"; return
+  if ! printf '%s\n' "$(installed_kvers)" | grep -qxF -- "$k"; then
+    GRUB_WHY="$src resolves to $k, which is not an installed kernel"; return 0
   fi
-  echo ""
+  GRUB_KVER="$k"
 }
 
 # Every installed package built for exactly kernel $1: the ABI-flavour suffix
@@ -112,14 +179,14 @@ if [ "$FREE" -ge "$MIN_FREE_MB" ] && [ "$PENDING" = 0 ]; then
   exit 0
 fi
 
-GRUB_KVER="$(grub_default_kver)"
+resolve_grub_default
 log "$BOOT_DIR free ${FREE} MB (want >= ${MIN_FREE_MB}); dpkg pending work: $([ "$PENDING" = 1 ] && echo yes || echo no)"
 log "kernels installed: $(installed_kvers | tr '\n' ' ')"
 log "protected: running=$RUNNING grub-default=${GRUB_KVER:-<unresolved>} pinned=$PIN_KVER"
 
 CANDIDATES=()
 if [ -z "$GRUB_KVER" ]; then
-  log "GRUB default does not name a kernel version — removing NOTHING (cannot prove what would still boot)"
+  log "GRUB default unresolved ($GRUB_WHY) — removing NOTHING (cannot prove what would still boot)"
 else
   while read -r k; do
     [ -n "$k" ] || continue
@@ -171,17 +238,36 @@ if [ "$DRY_RUN" = 1 ]; then log "DRY-RUN — no package changed"; exit 0; fi
 fatal() {
   echo "[boot-preflight] FATAL: $*" >&2
   echo "[boot-preflight]   df $BOOT_DIR: $(df -Ph "$BOOT_DIR" 2>/dev/null | awk 'NR==2 {print $3" used, "$4" free of "$2}')" >&2
-  echo "[boot-preflight]   kernels: $(installed_kvers | tr '\n' ' ')(running $RUNNING, GRUB default ${GRUB_KVER:-<unresolved>}, pinned $PIN_KVER)" >&2
+  echo "[boot-preflight]   kernels: $(installed_kvers | tr '\n' ' ')(running $RUNNING, GRUB default ${GRUB_KVER:-<unresolved: $GRUB_WHY>}, pinned $PIN_KVER)" >&2
   echo "[boot-preflight]   free space on $BOOT_DIR by hand (e.g. purge a kernel that is none of those, or remove stale /boot/*.old-dkms files), run 'dpkg --configure -a', then re-run the installer." >&2
   exit 20
 }
 
+# `dpkg --configure -a`, its output echoed and kept in $CONF_OUT for the caller.
+CONF_OUT=""
+configure_pending() {
+  local rc=0
+  CONF_OUT=$(dpkg --configure -a 2>&1) || rc=$?
+  [ -z "$CONF_OUT" ] || printf '%s\n' "$CONF_OUT"
+  return "$rc"
+}
+# Only an out-of-space failure is a reason to purge more kernels. A held dpkg lock,
+# a conffile prompt or a broken maintainer script would fail the same way after
+# every spare kernel was gone, so those stop here with dpkg's own words instead.
+enospc() { printf '%s\n' "$CONF_OUT" | grep -qiE 'No space left on device|not enough (free )?space'; }
+
 if dpkg_pending; then
   log "dpkg has unfinished work — dpkg --configure -a"
-  if ! dpkg --configure -a; then
-    log "dpkg --configure -a failed — removing the remaining candidates and retrying once"
+  if ! configure_pending; then
+    if ! enospc; then
+      echo "[boot-preflight] FATAL: dpkg --configure -a failed for a reason other than /boot space — nothing more was removed" >&2
+      echo "[boot-preflight]   dpkg said: $(printf '%s\n' "$CONF_OUT" | grep -iE 'error|lock|conffile' | head -3 | tr '\n' ' ')" >&2
+      echo "[boot-preflight]   df $BOOT_DIR: $(free_mb) MB free. Fix the dpkg error above (e.g. wait for apt/unattended-upgrades to release the lock, answer the conffile prompt), run 'dpkg --configure -a', then re-run the installer." >&2
+      exit 21
+    fi
+    log "dpkg --configure -a ran out of space — removing the remaining candidates and retrying once"
     cleanup all
-    dpkg --configure -a || fatal "dpkg --configure -a still fails after freeing what could safely be freed"
+    configure_pending || fatal "dpkg --configure -a still fails after freeing what could safely be freed"
   fi
 fi
 

@@ -12,7 +12,8 @@ S="$W/state"; B="$W/bin"; mkdir -p "$S" "$B"
 # ── stubs ────────────────────────────────────────────────────────────────────
 # $S/pkgs: "<name> <status-abbrev>"; $S/size.<kver>: MB its /boot files take;
 # $S/free: MB free; $S/required: packages something else depends on;
-# $S/pending: dpkg --audit text; $S/need: MB `dpkg --configure -a` needs.
+# $S/pending: dpkg --audit text; $S/need: MB `dpkg --configure -a` needs;
+# $S/conferr: if set, `dpkg --configure -a` fails with this (non-space) error.
 cat > "$B/dpkg-query" <<EOS
 #!/usr/bin/env bash
 S="$S"
@@ -40,6 +41,7 @@ echo "dpkg $*" >> "$S/dpkg.log"
 case "$1" in
   --audit) cat "$S/pending" 2>/dev/null; exit 0 ;;
   --configure)
+    if [ -s "$S/conferr" ]; then cat "$S/conferr" >&2; exit 2; fi
     if [ "$(cat "$S/free")" -ge "$(cat "$S/need" 2>/dev/null || echo 0)" ]; then : > "$S/pending"; exit 0; fi
     echo "mkinitramfs: No space left on device" >&2; exit 1 ;;
 esac
@@ -63,7 +65,7 @@ chmod +x "$B"/*
 # The rig: 6.8.0-139 running + GRUB-pinned, three spare 7.0.0 kernels (held), /boot
 # full, an initramfs-tools configure pending that needs 120 MB.
 setup() {
-  rm -f "$S"/* 2>/dev/null
+  rm -rf "$S"/* 2>/dev/null
   : > "$S/pkgs"
   for k in 6.8.0-139-generic 7.0.0-15-generic 7.0.0-29-generic 7.0.0-38-generic; do
     printf 'linux-image-%s hi\nlinux-modules-%s hi\nlinux-modules-extra-%s hi\n' "$k" "$k" "$k" >> "$S/pkgs"
@@ -79,7 +81,7 @@ setup() {
   echo 120 > "$S/need"
   printf 'GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-139-generic"\n' > "$S/grub"
 }
-run() { PATH="$B:$PATH" PT_BOOT_DIR=/boot PT_GRUB_DEFAULT_FILE="$S/grub" bash scripts/boot-space-preflight.sh > "$S/out" 2>&1; }
+run() { PATH="$B:$PATH" PT_BOOT_DIR=/boot PT_GRUB_DEFAULT_FILE="$S/grub" PT_GRUB_CFG="$S/grub.cfg" bash scripts/boot-space-preflight.sh > "$S/out" 2>&1; }
 purged() { grep -c "^\[boot-preflight\] purging linux-" "$S/out" 2>/dev/null || true; }
 
 # 1) the rig: frees the OLDEST spare kernels until 200 MB, configures dpkg, succeeds.
@@ -144,5 +146,79 @@ setup; PT_BOOT_PREFLIGHT_DRY_RUN=1 PATH="$B:$PATH" PT_GRUB_DEFAULT_FILE="$S/grub
 # 11) installer opt-out.
 setup; PT_BOOT_PREFLIGHT=0 PATH="$B:$PATH" bash scripts/boot-space-preflight.sh > "$S/out" 2>&1; rc=$?
 [ "$rc" = 0 ] && [ ! -s "$S/dpkg.log" ] && pass "PT_BOOT_PREFLIGHT=0 skips" || fail "opt-out: rc=$rc"
+
+# 12) a trailing comment after the quoted value is not part of the kernel version
+#     (it used to yield GRUB_KVER='7.0.0-29-generic" # pinned' → the real default purged).
+setup; printf 'GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux 7.0.0-29-generic" # pinned\n' > "$S/grub"; run
+grep -q "grub-default=7.0.0-29-generic " "$S/out" && ! grep -q "purging .*7.0.0-29" "$S/out" && grep -q '^linux-image-7.0.0-29-generic ' "$S/pkgs" \
+  && pass "GRUB_DEFAULT=\"…\" # comment → the named default is protected" || fail "comment: $(cat "$S/out")"
+
+# 13) `export GRUB_DEFAULT='…'` (single-quoted) is parsed too.
+setup; printf "export GRUB_DEFAULT='Advanced options for Ubuntu>Ubuntu, with Linux 7.0.0-15-generic'\n" > "$S/grub"; run
+grep -q "grub-default=7.0.0-15-generic " "$S/out" && ! grep -q "purging .*7.0.0-15" "$S/out" \
+  && pass "export GRUB_DEFAULT='…' → the named default is protected" || fail "export: $(cat "$S/out")"
+
+# 14) a /etc/default/grub.d/*.cfg drop-in overrides the main file (unquoted, commented).
+setup; mkdir -p "$S/grub.d"; printf 'GRUB_DEFAULT=gnulinux-advanced-ab>gnulinux-7.0.0-15-generic-advanced-ab # d\n' > "$S/grub.d/50-pin.cfg"; run
+grep -q "grub-default=7.0.0-15-generic " "$S/out" && ! grep -q "purging .*7.0.0-15" "$S/out" \
+  && pass "grub.d drop-in GRUB_DEFAULT wins over /etc/default/grub" || fail "drop-in: $(cat "$S/out")"
+
+# 15) a default naming a kernel that is NOT installed is unresolved → nothing removed.
+setup; printf 'GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux 7.0.0-99-generic"\n' > "$S/grub"; run; rc=$?
+[ "$rc" = 20 ] && [ "$(purged)" = 0 ] && grep -q "7.0.0-99-generic, which is not an installed kernel" "$S/out" \
+  && pass "GRUB default not an installed kernel → unresolved, nothing removed, says why" || fail "rc=$rc: $(cat "$S/out")"
+
+# 16) a malformed version (garbage after it) is unresolved → nothing removed.
+setup; printf 'GRUB_DEFAULT="Advanced options for Ubuntu>Ubuntu, with Linux 7.0.0-29-generic-old"\n' > "$S/grub"; run; rc=$?
+[ "$rc" = 20 ] && [ "$(purged)" = 0 ] && grep -q 'resolves to "7.0.0-29-generic-old", not a kernel version' "$S/out" \
+  && pass "malformed GRUB default version → unresolved, nothing removed" || fail "rc=$rc: $(cat "$S/out")"
+
+# grub.cfg as update-grub writes it with a separate /boot: top "Ubuntu" entry boots
+# the newest kernel (7.0.0-29 here — 7.0.0-38 was installed after the last update-grub).
+grubcfg() {
+  cat > "$S/grub.cfg" <<'CFG'
+menuentry 'Ubuntu' --class ubuntu --class gnu-linux --class gnu --class os $menuentry_id_option 'gnulinux-simple-1234-abcd' {
+	recordfail
+	linux	/vmlinuz-7.0.0-29-generic root=/dev/md1 ro  quiet splash $vt_handoff
+	initrd	/initrd.img-7.0.0-29-generic
+}
+submenu 'Advanced options for Ubuntu' $menuentry_id_option 'gnulinux-advanced-1234-abcd' {
+	menuentry 'Ubuntu, with Linux 7.0.0-29-generic' --class ubuntu $menuentry_id_option 'gnulinux-7.0.0-29-generic-advanced-1234-abcd' {
+		linux	/vmlinuz-7.0.0-29-generic root=/dev/md1 ro  quiet splash $vt_handoff
+	}
+	menuentry 'Ubuntu, with Linux 6.8.0-139-generic' --class ubuntu $menuentry_id_option 'gnulinux-6.8.0-139-generic-advanced-1234-abcd' {
+		linux	/vmlinuz-6.8.0-139-generic root=/dev/md1 ro  quiet splash $vt_handoff
+	}
+}
+CFG
+}
+
+# 17) saved_entry=gnulinux-simple-<uuid> → the kernel grub.cfg's simple entry boots.
+setup; grubcfg; echo 'GRUB_DEFAULT=saved' > "$S/grub"; echo 'saved_entry=gnulinux-simple-1234-abcd' > "$S/grubenv"; run
+grep -q "grub-default=7.0.0-29-generic " "$S/out" && ! grep -q "purging .*7.0.0-29" "$S/out" && grep -q "purging linux-image-7.0.0-15-generic" "$S/out" \
+  && pass "saved_entry=gnulinux-simple-<uuid> → resolved via grub.cfg, that kernel protected" || fail "simple id: $(cat "$S/out")"
+
+# 18) saved_entry=Ubuntu (title form of the same entry) → same.
+setup; grubcfg; echo 'GRUB_DEFAULT=saved' > "$S/grub"; echo 'saved_entry=Ubuntu' > "$S/grubenv"; run
+grep -q "grub-default=7.0.0-29-generic " "$S/out" && ! grep -q "purging .*7.0.0-29" "$S/out" \
+  && pass "saved_entry=Ubuntu → resolved via grub.cfg, that kernel protected" || fail "simple title: $(cat "$S/out")"
+
+# 19) the same without a readable grub.cfg → refuse, and say exactly why.
+setup; echo 'GRUB_DEFAULT=saved' > "$S/grub"; echo 'saved_entry=gnulinux-simple-1234-abcd' > "$S/grubenv"; run; rc=$?
+[ "$rc" = 20 ] && [ "$(purged)" = 0 ] && grep -q 'saved_entry="gnulinux-simple-1234-abcd" names no kernel version and .*grub.cfg is not readable' "$S/out" \
+  && pass "gnulinux-simple without grub.cfg → nothing removed, message names the reason" || fail "rc=$rc: $(cat "$S/out")"
+
+# 20) dpkg --configure -a failing for a NON-space reason (lock held) purges nothing
+#     beyond the normal oldest-first target and stops with dpkg's error (exit 21).
+setup; echo "dpkg: error: dpkg frontend lock was locked by another process with pid 4242" > "$S/conferr"; run; rc=$?
+[ "$rc" = 21 ] && [ "$(purged)" = 7 ] && grep -q '^linux-image-7.0.0-38-generic ' "$S/pkgs" && grep -q "other than /boot space" "$S/out" \
+  && grep -q "frontend lock was locked" "$S/out" && ! grep -q "removing the remaining candidates" "$S/out" \
+  && pass "configure fails on a held lock → no 'purge everything', exit 21 with dpkg's error" || fail "rc=$rc purged=$(purged): $(cat "$S/out")"
+
+# 21) …while an out-of-space configure failure still purges the rest and retries.
+setup; echo 300 > "$S/need"; run; rc=$?
+[ "$rc" = 0 ] && grep -q "ran out of space — removing the remaining candidates" "$S/out" && grep -q "purging linux-image-7.0.0-38-generic" "$S/out" \
+  && ! grep -q "purging .*6.8.0-139" "$S/out" \
+  && pass "configure fails with ENOSPC → remaining candidates purged, retry succeeds" || fail "rc=$rc: $(cat "$S/out")"
 
 echo; echo "  boot-space preflight: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
