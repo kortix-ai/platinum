@@ -1098,6 +1098,12 @@ export const K = {
   RESUME_FLAP_HOST_CAP: 'placement.resume_flap_host_cap',
   UNARCHIVE_HOME_SPILL_MAX: 'placement.unarchive_home_spill_max',
   PREFER_POLLING_HOSTS: 'placement.prefer_polling_hosts',
+  // Collapse redundant/sequential round trips in the create spawn transaction
+  // (reuse the already-read host row for snapshot presence; pipeline the plain
+  // path's sandbox INSERT + watermark + host_commands enqueue as one round trip
+  // instead of three). Default off; the collapsed path is byte-equivalent in
+  // effect to the sequential one — see the spawn handler in api/sandboxes.ts.
+  COLLAPSE_SPAWN_TX: 'create.collapse_spawn_tx',
 } as const;
 
 const REFRESH_MS = 20_000;
